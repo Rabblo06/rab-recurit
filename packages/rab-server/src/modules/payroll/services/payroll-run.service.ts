@@ -111,8 +111,8 @@ interface RunCsvColumn {
   /** FieldPolicy 'payroll_record' field this column belongs to; omitted ⇒ always present. */
   field?: string;
   /**
-   * A money cell this code formats itself (penceToDecimalString: `-?digits.dd`). Written as is, so a negative correction
-   * stays a number (`-12.50`) instead of being neutralised as a formula like free text; anything else is refused.
+   * A money cell this code formats itself (penceToDecimalString: `-?digits.dd`). Quoted like every cell but never prefixed
+   * (csvCell keeps a plain decimal), so a negative correction stays a number (`-12.50`); anything else is refused.
    */
   money?: boolean;
   value: (s: RunStaffRow, v: RunView) => string;
@@ -124,7 +124,7 @@ function runCsvCell(c: RunCsvColumn, s: RunStaffRow, v: RunView): string {
   const value = c.value(s, v);
   if (!c.money) return csvCell(value);
   if (!MONEY_CELL.test(value)) throw new Error(`payroll CSV: ${c.header} is not a money value`);
-  return value;
+  return csvCell(value); // quoted like every cell; a plain decimal such as -12.50 is never prefixed, so it stays a number
 }
 
 const RUN_CSV_COLUMNS: readonly RunCsvColumn[] = [
