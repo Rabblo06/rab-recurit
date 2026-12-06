@@ -212,7 +212,7 @@ describeIfDb('staff documents: offer block (integration)', () => {
     const fine = await activeStaff(w, 'fine');
     const missing = await activeStaff(w, 'missing');
     await uploadDoc(w, blocked, 'right_to_work', '2020-01-31');
-    await uploadDoc(w, fine, 'right_to_work', '2099-12-31');
+    await uploadDoc(w, fine, 'right_to_work', '2070-12-31');
     const res = await http()
       .post(`/rest/v1/shifts/${w.shiftId}/offers/bulk`)
       .set(auth(w.token))
@@ -249,7 +249,7 @@ describeIfDb('staff documents: offer block (integration)', () => {
     const w = await world();
     const staff = await activeStaff(w, 'renewed');
     await uploadDoc(w, staff, 'right_to_work', '2020-01-31');
-    const current = await uploadDoc(w, staff, 'right_to_work', '2099-12-31');
+    const current = await uploadDoc(w, staff, 'right_to_work', '2070-12-31');
     const revoke = await http()
       .post(`/rest/v1/staff/${staff.profileId}/documents/${current}/revoke`)
       .set(auth(w.token))
@@ -264,10 +264,10 @@ describeIfDb('staff documents: offer block (integration)', () => {
       ).status,
     ).toBe(409);
     // A pending upload with a far-future expiry does not lift it (review H2).
-    await uploadDoc(w, staff, 'right_to_work', '2099-12-31');
+    await uploadDoc(w, staff, 'right_to_work', '2070-12-31');
     expect((await send(w, staff)).status).toBe(409);
     // Only a verified, valid replacement does.
-    await verifiedDoc(w, staff, '2099-12-31');
+    await verifiedDoc(w, staff, '2070-12-31');
     expect((await send(w, staff)).status).toBe(201);
   });
 
