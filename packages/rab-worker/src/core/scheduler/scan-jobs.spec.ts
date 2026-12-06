@@ -96,13 +96,13 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
 
   it('scheduler ids are unique and `crewflow:<queue>:<jobName>`; job names unique per queue', () => {
     const ids = SCAN_JOBS.map(schedulerIdOf);
-    expect(new Set(ids).size).toBe(23);
+    expect(new Set(ids).size).toBe(24);
     for (const def of SCAN_JOBS) expect(schedulerIdOf(def)).toBe(`crewflow:${def.queue}:${def.jobName}`);
     expect(schedulerIdOf(SCAN_JOBS[1]!)).toBe('crewflow:crewflow-scan-email:email-dispatch');
     // Each queue's Worker concurrency = its number of distinct scans.
     expect(SCAN_QUEUE_NAMES.map((q) => [q, scanJobsOn(q).length])).toEqual([
       ['crewflow-scan-email', 1], ['crewflow-scan-push', 1], ['crewflow-scan-shifts', 5], ['crewflow-scan-offers', 3],
-      ['crewflow-scan-reports', 4], ['crewflow-scan-maintenance', 8], ['crewflow-scan-realtime', 1],
+      ['crewflow-scan-reports', 5], ['crewflow-scan-maintenance', 8], ['crewflow-scan-realtime', 1],
     ]);
   });
 
