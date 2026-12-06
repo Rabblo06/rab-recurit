@@ -120,10 +120,10 @@ describe('payroll-run CSV export (field policy + formula injection)', () => {
   it('all columns for a caller whose policy hides nothing', () => {
     const [header, row] = buildPayrollRunCsv(view, policy([])).split('\n');
     expect(header).toBe(
-      'Staff reference,Staff name,Period start,Period end,Payday,Shifts,Hours,Gross (GBP),Corrections (GBP),Bonuses (GBP),Expenses (GBP),Total (GBP),Late approvals,Run status',
+      '"Staff reference","Staff name","Period start","Period end","Payday","Shifts","Hours","Gross (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)","Late approvals","Run status"',
     );
-    // Owner decision 3: a negative correction stays a NUMBER (-1.50), never neutralised like free text ('-1.50).
-    expect(row).toContain('4.00,48.00,-1.50,20.00,12.34,78.84,0,finalised');
+    // Owner decision 3: a negative correction stays a NUMBER (-1.50), never neutralised like free text ('-1.50); every cell quoted.
+    expect(row).toContain('"4.00","48.00","-1.50","20.00","12.34","78.84","0","finalised"');
   });
 
   it('a hidden field is ABSENT from the header and every row (never an empty column)', () => {
@@ -140,14 +140,40 @@ describe('payroll-run CSV export (field policy + formula injection)', () => {
     expect(noHours).not.toContain('4.00');
   });
 
-  it('neutralises spreadsheet formula injection in names (=, +, -, @, tab, CR) and still quotes', () => {
+  it('neutralises spreadsheet formula injection in names (=, +, -, @, tab, CR) and quotes every cell', () => {
     expect(csvCell('=HYPERLINK("x")')).toBe(`"'=HYPERLINK(""x"")"`);
-    expect(csvCell('+1')).toBe(`'+1`);
-    expect(csvCell('-2')).toBe(`'-2`);
-    expect(csvCell('@SUM(A1)')).toBe(`'@SUM(A1)`);
+    expect(csvCell('+1')).toBe(`"'+1"`);
+    expect(csvCell('-2')).toBe(`"-2"`); // a plain negative number stays a number (quoted, not prefixed)
+    expect(csvCell('@SUM(A1)')).toBe(`"'@SUM(A1)"`);
     expect(csvCell('Ava, Staff')).toBe('"Ava, Staff"');
-    expect(csvCell('Plain')).toBe('Plain');
+    expect(csvCell('Plain')).toBe('"Plain"');
     expect(buildPayrollRunCsv(view, policy([])).split('\n')[1]).toContain(`"'=HYPERLINK(""http://evil"")"`);
+  });
+
+  it('reads a value the way a spreadsheet does: leading space / NBSP / controls skipped, NFKC (fullwidth), split pieces checked', () => {
+    expect(csvCell(' =1+1')).toBe(`"' =1+1"`);
+    expect(csvCell('\uff1d1+1')).toBe(`"'\uff1d1+1"`);
+    expect(csvCell(' @x')).toBe(`"' @x"`);
+    expect(csvCell('\u00a0\u200b=1+1')).toBe(`"'\u00a0\u200b=1+1"`);
+    expect(csvCell('\u0007-A1')).toBe(`"'\u0007-A1"`);
+    expect(csvCell('a;=1+1')).toBe(`"'a;=1+1"`);
+    expect(csvCell('a,+1')).toBe(`"'a,+1"`);
+    expect(csvCell('line\n@x')).toBe(`"'line\n@x"`);
+    expect(csvCell("O'Neil; Pier Hall")).toBe(`"O'Neil; Pier Hall"`);
+    expect(csvCell('2026-11-01')).toBe('"2026-11-01"');
+    expect(csvCell('')).toBe('""');
+  });
+
+  it('a plain decimal number (a negative amount) is never prefixed; anything formula-like still is', () => {
+    expect(csvCell('-12.34')).toBe('"-12.34"');
+    expect(csvCell(' -12.34')).toBe('" -12.34"');
+    expect(csvCell('-0.5')).toBe('"-0.5"');
+    expect(csvCell('12.34')).toBe('"12.34"');
+    expect(csvCell('-1+2')).toBe(`"'-1+2"`);
+    expect(csvCell('-A1')).toBe(`"'-A1"`);
+    expect(csvCell('-12.34;=1+1')).toBe(`"'-12.34;=1+1"`);
+    expect(csvCell('+12')).toBe(`"'+12"`); // only a plain (optionally negative) decimal is exempt
+    expect(csvCell('-1e5')).toBe(`"'-1e5"`);
   });
 });
 

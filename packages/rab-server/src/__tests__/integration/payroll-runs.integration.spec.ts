@@ -289,7 +289,8 @@ describeIfDb('payroll calendar, runs and payslips (integration)', () => {
     expect(csv.status).toBe(200);
     expect(csv.headers['content-type']).toContain('text/csv');
     // Owner decision 3: one column per adjustment kind, then the total (0.00 here: this run has no adjustments).
-    expect(csv.text.split('\n')[0]).toBe('Staff reference,Staff name,Period start,Period end,Payday,Shifts,Hours,Gross (GBP),Corrections (GBP),Bonuses (GBP),Expenses (GBP),Total (GBP),Late approvals,Run status');
+    expect(csv.text.split('
+')[0]).toBe('"Staff reference","Staff name","Period start","Period end","Payday","Shifts","Hours","Gross (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)","Late approvals","Run status"');
     expect(csv.text.split('\n')).toHaveLength(4);
   });
 
