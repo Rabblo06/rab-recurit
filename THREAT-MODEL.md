@@ -10081,6 +10081,174 @@ Mitigation: default off; exactly true/false; one value for both services; still 
 Reversal:   restore AI_ENABLED: 'false' under PINNED on rab-api / rab-worker and revert the two gates' AI_ENABLED rules.
 ```
 
+## SF-2 review L-1 — the Venue Manager route flag pins every per-record Manager action to the caller's own Venue Managers (branch fix/venue-manager-target-pin, 2026-11-18; no SQL)
+- **Threat:** a job, CLI command, AI tool or another service calls a per-record `ManagerService` method directly with
+  `requiredPermission = venue_manager.create` (the flag `VenueManagerService` passes for the `/venue-managers` routes):
+  `update`, `setActive`, `resetPassword`, `changePendingEmail`, `changeEmail`, `getTimeline`, `listNotes`, `addNote`,
+  `listEmails`. The service re-checked that flag (SF-2 part 1) but not the target: only
+  `VenueManagerService.assertOwnWorkspaceVenueManager` pinned it to a Venue Manager of the caller's own workspace, and in a
+  separate transaction. A caller holding `venue_manager.create` that can see an Internal Manager, a CEO or another
+  workspace's Venue Manager under RLS (e.g. a CEO granted the flag) could rename, suspend / reactivate, admin-reset the
+  password of, correct or change the email of, or add a note to that account, or read its timeline, notes and email log,
+  through the Venue Manager authority (finding L-1 of the PR #237 review; Low: needs a direct service call, no HTTP route
+  reaches it).
+- **Control:** `assertVenueRouteTargetTx` (the same helper, same name and signature, as PR #237 adds for `resendInvite` /
+  `cancelInvite`): when the flag is `venue_manager.create`, in the action's own transaction, after the route-flag check
+  (403) and before any row read, the target must be `{ id, organisationId, workspaceId: ctx.workspaceId, type: venue }`
+  (organisation and workspace from the verified context, never from the caller's input); anything else, or a context with
+  no organisation or workspace, is 404. All nine methods above call it (`addNote`: after its 400 body checks, which read no
+  row; `changeEmail`: before the direct correction and before the verified path's `EmailChangeService.request`). No-op for
+  the `/managers` flag (`manager.manage`), whose behaviour is unchanged. Layers: route guard
+  (`PermissionGuard(venue_manager.create)`) → `VenueManagerService` gate → this in-transaction pin → organisation-scoped
+  lookup → `manager_profile` RLS.
+- **Verified email change (security review of PR #248, Low):** `EmailChangeService.request` read the target only by
+  organisation, so a direct caller holding `venue_manager.create` (or `staff.edit`) and its own password could start a
+  verified email change (a token to an address it chooses, i.e. an account-takeover path) for any Internal Manager, CEO or
+  other Manager's staff member it can see. `request` now takes a required `targetScope` (`manager` | `venue_manager` |
+  `staff`) instead of a free permission flag; the scope fixes the flag re-checked (`manager.manage` /
+  `venue_manager.create` / `staff.edit`; anything else 403 before any read) and, against the target's `core.user` row
+  locked FOR UPDATE in the same transaction, the reach: `manager` = a Manager profile of the organisation (a CEO only for
+  an active platform administrator, 403, the existing `ManagerService` CEO rule); `venue_manager` = a `type: venue`
+  profile of `ctx.workspaceId`; `staff` = a staff profile in the caller's workspace that the caller created (mirrors
+  `StaffService.changeEmail`'s `assertOwned`). Out of scope, or no workspace for the two workspace scopes, is 404, before
+  any other check on the target. `ManagerService.changeEmail` passes `venue_manager` for the Venue Manager flag and
+  `manager` otherwise; `StaffService.changeEmail` passes `staff`.
+- **Invariant the pins rely on:** `manager_profile.type` never changes after creation and `manager_profile.workspace_id`
+  only goes from NULL to a value (first venue assignment, own-workspace creation), enforced in application code only. A
+  future "move a Venue Manager between workspaces" or "change a profile's type" feature must revisit
+  `assertVenueRouteTargetTx` and the `venue_manager` email-change scope (both say so in code).
+- **Behaviour change:** none over HTTP (the `/venue-managers` routes already 404 these targets in `VenueManagerService`). A
+  direct service call with the Venue Manager flag on a target that is not a Venue Manager of the caller's own workspace is
+  now 404 instead of acting or returning data.
+- **Related, different shape (flagged, not changed here):** `ManagerService.bulkEmail` also accepts `venue_manager.create`
+  but takes a list of ids, and only `VenueManagerService.bulkEmail` narrows that list to the caller's own Venue Managers. A
+  direct caller passing the Venue Manager flag can still email any Manager of the organisation it can see. Whether
+  out-of-scope ids should be skipped or refuse the whole batch (404) is an owner decision, so it is left for a follow-up.
+- **Tests:** `venue-manager-target-pin.integration.spec.ts` (real PostgreSQL, RLS on as `crewflow_app`, service called
+  directly): a CEO that CAN read the Internal Managers and the Internal Manager's notes under RLS (precondition asserted
+  through `ManagerService.get` / `listNotes`), holding `venue_manager.create` through a real per-user grant override plus
+  `user.reset_password`, with a workspace and a real signed-in session for the step-up-gated methods. On an Internal
+  Manager: `update`, `setActive` (suspend and reactivate), `resetPassword`, `changePendingEmail` (pending target),
+  `changeEmail` (direct path on a pending target, verified path on an active one) and `addNote` are 404 and leave the
+  organisation inert (audit log, outbox, reset tokens, revoked refresh tokens, invites and live invites, email-change
+  requests, notes, every user's email / name / phone / status / must-reset / security version, every manager profile's job
+  title / archive); `getTimeline`, `listNotes` and `listEmails` are 404, return nothing, and leave it inert. `update`,
+  `setActive` and `resetPassword` are also 404 + inert for the caller's own CEO profile and another workspace's Venue
+  Manager. Positive controls: the same caller updates, suspends, reactivates and resets an own-workspace Venue Manager
+  (audit rows written); corrects and changes a pending own-workspace Venue Manager's email; adds a note to and reads the
+  timeline, notes and emails of an own-workspace Venue Manager; the `/managers` flag still updates the Internal Manager.
+  The six newer methods are also 404 + inert (reads return nothing) for the caller's own CEO profile and another
+  workspace's Venue Manager; a context with no workspace gets 404 with the Venue Manager flag even on the caller's own Venue
+  Manager. `EmailChangeService.request`: the `venue_manager` scope on an Internal Manager, a CEO and another workspace's
+  Venue Manager, the `staff` scope on a staff member another Manager created (caller holding `staff.edit`), and the
+  `venue_manager` scope with no workspace are 404 + inert; an unknown scope is 403 + inert; positive controls start a
+  verified change for an active own-workspace Venue Manager (through `ManagerService.changeEmail`) and for the caller's own
+  staff member. Fail-first: with the `assertVenueRouteTargetTx` calls removed, every ManagerService refusal fails (the
+  calls act or return data); with only the email-change scope check removed, every `EmailChangeService.request` refusal
+  fails (a request is written).
+
+## Semantic posture: trigger definition hash, and a pinned search_path for the read (branch feat/posture-trigger-def-hash, 2026-11-18; split from #251 review F5; no migration)
+
+- **Finding (security finding format, §5.8).** Severity: Low (detection gap).
+  - **Actor:** anyone who can re-create a trigger. In the owner-login build that includes an injected statement as crewflow_owner (the owner-accepted G-02/G-03 class).
+  - **Action:** `DROP TRIGGER` plus `CREATE TRIGGER` under the same name and function, but with a different definition: AFTER instead of BEFORE, another `UPDATE OF` list, a WHEN clause that never matches, or other arguments (for example a widened grant-parity allow-list).
+  - **Consequence:** the guard silently stops guarding, and the semantic posture monitor (`posture-drift/semantic-posture.ts`) reports nothing.
+- **Root cause.** The trigger line was `trigger|table|name|enabled=…|function`. It pinned the name, the enabled state and the function, but not the definition.
+- **Fix.** Every trigger line now ends in `|def=<md5>`. The hash covers:
+  - tgtype (timing, level and events);
+  - the `UPDATE OF` column names;
+  - the whitespace-normalised WHEN text. It is cut out of `pg_get_triggerdef`, because `pg_get_expr` cannot deparse OLD and NEW together. Only an anchored qualifier of the trigger's own schema is removed;
+  - DEFERRABLE and INITIALLY DEFERRED;
+  - the arguments;
+  - the transition-table names.
+
+  No table or schema name goes into the hash, so workspace copies stay comparable. The PG16/17/18 goldens are regenerated from a migrations-only database, and only the `def=` suffix changes.
+- **Also.** `readSemanticPosture` pins `search_path = pg_catalog, public, pg_temp` for the read and restores a caller's value afterwards. Rendered names (regprocedure, pg_get_expr, pg_get_triggerdef) are qualified relative to search_path, so a role-level or database-level search_path can no longer change a line. Residual (security review L-3): `public` stays in the path so extension types such as citext render unqualified, as in the goldens, so operator and overload resolution through `public` remains a residual risk for this read until the L-3 follow-up lands (a session-level pin and/or OPERATOR(pg_catalog.…) in this query).
+- **Tests.**
+  - `semantic-posture-trigger-def.integration.spec.ts` (rolled back): re-creating a probe trigger as AFTER, with another column list, with a WHEN clause, with other arguments or with other events keeps the line prefix and changes `def=`. Re-creating the original definition restores the original line. A search_path that includes core renders the same lines, and the caller's value is restored.
+  - `semantic-posture-trigger-def.spec.ts` (static): SQL shape, the anchored strip, the goldens, and the pin/restore order.
+
+## Upgrade runner — reviewed upgrade-from lists, and a patch resumes its failed `.0` step (branch feat/runner-cross-upgrade, 2026-11-18; owner decisions 2026-11-18; no SQL)
+- **Threat:** (1) after #219, a minor release accepted only the LAST published version. Once 0.6.1 is published, a database
+  still at 0.6.0 is refused by 0.7.0 (65), so the operator's only way forward is an extra hop or `--force`, which skips the
+  previous-version check for everything. (2) A wider "accept anything older" rule would let a database two minors behind
+  skip the commands of the minor in between (0.5.0 → 0.7.0 would never run 0.6.0's workspace commands or the adoption).
+  (3) When a minor's instance command fails (the HWS switch-on: 0.7.0's cutover refuses without a verified backup), the
+  workspaces it blocked stay blocked (503) and a fixed patch (0.7.1) could not take over: it refused 65 because 0.7.0 was
+  not complete. The only way out was `--force`, and a forced patch skipped the `.0`'s instance commands, so the one-way
+  cutover sentinel and the copy never ran. (4) A retried step that is not idempotent could duplicate or corrupt data when
+  it runs a second time after a partial failure. (5) A patch that "resumes" a `.0` it cannot actually finish (a workspace
+  with no logbook row: only 0.6.0 adopts) would block that workspace forever instead of refusing the start.
+- **Control (a), Twenty's model (TWENTY_PREVIOUS_VERSIONS + TWENTY_CROSS_UPGRADE_SUPPORTED_VERSIONS @ eedb0a73,
+  re-implemented, not copied):** `CREWFLOW_UPGRADE_FROM_VERSIONS` (`upgrade-version.ts`) is an explicit list per MINOR release,
+  reviewed with that release. A minor release accepts exactly the versions on its list (0.7.0: every published 0.6.x it
+  lists); anything else is refused 65 with a message that names the list. Fail closed (`AppVersionError`, config 64, before
+  any outcome, fresh and rollback included): a missing or empty list, an unsorted or duplicate entry, an entry that is not
+  published (`CREWFLOW_PREVIOUS_VERSIONS`) or not older than the release, an inherited (prototype) key, and any entry that is
+  not on the PREVIOUS minor line (it would skip that line's commands, threat 2). The adoption release 0.6.0 must list exactly
+  0.4.0 and 0.5.0. Patches keep their own-line rule (no entry). The M-1 fold (a patch counts as complete only with its `.0`)
+  and the L-2 ascending check are unchanged. `crossUpgradeSupportedVersions` = list + code version, as Twenty.
+- **Control (b), Twenty's resume (upgrade-sequence-runner.service.ts:98-247 "Rerun the upgrade to resume from this step",
+  resumeWorkspaceCommandsFromCursors):** a patch start resumes its minor `.0`. `decideUpgradeStart` continues a patch when an
+  earlier UNFORCED, non-initial instance row was executed by the `.0` or by an earlier patch of its line (review O3: a fresh
+  0.7.1 whose 0.7.0 retry failed wrote rows as 0.7.1 only; 0.7.2 must still resume) AND every READY workspace has a logbook
+  row; otherwise it still refuses 65 (threat 5; forced rows never count). Every `.0` instance COMMAND whose latest attempt
+  is not completed runs again under the `.0`'s own step name with `executed_by_version` = the patch.
+  - **Order invariant (review R1):** the locked runner applies every pending migration between `beforeApply` and
+    `afterApply`, so the retry runs in `beforeApply`: BEFORE any migration of the patch's start (never after this start's
+    migrations; on the `.0` schema unless an earlier `--force` or fresh patch start applied later ones), and only when the
+    `.0`'s migrations step is completed (nothing maps a migration to a release, so that step proves every migration the `.0`
+    ships was applied). A `.0` command with its migrations step incomplete refuses 65 ("Nothing was applied") unless
+    `--force`. A command that fails again is recorded failed (attempt + 1): with migrations pending an unforced start refuses
+    (`MinorReleaseResumeFailedError`, 66, fail closed: the code cannot serve with its migrations unapplied); the patch's
+    migrations are NOT applied, and the log names the `.0` command and its attempt, never a migration (review A). Under
+    `--force` the start goes on (review B): the migrations apply and it serves degraded (70), every row forced, the blocked
+    workspaces stay 503. With nothing pending it serves degraded (70). Only after the `.0` is resumed is the patch's own
+    migrations step recorded.
+  - **Hotfix case:** when a `.0` MIGRATION failed and the patch ships the fix, and the `.0` has instance commands, the patch
+    start refuses 65 unless `--force`: the `.0`'s commands must never run on a schema whose `.0` migrations are not all
+    applied, and the patch cannot apply them without also applying its own, so there is no order that runs the commands
+    first. `--force` applies every migration, then runs the `.0`'s commands (WARNING; rows forced). A `.0` with no instance
+    command has no such conflict (its migrations step alone is recorded).
+    Exceptions, which run the `.0`'s commands after every migration: a start with no instance row (fresh install or an
+    unchecked local / test history: no data of the `.0` exists) and a `--force` start whose `.0` migrations step is
+    incomplete (logged as a WARNING). The invariant is stated in `upgrade-runner.ts`, `upgrade-version.ts` and
+    `upgrade-command.ts`.
+  - **`--force` (review O4):** a `--force` patch start that is resumable reports decision `continue`, not `forced` (the resume
+    check comes first); every logbook row it writes is still marked `forced = true`. A later retry of a `.0` step that an
+    earlier `--force` start attempted, run when nothing is pending (that start already applied this code's migrations), is
+    recorded `forced = true` too, with a WARNING that it runs on a schema the forced start moved past the `.0`. The
+    in-process `testUpgrade` seam is refused unless NODE_ENV=test on a disposable, non-production database (like
+    `readTestFailCommand`).
+  - Failed `.0` workspace steps are retried by the workspace pass under their `.0` names (it walks each cursor's sequence). A
+    blocked workspace stays blocked (503 "Workspace is being upgraded.") until its step passes. `/healthz` reads the `.0`'s
+    instance steps for a patch too, so a still-failed `.0` step reads `failed`, also when the patch's own step is completed
+    (review R2). A fresh 0.7.1 install now runs 0.7.0's instance commands, as a fresh 0.7.0 install does.
+- **Idempotency audit (threat 4):** 0.6.0 has no instance command. Its workspace commands re-run as no-ops:
+  StaffProfileMemberSelect (CREATE POLICY guarded by IF NOT EXISTS; ws-staff-member-select spec, crash after COMMIT),
+  DropWorkspaceCoreForeignKeys (DROP CONSTRAINT IF EXISTS; ws-core-fk-removal spec, second run up-to-date) and
+  SyncStandardObjects (plans nothing on a re-run; standard-objects-catalog spec). Every workspace step is one transaction,
+  rolled back whole on failure. 0.7.0 (not registered, #175 / #177): HwsCutover is resumable by design (it blocks first,
+  keeps per-workspace state started → verified, copies with ON CONFLICT DO NOTHING, skips verified workspaces, inserts the
+  activation sentinel ON CONFLICT DO NOTHING; hws-c3-cutover spec: kill and resume, second run copies nothing, failed then
+  completed through the logbook). #177's Q3 `VALIDATE CONSTRAINT` is a no-op on a validated constraint and the runner skips
+  the level bump at or past its level. The rule is written into `upgrade-command.ts` / `workspace-upgrade-command.ts`.
+- **Not changed:** no SQL, no migration, no grant. The shipped version stays 0.6.0; the shipped map holds only 0.6.0's
+  adoption entry. 0.7.0's release PR (#175) must add `CREWFLOW_UPGRADE_FROM_VERSIONS['0.7.0']` next to the version bump (a
+  release guard test refuses a minor code version without a valid entry).
+- **Tests:** `upgrade-cross-upgrade.spec.ts` (pure): the list rules and every fail-closed case (64), a refusal names the
+  list (65), M-1 and L-2 kept, the patch resume decision (resumable / not / forced / minor never resumes), the instance steps
+  of a start, a release guard on the shipped version. `cross-upgrade-resume.integration.spec.ts` (UpgradeRun on the locked
+  runtime login, a probe instance command shaped like the C3 cutover): 0.7.1 before 0.7.0 refuses 65; 0.7.0 from 0.6.0, the
+  cutover fails, workspace blocked (resolver 'upgrading'); a READY workspace with no logbook row stops the resume (65);
+  0.7.1 retries `0.7.0_ProbeHwsCutover` (attempt 2 by 0.7.1, still blocked, `/healthz` not ok); 0.7.1 again succeeds
+  (attempt 3), then 0.7.1_TypeOrmMigrations, unblocked, `/healthz` ok, a further start records nothing; a failed 0.7.0
+  workspace step is retried by 0.7.1 under its 0.7.0 name; R2: `/healthz` is exactly `failed` while the `.0` step is failed,
+  also with the patch's own step completed; R1, through the REAL locked start with a REAL patch-only migration: the cutover
+  runs before the migration (66 and the migration not applied when it fails again; 65 and nothing applied when 0.7.0's
+  migrations step is incomplete); O3: after a fresh 0.7.1 whose 0.7.0 retry failed, 0.7.2 resumes. Existing patch / ledger /
+  C3 specs updated for the list.
+
 ## Worker marker bound only through the tenant-context binder (2026-11-18)
 
 - **Asset.** `rab.actor_type = 'worker'`: the RLS marker that opens the `*_worker_scan` / `*_worker_select` /
@@ -10354,3 +10522,207 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   trigger, permissions and wiring; publish-image still starts on `release: published`.
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
+
+## CSV export cells: formula neutralising reads values like a spreadsheet; every cell quoted (security review of decision 29, branch fix/csv-cell-formula-hardening, 2026-11-21; no SQL)
+- **Finding (Medium, existing):** `csvCell` (payroll run CSV export) tested only the first raw character for `= + - @ tab CR`.
+  A staff name such as ` =1+1` (leading space), ` @x` (NBSP), `＝1+1` (fullwidth, NFKC `=`) or `a;=1+1` (a new cell in a
+  semicolon-separated locale) reached Excel / Sheets unprefixed and could be evaluated when a manager opened the export.
+- **Control:** the value is NFKC-normalised and leading whitespace / NBSP / Unicode spaces / control / format characters are
+  skipped before the trigger test, and every piece a `,` `;` tab or line break could split it into is tested too; a hit is
+  prefixed with `'` (the original text kept), except a value or piece that is entirely a plain decimal number
+  (`-12.34`, re-review: a negative amount must stay a number in Excel). Every cell is now quoted (`"` doubled), so no separator inside a value starts a
+  new cell in any locale. The reports exports (decision 29) use the same function.
+- **Tests:** `field-policy.service.spec.ts` (` =1+1`, fullwidth `＝1+1`, ` @x`, NBSP + zero-width, a control character,
+  `a;=1+1`, `a,+1`, a line break, benign text quoted only); `payroll-runs.integration.spec.ts` header now quoted.
+
+
+## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8; S11 / architecture §5.7).** Severity: Medium (integrity of pay evidence).
+  Actor: any code path, CLI or injected statement running as the runtime login with a tenant bound (for example a Manager
+  context). Action: `UPDATE` or `DELETE` (or `TRUNCATE`) on `attendance_correction`. Consequence before: allowed. The
+  runtime login crewflow_owner inherits the table owner (owner-login BC-01 / BC-13), so the original `REVOKE UPDATE, DELETE`
+  never bound it; the schema role crewflow_app still held both (copied-grant drift); the tenant policy is FOR ALL; TRUNCATE is
+  never filtered by RLS. A correction row is the audit record of a pay change ("original values are never overwritten in
+  place"), so rewriting or removing it hides who changed someone's hours. Root cause: insert-only was only a grant.
+- **Change.** Migration AttendanceCorrectionInsertOnly1786722110000: three statement-level BEFORE UPDATE / DELETE / TRUNCATE
+  triggers on `core.attendance_correction` calling the existing, unchanged `core.owner_login_grant_parity_guard()` (the PAY-1
+  guard). The runtime login gets 42501 per statement, even when RLS leaves no row; INSERT and SELECT are unchanged. Definers,
+  the workspace migrator and foreign-key actions (they run as the table owner) and superusers pass.
+- **Retention unchanged (flagged for the owner).** Because FK actions pass, deleting the parent attendance (or the
+  organisation) still CASCADEs its corrections exactly as before. No code path deletes attendance today, and a
+  `payroll_record` already RESTRICTs deleting approved attendance. Making `attendance_correction.attendance_id` RESTRICT (as
+  the owner chose for breaks and receipts) would also block that path; it is a retention decision, so it is proposed, not done.
+- **Not in this PR.** `REVOKE UPDATE, DELETE ... FROM crewflow_app`: tools/check-rls-coverage.ts requires workspace grants to
+  equal core's, so that cosmetic schema-role grant moves with the workspace-schema copies (0.7.0 workspace command, after
+  #175 / #177 / #243). The workspace copies (HWS on) get the same three triggers then; until then they keep today's state.
+- **Residual risk.** An injected statement can `SET ROLE crewflow` or disable the trigger (BC-01); the semantic posture
+  monitor pins the three trigger lines (detection, not prevention).
+- **Tests.** `attendance-correction-insert-only.integration.spec.ts`, as the runtime login (asserted crewflow_owner, a
+  member of crewflow, not superuser / BYPASSRLS): a Manager who can read the correction gets 42501 for UPDATE and DELETE of
+  it, for an UPDATE / DELETE matching no row, and for TRUNCATE (with and without tenant context); the stored row is
+  unchanged; INSERT still works; `SET ROLE crewflow` (definer / FK-action path) can still delete (rolled back); zero rows
+  with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
+  `attendance-correction-insert-only-sql.spec.ts`: statement shape, end-state check, goldens.
+- **Security review fix (2026-11-21, Medium; owner decision 46).** The reviewer showed corrections still vanished through
+  `attendance_correction.attendance_id ON DELETE CASCADE` when the runtime deleted the parent attendance (core.attendance has
+  a FOR ALL policy and no delete guard; the FK action runs as the owner and passes the guard). New migration
+  AttendanceCorrectionEvidenceRestrict1786722115000 makes that key ON DELETE RESTRICT (the pay-evidence principle the owner
+  approved for breaks and receipts). Such a delete now fails (23503, or 23001 on PostgreSQL 18) and the correction stays;
+  a hard user delete that would reach it already falls back to a soft delete on a foreign-key refusal. The organisation
+  CASCADE (tenant offboarding, LC-2) is unchanged. Tests: the runtime's delete of an attendance with a correction is refused
+  and both rows remain; a real FK cascade started by the runtime login passes the guard (probe table, rolled back) while
+  its direct DELETE gets 42501. The workspace copies get the same key change with the level-26 command (#310).
+## CF-23 — notes on the user profile page no longer persist to browser storage (branch fix/cf23-staff-notes-no-browser-storage, 2026-11-21; no SQL, no server change)
+- **Finding (CF-23, LOW):** `packages/rab-front/src/features/users/UserProfile.tsx` (`/users/:id`) kept notes about a
+  person in `localStorage` under `user-notes-<userId>`. Browser storage outlives logout and is shared by every account
+  that signs in on the same browser profile, so a note written by one console user was shown to the next one on a shared
+  device and stayed readable in devtools indefinitely. It was also fake persistence: nothing reached the server.
+- **Control:** notes on that page live in React component memory only, keyed by the profile's user id (a note added on
+  one person's page is never shown on another's), and are lost on navigation or reload. The page says so ("Notes on
+  this page are not saved...") and the button reads "Add note", not "Save note". At app start-up (App.tsx, whatever page
+  opens first) and again when the page mounts, every `user-notes-*` key an older build left in `localStorage` is removed
+  (other keys untouched; `features/users/legacyNotes.ts`); storage errors (private mode,
+  blocked storage) are swallowed because nothing was stored there. No new table, endpoint or SQL.
+- **Assumption (data retention, flagged):** purging the legacy `user-notes-*` keys deletes notes a console user may
+  believe they saved. They existed only on that one browser, never on the server, and keeping them is the leak this
+  finding is about, so they are deleted rather than migrated. Veto if those notes must be kept.
+- **Note:** the server has no `/users/:id` route today (staff and manager notes go through the RLS-scoped
+  `/staff/:id/notes`, `/managers/:id/notes`, `/venue-managers/:id/notes` endpoints used by `UserDetailPanel`), so this
+  page currently renders "User not found" and the notes tab is unreachable in a live console. The fix still applies so
+  the page cannot leak if it is wired up again, and the purge cleans devices used with older builds.
+- **Tests:** `packages/rab-front/src/features/users/UserProfile.spec.tsx`: adding a note shows it while
+  `Storage.prototype.setItem` and `sessionStorage.setItem` are never called and both storages stay empty; notes seeded
+  under `user-notes-*` by an older build are not shown and are removed on mount, an unrelated key survives; a note added
+  on user A's page is not shown after navigating to user B's page. `App.spec.tsx`: rendering `<App>` (the login page) with
+  a seeded `user-notes-x` key removes it and keeps an unrelated key (fails without the start-up purge).
+- **Residual:** notes on this page are not saved at all until a server-side, RLS-scoped notes store backs it (a new
+  table = owner SQL review).
+
+## engine/ stops importing modules/ — identity entities, venue resource scope, entity cache (branches refactor/engine-owns-identity-entities, refactor/engine-modules-scope-and-cache, refactor/engine-modules-venue-summary, 2026-11-21; no migration)
+- **Finding:** CLAUDE.md's "engine/ never imports from modules/" had 24 production violations (ratchet baseline
+  `engine-to-modules`), 20 of them auth, permissions, audit, email, platform-admin and user-deletion services importing
+  identity entities from `modules/identity`. A dependency in that direction lets a domain-module change silently alter
+  platform security code (and a domain module could add an entity relation the auth path then loads).
+- **Control:** the 18 identity/access entities move to `engine/core-modules/identity/entities` (pure file move, re-exported
+  from `modules/identity/entities`); `ManagerVenue` moves to `engine/core-modules/resource-scope/entities`; the by-owner
+  workspace and venue display-cache reads move to `modules/manager-workspace` and `modules/venue` (same cache kinds, keys and
+  projections, through `CoreEntityCacheService.getOrFetch`). The baseline loses the rule entirely, so any new engine ->
+  modules import fails ci-security (`tools/check-import-boundaries.cjs`; owner-dated approvals are the only exception).
+- **Changed read (authorisation input):** `ResourceScopeService.resolveTx`'s venue-manager scope no longer joins the
+  `ManagerProfile` entity; it filters `mv.manager_profile_id IN (SELECT mp.id FROM core.manager_profile mp WHERE mp.user_id
+  = $1)`. Same rows (mp.id is the primary key, so each manager_venue row joined at most one profile), same RLS on both
+  tables, `manager_venue` still schema-qualified by the bound manager, user id still a bound parameter. A venue manager with
+  no assignment still gets `{ kind: 'venue', venueIds: [] }` (sees nothing), never an owner scope.
+- **Tests:** `resource-scope.service.spec.ts` (exact SQL under core routing and a bound workspace schema, parameter binding,
+  empty-assignment fail-closed, non-venue-manager never queries manager_venue); `manager-workspace-display-cache.spec.ts`
+  and `venue-summary-cache.spec.ts` (same cache kind/key, no extra enabled/TTL argument, same projection, null never
+  cached, hit skips the database); `core-entity-cache.integration.spec.ts` follows the moved reads; the live venue scope
+  stays covered by `venue-manager-scoping.integration.spec.ts` (assign -> visible, unassign -> gone, another manager's venue
+  invisible).
+- **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
+  `core.manager_workspace`); the ratchet sees imports, not table names.
+
+## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
+
+- **Asset:** a shift's `required_count` and status, and the offers created against it.
+- **Threat:** a manager of another workspace or organisation resizes a shift by id; a retry or two concurrent sends add
+  places twice; a failed send leaves an inflated headcount; resize used to bypass the replacement or confirmation gates.
+- **Controls (five layers):** route `PermissionGuard(OFFER_SEND)`; service re-checks `offer.send` AND `schedule.create`
+  (`OfferService.increaseHeadcountTx`); workspace transaction with the shift row locked (`pessimistic_write`); the shift must
+  be the caller's own (`created_by`) in the caller's organisation and workspace (404 otherwise, never 403), not archived,
+  not ended (database clock) and in open/offered/partially_filled/fully_filled/confirmed; FORCE RLS on the workspace shift
+  table unchanged. The body carries an absolute `requiredCount` (1..1000, above the current value) and the
+  `expectedRequiredCount` the client last saw: a mismatch is 409, so a retry cannot add twice. A full shift reopens to
+  partially_filled only through `assertTransition`. Resize, audit row (`shift.headcount_increased`) and offers share one
+  transaction: zero successful offers rolls all of it back. Not combinable with replacement mode (400). Staff acceptance and
+  manager confirmation stay mandatory; no seat is claimed by the resize.
+- **Also:** create-with-offers accepts per-recipient windows (validated like sendBulk's, inside the parent shift) and
+  rejects duplicate recipients; a direct manager-created shift may open the venue offer pipeline (ownership unchanged).
+- **Tests:** `scheduling-offer-abuse-cases.integration.spec.ts` (concurrent resize, stale guard, rollback, foreign 404,
+  shrink 400, replacement 400, missing schedule.create 403, direct-shift pipeline owner-only).
+
+- **Review fix (2026-11-24):** per-recipient windows on sendBulk and create-with-offers must sit inside the shift's own
+  window (400 otherwise) and never extend the shift, so scheduled hours and estimated pay cannot grow from an individual
+  time (FLAGGED pay assumption for the owner). The Venue-Manager request path keeps its wider rule. Tests: windows before
+  the start / after the end refused with the shift and assignments unchanged; a second manager of the same workspace gets
+  404 on the resize and on the pipeline.
+
+## iPhone offline punch queue, encrypted at rest, off by construction (branch feat/iphone-offline-queue, 2026-11-21; M4 Lane B iPhone 1/3; no SQL, no server code)
+- **Surface:** the native iPhone Staff app can now hold attendance actions (check-in, clock-in, break start/end,
+  clock-out) on the phone for a later `POST /attendance/me/sync` (DESIGN `docs/plans/m4-offline/DESIGN.md` §3). It
+  touches attendance and therefore pay. Owner HARD RULE: offline stays off everywhere until M5 payroll adjustments
+  exist and the sync route is pen-tested.
+- **Controls:** (1) Off by construction: saving needs the Info.plist build switch `CrewflowOfflineAttendance` (set in no
+  configuration), a device-key signer (none exists until the server's device-key route; the live instance passes
+  `signer: nil`), the server's `offline.enabled: true` plus a well-formed ticket from `/attendance/me/active`, and a
+  ticket received in this boot less than 16 h ago; anything else fails closed (older server, reboot, malformed ticket,
+  ticket fetch > 10 s). (2) No paid time on the phone: the only time evidence is the boot clock (`CLOCK_MONOTONIC`,
+  counts sleep, + `kern.bootsessionuuid`); `ProcessInfo.systemUptime` is not used (stops in sleep, would date a punch
+  earlier); the wall clock is copied only as `deviceWallClockAt` diagnostics. (3) Entries carry exactly the DESIGN §3.2
+  members, never `organisationId` / `workspaceId` / `staffProfileId` / `status` / `clockInAt` / `clockOutAt` / money.
+  (4) Encrypted at rest in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), keyed by user id, so a
+  second user on the phone never reads, sends or overwrites it; never overwritten when unreadable. (5) D5 limits: 30
+  entries / 48 KB per user, 72 h maximum age on the server-anchored clock (too-old entries are never sent).
+  (6) `clientSeq` is persisted before use and never reused. (7) Each entry is signed over its RFC 8785 canonical bytes
+  (minus `sig`), so a queue edited in storage fails `SIGNATURE_INVALID` on the server.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflinePunchQueueTests.swift` (gate shut by default and in the live build;
+  each gate condition; server `enabled: false` / absent fields / malformed ticket close it; 10 s fetch rule; 16 h and
+  reboot refusals; entry members exact and boot-clock elapsed; no forbidden field; `clientSeq` monotonic across a
+  restart; per-user storage; unreadable queue kept; 30-entry and byte limits; 72 h; dependency checks; settle) and
+  `OfflineCanonicalJSONTests.swift` (RFC 8785 numbers, ordering, escaping, signature input excludes `sig`, tampering
+  changes the bytes). Built and run by `ci-iphone` on macOS (no Swift toolchain on the authoring machine).
+- **Residual:** a jailbroken, hooked app can sign false elapsed times within the server's bounds (DESIGN §2 trade-off:
+  schedule clamp D3, untrusted clock-out never applied D4, manager review before payroll). An encrypted backup restored
+  to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
+  registration are not built (server route missing).
+
+## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
+- **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it
+  while offline mode is off). It sends the caller's own saved attendance actions and reads per-item outcomes.
+- **Controls:** body is `{entries}` only, 1-25 entries in `clientSeq` order, one request at a time; no identifier the
+  server derives is sent. An entry is deleted only on an explicit `applied` / `duplicate` / `replayed` for its own
+  idempotency key; an unknown outcome, a result for another key, an undecodable answer or a timeout keeps it pending
+  (fail closed: never assumed received), and a resend is safe because the server answers `replayed` for a seen key.
+  An unanswered entry ends the run, so no later batch can overtake it. The signed-in user must equal the queue's owner
+  before every request. Rejection codes are stored only when they match the receipt CHECK shape (at most 49
+  characters); staff text comes from a client table, never from the server. Size limits apply to appends only.
+  400/413/422 for a batch: one-by-one resend, the offender parked as undeliverable (still blocks sign-out). 429 honours
+  `Retry-After` (capped at 15 min) for every trigger; failures back off 1 s to 5 min. A ticket in the answer renews
+  an open gate only (10 s rule), so the sync route can never switch offline on.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflineSyncEngineTests.swift` with a mocked URLProtocol through the real
+  APIClient: partial success; 25-entry batches in order with no forbidden member; whole-batch 400; 429 for automatic and
+  manual triggers; `Retry-After` cap; no later batch after an unanswered entry; owner mismatch sends nothing;
+  exponential backoff and its 5-minute cap; 404/500/503; timeout then `replayed` with the same keys; a
+  replayed rejection keeps its code; unknown outcome and malformed code; undecodable 200; 72 h entries never sent;
+  ticket renewal only on an open gate; single flight.
+- **Residual:** a server that answers `applied` for an entry it did not apply would make the phone drop it; the server
+  is the authority and keeps the receipt.
+
+## iPhone Staff clock screen saves unanswered clock actions offline, no timer until confirmed, sign-out guard (branch feat/iphone-offline-clock-wiring, 2026-11-21; M4 Lane B iPhone 3/3, stacked on feat/iphone-offline-sync-client; no SQL, no server code)
+- **Surface:** the Staff clock flow (check-in, clock-in, clock-out) can fall back to the offline queue, the Profile
+  screen lists saved actions, and Log out is guarded. Attendance and pay; the gate is shut in every build (HARD RULE).
+- **Controls:** (1) Online first; an action is saved only when the gate is open AND the online request got no HTTP
+  answer (connection / DNS / TLS failure, connection lost, or the client's own timeout); any HTTP answer, a server or
+  proxy 408 included (now `.http(408)`, distinct from the client timeout), is shown as today and never saved. While
+  saved actions wait, a new punch sends them first; only when that gets no HTTP answer is it saved behind them (or
+  refused with the gate shut). On any answer it goes online (server decides; out of order only pays less, D3), so a
+  server fault can never lock staff out of clocking (security review MEDIUM). The sync request is bound to the queue
+  owner where the bearer token is read; a failed Keychain read is never taken for an empty queue (review LOW). (2) `Idempotency-Key` only while the
+  gate is open, shared by the online attempt and the saved copy (D17), so the server applies it at most once; with the
+  gate shut no request changes. (3) Nothing optimistic: no attendance until the server answers; a saved clock-in shows
+  fixed text, never a ticking timer (D10), with the server-anchored time. (4) `RequestOptions.headers` cannot replace
+  transport headers (Authorization, platform, background flag). (5) D18: Log out with unsent actions asks first (Send
+  now / Discard and log out / Cancel); discard is explicit and never sends; an unreadable queue is never discarded
+  ("Log out and keep them"). (7) Every sync request first checks that the signed-in user owns the queue. (6) An `/attendance/me/active` answer
+  without `offline.enabled: true` + ticket (today's server) shuts the gate and forgets the ticket.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/StaffOfflineStoreTests.swift`: gate shut = no header, nothing saved,
+  today's uncertain message; gate open = saved with the same key, never resent online, no live attendance; timeout
+  saved with the transport retry sharing the key; 409 never saved; a successful read sends and then shows the server's
+  attendance; today's `/me/active` shuts the gate; a 408 answer is never saved; held behind saved ones only when the
+  sync gets no answer (gate shut + no network: refused); any sync answer (500, 429, 400, unknown outcome, undecodable
+  200, gate open or shut) lets the punch go online; an unreadable queue survives sign-out; clock-out after a saved clock-in (still offline, and after the
+  clock-in is received); sign-out count and discard; D10 words; transport headers cannot be forged. The existing
+  StaffStoreTests (no offline wiring) keep proving today's behaviour.
+- **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
+  act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
+  offline path (it needs a canned backend that toggles connectivity and the offline flag).
