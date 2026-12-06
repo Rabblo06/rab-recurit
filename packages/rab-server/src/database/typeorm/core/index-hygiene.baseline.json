@@ -530,6 +530,10 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
+      "key": "core.staff_document(organisation_id) -> core.organisation",
+      "reason": "new in StaffDocumentSchema1786722300000 (staff documents): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
+    },
+    {
       "key": "core.staff_profile(created_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
