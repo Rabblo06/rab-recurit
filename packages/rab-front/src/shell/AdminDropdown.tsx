@@ -1,9 +1,10 @@
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import SwitchButton from '../shared/components/kokonut/SwitchButton';
+import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  IconMoon, IconSun, IconDeviceDesktop, IconUserPlus, IconUserStar, IconBuildingStore, IconMailPlus, IconSettings, IconLogout,
+  IconUserPlus, IconUserStar, IconBuildingStore, IconMailPlus, IconSettings, IconLogout,
 } from '@tabler/icons-react';
 import { cycleTheme, getTheme, type Theme } from '../shared/lib/theme';
 import { useQuery } from '@tanstack/react-query';
@@ -12,7 +13,6 @@ import Avatar from '../shared/components/Avatar';
 import { useCurrentProfile } from '../shared/hooks/useCurrentProfile';
 import { dropdown } from '../shared/motion';
 
-const THEME_ICON = { light: IconSun, dark: IconMoon, system: IconDeviceDesktop };
 const THEME_LABEL = { light: 'Light', dark: 'Dark', system: 'System' };
 
 /**
@@ -82,8 +82,6 @@ export default function AdminDropdown({ open, onClose, onLogout, triggerRef }: {
     };
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const ThemeIcon = THEME_ICON[theme];
-  const reduced = useReducedMotion();
   const run = (action: () => void) => () => { close(false); action(); };
   const openCreate = (detail: Record<string, string>) => document.dispatchEvent(new CustomEvent('open-create-user', { detail }));
 
@@ -130,9 +128,7 @@ export default function AdminDropdown({ open, onClose, onLogout, triggerRef }: {
             </button>
           )}
           {operational && <div className="dropdown-divider" />}
-          <button role="menuitem" className="dropdown-item" onClick={() => setTheme(cycleTheme())}>
-            <AnimatePresence initial={false} mode="wait"><motion.span key={theme} style={{display:"inline-flex"}} initial={reduced ? false : {opacity:0,rotate:-35,scale:.8}} animate={{opacity:1,rotate:0,scale:1}} exit={{opacity:0}} transition={{duration:reduced ? 0 : .15}}><ThemeIcon size={17} stroke={1.6} /></motion.span></AnimatePresence>Theme<span className="dropdown-hint">{THEME_LABEL[theme]}</span>
-          </button>
+          <SwitchButton role="menuitem" className="dropdown-item" label={THEME_LABEL[theme]} onSwitch={() => setTheme(cycleTheme())} />
           <button role="menuitem" className="dropdown-item" onClick={run(() => nav('/settings'))}>
             <IconSettings size={17} stroke={1.6} />Settings
           </button>

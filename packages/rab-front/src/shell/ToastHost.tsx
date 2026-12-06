@@ -19,6 +19,8 @@ const LABELS: Record<ToastVariant, string> = { success: 'Success', error: 'Error
 
 interface ToastItem {
   id: number;
+  /** Every caller can dismiss its result, including a duplicate folded into this card. */
+  aliases: number[];
   message: string;
   variant: ToastVariant;
   duration: number;
@@ -56,13 +58,14 @@ export default function ToastHost() {
         if (same)
           return prev.map((t) =>
             t === same
-              ? { ...t, generation: t.generation + 1, persistent: t.persistent || !!detail.persistent, action: detail.action ?? t.action }
+              ? { ...t, aliases: [...t.aliases, detail.id], duration: detail.duration ?? t.duration, generation: t.generation + 1, persistent: t.persistent || !!detail.persistent, action: detail.action ?? t.action }
               : t,
           );
         return [
           ...prev,
           {
             id: detail.id,
+            aliases: [detail.id],
             message: detail.message,
             variant: detail.variant,
             duration: detail.duration ?? defaultToastDuration(detail.variant, detail.message),
@@ -75,7 +78,7 @@ export default function ToastHost() {
     };
     const onDismiss = (e: Event) => {
       const id = (e as CustomEvent<{ id?: number }>).detail?.id;
-      setItems((prev) => (id === undefined ? [] : prev.filter((t) => t.id !== id)));
+      setItems((prev) => (id === undefined ? [] : prev.filter((t) => !t.aliases.includes(id))));
     };
     document.addEventListener(TOAST_EVENT, onToast);
     document.addEventListener(TOAST_DISMISS_EVENT, onDismiss);
@@ -194,7 +197,7 @@ function ToastCard({ item, onDismiss, interacting }: { item: ToastItem; onDismis
       id: String(item.id), title: LABELS[item.variant], description: content,
       duration: null, roundness: 20, fill: 'var(--bg-primary)',
       icon: <Icon size={17} aria-hidden="true" />,
-      autopilot: { expand: 0, collapse: 2147483647 },
+      autopilot: { expand: reduced ? 0 : 120, collapse: 2147483647 },
     });
   }, [item, reduced]);
   useEffect(() => () => sileo.dismiss(String(item.id)), [item.id]);

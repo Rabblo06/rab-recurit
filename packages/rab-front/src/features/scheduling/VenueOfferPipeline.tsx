@@ -20,7 +20,7 @@ import {
 import { api } from '../../shared/api';
 import Avatar from '../../shared/components/Avatar';
 import Drawer from '../../shared/components/Drawer';
-import StaffSelect from '../users/StaffSelect';
+import StaffSelect from '../../shared/components/StaffSelect';
 import ConnectedPipelineBoard from './ConnectedPipelineBoard';
 import { toast } from '../../shared/lib/toast';
 import { isPermanentRefusal, pollingOptions, REFRESH_FAILED_NOTE, refreshQuery } from '../../shared/lib/polling';

@@ -5,8 +5,8 @@ import Drawer from '../../shared/components/Drawer';
 import { toast } from '../../shared/lib/toast';
 import { buildGeofencePayload, parseCoordinatePair, validateGeofence } from './venueGeofence';
 import VenuePhotoField from './VenuePhotoField';
-import AddressInput from '../users/AddressInput';
-import StaffSelect from '../users/StaffSelect';
+import AddressInput from '../../shared/components/AddressInput';
+import StaffSelect from '../../shared/components/StaffSelect';
 import { getApiErrorMessage, normalizeApiError } from '../../shared/lib/apiError';
 import { notifyApiError } from '../../shared/lib/mutationFeedback';
 

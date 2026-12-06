@@ -201,7 +201,7 @@ export default function Login() {
   }
 
   return (
-    <AuthLayout>
+    <AuthLayout animatedPaths>
       <AnimatePresence mode="wait">
         {/* Kept from main: the provider choice first (SSO-only accounts sign in here), then the email step in the new look. */}
         {step === 'welcome' ? <motion.div className="auth-welcome" key="welcome" variants={stepVariants} initial="initial" animate="animate" exit="exit">

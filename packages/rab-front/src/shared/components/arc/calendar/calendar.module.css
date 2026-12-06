@@ -4,6 +4,8 @@
 .header { container-type: inline-size; display: grid; min-height: 34px; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; margin-bottom: 14px; }
 @container (max-width: 259px) { .heading, .navigation { grid-column: 1 / -1; } .navigation { justify-self: end; } }
 .heading { min-width: 0; margin: 0; font-family: var(--font-body); font-size: var(--text-base); font-weight: 500; line-height: var(--leading-body); letter-spacing: var(--tracking-body); }
+.headingButton { display:inline-flex; align-items:center; gap:6px; min-height:32px; max-width:100%; padding:0; border:0; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
+.headingButton > svg { flex-shrink:0; color:var(--text-secondary); }
 /* The global heading rule forces a tight line-height on h2, so the title row sets its own to center with the controls. */
 .title { display: grid; line-height: var(--leading-body); }
 /* Old and new titles share one cell while they cross, so the heading never changes height or jumps. */
@@ -24,7 +26,7 @@
 /* Months sit on one strip inside a clipped window. Every pane shares one grid cell and has six weeks, so the height never changes. */
 .monthViewport { position: relative; display: grid; overflow: hidden; contain: paint; }
 .monthBody { position: relative; grid-area: 1 / 1; min-width: 0; will-change: transform; }
-.monthBody[inert] { pointer-events: none; }
+.monthBody[aria-hidden="true"] { pointer-events: none; }
 .grid { display: grid; row-gap: 4px; }
 .placeholderDay { aspect-ratio: 1; }
 .day { position: relative; display: grid; width: 100%; aspect-ratio: 1; min-width: 0; place-items: center; border: 0; border-radius: 50%; padding: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); font-weight: 400; line-height: 1; font-variant-numeric: tabular-nums; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard) var(--number-delay, 0ms); }

@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { IconArrowUpRight, IconSparkles } from '@tabler/icons-react';
-import { useAiChat } from '../ai/AiChatProvider';
-import { useAiAvailability } from '../ai/useAiAvailability';
-import { aiApi, aiKeys } from '../ai/aiApi';
-import { aiBlockedMessage } from '../ai/AiStates';
+import { useAiChat } from './AiChatProvider';
+import { useAiAvailability } from './useAiAvailability';
+import { aiApi, aiKeys } from './aiApi';
+import { aiBlockedMessage } from './AiStates';
 
 const prompts = [
   ['list_unfilled_shifts', 'Which shifts still need staff?'],

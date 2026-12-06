@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AuthMark } from '../auth/AuthLayout';
+import { AuthMark } from '../../shared/components/AuthMark';
 import { motion } from 'framer-motion';
 import { SETUP_STAGES, type SetupStageKey, type SetupStageState } from './setupStages';
 

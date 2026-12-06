@@ -129,7 +129,7 @@ export default function UsersBulkActions({ kind, selected, setSelected, permissi
     }
     setOutcomes(results);
     setRunning(false);
-    
+
     const next = new Map(selected);
     for (const r of results) if (r.ok) next.delete(r.id);
     setSelected(next);

@@ -1,7 +1,7 @@
-import { SearchField } from '../../shared/components/arc/search-field/search-field';
+import { SearchField } from './arc/search-field/search-field';
 import { useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import { IconChevronDown, IconSearch } from '@tabler/icons-react';
-import Popover from '../../shared/components/Popover';
+import Popover from './Popover';
 import './staff-select.css';
 type Option = { value: string; label: string; icon?: ReactNode };
 export default function StaffSelect({ id, value, onChange, options, placeholder, label, compact = false, disabled = false, defaultOpen = false, searchable = true, emptyMessage = 'No matches found.' }: {

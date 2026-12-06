@@ -6,12 +6,10 @@ import { upcomingShifts, awaitingOffers, when, londonDate } from './upNextModel'
 import { api } from '../../shared/api';
 jest.mock('../../shared/api', () => ({ api: { get: jest.fn() } }));
 let mockScope = 'account-a:workspace-a';
-jest.mock('../ai/AiChatProvider', () => ({ useAiChat: () => ({ scope: mockScope }) }));
-jest.mock('./UpNextComposer', () => () => <div>Existing assistant entry</div>);
-jest.mock('../scheduling/ShiftTimelinePanel', () => ({
-  __esModule: true,
-  default: ({ shiftId }: { shiftId: string | null }) => (shiftId ? <div>Timeline {shiftId}</div> : null),
-}));
+// The shell injects these (shell/UpNextRoute.tsx); stand-ins keep this spec about Up next itself.
+const ShiftTimeline = ({ shiftId }: { shiftId: string | null }) => (shiftId ? <div>Timeline {shiftId}</div> : null);
+const isPayrollApprovable = (row: { stage: string; payrollRecordId: string | null; ownHours: boolean }) =>
+  row.stage === 'ready' && !!row.payrollRecordId && !row.ownHours;
 const now = new Date('2026-11-08T12:00:00Z');
 const shift = (id: string, status: string, startsAt: string, endsAt: string) => ({
   id,
@@ -59,7 +57,12 @@ const client = () => new QueryClient({ defaultOptions: { queries: { retry: false
 const view = (q: QueryClient) => (
   <QueryClientProvider client={q}>
     <MemoryRouter>
-      <UpNext />
+      <UpNext
+        scope={mockScope}
+        composer={<div>Existing assistant entry</div>}
+        ShiftTimeline={ShiftTimeline}
+        isPayrollApprovable={isPayrollApprovable}
+      />
     </MemoryRouter>
   </QueryClientProvider>
 );

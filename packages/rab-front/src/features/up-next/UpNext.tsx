@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useOutletContext } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   IconArrowUpRight,
   IconCalendarEvent,
@@ -13,10 +13,6 @@ import { api } from '../../shared/api';
 import PageHeader from '../../shared/components/PageHeader';
 import { ListSkeleton } from '../../shared/components/LoadingState';
 import { ListError, useRetryUnlessPermanent } from '../../shared/table-toolbar/ListPresentation';
-import { useAiChat } from '../ai/AiChatProvider';
-import ShiftTimelinePanel from '../scheduling/ShiftTimelinePanel';
-import { isApprovable, type PayrollPeriod } from '../payroll/payrollModel';
-import UpNextComposer from './UpNextComposer';
 import {
   upcomingShifts,
   awaitingOffers,
@@ -30,6 +26,8 @@ import {
   type Offer,
   type Request,
   type Page,
+  type PayrollReviewPeriod,
+  type PayrollReviewRow,
 } from './upNextModel';
 import './up-next.css';
 export { upcomingShifts } from './upNextModel';
@@ -124,11 +122,23 @@ function Row({
     </li>
   );
 }
-export default function UpNext() {
-  const { scope } = useAiChat();
-  return <UpNextContent key={scope} scope={scope} />;
+/**
+ * What Up next borrows from other features. The shell composes it (shell/UpNextRoute.tsx), so this feature never imports
+ * another feature directly: the AI composer, the scheduling timeline panel and the payroll approvability rule come in here.
+ */
+export interface UpNextProps {
+  /** The signed-in account and workspace; every query key carries it, so a switch never shows the previous scope's data. */
+  scope: string;
+  /** The assistant entry rendered under the queues. */
+  composer: ReactNode;
+  ShiftTimeline: ComponentType<{ shiftId: string | null; title?: string; onClose: () => void }>;
+  /** The payroll feature's own rule for a row this manager may approve. */
+  isPayrollApprovable: (row: PayrollReviewRow) => boolean;
 }
-function UpNextContent({ scope }: { scope: string }) {
+export default function UpNext(props: UpNextProps) {
+  return <UpNextContent key={props.scope} {...props} />;
+}
+function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: UpNextProps) {
   const [now, setNow] = useState(() => new Date());
   const [timeline, setTimeline] = useState<Shift | null>(null);
   useEffect(() => {
@@ -136,7 +146,6 @@ function UpNextContent({ scope }: { scope: string }) {
     return () => window.clearInterval(timer);
   }, []);
   const retry = useRetryUnlessPermanent();
-  const shell = useOutletContext<{ openSearch?: () => void } | undefined>();
   const day = londonDate(now),
     month = day.slice(0, 7);
   const caps = useQuery({
@@ -216,7 +225,7 @@ function UpNextContent({ scope }: { scope: string }) {
     enabled: reviewPayroll,
     retry,
     refetchInterval: 60000,
-    queryFn: async () => (await api.get<PayrollPeriod>('/payroll/period', { params: { month } })).data,
+    queryFn: async () => (await api.get<PayrollReviewPeriod>('/payroll/period', { params: { month } })).data,
   });
   const upcoming = upcomingShifts(shifts.data ?? [], now),
     accepted = awaitingOffers(offers.data ?? [], now);
@@ -225,7 +234,7 @@ function UpNextContent({ scope }: { scope: string }) {
   const pending = (requests.data ?? []).filter((r) => r.status === 'pending_manager_approval').sort((a,b) => Date.parse(a.startsAt)-Date.parse(b.startsAt));
   const reviews = (payroll.data?.rows ?? []).filter(
     (r) =>
-      (can('payroll.approve') && isApprovable(r)) ||
+      (can('payroll.approve') && isPayrollApprovable(r)) ||
       (can('attendance.view') && ['under_review', 'disputed'].includes(r.attendanceStatus)),
   );
   const venue = (s: Shift) =>
@@ -406,9 +415,9 @@ function UpNextContent({ scope }: { scope: string }) {
             )}
           </>
         )}
-        <UpNextComposer onSearch={shell?.openSearch} />
+        {composer}
       </main>
-      <ShiftTimelinePanel
+      <ShiftTimeline
         shiftId={timeline?.id ?? null}
         title={timeline ? venue(timeline) : undefined}
         onClose={() => setTimeline(null)}

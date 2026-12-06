@@ -13,7 +13,7 @@ import Login from './features/auth/Login';
 import Layout from './shell/Layout';
 import ToastHost from './shell/ToastHost';
 import Dashboard from './features/dashboard/Dashboard';
-import UpNext from './features/up-next/UpNext';
+import UpNextRoute from './shell/UpNextRoute';
 import PlatformAdminRoute from './features/settings/PlatformAdminRoute';
 import CeoRoute from './features/settings/CeoRoute';
 import AppErrorBoundary from './shared/components/AppErrorBoundary';
@@ -413,7 +413,7 @@ export default function App() {
           <Route path="/onboarding/welcome" element={<RequireAuth><WorkspacePreparationScreen welcomeOnly /></RequireAuth>} />
           <Route path="/" element={<RequireAuth><OnboardingGate><Layout /></OnboardingGate></RequireAuth>}>
             <Route index element={<Dashboard />} />
-            <Route path="up-next" element={<UpNext />} />
+            <Route path="up-next" element={<UpNextRoute />} />
             <Route path="chat" element={<AiChatPage />} />
             <Route path="users" element={<Users />} />
             <Route path="users/:id" element={<UserProfile />} />

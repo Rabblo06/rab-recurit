@@ -1,4 +1,4 @@
-import StaffSelect from '../../users/StaffSelect';
+import StaffSelect from '../../../shared/components/StaffSelect';
 import { useState, type ReactNode } from 'react';
 import InitialManagerPage from '../workspace/InitialManagerPage';
 import CeoInvitationPanel from './CeoInvitationPanel';

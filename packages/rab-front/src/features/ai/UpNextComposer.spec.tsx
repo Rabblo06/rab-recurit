@@ -1,10 +1,10 @@
 import { render, screen, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
-import { AiChatProvider, useAiChat } from '../ai/AiChatProvider';
+import { AiChatProvider, useAiChat } from './AiChatProvider';
 import UpNextComposer from './UpNextComposer';
-jest.mock('../ai/useAiAvailability', () => ({ useAiAvailability: () => mockAvailability }));
-jest.mock('../ai/aiApi', () => ({
+jest.mock('./useAiAvailability', () => ({ useAiAvailability: () => mockAvailability }));
+jest.mock('./aiApi', () => ({
   aiKeys: { capabilities: (scope: string) => ['ai', scope, 'capabilities'] },
   aiApi: { capabilities: async () => ({ tools: [{ name: 'find_shifts' }] }) },
 }));

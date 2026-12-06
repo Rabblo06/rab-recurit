@@ -1,5 +1,5 @@
 import { motion as arcMotion } from 'framer-motion';
-import StaffSelect from '../../users/StaffSelect';
+import StaffSelect from '../../../shared/components/StaffSelect';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconRefresh, IconTrash, IconMail, IconUser, IconSend } from '@tabler/icons-react';

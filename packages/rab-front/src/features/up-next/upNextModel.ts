@@ -74,3 +74,18 @@ export function isUrgent(deadline: string | undefined, now: Date) {
 }
 export const statusLabel = (status: string) =>
   status.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase());
+/**
+ * The fields Up next reads from a `GET /payroll/period` row. The payroll feature owns the full contract; the shell passes
+ * its `isApprovable` in, and TypeScript checks there that this subset still matches it.
+ */
+export type PayrollReviewRow = {
+  attendanceId: string;
+  payrollRecordId: string | null;
+  stage: 'in_progress' | 'ready' | 'completed' | 'rejected';
+  attendanceStatus: string;
+  staffName: string;
+  venueName: string;
+  startsAt: string;
+  ownHours: boolean;
+};
+export type PayrollReviewPeriod = { rows: PayrollReviewRow[] };

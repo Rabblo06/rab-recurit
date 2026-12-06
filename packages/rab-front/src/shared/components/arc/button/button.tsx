@@ -46,6 +46,14 @@ function labelKey(node: ReactNode): string {
   return `<${typeof type === "string" ? type : type?.displayName ?? type?.name ?? ""}>${labelKey((node.props as { children?: ReactNode }).children)}`;
 }
 
+/** Whether the label carries any visible text; an icon-only label animates as an icon. Reads the nodes, never markup. */
+function hasLabelText(node: ReactNode): boolean {
+  if (typeof node === "string") return /\S/.test(node);
+  if (typeof node === "number" || typeof node === "bigint") return true;
+  if (Array.isArray(node)) return node.some(hasLabelText);
+  return isValidElement(node) && hasLabelText((node.props as { children?: ReactNode }).children);
+}
+
 /** Springs the slot to the natural width of the incoming label when it changes, so a new label never snaps the button's size.
  *  The outgoing label is popped out of flow at once, so it never holds the old width. Other resizes (a late web font, a parent reflow) jump straight to the new width, so nothing wobbles on first paint. */
 function useMorphWidth(content: RefObject<HTMLElement | null>, key: string, reduced: boolean) {
@@ -112,7 +120,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       {...props}
       // Loading keeps the button focusable (a disabled button would drop keyboard focus mid-action) and swallows presses instead.
       aria-disabled={loading || props["aria-disabled"] || undefined}
-      onClick={loading ? event => event.preventDefault() : onClick}
+      onClick={inert ? event => { event.preventDefault(); event.stopPropagation(); } : onClick}
     >
       <AnimatePresence initial={false}>
         {loading ? <motion.span key="loader" className={styles.loader} aria-hidden="true" initial={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: .7 }} animate={{ opacity: 1, scale: 1 }} exit={reduceMotion ? fadeOut : { ...iconOut, scale: .8 }} transition={reduceMotion ? { duration: motionTokens.duration.instant } : iconEnter}><span className={styles.spinner} /></motion.span> : null}
@@ -120,7 +128,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       <motion.span className={[styles.labelSlot, loading ? styles.loadingLabel : ""].filter(Boolean).join(" ")} style={{ width }}>
         <span ref={contentRef} className={styles.labelContent}>
           <AnimatePresence mode="popLayout" initial={false}>
-            <LabelPhase key={key} icon={!/\S/.test(key.replace(/<[^>]*>/g, ""))} reduced={reduceMotion}>{children}</LabelPhase>
+            <LabelPhase key={key} icon={!hasLabelText(children)} reduced={reduceMotion}>{children}</LabelPhase>
           </AnimatePresence>
         </span>
       </motion.span>

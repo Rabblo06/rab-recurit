@@ -1,6 +1,6 @@
 import { useId, useState, type Ref } from 'react';
 import { IconListDetails } from '@tabler/icons-react';
-import './name-input.css';
+import '../../shared/components/name-input.css';
 
 type Name = { firstName: string; lastName: string };
 type Props = Name & { onChange: (name: Name) => void; fieldRef?: Ref<HTMLDivElement>; label?: string; partsRequired?: boolean; required?: boolean; defaultExpanded?: boolean };

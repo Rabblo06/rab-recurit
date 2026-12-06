@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import Avatar from '../../shared/components/Avatar';
 import { toast } from '../../shared/lib/toast';
 import { IconUpload, IconTrash, IconUser } from '@tabler/icons-react';
+import { localPreviewUrl } from '../../shared/lib/localPreviewUrl';
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp'];
@@ -35,7 +36,7 @@ export default function AvatarPicker({ label, title = 'Picture', onChange }: { l
       return;
     }
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    const url = URL.createObjectURL(file);
+    const url = localPreviewUrl(file);
     setPreviewUrl(url);
     onChange(file);
   }

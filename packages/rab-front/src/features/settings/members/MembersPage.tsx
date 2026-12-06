@@ -12,7 +12,7 @@ import MembersBreadcrumb from './MembersBreadcrumb';
 import TeamMembersPanel from './TeamMembersPanel';
 import OrganisationsPanel from './OrganisationsPanel';
 import { useLeadershipCapabilities } from './leadershipCapabilities';
-import StaffSelect from '../../users/StaffSelect';
+import StaffSelect from '../../../shared/components/StaffSelect';
 import './invite-members.css';
 
 interface Me { id: string; roles: string[]; isPlatformAdmin: boolean; workspaceId?: string }

@@ -215,6 +215,26 @@ describe('stacking and de-duplication', () => {
     });
     expect(screen.getAllByRole('status')).toHaveLength(2);
   });
+
+  it('the id returned for a duplicate still dismisses the shared notification', async () => {
+    render(<ToastHost />);
+    let duplicate = 0;
+    act(() => { toast.info('Saved.'); duplicate = toast.info('Saved.'); });
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    act(() => toast.dismiss(duplicate));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  });
+
+  it('a refreshed duplicate uses the latest explicit reading duration', async () => {
+    render(<ToastHost />);
+    act(() => void toast.info('Saved.', { duration: 2000 }));
+    advance(1000);
+    act(() => void toast.info('Saved.', { duration: 7000 }));
+    advance(6000);
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    advance(1100);
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  });
 });
 
 describe('layout and motion', () => {

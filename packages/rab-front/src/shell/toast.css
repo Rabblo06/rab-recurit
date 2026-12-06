@@ -1,6 +1,6 @@
 /* Sileo owns the surface; the existing toast controller owns timing and actions. */
 .toast-host { position: relative; z-index: 2000; }
-.toast-host [data-sileo-viewport] { z-index: 2000; --sileo-width: min(350px, calc(100vw - 32px)); }
+.toast-host [data-sileo-viewport] { z-index: 2000; padding: 0; max-width: calc(100vw - 32px); --sileo-width: min(350px, calc(100vw - 32px)); }
 .toast-host [data-sileo-toast] { cursor: default; outline: none; }
 .toast-host [data-sileo-svg] { filter: drop-shadow(0 8px 16px rgb(20 24 32 / 12%)); }
 .toast-host [data-sileo-title] { font-family: inherit; font-size: 13px; font-weight: 650; color: var(--font-primary); }
@@ -8,7 +8,7 @@
 .toast { position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 2px 0 10px; color: var(--font-primary); font-size: 13px; line-height: 1.55; text-align: left; }
 .toast-icon { display: none; }
 .toast-message { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-line; }
-.toast-progress { position: absolute; bottom: 0; left: 0; height: 2px; width: 100%; background: var(--toast-ink); opacity: .25; border-radius: 99px; animation: toast-drain linear forwards; pointer-events: none; }
+.toast-progress { position: absolute; bottom: 0; left: 0; height: 2px; width: 100%; background: var(--toast-ink); opacity: .25; border-radius: 99px; transform-origin: left; animation: toast-drain linear forwards; pointer-events: none; }
 .toast.is-paused .toast-progress { animation-play-state: paused; }
 .toast.is-persistent .toast-progress { display: none; }
 .toast-sr-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -20,7 +20,7 @@
 .toast-success { --toast-ink: var(--feedback-success); }
 .toast-warning { --toast-ink: var(--feedback-warning); }
 .toast-info { --toast-ink: var(--feedback-info); }
-@keyframes toast-drain { from { width: 100%; } to { width: 0%; } }
+@keyframes toast-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @keyframes toast-hold { from { opacity: .25; } to { opacity: .25; } }
 .toast-progress.toast-progress-static { animation-name: toast-hold; }
 @media (prefers-reduced-motion: reduce) { .toast-progress { animation-name: toast-hold; } }

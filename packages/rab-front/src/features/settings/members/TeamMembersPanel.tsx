@@ -5,7 +5,7 @@ import { IconChevronRight, IconUser, IconShield, IconUpload, IconTrash } from '@
 import MemberPermissionSummary from './MemberPermissionSummary';
 import Avatar from '../../../shared/components/Avatar';
 import MembersBreadcrumb from './MembersBreadcrumb';
-import StaffSelect from '../../users/StaffSelect';
+import StaffSelect from '../../../shared/components/StaffSelect';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { api } from '../../../shared/api';
 import { getApiErrorMessage } from '../../../shared/lib/apiError';

@@ -377,15 +377,15 @@ function LayoutContent() {
       </aside></NavigationIndicatorScope>
 
       <div className="main-content">
-        <div className="topbar">
+        <div className={`topbar${mode === 'settings' && !location.pathname.includes('/members') ? ' settings-topbar' : ''}`}>
           {/\/settings\/workspace\/members(?:\/|$)/.test(location.pathname)
             ? <div className="topbar-breadcrumb role-breadcrumb-slot" data-role-breadcrumb-slot />
-            : <div className="topbar-breadcrumb">{mode === 'ai' ? <strong>AI assistant</strong> : <><PageIcon size={18} stroke={1.6}/><span>Workspace</span><span>/</span><strong>{activePage?.label || 'Workspace'}</strong><span ref={setBreadcrumbSuffixSlot} className="topbar-breadcrumb-suffix" data-breadcrumb-suffix-slot /></>}</div>}
+            : mode === 'settings' ? null : <div className="topbar-breadcrumb">{mode === 'ai' ? <strong>AI assistant</strong> : <><PageIcon size={18} stroke={1.6}/><span>Workspace</span><span>/</span><strong>{activePage?.label || 'Workspace'}</strong><span ref={setBreadcrumbSuffixSlot} className="topbar-breadcrumb-suffix" data-breadcrumb-suffix-slot /></>}</div>}
           {/* Page tabs / title (PageHeader). The breadcrumb before it only shows when a page has none (CSS :has). */}
           <div ref={setTabsSlot} className="topbar-tabs" data-page-tabs-slot />
           {/* Page-owned slots (filled by a page through a portal, e.g. the Venue Offers pipeline); empty everywhere else. */}
           <div ref={setTitleSlot} className="topbar-center" data-page-title-slot />
-          <div className="topbar-spacer"/>
+          {!(mode === 'settings' && !location.pathname.includes('/members')) && <div className="topbar-spacer"/>}
           <div className="topbar-actions">
             <div ref={setActionsSlot} className="topbar-page-actions" data-page-actions-slot />
             {mode === 'ai' ? aiEligible && <>

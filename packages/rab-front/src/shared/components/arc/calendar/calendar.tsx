@@ -3,8 +3,8 @@
 
 import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
-import { animate, AnimatePresence, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from "motion/react";
+import { ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
+import { animate, AnimatePresence, motion, useMotionValue, useMotionValueEvent, useTransform } from "motion/react";
 import type { AnimationPlaybackControls, MotionValue, Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
 import { useToday } from "../lib/use-today";
@@ -24,6 +24,8 @@ export interface CalendarProps {
   className?: string;
   /** Adds a Today button that slides back to the current month and selects today when it is available. */
   showToday?: boolean;
+  /** Lets a date-input host open its inline month/year chooser from this caption. */
+  onHeadingClick?: () => void;
 }
 
 const startOfDay = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -43,9 +45,16 @@ const makeWeeks = (month: Date) => {
   return Array.from({ length: 6 }, (_, week) => Array.from({ length: 7 }, (_, day) => addDays(start, week * 7 + day)));
 };
 
-const subscribeNothing = () => () => {};
-const clientSnapshot = () => true;
+const reducedMotionQuery = "(prefers-reduced-motion: reduce)";
+const subscribeReducedMotion = (listener: () => void) => {
+  const query = window.matchMedia(reducedMotionQuery);
+  query.addEventListener("change", listener);
+  return () => query.removeEventListener("change", listener);
+};
+const reducedMotionSnapshot = () => window.matchMedia(reducedMotionQuery).matches;
 const serverSnapshot = () => false;
+/** Shared by the calendar and its inline chooser, including live OS changes. */
+export const useCalendarReducedMotion = () => useSyncExternalStore(subscribeReducedMotion, reducedMotionSnapshot, serverSnapshot);
 /** The viewer's local date (lib/use-today.ts, shared with date-range-picker). Re-exported so existing imports from calendar keep working. */
 export { useToday } from "../lib/use-today";
 
@@ -114,12 +123,11 @@ export function Calendar({
   locale = "en-US",
   className,
   showToday = false,
+  onHeadingClick,
 }: CalendarProps) {
   const titleId = useId();
   const today = useToday();
-  // Motion preference only counts after hydration, so server and client markup agree.
-  const hydrated = useSyncExternalStore(subscribeNothing, clientSnapshot, serverSnapshot);
-  const reducedMotion = (useReducedMotion() ?? false) && hydrated;
+  const reducedMotion = useCalendarReducedMotion();
   const [internalMonth, setInternalMonth] = useState(() => (value ? monthStart(value) : undefined));
   const [focusedDate, setFocusedDate] = useState(value);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -286,15 +294,20 @@ export function Calendar({
     </div>
   </>;
 
-  return <section className={cx(styles.calendar, className)} aria-labelledby={titleId}>
+  const animatedTitle = <span className={styles.title} aria-hidden="true">
+    <AnimatePresence initial={false} custom={direction}>
+      {month && <motion.span key={monthKey} className={styles.titleRow} custom={direction} variants={reducedMotion || !direction ? titleFade : titleSlide} initial="enter" animate="center" exit="exit">{monthLabel}</motion.span>}
+    </AnimatePresence>
+  </span>;
+
+  return <section className={cx(styles.calendar, className)} aria-labelledby={titleId} data-reduced-motion={reducedMotion || undefined}>
       <div className={styles.header}>
         <h2 id={titleId} className={styles.heading}>
           <span className={styles.srOnly}>{monthLabel}</span>
-          <span className={styles.title} aria-hidden="true">
-            <AnimatePresence initial={false} custom={direction}>
-              {month && <motion.span key={monthKey} className={styles.titleRow} custom={direction} variants={reducedMotion || !direction ? titleFade : titleSlide} initial="enter" animate="center" exit="exit">{monthLabel}</motion.span>}
-            </AnimatePresence>
-          </span>
+          {onHeadingClick ? <button type="button" className={styles.headingButton} data-calendar-heading
+            aria-label={`Choose month and year, ${monthLabel}`} onClick={onHeadingClick}>
+            {animatedTitle}<ChevronDown size={13} strokeWidth={1.75} aria-hidden="true" />
+          </button> : animatedTitle}
         </h2>
         <span className={styles.srOnly} aria-live="polite">{direction ? monthLabel : ""}</span>
         <div className={styles.navigation}>

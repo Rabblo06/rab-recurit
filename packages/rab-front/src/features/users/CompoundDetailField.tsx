@@ -2,7 +2,7 @@ import { useRef, useState, useEffect } from 'react';
 import { IconMapPin, IconUser } from '@tabler/icons-react';
 import Popover from '../../shared/components/Popover';
 import NameInput from './NameInput';
-import AddressInput from './AddressInput';
+import AddressInput from '../../shared/components/AddressInput';
 
 type Props = { kind: 'name' | 'address'; record: { firstName?: string; lastName?: string; address?: string; city?: string; postcode?: string }; onSave: (patch: Record<string, unknown>) => Promise<unknown> };
 export default function CompoundDetailField({ kind, record, onSave }: Props) {

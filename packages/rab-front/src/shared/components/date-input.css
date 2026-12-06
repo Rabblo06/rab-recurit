@@ -59,10 +59,29 @@
   box-shadow: 0 16px 48px rgb(20 24 32 / 12%), 0 2px 6px rgb(20 24 32 / 4%);
 }
 .arc-date-popover button:focus-visible { outline: 2px solid var(--font-primary); outline-offset: 2px; }
-.arc-date-popover [aria-hidden="true"] { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .arc-date-popover * { transition: none !important; } }
 
 .date-input-popover.arc-date-popover { border-radius: 12px; }
-.arc-date-popover .date-input-popover-header { display:flex; gap:8px; margin-bottom:12px; }
-.arc-date-popover select { min-width:0; color:var(--font-primary); background:var(--bg-secondary); border:1px solid var(--border-light); border-radius:6px; padding:4px 6px; }
-.arc-date-popover .date-picker-clear { margin-top:12px; border:0; background:transparent; color:var(--font-secondary); cursor:pointer; }
+.date-picker-footer { display:flex; align-items:center; justify-content:space-between; margin-top:12px; border-top:1px solid var(--border-light); padding-top:4px; }
+.arc-date-popover .date-picker-clear, .date-picker-today { width:auto; min-height:32px; padding:4px 10px; border:0; border-radius:8px; background:transparent; color:var(--font-secondary); font:inherit; font-size:12px; cursor:pointer; }
+.date-picker-today:disabled { opacity:.4; cursor:default; }
+.date-period-chooser { min-width:0; color:var(--font-primary); }
+.date-period-header { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:34px; margin-bottom:14px; }
+.date-period-heading { display:inline-flex; align-items:center; gap:6px; min-height:32px; min-width:0; padding:0; border:0; background:transparent; color:var(--font-primary); font:inherit; font-size:14px; font-weight:500; cursor:pointer; font-variant-numeric:tabular-nums; }
+.date-period-heading svg { color:var(--font-secondary); flex-shrink:0; }
+.date-period-navigation { display:flex; gap:2px; margin-right:-6px; }
+.date-period-navigation button { display:grid; place-items:center; width:32px; height:32px; padding:0; border:0; border-radius:50%; color:var(--font-secondary); background:transparent; cursor:pointer; }
+.date-period-navigation button:disabled { opacity:.35; cursor:default; }
+.date-period-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.date-period-grid button { min-width:0; min-height:48px; padding:10px 4px; border:0; border-radius:10px; color:var(--font-primary); background:var(--bg-secondary); font:inherit; font-size:13px; font-weight:500; cursor:pointer; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.date-period-grid button[aria-pressed="true"] { color:var(--bg-primary); background:var(--font-primary); }
+.date-period-grid button:disabled { color:var(--font-tertiary); opacity:.4; cursor:default; }
+.date-period-back { display:block; margin:10px auto 0; min-height:32px; border:0; background:transparent; color:var(--font-secondary); font:inherit; font-size:12px; cursor:pointer; }
+@media (hover:hover) and (pointer:fine) {
+  .date-period-navigation button:hover:not(:disabled), .date-period-grid button:hover:not(:disabled):not([aria-pressed="true"]) { background:var(--bg-hover, var(--border-light)); }
+  .date-period-back:hover { color:var(--font-primary); }
+}
+@media (pointer:coarse) {
+  .date-period-navigation button, .date-period-heading, .date-period-back, .arc-date-popover .date-picker-clear, .date-picker-today { min-height:44px; }
+  .date-period-navigation button { width:44px; }
+}
