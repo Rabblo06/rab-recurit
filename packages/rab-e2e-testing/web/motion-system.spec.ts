@@ -190,9 +190,9 @@ test('drawer: opens ~300ms, switching staff keeps it open and cross-fades the co
   expect(tab.distinct).toBeGreaterThan(4);
   expect(tab.duration).toBeLessThan(600);
 
-  // "+2 More" menu: fades in from its trigger.
+  // "+3 More" menu (staff: Notes, Staff reviews, Documents): fades in from its trigger.
   await freezeTime(page);
-  await page.getByRole('button', { name: /2 More/ }).click();
+  await page.getByRole('button', { name: /3 More/ }).click();
   await startSampling(page, '.detail-tab-more-menu', 'Number(getComputedStyle(el).opacity)', 400);
   await advance(page, 450);
   const menu = (await readSamples(page)).filter((x) => x[1] != null) as Array<[number, number]>;
@@ -284,7 +284,7 @@ test.describe('reduced motion', () => {
     expect(new Set(widths.map(Math.round)).size).toBeLessThanOrEqual(2); // appears at full width, no slide
     await page.getByRole('tab', { name: /Timeline/ }).click();
     await expect(page.getByRole('tab', { name: /Timeline/ })).toHaveAttribute('aria-selected', 'true');
-    await page.getByRole('button', { name: /2 More/ }).click();
+    await page.getByRole('button', { name: /3 More/ }).click();
     await page.getByRole('menuitem', { name: /Staff reviews/ }).click();
     await expect(page.getByRole('tab', { name: /Staff reviews/ })).toHaveAttribute('aria-selected', 'true');
     // The tab's content really rendered (its loaded empty state), not just the tab button.
