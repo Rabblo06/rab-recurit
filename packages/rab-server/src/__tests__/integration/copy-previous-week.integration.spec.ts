@@ -65,9 +65,10 @@ describeIfDb('Copy previous week (integration)', () => {
     }
   }
 
-  // Each test uses its own target week (weeks ahead, so every copied shift is in the future and weeks never overlap).
+  // Each test uses its own target week (weeks ahead, so every copied shift is in the future). Weeks step by two: a test's
+  // target week is never the next test's source week, so one test's copies are never another test's sources.
   let weekOffset = 3;
-  const nextWeek = () => addDays(localDate(new Date(), 'Europe/London'), 7 * weekOffset++);
+  const nextWeek = () => addDays(localDate(new Date(), 'Europe/London'), 7 * (weekOffset += 2));
   /** A shift on day `day` (0–6) of the week BEFORE `weekStart`, 10:00–16:00 UTC (inside the London-local day). */
   const sourceWindow = (weekStart: string, day: number) => {
     const date = addDays(weekStart, day - 7);
