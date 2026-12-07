@@ -131,6 +131,7 @@ export function staffTimeOffConfirmedClashSql(tables: {
   shift: string;
 }): string {
   const time = assignmentTimeSql('sa', 's');
+  // sql-injection-reviewed: table names come from businessTables (the bound workspace schema), the time fragments from assignmentTimeSql with literal aliases; every value is a bound $n parameter.
   return `
 SELECT o.timezone IS NOT NULL AS zone_visible,
        coalesce((SELECT pg_catalog.array_agg(sa.id::text ORDER BY sa.id)
