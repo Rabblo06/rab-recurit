@@ -10,6 +10,7 @@ import {
   ATTENDANCE_GUARD_MESSAGE_PREFIX,
   ATTENDANCE_STAFF_CLOCK_IN_COLUMNS,
   ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES,
+  ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES,
   ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS,
   ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION_SQL,
   ATTENDANCE_STAFF_PUNCH_TOLERANCE_SECONDS,
@@ -69,6 +70,14 @@ describe('ATT-GUARD: core.attendance_staff_punch_guard()', () => {
     expect(sql).toContain('COALESCE(sa.break_minutes, s.break_minutes)');
     expect(sql).toContain(`GREATEST(0, pg_catalog.round(EXTRACT(EPOCH FROM (pg_catalog.date_trunc('milliseconds', NEW.clock_out_at)`);
     expect(sql).toContain('COALESCE(OLD.break_minutes, v_break))');
+    // The clock-out closes at the booking's effective end (assignment period, else the shift) + QR_POST_SHIFT_GRACE_MINUTES'
+    // default (#368 round 2), and turns location_verified on only at a venue that enforces its geofence, as the clock-in.
+    expect(ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES).toBe(120);
+    expect(sql).toContain('COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence FROM %I.shift_assignment sa');
+    expect(sql).toContain('INTO v_break, v_end, v_geofence USING OLD.shift_assignment_id;');
+    expect(sql).toContain('AND NEW.clock_out_at <= v_end + pg_catalog.make_interval(mins => 120)');
+    expect(sql).toContain('(NEW.clock_out_lat IS NOT NULL AND NEW.clock_out_lng IS NOT NULL AND v_geofence)');
+    expect(sql).toContain('(NEW.clock_in_lat IS NOT NULL AND NEW.clock_in_lng IS NOT NULL AND v_geofence)');
     // Not the subject: positively the Worker with no user, a non-venue manager of this workspace, or a Venue Manager of the shift.
     expect(sql).toContain(`IF pg_catalog.current_setting('rab.actor_type', true) = 'worker' AND core.current_uid() IS NULL THEN`);
     expect(sql).toContain(`AND mp.workspace_id = core.current_workspace() AND mp.type <> 'venue')`);

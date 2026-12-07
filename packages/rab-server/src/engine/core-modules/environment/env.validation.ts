@@ -14,7 +14,7 @@ import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-d
 import { rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
-import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
+import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -87,6 +87,14 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
   if (validated.CLOCK_IN_EARLY_MINUTES > ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES) {
     throw new Error(
       `Invalid environment configuration:\nCLOCK_IN_EARLY_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES} (the database's staff clock-in guard opens clock-in no earlier than that; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
+    );
+  }
+  // ATT-GUARD (#368 round-2 review, FLAGGED for the owner): the same guard refuses a staff member's own clock-out later than
+  // their booking's effective end plus ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES. A larger grace here would let the API admit
+  // clock-outs the database then refuses, so it refuses to boot instead (fail closed). Refused in every environment.
+  if (validated.QR_POST_SHIFT_GRACE_MINUTES > ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES) {
+    throw new Error(
+      `Invalid environment configuration:\nQR_POST_SHIFT_GRACE_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES} (the database's staff clock-out guard closes a staff member's own clock-out no later than that after their end; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
     );
   }
 

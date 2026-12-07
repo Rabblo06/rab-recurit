@@ -10769,7 +10769,10 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
     the shift) minus 15 minutes (the `assertClockWindow` early bound), and an allow-list: only the sixteen columns the
     clock-in writes may be non-NULL. UPDATE = their live clock-out of an OPEN row (`clocked_in` / `on_break` ->
     `clocked_out`, method `manual` / `auto_geofence`), with only the ten columns that UPDATE writes allowed to change (a later
-    column is frozen for staff by default) and `worked_minutes` no more than `computeWorkedMinutes` gives: gross minutes
+    column is frozen for staff by default), `clock_out_at` no later than the booking's effective end (assignment period,
+    else the shift) plus 120 minutes (the `assertClockWindow` closing, #368 round 2; past it the clock-out is the manager's
+    recovery), `location_verified` turned on only with clock-out coordinates at a venue with `enforce_geofence` (as the
+    clock-in), and `worked_minutes` no more than `computeWorkedMinutes` gives: gross minutes
     rounded (millisecond precision, as the JS Date) minus the effective scheduled unpaid break (`attendance.break_minutes`,
     else the assignment's, else the shift's), never below zero. DELETE is always refused for them. The stamps
     (`clock_in_at` and `created_at` on INSERT, `clock_out_at` on UPDATE) must be within ±120 s of
@@ -10803,11 +10806,22 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   the database (they can still punch in and out), and the service now says so with a 409. This mirrors the owner's
   segregation rule on payroll (`payroll_record_update`). Reversal: add a manager exemption to the subject test. (2)
   `CLOCK_IN_EARLY_MINUTES` is now capped at 15 at boot (env.validation refuses a larger value), because the guard's early
-  bound is a SQL constant; raising it means a new guard migration and the cap together. (3) Review item 5 asked for
+  bound is a SQL constant; raising it means a new guard migration and the cap together. `QR_POST_SHIFT_GRACE_MINUTES` is
+  capped at 120 the same way (it was 0..1440), because the guard's clock-out closing is a SQL constant too. (3) Review item 5 asked for
   `location_verified = false` on every staff insert; the live clock-in legitimately sets it true at a geofenced venue, so
   the guard instead requires true to come with clock-in coordinates at a venue with `enforce_geofence`, and on clock-out
-  never turns it off and turns it on only with clock-out coordinates. (4) A manager whose `manager_profile.workspace_id`
-  is NULL is refused, as #305 and payroll already treat them.
+  never turns it off and turns it on only with clock-out coordinates at such a venue. To match, the automatic
+  geofence-exit clock-out now marks the row verified only when the venue enforces its geofence (it passed `true` whenever
+  the venue had coordinates); `location_verified`'s documented meaning is "the venue enforced its geofence and the fix
+  passed it". (4) A manager whose `manager_profile.workspace_id` is NULL is refused, as #305 and payroll already treat
+  them. That includes CEO profiles (`type = 'ceo'`, no workspace): a CEO cannot write attendance in the database at all
+  (fail closed; the owner decides whether a CEO should, and how that is scoped).
+- **Service-only, not in the guard (#368 round 2).** The guard bounds who writes which columns and when; these rules stay
+  in `AttendanceService` alone: the shift's status (a cancelled or completed shift refuses clock-in / clock-out), the
+  booking's `check_in_required` flag (Check In before Clock In, the stricter location policy), the Shift QR (token,
+  expiry, seat binding: `AttendanceQrService.validateQr`), the location evidence itself (distance, accuracy, capture time)
+  and the review / finalisation state machine. A staff session reaching the table directly could skip those, within the
+  guard's bounds (their own confirmed booking, inside the clock window, server time, worked minutes bounded).
 - **Future work this guard binds (flags, no code here).** (1) The M4 offline sync route (`/attendance/me/sync`, not built)
   must write a staff member's offline punches through a reviewed SECURITY DEFINER that applies the D2-D5 bounds
   (`boundOfflinePunchTime`), never by widening the ±120 s window in this guard. (2) #353 (staff breaks, now 0.8.0) moves a
@@ -10828,14 +10842,16 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   `rab.user_id` (BC-01, owner-accepted); the semantic posture monitor pins the function body and the trigger (detection,
   not prevention). (5) The subject test reads the caller's own `staff_profile` under their RLS (the same row the service
   reads to clock in); if that row were hidden from them they would be treated as a non-subject and refused unless they
-  are also a manager. (6) The 15-minute early bound duplicates `CLOCK_IN_EARLY_MINUTES`; the boot cap keeps the service
-  inside it.
+  are also a manager. (6) The 15-minute early bound and the 120-minute closing duplicate `CLOCK_IN_EARLY_MINUTES` and
+  `QR_POST_SHIFT_GRACE_MINUTES`; the boot caps keep the service inside them.
 - **Tests.** `attendance-staff-punch-guard.integration.spec.ts`, as the runtime login (asserted crewflow_owner, member of
   crewflow, not superuser / BYPASSRLS): Staff A's own session is refused (42501) moving clock_in_at, zeroing the break,
   inflating worked_minutes / earned_pence, claiming worked = elapsed on a 30-minute-break shift, moving clock_out_at of a
   closed row, approving or re-opening it, faking on-behalf provenance, moving the punch to another booking or moving
   `staff_profile_id` in either direction, clocking out as a manager correction, and deleting open or closed attendance
-  (row unchanged each time); a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
+  (row unchanged each time); performClockOut's exact UPDATE on an open row whose booking ended three hours ago is 42501
+  (row unchanged); a clock-out turning location_verified on at a venue without an enforced geofence is 42501 while the
+  same clock-out unverified passes; a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
   23514; a clock-in three hours back, on a shift starting in 5 hours, or verified without coordinates is 42501; Staff C
   cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded clock-in or one with a
   break, and Staff C's UPDATE / DELETE / INSERT on Staff A's rows is 42501 with the row (or count) unchanged; the worker
@@ -10846,5 +10862,6 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   and a zero-row UPDATE with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
   `attendance-staff-punch-guard-sql.spec.ts`: statement shape, fail-closed decisions, end-state check, goldens.
   `attendance-guard-errors.spec.ts`: both 409 mappings, no DB text echoed, other errors pass through.
-  `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling. Own-attendance 409s:
+  `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling; `env.validation.qr.spec.ts`: the 120-minute grace
+  ceiling. Own-attendance 409s:
   `manual-attendance.integration.spec.ts`.

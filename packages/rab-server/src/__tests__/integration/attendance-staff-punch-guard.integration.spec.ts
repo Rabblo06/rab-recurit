@@ -36,11 +36,13 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
   let w: SeededWorkspace;
   const u = { manager: '', staffA: '', staffB: '', staffC: '', staffD: '', vm1: '', vm2: '' };
   const p = { a: '', b: '', c: '', d: '' };
-  const seat = { a: '', b: '', c: '', a0: '', c5: '', d: '' };
+  const seat = { a: '', b: '', c: '', a0: '', c5: '', d: '', aLate: '' };
   let shift = '';
   let shift0 = '';
   /** A shift at the second venue that starts in five hours (Staff C is booked on it). */
   let shift5 = '';
+  /** A shift at the geofenced venue that ENDED three hours ago (Staff A is booked on it: their clock-out window has closed). */
+  let shiftLate = '';
   /** Staff A's OPEN attendance (clocked in an hour ago, on a shift with a 30-minute break) and their CLOSED attendance of yesterday. */
   let openA = '';
   let closedA = '';
@@ -111,6 +113,11 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
        VALUES ($1, $2, $3, $4, now() - interval '30 hours', now() - interval '26 hours', 1, 1200, 'completed', $5) RETURNING id`,
       [w.org, w.id, venue, role, u.manager],
     );
+    shiftLate = await one(
+      `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
+       VALUES ($1, $2, $3, $4, now() - interval '7 hours', now() - interval '3 hours', 1, 1200, 'in_progress', $5) RETURNING id`,
+      [w.org, w.id, venue, role, u.manager],
+    );
     const book = (shiftId: string, staffId: string, status: string, from: string, to: string) =>
       one(
         `INSERT INTO core.shift_assignment (organisation_id, workspace_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, period)
@@ -123,6 +130,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     seat.a0 = await book(shift0, p.a, 'completed', '-30 hours', '-26 hours');
     seat.c5 = await book(shift5, p.c, 'confirmed', '5 hours', '9 hours');
     seat.d = await book(shift, p.d, 'confirmed', '-1 hour', '7 hours');
+    seat.aLate = await book(shiftLate, p.a, 'confirmed', '-7 hours', '-3 hours');
     const open = (seatId: string, staffId: string) =>
       one(
         `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
@@ -170,6 +178,44 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     }
   };
   const asStaffA = <T>(fn: () => Promise<T>) => as({ user: u.staffA }, fn);
+  /**
+   * One rolled-back transaction on the superuser connection: `setup` runs as the superuser (the guard lets it through, so a
+   * second open row can be staged after closing the staff member's other one), then the session becomes the runtime login
+   * with `user`'s context and `fn` runs as them.
+   */
+  const stagedAs = async <T>(user: string, setup: () => Promise<void>, fn: () => Promise<T>): Promise<T> => {
+    await admin.query('BEGIN');
+    try {
+      await setup();
+      await admin.query('SET LOCAL ROLE crewflow_owner');
+      await admin.query(
+        `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.actor_type', '', true)`,
+        [w.org, w.id, user],
+      );
+      return await fn();
+    } finally {
+      await admin.query('ROLLBACK');
+    }
+  };
+  /** performClockOut's exact UPDATE, as the service sends it. */
+  const PERFORM_CLOCK_OUT_SQL = `UPDATE core.attendance
+              SET clock_out_at = $1, status = $2, worked_minutes = $3, earned_pence = $4,
+                  clock_out_lat = $5, clock_out_lng = $6, clock_out_accuracy_m = $7,
+                  location_verified = location_verified OR $8, clock_out_method = $9,
+                  clock_out_by = $12, clock_out_reason = $13, updated_at = now()
+            WHERE id = $10 AND status = $11`;
+  /** Runs `sql` in a savepoint and returns its error code ('ok' if none), leaving the transaction usable. */
+  const savepointCode = async (sql: string, params: unknown[]): Promise<string> => {
+    await admin.query('SAVEPOINT attempt');
+    try {
+      await admin.query(sql, params);
+      await admin.query('RELEASE SAVEPOINT attempt');
+      return 'ok';
+    } catch (e) {
+      await admin.query('ROLLBACK TO SAVEPOINT attempt');
+      return (e as { code?: string }).code ?? 'error';
+    }
+  };
   const code = (q: Promise<unknown>) => q.then(() => 'ok', (e: { code?: string }) => e.code ?? 'error');
   const rowCount = async (sql: string, params: unknown[]) => (await app.query(sql, params)).rowCount;
   const stored = async (id: string) =>
@@ -311,6 +357,59 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
         ),
       ).toBe('42501');
       expect(await stored(openA)).toEqual(before);
+    });
+
+    it("performClockOut's exact UPDATE on an open row whose booking ended three hours ago is refused (42501): past end + 120 min the clock-out is the manager's recovery", async () => {
+      let late = '';
+      const result = await stagedAs(
+        u.staffA,
+        async () => {
+          // Staff A may hold one open attendance: close today's (as the superuser) and stage the late one, clocked in 6 h ago.
+          await admin.query(`UPDATE core.attendance SET status = 'clocked_out', clock_out_at = now(), worked_minutes = 30, earned_pence = 600, clock_out_method = 'manual' WHERE id = $1`, [openA]);
+          late = (
+            await admin.query(
+              `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+               VALUES ($1, $2, $3, $4, $5, now() - interval '6 hours', 'clocked_in', 'staff') RETURNING id`,
+              [w.org, w.id, seat.aLate, shiftLate, p.a],
+            )
+          ).rows[0].id;
+        },
+        async () => {
+          const before = (await admin.query(`SELECT status, clock_out_at, worked_minutes FROM core.attendance WHERE id = $1`, [late])).rows[0];
+          // clock_out_at = now(), worked = 360 minutes elapsed (the shift has no break): only the closing bound refuses it.
+          const c = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 360, 7200, null, null, null, false, 'manual', late, 'clocked_in', null, null]);
+          const after = (await admin.query(`SELECT status, clock_out_at, worked_minutes FROM core.attendance WHERE id = $1`, [late])).rows[0];
+          return { c, before, after };
+        },
+      );
+      expect(result.c).toBe('42501');
+      expect(result.before).toMatchObject({ status: 'clocked_in', clock_out_at: null, worked_minutes: null });
+      expect(result.after).toEqual(result.before);
+    });
+
+    it('a clock-out cannot turn location_verified on at a venue that does not enforce its geofence (42501); unverified, the same clock-out passes', async () => {
+      let open5 = '';
+      const result = await stagedAs(
+        u.staffC,
+        async () => {
+          open5 = (
+            await admin.query(
+              `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+               VALUES ($1, $2, $3, $4, $5, now() - interval '1 minute', 'clocked_in', 'staff') RETURNING id`,
+              [w.org, w.id, seat.c5, shift5, p.c],
+            )
+          ).rows[0].id;
+        },
+        async () => {
+          const verified = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, 51.5, -0.12, 9, true, 'auto_geofence', open5, 'clocked_in', null, null]);
+          const stillOpen = (await admin.query(`SELECT status, location_verified FROM core.attendance WHERE id = $1`, [open5])).rows[0];
+          const plain = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, 51.5, -0.12, 9, false, 'manual', open5, 'clocked_in', null, null]);
+          return { verified, stillOpen, plain };
+        },
+      );
+      expect(result.verified).toBe('42501');
+      expect(result.stillOpen).toEqual({ status: 'clocked_in', location_verified: false });
+      expect(result.plain).toBe('ok');
     });
 
     it('staff_profile_id cannot move: Staff A cannot hand their row to Staff B, nor pull Staff B\'s row onto themselves (42501)', async () => {

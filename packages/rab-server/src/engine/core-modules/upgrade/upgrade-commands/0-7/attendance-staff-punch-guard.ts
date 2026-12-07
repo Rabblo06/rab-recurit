@@ -27,9 +27,10 @@
  *        staff insert by default); clock_in_at and created_at within ±120 s of the statement's server time;
  *      - UPDATE = their own live clock-out of an OPEN row (AttendanceService.performClockOut, manual or automatic geofence):
  *        `clocked_in` / `on_break` -> `clocked_out`, clock_out_at within ±120 s of the statement's server time and not
- *        before clock_in_at, worked_minutes no more than @rab/shared computeWorkedMinutes gives for these two stamps and
+ *        before clock_in_at nor later than the booking's effective end plus ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES
+ *        (assertClockWindow's closing), worked_minutes no more than @rab/shared computeWorkedMinutes gives for these two stamps and
  *        the effective scheduled break (the same rule, see below), location_verified never turned off and turned on only
- *        with clock-out coordinates, and only the columns that UPDATE writes may change (an allow-list).
+ *        with clock-out coordinates at a venue that enforces its geofence, and only the columns that UPDATE writes may change (an allow-list).
  *   3. Anyone else must positively be one of: the Worker (rab.actor_type 'worker' with NO user bound: the attendance
  *      monitor, the post-shift lifecycle); a non-venue manager of THIS workspace (manager_profile.type <> 'venue',
  *      payroll_record_select's payrollManager); a Venue Manager of the row's shift's venue (before and after the change:
@@ -62,6 +63,12 @@ export const ATTENDANCE_STAFF_PUNCH_TOLERANCE_SECONDS = 120;
  * (env.validation.ts), so the API never admits a clock-in this guard refuses; raising it needs a migration replacing the guard.
  */
 export const ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES = 15;
+/**
+ * The latest a staff member may clock themselves out, in minutes after their booking's effective end:
+ * QR_POST_SHIFT_GRACE_MINUTES' default, with which assertClockWindow closes the clock window. The environment refuses to boot
+ * with a larger QR_POST_SHIFT_GRACE_MINUTES (env.validation.ts); raising it needs a migration replacing the guard.
+ */
+export const ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES = 120;
 /** The constraint name a time outside the window reports (23514), so a service can map it like #353's break window. */
 export const ATTENDANCE_STAFF_PUNCH_WINDOW = 'attendance_staff_punch_window';
 /** Every guard message starts with this, so the service can tell the guard's 42501 from any other. */
@@ -102,6 +109,7 @@ export const ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS = [
 const list = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(', ');
 const T = ATTENDANCE_STAFF_PUNCH_TOLERANCE_SECONDS;
 const E = ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES;
+const G = ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES;
 const P = ATTENDANCE_GUARD_MESSAGE_PREFIX;
 /** A Venue Manager of the given shift's venue (manager_venue of this workspace), read under the caller's RLS. $1 = shift id. */
 const VENUE_MANAGER_OF_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift s JOIN %I.manager_venue mv ON mv.venue_id = s.venue_id JOIN core.manager_profile mp ON mp.id = mv.manager_profile_id WHERE s.id = $1 AND mp.user_id = core.current_uid() AND mp.type = ''venue'' AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mv.organisation_id = core.current_org() AND mv.workspace_id = core.current_workspace())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
@@ -120,6 +128,7 @@ DECLARE
   v_vm boolean;
   v_start timestamptz;
   v_geofence boolean;
+  v_end timestamptz;
   v_break integer;
   c text;
 BEGIN
@@ -205,20 +214,23 @@ BEGIN
       RAISE EXCEPTION '${P}column % is not writable by the staff member the row is about', c USING ERRCODE = '42501';
     END IF;
   END LOOP;
-  -- ... and only as that clock-out: an open row closed once, at server time, with no more worked minutes than
-  -- computeWorkedMinutes gives (gross rounded minutes minus the effective scheduled unpaid break, never below zero).
-  EXECUTE pg_catalog.format('SELECT COALESCE(sa.break_minutes, s.break_minutes) FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id WHERE sa.id = $1', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
-    INTO v_break USING OLD.shift_assignment_id;
+  -- ... and only as that clock-out: an open row closed once, at server time, no later than the booking's effective end
+  -- (assignment period, else the shift) plus the post-shift grace, with no more worked minutes than computeWorkedMinutes
+  -- gives (gross rounded minutes minus the effective scheduled unpaid break, never below zero), and verified only at a
+  -- venue that enforces its geofence.
+  EXECUTE pg_catalog.format('SELECT COALESCE(sa.break_minutes, s.break_minutes), COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
+    INTO v_break, v_end, v_geofence USING OLD.shift_assignment_id;
   IF NOT coalesce(OLD.status IN ('clocked_in', 'on_break') AND OLD.clock_out_at IS NULL
        AND NEW.status = 'clocked_out' AND NEW.clock_out_method IN ('manual', 'auto_geofence')
        AND NEW.clock_out_at >= NEW.clock_in_at
+       AND NEW.clock_out_at <= v_end + pg_catalog.make_interval(mins => ${G})
        AND NEW.worked_minutes >= 0
        AND NEW.worked_minutes <= GREATEST(0, pg_catalog.round(EXTRACT(EPOCH FROM (pg_catalog.date_trunc('milliseconds', NEW.clock_out_at)
              - pg_catalog.date_trunc('milliseconds', NEW.clock_in_at))) / 60) - COALESCE(OLD.break_minutes, v_break))
        AND NEW.earned_pence >= 0
        AND (NEW.location_verified OR NOT OLD.location_verified)
-       AND (NOT NEW.location_verified OR OLD.location_verified OR (NEW.clock_out_lat IS NOT NULL AND NEW.clock_out_lng IS NOT NULL)), false) THEN
-    RAISE EXCEPTION '${P}a staff member may only clock out their own open attendance' USING ERRCODE = '42501';
+       AND (NOT NEW.location_verified OR OLD.location_verified OR (NEW.clock_out_lat IS NOT NULL AND NEW.clock_out_lng IS NOT NULL AND v_geofence)), false) THEN
+    RAISE EXCEPTION '${P}a staff member may only clock out their own open attendance, inside its clock-out window' USING ERRCODE = '42501';
   END IF;
   IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_out_at - v_ts))) <= ${T}, false) THEN
     RAISE EXCEPTION '${P}a staff clock-out must be within ${T} seconds of the server time'

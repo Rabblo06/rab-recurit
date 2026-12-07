@@ -713,7 +713,9 @@ export class AttendanceService {
         throw new ClockWindowClosedException();
       }
 
-      return this.performClockOut(manager, ctx, attendance, dto, true, 'auto_geofence');
+      // ATT-GUARD (#368 round 2): "verified" means the venue ENFORCES its geofence and the fix passed it (as verifyLocation);
+      // a venue with coordinates but enforcement off never marks the row verified, and the database refuses it otherwise.
+      return this.performClockOut(manager, ctx, attendance, dto, venue.enforceGeofence, 'auto_geofence');
     });
   }
 
