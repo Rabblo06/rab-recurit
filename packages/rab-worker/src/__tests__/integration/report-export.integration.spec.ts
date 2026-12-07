@@ -121,7 +121,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect(await adminDataSource.query(`SELECT count(*)::int AS n FROM core.notification WHERE related_entity_id = $1`, [created.id])).toEqual([{ n: 1 }]);
   });
 
-  it('one export's failing side effect neither undoes its build nor blocks the next export', async () => {
+  it("one export's failing side effect neither undoes its build nor blocks the next export", async () => {
     const first = await exportsService.request(ctxOf(a), { reportKey: ReportKey.FILL_RATE_BY_VENUE, periodFrom: '2026-11-01', periodTo: '2026-11-02' });
     const second = await exportsService.request(ctxOf(a), { reportKey: ReportKey.FILL_RATE_BY_VENUE, periodFrom: '2026-11-03', periodTo: '2026-11-04' });
     const failing = { notify: jest.fn(async () => { throw new Error('notice down'); }) };
@@ -130,8 +130,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect((await rowOf(first.id)).status).toBe('ready');
     expect((await rowOf(second.id)).status).toBe('ready');
     expect(logged.some((l) => /side effect report_export_notice failed: Error/.test(l))).toBe(true);
-    expect(logged.join('
-')).not.toContain('notice down');
+    expect(logged.join('\n')).not.toContain('notice down');
   });
 
   it('a failing audit write is never dropped: that export rolls back to pending, the error name is logged, the next export still builds', async () => {
@@ -152,8 +151,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect(await rowOf(victim.id)).toMatchObject({ status: 'pending', csv_content: null });
     expect((await rowOf(fine.id)).status).toBe('ready');
     expect(logged.some((l) => l.includes(victim.id) && l.includes('AuditDown'))).toBe(true);
-    expect(logged.join('
-')).not.toContain('audit storage unavailable');
+    expect(logged.join('\n')).not.toContain('audit storage unavailable');
     // With audit back, the export builds on the next cycle.
     await cycle();
     expect((await rowOf(victim.id)).status).toBe('ready');
