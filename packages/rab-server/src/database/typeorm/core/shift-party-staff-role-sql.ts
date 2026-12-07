@@ -31,7 +31,8 @@
  * (offers, attendance, payroll, reports, reviews). Rates are never stored here: the assignment's pay_rate_snapshot_pence is
  * resolved for the effective role (venue role rate → job role default) and snapshotted at confirmation (architecture §1 A6).
  *   - crewflow_app holds SELECT, INSERT and DELETE (a pending request's recipient removed by the approving manager deletes
- *     the person's role with it); never UPDATE — a role is replaced only by delete + insert, while the request is pending
+ *     the person's role with it; before confirmation a delete changes the price confirmation snapshots, after it only the
+ *     role label — the snapshot stands; SECURITY TRADE-OFF in THREAT-MODEL.md); never UPDATE — a role is replaced only by delete + insert, while the request is pending
  *     (SchedulingService). The owner login is refused UPDATE / TRUNCATE by the same guard.
  *
  * Both tables:
@@ -41,7 +42,11 @@
  *   - layer 5 (the tighter venue / own predicate) is NOT expressed in SQL: venue assignment (manager_venue) and staff
  *     ownership (staff_profile) are workspace tables a core policy cannot name with HWS on. Same as the parent tables
  *     (core.shift / shift_request_staff / shift_assignment carry only the tenant policy): venue / own scope is enforced by
- *     the service and by every read joining through the scoped parent row. See the SECURITY TRADE-OFF in THREAT-MODEL.md.
+ *     the service and by every read joining through the scoped parent row. Nor could a policy tell the requesting Venue
+ *     Manager from staff: rab.actor_type does not distinguish staff from Venue Manager sessions today. The rows hold no
+ *     money, but shift_staff_role.job_role_id DETERMINES the rate priced at send and snapshotted at confirmation, which is
+ *     why only SchedulingService (after its venue / own scope checks) inserts it. See the SECURITY TRADE-OFF in
+ *     THREAT-MODEL.md.
  *   - organisation and workspace offboarding cascade (foreign keys to core.organisation and core.manager_workspace).
  * Trigger names deliberately do not match `_%_grant_parity_%`: that is the frozen PAY-1 set, counted by its own checks.
  */

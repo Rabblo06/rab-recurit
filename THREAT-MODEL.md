@@ -10752,9 +10752,22 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
   - *Mass assignment*: `CreateRequestRoleDto` has only `venueId` and `name` (`forbidNonWhitelisted`: a rate,
     `organisationId`, `workspaceId` or `createdBy` → 400); the service refuses any other key from internal callers (400).
     The role's default rate is always 0 (managers keep rate administration).
-  - *Duplicate roles under concurrency*: a transaction advisory lock on (workspace, lower(name)) before a
-    case-insensitive duplicate read (409); the existing (organisation, workspace, name) unique key turns any other race into
-    409 (23505).
+  - *Duplicate roles under concurrency*: a transaction advisory lock whose key is derived in SQL from bound parameters
+    (`hashtextextended('request-role:' || workspace || ':' || lower(btrim(name)), 0)`) before a case-insensitive duplicate
+    read (409); the console's `createJobRole` takes the same lock, so a console create and a Venue Manager create of one
+    name are serialised (concurrent integration test: exactly one row, the other 409); the existing unique key turns any
+    other race into 409 (23505). No new unique index (that would be new SQL). The console path itself still allows a
+    case variant of an existing name, as before.
+  - *A Venue Manager floods the role catalogue*: at most 50 OUTSTANDING unpriced roles created by this path per workspace
+    (not archived, default 0, no venue role rate, identified by their insert-only `job_role.created` audit row with
+    `source: venue_manager_request`); the 51st is 409 `REQUEST_ROLE_LIMIT` until a manager prices or archives one. Not
+    exact under concurrency of different names (a bound, not an invariant). The response no longer carries `createdBy`
+    (the owner's user id is internal).
+  - *A per-person role sent where it is not priced or reviewed*: `staffAssignments[].jobRoleId` exists only on
+    `RequestStaffAssignmentDto`, used only by `SubmitShiftRequestDto`; `POST /shifts/:shiftId/offers/bulk` and
+    `POST /shifts/with-offers` keep `RequestedStaffTimeDto`, so the field is a 400 there (`forbidNonWhitelisted`), and
+    `OfferService.sendBulk` / `createShiftAndSend` refuse it again for internal callers (400, before any transaction;
+    HTTP integration tests assert no assignment is created).
   - *Another tenant reads or writes party names or per-person roles*: ENABLE + FORCE RLS in the same migration, tenant
     predicate (`organisation_id = core.current_org() AND workspace_id = core.current_workspace()`) on every policy, INSERT
     also `created_by = core.current_uid()`; zero rows with no tenant bound (integration test); the per-person role must be
@@ -10767,21 +10780,40 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
     existing precedence (`resolve-pay-rate.ts`: venue role rate in force at the booked start → job role default), at send
     and again at confirmation; the confirmed snapshot is never recalculated (a later venue-rate change leaves it, integration
     test). The client never sends a rate (400).
+  - *The approver cannot see the price a Venue Manager's role choice sets*: `GET /shifts/:id/requested-staff` returns, per
+    person, `roleDiffersFromShift` and — only to manager scopes whose shift field policy shows `payRate` (owner / Internal
+    Manager; a delegated member without the field gets none; a Venue Manager never) — `payRatePence`, resolved for that
+    person's effective role and booked start with the same precedence the send uses. `offer.sent` and `offer.confirmed`
+    audit rows carry `effectiveJobRoleId` and `payRateSnapshotPence` whenever the person's role differs from the shift's
+    (integration test).
   - *Audit*: `job_role.created` (name, `source: venue_manager_request`, venue) in the same transaction; the request's own
     `shift.request_submitted` row now carries `staffJobRoles` and `partyName`. Not shipped to the security sink (business
     event, `NOT_SHIPPED_AUDIT_ACTIONS` by default).
 - **FLAGGED assumption (payroll):** owner decision 39 ("never a £0 rate") is applied to the NEW per-person path only: a
   person whose own role resolves to no rate (> 0) is refused at send and at confirmation with 409 `REQUEST_ROLE_UNPRICED`
   (a role a Venue Manager just created has a 0 default until a manager prices it). Shift-role seats are unchanged.
+- **FLAGGED assumption (payroll), AWAITING OWNER DECISION (lead decision log #98):** a per-person role is priced venue-role
+  rate → role default, IGNORING the shift's own rate (`shift.pay_rate_pence`, which may be a manager's explicit override
+  for this shift). So a Venue Manager choosing a different role for one person can raise or lower that person's pay
+  relative to the shift's rate; the approving manager sees the role and the resolved rate before approval (above) and the
+  audit rows record it. Not decided here: whether a shift-level override should also cap or replace per-person rates.
+- **FLAGGED (data retention), for the owner:** `core.shift_party.party_name` is free text (1-200 characters) that a Venue
+  Manager may fill with personal data (e.g. "Smith wedding", a guest's name). The table is insert-only to the runtime and
+  the owner login, so there is no edit or delete path except organisation / workspace offboarding (cascade). A retention or
+  redaction path needs an owner decision (and new SQL); until then the field label should say "event name", not a person.
 - **Not ported:** the owner's local removal of the deletion step-up (unrelated, security-reducing).
 
 **SECURITY TRADE-OFF — no second (layer-5) RLS predicate on the two new tables.** Convenience chosen: a tenant-only policy
 (organisation AND workspace). Stricter control not used: a venue/own predicate (only the requesting Venue Manager or a
 non-venue manager of the workspace). Why: with HWS on the parent rows (`shift`, `manager_venue`) live in the per-workspace
-schema, which a core policy cannot name; their own core copies carry only the tenant predicate too. What still holds:
-every read joins these rows to `shift` / `shift_assignment` rows the caller can already see (service scope + workspace
-RLS), the rows hold a role id and a free-text party name, never pay, and nothing can update them. Veto: say so and the
-predicate lands with the workspace-table shape (structure level 28, after #353).
+schema, which a core policy cannot name; their own core copies carry only the tenant predicate too. Nor can a policy tell
+a Venue Manager from staff or a manager: `rab.actor_type` does not distinguish staff from Venue Manager sessions today. What
+this costs: the rows hold no money, but the role id in `shift_staff_role` DETERMINES the rate (it is what send and
+confirmation price), so any session of the workspace that could insert a row there would influence pay. What still holds:
+inserts come only from `SchedulingService` after the venue/own scope checks; every read joins these rows to `shift` /
+`shift_assignment` rows the caller can already see (service scope + workspace RLS); nothing can update them; and the
+confirmed pay is a snapshot. Veto: say so and the predicate lands with the workspace-table shape (structure level 28,
+after #353).
 
 **SECURITY TRADE-OFF — no foreign key from the new rows to `shift`, `staff_profile` or `job_role`.** Those rows live in
 another schema with HWS on. Orphans are harmless: rows are only read through a live shift / request / assignment of the
@@ -10791,3 +10823,13 @@ exist.
 **SECURITY TRADE-OFF — a Venue-Manager-created role is owned by the workspace owner (`created_by` = owner).** So the
 console's catalogue (`GET /job-roles`, by `created_by`) shows it and only managers can price, rename or archive it; the
 audit row names the Venue Manager as the actor. Alternative: a separate `requested_by` column (new SQL on `job_role`).
+
+**SECURITY TRADE-OFF — DELETE on `shift_staff_role` stays granted to the runtime.** Convenience chosen: `crewflow_app`
+keeps DELETE (the approving manager removing a pending recipient deletes that person's role with it). What it means:
+BEFORE confirmation, deleting a row changes the price the confirmation snapshots (the person falls back to the shift's role
+and rate); AFTER confirmation, deleting a row only flips the role LABEL shown for the assignment back to the shift's role —
+pay is safe because `pay_rate_snapshot_pence` is snapshotted and never recalculated (integration test: an admin delete after
+`managerConfirm` leaves the snapshot and `earned_pence` unchanged). The application deletes only while the request is
+`PENDING_MANAGER_APPROVAL` (`removeRequestedStaffTx`: 409 otherwise, row kept, integration test). Stricter control not
+used: a trigger refusing DELETE once the shift leaves pending approval (new SQL). Veto: say so and it lands with the owner's
+SQL review.

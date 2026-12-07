@@ -192,6 +192,7 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
 
   let a: TestIdentity; // workspace owner
   let other: TestIdentity; // manager of another organisation
+  let sibling: TestIdentity; // manager of ANOTHER workspace of the same organisation
   let vm: TestIdentity; // Venue Manager of `venueId`
   let staff: TestIdentity; // on the Venue Manager's team
   let outsider: TestIdentity; // same workspace, NOT on the team
@@ -263,6 +264,8 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     a = seeded.managers[0]!;
     ctxA = ctxOf(a);
     other = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'rpr-other' })).managers[0]!;
+    sibling = await factory.createInternalManager(seeded.organisation, { permissions: 'production', workspace: true, label: 'rpr-sib' });
+    if (!sibling.workspaceId || sibling.workspaceId === a.workspaceId) throw new Error('test setup: the sibling manager needs its own workspace');
     venueId = (await venues.create(ctxA, { name: `RPR Venue ${SFX}`, type: 'hotel' } as never)).id;
     unassignedVenueId = (await venues.create(ctxA, { name: `RPR Other Venue ${SFX}`, type: 'hotel' } as never)).id;
     otherOrgVenueId = (await venues.create(ctxOf(other), { name: `RPR Foreign Venue ${SFX}`, type: 'hotel' } as never)).id;
@@ -292,7 +295,9 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
   it('a Venue Manager creates a name-only role in the session workspace, owned by the workspace owner, audited', async () => {
     const name = `Bartender ${SFX}`;
     const res = await createRole({ venueId, name: `  ${name}  ` }).expect(201);
-    expect(res.body).toMatchObject({ name, organisationId: a.organisationId, workspaceId: a.workspaceId, createdBy: a.userId, defaultRatePence: 0 });
+    expect(res.body).toMatchObject({ name, organisationId: a.organisationId, workspaceId: a.workspaceId, defaultRatePence: 0 });
+    // Stored as the owner's role, but the owner's user id is not returned to the Venue Manager (review I1).
+    expect(res.body).not.toHaveProperty('createdBy');
     expect(await rolesNamed(name)).toEqual([{ id: res.body.id, created_by: a.userId, default_rate_pence: '0' }]);
     const audit = (await admin.query(`SELECT actor_user_id, metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'job_role.created' AND entity_id = $2`, [
       a.organisationId,
@@ -313,6 +318,16 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     const results = await Promise.all([createRole({ venueId, name: raced }), createRole({ venueId, name: raced.toLowerCase() }), createRole({ venueId, name: raced.toUpperCase() })]);
     expect(results.map((r) => r.status).sort()).toEqual([201, 409, 409]);
     expect(await rolesNamed(raced)).toHaveLength(1);
+  });
+
+  it('a console create and a Venue Manager create of the same name race: one role, the other 409 (shared name lock, F5)', async () => {
+    const name = `Steward ${SFX}`;
+    const [consoleRes, vmRes] = await Promise.all([
+      http().post('/rest/v1/job-roles').set('Authorization', `Bearer ${tokenA}`).send({ name, defaultRatePence: 1500 }),
+      createRole({ venueId, name }),
+    ]);
+    expect([consoleRes.status, vmRes.status].sort()).toEqual([201, 409]);
+    expect(await rolesNamed(name)).toHaveLength(1);
   });
 
   it('404 for a venue the Venue Manager is not assigned to, another organisation\'s venue or an unknown id; nothing is written', async () => {
@@ -382,6 +397,129 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     expect(await seatOf(shiftId, staff.profileId!)).toEqual({ status: 'confirmed', pay_rate_snapshot_pence: '2100' });
   });
 
+  it('the approver sees each person\'s role and resolved rate; offer.sent / offer.confirmed audit it; approved requests keep their roles; a later role-row delete never reprices (F2, F3)', async () => {
+    const shiftRole = await scheduling.createJobRole(ctxA, { name: `Server ${SFX}`, defaultRatePence: 1500 } as never);
+    const pricier = (await createRole({ venueId, name: `Head Bartender ${SFX}` }).expect(201)).body as { id: string; name: string };
+    await venues.createRoleRate(ctxA, venueId, { jobRoleId: pricier.id, payRatePence: 2600, effectiveFrom: day(-30) });
+    const time = window();
+    const shiftId = (
+      await asVm('/rest/v1/shifts/request')
+        .send({
+          venueId, jobRoleId: shiftRole.id, ...time, staffRequired: 1, staffProfileIds: [staff.profileId],
+          staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: pricier.id, ...time }],
+        })
+        .expect(201)
+    ).body.id as string;
+
+    // The approver (owner scope, pay rates visible) sees the role AND the price it sets, before approving.
+    const requested = (await http().get(`/rest/v1/shifts/${shiftId}/requested-staff`).set('Authorization', `Bearer ${tokenA}`).expect(200)).body as Array<Record<string, unknown>>;
+    expect(requested).toEqual([expect.objectContaining({ staffProfileId: staff.profileId, jobRoleId: pricier.id, roleName: pricier.name, roleDiffersFromShift: true, payRatePence: 2600 })]);
+    // The Venue Manager never gets a rate (sent-shift view; the requested-staff read too, if their role can open it).
+    const sent = (await http().get(`/rest/v1/shifts/sent/${shiftId}`).set('Authorization', `Bearer ${vmToken}`).expect(200)).body;
+    expect(sent.requestedStaff[0]).not.toHaveProperty('payRatePence');
+    const vmRead = await http().get(`/rest/v1/shifts/${shiftId}/requested-staff`).set('Authorization', `Bearer ${vmToken}`);
+    if (vmRead.status === 200) for (const row of vmRead.body as Array<Record<string, unknown>>) expect(row).not.toHaveProperty('payRatePence');
+    else expect([403, 404]).toContain(vmRead.status);
+
+    const approved = await offers.approveShiftRequest(ctxA, shiftId, {});
+    const offerId = approved.results.find((r) => r.staffProfileId === staff.profileId)?.offerId;
+    expect(offerId).toBeDefined();
+    // F3: once approved the recipient list is no longer editable: 409, and the person's role row is kept.
+    await http().delete(`/rest/v1/shifts/${shiftId}/requested-staff/${staff.profileId}`).set('Authorization', `Bearer ${tokenA}`).expect(409);
+    await expect(scheduling.removeRequestedStaff(ctxA, shiftId, staff.profileId!)).rejects.toMatchObject({ status: 409 });
+    const roleRow = () => admin.query(`SELECT job_role_id FROM core.shift_staff_role WHERE shift_id = $1 AND staff_profile_id = $2`, [shiftId, staff.profileId]);
+    expect(await roleRow()).toEqual([{ job_role_id: pricier.id }]);
+
+    await offers.staffAccept(ctxOf(staff), offerId!);
+    await offers.managerConfirm(ctxA, offerId!);
+    const auditOf = async (action: string) =>
+      (await admin.query(`SELECT metadata FROM core.audit_log WHERE organisation_id = $1 AND action = $2 AND entity_type = 'offer' AND entity_id = $3`, [a.organisationId, action, offerId])) as Array<{
+        metadata: Record<string, unknown>;
+      }>;
+    for (const action of ['offer.sent', 'offer.confirmed']) {
+      const rows = await auditOf(action);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.metadata).toMatchObject({ effectiveJobRoleId: pricier.id, payRateSnapshotPence: 2600 });
+    }
+
+    // F3: an admin deleting the role row AFTER confirmation flips only the label; the frozen pay stands.
+    const seat = (
+      await admin.query(`SELECT id FROM ${siblingTable(await businessTableOf(admin, 'shift', shiftId), 'shift_assignment')} WHERE shift_id = $1 AND staff_profile_id = $2`, [
+        shiftId,
+        staff.profileId,
+      ])
+    )[0] as { id: string };
+    const attendanceTable = siblingTable(await businessTableOf(admin, 'shift', shiftId), 'attendance');
+    await admin.query(
+      `INSERT INTO ${attendanceTable} (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, clock_out_at, status, worked_minutes, earned_pence)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'clocked_out', 300, 13000)`,
+      [a.organisationId, a.workspaceId, seat.id, shiftId, staff.profileId, time.startsAt, time.endsAt],
+    );
+    await admin.query(`DELETE FROM core.shift_staff_role WHERE shift_id = $1 AND staff_profile_id = $2`, [shiftId, staff.profileId]);
+    expect(await roleRow()).toEqual([]);
+    expect(await seatOf(shiftId, staff.profileId!)).toEqual({ status: 'confirmed', pay_rate_snapshot_pence: '2600' });
+    expect(await admin.query(`SELECT earned_pence FROM ${attendanceTable} WHERE shift_assignment_id = $1`, [seat.id])).toEqual([{ earned_pence: '13000' }]);
+  });
+
+  it('a per-person role from a sibling workspace of the same organisation is a 404 and writes nothing', async () => {
+    const shiftRole = await scheduling.createJobRole(ctxA, { name: `Cook ${SFX}`, defaultRatePence: 1500 } as never);
+    const siblingRole = await scheduling.createJobRole(ctxOf(sibling), { name: `Sibling ${SFX}`, defaultRatePence: 1500 } as never);
+    const time = window();
+    await asVm('/rest/v1/shifts/request')
+      .send({
+        venueId, jobRoleId: shiftRole.id, partyName: 'Sibling never stored', ...time, staffRequired: 1, staffProfileIds: [staff.profileId],
+        staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: siblingRole.id, ...time }],
+      })
+      .expect(404);
+    expect(await admin.query(`SELECT 1 FROM core.shift_party WHERE party_name = 'Sibling never stored' AND organisation_id = $1`, [a.organisationId])).toEqual([]);
+    expect(await admin.query(`SELECT 1 FROM core.shift_staff_role WHERE job_role_id = $1`, [siblingRole.id])).toEqual([]);
+  });
+
+  it('the bulk-send and create-and-send routes refuse staffAssignments[].jobRoleId (400) and create no assignment (F1)', async () => {
+    const shiftRole = await scheduling.createJobRole(ctxA, { name: `Usher ${SFX}`, defaultRatePence: 1500 } as never);
+    const otherRole = await scheduling.createJobRole(ctxA, { name: `Usher Lead ${SFX}`, defaultRatePence: 2500 } as never);
+    const assignmentsOf = async () =>
+      Number(
+        (
+          (await admin.query(`SELECT count(*)::int AS n FROM ${siblingTable(await businessTableOf(admin, 'venue', venueId), 'shift_assignment')} WHERE staff_profile_id = $1`, [
+            staff.profileId,
+          ])) as Array<{ n: number }>
+        )[0]!.n,
+      );
+    const before = await assignmentsOf();
+
+    const time = window();
+    const pendingShiftId = (
+      await asVm('/rest/v1/shifts/request').send({ venueId, jobRoleId: shiftRole.id, ...time, staffRequired: 1, staffProfileIds: [staff.profileId] }).expect(201)
+    ).body.id as string;
+    const bulk = await http()
+      .post(`/rest/v1/shifts/${pendingShiftId}/offers/bulk`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ staffProfileIds: [staff.profileId], staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: otherRole.id, ...time }] })
+      .expect(400);
+    expect(JSON.stringify(bulk.body)).toContain('jobRoleId');
+
+    const later = window();
+    const withOffers = await http()
+      .post('/rest/v1/shifts/with-offers')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        venueId, jobRoleId: shiftRole.id, ...later, requiredCount: 1, staffProfileIds: [staff.profileId],
+        staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: otherRole.id, ...later }],
+      })
+      .expect(400);
+    expect(JSON.stringify(withOffers.body)).toContain('jobRoleId');
+
+    // Layer 2: an internal caller (no ValidationPipe) is refused by the service too.
+    await expect(
+      offers.sendBulk(ctxA, pendingShiftId, { staffProfileIds: [staff.profileId!], staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: otherRole.id, ...time }] } as never),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      offers.createShiftAndSend(ctxA, { venueId, jobRoleId: shiftRole.id, ...later, staffProfileIds: [staff.profileId!], staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: otherRole.id, ...later }] } as never),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(await assignmentsOf()).toBe(before);
+  });
+
   it('a per-person role of another organisation is a 404 and writes nothing', async () => {
     const shiftRole = await scheduling.createJobRole(ctxA, { name: `Chef ${SFX}`, defaultRatePence: 1500 } as never);
     const foreignRole = await scheduling.createJobRole(ctxOf(other), { name: `Foreign ${SFX}`, defaultRatePence: 1500 } as never);
@@ -423,5 +561,35 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     const found = await search(`doorkeeper ${SFX}`);
     expect(found.data.map((r) => r.id)).toEqual([staff.profileId]);
     expect((await search(`nobody-${randomUUID().slice(0, 8)}`)).total).toBe(0);
+  });
+
+  // Last in this block: it fills the workspace's cap of outstanding unpriced Venue-Manager roles.
+  it('F6: the 51st outstanding unpriced Venue-Manager role is a 409; pricing one frees a slot', async () => {
+    const outstanding = async () =>
+      Number(
+        (
+          (await admin.query(
+            `SELECT count(*)::int AS n FROM ${await jobRoleTable()} jr
+              WHERE jr.workspace_id = $1 AND jr.archived_at IS NULL AND jr.default_rate_pence = 0
+                AND NOT EXISTS (SELECT 1 FROM ${siblingTable(await businessTableOf(admin, 'venue', venueId), 'venue_role_rate')} vrr WHERE vrr.job_role_id = jr.id)
+                AND EXISTS (SELECT 1 FROM core.audit_log al WHERE al.organisation_id = $2 AND al.entity_type = 'job_role' AND al.entity_id = jr.id
+                              AND al.action = 'job_role.created' AND al.metadata->>'source' = 'venue_manager_request')`,
+            [a.workspaceId, a.organisationId],
+          )) as Array<{ n: number }>
+        )[0]!.n,
+      );
+    const start = await outstanding();
+    expect(start).toBeLessThan(50);
+    let last = '';
+    for (let i = start; i < 50; i++) {
+      last = (await scheduling.createRequestRole(ctxOf(vm), { venueId, name: `Cap ${SFX} ${i}` })).id;
+    }
+    expect(await outstanding()).toBe(50);
+    const refused = await createRole({ venueId, name: `Cap ${SFX} overflow` }).expect(409);
+    expect(refused.body).toMatchObject({ code: 'REQUEST_ROLE_LIMIT' });
+    expect(await rolesNamed(`Cap ${SFX} overflow`)).toEqual([]);
+    // A manager pricing one of them frees a slot.
+    await venues.createRoleRate(ctxA, venueId, { jobRoleId: last, payRatePence: 1800, effectiveFrom: day(-1) });
+    await createRole({ venueId, name: `Cap ${SFX} overflow` }).expect(201);
   });
 });

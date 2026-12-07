@@ -8,7 +8,10 @@ import { validate } from 'class-validator';
 import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
 import { applyOfferConfirmation } from '../../offer/services/apply-offer-confirmation';
-import { CreateRequestRoleDto } from '../dto/create-request-role.dto';
+import { CreateShiftAndSendDto } from '../../offer/dto/create-shift-and-send.dto';
+import { SendBulkOfferDto } from '../../offer/dto/send-bulk-offer.dto';
+import { OfferService } from '../../offer/services/offer.service';
+import { CreateRequestRoleDto, REQUEST_ROLE_UNPRICED_CAP } from '../dto/create-request-role.dto';
 import { SubmitShiftRequestDto } from '../dto/submit-shift-request.dto';
 import { JobRole } from '../entities/job-role.entity';
 import { Shift } from '../entities/shift.entity';
@@ -16,7 +19,7 @@ import { ShiftAssignment } from '../entities/shift-assignment.entity';
 import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
-import { SchedulingService } from './scheduling.service';
+import { ROLE_NAME_LOCK_SQL, SchedulingService } from './scheduling.service';
 
 jest.mock('../utils/shift-action-window', () => ({ assertShiftActionWindowOpen: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../../staff/services/venue-team-scope', () => ({ assertVenueTeamSelection: jest.fn().mockResolvedValue(undefined) }));
@@ -37,7 +40,8 @@ const staffId = randomUUID();
 
 function fixture() {
   const duplicate = jest.fn().mockResolvedValue(null);
-  const qb: any = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), getOne: duplicate };
+  const unpricedCount = jest.fn().mockResolvedValue(0);
+  const qb: any = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), getOne: duplicate, getCount: unpricedCount };
   const roles = new Map<string, Partial<JobRole>>([
     [roleId, { id: roleId, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Waiter', archivedAt: null }],
     [otherRole, { id: otherRole, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Bartender', archivedAt: null }],
@@ -66,7 +70,7 @@ function fixture() {
   service.notificationService = { notify: jest.fn() };
   service.realtimeEvents = { recordForRecipients: jest.fn() };
   service.auditService = { record: jest.fn().mockResolvedValue(undefined) };
-  return { service, manager, duplicate, roles };
+  return { service, manager, duplicate, unpricedCount, roles, qb };
 }
 
 const strict = { whitelist: true, forbidNonWhitelisted: true };
@@ -96,9 +100,14 @@ describe('SchedulingService.createRequestRole (layer 2)', () => {
   it('creates a name-only role in the session workspace, owned by the workspace owner, serialised and audited', async () => {
     const { service, manager } = fixture();
     const role = await service.createRequestRole(ctx, { venueId, name: '  Host  ' });
-    expect(role).toMatchObject({ name: 'Host', organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, createdBy: ownerUserId, defaultRatePence: 0 });
+    expect(role).toMatchObject({ name: 'Host', organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, defaultRatePence: 0 });
+    // Saved as the workspace owner's role, but the owner's user id is not returned to the Venue Manager (review I1).
+    expect(manager.save).toHaveBeenCalledWith(expect.objectContaining({ createdBy: ownerUserId }));
+    expect(role).not.toHaveProperty('createdBy');
     expect(service.permissions.userHasPermissionTx).toHaveBeenCalledWith(manager, ctx, 'staffing_request.create');
-    expect(manager.query).toHaveBeenCalledWith(expect.stringContaining('pg_advisory_xact_lock'), [`request-role:${ctx.workspaceId}:host`]);
+    // F5: the lock key is derived IN SQL from bound parameters (workspace, raw name), never concatenated in TypeScript.
+    expect(manager.query).toHaveBeenCalledWith(ROLE_NAME_LOCK_SQL, [ctx.workspaceId, 'Host']);
+    expect(ROLE_NAME_LOCK_SQL).toBe("SELECT pg_advisory_xact_lock(hashtextextended('request-role:' || $1 || ':' || lower(btrim($2)), 0))");
     // The advisory lock is taken BEFORE the duplicate read.
     const lockOrder = manager.query.mock.calls.findIndex(([sql]: [string]) => sql.includes('pg_advisory_xact_lock'));
     expect(lockOrder).toBeGreaterThanOrEqual(0);
@@ -166,6 +175,26 @@ describe('SchedulingService.createRequestRole (layer 2)', () => {
     duplicate.mockResolvedValue({ id: roleId, name: 'host' });
     await expect(service.createRequestRole(ctx, { venueId, name: ' HOST ' })).rejects.toBeInstanceOf(ConflictException);
     expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('409 REQUEST_ROLE_LIMIT at 50 outstanding unpriced Venue-Manager roles (the 51st); 49 still creates (F6)', async () => {
+    const atCap = fixture();
+    atCap.unpricedCount.mockResolvedValue(REQUEST_ROLE_UNPRICED_CAP);
+    await expect(atCap.service.createRequestRole(ctx, { venueId, name: 'Runner' })).rejects.toMatchObject({
+      status: 409, response: expect.objectContaining({ code: 'REQUEST_ROLE_LIMIT' }),
+    });
+    expect(atCap.manager.save).not.toHaveBeenCalled();
+    expect(atCap.service.auditService.record).not.toHaveBeenCalled();
+    // The count is scoped to the session tenant and to roles this path created (their job_role.created audit row).
+    const clauses = atCap.qb.andWhere.mock.calls.map(([sql]: [unknown]) => (typeof sql === 'string' ? sql : '')).join(' ');
+    expect(clauses).toContain('role.archivedAt IS NULL');
+    expect(clauses).toContain('role.defaultRatePence = 0');
+    expect(clauses).toContain("a.metadata->>'source' = 'venue_manager_request'");
+    expect(atCap.qb.where).toHaveBeenCalledWith(expect.stringContaining('role.workspaceId = :workspace'), { org: ctx.organisationId, workspace: ctx.workspaceId });
+
+    const below = fixture();
+    below.unpricedCount.mockResolvedValue(REQUEST_ROLE_UNPRICED_CAP - 1);
+    await expect(below.service.createRequestRole(ctx, { venueId, name: 'Runner' })).resolves.toMatchObject({ name: 'Runner' });
   });
 
   it('409 when the unique key catches a concurrent create (23505)', async () => {
@@ -281,6 +310,83 @@ describe('SchedulingService.submitRequest: party name and per-person roles', () 
   });
 });
 
+describe('SchedulingService.createJobRole: same name lock as the Venue Manager path (F5)', () => {
+  it('takes the role-name advisory lock in the transaction before the insert', async () => {
+    const { service, manager } = fixture();
+    service.resourceScope.resolveTx.mockResolvedValue({ kind: 'owner', ownerUserId: ctx.userId, delegated: false });
+    await service.createJobRole(ctx, { name: 'Host', defaultRatePence: 1500 });
+    expect(manager.query).toHaveBeenCalledWith(ROLE_NAME_LOCK_SQL, [ctx.workspaceId, 'Host']);
+    const lock = manager.query.mock.calls.findIndex(([sql]: [string]) => sql === ROLE_NAME_LOCK_SQL);
+    expect(manager.query.mock.invocationCallOrder[lock]).toBeLessThan(manager.save.mock.invocationCallOrder[0]);
+  });
+});
+
+describe('Offer routes refuse a per-person role (F1)', () => {
+  const row = { staffProfileId: staffId, startsAt: '2027-01-04T18:00:00.000Z', endsAt: '2027-01-04T23:00:00.000Z', jobRoleId: otherRole };
+
+  it('the bulk-send and create-and-send DTOs reject staffAssignments[].jobRoleId (forbidNonWhitelisted)', async () => {
+    const bulk = plainToInstance(SendBulkOfferDto, { staffProfileIds: [staffId], staffAssignments: [row] });
+    expect((await validate(bulk, strict)).length).toBeGreaterThan(0);
+    const withOffers = plainToInstance(CreateShiftAndSendDto, { staffAssignments: [row] });
+    const errors = await validate(withOffers, strict);
+    expect(JSON.stringify(errors)).toContain('jobRoleId');
+  });
+
+  it('OfferService.sendBulk / createShiftAndSend: 400 for an internal caller, before any transaction', async () => {
+    const offers: any = Object.create(OfferService.prototype);
+    offers.tenantContext = { runInWorkspaceContext: jest.fn() };
+    await expect(offers.sendBulk(ctx, randomUUID(), { staffProfileIds: [staffId], staffAssignments: [row] })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(offers.createShiftAndSend(ctx, { staffAssignments: [row] })).rejects.toBeInstanceOf(BadRequestException);
+    expect(offers.tenantContext.runInWorkspaceContext).not.toHaveBeenCalled();
+  });
+});
+
+describe('SchedulingService.getRequestedStaff: the approver sees each person\'s role and rate (F2)', () => {
+  const shift = { id: randomUUID(), venueId, jobRoleId: roleId, payRatePence: 1500, startsAt: new Date('2027-01-04T18:00:00Z'), endsAt: new Date('2027-01-04T23:00:00Z') };
+  const sameRole = randomUUID();
+  const differentRole = randomUUID();
+  function readFixture(scope: object, payRateVisible: boolean) {
+    const rows = [
+      { staffProfileId: sameRole, firstName: 'A', lastName: 'A', email: 'a@example.test', stillActive: true, startsAt: shift.startsAt, endsAt: shift.endsAt, jobRoleId: roleId, roleName: 'Waiter' },
+      { staffProfileId: differentRole, firstName: 'B', lastName: 'B', email: 'b@example.test', stillActive: true, startsAt: shift.startsAt, endsAt: shift.endsAt, jobRoleId: otherRole, roleName: 'Bartender' },
+    ];
+    const qb: any = new Proxy({}, { get: (_t, key) => (key === 'getRawMany' ? async () => rows : key === 'then' ? undefined : () => qb) });
+    const manager: any = { findOne: jest.fn().mockResolvedValue(shift), createQueryBuilder: jest.fn().mockReturnValue(qb) };
+    const service: any = Object.create(SchedulingService.prototype);
+    service.permissions = { userHasPermissionTx: jest.fn().mockResolvedValue(true) };
+    service.tenantContext = { runInWorkspaceContext: jest.fn((_c: unknown, fn: (m: unknown) => unknown) => fn(manager)) };
+    service.assertShiftViewable = jest.fn().mockResolvedValue(undefined);
+    service.resourceScope = { resolveTx: jest.fn().mockResolvedValue(scope) };
+    service.memberAccess = {
+      resolveTx: jest.fn().mockResolvedValue({ canRead: true }),
+      qbWhere: jest.fn().mockReturnValue({ sql: '1=1', named: {} }),
+      isFieldVisible: jest.fn((_p: unknown, field: string) => (field === 'payRate' ? payRateVisible : true)),
+    };
+    service.availabilityService = { findBusyStaffIds: jest.fn().mockResolvedValue(new Set()) };
+    service.resolvePayRate = jest.fn().mockResolvedValue(2400);
+    return service;
+  }
+
+  it('an owner-scope manager gets roleDiffersFromShift and the rate resolved for the person\'s own role', async () => {
+    const service = readFixture({ kind: 'owner', ownerUserId: ctx.userId, delegated: false }, true);
+    const result = await service.getRequestedStaff(ctx, shift.id);
+    expect(result.find((r: any) => r.staffProfileId === differentRole)).toMatchObject({ jobRoleId: otherRole, roleName: 'Bartender', roleDiffersFromShift: true, payRatePence: 2400 });
+    expect(result.find((r: any) => r.staffProfileId === sameRole)).toMatchObject({ jobRoleId: roleId, roleDiffersFromShift: false, payRatePence: 1500 });
+    expect(service.resolvePayRate).toHaveBeenCalledWith(expect.anything(), { venueId, jobRoleId: otherRole, startsAt: shift.startsAt.toISOString() });
+  });
+
+  it.each([
+    ['a delegated member whose Shift field policy hides pay rates', { kind: 'owner', ownerUserId: 'x', delegated: true }, false],
+    ['a Venue Manager (venue scope), even if the field were visible', { kind: 'venue', venueIds: [venueId] }, true],
+  ])('no rate for %s', async (_label, scope, visible) => {
+    const service = readFixture(scope, visible);
+    const result = await service.getRequestedStaff(ctx, shift.id);
+    expect(result.find((r: any) => r.staffProfileId === differentRole)).toMatchObject({ roleDiffersFromShift: true });
+    for (const r of result) expect(r).not.toHaveProperty('payRatePence');
+    expect(service.resolvePayRate).not.toHaveBeenCalled();
+  });
+});
+
 describe('applyOfferConfirmation: per-person role rate snapshot', () => {
   const bound: unknown[] = [];
   afterEach(() => {
@@ -335,6 +441,21 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     const f = confirmFixture(otherRole, { venueRate: null, defaultRate: 1650 });
     await confirm(f);
     expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1650 }));
+  });
+
+  it('offer.confirmed audit carries effectiveJobRoleId + payRateSnapshotPence only when the role differs (F2)', async () => {
+    for (const [personRole, expected] of [[otherRole, { effectiveJobRoleId: otherRole, payRateSnapshotPence: 1800 }], [null, null]] as const) {
+      const f = confirmFixture(personRole);
+      const audit = { record: jest.fn() };
+      await applyOfferConfirmation(f.manager, audit as any, { notify: jest.fn() } as any, { record: jest.fn() } as any, ctx, f.offer, f.assignment, ctx.userId);
+      const call = audit.record.mock.calls.find(([, , action]: unknown[]) => action === AuditAction.OFFER_CONFIRMED);
+      expect(call).toBeDefined();
+      if (expected) expect(call[3].metadata).toMatchObject(expected);
+      else {
+        expect(call[3].metadata).not.toHaveProperty('effectiveJobRoleId');
+        expect(call[3].metadata).not.toHaveProperty('payRateSnapshotPence');
+      }
+    }
   });
 
   it('409 REQUEST_ROLE_UNPRICED for a different role with no rate at all; nothing is confirmed', async () => {

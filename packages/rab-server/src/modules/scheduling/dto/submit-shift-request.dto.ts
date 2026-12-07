@@ -4,13 +4,6 @@ import { Matches, IsArray, ValidateNested, ArrayMaxSize, ArrayMinSize, ArrayUniq
 
 export class RequestedStaffTimeDto {
   @IsUUID('4') staffProfileId!: string;
-  /**
-   * This person's own job role when it differs from the request's `jobRoleId` (omitted or equal = the request's role).
-   * Validated server-side: a role of the venue's workspace, not archived (404 / 409); it never carries or changes a rate.
-   */
-  @IsOptional()
-  @IsUUID()
-  jobRoleId?: string;
   @IsOptional()
   @IsInt()
   @Min(0)
@@ -19,6 +12,19 @@ export class RequestedStaffTimeDto {
   @IsDateString({ strict: true }) startsAt!: string;
   @Matches(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/)
   @IsDateString({ strict: true }) endsAt!: string;
+}
+
+/**
+ * One requested person on a Venue Manager's request (`POST /shifts/request` ONLY): the time window plus this person's own job
+ * role when it differs from the request's `jobRoleId` (omitted or equal = the request's role). Validated server-side: a role
+ * of the venue's workspace and organisation, not archived (404 / 409); the client never sends a rate. Deliberately NOT on
+ * RequestedStaffTimeDto, which the manager offer routes share (`/offers/bulk`, `/shifts/with-offers`): there a role would be
+ * silently ignored, so those routes refuse it (400, forbidNonWhitelisted, and again in OfferService).
+ */
+export class RequestStaffAssignmentDto extends RequestedStaffTimeDto {
+  @IsOptional()
+  @IsUUID()
+  jobRoleId?: string;
 }
 
 /**
@@ -73,8 +79,8 @@ export class SubmitShiftRequestDto extends WithAvailabilityAcknowledgementsDto {
   @IsArray()
   @ArrayMaxSize(500)
   @ValidateNested({ each: true })
-  @Type(() => RequestedStaffTimeDto)
-  staffAssignments?: RequestedStaffTimeDto[];
+  @Type(() => RequestStaffAssignmentDto)
+  staffAssignments?: RequestStaffAssignmentDto[];
 
   @IsOptional()
   @IsString()

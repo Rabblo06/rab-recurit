@@ -248,6 +248,8 @@ export async function applyOfferConfirmation(
     metadata: {
       offerBatchId: offer.offerBatchId,
       ...(kind !== OfferKind.STANDARD ? { offerKind: kind, shiftId: assignment.shiftId } : {}),
+      // The per-person role that priced this confirmation, and the frozen rate (security review F2 of #364).
+      ...(effectiveRoleId !== shift.jobRoleId ? { effectiveJobRoleId: effectiveRoleId, payRateSnapshotPence } : {}),
     },
   });
   const staffProfile = await manager.findOne(StaffProfile, { where: { id: offer.staffProfileId } });

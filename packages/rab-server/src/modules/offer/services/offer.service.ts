@@ -329,6 +329,17 @@ function assertWindowInsideShift(shift: Shift, window: ScheduledWindow): Schedul
   return window;
 }
 
+/**
+ * Per-person job roles exist only on a Venue Manager's request (`POST /shifts/request`, core.shift_staff_role). The manager
+ * offer routes (`/shifts/:id/offers/bulk`, `/shifts/with-offers`) never record one, so a `jobRoleId` on their assignment rows
+ * is refused (400) rather than silently ignored — also for internal callers that bypass the DTO's forbidNonWhitelisted.
+ */
+function assertNoAssignmentRoles(rows: ReadonlyArray<object> | undefined): void {
+  if ((rows ?? []).some((row) => row && typeof row === 'object' && 'jobRoleId' in row)) {
+    throw new BadRequestException('A job role per person can only be set on a Venue Manager request.');
+  }
+}
+
 @Injectable()
 export class OfferService {
   constructor(
@@ -713,9 +724,13 @@ export class OfferService {
     await this.auditService.record(manager, ctx, AuditAction.OFFER_SENT, {
       entityType: 'offer',
       entityId: offer.id,
-      metadata: offerKind === OfferKind.STANDARD
-        ? { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId }
-        : { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId, offerKind },
+      metadata: {
+        ...(offerKind === OfferKind.STANDARD
+          ? { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId }
+          : { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId, offerKind }),
+        // A Venue Manager's per-person role chose this seat's price (security review F2 of #364): record which role and rate.
+        ...(effectiveRoleId !== shift.jobRoleId ? { effectiveJobRoleId: effectiveRoleId, payRateSnapshotPence: payRatePence } : {}),
+      },
     });
     if (acknowledgedConflict) {
       await this.auditService.record(manager, ctx, AuditAction.OFFER_AVAILABILITY_CONFLICT_ACKNOWLEDGED, {
@@ -838,6 +853,7 @@ export class OfferService {
    * recipient can't poison a batch-mate's successful insert.
    */
   async sendBulk(ctx: AuthContext, shiftId: string, dto: SendBulkOfferDto): Promise<BulkOfferResult> {
+    assertNoAssignmentRoles(dto.staffAssignments);
     const resizing = dto.requiredCount !== undefined || dto.expectedRequiredCount !== undefined;
     if (resizing && dto.mode === 'replacement') throw new BadRequestException('Headcount changes cannot be combined with replacement offers.');
     if (dto.mode === 'replacement') return this.sendReplacementBulk(ctx, shiftId, dto); // re-checks offer.send itself
@@ -1081,6 +1097,7 @@ export class OfferService {
     ctx: AuthContext,
     dto: CreateShiftAndSendDto,
   ): Promise<BulkOfferResult & { shiftId: string }> {
+    assertNoAssignmentRoles(dto.staffAssignments);
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // Layer 2: the route's PermissionGuard(OFFER_SEND), re-checked here (jobs / other services never pass the guard).
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.OFFER_SEND))) {
