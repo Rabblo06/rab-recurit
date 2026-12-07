@@ -401,8 +401,8 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     const csv = await http().get(`/rest/v1/payroll/runs/${runId}/export`).set(auth(tokenA));
     expect(csv.status).toBe(200);
     const lines = (csv.text as string).split('\n');
-    expect(lines[0]).toContain('Gross (GBP),Corrections (GBP),Bonuses (GBP),Expenses (GBP),Total (GBP)');
-    expect(csv.text).toContain(',-1.50,0.00,0.00,'); // a negative correction stays a number
+    expect(lines[0]).toContain('"Gross (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)"');
+    expect(csv.text).toContain(',"-1.50","0.00","0.00",'); // a negative correction stays a number (quoted like every cell, never prefixed)
 
     const fin = await http().post(`/rest/v1/payroll/runs/${runId}/finalise`).set(auth(await asC('payroll.run.finalise')));
     expect(fin.status).toBe(200);

@@ -289,7 +289,7 @@ describeIfDb('payroll calendar, runs and payslips (integration)', () => {
     expect(csv.status).toBe(200);
     expect(csv.headers['content-type']).toContain('text/csv');
     // Owner decisions 3 + 4: rolled-up holiday pay, one column per adjustment kind, then the total.
-    expect(csv.text.split('\n')[0]).toBe('Staff reference,Staff name,Period start,Period end,Payday,Shifts,Hours,Gross (GBP),Holiday pay (GBP),Corrections (GBP),Bonuses (GBP),Expenses (GBP),Total (GBP),Late approvals,Run status');
+    expect(csv.text.split('\n')[0]).toBe('"Staff reference","Staff name","Period start","Period end","Payday","Shifts","Hours","Gross (GBP)","Holiday pay (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)","Late approvals","Run status"');
     expect(csv.text.split('\n')).toHaveLength(4);
   });
 

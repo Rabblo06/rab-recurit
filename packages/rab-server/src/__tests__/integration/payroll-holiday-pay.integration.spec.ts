@@ -295,7 +295,7 @@ describeIfDb('rolled-up holiday pay (integration, owner decision 4)', () => {
     }
     expect(prepared.body.totals.holidayPayPence).toBe(expected.reduce((x, y) => x + y, 0));
     const csv = await http().get(`/rest/v1/payroll/runs/${runId}/export`).set(auth(tokenA));
-    expect((csv.text as string).split('\n')[0]).toContain('Gross (GBP),Holiday pay (GBP)');
+    expect((csv.text as string).split('\n')[0]).toContain('"Gross (GBP)","Holiday pay (GBP)"');
 
     expect((await http().post(`/rest/v1/payroll/runs/${runId}/finalise`).set(auth(await asC('payroll.run.finalise')))).status).toBe(200);
     const before = (await http().get(`/rest/v1/payroll/runs/${runId}`).set(auth(tokenA))).body;

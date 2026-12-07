@@ -443,7 +443,7 @@ describeIfDb('payroll approval (integration)', () => {
     // The extra attendance stays unapprovable: its id is not a payroll record.
     const tryIt = await http().post('/rest/v1/payroll/records/bulk-approve').set(auth(await stepped(tokenC, c))).send({ ids: [extra.attendanceId] });
     expect(tryIt.body).toMatchObject({ approved: [], blocked: [{ reason: 'not_found' }] });
-    expect((await http().post(`/rest/v1/payroll/records/${extra.attendanceId}/approve`).set(auth(tokenC))).status).toBe(404);
+    expect((await http().post(`/rest/v1/payroll/records/${extra.attendanceId}/approve`).set(auth(await stepped(tokenC, c)))).status).toBe(404);
   });
 
   it('(11) decision 5: whoever reviewed or finalised the timesheet never approves it; approving needs a fresh, single-use, action-bound 2FA proof; no override', async () => {

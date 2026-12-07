@@ -82,13 +82,34 @@ const lineOf = (a: AdjustmentLine): RunAdjustmentLine => ({ id: a.id, kind: a.ki
 /** Owner decision 5 (maker-checker, no override): whoever prepared a run never finalises it. */
 const RUN_PREPARED_BY_YOU_MESSAGE = 'You prepared this payroll run, so another payroll approver must finalise it.';
 
+/** Characters a spreadsheet skips before reading a formula: whitespace (incl. NBSP and the other Unicode spaces), controls, format characters. */
+const CSV_LEADING_IGNORABLE = /^[\s\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u2060\u3000\ufeff\p{Cc}\p{Cf}]+/u;
+/** A formula trigger at the start of a value, or of any piece a `,` / `;` / tab / line break could split it into. */
+const CSV_FORMULA_START = /^[=+\-@\t\r]/;
+const CSV_SPLITTERS = /[,;\t\r\n]/;
+
+/** A plain decimal number (`-12.34`, `7`, `0.5`): a negative amount is data, not a formula, so it is never prefixed. */
+const CSV_PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
+
+function startsFormula(piece: string): boolean {
+  const text = piece.normalize('NFKC').replace(CSV_LEADING_IGNORABLE, '');
+  return CSV_FORMULA_START.test(text) && !CSV_PLAIN_NUMBER.test(text);
+}
+
 /**
- * One CSV cell: quoted when needed, and spreadsheet formula injection neutralised (a staff name such as
- * `=HYPERLINK(...)` is exported as text, never evaluated). Wave 5.
+ * One CSV cell, formula injection neutralised (a staff name such as `=HYPERLINK(...)` is exported as text, never evaluated).
+ * Wave 5, hardened after the decision-29 security review:
+ *  - the value is read the way a spreadsheet would: NFKC-normalised (a fullwidth equals sign is `=`), leading whitespace /
+ *    NBSP / control and format characters skipped, and every piece a `,` `;` tab or line break could split it into is
+ *    checked too (`a;=1+1` in a semicolon-separated locale);
+ *  - a value with a trigger (`=` `+` `-` `@` tab CR) is prefixed with `'` (the original text is kept, never rewritten),
+ *    except a value (or piece) that is entirely a plain decimal number such as `-12.34`, which stays a number;
+ *  - EVERY cell is quoted (`"` doubled), so no separator inside a value starts a new cell in any locale.
  */
 export function csvCell(value: string): string {
-  const text = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  const dangerous = startsFormula(value) || value.split(CSV_SPLITTERS).some((piece) => startsFormula(piece));
+  const text = dangerous ? `'${value}` : value;
+  return `"${text.replace(/"/g, '""')}"`;
 }
 
 interface RunCsvColumn {
@@ -96,8 +117,8 @@ interface RunCsvColumn {
   /** FieldPolicy 'payroll_record' field this column belongs to; omitted ⇒ always present. */
   field?: string;
   /**
-   * A money cell this code formats itself (penceToDecimalString: `-?digits.dd`). Written as is, so a negative correction
-   * stays a number (`-12.50`) instead of being neutralised as a formula like free text; anything else is refused.
+   * A money cell this code formats itself (penceToDecimalString: `-?digits.dd`). Quoted like every cell but never prefixed
+   * (csvCell keeps a plain decimal), so a negative correction stays a number (`-12.50`); anything else is refused.
    */
   money?: boolean;
   value: (s: RunStaffRow, v: RunView) => string;
@@ -109,7 +130,7 @@ function runCsvCell(c: RunCsvColumn, s: RunStaffRow, v: RunView): string {
   const value = c.value(s, v);
   if (!c.money) return csvCell(value);
   if (!MONEY_CELL.test(value)) throw new Error(`payroll CSV: ${c.header} is not a money value`);
-  return value;
+  return csvCell(value); // quoted like every cell; a plain decimal such as -12.50 is never prefixed, so it stays a number
 }
 
 const RUN_CSV_COLUMNS: readonly RunCsvColumn[] = [
