@@ -388,9 +388,16 @@ export class ReportExport1786723200000 implements MigrationInterface {
     await runner.query(`CREATE POLICY report_export_file_secure_owner_definer ON ${FILE} AS PERMISSIVE FOR ALL TO rab_secure_owner USING ${SECURE_ONLY} WITH CHECK ${SECURE_ONLY}`);
     await runner.query(`CREATE POLICY report_export_file_runtime_deny ON ${FILE} AS RESTRICTIVE FOR ALL TO crewflow, crewflow_app USING (false) WITH CHECK (false)`);
     for (const sql of REPORT_EXPORT_FILE_FUNCTIONS_SQL_1786723200000) await runner.query(sql);
+    // Owners spelled out per function (the static ownership guard reads literal ALTER ... OWNER TO statements). Run before the
+    // REVOKE / GRANT loop: the final ACLs are the same as setting the owner inside it (owner keeps EXECUTE; PUBLIC, crewflow and
+    // crewflow_app lose everything; crewflow_app is granted EXECUTE).
+    await runner.query(`ALTER FUNCTION core.report_export_file_put(uuid, uuid, text) OWNER TO rab_secure_owner;`);
+    await runner.query(`ALTER FUNCTION core.report_export_file_issue_link(uuid, text) OWNER TO rab_secure_owner;`);
+    await runner.query(`ALTER FUNCTION core.report_export_file_take(uuid, text) OWNER TO rab_secure_owner;`);
+    await runner.query(`ALTER FUNCTION core.report_export_file_purge(uuid) OWNER TO rab_secure_owner;`);
+    await runner.query(`ALTER FUNCTION core.report_export_file_sweep_expired(integer) OWNER TO rab_secure_owner;`);
     for (const fn of REPORT_EXPORT_FILE_FUNCTIONS_1786723200000) {
       await runner.query(`REVOKE ALL ON FUNCTION ${fn} FROM PUBLIC`);
-      await runner.query(`ALTER FUNCTION ${fn} OWNER TO rab_secure_owner`);
       await runner.query(`REVOKE ALL ON FUNCTION ${fn} FROM crewflow, crewflow_app`);
       await runner.query(`GRANT EXECUTE ON FUNCTION ${fn} TO crewflow_app`);
     }
