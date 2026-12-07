@@ -361,7 +361,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     const upd = await tenantContext.runInTenantContext(ctxOf(a.userId), (m) =>
       m.query(`UPDATE core.hws_cutover_state SET state = 'started' WHERE organisation_id = $1`, [orgId])).then((r: unknown) => (r as [unknown, number])[1], (e: { code: string }) => e.code);
     expect([0, '42501']).toContain(upd);
-    // A DELETE is refused (crewflow_app: no grant, 42501) or deletes nothing (owner login: FORCE RLS, no DELETE policy).
+    // A DELETE is refused (crewflow_app: no grant, 42501) or deletes nothing (the owner login inherits the owner's DELETE privilege, but the table is FORCE RLS with no DELETE policy).
     const del = await tenantContext.runInTenantContext(ctxOf(a.userId), (m) =>
       m.query(`DELETE FROM core.hws_cutover_activation`)).then((r: unknown) => (r as [unknown, number])[1], (e: { code: string }) => e.code);
     expect([0, '42501']).toContain(del);
@@ -506,27 +506,11 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(JSON.stringify(other.body)).not.toContain(ids.bonus);
   });
 
-  it('field policy (review fix 1): a caller whose policy hides amounts gets no *Pence key at any depth (run detail, run list, adjustments)', async () => {
-    // C works in A's workspace with only a system role: every payroll_record field is hidden for them (FieldPolicyService).
-    const token = tokenC;
-    const pence = (v: unknown, path = '$'): string[] => {
-      if (Array.isArray(v)) return v.flatMap((x, i) => pence(x, `${path}[${i}]`));
-      if (v && typeof v === 'object') return Object.entries(v as Record<string, unknown>).flatMap(([k, x]) => [...(/Pence$/.test(k) ? [`${path}.${k}`] : []), ...pence(x, `${path}.${k}`)]);
-      return [];
-    };
-    const detail = await http().get(`/rest/v1/payroll/runs/${ids.run}`).set(auth(token));
-    expect(detail.status).toBe(200);
-    expect(pence(detail.body)).toEqual([]);
-    expect(detail.body.staff.length).toBeGreaterThan(0);
-    const runs = await http().get('/rest/v1/payroll/runs').set(auth(token));
-    expect(runs.body.periods.some((p: { run: unknown }) => p.run)).toBe(true);
-    expect(pence(runs.body)).toEqual([]);
-    const list = await http().get('/rest/v1/payroll/adjustments').set(auth(token));
-    expect(list.body.total).toBeGreaterThan(0);
-    expect(pence(list.body)).toEqual([]);
-    // The workspace owner (nothing hidden) still sees them.
-    expect(pence((await http().get(`/rest/v1/payroll/runs/${ids.run}`).set(auth(tokenA))).body).length).toBeGreaterThan(0);
-  });
+  // Field policy (review fix 1): a hidden 'amount' field leaves no *Pence key at any depth (run detail, run list, adjustments).
+  // Proven by unit tests, not here: payroll-field-policy-serialisers.spec.ts (the real run/adjustment serialisers) and
+  // identity/member-access/__tests__/field-policy.service.spec.ts (omitDeep). No real caller fits an HTTP case: every money
+  // field's sensitiveAuthority is payroll.view, which is also what every payroll route requires, so nobody reaches these
+  // routes with amounts hidden (custom members, whose roles could hide a field, can never hold payroll.view).
 
   it('audit trail: created, approved, rejected and included are all recorded; still zero rows without tenant context', async () => {
     const actions = await adminDataSource.query(
