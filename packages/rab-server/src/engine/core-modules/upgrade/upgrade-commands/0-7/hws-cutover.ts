@@ -47,7 +47,7 @@
  *      statement pointers purged, its block LIFTED straight away (review M-2); served at once only if it is already at this
  *      code's structure level (review C-1a, above). Failed → it stays blocked with the class.
  *   5. Any workspace failed or refused (including not-READY ones and ones blocked by another step) → the step fails (warn and
- *      serve, exit 70); the others are already served from their schemas. The next start retries only the unverified ones.
+ *      serve, exit 70); the others are unblocked but, below this code's structure level, still 503 until a start runs the workspace pass (review C-1a). The next start retries only the unverified ones.
  * The core copies are never written. attendance_correction is only ever INSERTed. Money never passes through a JS number and
  * is never logged or audited per workspace (review Info-4: only checksums are recorded).
  */
@@ -639,12 +639,12 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
     if (!failures.length) {
       throw new HwsCutoverRefused(
         'HWS_CUTOVER_TIME_BUDGET',
-        `hws cutover: the per-start time budget was reached; ${deferred.length} workspace(s) stay blocked (503) and continue on the next start. Every verified workspace is served from its own schema.`,
+        `hws cutover: the per-start time budget was reached; ${deferred.length} workspace(s) stay blocked (503) and continue on the next start. Every workspace stays 503 until a start completes the workspace pass (verified ones too: below this code's structure level).`,
       );
     }
     throw new HwsCutoverRefused(
       'HWS_CUTOVER_WORKSPACE_FAILED',
-      `hws cutover: ${failures.length} workspace(s) failed (${failures.slice(0, 20).map((f) => `${f.workspaceId} ${f.errorClass}`).join(', ')}); they stay blocked (503) and the next start retries them. Every other workspace is served from its own schema.`,
+      `hws cutover: ${failures.length} workspace(s) failed (${failures.slice(0, 20).map((f) => `${f.workspaceId} ${f.errorClass}`).join(', ')}); they stay blocked (503) and the next start retries them. Every other workspace stays 503 until a start completes the workspace pass (below this code's structure level).`,
     );
   }
   log(`hws cutover: complete (${report.workspaces.filter((o) => o.status === 'verified').length} copied and verified this run)`);
