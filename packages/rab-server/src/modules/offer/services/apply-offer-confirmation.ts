@@ -25,6 +25,8 @@ import { StaffProfile } from '../../staff/entities/staff-profile.entity';
 import { JobOffer } from '../entities/job-offer.entity';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
 import { confirmationDeadlineSql } from '../../scheduling/utils/assignment-time';
+import { resolvePayRate } from '../../scheduling/utils/resolve-pay-rate';
+import { effectiveStaffRole, requestRoleUnpricedError } from '../../scheduling/utils/staff-role';
 import { NO_VACANCY_MESSAGE, OfferKind } from '../constants/offer-kind';
 import { occupiedSeatSql } from './shift-vacancy';
 
@@ -201,14 +203,33 @@ export async function applyOfferConfirmation(
     );
   }
 
+  // Snapshotted at confirmation, not at send or staff-accept (§1 A6). A person booked in the shift's own role takes the
+  // shift rate re-read from the row just locked by the UPDATE above (in case it changed since the offer was sent). A person
+  // the Venue Manager requested in a DIFFERENT role (core.shift_staff_role) is priced with the same precedence the shift
+  // itself uses (venue role rate effective at the booked start -> job role default, resolve-pay-rate.ts), resolved now and
+  // frozen in pay_rate_snapshot_pence: a later rate change never reprices this confirmed work.
+  const effectiveRoleId = await effectiveStaffRole(manager, shift, assignment.staffProfileId);
+  let payRateSnapshotPence = assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence');
+  if (effectiveRoleId !== shift.jobRoleId) {
+    const [booked] = await manager.query<Array<{ starts_at: Date | string }>>(
+      `SELECT lower(period) AS starts_at FROM ${t.shift_assignment} WHERE id = $1`,
+      [assignment.id],
+    );
+    if (!booked) throw new ConflictException('This offer is no longer awaiting confirmation.');
+    const rolePence = await resolvePayRate(manager, {
+      venueId: shift.venueId,
+      jobRoleId: effectiveRoleId,
+      startsAt: new Date(booked.starts_at).toISOString(),
+    });
+    if (!(rolePence > 0)) throw requestRoleUnpricedError();
+    payRateSnapshotPence = assertSafePence(rolePence, 'per-person role rate');
+  }
+
   try {
     await manager.update(ShiftAssignment, assignment.id, {
       status: ShiftAssignmentStatus.CONFIRMED,
       confirmedAt: new Date(),
-      // Snapshotted at confirmation, not at send or staff-accept (§1 A6) —
-      // re-read from the shift row just locked by the UPDATE above, in
-      // case the rate changed since the offer was sent.
-      payRateSnapshotPence: assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence'),
+      payRateSnapshotPence,
     });
   } catch (error) {
     if (isExclusionViolation(error)) {

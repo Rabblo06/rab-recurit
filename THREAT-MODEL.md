@@ -10726,3 +10726,68 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## Venue Manager staffing requests — party name, per-person request roles, Venue Manager role creation (branch feat/request-party-roles, lane S2, 2026-12-06; DRAFT: new SQL, owner review first)
+
+Ports the owner's handoff of 2026-12-03 onto main's structure. Two new tenant tables, `core.shift_party` (a request's
+party name, one row per shift) and `core.shift_staff_role` (a requested person's own job role, a row only when it differs
+from the shift's), migration `ShiftPartyAndStaffRole1786722410000`, SQL in
+`database/typeorm/core/shift-party-staff-role-sql.ts`; endpoint `POST /rest/v1/shifts/request/roles`
+(`SchedulingService.createRequestRole`); `partyName` and `staffAssignments[].jobRoleId` on `POST /rest/v1/shifts/request`;
+the per-person role priced at send (`OfferService.sendOne`) and re-snapshotted at confirmation
+(`apply-offer-confirmation.ts`); `GET /rest/v1/staff/venue-directory?q=` also matches the job-role name. Core tables, not
+workspace columns: no workspace structure level is used (levels 23-27 are held by open PRs, 0.7.0 is not registered), the
+same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
+
+- **Assets:** who a Venue Manager asked for and in which role (staff data); the pay of a person booked in a role other than
+  the shift's (the confirmed `pay_rate_snapshot_pence` that attendance, payroll records and payroll runs copy); the
+  workspace's job-role catalogue.
+- **Threats and controls (five layers):**
+  - *A Venue Manager creates roles outside their venues or workspace*: guard `PermissionGuard(staffing_request.create)` +
+    `RequireWorkspaceGuard` + `@MobileApplication('venue_manager_app')` (a staff token: 403); the service re-checks the
+    flag in the transaction (403 before any read), requires a Venue Manager scope (an Internal Manager or delegated member
+    gets 403 even holding the flag), requires the venue to be one of the caller's assigned venues (404 otherwise, never
+    read), re-reads the venue under RLS and compares its workspace and organisation with the SESSION (404), refuses an
+    archived venue (409); the workspace is `ctx.workspaceId`, never the body; `job_role` RLS (workspace) applies.
+  - *Mass assignment*: `CreateRequestRoleDto` has only `venueId` and `name` (`forbidNonWhitelisted`: a rate,
+    `organisationId`, `workspaceId` or `createdBy` → 400); the service refuses any other key from internal callers (400).
+    The role's default rate is always 0 (managers keep rate administration).
+  - *Duplicate roles under concurrency*: a transaction advisory lock on (workspace, lower(name)) before a
+    case-insensitive duplicate read (409); the existing (organisation, workspace, name) unique key turns any other race into
+    409 (23505).
+  - *Another tenant reads or writes party names or per-person roles*: ENABLE + FORCE RLS in the same migration, tenant
+    predicate (`organisation_id = core.current_org() AND workspace_id = core.current_workspace()`) on every policy, INSERT
+    also `created_by = core.current_uid()`; zero rows with no tenant bound (integration test); the per-person role must be
+    a job role of the venue's own workspace and organisation (404) and not archived (409).
+  - *Rewriting what was requested*: `crewflow_app` has no UPDATE on either table and no DELETE on `shift_party`; the owner
+    login (which inherits the table owner) is refused UPDATE/DELETE/TRUNCATE on `shift_party` and UPDATE/TRUNCATE on
+    `shift_staff_role` per statement by the reviewed `core.owner_login_grant_parity_guard()` (no new function). DELETE on
+    `shift_staff_role` exists only for the request-edit path (`removeRequestedStaffTx`), RLS-scoped.
+  - *Mispricing or repricing work*: the shift keeps its own role and rate; a person in a different role is priced with the
+    existing precedence (`resolve-pay-rate.ts`: venue role rate in force at the booked start → job role default), at send
+    and again at confirmation; the confirmed snapshot is never recalculated (a later venue-rate change leaves it, integration
+    test). The client never sends a rate (400).
+  - *Audit*: `job_role.created` (name, `source: venue_manager_request`, venue) in the same transaction; the request's own
+    `shift.request_submitted` row now carries `staffJobRoles` and `partyName`. Not shipped to the security sink (business
+    event, `NOT_SHIPPED_AUDIT_ACTIONS` by default).
+- **FLAGGED assumption (payroll):** owner decision 39 ("never a £0 rate") is applied to the NEW per-person path only: a
+  person whose own role resolves to no rate (> 0) is refused at send and at confirmation with 409 `REQUEST_ROLE_UNPRICED`
+  (a role a Venue Manager just created has a 0 default until a manager prices it). Shift-role seats are unchanged.
+- **Not ported:** the owner's local removal of the deletion step-up (unrelated, security-reducing).
+
+**SECURITY TRADE-OFF — no second (layer-5) RLS predicate on the two new tables.** Convenience chosen: a tenant-only policy
+(organisation AND workspace). Stricter control not used: a venue/own predicate (only the requesting Venue Manager or a
+non-venue manager of the workspace). Why: with HWS on the parent rows (`shift`, `manager_venue`) live in the per-workspace
+schema, which a core policy cannot name; their own core copies carry only the tenant predicate too. What still holds:
+every read joins these rows to `shift` / `shift_assignment` rows the caller can already see (service scope + workspace
+RLS), the rows hold a role id and a free-text party name, never pay, and nothing can update them. Veto: say so and the
+predicate lands with the workspace-table shape (structure level 28, after #353).
+
+**SECURITY TRADE-OFF — no foreign key from the new rows to `shift`, `staff_profile` or `job_role`.** Those rows live in
+another schema with HWS on. Orphans are harmless: rows are only read through a live shift / request / assignment of the
+same tenant; workspace offboarding cascades through `manager_workspace(id, organisation_id)`; `down()` refuses while rows
+exist.
+
+**SECURITY TRADE-OFF — a Venue-Manager-created role is owned by the workspace owner (`created_by` = owner).** So the
+console's catalogue (`GET /job-roles`, by `created_by`) shows it and only managers can price, rename or archive it; the
+audit row names the Venue Manager as the actor. Alternative: a separate `requested_by` column (new SQL on `job_role`).

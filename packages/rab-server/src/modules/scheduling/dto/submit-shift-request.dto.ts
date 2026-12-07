@@ -1,9 +1,16 @@
 import { WithAvailabilityAcknowledgementsDto } from '../../staff/dto/availability-acknowledgement.dto';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { Matches, IsArray, ValidateNested, ArrayMaxSize, ArrayMinSize, ArrayUnique, IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class RequestedStaffTimeDto {
   @IsUUID('4') staffProfileId!: string;
+  /**
+   * This person's own job role when it differs from the request's `jobRoleId` (omitted or equal = the request's role).
+   * Validated server-side: a role of the venue's workspace, not archived (404 / 409); it never carries or changes a rate.
+   */
+  @IsOptional()
+  @IsUUID()
+  jobRoleId?: string;
   @IsOptional()
   @IsInt()
   @Min(0)
@@ -25,6 +32,13 @@ export class RequestedStaffTimeDto {
  * (see SchedulingService.submitRequest / OfferService.approveShiftRequest).
  */
 export class SubmitShiftRequestDto extends WithAvailabilityAcknowledgementsDto {
+  /** Party / event title shown on the request (trimmed; blank = none). Stored in core.shift_party. */
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MaxLength(200)
+  partyName?: string;
+
   @IsUUID()
   venueId!: string;
 

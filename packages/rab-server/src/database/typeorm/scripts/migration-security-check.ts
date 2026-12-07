@@ -235,6 +235,18 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   '1786721560000-MetadataVersionState': [
     "+ policy|workspace_metadata_state|workspace_metadata_state_tenant|*|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
   ],
+  // Venue Manager request party names and per-person roles (DRAFT, owner SQL review pending; THREAT-MODEL "Venue Manager
+  // request party names, per-person roles and role creation"): the five tenant policies of core.shift_party and
+  // core.shift_staff_role, added only (SELECT / DELETE on the bound organisation AND workspace; INSERT also created_by = the
+  // caller). Owner, FORCE RLS, grants and the five guard triggers are pinned by the golden posture snapshot and the
+  // migration's own post-condition; no runtime login gains a privilege it did not have. Whitespace collapsed.
+  '1786722410000-ShiftPartyAndStaffRole': [
+    '+ policy|shift_party|shift_party_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (created_by = core.current_uid()))',
+    '+ policy|shift_party|shift_party_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=',
+    '+ policy|shift_staff_role|shift_staff_role_delete|d|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=',
+    '+ policy|shift_staff_role|shift_staff_role_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (created_by = core.current_uid()))',
+    '+ policy|shift_staff_role|shift_staff_role_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=',
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

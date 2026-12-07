@@ -22,6 +22,7 @@ import { ShiftStatementWakeService } from '../../../engine/core-modules/statemen
 import { payrollAudience, RealtimeRecipient } from '../../../engine/core-modules/realtime/realtime-recipients';
 import { PaginationDto, paginationSkipTake } from '../../../engine/dto/pagination.dto';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { ListPayrollRecordsDto } from '../dto/payroll-record.dto';
 import { publicStatementState, ShiftStatementState } from '../constants/shift-statement';
 import { Allocation, allocateRecords, AllocationStatus } from './payroll-allocation';
@@ -191,7 +192,8 @@ function viewSelect(manager: EntityManager): string {
   JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
   JOIN ${t.shift} s ON s.id = pr.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = pr.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   WHERE pr.organisation_id = $1 AND pr.workspace_id = $2`;
@@ -425,7 +427,8 @@ export class PayrollService {
            JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
            JOIN ${t.shift} s ON s.id = a.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
            JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
            JOIN core."user" u ON u.id = sp.user_id
            LEFT JOIN ${t.payroll_record} pr ON pr.attendance_id = a.id AND pr.organisation_id = $1 AND pr.workspace_id = $2
@@ -497,7 +500,8 @@ export class PayrollService {
            JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
            JOIN ${t.shift} s ON s.id = pr.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
           WHERE ${where}
           ORDER BY pr.approved_at DESC, pr.id
           LIMIT $5 OFFSET $6`,

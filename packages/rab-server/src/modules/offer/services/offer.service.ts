@@ -35,6 +35,7 @@ import { Shift } from '../../scheduling/entities/shift.entity';
 import { ShiftAssignment } from '../../scheduling/entities/shift-assignment.entity';
 import { ShiftRequestStaff } from '../../scheduling/entities/shift-request-staff.entity';
 import { toTstzRange } from '../../scheduling/utils/tstzrange';
+import { effectiveRoleSql, effectiveStaffRole, requestRoleUnpricedError, staffRoleJoinSql, STAFF_ROLE_ALIAS } from '../../scheduling/utils/staff-role';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
@@ -216,7 +217,11 @@ function offerSummarySelect(manager: EntityManager): string {
   SELECT
     o.id, o.status, o.sent_at, o.expires_at, o.responded_at, o.decline_reason, o.estimated_pay_pence,
     o.staff_accepted_at, o.manager_confirmed_at, o.manager_rejected_at, o.rejection_reason, o.offer_batch_id,
-    s.id AS shift_id, ${assignmentTimeSql().start} AS starts_at, ${assignmentTimeSql().end} AS ends_at, s.pay_rate_pence, s.address AS shift_address, s.notes AS shift_notes,
+    s.id AS shift_id, ${assignmentTimeSql().start} AS starts_at, ${assignmentTimeSql().end} AS ends_at,
+    -- A per-person request role (core.shift_staff_role) has its own resolved rate, snapshotted on the assignment; every other
+    -- seat shows the shift's rate as before.
+    CASE WHEN ${STAFF_ROLE_ALIAS}.job_role_id IS NULL OR ${STAFF_ROLE_ALIAS}.job_role_id = s.job_role_id THEN s.pay_rate_pence ELSE sa.pay_rate_snapshot_pence END AS pay_rate_pence,
+    s.address AS shift_address, s.notes AS shift_notes,
     o.offer_kind, COALESCE(s.default_starts_at, s.starts_at) AS original_starts_at, COALESCE(s.default_ends_at, s.ends_at) AS original_ends_at,
     v.name AS venue_name, v.photo_file_id AS venue_photo_file_id, jr.name AS role_name,
     sp.id AS staff_profile_id, u.first_name, u.last_name,
@@ -229,7 +234,8 @@ function offerSummarySelect(manager: EntityManager): string {
   JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
   JOIN ${t.shift} s ON s.id = sa.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   JOIN core.organisation org ON org.id = o.organisation_id
@@ -385,7 +391,7 @@ export class OfferService {
       if (dto.status) conditions.push(`o.status = ${nextParam(dto.status)}`);
       if (dto.staffProfileId) conditions.push(`o.staff_profile_id = ${nextParam(dto.staffProfileId)}`);
       if (dto.venueId) conditions.push(`s.venue_id = ${nextParam(dto.venueId)}`);
-      if (dto.jobRoleId) conditions.push(`s.job_role_id = ${nextParam(dto.jobRoleId)}`);
+      if (dto.jobRoleId) conditions.push(`${effectiveRoleSql('s')} = ${nextParam(dto.jobRoleId)}`);
       if (dto.shiftDateFrom) conditions.push(`${assignmentTimeSql().start} >= ${nextParam(new Date(dto.shiftDateFrom))}`);
       if (dto.shiftDateTo) {
         const exclusive = new Date(dto.shiftDateTo);
@@ -411,7 +417,8 @@ export class OfferService {
            JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
            JOIN ${t.shift} s ON s.id = sa.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
            JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
            JOIN core."user" u ON u.id = sp.user_id
          ${where}`,
@@ -629,6 +636,21 @@ export class OfferService {
     // second evaluation is the authoritative one and is what gets audited.
     const [acknowledgedConflict] = await assertStaffAvailabilityAcknowledged(manager, [{ staffProfileId, ...time }], availabilityAcknowledgements);
 
+    // This person's own request role (core.shift_staff_role, recorded when the Venue Manager asked for them in a role other
+    // than the shift's). Every send path reaches here, so a re-offer to the same person on the same shift keeps it. A
+    // different role is priced with the existing precedence (venue role rate -> job role default) for THIS window; the
+    // shift's role keeps the shift's rate. Both are snapshots, re-snapshotted at confirmation (apply-offer-confirmation.ts).
+    const effectiveRoleId = await effectiveStaffRole(manager, shift, staffProfileId);
+    const payRatePence = effectiveRoleId === shift.jobRoleId
+      ? shift.payRatePence
+      : await this.schedulingService.resolvePayRate(manager, { venueId: shift.venueId, jobRoleId: effectiveRoleId, startsAt: time.startsAt.toISOString() });
+    // Owner decision 39 ("never a £0 rate"), applied to this new path only: a role a Venue Manager created from the app starts
+    // with a 0 default, so an unpriced per-person role refuses the send (409) instead of offering £0 work; the manager sets a
+    // venue rate or the role's default rate, then approves again. Shift-role seats are unchanged.
+    if (effectiveRoleId !== shift.jobRoleId && !(payRatePence > 0)) {
+      throw requestRoleUnpricedError();
+    }
+
     const assignment = manager.create(ShiftAssignment, {
       organisationId: ctx.organisationId!,
       // Inherited from the parent Shift — keeps ShiftAssignment.workspaceId
@@ -637,7 +659,7 @@ export class OfferService {
       shiftId: shift.id,
       staffProfileId,
       status: ShiftAssignmentStatus.OFFERED,
-      payRateSnapshotPence: shift.payRatePence,
+      payRateSnapshotPence: payRatePence,
       assignedBy: ctx.userId,
       period: toTstzRange(time.startsAt, time.endsAt),
       breakMinutes: proposedTime?.breakMinutes ?? null,
@@ -655,7 +677,7 @@ export class OfferService {
       clockOutAt: time.endsAt,
       scheduledBreakMinutes: scheduledBreak,
     });
-    const estimatedPayPence = payForMinutes(shift.payRatePence, workedMinutes);
+    const estimatedPayPence = payForMinutes(payRatePence, workedMinutes);
     const expiresAt = new Date(Date.now() + (expiresInHours ?? 48) * 60 * 60 * 1000);
 
     const offer = manager.create(JobOffer, {

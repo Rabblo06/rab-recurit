@@ -11,6 +11,7 @@ import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guard
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { CancelShiftDto } from '../dto/cancel-shift.dto';
 import { CreateJobRoleDto } from '../dto/create-job-role.dto';
+import { CreateRequestRoleDto } from '../dto/create-request-role.dto';
 import { CreateShiftDto } from '../dto/create-shift.dto';
 import { DeclineShiftRequestDto } from '../dto/decline-shift-request.dto';
 import { ListSelectableStaffDto } from '../dto/list-selectable-staff.dto';
@@ -71,6 +72,16 @@ export class SchedulingController {
     return this.schedulingService.listVenueOffers(ctx, dto);
   }
 
+  // Venue Manager request-role creation (owner authorization 2026-12-03): Venue Manager app only, STAFFING_REQUEST_CREATE at
+  // the guard AND re-checked in SchedulingService.createRequestRole with the assigned-venue scope. Declared before every
+  // `shifts/:id` route (static path first).
+  @MobileApplication('venue_manager_app')
+  @Post('shifts/request/roles')
+  @UseGuards(PermissionGuard(PermissionFlag.STAFFING_REQUEST_CREATE), RequireWorkspaceGuard)
+  createRequestRole(@AuthUser() ctx: AuthContext, @Body() dto: CreateRequestRoleDto) {
+    return this.schedulingService.createRequestRole(ctx, dto);
+  }
+
   @MobileApplication('venue_manager_app')
 
   @Post('shifts/request')
@@ -93,9 +104,8 @@ export class SchedulingController {
 
   @Get('shifts/sent/:id')
   @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_VIEW))
-  async getSentShift(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
-    const result = await this.schedulingService.listSentShifts(ctx, {}, id);
-    return result.data[0];
+  getSentShift(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.schedulingService.getSentShift(ctx, id);
   }
 
   @MobileApplication('venue_manager_app')

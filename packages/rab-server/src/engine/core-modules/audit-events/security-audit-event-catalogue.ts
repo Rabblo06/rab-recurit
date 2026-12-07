@@ -203,6 +203,7 @@ export const NOT_SHIPPED_AUDIT_ACTIONS: readonly string[] = Object.freeze([
   'venue.restored',
   'job_role.archived',
   'job_role.restored',
+  'job_role.created',
   'staff.archived',
   'staff.restored',
   'staff.note_added',

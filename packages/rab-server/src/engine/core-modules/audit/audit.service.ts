@@ -125,6 +125,8 @@ export const AuditAction = {
   VENUE_RESTORED: 'venue.restored',
   JOB_ROLE_ARCHIVED: 'job_role.archived',
   JOB_ROLE_RESTORED: 'job_role.restored',
+  /** A Venue Manager created a job role from the staffing-request screen (POST /shifts/request/roles). */
+  JOB_ROLE_CREATED: 'job_role.created',
   STAFF_ARCHIVED: 'staff.archived',
   STAFF_RESTORED: 'staff.restored',
   /**

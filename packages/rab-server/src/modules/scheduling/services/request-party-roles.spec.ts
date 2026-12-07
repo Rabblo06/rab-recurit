@@ -1,0 +1,345 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+
+import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
+import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
+import { applyOfferConfirmation } from '../../offer/services/apply-offer-confirmation';
+import { CreateRequestRoleDto } from '../dto/create-request-role.dto';
+import { SubmitShiftRequestDto } from '../dto/submit-shift-request.dto';
+import { JobRole } from '../entities/job-role.entity';
+import { Shift } from '../entities/shift.entity';
+import { ShiftAssignment } from '../entities/shift-assignment.entity';
+import { ShiftParty } from '../entities/shift-party.entity';
+import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
+import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
+import { SchedulingService } from './scheduling.service';
+
+jest.mock('../utils/shift-action-window', () => ({ assertShiftActionWindowOpen: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../../staff/services/venue-team-scope', () => ({ assertVenueTeamSelection: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../../staff/services/staff-availability', () => ({ assertStaffAvailabilityAcknowledged: jest.fn().mockResolvedValue([]) }));
+
+/**
+ * Venue Manager staffing requests (owner handoff 2026-12-03): POST /shifts/request/roles (layer 2: the service re-checks
+ * the guard's permission, the venue scope and the workspace), the request's party name and per-person roles, and the
+ * per-person rate snapshotted at confirmation. The database layers (RLS, tenant WITH CHECK, guard triggers, zero rows with
+ * no tenant bound) are in __tests__/integration/request-party-roles.integration.spec.ts.
+ */
+const ctx = { userId: randomUUID(), organisationId: randomUUID(), workspaceId: randomUUID() } as any;
+const ownerUserId = randomUUID();
+const venueId = randomUUID();
+const roleId = randomUUID();
+const otherRole = randomUUID();
+const staffId = randomUUID();
+
+function fixture() {
+  const duplicate = jest.fn().mockResolvedValue(null);
+  const qb: any = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), getOne: duplicate };
+  const roles = new Map<string, Partial<JobRole>>([
+    [roleId, { id: roleId, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Waiter', archivedAt: null }],
+    [otherRole, { id: otherRole, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Bartender', archivedAt: null }],
+  ]);
+  const manager: any = {
+    query: jest.fn(async (sql: string) => (sql.includes('owner_user_id') ? [{ owner_user_id: ownerUserId }] : [])),
+    createQueryBuilder: jest.fn().mockReturnValue(qb),
+    create: jest.fn((_type: unknown, row: object) => row),
+    save: jest.fn(async (row: object) => ({ id: randomUUID(), ...row })),
+    insert: jest.fn().mockResolvedValue({}),
+    findOne: jest.fn(async (type: unknown, options: { where: { id: string } }) => (type === JobRole ? (roles.get(options.where.id) ?? null) : null)),
+  };
+  const service: any = Object.create(SchedulingService.prototype);
+  service.permissions = { userHasPermission: jest.fn().mockResolvedValue(true), userHasPermissionTx: jest.fn().mockResolvedValue(true) };
+  service.resourceScope = { assertHasWorkspace: jest.fn(), resolveTx: jest.fn().mockResolvedValue({ kind: 'venue', venueIds: [venueId] }) };
+  service.tenantContext = { runInWorkspaceContext: jest.fn((_ctx: unknown, fn: (m: unknown) => unknown) => fn(manager)) };
+  service.venueService = {
+    assertVenueAccessibleTx: jest.fn().mockResolvedValue({ id: venueId, name: 'Hall', organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, defaultBreakMinutes: 30 }),
+    assertVenueNotArchived: jest.fn(),
+  };
+  service.assertJobRoleOwned = jest.fn().mockResolvedValue(undefined);
+  service.assertStaffSelectable = jest.fn().mockResolvedValue(undefined);
+  service.assertStaffAvailable = jest.fn().mockResolvedValue(undefined);
+  service.resolvePayRate = jest.fn().mockResolvedValue(1500);
+  service.listApprovers = jest.fn().mockResolvedValue([]);
+  service.notificationService = { notify: jest.fn() };
+  service.realtimeEvents = { recordForRecipients: jest.fn() };
+  service.auditService = { record: jest.fn().mockResolvedValue(undefined) };
+  return { service, manager, duplicate, roles };
+}
+
+const strict = { whitelist: true, forbidNonWhitelisted: true };
+
+describe('POST /shifts/request/roles: CreateRequestRoleDto', () => {
+  it('trims the name and accepts a name of 1..255 characters', async () => {
+    const dto = plainToInstance(CreateRequestRoleDto, { venueId, name: '  Host  ' });
+    expect(dto.name).toBe('Host');
+    expect(await validate(dto, strict)).toHaveLength(0);
+    expect(await validate(plainToInstance(CreateRequestRoleDto, { venueId, name: 'a'.repeat(255) }), strict)).toHaveLength(0);
+  });
+
+  it.each([
+    ['blank name', { venueId, name: '   ' }],
+    ['overlong name', { venueId, name: 'a'.repeat(256) }],
+    ['forged rate', { venueId, name: 'Host', defaultRatePence: 1 }],
+    ['forged organisationId', { venueId, name: 'Host', organisationId: randomUUID() }],
+    ['forged workspaceId', { venueId, name: 'Host', workspaceId: randomUUID() }],
+    ['forged createdBy', { venueId, name: 'Host', createdBy: randomUUID() }],
+    ['missing venue', { name: 'Host' }],
+  ])('rejects a %s (400 at the ValidationPipe)', async (_label, body) => {
+    expect((await validate(plainToInstance(CreateRequestRoleDto, body), strict)).length).toBeGreaterThan(0);
+  });
+});
+
+describe('SchedulingService.createRequestRole (layer 2)', () => {
+  it('creates a name-only role in the session workspace, owned by the workspace owner, serialised and audited', async () => {
+    const { service, manager } = fixture();
+    const role = await service.createRequestRole(ctx, { venueId, name: '  Host  ' });
+    expect(role).toMatchObject({ name: 'Host', organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, createdBy: ownerUserId, defaultRatePence: 0 });
+    expect(service.permissions.userHasPermissionTx).toHaveBeenCalledWith(manager, ctx, 'staffing_request.create');
+    expect(manager.query).toHaveBeenCalledWith(expect.stringContaining('pg_advisory_xact_lock'), [`request-role:${ctx.workspaceId}:host`]);
+    // The advisory lock is taken BEFORE the duplicate read.
+    const lockOrder = manager.query.mock.calls.findIndex(([sql]: [string]) => sql.includes('pg_advisory_xact_lock'));
+    expect(lockOrder).toBeGreaterThanOrEqual(0);
+    expect(manager.query.mock.invocationCallOrder[lockOrder]).toBeLessThan(manager.createQueryBuilder.mock.invocationCallOrder[0]);
+    expect(service.auditService.record).toHaveBeenCalledWith(manager, ctx, AuditAction.JOB_ROLE_CREATED, expect.objectContaining({
+      entityType: 'job_role', metadata: { name: 'Host', source: 'venue_manager_request', venueId },
+    }));
+  });
+
+  it('403 without staffing_request:create, before any read or write', async () => {
+    const { service, manager } = fixture();
+    service.permissions.userHasPermissionTx.mockResolvedValue(false);
+    await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(service.resourceScope.resolveTx).not.toHaveBeenCalled();
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an Internal Manager (owner scope)', { kind: 'owner', ownerUserId: 'x', delegated: false }],
+    ['a delegated workspace member', { kind: 'owner', ownerUserId: 'x', delegated: true }],
+    ['a staff session that somehow holds the flag', { kind: 'owner', ownerUserId: 'self', delegated: false }],
+  ])('403 for %s even with the permission (Venue Managers only)', async (_label, scope) => {
+    const { service, manager } = fixture();
+    service.resourceScope.resolveTx.mockResolvedValue(scope);
+    await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('404 for a venue outside the caller\'s assigned venues, without reading it', async () => {
+    const { service, manager } = fixture();
+    await expect(service.createRequestRole(ctx, { venueId: randomUUID(), name: 'Host' })).rejects.toBeInstanceOf(NotFoundException);
+    expect(service.venueService.assertVenueAccessibleTx).not.toHaveBeenCalled();
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('404 for an assigned venue of another workspace or organisation (session wins)', async () => {
+    for (const venue of [
+      { id: venueId, organisationId: ctx.organisationId, workspaceId: randomUUID() },
+      { id: venueId, organisationId: randomUUID(), workspaceId: ctx.workspaceId },
+      { id: venueId, organisationId: ctx.organisationId, workspaceId: null },
+    ]) {
+      const { service, manager } = fixture();
+      service.venueService.assertVenueAccessibleTx.mockResolvedValue(venue);
+      await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(NotFoundException);
+      expect(manager.save).not.toHaveBeenCalled();
+    }
+  });
+
+  it('409 for an archived venue', async () => {
+    const { service, manager } = fixture();
+    service.venueService.assertVenueNotArchived.mockImplementation(() => { throw new ConflictException('archived'); });
+    await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(ConflictException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('404 when the session workspace is not an active workspace with an owner', async () => {
+    const { service, manager } = fixture();
+    manager.query.mockImplementation(async () => []);
+    await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(NotFoundException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('409 for a case-insensitive duplicate in the workspace', async () => {
+    const { service, manager, duplicate } = fixture();
+    duplicate.mockResolvedValue({ id: roleId, name: 'host' });
+    await expect(service.createRequestRole(ctx, { venueId, name: ' HOST ' })).rejects.toBeInstanceOf(ConflictException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('409 when the unique key catches a concurrent create (23505)', async () => {
+    const { service, manager } = fixture();
+    const { QueryFailedError } = jest.requireActual('typeorm');
+    manager.save.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('dup')), { code: '23505' }));
+    await expect(service.createRequestRole(ctx, { venueId, name: 'Host' })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it.each([
+    ['a rate', { venueId, name: 'Host', defaultRatePence: 100 }],
+    ['an organisationId', { venueId, name: 'Host', organisationId: randomUUID() }],
+    ['a workspaceId', { venueId, name: 'Host', workspaceId: randomUUID() }],
+    ['a blank name', { venueId, name: '  ' }],
+    ['an overlong name', { venueId, name: 'x'.repeat(256) }],
+  ])('400 for %s from an internal caller (no DTO pipe)', async (_label, body) => {
+    const { service, manager } = fixture();
+    await expect(service.createRequestRole(ctx, body)).rejects.toBeInstanceOf(BadRequestException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('SchedulingService.submitRequest: party name and per-person roles', () => {
+  const base = {
+    venueId, jobRoleId: roleId, startsAt: '2027-01-04T20:00:00Z', endsAt: '2027-01-05T03:00:00Z', staffRequired: 2,
+  };
+
+  it('validates the DTO with a party name and a per-person role; a forged organisationId or rate is a 400', async () => {
+    const otherStaff = randomUUID();
+    const dto = plainToInstance(SubmitShiftRequestDto, {
+      ...base, partyName: '  Winter reception  ', staffProfileIds: [staffId, otherStaff],
+      staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, startsAt: '2027-01-04T21:00:00Z', endsAt: '2027-01-05T02:00:00Z' }],
+    });
+    expect(dto.partyName).toBe('Winter reception');
+    expect(await validate(dto, strict)).toHaveLength(0);
+    for (const forged of [{ organisationId: randomUUID() }, { payRatePence: 9999 }, { partyName: 'x'.repeat(201) }]) {
+      expect((await validate(plainToInstance(SubmitShiftRequestDto, { ...base, staffProfileIds: [staffId], ...forged }), strict)).length).toBeGreaterThan(0);
+    }
+    const forgedRow = plainToInstance(SubmitShiftRequestDto, {
+      ...base, staffProfileIds: [staffId],
+      staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, payRatePence: 1, startsAt: base.startsAt, endsAt: base.endsAt }],
+    });
+    expect((await validate(forgedRow, strict)).length).toBeGreaterThan(0);
+  });
+
+  it('records the party name and ONLY the roles that differ from the request role, with the session tenant', async () => {
+    const { service, manager } = fixture();
+    const sameRoleStaff = randomUUID();
+    await service.submitRequest(ctx, {
+      ...base, partyName: '  Winter reception  ', staffProfileIds: [staffId, sameRoleStaff],
+      staffAssignments: [
+        { staffProfileId: staffId, jobRoleId: otherRole, startsAt: '2027-01-04T21:00:00Z', endsAt: '2027-01-05T02:00:00Z' },
+        { staffProfileId: sameRoleStaff, jobRoleId: roleId, startsAt: base.startsAt, endsAt: base.endsAt },
+      ],
+    });
+    const shift = manager.save.mock.results[0];
+    const saved = await shift.value;
+    expect(manager.insert).toHaveBeenCalledWith(ShiftParty, {
+      shiftId: saved.id, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, partyName: 'Winter reception', createdBy: ctx.userId,
+    });
+    expect(manager.insert).toHaveBeenCalledWith(ShiftStaffRole, [{
+      shiftId: saved.id, staffProfileId: staffId, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, jobRoleId: otherRole, createdBy: ctx.userId,
+    }]);
+    // The shift keeps the request's own role and its resolved rate; the per-person role never prices the shift.
+    expect(manager.create).toHaveBeenCalledWith(Shift, expect.objectContaining({ jobRoleId: roleId, payRatePence: 1500 }));
+    expect(service.resolvePayRate).toHaveBeenCalledTimes(1);
+    expect(service.auditService.record).toHaveBeenCalledWith(manager, ctx, AuditAction.SHIFT_REQUEST_SUBMITTED, expect.objectContaining({
+      metadata: expect.objectContaining({ staffJobRoles: { [staffId]: otherRole }, partyName: 'Winter reception' }),
+    }));
+  });
+
+  it('writes no party row for a blank party name and no role rows without overrides', async () => {
+    const { service, manager } = fixture();
+    await service.submitRequest(ctx, { ...base, partyName: '   ', staffProfileIds: [staffId] });
+    expect(manager.insert).not.toHaveBeenCalledWith(ShiftParty, expect.anything());
+    expect(manager.insert).not.toHaveBeenCalledWith(ShiftStaffRole, expect.anything());
+  });
+
+  it.each([
+    ['an unknown (or RLS-hidden) role', () => randomUUID(), undefined],
+    ['a role of another workspace', () => otherRole, { workspaceId: randomUUID() }],
+    ['a role of another organisation', () => otherRole, { organisationId: randomUUID() }],
+  ])('404 for %s as a per-person role, before anything is written', async (_label, pick, patch) => {
+    const { service, manager, roles } = fixture();
+    if (patch) roles.set(otherRole, { ...roles.get(otherRole), ...patch });
+    await expect(service.submitRequest(ctx, {
+      ...base, staffProfileIds: [staffId], staffAssignments: [{ staffProfileId: staffId, jobRoleId: pick(), startsAt: base.startsAt, endsAt: base.endsAt }],
+    })).rejects.toBeInstanceOf(NotFoundException);
+    expect(manager.save).not.toHaveBeenCalled();
+    expect(manager.insert).not.toHaveBeenCalled();
+  });
+
+  it('409 for an archived per-person role', async () => {
+    const { service, manager, roles } = fixture();
+    roles.set(otherRole, { ...roles.get(otherRole), archivedAt: new Date() });
+    await expect(service.submitRequest(ctx, {
+      ...base, staffProfileIds: [staffId], staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, startsAt: base.startsAt, endsAt: base.endsAt }],
+    })).rejects.toBeInstanceOf(ConflictException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('400 for an overlong party name from an internal caller', async () => {
+    const { service, manager } = fixture();
+    await expect(service.submitRequest(ctx, { ...base, partyName: 'p'.repeat(201), staffProfileIds: [staffId] })).rejects.toBeInstanceOf(BadRequestException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('403 without staffing_request:create', async () => {
+    const { service, manager } = fixture();
+    service.permissions.userHasPermission.mockResolvedValue(false);
+    await expect(service.submitRequest(ctx, { ...base, staffProfileIds: [staffId] })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyOfferConfirmation: per-person role rate snapshot', () => {
+  const bound: unknown[] = [];
+  afterEach(() => {
+    for (const m of bound.splice(0)) unbindBusinessSchema(m as never);
+  });
+
+  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number } = {}) {
+    const shift = { id: randomUUID(), venueId, jobRoleId: roleId, status: 'offered' };
+    const assignment = { id: randomUUID(), shiftId: shift.id, staffProfileId: staffId, workspaceId: ctx.workspaceId, status: 'staff_accepted' } as any;
+    const offer = { id: randomUUID(), status: 'staff_accepted', staffProfileId: staffId, offerKind: 'standard' } as any;
+    const venueRate = opts.venueRate === undefined ? 1800 : opts.venueRate;
+    const qb: any = {
+      where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), orderBy: jest.fn().mockReturnThis(),
+      getOne: jest.fn().mockResolvedValue(venueRate == null ? null : { payRatePence: venueRate }),
+    };
+    const manager: any = {
+      // A live (fake) transaction, bound as a binder would bind it (businessTables(manager)).
+      queryRunner: { isReleased: false, isTransactionActive: true },
+      findOne: jest.fn(async (type: unknown) => {
+        if (type === Shift) return shift;
+        if (type === ShiftStaffRole) return personRole ? { shiftId: shift.id, staffProfileId: staffId, jobRoleId: personRole } : null;
+        if (type === JobRole) return { id: personRole, defaultRatePence: opts.defaultRate ?? 1700 };
+        return null;
+      }),
+      createQueryBuilder: jest.fn().mockReturnValue(qb),
+      update: jest.fn(),
+      findOneByOrFail: jest.fn().mockResolvedValue(offer),
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes("SET status = 'manager_confirmed'")) return [[{ id: offer.id }], 1];
+        if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'offered' }], 1];
+        if (sql.includes('lower(period)')) return [{ starts_at: '2027-01-04T21:00:00Z' }];
+        return [];
+      }),
+    };
+    bindBusinessSchema(manager, 'core', null);
+    bound.push(manager);
+    return { manager, offer, assignment };
+  }
+  const confirm = (f: ReturnType<typeof confirmFixture>) =>
+    applyOfferConfirmation(f.manager, { record: jest.fn() } as any, { notify: jest.fn() } as any, { record: jest.fn() } as any, ctx, f.offer, f.assignment, ctx.userId);
+
+  it.each([
+    ['no per-person role: the shift rate re-read at confirmation', null, 1500],
+    ['a different role with a venue rate: the venue rate', otherRole, 1800],
+  ])('%s', async (_label, personRole, expected) => {
+    const f = confirmFixture(personRole);
+    await confirm(f);
+    expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: expected }));
+  });
+
+  it('a different role with no venue rate falls back to the role default (same precedence as the shift)', async () => {
+    const f = confirmFixture(otherRole, { venueRate: null, defaultRate: 1650 });
+    await confirm(f);
+    expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1650 }));
+  });
+
+  it('409 REQUEST_ROLE_UNPRICED for a different role with no rate at all; nothing is confirmed', async () => {
+    const f = confirmFixture(otherRole, { venueRate: null, defaultRate: 0 });
+    await expect(confirm(f)).rejects.toMatchObject({ response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+    expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, expect.anything(), expect.anything());
+  });
+});

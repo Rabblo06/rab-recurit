@@ -36,6 +36,7 @@ import { NotificationService } from '../../notification/services/notification.se
 import { StaffProfile } from '../../staff/entities/staff-profile.entity';
 import { Venue } from '../../venue/entities/venue.entity';
 import { CreateJobRoleDto } from '../dto/create-job-role.dto';
+import { CreateRequestRoleDto, REQUEST_ROLE_NAME_MAX } from '../dto/create-request-role.dto';
 import { CreateShiftDto } from '../dto/create-shift.dto';
 import { UPDATE_DRAFT_SHIFT_FIELDS, UpdateDraftShiftDto } from '../dto/update-draft-shift.dto';
 import { DeclineShiftRequestDto } from '../dto/decline-shift-request.dto';
@@ -47,7 +48,10 @@ import { SubmitShiftRequestDto } from '../dto/submit-shift-request.dto';
 import { JobRole } from '../entities/job-role.entity';
 import { Shift } from '../entities/shift.entity';
 import { ShiftRequestStaff } from '../entities/shift-request-staff.entity';
-import { VenueRoleRate } from '../entities/venue-role-rate.entity';
+import { ShiftParty } from '../entities/shift-party.entity';
+import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
+import { resolvePayRate } from '../utils/resolve-pay-rate';
+import { SHIFT_PARTY_NAME_MAX } from '../../../database/typeorm/core/shift-party-staff-role-sql';
 import { VenueService } from '../../venue/services/venue.service';
 import { AvailabilityService } from './availability.service';
 
@@ -241,6 +245,70 @@ export class SchedulingService {
       if (this.memberAccess.isFieldVisible(policy, 'payRate') && policy.canRead) return roles;
       return roles.map(({ defaultRatePence: _rate, ...role }) => role as JobRole);
     }, { useReplica: true });
+  }
+
+  /**
+   * POST /shifts/request/roles — a Venue Manager creates a NAME-ONLY job role while building a staffing request (owner
+   * authorization 2026-12-03). Layers: route PermissionGuard(STAFFING_REQUEST_CREATE) + venue_manager_app → the same flag
+   * re-checked HERE in the tenant transaction (403; jobs / other services never pass the guard) → Venue Manager scope only
+   * (403 for anyone else: managers keep the console's own createJobRole) → the venue must be one of the caller's assigned
+   * venues, in the session's organisation and workspace, not archived (404 / 409; the workspace and organisation come from
+   * the session, never the body) → workspace RLS on job_role. Duplicates are refused case-insensitively (409) under a
+   * transaction advisory lock on (workspace, lower(name)), so two concurrent creates of "Host" / "host" cannot both pass;
+   * the existing (organisation, workspace, name) unique key still turns any other race into 409. The role's default rate is
+   * 0 and no rate field is accepted (400): managers keep rate administration. Audited as job_role.created.
+   */
+  async createRequestRole(ctx: AuthContext, dto: CreateRequestRoleDto): Promise<JobRole> {
+    // Anti mass-assignment for internal callers too (the DTO's forbidNonWhitelisted covers HTTP).
+    if (Object.keys(dto ?? {}).some((key) => key !== 'venueId' && key !== 'name')) throw new BadRequestException('Only a venue and a role name can be sent.');
+    const name = typeof dto?.name === 'string' ? dto.name.trim() : '';
+    if (!name || name.length > REQUEST_ROLE_NAME_MAX) throw new BadRequestException(`Enter a role name of 1 to ${REQUEST_ROLE_NAME_MAX} characters.`);
+    this.resourceScope.assertHasWorkspace(ctx);
+    try {
+      return await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+        await this.assertFlagTx(manager, ctx, PermissionFlag.STAFFING_REQUEST_CREATE, 'You cannot create request roles.');
+        const scope = await this.resourceScope.resolveTx(manager, ctx);
+        if (scope.kind !== 'venue') throw new ForbiddenException('Venue manager required.');
+        if (!scope.venueIds.includes(dto.venueId)) throw new NotFoundException('Venue not found.');
+        const venue = await this.venueService.assertVenueAccessibleTx(manager, ctx, dto.venueId);
+        if (!venue.workspaceId || venue.workspaceId !== ctx.workspaceId || venue.organisationId !== ctx.organisationId) throw new NotFoundException('Venue not found.');
+        this.venueService.assertVenueNotArchived(venue);
+        // The role joins the workspace OWNER's catalogue (GET /job-roles lists a manager's roles by created_by), so the
+        // console sees it. Read under RLS from the session's own workspace; never a request value.
+        const [workspace] = await manager.query<Array<{ owner_user_id: string }>>(
+          `SELECT owner_user_id FROM core.manager_workspace WHERE id = $1 AND organisation_id = $2 AND status = 'active'`,
+          [ctx.workspaceId, ctx.organisationId],
+        );
+        if (!workspace?.owner_user_id) throw new NotFoundException('Venue not found.');
+        // Serialise case-insensitive creates of one name in one workspace (released at COMMIT / ROLLBACK).
+        await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`request-role:${ctx.workspaceId}:${name.toLowerCase()}`]);
+        const duplicate = await manager
+          .createQueryBuilder(JobRole, 'role')
+          .where('role.organisationId = :org AND role.workspaceId = :workspace', { org: ctx.organisationId, workspace: ctx.workspaceId })
+          .andWhere('lower(btrim(role.name)) = lower(:name)', { name })
+          .getOne();
+        if (duplicate) throw new ConflictException('A role with this name already exists.');
+        const role = await manager.save(
+          manager.create(JobRole, {
+            organisationId: ctx.organisationId!,
+            workspaceId: ctx.workspaceId!,
+            createdBy: workspace.owner_user_id,
+            name,
+            defaultRatePence: 0,
+          }),
+        );
+        await this.auditService.record(manager, ctx, AuditAction.JOB_ROLE_CREATED, {
+          entityType: 'job_role',
+          entityId: role.id,
+          metadata: { name, source: 'venue_manager_request', venueId: venue.id },
+        });
+        return role;
+      });
+    } catch (e) {
+      // A concurrent console create of the same exact name: the unique key answers, kept generic (no other row disclosed).
+      if (e instanceof QueryFailedError && (e as unknown as { code?: string }).code === '23505') throw new ConflictException('A role with this name already exists.');
+      throw e;
+    }
   }
 
   async createJobRole(ctx: AuthContext, dto: CreateJobRoleDto): Promise<JobRole> {
@@ -664,6 +732,23 @@ export class SchedulingService {
     }, { useReplica: true });
   }
 
+  /**
+   * GET /shifts/sent/:id (Venue Manager app): the request row of listSentShifts (same scope: the caller's own request at one
+   * of their assigned venues, 404 otherwise) plus who was requested, each with their effective role and window. Read back
+   * WITHOUT email (the Venue Manager sees names and roles only). Two reads, each with its own permission and scope checks.
+   */
+  async getSentShift(ctx: AuthContext, id: string) {
+    const result = await this.listSentShifts(ctx, {}, id);
+    const requested = await this.getRequestedStaff(ctx, id);
+    return {
+      ...result.data[0],
+      requestedStaff: requested.map((row) => ({
+        staffProfileId: row.staffProfileId, firstName: row.firstName, lastName: row.lastName,
+        jobRoleId: row.jobRoleId, roleName: row.roleName, startsAt: row.startsAt, endsAt: row.endsAt,
+      })),
+    };
+  }
+
   async get(ctx: AuthContext, id: string): Promise<Shift> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // SF-2 layer 2: schedule.view first, 403 for any id (never an existence oracle); out of scope stays 404 below.
@@ -683,26 +768,14 @@ export class SchedulingService {
    * always wins over both. Public (not private) and takes an already-open,
    * transaction-participating `manager` — `OfferService.createShiftAndSend`
    * reuses this rather than duplicating the lookup for its own shift-creation
-   * path.
+   * path. The body lives in utils/resolve-pay-rate.ts (unchanged), shared with
+   * the offer confirmation path for a per-person request role.
    */
   async resolvePayRate(
     manager: EntityManager,
     params: { venueId: string; jobRoleId: string; startsAt: string; payRatePence?: number },
   ): Promise<number> {
-    if (params.payRatePence !== undefined) return params.payRatePence;
-
-    const rate = await manager
-      .createQueryBuilder(VenueRoleRate, 'r')
-      .where('r.venue_id = :venueId', { venueId: params.venueId })
-      .andWhere('r.job_role_id = :jobRoleId', { jobRoleId: params.jobRoleId })
-      .andWhere('r.effective_from <= :start', { start: params.startsAt })
-      .andWhere('(r.effective_to IS NULL OR r.effective_to >= :start)', { start: params.startsAt })
-      .orderBy('r.effective_from', 'DESC')
-      .getOne();
-    if (rate) return rate.payRatePence;
-
-    const jobRole = await manager.findOne(JobRole, { where: { id: params.jobRoleId } });
-    return jobRole?.defaultRatePence ?? 0;
+    return resolvePayRate(manager, params);
   }
 
   /**
@@ -1036,6 +1109,23 @@ export class SchedulingService {
       if (new Set(dto.staffProfileIds).size !== dto.staffProfileIds.length || !dto.staffProfileIds.length || dto.staffProfileIds.length > dto.staffRequired) throw new BadRequestException('Invalid staff selection.');
       const overrides = new Map((dto.staffAssignments ?? []).map(a => [a.staffProfileId, a]));
       if (overrides.size !== (dto.staffAssignments ?? []).length || [...overrides.keys()].some(id => !dto.staffProfileIds.includes(id))) throw new BadRequestException('Invalid assignment selection.');
+      // Party name: trimmed, at most SHIFT_PARTY_NAME_MAX, blank = none (the DTO trims too; internal callers are re-checked).
+      if (dto.partyName != null && typeof dto.partyName !== 'string') throw new BadRequestException('Party name must be text.');
+      const partyName = dto.partyName?.trim() || null;
+      if (partyName && partyName.length > SHIFT_PARTY_NAME_MAX) throw new BadRequestException(`Party name must be at most ${SHIFT_PARTY_NAME_MAX} characters.`);
+      // Per-person roles: only a role DIFFERENT from the request's is recorded (core.shift_staff_role); each one must be a
+      // job role of the venue's own workspace and organisation (404 otherwise, the same answer as a missing role) and not
+      // archived (409). A role never carries a rate from the client: the rate is resolved for it at send and confirmation.
+      const staffRoles = new Map<string, string>();
+      for (const [staffProfileId, value] of overrides) {
+        if (value.jobRoleId && value.jobRoleId !== dto.jobRoleId) staffRoles.set(staffProfileId, value.jobRoleId);
+      }
+      for (const roleId of new Set(staffRoles.values())) {
+        const role = await manager.findOne(JobRole, { where: { id: roleId } });
+        if (!role || role.organisationId !== ctx.organisationId || !venue.workspaceId || role.workspaceId !== venue.workspaceId) throw new NotFoundException('Job role not found.');
+        await this.assertJobRoleOwned(manager, ctx, role);
+        this.assertJobRoleNotArchived(role);
+      }
       const parent = { startsAt: new Date(dto.startsAt), endsAt: new Date(dto.endsAt) };
       const breakMinutes = dto.breakMinutes ?? venue.defaultBreakMinutes ?? 30;
       validateAssignmentTime(parent, parent, breakMinutes);
@@ -1091,11 +1181,27 @@ export class SchedulingService {
           breakMinutes: overrides.get(staffProfileId)?.breakMinutes ?? null,
         })),
       );
+      // core tables (always schema-qualified through their entities), in the same transaction as the shift: RLS WITH CHECK
+      // binds organisation, workspace and created_by = the caller.
+      if (partyName) {
+        await manager.insert(ShiftParty, {
+          shiftId: saved.id, organisationId: ctx.organisationId!, workspaceId: venue.workspaceId!, partyName, createdBy: ctx.userId,
+        });
+      }
+      if (staffRoles.size) {
+        await manager.insert(ShiftStaffRole, [...staffRoles].map(([staffProfileId, jobRoleId]) => ({
+          shiftId: saved.id, staffProfileId, organisationId: ctx.organisationId!, workspaceId: venue.workspaceId!, jobRoleId, createdBy: ctx.userId,
+        })));
+      }
 
       await this.auditService.record(manager, ctx, AuditAction.SHIFT_REQUEST_SUBMITTED, {
         entityType: 'shift',
         entityId: saved.id,
-        metadata: { venueId: dto.venueId, jobRoleId: dto.jobRoleId, staffRequired: dto.staffRequired, staffProfileIds: dto.staffProfileIds },
+        metadata: {
+          venueId: dto.venueId, jobRoleId: dto.jobRoleId, staffRequired: dto.staffRequired, staffProfileIds: dto.staffProfileIds,
+          ...(staffRoles.size ? { staffJobRoles: Object.fromEntries(staffRoles) } : {}),
+          ...(partyName ? { partyName } : {}),
+        },
       });
       for (const conflict of acknowledgedConflicts) {
         await this.auditService.record(manager, ctx, AuditAction.SHIFT_REQUEST_AVAILABILITY_CONFLICT_ACKNOWLEDGED, {
@@ -1141,7 +1247,7 @@ export class SchedulingService {
    * manager even clicks Approve — `OfferService.approveShiftRequest` re-runs
    * this exact same check server-side regardless of what the UI shows.
    */
-  async getRequestedStaff(ctx: AuthContext, shiftId: string): Promise<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; available: boolean; startsAt: Date; endsAt: Date }[]> {
+  async getRequestedStaff(ctx: AuthContext, shiftId: string): Promise<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; available: boolean; startsAt: Date; endsAt: Date; jobRoleId: string; roleName: string | null }[]> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertFlagTx(manager, ctx, PermissionFlag.SCHEDULE_VIEW, 'Permission required.');
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
@@ -1156,6 +1262,9 @@ export class SchedulingService {
         .createQueryBuilder(ShiftRequestStaff, 'rs')
         .innerJoin(StaffProfile, 'sp', 'sp.id = rs.staffProfileId')
         .innerJoin(User, 'u', 'u.id = sp.userId')
+        // The person's own role (core.shift_staff_role), else the shift's: COALESCE, the one rule (utils/staff-role.ts).
+        .leftJoin(ShiftStaffRole, 'ssr', 'ssr.shiftId = rs.shiftId AND ssr.staffProfileId = rs.staffProfileId')
+        .leftJoin(JobRole, 'personRole', 'personRole.id = COALESCE(ssr.jobRoleId, :defaultRoleId)', { defaultRoleId: shift.jobRoleId })
         .where('rs.shiftId = :shiftId', { shiftId })
         .andWhere(staffFilter.sql, staffFilter.named)
         .orderBy('u.firstName', 'ASC')
@@ -1164,10 +1273,11 @@ export class SchedulingService {
         .addSelect('u.lastName', 'lastName')
         .addSelect('u.email', 'email')
         .addSelect('rs.startsAt', 'startsAt').addSelect('rs.endsAt', 'endsAt').addSelect('rs.breakMinutes', 'breakMinutes')
+        .addSelect('COALESCE(ssr.jobRoleId, :defaultRoleId)', 'jobRoleId').addSelect('personRole.name', 'roleName')
         .addSelect('(u.status = :activeStatus AND sp.employmentStatus = :activeEmployment)', 'stillActive')
         .setParameter('activeStatus', UserStatus.ACTIVE)
         .setParameter('activeEmployment', EmploymentStatus.ACTIVE)
-        .getRawMany<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; startsAt: Date | null; endsAt: Date | null }>();
+        .getRawMany<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; startsAt: Date | null; endsAt: Date | null; jobRoleId: string; roleName: string | null }>();
       return Promise.all(rows.map(async row => {
         const startsAt = row.startsAt ?? defaultAssignmentTime(shift).startsAt, endsAt = row.endsAt ?? defaultAssignmentTime(shift).endsAt;
         const busy = await this.availabilityService.findBusyStaffIds(manager, [row.staffProfileId], startsAt, endsAt, shift.id);
@@ -1216,6 +1326,9 @@ export class SchedulingService {
 
     const result = await manager.delete(ShiftRequestStaff, { shiftId, staffProfileId });
     if (!result.affected) throw new NotFoundException('This staff member is not on the request.');
+    // Their per-person role goes with them (pending request only, checked above): re-adding them later starts from the
+    // shift's role, never a stale one.
+    await manager.delete(ShiftStaffRole, { shiftId, staffProfileId });
 
     const [staffUser, remainingCount] = await Promise.all([
       manager

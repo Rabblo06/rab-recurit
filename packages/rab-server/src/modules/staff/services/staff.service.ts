@@ -391,7 +391,9 @@ export class StaffService {
             AND (:tag::text IS NULL OR (:tag = 'favourite' AND t.is_favourite) OR (:tag = 'emergency' AND t.is_emergency)))`,
           { teamUserId: ctx.userId, venueIds: scope.venueIds, tag: dto.tag ?? null })
         .leftJoin(JobRole, 'jr', 'jr.id = sp.jobRoleId');
-      if (dto.q?.trim()) query.andWhere("(u.firstName ILIKE :q OR u.lastName ILIKE :q OR CONCAT(u.firstName, ' ', u.lastName) ILIKE :q)", { q: toIlikePattern(dto.q.trim()) });
+      // Name OR job-role name (owner handoff 2026-12-03: a Venue Manager searches their team for "Bartender"). Only narrows the
+      // rows the team EXISTS above already allows; the role is the person's own (sp.job_role_id, LEFT JOIN, same tenant).
+      if (dto.q?.trim()) query.andWhere("(u.firstName ILIKE :q OR u.lastName ILIKE :q OR CONCAT(u.firstName, ' ', u.lastName) ILIKE :q OR jr.name ILIKE :q)", { q: toIlikePattern(dto.q.trim()) });
       if (dto.status) query.andWhere('sp.employmentStatus = :status', { status: dto.status });
       const total = await query.getCount();
       const { skip, take } = paginationSkipTake(dto);
