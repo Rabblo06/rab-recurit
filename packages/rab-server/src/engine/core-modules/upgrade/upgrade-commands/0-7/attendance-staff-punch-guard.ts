@@ -1,6 +1,6 @@
 /**
- * Security finding ATT-GUARD (review of #353, LOW / defence in depth; architecture §5.7 layers 4 and 5). DRAFT — NEW SQL, owner
- * SQL review FIRST; never edited after merge once approved.
+ * Security finding ATT-GUARD (review of #353, LOW / defence in depth; architecture §5.7 layers 4 and 5), with the #368 review
+ * follow-ups (2026-12-07). DRAFT — NEW SQL, owner SQL review FIRST; never edited after merge once approved.
  *
  * THE statements, in one place, for every copy of `attendance`:
  *   - `core.attendance` (HWS off: production today): migration AttendanceStaffPunchGuard1786722160000;
@@ -9,45 +9,82 @@
  *     function already resolves its lookups through TG_TABLE_SCHEMA, so that command only has to create the trigger.
  *
  * The gap: `attendance_tenant` (FOR ALL) binds only organisation + workspace, and no trigger or column grant limits what a
- * write may change. A staff member's own database session (the runtime login, their tenant context bound, rab.user_id = their
- * user) could therefore UPDATE their own clock_in_at / clock_out_at / worked_minutes / earned_pence / break_minutes, INSERT a
- * finished attendance with invented times, or DELETE their record and insert a new one. The API never does this (the service
- * writes only server timestamps), but the database itself did not refuse it.
+ * write may change. Any session of the workspace (the runtime login, a tenant context bound) could therefore UPDATE, INSERT
+ * or DELETE any attendance row: a staff member rewriting their own clock_in_at / worked_minutes / earned_pence, or a
+ * colleague's row. The API never does this (the service writes only server timestamps and scopes every write), but the
+ * database itself did not refuse it.
  *
- * What it does: one ROW-level BEFORE INSERT OR UPDATE OR DELETE trigger calling core.attendance_staff_punch_guard(). The guard
- * applies only when the caller IS the staff member the row is about (before or after the change). For that caller exactly the
- * two punches the service performs are admitted, and nothing else:
- *   - INSERT = their own live clock-in (AttendanceService.clockIn): status `clocked_in`, method `staff`, on their own
- *     `confirmed` booking for that shift, clock_in_at within ±120 s of the database's now() (the owner's ±2 minute rule for
- *     staff times, the same constant as #353's break guard), and every clock-out, pay, break, on-behalf and post-shift column
- *     empty;
- *   - UPDATE = their own live clock-out of an OPEN row (AttendanceService.performClockOut, manual or automatic geofence):
- *     `clocked_in` / `on_break` -> `clocked_out`, clock_out_at within ±120 s of now() and not before clock_in_at,
- *     worked_minutes no more than the elapsed whole minutes (rounded up), location_verified never turned off, and only the
- *     columns that UPDATE writes may change (an allow-list: a column added later is frozen for the staff member by default);
- *   - DELETE: refused.
- * Everything else by that caller is refused with 42501 (a time outside the window with 23514, constraint
- * attendance_staff_punch_window, as #353 does). Owner roles (crewflow, rab_secure_owner) and superusers pass: definers,
- * migrations and foreign-key actions, which run as the table owner. Everyone who is NOT the row's staff member passes
- * unchanged: managers' corrections, on-behalf punches, recorded attendance and finalisation, and the Worker (it binds no
- * user, so it is never the subject). Who may touch which ROW is the RLS policy's job (#305 narrows attendance_tenant to
- * staff-own-or-manager); this guard limits WHAT the row's own staff member may write.
+ * What it does: one ROW-level BEFORE INSERT OR UPDATE OR DELETE trigger calling core.attendance_staff_punch_guard().
+ *   1. Owner roles (crewflow, rab_secure_owner) and superusers pass: definers, migrations and foreign-key actions, which run
+ *      as the table owner.
+ *   2. The caller IS the staff member the row is about (before or after the change): exactly the two punches the service
+ *      performs are admitted, nothing else (DELETE refused):
+ *      - INSERT = their own live clock-in (AttendanceService.clockIn): their own `confirmed` booking for that shift; status
+ *        `clocked_in`, method `staff`; clock_in_at no earlier than the booking's effective start minus
+ *        ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES (assertClockWindow's opening); location_verified only with clock-in
+ *        coordinates at a venue that enforces its geofence (verifyLocation never verifies otherwise); only the columns
+ *        clockIn writes may be set (an allow-list: every other column must be NULL, so a column added later is empty for a
+ *        staff insert by default); clock_in_at and created_at within ±120 s of the statement's server time;
+ *      - UPDATE = their own live clock-out of an OPEN row (AttendanceService.performClockOut, manual or automatic geofence):
+ *        `clocked_in` / `on_break` -> `clocked_out`, clock_out_at within ±120 s of the statement's server time and not
+ *        before clock_in_at, worked_minutes no more than @rab/shared computeWorkedMinutes gives for these two stamps and
+ *        the effective scheduled break (the same rule, see below), location_verified never turned off and turned on only
+ *        with clock-out coordinates, and only the columns that UPDATE writes may change (an allow-list).
+ *   3. Anyone else must positively be one of: the Worker (rab.actor_type 'worker' with NO user bound: the attendance
+ *      monitor, the post-shift lifecycle); a non-venue manager of THIS workspace (manager_profile.type <> 'venue',
+ *      payroll_record_select's payrollManager); a Venue Manager of the row's shift's venue (before and after the change:
+ *      manager_venue of this workspace). Everyone else is refused (42501), so Staff C can no longer write Staff A's row.
+ *      The three clauses are #305's attendance_tenant predicate (the row scope that PR adds as RLS), applied here to writes.
+ * A refusal is 42501; a staff stamp outside the window is 23514 with constraint attendance_staff_punch_window (as #353's
+ * break window). Every message starts with `attendance: ` so AttendanceService can map them to 409 (never a 500).
  *
- * worked_minutes is bounded, not recomputed: the one calculation stays in @rab/shared duration.ts (CLAUDE.md). earned_pence is
- * not recomputed either: payroll finalisation re-derives it from worked_minutes and the booking's rate snapshot and refuses a
- * mismatch (PayrollService), and payroll_record's INSERT policy requires the figures to mirror the attendance exactly.
+ * worked_minutes: the bound is computeWorkedMinutes exactly as performClockOut calls it: gross = round(elapsed ms / 60000)
+ * (elapsed from millisecond-truncated stamps, as the JavaScript Dates the service holds), unpaid break =
+ * attendance.break_minutes ?? shift_assignment.break_minutes ?? shift.break_minutes (no recorded breaks exist before #353,
+ * breaksPaidByDefault is not passed), worked = max(0, gross - break). The guard does not recompute the stored value; it only
+ * refuses more than that. earned_pence is not recomputed either: payroll finalisation re-derives it from worked_minutes and
+ * the booking's rate snapshot and refuses a mismatch (PayrollService), and payroll_record's INSERT policy requires the
+ * figures to mirror the attendance exactly.
  *
- * Reads run under the caller's own RLS (SECURITY INVOKER), as core.payroll_record_guard() and #353's break guard: the
- * caller's own staff_profile row is the one the service itself reads to clock in, so it is visible to them.
+ * Reads run under the caller's own RLS (SECURITY INVOKER), as core.payroll_record_guard() and #353's break guard: the rows
+ * looked up (their own staff_profile, booking, shift, venue; a manager's own manager_profile and manager_venue rows) are
+ * the ones the service itself reads on the same path. A row the caller cannot see makes the decision false (fail closed).
  */
 export const ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION = 'core.attendance_staff_punch_guard';
 export const ATTENDANCE_STAFF_PUNCH_GUARD_TRIGGER = 'attendance_staff_punch_guard';
 /** ROW (1) + BEFORE (2) + INSERT (4) + DELETE (8) + UPDATE (16). */
 export const ATTENDANCE_STAFF_PUNCH_GUARD_TGTYPE = 31;
-/** A staff punch must be this close to the database's now() (owner, 2026-11-21: ±2 minutes; #353 uses the same value). */
+/** A staff punch must be this close to the statement's server time (owner, 2026-11-21: ±2 minutes; #353 uses the same value). */
 export const ATTENDANCE_STAFF_PUNCH_TOLERANCE_SECONDS = 120;
+/**
+ * The earliest a staff member may clock in, in minutes before their booking's effective start: CLOCK_IN_EARLY_MINUTES'
+ * default, which assertClockWindow uses. The environment refuses to boot with a larger CLOCK_IN_EARLY_MINUTES
+ * (env.validation.ts), so the API never admits a clock-in this guard refuses; raising it needs a migration replacing the guard.
+ */
+export const ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES = 15;
 /** The constraint name a time outside the window reports (23514), so a service can map it like #353's break window. */
 export const ATTENDANCE_STAFF_PUNCH_WINDOW = 'attendance_staff_punch_window';
+/** Every guard message starts with this, so the service can tell the guard's 42501 from any other. */
+export const ATTENDANCE_GUARD_MESSAGE_PREFIX = 'attendance: ';
+/** The only columns the staff member's own clock-in may set (exactly what clockIn's INSERT writes, plus the defaults). */
+export const ATTENDANCE_STAFF_CLOCK_IN_COLUMNS = [
+  'id',
+  'organisation_id',
+  'workspace_id',
+  'shift_assignment_id',
+  'shift_id',
+  'staff_profile_id',
+  'clock_in_at',
+  'status',
+  'clock_in_lat',
+  'clock_in_lng',
+  'clock_in_accuracy_m',
+  'location_verified',
+  'clock_in_method',
+  'clock_in_captured_at',
+  'created_at',
+  'updated_at',
+] as const;
 /** The only columns the staff member's own clock-out may change (exactly what performClockOut's UPDATE writes). */
 export const ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS = [
   'status',
@@ -64,17 +101,26 @@ export const ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS = [
 
 const list = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(', ');
 const T = ATTENDANCE_STAFF_PUNCH_TOLERANCE_SECONDS;
+const E = ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES;
+const P = ATTENDANCE_GUARD_MESSAGE_PREFIX;
+/** A Venue Manager of the given shift's venue (manager_venue of this workspace), read under the caller's RLS. $1 = shift id. */
+const VENUE_MANAGER_OF_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift s JOIN %I.manager_venue mv ON mv.venue_id = s.venue_id JOIN core.manager_profile mp ON mp.id = mv.manager_profile_id WHERE s.id = $1 AND mp.user_id = core.current_uid() AND mp.type = ''venue'' AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mv.organisation_id = core.current_org() AND mv.workspace_id = core.current_workspace())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
 
 /** The core-only trigger function (every copy's trigger calls it). Owner crewflow, EXECUTE revoked from PUBLIC. */
-// sql-injection-reviewed: the function name, column list, constraint name and tolerance are constants of this file; no input reaches this DDL.
+// sql-injection-reviewed: the function name, column lists, constraint name, message prefix, lookup text and numeric limits are constants of this file; no input reaches this DDL.
 export const ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION_SQL = `CREATE FUNCTION ${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $guard$
 DECLARE
+  v_ts timestamptz := pg_catalog.statement_timestamp();
   v_own boolean;
-  v_seat boolean;
+  v_ok boolean;
+  v_vm boolean;
+  v_start timestamptz;
+  v_geofence boolean;
+  v_break integer;
   c text;
 BEGIN
   IF current_user IN ('crewflow'::name, 'rab_secure_owner'::name)
@@ -93,28 +139,60 @@ BEGIN
     EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %I.staff_profile sp WHERE sp.id IN ($1, $2) AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA)
       INTO v_own USING OLD.staff_profile_id, NEW.staff_profile_id;
   END IF;
+
   IF v_own IS NOT TRUE THEN
+    -- Not the row's staff member: only the Worker (no user bound), a non-venue manager of this workspace, or a Venue
+    -- Manager of the row's shift's venue (before and after the change). Anyone else is refused.
+    IF pg_catalog.current_setting('rab.actor_type', true) = 'worker' AND core.current_uid() IS NULL THEN
+      IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+      RETURN NEW;
+    END IF;
+    SELECT EXISTS (SELECT 1 FROM core.manager_profile mp
+                    WHERE mp.user_id = core.current_uid() AND mp.organisation_id = core.current_org()
+                      AND mp.workspace_id = core.current_workspace() AND mp.type <> 'venue')
+      INTO v_ok;
+    IF v_ok IS NOT TRUE THEN
+      v_ok := true;
+      IF TG_OP IN ('UPDATE', 'DELETE') THEN
+        EXECUTE pg_catalog.format(${VENUE_MANAGER_OF_SHIFT}) INTO v_vm USING OLD.shift_id;
+        v_ok := v_ok AND coalesce(v_vm, false);
+      END IF;
+      IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        EXECUTE pg_catalog.format(${VENUE_MANAGER_OF_SHIFT}) INTO v_vm USING NEW.shift_id;
+        v_ok := v_ok AND coalesce(v_vm, false);
+      END IF;
+    END IF;
+    IF v_ok IS NOT TRUE THEN
+      RAISE EXCEPTION '${P}only the staff member it is about, a manager of this workspace, a Venue Manager of its venue or the Worker may write this attendance'
+        USING ERRCODE = '42501';
+    END IF;
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
 
   IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'attendance: a staff member cannot delete their own attendance' USING ERRCODE = '42501';
+    RAISE EXCEPTION '${P}a staff member cannot delete their own attendance' USING ERRCODE = '42501';
   END IF;
 
   IF TG_OP = 'INSERT' THEN
-    EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %I.shift_assignment sa WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.shift_id = $3 AND sa.status = ''confirmed'')', TG_TABLE_SCHEMA)
-      INTO v_seat USING NEW.shift_assignment_id, NEW.staff_profile_id, NEW.shift_id;
-    IF NOT coalesce(v_seat AND NEW.status = 'clocked_in' AND NEW.clock_in_method = 'staff'
-       AND NEW.clock_in_by IS NULL AND NEW.clock_in_reason IS NULL
-       AND NEW.clock_out_at IS NULL AND NEW.clock_out_lat IS NULL AND NEW.clock_out_lng IS NULL
-       AND NEW.clock_out_accuracy_m IS NULL AND NEW.clock_out_method IS NULL AND NEW.clock_out_by IS NULL
-       AND NEW.clock_out_reason IS NULL AND NEW.worked_minutes IS NULL AND NEW.earned_pence IS NULL
-       AND NEW.break_minutes IS NULL AND NEW.post_shift_completed_at IS NULL AND NEW.post_shift_expired_at IS NULL, false) THEN
-      RAISE EXCEPTION 'attendance: a staff member may insert only their own live clock-in on their confirmed booking' USING ERRCODE = '42501';
+    -- Only the columns the live clock-in writes may be set; every other column stays empty.
+    FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
+      IF NOT (c = ANY (ARRAY[${list(ATTENDANCE_STAFF_CLOCK_IN_COLUMNS)}]))
+         AND pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM 'null' THEN
+        RAISE EXCEPTION '${P}column % must be empty on a staff member''s own clock-in', c USING ERRCODE = '42501';
+      END IF;
+    END LOOP;
+    -- Their own confirmed booking for this shift: its effective start (assignment period, else the shift) and the venue's geofence.
+    EXECUTE pg_catalog.format('SELECT COALESCE(pg_catalog.lower(sa.period), s.starts_at), v.enforce_geofence FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.shift_id = $3 AND sa.status = ''confirmed''', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
+      INTO v_start, v_geofence USING NEW.shift_assignment_id, NEW.staff_profile_id, NEW.shift_id;
+    IF NOT coalesce(v_start IS NOT NULL AND NEW.status = 'clocked_in' AND NEW.clock_in_method = 'staff'
+       AND NEW.clock_in_at >= v_start - pg_catalog.make_interval(mins => ${E})
+       AND (NOT NEW.location_verified OR (NEW.clock_in_lat IS NOT NULL AND NEW.clock_in_lng IS NOT NULL AND v_geofence)), false) THEN
+      RAISE EXCEPTION '${P}a staff member may insert only their own live clock-in on their confirmed booking, inside its clock-in window' USING ERRCODE = '42501';
     END IF;
-    IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - pg_catalog.now()))) <= ${T}, false) THEN
-      RAISE EXCEPTION 'attendance: a staff clock-in must be within ${T} seconds of the server time'
+    IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - v_ts))) <= ${T}
+       AND pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.created_at - v_ts))) <= ${T}, false) THEN
+      RAISE EXCEPTION '${P}a staff clock-in must be within ${T} seconds of the server time'
         USING ERRCODE = '23514', CONSTRAINT = '${ATTENDANCE_STAFF_PUNCH_WINDOW}';
     END IF;
     RETURN NEW;
@@ -124,21 +202,26 @@ BEGIN
   FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
     IF NOT (c = ANY (ARRAY[${list(ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS)}]))
        AND (pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) -> c) THEN
-      RAISE EXCEPTION 'attendance: column % is not writable by the staff member the row is about', c USING ERRCODE = '42501';
+      RAISE EXCEPTION '${P}column % is not writable by the staff member the row is about', c USING ERRCODE = '42501';
     END IF;
   END LOOP;
-  -- ... and only as that clock-out: an open row closed once, at server time.
+  -- ... and only as that clock-out: an open row closed once, at server time, with no more worked minutes than
+  -- computeWorkedMinutes gives (gross rounded minutes minus the effective scheduled unpaid break, never below zero).
+  EXECUTE pg_catalog.format('SELECT COALESCE(sa.break_minutes, s.break_minutes) FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id WHERE sa.id = $1', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
+    INTO v_break USING OLD.shift_assignment_id;
   IF NOT coalesce(OLD.status IN ('clocked_in', 'on_break') AND OLD.clock_out_at IS NULL
        AND NEW.status = 'clocked_out' AND NEW.clock_out_method IN ('manual', 'auto_geofence')
        AND NEW.clock_out_at >= NEW.clock_in_at
        AND NEW.worked_minutes >= 0
-       AND NEW.worked_minutes <= pg_catalog.ceil(EXTRACT(EPOCH FROM (NEW.clock_out_at - NEW.clock_in_at)) / 60)
+       AND NEW.worked_minutes <= GREATEST(0, pg_catalog.round(EXTRACT(EPOCH FROM (pg_catalog.date_trunc('milliseconds', NEW.clock_out_at)
+             - pg_catalog.date_trunc('milliseconds', NEW.clock_in_at))) / 60) - COALESCE(OLD.break_minutes, v_break))
        AND NEW.earned_pence >= 0
-       AND (NEW.location_verified OR NOT OLD.location_verified), false) THEN
-    RAISE EXCEPTION 'attendance: a staff member may only clock out their own open attendance' USING ERRCODE = '42501';
+       AND (NEW.location_verified OR NOT OLD.location_verified)
+       AND (NOT NEW.location_verified OR OLD.location_verified OR (NEW.clock_out_lat IS NOT NULL AND NEW.clock_out_lng IS NOT NULL)), false) THEN
+    RAISE EXCEPTION '${P}a staff member may only clock out their own open attendance' USING ERRCODE = '42501';
   END IF;
-  IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_out_at - pg_catalog.now()))) <= ${T}, false) THEN
-    RAISE EXCEPTION 'attendance: a staff clock-out must be within ${T} seconds of the server time'
+  IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_out_at - v_ts))) <= ${T}, false) THEN
+    RAISE EXCEPTION '${P}a staff clock-out must be within ${T} seconds of the server time'
       USING ERRCODE = '23514', CONSTRAINT = '${ATTENDANCE_STAFF_PUNCH_WINDOW}';
   END IF;
   RETURN NEW;

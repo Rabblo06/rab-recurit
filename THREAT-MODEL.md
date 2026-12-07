@@ -10740,45 +10740,90 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   `performClockOut`.
 - **Change.** Migration AttendanceStaffPunchGuard1786722160000: `core.attendance_staff_punch_guard()` (plpgsql, SECURITY
   INVOKER, search_path pinned, owner crewflow, no PUBLIC EXECUTE) and one ROW BEFORE INSERT OR UPDATE OR DELETE trigger on
-  `core.attendance`. When the caller is the staff member the row is about (before or after the change), only the two punches
-  the service performs pass: INSERT = their live clock-in (status `clocked_in`, method `staff`, their own `confirmed` booking
-  for that shift, every clock-out / pay / break / on-behalf / post-shift column empty) and UPDATE = their live clock-out of an
-  OPEN row (`clocked_in` / `on_break` -> `clocked_out`, method `manual` / `auto_geofence`, worked_minutes <= the elapsed
-  minutes rounded up, location_verified never turned off, and only the ten columns that UPDATE writes may change: an
-  allow-list, so a later column is frozen for staff by default). Both stamps must be within ±120 s of the database's now()
-  (the owner's ±2 minute rule for staff times, as #353's break guard); outside it is 23514 `attendance_staff_punch_window`,
-  everything else 42501; DELETE is always refused for them. Every decision is `coalesce(..., false)`: a NULL never admits a
-  write. Owner roles, superusers, definers and foreign-key actions pass; anyone who is not the row's staff member (managers'
-  corrections, on-behalf punches, recorded attendance, finalisation; the Worker, which binds no user) is unchanged.
-- **Assumption flagged for the owner (not invented silently).** The guard keys on "the caller is the row's staff member",
-  not on roles, so a user who is BOTH a manager and the staff member on a row cannot correct their own attendance times in
-  the database (they can still punch in and out). This mirrors the owner's existing segregation rule on payroll
-  (`payroll_record_update`: the approver is never the staff member the hours belong to). Reversal: add a manager exemption to
-  the subject test.
-- **Not here.** Row scope (Staff B writing Staff A's row) is the RLS policy's job: #305 narrows `attendance_tenant` to
-  staff-own-or-manager; until it lands, a colleague's session can still change another staff member's row (no pay gain for
-  themselves). The workspace-schema copies (HWS on; production runs HWS off) need a structure level of their own after the
-  levels the open 0.7.0 PRs hold (#177 / #243 / #300 / #310 / #353); the function already resolves its lookups through
-  `TG_TABLE_SCHEMA`, so that command only creates the trigger. `attendance_correction` is already insert-only for the runtime
-  (AttendanceCorrectionInsertOnly1786722110000) and RESTRICTed (1786722115000). #353 (staff breaks) moves a staff member's
-  own row `clocked_in` <-> `on_break`: when it lands it must extend this guard (a new migration), or its break start / end
-  is refused by design.
-- **Residual risk.** (1) Within the one clock-out, worked_minutes is bounded by elapsed time, not recomputed (the one
-  calculation stays in @rab/shared duration.ts), so a forged clock-out could skip the unpaid break; the attendance is
-  reviewed by a manager before finalisation. (2) earned_pence is not recomputed; payroll finalisation re-derives it from
-  worked_minutes and the booking's rate snapshot and refuses a mismatch, and `payroll_record_insert` requires the figures to
-  mirror. (3) ±120 s of skew in either stamp (a few minutes of pay at most). (4) Geofence evidence columns (lat / lng /
-  location_verified false -> true) come from the device and cannot be verified in SQL. (5) An injected statement can
-  `SET ROLE crewflow` or disable the trigger (BC-01, owner-accepted); the semantic posture monitor pins the function body and
-  the trigger (detection, not prevention). (6) The subject test reads the caller's own `staff_profile` under their RLS (the
-  same row the service reads to clock in); if that row were hidden from them the guard would not apply.
+  `core.attendance`. Owner roles (crewflow, rab_secure_owner), superusers, definers and foreign-key actions (they run as the
+  table owner) pass. Everyone else is sorted by a positive test, never by "not the subject":
+  - **The row's staff member** (their `staff_profile`, before or after the change, read under their own RLS) may make only
+    the two punches the service performs. INSERT = their live clock-in: status `clocked_in`, method `staff`, their own
+    `confirmed` booking for that shift, `clock_in_at` no earlier than the booking's effective start (assignment period, else
+    the shift) minus 15 minutes (the `assertClockWindow` early bound), and an allow-list: only the sixteen columns the
+    clock-in writes may be non-NULL. UPDATE = their live clock-out of an OPEN row (`clocked_in` / `on_break` ->
+    `clocked_out`, method `manual` / `auto_geofence`), with only the ten columns that UPDATE writes allowed to change (a later
+    column is frozen for staff by default) and `worked_minutes` no more than `computeWorkedMinutes` gives: gross minutes
+    rounded (millisecond precision, as the JS Date) minus the effective scheduled unpaid break (`attendance.break_minutes`,
+    else the assignment's, else the shift's), never below zero. DELETE is always refused for them. The stamps
+    (`clock_in_at` and `created_at` on INSERT, `clock_out_at` on UPDATE) must be within ±120 s of
+    `pg_catalog.statement_timestamp()`; outside is 23514 `attendance_staff_punch_window`, everything else 42501.
+  - **Anyone else** passes only as the Worker (`rab.actor_type = 'worker'` with no user bound), a non-venue manager of the
+    bound workspace (`manager_profile.workspace_id = current_workspace()`, `type <> 'venue'`, the predicate #305 and
+    `payroll_record_select` use), or a Venue Manager of the row's shift's venue (`manager_venue`, checked on the old AND the
+    new shift, so a VM cannot move a row to another venue). Every other session, including another staff member, a Venue
+    Manager of a different venue and a manager whose profile has no workspace, is refused with 42501. The lookups resolve
+    through `TG_TABLE_SCHEMA` under the caller's RLS. Every decision is `coalesce(..., false)`: a NULL never admits a write.
+  - Paths checked against the positive clause: `persistManagerTimes` / correction, recorded attendance, on-behalf clock-in
+    / clock-out (managers of the workspace or VMs of the venue: the service's own seat checks already require that), shift
+    report finalisation (`attendance.status` -> `approved`, same managers), attendance-monitor MISSING_CLOCK_OUT, the
+    post-shift lifecycle and the timer handler (the Worker, no user bound), FK cascades (owner).
+- **Service layer (layer 2).** `mapAttendanceGuardError` (attendance-guard-errors.ts) turns the guard's 23514
+  `attendance_staff_punch_window` into 409 `ATTENDANCE_PUNCH_WINDOW` and its 42501 (message prefix `attendance: `) into
+  409 `ATTENDANCE_WRITE_REFUSED`, for every attendance write in `AttendanceService` and for `ShiftReportService.finalise`,
+  so a refusal never surfaces as a 500 and the database text is never echoed. Other 42501s (RLS) and 23514s pass through
+  unchanged. A manager who is also the staff member on a row gets a service 409 `OWN_ATTENDANCE_REVIEW` ("Another manager
+  must review your own attendance.") from correction, recorded attendance and both on-behalf punches, before any write.
+  **Finalisation choice: a second approver is required**, not "skip the own row": if the shift has any not-yet-approved
+  attendance of the finalising manager, finalise refuses with 409 before writing anything, because a skipped row would be
+  left unapprovable once the report is final (there is no reopen flow). Another manager finalises it.
+- **Worked-minutes choice (review item 3).** The guard bounds `worked_minutes` with exactly the `duration.ts` rule as
+  `performClockOut` calls it today (recorded breaks are not yet written by staff, `breaksPaidByDefault` is not passed, so
+  the scheduled break is always unpaid), so payroll does not need to recompute. When #353 adds recorded breaks or
+  `venue.break_paid` starts being used, the bound must change in the same migration that changes the calculation; until
+  then the guard fails closed (a legitimate clock-out with a paid break is refused, never an inflated one admitted).
+- **Assumptions flagged for the owner (not invented silently).** (1) The guard keys on "the caller is the row's staff
+  member", not on roles, so a user who is BOTH a manager and the staff member on a row cannot correct their own attendance in
+  the database (they can still punch in and out), and the service now says so with a 409. This mirrors the owner's
+  segregation rule on payroll (`payroll_record_update`). Reversal: add a manager exemption to the subject test. (2)
+  `CLOCK_IN_EARLY_MINUTES` is now capped at 15 at boot (env.validation refuses a larger value), because the guard's early
+  bound is a SQL constant; raising it means a new guard migration and the cap together. (3) Review item 5 asked for
+  `location_verified = false` on every staff insert; the live clock-in legitimately sets it true at a geofenced venue, so
+  the guard instead requires true to come with clock-in coordinates at a venue with `enforce_geofence`, and on clock-out
+  never turns it off and turns it on only with clock-out coordinates. (4) A manager whose `manager_profile.workspace_id`
+  is NULL is refused, as #305 and payroll already treat them.
+- **Future work this guard binds (flags, no code here).** (1) The M4 offline sync route (`/attendance/me/sync`, not built)
+  must write a staff member's offline punches through a reviewed SECURITY DEFINER that applies the D2-D5 bounds
+  (`boundOfflinePunchTime`), never by widening the ±120 s window in this guard. (2) #353 (staff breaks, now 0.8.0) moves a
+  staff member's own row `clocked_in` <-> `on_break`; it must ship, in the same release, a guard-extension migration later
+  than 1786722160000 that admits exactly those transitions at server time, or its break start / end is refused by design.
+  (3) Release ordering: decision 100's release manifest is generated from main when the 0.7.0 chain merges, so this PR may
+  merge before that chain.
+- **Not here.** Row scope in the RLS policy itself is #305's job (it narrows `attendance_tenant` to staff-own-or-manager);
+  this guard now also refuses a colleague's write on its own. The workspace-schema copies (HWS on; production runs HWS
+  off) need a structure level of their own after the levels the open 0.7.0 PRs hold (#177 / #243 / #300 / #310 / #353); the
+  function already resolves its lookups through `TG_TABLE_SCHEMA`, so that command only creates the trigger.
+  `attendance_correction` is already insert-only for the runtime (AttendanceCorrectionInsertOnly1786722110000) and
+  RESTRICTed (1786722115000). `reviewAttendance` (on `shift_assignment`) has no own-row check; not in this review's scope.
+- **Residual risk.** (1) earned_pence is not recomputed; payroll finalisation re-derives it from worked_minutes and the
+  booking's rate snapshot and refuses a mismatch, and `payroll_record_insert` requires the figures to mirror. (2) ±120 s of
+  skew in either stamp (a few minutes of pay at most). (3) Geofence evidence (lat / lng) comes from the device and cannot be
+  verified in SQL. (4) An injected statement can `SET ROLE crewflow`, disable the trigger, or set `rab.actor_type` /
+  `rab.user_id` (BC-01, owner-accepted); the semantic posture monitor pins the function body and the trigger (detection,
+  not prevention). (5) The subject test reads the caller's own `staff_profile` under their RLS (the same row the service
+  reads to clock in); if that row were hidden from them they would be treated as a non-subject and refused unless they
+  are also a manager. (6) The 15-minute early bound duplicates `CLOCK_IN_EARLY_MINUTES`; the boot cap keeps the service
+  inside it.
 - **Tests.** `attendance-staff-punch-guard.integration.spec.ts`, as the runtime login (asserted crewflow_owner, member of
   crewflow, not superuser / BYPASSRLS): Staff A's own session is refused (42501) moving clock_in_at, zeroing the break,
-  inflating worked_minutes / earned_pence, moving clock_out_at of a closed row, approving or re-opening it, faking on-behalf
-  provenance, moving the punch to another booking, clocking out with more minutes than elapsed or as a manager correction,
-  and deleting open or closed attendance (row unchanged each time); a clock-out three hours ahead and a clock-in three hours
-  back are 23514; Staff C cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded
-  clock-in or one with a break; the live clock-in and performClockOut's exact UPDATE still pass; a Manager's correction and
-  recorded attendance, the Worker's missing-clock-out flag and post-shift stamp, and a definer still pass; zero rows and a
-  zero-row UPDATE with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
+  inflating worked_minutes / earned_pence, claiming worked = elapsed on a 30-minute-break shift, moving clock_out_at of a
+  closed row, approving or re-opening it, faking on-behalf provenance, moving the punch to another booking or moving
+  `staff_profile_id` in either direction, clocking out as a manager correction, and deleting open or closed attendance
+  (row unchanged each time); a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
+  23514; a clock-in three hours back, on a shift starting in 5 hours, or verified without coordinates is 42501; Staff C
+  cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded clock-in or one with a
+  break, and Staff C's UPDATE / DELETE / INSERT on Staff A's rows is 42501 with the row (or count) unchanged; the worker
+  marker with a user bound, a Venue Manager of another venue, and a Venue Manager moving a row to another venue are
+  refused; a manager who is also Staff D cannot change D's row but can correct A's; the live clock-in and
+  performClockOut's exact UPDATE, a Manager's correction and recorded attendance, a Venue Manager approving and
+  correcting at their venue, the Worker's missing-clock-out flag and post-shift stamp, and a definer still pass; zero rows
+  and a zero-row UPDATE with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
   `attendance-staff-punch-guard-sql.spec.ts`: statement shape, fail-closed decisions, end-state check, goldens.
+  `attendance-guard-errors.spec.ts`: both 409 mappings, no DB text echoed, other errors pass through.
+  `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling. Own-attendance 409s:
+  `manual-attendance.integration.spec.ts`.

@@ -69,9 +69,11 @@ import {
   NotClockedInException,
   PresenceEvidenceRequiredException,
   PresenceNotVerifiedException,
+  OwnAttendanceReviewException,
   ReasonTooShortException,
   StaffNotCheckedInException,
 } from '../exceptions/attendance.exceptions';
+import { mapAttendanceGuardError } from './attendance-guard-errors';
 import { AttendanceQrService } from './attendance-qr.service';
 import { isPastClockOutGrace } from './missing-clock-out-policy';
 import { ATTENDANCE_VERSION_SQL, ShiftReportDetail, ShiftReportService } from './shift-report.service';
@@ -266,6 +268,26 @@ export class AttendanceService {
     private readonly permissions: PermissionsService,
     private readonly shiftReports: ShiftReportService,
   ) {}
+
+  /**
+   * Every attendance WRITE path's transaction (ATT-GUARD, #368 review): a refusal by the database's attendance guard
+   * (core.attendance_staff_punch_guard) becomes a 409 (mapAttendanceGuardError), never a 500. Every other error is unchanged.
+   */
+  private attendanceWriteTx<T>(ctx: AuthContext, fn: (manager: EntityManager) => Promise<T>): Promise<T> {
+    return this.tenantContext.runInWorkspaceContext(ctx, fn).catch((error: unknown) => {
+      throw mapAttendanceGuardError(error);
+    });
+  }
+
+  /**
+   * ATT-GUARD (#368 review, owner trade-off): a manager never reviews their own hours (payroll_record_update's notOwnHours).
+   * Refuses (409 OWN_ATTENDANCE_REVIEW) when the given staff profile is the caller's own; the database refuses the same write.
+   */
+  private async assertNotOwnAttendance(manager: EntityManager, ctx: AuthContext, staffProfileId: string): Promise<void> {
+    const t = businessTables(manager);
+    const own = await manager.query(`SELECT 1 FROM ${t.staff_profile} WHERE id = $1 AND user_id = $2`, [staffProfileId, ctx.userId]);
+    if (own.length > 0) throw new OwnAttendanceReviewException();
+  }
 
   /** C1b realtime outbox — property-injected so the constructor signature (and every existing construction) is unchanged. */
   @Inject(RealtimeEventService)
@@ -533,7 +555,7 @@ export class AttendanceService {
    * clock-ins, e.g. the staff member and a Venue Manager on their behalf — exactly one wins).
    */
   async clockIn(ctx: AuthContext, dto: ClockInDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -621,7 +643,7 @@ export class AttendanceService {
    * newer than the clock-in fix), and closes it via the shared `performClockOut`.
    */
   async clockOut(ctx: AuthContext, dto: ClockOutDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -654,7 +676,7 @@ export class AttendanceService {
    * Check In also need a fresh fix newer than the clock-in fix (replay guard).
    */
   async autoClockOutOnGeofenceExit(ctx: AuthContext, dto: GeofenceExitDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -811,6 +833,7 @@ export class AttendanceService {
       where: { shiftId, staffProfileId, status: In([ShiftAssignmentStatus.CONFIRMED, ShiftAssignmentStatus.COMPLETED, ShiftAssignmentStatus.NO_SHOW]) },
     });
     if (!seat) throw new NotFoundException('Staff member not found on this shift.');
+    await this.assertNotOwnAttendance(manager, ctx, staffProfileId);
     await this.lockOpenReport(manager, shiftId);
     return { shift, seat };
   }
@@ -831,7 +854,7 @@ export class AttendanceService {
    */
   async clockInOnBehalf(ctx: AuthContext, shiftId: string, staffProfileId: string, dto: OnBehalfPunchDto): Promise<ShiftReportDetail> {
     const reason = this.assertOnBehalfReason(dto.reason);
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       const { seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId);
       const shift = await manager.findOneOrFail(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } });
       const assignment = await manager.findOneOrFail(ShiftAssignment, { where: { id: seat.id }, lock: { mode: 'pessimistic_write' } });
@@ -920,7 +943,7 @@ export class AttendanceService {
    */
   async clockOutOnBehalf(ctx: AuthContext, shiftId: string, staffProfileId: string, dto: OnBehalfPunchDto): Promise<ShiftReportDetail> {
     const reason = this.assertOnBehalfReason(dto.reason);
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       const { shift, seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId);
       const attendance = await manager.findOne(Attendance, { where: { shiftAssignmentId: seat.id }, lock: { mode: 'pessimistic_write' } });
       if (!attendance) throw new NotClockedInException("This staff member hasn't clocked in.");
@@ -1367,12 +1390,13 @@ export class AttendanceService {
    * the row's derived numbers never go stale relative to a corrected timestamp/break.
    */
   async correct(ctx: AuthContext, attendanceId: string, dto: CorrectAttendanceDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       // Layer 2: re-checked here, not only by the route guard (other services and jobs call services directly).
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
       const attendance = await manager.findOne(Attendance, { where: { id: attendanceId } });
       if (!attendance) throw new NotFoundException('Attendance not found.');
       await this.assertCanManageAttendance(manager, ctx, attendance);
+      await this.assertNotOwnAttendance(manager, ctx, attendance.staffProfileId);
 
       const shift = await manager.findOneByOrFail(Shift, { id: attendance.shiftId });
       const assignment = await manager.findOneByOrFail(ShiftAssignment, { id: attendance.shiftAssignmentId });
@@ -1542,7 +1566,7 @@ export class AttendanceService {
     const reqIn = dto.clockInAt === undefined ? undefined : new Date(dto.clockInAt);
     const reqOut = dto.clockOutAt === undefined ? undefined : new Date(dto.clockOutAt);
 
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
       if (!shift || shift.organisationId !== ctx.organisationId || !(await this.shiftReports.canReadShift(manager, ctx, shift))) {
@@ -1552,6 +1576,7 @@ export class AttendanceService {
         where: { shiftId, staffProfileId, status: In([ShiftAssignmentStatus.CONFIRMED, ShiftAssignmentStatus.COMPLETED, ShiftAssignmentStatus.NO_SHOW]) },
       });
       if (!seat) throw new NotFoundException('Staff member not found on this shift.');
+      await this.assertNotOwnAttendance(manager, ctx, staffProfileId);
 
       await this.lockOpenReport(manager, shiftId);
       if (shift.status === ShiftStatus.CANCELLED) throw new ConflictException('This shift was cancelled, so attendance cannot be recorded.');

@@ -553,6 +553,44 @@ describeIfDb('manual attendance recording and confirmed no-show (integration)', 
     expect((await reopenNoShow(ns.vmToken, ns.shiftId, ns.staff, 'Trying to reopen after finalisation')).status).toBe(409);
   });
 
+  // ATT-GUARD (#368 review item 6, owner trade-off: nobody reviews their own hours, as payroll_record_update). The Venue
+  // Manager is made the staff member on the seat: every manager write on it is a 409 before anything is written, and
+  // finalise needs a second approver (it never skips the row, which would be unapprovable once the report is final).
+  it('a manager who is also the staff member on the seat: correction, record attendance, both on-behalf punches and finalise are 409 OWN_ATTENDANCE_REVIEW, nothing written', async () => {
+    const w = endedAgo(2 * HOUR);
+    const s = await seedSeat({ ...w, attendance: 'clocked_in' });
+    const staffProfiles = businessTable(s.workspaceId, 'staff_profile');
+    const [{ user_id: staffUserId }] = await adminDataSource.query(`SELECT user_id FROM ${staffProfiles} WHERE id = $1`, [s.staff]);
+    await adminDataSource.query(`UPDATE ${staffProfiles} SET user_id = $2 WHERE id = $1`, [s.staff, s.venueManager.userId]);
+    const [before] = await attendanceRows(s.shiftId);
+    const reason = 'The staff member asked me to fix this punch for them today';
+    const expectOwn = (res: request.Response) => {
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('OWN_ATTENDANCE_REVIEW');
+    };
+
+    expectOwn(await http().post(`/rest/v1/attendance/${before.id}/correct`).set('Authorization', `Bearer ${s.vmToken}`)
+      .send({ field: 'clockOutAt', newValue: at(w.endsAt, 0), reason }));
+    expectOwn(await record(s.vmToken, s.shiftId, s.staff, { clockOutAt: at(w.endsAt, 0), reasonCode: 'forgot_clock_out' }));
+    expectOwn(await http().post(`/rest/v1/attendance/report/shift/${s.shiftId}/staff/${s.staff}/clock-in-on-behalf`)
+      .set('Authorization', `Bearer ${s.vmToken}`).send({ reason }));
+    expectOwn(await http().post(`/rest/v1/attendance/report/shift/${s.shiftId}/staff/${s.staff}/clock-out-on-behalf`)
+      .set('Authorization', `Bearer ${s.vmToken}`).send({ reason }));
+    const fin = await finalise(s.vmToken, s.shiftId);
+    expectOwn(fin);
+    expect(fin.body.message).toBe('Another manager must finalise this report: it includes your own attendance.');
+
+    expect(await attendanceRows(s.shiftId)).toEqual([before]);
+    expect(await corrections(s.shiftId)).toHaveLength(0);
+    expect(await auditCount(s.organisation.id, 'attendance.manager_recorded')).toBe(0);
+
+    // Control: once the seat is someone else's again, the same Venue Manager records the missing clock-out.
+    await adminDataSource.query(`UPDATE ${staffProfiles} SET user_id = $2 WHERE id = $1`, [s.staff, staffUserId]);
+    const recorded = await record(s.vmToken, s.shiftId, s.staff, { clockOutAt: at(w.endsAt, 0), reasonCode: 'forgot_clock_out' });
+    expect(recorded.status).toBe(200);
+    expect((await attendanceRows(s.shiftId))[0].clock_out_at).not.toBeNull();
+  });
+
   // Owner decisions 2026-11-15: Record attendance uses the same Edit/Confirm rule as the correction. An entered clock-in
   // earlier than the staff member's own start − CLOCK_IN_EARLY_MINUTES needs `confirmUnusualClockIn: true` (409
   // CLOCK_IN_CONFIRMATION_REQUIRED otherwise); earlier than start − CLOCK_IN_CONFIRM_FLOOR_HOURS (12) it is always refused

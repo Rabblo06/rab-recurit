@@ -11,12 +11,17 @@ import {
 import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
- * Finding ATT-GUARD (review of #353; DRAFT SQL, throwaway databases only): AttendanceStaffPunchGuard1786722160000.
- * As the RUNTIME login (crewflow_owner) with a staff member's own tenant context bound — what a staff request's database session
- * is — the staff member can no longer rewrite their own clock or pay columns, insert a finished or back-dated attendance, or
- * delete their record: exactly their live clock-in and their live clock-out of an open row are admitted, at server time ±120 s.
- * Managers' corrections and recorded attendance, the Worker's status writes and definers are unchanged. Enforced by the
- * database, not by the service.
+ * Finding ATT-GUARD (review of #353, with the #368 review follow-ups; DRAFT SQL, throwaway databases only):
+ * AttendanceStaffPunchGuard1786722160000. As the RUNTIME login (crewflow_owner) with a tenant context bound — what a request's
+ * database session is:
+ *  - the staff member the row is about can no longer rewrite their own clock or pay columns, insert a finished, early,
+ *    back-dated or "verified" attendance, or delete their record: exactly their live clock-in (inside the booking's clock-in
+ *    window) and their live clock-out of an open row (no more minutes than computeWorkedMinutes gives) are admitted, at
+ *    server time ±120 s;
+ *  - anyone else must positively be the Worker (no user bound), a non-venue manager of the workspace or a Venue Manager of the
+ *    shift's venue: Staff C can no longer write Staff A's row.
+ * Managers' corrections and recorded attendance, Venue Managers of the venue, the Worker's status writes, definers and
+ * foreign-key actions are unchanged. Enforced by the database, not by the service.
  */
 jest.setTimeout(300_000);
 
@@ -29,14 +34,19 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
   let admin: Client;
   let app: Client;
   let w: SeededWorkspace;
-  const u = { manager: '', staffA: '', staffB: '', staffC: '' };
-  const p = { a: '', b: '', c: '' };
-  const seat = { a: '', b: '', c: '', a0: '' };
+  const u = { manager: '', staffA: '', staffB: '', staffC: '', staffD: '', vm1: '', vm2: '' };
+  const p = { a: '', b: '', c: '', d: '' };
+  const seat = { a: '', b: '', c: '', a0: '', c5: '', d: '' };
   let shift = '';
   let shift0 = '';
-  /** Staff A's OPEN attendance (clocked in an hour ago) and their CLOSED attendance of yesterday. */
+  /** A shift at the second venue that starts in five hours (Staff C is booked on it). */
+  let shift5 = '';
+  /** Staff A's OPEN attendance (clocked in an hour ago, on a shift with a 30-minute break) and their CLOSED attendance of yesterday. */
   let openA = '';
   let closedA = '';
+  /** Staff B's and Staff D's OPEN attendance on the same shift (D is also a manager of the workspace). */
+  let openB = '';
+  let openD = '';
   const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
 
   beforeAll(async () => {
@@ -54,7 +64,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       ]);
     u.manager = await user('manager');
     await admin.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [w.org, u.manager, w.id]);
-    const profile = async (label: 'A' | 'B' | 'C') => {
+    const profile = async (label: 'A' | 'B' | 'C' | 'D') => {
       const id = await user(`staff${label}`);
       u[`staff${label}`] = id;
       return one(`INSERT INTO core.staff_profile (organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id`, [
@@ -68,12 +78,33 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     p.a = await profile('A');
     p.b = await profile('B');
     p.c = await profile('C');
-    const venue = await one(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, w.id, `Punch ${SFX}`, u.manager]);
+    p.d = await profile('D');
+    // Staff D is ALSO a manager of this workspace (the "manager on their own row" case).
+    await admin.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [w.org, u.staffD, w.id]);
+    // The shift's venue enforces its geofence (a verified staff clock-in is only possible there); venue2 does not.
+    const venue = await one(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by, enforce_geofence) VALUES ($1, $2, $3, $4, true) RETURNING id`, [
+      w.org,
+      w.id,
+      `Punch ${SFX}`,
+      u.manager,
+    ]);
+    const venue2 = await one(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, w.id, `Punch two ${SFX}`, u.manager]);
+    // Venue Managers: vm1 of the shift's venue, vm2 of venue2 only.
+    for (const [key, v] of [['vm1', venue], ['vm2', venue2]] as const) {
+      u[key] = await user(key);
+      const mp = await one(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'venue', $3) RETURNING id`, [w.org, u[key], w.id]);
+      await admin.query(`INSERT INTO core.manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`, [w.org, mp, v, w.id]);
+    }
     const role = await one(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, $3) RETURNING id`, [w.org, w.id, `Punch role ${SFX}`]);
     shift = await one(
-      `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
-       VALUES ($1, $2, $3, $4, now() - interval '1 hour', now() + interval '7 hours', 3, 1200, 'in_progress', $5) RETURNING id`,
+      `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by, break_minutes)
+       VALUES ($1, $2, $3, $4, now() - interval '1 hour', now() + interval '7 hours', 4, 1200, 'in_progress', $5, 30) RETURNING id`,
       [w.org, w.id, venue, role, u.manager],
+    );
+    shift5 = await one(
+      `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
+       VALUES ($1, $2, $3, $4, now() + interval '5 hours', now() + interval '9 hours', 1, 1200, 'confirmed', $5) RETURNING id`,
+      [w.org, w.id, venue2, role, u.manager],
     );
     shift0 = await one(
       `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
@@ -90,6 +121,16 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     seat.b = await book(shift, p.b, 'confirmed', '-1 hour', '7 hours');
     seat.c = await book(shift, p.c, 'confirmed', '-1 hour', '7 hours');
     seat.a0 = await book(shift0, p.a, 'completed', '-30 hours', '-26 hours');
+    seat.c5 = await book(shift5, p.c, 'confirmed', '5 hours', '9 hours');
+    seat.d = await book(shift, p.d, 'confirmed', '-1 hour', '7 hours');
+    const open = (seatId: string, staffId: string) =>
+      one(
+        `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+         VALUES ($1, $2, $3, $4, $5, now() - interval '1 hour', 'clocked_in', 'staff') RETURNING id`,
+        [w.org, w.id, seatId, shift, staffId],
+      );
+    openB = await open(seat.b, p.b);
+    openD = await open(seat.d, p.d);
     openA = await one(
       `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
        VALUES ($1, $2, $3, $4, $5, now() - interval '1 hour', 'clocked_in', 'staff') RETURNING id`,
@@ -105,7 +146,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
 
   afterAll(async () => {
     // The fixtures' core business rows, children first, as the superuser (which the guard lets through).
-    for (const table of ['attendance', 'shift_assignment', 'shift', 'venue', 'job_role', 'staff_profile', 'manager_profile']) {
+    for (const table of ['attendance', 'shift_assignment', 'shift', 'manager_venue', 'venue', 'job_role', 'staff_profile', 'manager_profile']) {
       await admin?.query(`DELETE FROM core.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     }
     await app?.end();
@@ -211,17 +252,121 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(await as({ user: u.staffC }, () => code(app.query(sql, [w.org, w.id, seat[seatOf as 'b' | 'c'], shift, p.c])))).toBe('42501');
     });
 
-    it('Staff C cannot insert a clock-in back-dated three hours (23514, attendance_staff_punch_window)', async () => {
+    it('Staff C cannot insert a clock-in back-dated forty minutes, still inside the clock-in window (23514, attendance_staff_punch_window)', async () => {
       const result = await as({ user: u.staffC }, () =>
         code(
           app.query(
             `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
-             VALUES ($1, $2, $3, $4, $5, now() - interval '3 hours', 'clocked_in', 'staff')`,
+             VALUES ($1, $2, $3, $4, $5, now() - interval '40 minutes', 'clocked_in', 'staff')`,
             [w.org, w.id, seat.c, shift, p.c],
           ),
         ),
       );
       expect(result).toBe('23514');
+    });
+
+    it.each([
+      ['a clock-in back-dated three hours (before the booking start minus 15 minutes)', 'c', `clock_timestamp() - interval '3 hours'`, 'false', 'NULL'],
+      ['a clock-in for a shift that starts in five hours (its clock-in window is not open)', 'c5', 'clock_timestamp()', 'false', 'NULL'],
+      ['a clock-in marked location_verified with no coordinates', 'c', 'clock_timestamp()', 'true', 'NULL'],
+    ])('Staff C cannot insert %s (42501)', async (_label, seatOf, at, verified, lat) => {
+      const shiftOf = seatOf === 'c5' ? shift5 : shift;
+      const result = await as({ user: u.staffC }, () =>
+        code(
+          app.query(
+            `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method,
+                                          location_verified, clock_in_lat, clock_in_lng)
+             VALUES ($1, $2, $3, $4, $5, ${at}, 'clocked_in', 'staff', ${verified}, ${lat}, ${lat})`,
+            [w.org, w.id, seat[seatOf as 'c' | 'c5'], shiftOf, p.c],
+          ),
+        ),
+      );
+      expect(result).toBe('42501');
+    });
+
+    it('Staff C cannot pin created_at a day back on their own clock-in (23514, attendance_staff_punch_window)', async () => {
+      const err = await as({ user: u.staffC }, () =>
+        app
+          .query(
+            `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method, created_at)
+             VALUES ($1, $2, $3, $4, $5, clock_timestamp(), 'clocked_in', 'staff', now() - interval '1 day')`,
+            [w.org, w.id, seat.c, shift, p.c],
+          )
+          .then(() => null, (e: { code?: string; constraint?: string }) => e),
+      );
+      expect(err).toMatchObject({ code: '23514', constraint: 'attendance_staff_punch_window' });
+    });
+
+    it('a clock-out claiming the full elapse on a shift with a 30-minute unpaid break is refused (42501): computeWorkedMinutes allows 30 of 60', async () => {
+      const before = await stored(openA);
+      expect(
+        await asStaffA(() =>
+          code(
+            app.query(
+              `UPDATE core.attendance SET clock_out_at = clock_timestamp(), status = 'clocked_out', worked_minutes = 60, earned_pence = 1200, clock_out_method = 'manual'
+                WHERE id = $1`,
+              [openA],
+            ),
+          ),
+        ),
+      ).toBe('42501');
+      expect(await stored(openA)).toEqual(before);
+    });
+
+    it('staff_profile_id cannot move: Staff A cannot hand their row to Staff B, nor pull Staff B\'s row onto themselves (42501)', async () => {
+      const beforeA = await stored(openA);
+      const beforeB = await stored(openB);
+      expect(await asStaffA(() => code(app.query(`UPDATE core.attendance SET staff_profile_id = $2 WHERE id = $1`, [openA, p.b])))).toBe('42501');
+      expect(await asStaffA(() => code(app.query(`UPDATE core.attendance SET staff_profile_id = $2 WHERE id = $1`, [openB, p.a])))).toBe('42501');
+      expect(await stored(openA)).toEqual(beforeA);
+      expect(await stored(openB)).toEqual(beforeB);
+    });
+  });
+
+  describe("abuse cases: Staff C on Staff A's attendance (not the subject, not a manager)", () => {
+    it.each([
+      ['UPDATE (moves A\'s clock-in)', 'open', `UPDATE core.attendance SET clock_in_at = clock_in_at - interval '2 hours' WHERE id = $1`],
+      ['UPDATE (approves A\'s closed row)', 'closed', `UPDATE core.attendance SET status = 'approved' WHERE id = $1`],
+      ['DELETE', 'closed', `DELETE FROM core.attendance WHERE id = $1`],
+    ])('%s is refused (42501) and the row is unchanged', async (_label, which, sql) => {
+      const id = which === 'open' ? openA : closedA;
+      const before = await stored(id);
+      expect(await as({ user: u.staffC }, () => code(app.query(sql, [id])))).toBe('42501');
+      expect(await stored(id)).toEqual(before);
+    });
+
+    it("INSERT of an attendance on Staff A's booking is refused (42501)", async () => {
+      const n = Number((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE shift_assignment_id = $1`, [seat.a])).rows[0].n);
+      expect(
+        await as({ user: u.staffC }, () =>
+          code(
+            app.query(
+              `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+               VALUES ($1, $2, $3, $4, $5, clock_timestamp(), 'clocked_in', 'staff')`,
+              [w.org, w.id, seat.a, shift, p.a],
+            ),
+          ),
+        ),
+      ).toBe('42501');
+      expect(Number((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE shift_assignment_id = $1`, [seat.a])).rows[0].n)).toBe(n);
+    });
+
+    it('a worker marker with a USER bound is not the Worker (42501)', async () => {
+      expect(await as({ user: u.staffC, worker: true }, () => code(app.query(`UPDATE core.attendance SET status = 'missing_clock_out' WHERE id = $1`, [openA])))).toBe('42501');
+    });
+
+    it("a Venue Manager of ANOTHER venue cannot write it; the shift venue's own Venue Manager cannot move it to a venue they do not manage (42501)", async () => {
+      expect(await as({ user: u.vm2 }, () => code(app.query(`UPDATE core.attendance SET status = 'approved' WHERE id = $1`, [closedA])))).toBe('42501');
+      expect(await as({ user: u.vm1 }, () => code(app.query(`UPDATE core.attendance SET shift_id = $2 WHERE id = $1`, [openA, shift5])))).toBe('42501');
+    });
+  });
+
+  describe('a manager who is ALSO the row\'s staff member (owner trade-off: nobody reviews their own hours)', () => {
+    it('cannot correct their own attendance (42501), but still corrects a colleague\'s', async () => {
+      const before = await stored(openD);
+      expect(await as({ user: u.staffD }, () => code(app.query(`UPDATE core.attendance SET clock_in_at = clock_in_at - interval '15 minutes' WHERE id = $1`, [openD])))).toBe('42501');
+      expect(await stored(openD)).toEqual(before);
+      expect(await as({ user: u.staffD }, () => rowCount(`UPDATE core.attendance SET clock_in_at = clock_in_at - interval '15 minutes' WHERE id = $1`, [openA]))).toBe(1);
     });
   });
 
@@ -247,10 +392,16 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
                   location_verified = location_verified OR $8, clock_out_method = $9,
                   clock_out_by = $12, clock_out_reason = $13, updated_at = now()
             WHERE id = $10 AND status = $11`,
-          [new Date(), 'clocked_out', 60, 1200, 51.5, -0.12, 9, false, 'manual', openA, 'clocked_in', null, null],
+          // 60 minutes elapsed minus the shift's 30-minute unpaid break (computeWorkedMinutes), as the service computes it.
+          [new Date(), 'clocked_out', 30, 600, 51.5, -0.12, 9, false, 'manual', openA, 'clocked_in', null, null],
         ),
       );
       expect(n).toBe(1);
+    });
+
+    it("a Venue Manager of the shift's venue approves Staff A's closed attendance and corrects the open one", async () => {
+      expect(await as({ user: u.vm1 }, () => rowCount(`UPDATE core.attendance SET status = 'approved' WHERE id = $1`, [closedA]))).toBe(1);
+      expect(await as({ user: u.vm1 }, () => rowCount(`UPDATE core.attendance SET clock_in_at = clock_in_at - interval '5 minutes' WHERE id = $1`, [openA]))).toBe(1);
     });
 
     it('a Manager corrects Staff A\'s clock-in and records attendance for Staff C (not the subject: unchanged)', async () => {
