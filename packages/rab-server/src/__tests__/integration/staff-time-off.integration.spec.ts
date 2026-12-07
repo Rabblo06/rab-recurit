@@ -1222,5 +1222,269 @@ describeIfDb(
         },
       });
     });
+
+    // ------------------------------------------------------------------------------------------------ round-2 follow-ups
+
+    /** Polls `probe` until it returns a value (never longer than `timeoutMs`). */
+    async function waitFor<T>(
+      what: string,
+      probe: () => Promise<T | undefined>,
+      timeoutMs = 30_000,
+    ): Promise<T> {
+      const until = Date.now() + timeoutMs;
+      for (;;) {
+        const value = await probe();
+        if (value !== undefined) return value;
+        if (Date.now() > until)
+          throw new Error(`timed out waiting for ${what}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    /** The backend currently waiting on a lock held by `pid` (pg_locks and pg_blocking_pids, visible to any role). */
+    const backendBlockedBy = (pid: number) =>
+      waitFor(`a backend blocked by ${pid}`, async () => {
+        const rows = (await admin.query(
+          `SELECT DISTINCT l.pid FROM pg_catalog.pg_locks l
+            WHERE NOT l.granted AND $1::int = ANY (pg_catalog.pg_blocking_pids(l.pid))`,
+          [pid],
+        )) as Array<{ pid: number }>;
+        return rows[0]?.pid;
+      });
+    /** True once `pid` waits (ungranted) on THIS staff member's time-off advisory lock (lockStaffTimeOff's key). */
+    const waitsOnTimeOffLock = async (pid: number, staffProfileId: string) =>
+      (
+        (await admin.query(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_locks l,
+                    (SELECT pg_catalog.hashtextextended('staff_time_off:' || $2::uuid::text, 0) AS k) key
+              WHERE l.pid = $1::int AND l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1
+                AND l.classid::text::bigint = (key.k >> 32) & 4294967295
+                AND l.objid::text::bigint = key.k & 4294967295) AS waiting`,
+          [pid, staffProfileId],
+        )) as Array<{ waiting: boolean }>
+      )[0]!.waiting;
+    /** A third, owner connection holding a row lock (FOR UPDATE) until released: parks a transaction at a chosen write. */
+    async function rowGate(table: string, id: string) {
+      const runner = admin.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      await runner.query(`SELECT 1 FROM ${table} WHERE id = $1 FOR UPDATE`, [
+        id,
+      ]);
+      const pid = Number(
+        (await runner.query(`SELECT pg_catalog.pg_backend_pid() AS pid`))[0]
+          .pid,
+      );
+      let open = true;
+      const release = async () => {
+        if (!open) return;
+        open = false;
+        await runner.rollbackTransaction();
+        await runner.release();
+      };
+      return { pid, release };
+    }
+    type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
+    const settle = (p: Promise<unknown>): Promise<Settled> =>
+      p.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+    /** A staff-accepted offer for `worker` on day `d`, plus the business tables of its shift. */
+    async function acceptedOfferOn(d: string) {
+      const shift = await shiftAt(at(d, '10:00'), 6);
+      const offer = await send(shift.id, worker);
+      await offers.staffAccept(ctxOf(worker), offer.id);
+      const shiftTable = await businessTableOf(admin, 'shift', shift.id);
+      return {
+        shift,
+        offer,
+        offerTable: siblingTable(shiftTable, 'job_offer'),
+        seatTable: siblingTable(shiftTable, 'shift_assignment'),
+      };
+    }
+
+    it('INTERLEAVING, approve first: a confirmation racing an approval for the same staff and day waits on the advisory lock, then gets 409 STAFF_TIME_OFF', async () => {
+      const d = day(210);
+      const { offer, offerTable } = await acceptedOfferOn(d);
+      const pending = await request_(worker, d);
+
+      // T1 (approve) takes the per-staff lock, passes its confirmed-work check (nothing is confirmed yet) and is parked at
+      // its UPDATE by a row lock on the time-off row, still holding the advisory lock.
+      const gate = await rowGate('core.staff_time_off', pending.id);
+      let t1: Promise<Settled> | undefined;
+      let t2: Promise<Settled> | undefined;
+      try {
+        t1 = settle(timeOff.approve(ctxA, pending.id));
+        const t1Pid = await backendBlockedBy(gate.pid);
+        // T2 (confirm) on its own connection: blocks on the advisory lock T1 holds, before its time-off read.
+        t2 = settle(offers.managerConfirm(ctxA, offer.id));
+        const t2Pid = await backendBlockedBy(t1Pid);
+        expect(t2Pid).not.toBe(gate.pid);
+        expect(await waitsOnTimeOffLock(t2Pid, worker.profileId!)).toBe(true);
+        await gate.release();
+
+        const first = await t1;
+        expect(first).toMatchObject({
+          ok: true,
+          value: { status: 'approved' },
+        });
+        const second = await t2;
+        expect(second.ok).toBe(false);
+        expect((second as { error: unknown }).error).toMatchObject({
+          response: {
+            code: 'STAFF_TIME_OFF',
+            message: `This staff member has approved time off on ${d}.`,
+          },
+        });
+      } finally {
+        await gate.release();
+        await t1;
+        await t2;
+      }
+      expect((await rowOf(pending.id))!.status).toBe('approved');
+      expect(
+        (
+          await admin.query(`SELECT status FROM ${offerTable} WHERE id = $1`, [
+            offer.id,
+          ])
+        )[0].status,
+      ).toBe('staff_accepted');
+    });
+
+    it('INTERLEAVING, confirm first: an approval racing a confirmation for the same staff and day waits on the advisory lock, then gets 409 STAFF_TIME_OFF_CONFIRMED_CLASH', async () => {
+      const d = day(220);
+      const { shift, offer, offerTable, seatTable } = await acceptedOfferOn(d);
+      const pending = await request_(worker, d);
+
+      // T2 (confirm) takes the shift row lock and the per-staff lock, passes its time-off read (the request is not approved)
+      // and is parked at its offer CAS by a row lock on the offer row, still holding the advisory lock.
+      const gate = await rowGate(offerTable, offer.id);
+      let t1: Promise<Settled> | undefined;
+      let t2: Promise<Settled> | undefined;
+      try {
+        t2 = settle(offers.managerConfirm(ctxA, offer.id));
+        const t2Pid = await backendBlockedBy(gate.pid);
+        // T1 (approve) on its own connection: blocks on the advisory lock T2 holds, before its confirmed-work read.
+        t1 = settle(timeOff.approve(ctxA, pending.id));
+        const t1Pid = await backendBlockedBy(t2Pid);
+        expect(t1Pid).not.toBe(gate.pid);
+        expect(await waitsOnTimeOffLock(t1Pid, worker.profileId!)).toBe(true);
+        await gate.release();
+
+        const confirmed = await t2;
+        expect(confirmed).toMatchObject({
+          ok: true,
+          value: { status: 'manager_confirmed' },
+        });
+        const [seat] = (await admin.query(
+          `SELECT id, status FROM ${seatTable} WHERE shift_id = $1`,
+          [shift.id],
+        )) as Array<{ id: string; status: string }>;
+        expect(seat!.status).toBe('confirmed');
+        const approval = await t1;
+        expect(approval.ok).toBe(false);
+        expect((approval as { error: unknown }).error).toMatchObject({
+          response: {
+            code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+            assignmentIds: [seat!.id],
+          },
+        });
+      } finally {
+        await gate.release();
+        await t1;
+        await t2;
+      }
+      expect((await rowOf(pending.id))!.status).toBe('requested');
+    });
+
+    it('DECISION 101 PENDING (pinned, fail closed): a CEO whose manager_profile.workspace_id is NULL gets 409 STAFF_TIME_OFF_UNVERIFIABLE on every send and confirmation', async () => {
+      const ceo = await factory.createCeo({ id: a.organisationId } as never, {
+        permissions: 'production',
+      });
+      const ctxCeo = ctxOf(ceo);
+      const ceoVenue = (
+        await venues.create(ctxCeo, {
+          name: `STO CEO101 Venue ${randomUUID().slice(0, 6)}`,
+          type: 'hotel',
+        } as never)
+      ).id;
+      const ceoRole = (
+        await scheduling.createJobRole(ctxCeo, {
+          name: `STO CEO101 Role ${randomUUID().slice(0, 8)}`,
+          defaultRatePence: 1500,
+        } as never)
+      ).id;
+      const ceoStaff = await factory.createStaff(
+        { id: a.organisationId } as never,
+        { owner: ceo, label: 'sto-ceo101-staff' },
+      );
+      await admin.query(
+        `UPDATE ${await businessTableOf(admin, 'staff_profile', ceoStaff.profileId)} SET employment_status = $2 WHERE id = $1`,
+        [ceoStaff.profileId, EmploymentStatus.ACTIVE],
+      );
+      const ceoShift = async (d: string) => {
+        const shift = await scheduling.create(ctxCeo, {
+          venueId: ceoVenue,
+          jobRoleId: ceoRole,
+          startsAt: at(d, '09:00').toISOString(),
+          endsAt: at(d, '15:00').toISOString(),
+          requiredCount: 1,
+          breakMinutes: 0,
+        } as never);
+        await scheduling.publish(ctxCeo, shift.id);
+        return shift;
+      };
+      // While the profile is bound to the workspace: a send and an acceptance go through (no time off exists at all).
+      const first = await ceoShift(day(230));
+      const offer = await offers.send(ctxCeo, first.id, {
+        staffProfileId: ceoStaff.profileId!,
+      } as never);
+      await offers.staffAccept(ctxOf(ceoStaff), offer.id);
+      const second = await ceoShift(day(231));
+
+      // The profile's workspace becomes NULL (an owner write with triggers off: the binding guard refuses this for anyone
+      // without manager.manage). The predicate (staff-time-off-check.ts, `reader`) is deliberately unchanged: decision 101.
+      const setCeoWorkspace = (workspaceId: string | null) =>
+        admin.transaction(async (m) => {
+          await m.query(`SET LOCAL session_replication_role = replica`);
+          await m.query(
+            `UPDATE core.manager_profile SET workspace_id = $2 WHERE id = $1`,
+            [ceo.profileId, workspaceId],
+          );
+        });
+      await setCeoWorkspace(null);
+      try {
+        await expect(
+          offers.send(ctxCeo, second.id, {
+            staffProfileId: ceoStaff.profileId!,
+          } as never),
+        ).rejects.toMatchObject({
+          response: { code: 'STAFF_TIME_OFF_UNVERIFIABLE' },
+        });
+        await expect(
+          offers.managerConfirm(ctxCeo, offer.id),
+        ).rejects.toMatchObject({
+          response: { code: 'STAFF_TIME_OFF_UNVERIFIABLE' },
+        });
+      } finally {
+        await setCeoWorkspace(ceo.workspaceId);
+      }
+      const offerTable = siblingTable(
+        await businessTableOf(admin, 'shift', first.id),
+        'job_offer',
+      );
+      expect(
+        (
+          await admin.query(`SELECT status FROM ${offerTable} WHERE id = $1`, [
+            offer.id,
+          ])
+        )[0].status,
+      ).toBe('staff_accepted');
+      // Bound again, the same confirmation goes through: the refusal above was the NULL workspace alone.
+      await expect(
+        offers.managerConfirm(ctxCeo, offer.id),
+      ).resolves.toMatchObject({ status: 'manager_confirmed' });
+    });
   },
 );
