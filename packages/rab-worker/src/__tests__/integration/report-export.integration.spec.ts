@@ -103,8 +103,9 @@ describeIfDb('report export Worker cycle (integration)', () => {
     const row = await rowOf(created.id);
     expect(row.status).toBe('ready');
     expect(row.csv_content.split('\n')).toEqual([
-      'Venue,Period start,Period end,Shifts,Positions,Filled,Unfilled,Fill rate (%)',
-      expect.stringMatching(/^Report Venue .{6},2026-11-01,2026-11-30,2,5,4,1,80\.0$/),
+      // Every cell is quoted (the formula-neutralising csvCell of the payroll CSV, see report-builders.spec.ts).
+      '"Venue","Period start","Period end","Shifts","Positions","Filled","Unfilled","Fill rate (%)"',
+      expect.stringMatching(/^"Report Venue .{6}","2026-11-01","2026-11-30","2","5","4","1","80\.0"$/),
     ]);
     expect(row.row_count).toBe(1);
     expect(new Date(row.file_expires_at).getTime() - new Date(row.ready_at).getTime()).toBe(24 * 3600 * 1000);
