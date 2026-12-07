@@ -57,6 +57,26 @@ export function assertCompatibleModuleVersion(moduleVersion: number, minimum: nu
   if (!Number.isInteger(moduleVersion) || moduleVersion < minimum) throw new WorkspaceRoutingError('incompatible-module');
 }
 
+/**
+ * Review C-1a (lead decision): once the HWS cutover is active, a workspace is served only at this code's structure level or
+ * above. HwsCutover lifts a workspace's block as soon as its copy verifies, but the workspace pass that brings it to the code
+ * level (level 27: the payroll_run transition guard) runs only after a fully successful instance pass; a start that ends with
+ * HwsCutover failed skips it. Until then that workspace would be served without the newer structure, so it is refused here
+ * as 'upgrading' (503, never cached) instead. This narrows M-2's "served right away" to workspaces already at the code level.
+ * A schema AHEAD of the code (an image rollback, c2) is still served. Before activation nothing changes (HWS off: the core
+ * tables serve, and the runner's STRUCTURE_BEHIND block covers the workspace schemas).
+ */
+export function hwsMinServingLevel(): number {
+  return codeWorkspaceStructureLevel();
+}
+
+/** Throws 'upgrading' when the cutover is active and the workspace is below hwsMinServingLevel(). Pure. */
+export function assertHwsServingLevel(moduleVersion: number, cutoverActive: boolean, minimum: number = hwsMinServingLevel()): void {
+  if (cutoverActive === false) return;
+  // Anything but an explicit false counts as active (fail closed): a missing column is never "not active".
+  if (!Number.isInteger(moduleVersion) || moduleVersion < minimum) throw new WorkspaceRoutingError('upgrading');
+}
+
 @Injectable()
 export class SchemaResolverService {
   private readonly logger = new Logger(SchemaResolverService.name);
@@ -123,6 +143,10 @@ export class SchemaResolverService {
       const moduleVersion = Number(row.module_version);
       // Phase B: below the floor is refused here, so it is never cached.
       assertCompatibleModuleVersion(moduleVersion);
+      // Review C-1a: HWS on and below this code's structure level: refused here, so it is never cached either.
+      // MERGE NOTE (#356): this stays in resolve() (serving) only, never in a routing-row reader shared with the cutover-copy
+      // route (resolveForCutoverCopy): the copy runs before the workspace pass raises the level (fleet-wide deadlock otherwise).
+      assertHwsServingLevel(moduleVersion, row.cutover_active);
       return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion };
     };
 
@@ -130,10 +154,13 @@ export class SchemaResolverService {
     // A cached value written by another image (no module version, or one below THIS code's floor) is never trusted:
     // drop it and decide from Postgres. A value this code wrote already passed the floor in `fetch`.
     // ST-07: nor is a cached schema name that is not exactly the derived one (planted or corrupted in Redis).
+    // Review C-1a: nor one below this code's structure level: it may have been written before the cutover was activated (or
+    // by an older image), and the cache does not carry the activation, so Postgres decides (fetch refuses it once active).
     if (
       resolved.schemaName !== expected ||
       typeof resolved.moduleVersion !== 'number' ||
-      resolved.moduleVersion < MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION
+      resolved.moduleVersion < MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION ||
+      resolved.moduleVersion < hwsMinServingLevel()
     ) {
       await this.workspaceMetadataCache.invalidate(workspaceId);
       resolved = await fetch();

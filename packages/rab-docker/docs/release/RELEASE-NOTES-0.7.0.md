@@ -34,6 +34,12 @@ Runbook: `docs/release/MIGRATION-AND-ROLLBACK-PLAN.md` §4.7. In short:
    compose.env to that directory (mounted read-only into rab-api).
 4. `docker compose pull && docker compose up -d`.
 
+**Start it with HWS on and let that start finish.** The 0.7.0 workspace upgrades (structure levels 23-27, ending with
+the payroll run lock on every workspace copy) run only in a start whose cutover succeeded. After the cutover, a workspace
+not yet at level 27 answers 503 "workspace is being upgraded" on every replica, even if its copy is verified, until a
+start (migrate-on-start) completes those upgrades. Replicas running with migrate-on-start off answer 503 for such
+workspaces until then.
+
 The cutover refuses to copy anything (`NO_BACKUP`; the affected workspaces answer 503) unless the backup is:
 - at most 24 hours old by the database clock;
 - of this database (name) and, when the login can read it, this cluster (`system_identifier`);
@@ -59,6 +65,10 @@ after the cutover is then lost.
   - Full note: `packages/rab-iphone/docs/RELEASE_NOTES.md` (added by #163).
 
 ## Not in 0.7.0 (separate decisions)
+
+- **Attendance breaks and offline sync receipts** (AttendanceBreaksReceipts: core migration 1786722140000 and workspace
+  level 1786722150000) move to 0.8.0 (owner decision 44, "after 0.7.0 cutover"; lead decision (e)). In 0.7.0 they would
+  add columns to core tables the cutover copies, so no workspace still at level 22 could pass the copy's column check.
 
 - C3 Q3, `VALIDATE staff_profile_workspace_required`, as workspace structure level 23. It is a separate draft PR with new
   SQL for the owner. If it is approved and merged before the release is cut, it runs in this release, after the cutover.

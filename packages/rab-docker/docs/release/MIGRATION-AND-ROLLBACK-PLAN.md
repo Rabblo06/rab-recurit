@@ -369,6 +369,15 @@ rule from 0.7.0 on): deploy and complete 0.6.0 first.
    503 for every workspace).
 8. Start the release: `docker compose pull && docker compose up -d`.
 
+**Start 0.7.0 with HWS on, and let that start finish (lead decision (e), review C-1a).** The workspace structure levels of
+0.7.0 (23-27; 27 is the payroll_run transition guard) are applied by the workspace pass of a start, and a start runs that
+pass only after every instance step of the release succeeded. A start with HWS off fails or defers the cutover, so it
+never runs the pass. Once the cutover is active, every API and Worker process refuses a workspace below this code's
+structure level with 503 "workspace is being upgraded" (never cached), including workspaces the cutover already verified,
+until a start completes the pass for them (a failed cutover, e.g. one workspace's mismatch, leaves the others verified but
+still 503 until the next successful start). With migrate-on-start disabled on some replicas, those replicas answer 503 for
+such workspaces until the migrate child's start (the one with migrate-on-start) has completed the pass.
+
 **What the cutover checks by itself** (it cannot take or restore the backup): the marker's exact fields; this database's
 name and, when readable, this cluster's `system_identifier`; the backup is **at most 24 hours old by the database clock**
 and not from the future; the dump sits next to the marker, starts with `PGDMP`, and has exactly the recorded size and

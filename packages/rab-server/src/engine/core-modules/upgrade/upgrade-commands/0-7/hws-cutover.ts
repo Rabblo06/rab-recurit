@@ -18,9 +18,12 @@
  *      is not installed and enabled, or core.provision_workspace does not build it into new workspaces (structure level 27,
  *      WorkspacePayrollRunTransitionGuard1786723510000) → refuse (PAYROLL_RUN_GUARD_MISSING) before anything is written (no
  *      sentinel, no block). Existing workspaces get the guard from the level-27 workspace command, which runs AFTER this
- *      instance step; a READY workspace left below level 27 after the start is blocked by the workspace runner (review P1), so
- *      no HWS-on payroll_run copy is served without the guard. (A per-workspace "below level 27" refusal HERE would never
- *      clear: the levels are applied only after this step completes.)
+ *      instance step, and only when the whole instance pass succeeded: a start that ends with this step failed lifts the
+ *      blocks of the workspaces it verified (step 4) yet skips the workspace pass, so those stay below level 27 until a later
+ *      successful start (review C-1a). They are not served meanwhile: once the cutover is active the resolver refuses any
+ *      workspace below this code's structure level with 'upgrading' (503, never cached; SchemaResolverService.resolve,
+ *      hwsMinServingLevel). (A per-workspace "below level 27" refusal HERE would never clear: the levels are applied only
+ *      after this step completes.)
  *   0. HWS runtime OFF and any workspace not yet verified → refuse (HWS_RUNTIME_OFF), nothing written: the core copies stay
  *      served; the first start with HWS on does the cutover. HWS OFF and nothing pending → DEFERRED (release 0.7.0): nothing
  *      written and the step NOT recorded, so it runs again at every start until one with HWS on. HWS ON → first of all the one-way "cutover active" sentinel
@@ -41,7 +44,8 @@
  *      kill), statement pointers of the rows each batch inserted reconciled in that batch (Q13 / review M-1); then verify
  *      every table by key range (row counts, rows both directions, md5 checksum, money and worked-minute totals, column
  *      gaps, no NOT VALID constraint beyond the known one). Verified → state 'verified', audit record, its core-source
- *      statement pointers purged, its block LIFTED straight away (review M-2). Failed → it stays blocked with the class.
+ *      statement pointers purged, its block LIFTED straight away (review M-2); served at once only if it is already at this
+ *      code's structure level (review C-1a, above). Failed → it stays blocked with the class.
  *   5. Any workspace failed or refused (including not-READY ones and ones blocked by another step) → the step fails (warn and
  *      serve, exit 70); the others are already served from their schemas. The next start retries only the unverified ones.
  * The core copies are never written. attendance_correction is only ever INSERTed. Money never passes through a JS number and
@@ -453,6 +457,7 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
     );
   }
   // 0a. Review C-1 (release gate): HWS-on payroll copies only with the payroll_run guard in place. Nothing written yet.
+  // Existing workspaces below the code level are refused at serving time by the resolver (review C-1a), not here.
   const [guard] = (await q(HWS_CUTOVER_PAYROLL_GUARD_SQL)) as Array<{ core_guard: boolean; provision_guard: boolean }>;
   const guardProblems = payrollGuardGateProblems(guard);
   if (guardProblems.length) {

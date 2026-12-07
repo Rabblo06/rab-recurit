@@ -4,6 +4,7 @@ import { PROVISION_WORKSPACE_PRIVILEGE_SHAPE, PROVISION_WORKSPACE_STATE_SQL } fr
 import { secureOwnerInvariantViolations } from '../secure-owner-invariants';
 import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProblems } from '../worker-dispatch-pointer-sql';
 import { workspaceFingerprintMajor } from '../../workspace-schema/v1/expected-fingerprints';
+import { assertMeasuredFingerprints } from '../../workspace-schema/placeholder-fingerprints';
 import { provisionWorkspaceFunctionLevelSql } from '../../workspace-schema/structure-level-21';
 import { PROVISION_PREDECESSOR_SQL } from '../../workspace-schema/structure-level-24';
 import { composeServerPathTemplateLevel25 } from '../../workspace-schema/structure-level-25';
@@ -49,6 +50,8 @@ export class WorkspaceAttendanceCorrectionInsertOnly1786722130000 implements Mig
     if (structure.level !== LEVEL || !expected || !/^[0-9a-f]{64}$/.test(expected) || structure.provisionFunctionLiteral !== `db:provision_workspace@${this.name}`) {
       throw new Error(`${this.name}: the level-${LEVEL} command declares no v2 fingerprint for PostgreSQL ${workspaceFingerprintMajor()} (or a different level / literal); refusing.`);
     }
+    // Review C-1c: never a placeholder on a real database (refused by name before anything changes).
+    await assertMeasuredFingerprints((sql, params) => queryRunner.query(sql, params), this.name, LEVEL, structure.fingerprints);
     const fp: string = expected;
     const literal: string = structure.provisionFunctionLiteral;
     await this.inTransaction(queryRunner, async () => {

@@ -15,10 +15,19 @@ import { createUpgradeCommandHost } from '../../engine/core-modules/upgrade/upgr
 import { CUTOVER_BACKUP_MARKER_ENV } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover-backup';
 import { createHwsCutoverCommand, HWS_CUTOVER_VERIFIED_ACTION, HwsCutoverOptions, HwsCutoverRefused, runHwsCutover } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover';
 import type { UpgradeCommandHost } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { upgradeSessionOf } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
-import { dropWorkspaceSchema, provisionTypeScript, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
+import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
+import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
+import { ATTENDANCE_STAFF_SCOPE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
+import { STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-shift-team-multi-role';
+import { STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-workspace-required-validate';
+import { PAYROLL_RUN_TRANSITION_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
+import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
+import { dropWorkspaceSchema, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
 
 /**
@@ -164,6 +173,17 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     for (const t of HWS_CUTOVER_TABLES) n += await countIn(ws.schema, t, ws);
     return n;
   };
+  /** The level-27 payroll_run guard on one schema's payroll_run (0 or 1). */
+  const triggerCount = async (schema: string) =>
+    Number(
+      (
+        await admin.query(
+          `SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = 'payroll_run' AND t.tgname = 'payroll_run_transition_guard' AND NOT t.tgisinternal`,
+          [schema],
+        )
+      ).rows[0].n,
+    );
   const migrationError = async (ws: SeededWorkspace) => (await admin.query('SELECT migration_error FROM core.workspace_schema_registry WHERE workspace_id = $1', [ws.id])).rows[0].migration_error as string | null;
   const stateOf = async (ws: SeededWorkspace) =>
     ((await admin.query('SELECT state FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id])).rows[0]?.state as string | undefined) ?? null;
@@ -239,6 +259,10 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
   let sentinelAtStart = false;
   /** Release 0.7.0's real step is already completed on this CI database; the logbook case runs the command under its own step. */
   const LEDGER_CASE_TIMESTAMP = 1786721549999;
+  /** Review C-1a: the failed-then-successful start runs the command under this step of its own (never the real 0.7.0 step). */
+  const C1A_CASE_TIMESTAMP = 1786721549998;
+  /** Lead decision (e): the start from main's level 22 runs the command under this step of its own. */
+  const L22_CASE_TIMESTAMP = 1786721549997;
   const activeNow = async () => Number((await admin.query('SELECT count(*)::int AS n FROM core.hws_cutover_activation')).rows[0].n) === 1;
   const startedAny = async () => (await app.query('SELECT core.hws_cutover_started_any() AS s')).rows[0].s as boolean;
   const cutover = async (q: Client, ids: string[], h: UpgradeCommandHost, extra: HwsCutoverOptions = {}, ctx: { flushBlockCache?: () => Promise<void>; markBlockChanged?: () => void } = {}) => {
@@ -275,6 +299,9 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
       await admin.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
     }
     await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${LEDGER_CASE_TIMESTAMP}`]).catch(() => undefined);
+    for (const ts of [C1A_CASE_TIMESTAMP, L22_CASE_TIMESTAMP]) {
+      await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${ts}`]).catch(() => undefined);
+    }
     await admin.query('DELETE FROM core.hws_cutover_activation').catch(() => undefined);
     if (sentinelAtStart) await admin.query('INSERT INTO core.hws_cutover_activation DEFAULT VALUES ON CONFLICT DO NOTHING').catch(() => undefined);
     if (backupDir) rmSync(backupDir, { recursive: true, force: true });
@@ -574,6 +601,118 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     await expect(cutover(app, [w2.id], host())).rejects.toMatchObject({ errorClass: 'HWS_CUTOVER_WORKSPACE_FAILED' });
     expect(await migrationError(w2)).toBe('upgrade-blocked: HwsCutover (HWS_CUTOVER_MISMATCH)');
     expect(await forceOffAnywhere([w2.schema])).toEqual([]);
+  });
+
+  /** A READY workspace built at the structure level `registry` reaches (TypeScript provisioner), 0.6.0 cursor recorded, core data seeded. */
+  const atLevel = async (n: string, registry: Record<string, readonly WorkspaceUpgradeCommand[]>): Promise<Seeded> => {
+    seq += 1;
+    const ws = await seedWorkspace(admin, `c3-${n}-${SFX}-${seq.toString(36)}`);
+    created.push(ws);
+    expect(await provisionTypeScript(adminUrl, ws, { workspaceRegistry: registry })).toBe('READY');
+    await admin.query(
+      `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id) VALUES ($1, 'completed', 1, '0.6.0', true, $2)`,
+      [`0.6.0_${WORKSPACE_CORE_FK_REMOVAL.name}_${WORKSPACE_CORE_FK_REMOVAL.timestamp}`, ws.id],
+    );
+    return seedBusiness(ws);
+  };
+  const L22_REGISTRY = { '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [])] };
+  const L26_REGISTRY = {
+    ...L22_REGISTRY,
+    '0-7': [STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE, STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE, ATTENDANCE_STAFF_SCOPE, ATTENDANCE_CORRECTION_INSERT_ONLY],
+  };
+  /**
+   * One locked HWS-on 0.7.0 start, as migrate-on-start runs it: this command (under its own step) as the release's only
+   * instance step, then, only if it succeeded, the REAL workspace pass (WORKSPACE_UPGRADE_COMMANDS) over `ids`.
+   */
+  const startOf = async (ids: string[], timestamp: number, options: HwsCutoverOptions = {}) => {
+    const command = { ...createHwsCutoverCommand({ workspaceIds: ids, ...options }), timestamp };
+    const run = new UpgradeRun({
+      codeVersion: '0.7.0',
+      previousVersions: ['0.4.0', '0.5.0', '0.6.0'],
+      upgradeFrom: { '0.7.0': ['0.6.0'] },
+      force: true,
+      log,
+      registry: { '0-7': [command] },
+      workspaceRegistry: WORKSPACE_UPGRADE_COMMANDS,
+      workspaceRunner: { workspaceIds: ids },
+      host: host(),
+    });
+    await run.beforeApply(upgradeSessionOf(app), { fresh: false, attribution: null, unrestrictedTarget: true });
+    try {
+      await run.afterApply(upgradeSessionOf(app));
+    } finally {
+      await deactivate();
+    }
+    return run.report;
+  };
+
+  it("lead decision (e): two READY workspaces at main's level 22 with core data → one HWS-on 0.7.0 start verifies both, runs the workspace pass, both reach the code level and are served", async () => {
+    // Level 27 (AttendanceBreaksReceipts) is 0.8.0 content now, so no 0.7.0 core migration adds a column to the 21 copied
+    // tables: a level-22 copy verifies (no column gap) before the workspace pass has moved the schema.
+    expect(codeWorkspaceStructureLevel()).toBe(27);
+    expect(PAYROLL_RUN_TRANSITION_GUARD.structure?.level).toBe(27);
+    const w1 = await atLevel('l22-w1', L22_REGISTRY);
+    const w2 = await atLevel('l22-w2', L22_REGISTRY);
+    for (const w of [w1, w2]) expect((await registryOf(admin, w.id)).module_version).toBe(22);
+    expect(await resolveAs(w1, true)).toBe('refused:upgrading'); // active, nothing verified yet
+    writeBackup();
+    const report = await startOf([w1.id, w2.id], L22_CASE_TIMESTAMP);
+    expect(report.commandFailure).toBeNull();
+    expect(report.workspaces).toMatchObject({ total: 2, failures: [] });
+    for (const w of [w1, w2]) {
+      expect(await stateOf(w)).toBe('verified');
+      expect(await verifiedRows(w)).toBe(1);
+      expect(await registryOf(admin, w.id)).toMatchObject({ status: 'READY', module_version: codeWorkspaceStructureLevel(), migration_error: null });
+      expect(await triggerCount(w.schema)).toBe(1);
+      expect(await wsTotal(w)).toBeGreaterThan(0);
+      expect(await resolveAs(w, true)).toBe(w.schema);
+    }
+    expect((await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${L22_CASE_TIMESTAMP}`])).rows).toEqual([
+      { status: 'completed', attempt: 1 },
+    ]);
+  });
+
+  it('review C-1a: a start whose HwsCutover FAILS lifts W1 verified below the code level, yet W1 is not served (upgrading) until a successful start brings it to the level', async () => {
+    // Two READY workspaces one structure level below the code (26: only the level-27 payroll_run guard is missing).
+    const w1 = await atLevel('c1a-w1', L26_REGISTRY);
+    const w2 = await atLevel('c1a-w2', L26_REGISTRY);
+    for (const w of [w1, w2]) expect((await registryOf(admin, w.id)).module_version).toBe(26);
+    writeBackup();
+    const step = `0.7.0_HwsCutover_${C1A_CASE_TIMESTAMP}`;
+
+    // Start 1: W2's copy is planted with a difference before its verification, so HwsCutover ends FAILED.
+    const first = await startOf([w1.id, w2.id], C1A_CASE_TIMESTAMP, {
+      beforeVerify: async (workspaceId) => {
+        if (workspaceId === w2.id) await admin.query(`UPDATE ${w2.schema}.venue SET name = name || ' (changed)' WHERE id = $1`, [w2.venueId]);
+      },
+    });
+    expect(first.commandFailure).toMatchObject({ name: step, errorName: 'HwsCutoverRefused' });
+    expect(first.workspaces).toBeNull(); // the workspace pass did not run (the instance pass failed)
+    // W1: verified and its block lifted (review M-2) ... but still at level 26, without the payroll_run guard.
+    expect(await stateOf(w1)).toBe('verified');
+    expect(await migrationError(w1)).toBeNull();
+    expect((await registryOf(admin, w1.id)).module_version).toBe(26);
+    expect(await triggerCount(w1.schema)).toBe(0);
+    // ... so with the cutover active it is NOT served: 503 'upgrading' (never cached: the resolver's floor, review C-1a).
+    expect(await resolveAs(w1, true)).toBe('refused:upgrading');
+    expect(await resolveAs(w2, true)).toBe('refused:upgrading'); // W2: blocked by the mismatch, as before
+    expect(await migrationError(w2)).toBe('upgrade-blocked: HwsCutover (HWS_CUTOVER_MISMATCH)');
+
+    // Start 2: the difference is gone; HwsCutover completes (W2 re-verified), and the workspace pass brings both to 27.
+    await admin.query(`UPDATE ${w2.schema}.venue SET name = 'C3 Hall' WHERE id = $1`, [w2.venueId]);
+    const second = await startOf([w1.id, w2.id], C1A_CASE_TIMESTAMP);
+    expect(second.commandFailure).toBeNull();
+    expect(second.workspaces?.failures).toEqual([]);
+    for (const w of [w1, w2]) {
+      expect(await stateOf(w)).toBe('verified');
+      expect(await registryOf(admin, w.id)).toMatchObject({ status: 'READY', module_version: 27, migration_error: null });
+      expect(await triggerCount(w.schema)).toBe(1);
+      expect(await resolveAs(w, true)).toBe(w.schema);
+    }
+    expect((await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1 ORDER BY attempt`, [step])).rows).toEqual([
+      { status: 'failed', attempt: 1 },
+      { status: 'completed', attempt: 2 },
+    ]);
   });
 
   it('rows already in the schema of a workspace never cut over → refused (BOTH_POPULATED), blocked, nothing merged', async () => {
