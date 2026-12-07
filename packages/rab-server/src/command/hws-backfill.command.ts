@@ -210,7 +210,9 @@ export class HwsBackfillCommand extends OpsCommandRunner {
             }
           }
           try {
-            const result = await this.backfill.apply(ctx);
+            // The copy writes into the 'started' window, which serving routing refuses: only here, after the state check above,
+            // does the target resolve through SchemaResolverService.resolveForCutoverCopy ('started' only, never cached).
+            const result = await this.backfill.apply(ctx, { hwsCutoverCopy: options.hwsCutover === true });
             report.apply.push(result);
             await this.tenantContext.runInTenantContext({ organisationId: ctx.organisationId, workspaceId: null, userId: '', role: '' }, (m) =>
               this.audit.record(m, { organisationId: ctx.organisationId, userId: '' }, AuditAction.OPS_HWS_BACKFILL_APPLIED, {

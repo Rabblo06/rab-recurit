@@ -10726,3 +10726,23 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## 2026-12-07 — #356: the owner-login cutover copy resolves a 'started' workspace through its own path (no SQL)
+
+- **Asset:** fail-closed routing during the HWS cutover (block → 'started' → copy → verify → 'verified'): no request or Worker
+  job may be served from a workspace schema whose copy has started but not verified.
+- **Problem:** `hws:backfill --apply --hws-cutover` was restricted to a 'started' cutover, but its target resolution went
+  through SchemaResolverService.resolve(), which refuses 'started' (cutoverStateRefused), so the copy could never run.
+- **Control:** a dedicated `SchemaResolverService.resolveForCutoverCopy()`, reached only through HwsBackfillService's
+  'cutover-copy' route, which apply() selects only when the owner-login command passes `--hws-cutover` (after its own state
+  check). Same validated registry read and checks as resolve(); the cutover rule is inverted to admit ONLY state 'started'
+  with no block marker or the cutover's own `HwsCutover` marker (another step's marker, 'verified', no row → refused). The
+  workspace metadata cache is never read or written on this path, so a 'started' resolution can never leak into serving
+  routing. resolve(), TenantContextService routing, dryRun() and verify() are unchanged and still refuse 'started'.
+- **Threat considered:** a caller selecting the copy route for serving traffic. The route is built inside HwsBackfillService
+  (never taken from a caller object), and only the ops command (owner login, one-off, audited) passes the option.
+- **Tests:** `schema-resolver.service.spec.ts` (serving refuses 'started' with and without the cutover marker; the copy path
+  admits exactly those two and refuses no row / verified / unknown / another step's marker; every other resolve() check kept;
+  no cache call), `ops-owner-login.integration.spec.ts` (the 'started' apply copies and audits).
+- **Residual:** `--verify` still resolves like serving traffic, so it cannot check a workspace while its cutover is 'started'
+  (the SQL cutover verifies its own copy before marking it verified).

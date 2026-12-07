@@ -36,6 +36,18 @@ export interface WorkspaceCandidate {
   organisationId: string;
 }
 
+/**
+ * How the TARGET schema is resolved (#356). 'serving': SchemaResolverService.resolve, exactly as API / Worker routing (a
+ * workspace whose cutover is 'started' is refused). 'cutover-copy': SchemaResolverService.resolveForCutoverCopy, which admits
+ * ONLY a 'started' cutover; chosen solely by apply() when the owner-login command runs `--apply --hws-cutover`. dryRun() and
+ * verify() are always 'serving'. Built inside this class only (servingRoute / apply), never taken from a caller's object.
+ */
+type BackfillRoute = 'serving' | 'cutover-copy';
+interface RoutedCandidate extends WorkspaceCandidate {
+  readonly route: BackfillRoute;
+}
+const routed = (ctx: WorkspaceCandidate, route: BackfillRoute): RoutedCandidate => ({ workspaceId: ctx.workspaceId, organisationId: ctx.organisationId, route });
+
 export interface TableDryRunReport {
   table: string;
   /** Who writes this table's rows: this tool, or the one-off privileged migration (PRIVILEGED_COPY_TABLES). */
@@ -281,7 +293,7 @@ export class HwsBackfillService {
   }
 
   /** Target rows (the workspace's physical schema) as canonical jsonb text. For user_note the source side is compared with the workspace_id merged in. */
-  private async readTargetJson(ctx: WorkspaceCandidate, table: string): Promise<JsonRow[]> {
+  private async readTargetJson(ctx: RoutedCandidate, table: string): Promise<JsonRow[]> {
     const rows = await this.readPhysical(ctx, (manager) =>
       manager.query<Array<{ full_json: string; cmp_json: string }>>(
         `SELECT to_jsonb(t)::text AS full_json, (to_jsonb(t) - 'updated_at')::text AS cmp_json FROM "${table}" t`,
@@ -322,11 +334,11 @@ export class HwsBackfillService {
   }
 
   /** `crewflow`, `rab.actor_type='worker'` bound, resolved physical schema — READ ONLY (`SET TRANSACTION READ ONLY`), for comparison/verification reads of the target schema's own rows. Fails closed exactly like `runInWorkspaceContext` (same resolver, same guarantee). */
-  private async readPhysical<T>(ctx: WorkspaceCandidate, fn: (manager: EntityManager, schema: string) => Promise<T>): Promise<T> {
+  private async readPhysical<T>(ctx: RoutedCandidate, fn: (manager: EntityManager, schema: string) => Promise<T>): Promise<T> {
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SET TRANSACTION READ ONLY');
       await this.bindReadIdentity(manager, ctx);
-      const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
+      const schema = await this.resolveTarget(manager, ctx);
       await manager.query(`SELECT set_config('search_path', $1, true)`, [schema]);
       return fn(manager, schema);
     });
@@ -345,7 +357,7 @@ export class HwsBackfillService {
    * etc. columns keep their ORIGINAL historical values regardless — this GUC only affects which
    * policy predicate passes, never what the inserted row itself says.
    */
-  private async writePhysical<T>(ctx: WorkspaceCandidate, fn: (manager: EntityManager, schema: string) => Promise<T>): Promise<T> {
+  private async writePhysical<T>(ctx: RoutedCandidate, fn: (manager: EntityManager, schema: string) => Promise<T>): Promise<T> {
     if (!this.ownerDataSource) throw new HwsBackfillError('writePhysical requires an owner connection (HwsBackfillService.ownerDataSource was never set) — refusing rather than guessing a role.');
     return this.ownerDataSource.transaction(async (manager) => {
       // Bind the target organisation + workspace FIRST (2026-10-22 dev-cutover rehearsal fix): since the role split,
@@ -363,14 +375,21 @@ export class HwsBackfillService {
         `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', '', true)`,
         [ctx.organisationId, ctx.workspaceId, owner.owner_user_id],
       );
-      const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
+      const schema = await this.resolveTarget(manager, ctx);
       await manager.query(`SELECT set_config('search_path', $1, true)`, [schema]);
       return fn(manager, schema);
     });
   }
 
+  /** The target schema for this route (see BackfillRoute); both resolvers fail closed with WorkspaceRoutingError. */
+  private resolveTarget(manager: EntityManager, ctx: RoutedCandidate): Promise<string> {
+    return ctx.route === 'cutover-copy'
+      ? this.schemaResolver.resolveForCutoverCopy(manager, ctx.workspaceId)
+      : this.schemaResolver.resolve(manager, ctx.workspaceId);
+  }
+
   private async resolveTargetStatus(
-    ctx: WorkspaceCandidate,
+    ctx: RoutedCandidate,
   ): Promise<{ status: WorkspaceDryRunReport['registryStatus']; schemaName: string | null; schemaVersion: number | null }> {
     return this.readCore(ctx, async (manager) => {
       const rows: Array<{ schema_name: string; status: string; schema_version: number }> = await manager.query(
@@ -380,7 +399,7 @@ export class HwsBackfillService {
       if (rows.length !== 1) return { status: 'MISSING', schemaName: null, schemaVersion: null };
       const row = rows[0]!;
       try {
-        await this.schemaResolver.resolve(manager, ctx.workspaceId);
+        await this.resolveTarget(manager, ctx);
         return { status: 'READY', schemaName: row.schema_name, schemaVersion: row.schema_version };
       } catch (error) {
         if (error instanceof WorkspaceRoutingError && error.code === 'unsupported-version') {
@@ -393,7 +412,8 @@ export class HwsBackfillService {
 
   // ---------------------------------------------------------------- dry run (Part 5)
 
-  async dryRun(ctx: WorkspaceCandidate): Promise<WorkspaceDryRunReport> {
+  async dryRun(candidate: WorkspaceCandidate): Promise<WorkspaceDryRunReport> {
+    const ctx = routed(candidate, 'serving');
     const target = await this.resolveTargetStatus(ctx);
     const unsupportedConditions: string[] = [];
     if (target.status !== 'READY') unsupportedConditions.push(`registry status is ${target.status}, not READY`);
@@ -488,7 +508,7 @@ export class HwsBackfillService {
    * through JS Date/number, so full timestamp precision and exact numerics are compared and copied (2026-10-22 fix).
    */
   private async compareRows(
-    ctx: WorkspaceCandidate,
+    ctx: RoutedCandidate,
     table: string,
   ): Promise<{ sourceRows: JsonRow[]; targetRowCount: number; alreadyCopied: number; conflicts: Array<{ id: string }>; toInsert: JsonRow[] }> {
     const sourceRows = await this.readSourceAsTarget(ctx, table);
@@ -515,7 +535,13 @@ export class HwsBackfillService {
 
   // ---------------------------------------------------------------- apply (Parts 7, 9, 10, 14, 15)
 
-  async apply(ctx: WorkspaceCandidate): Promise<WorkspaceApplyResult> {
+  /**
+   * `options.hwsCutoverCopy` (#356): set ONLY by the owner-login command for `--apply --hws-cutover`, after its own state check
+   * (hwsCutoverCopyRefusal). It switches the target resolution to resolveForCutoverCopy ('started' only); without it the copy
+   * resolves like serving traffic.
+   */
+  async apply(candidate: WorkspaceCandidate, options: { hwsCutoverCopy?: boolean } = {}): Promise<WorkspaceApplyResult> {
+    const ctx = routed(candidate, options.hwsCutoverCopy === true ? 'cutover-copy' : 'serving');
     // Fail fast on a service MISCONFIGURATION (never attempted — this is a programmer/caller
     // error, not a per-workspace data problem) rather than let it surface as a confusing
     // per-table 'failed' result once `writePhysical` is finally reached for the first table.
@@ -554,7 +580,7 @@ export class HwsBackfillService {
     return { organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, schemaName: target.schemaName, tables, overall };
   }
 
-  private async applyTable(ctx: WorkspaceCandidate, table: string): Promise<TableApplyResult> {
+  private async applyTable(ctx: RoutedCandidate, table: string): Promise<TableApplyResult> {
     await this.writeCheckpoint(ctx, table, { state: 'in_progress', startedAt: new Date() });
 
     if (table === 'user_note') {
@@ -582,7 +608,7 @@ export class HwsBackfillService {
     }
   }
 
-  private async applyUserNoteTable(ctx: WorkspaceCandidate): Promise<TableApplyResult> {
+  private async applyUserNoteTable(ctx: RoutedCandidate): Promise<TableApplyResult> {
     // Mapping is decided per subject (Part 15); the rows themselves stay canonical jsonb text end to end.
     const sourceRows = await this.readSourceAsTarget(ctx, 'user_note');
     const subjects = await this.readCore(ctx, (manager) =>
@@ -645,7 +671,8 @@ export class HwsBackfillService {
    *    (canonical jsonb text, including `updated_at` and microsecond timestamps).
    * Without a census, verify fails with an explicit reason rather than trusting what it happens to see.
    */
-  async verify(ctx: WorkspaceCandidate): Promise<WorkspaceVerifyResult> {
+  async verify(candidate: WorkspaceCandidate): Promise<WorkspaceVerifyResult> {
+    const ctx = routed(candidate, 'serving');
     const target = await this.resolveTargetStatus(ctx);
     const registryReady = target.status === 'READY';
     const schemaVersionSupported = target.schemaVersion === 1;
@@ -662,7 +689,7 @@ export class HwsBackfillService {
     return { organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, pass, registryReady, schemaVersionSupported, tables };
   }
 
-  private async verifyTable(ctx: WorkspaceCandidate, table: string, census: Record<string, number> | null): Promise<TableVerifyResult> {
+  private async verifyTable(ctx: RoutedCandidate, table: string, census: Record<string, number> | null): Promise<TableVerifyResult> {
     const sourceRows = await this.readSourceAsTarget(ctx, table);
     const targetRows = await this.readTargetJson(ctx, table);
     const targetByKey = new Map(targetRows.map((r) => [r.key, r]));
