@@ -522,6 +522,14 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
+      "key": "core.shift_resolved_rate(organisation_id) -> core.organisation",
+      "reason": "new in ShiftResolvedRate1786722220000 (#311, owner-approved SQL): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
+    },
+    {
+      "key": "core.shift_resolved_rate(workspace_id,organisation_id) -> core.manager_workspace",
+      "reason": "new in ShiftResolvedRate1786722220000 (#311, owner-approved SQL): unindexed foreign key; the table is keyed by shift_id (index-fix L5, awaiting the owner's decision)"
+    },
+    {
       "key": "core.shift_staff_review(organisation_id) -> core.organisation",
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
@@ -532,6 +540,10 @@
     {
       "key": "core.staff_profile(created_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.staff_role_rate(organisation_id) -> core.organisation",
+      "reason": "new in StaffRoleRateSchema1786722210000 (#311, owner-approved SQL): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
       "key": "core.stored_file(created_by) -> core.user",
@@ -706,6 +718,10 @@
     {
       "key": "core.shift_assignment.shift_assignment_no_double_booking: suffix",
       "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
+    },
+    {
+      "key": "core.staff_role_rate.staff_role_rate_no_overlap: suffix",
+      "reason": "new in StaffRoleRateSchema1786722210000 (#311, owner-approved SQL): an EXCLUDE constraint named like the existing *_no_overlap constraints; renaming it is a migration and an owner decision"
     },
     {
       "key": "core.worker_due_work.worker_due_work_lease: suffix",
