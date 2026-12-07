@@ -8,6 +8,7 @@ set and `CLAUDE.md` for when this file must be updated.
 Template for each entry:
 
 ```
+
 ## <feature>
 
 Who can call this? —
@@ -1035,6 +1036,7 @@ Detail panel: `GET /rest/v1/venue-managers/:id` reuses the same workspace-forced
 **Account actions (owner request, 2026-10-16) — SECURITY TRADE-OFF:** a Manager now manages the Venue Managers of their OWN workspace with the same panel the CEO uses for Managers: edit (name/phone/job title only — `UpdateManagerDto` has no type/role/workspace field), suspend/reactivate, reset password, resend/cancel invite, change pending email, verified email change, timeline, notes, email history, send email, and delete. Routes mirror `/managers/:id/*` under `/venue-managers/:id/*`; every one passes `VenueManagerService.assertOwnWorkspaceVenueManager` first (re-checks `VENUE_MANAGER_CREATE`, then requires a `type: venue` profile of the caller's workspace, else 404), then the existing ManagerService rules (delete step-up password + `UserDeletionService` gates, invitation state machine, audit). Reset/resend/cancel/pending-email also need `USER_RESET_PASSWORD`; the verified email change checks `VENUE_MANAGER_CREATE` instead of `MANAGER_MANAGE`. Bulk email silently drops ids outside the caller's own Venue Managers. *Widened:* previously only `MANAGER_MANAGE` (CEO) could do these to a Venue Manager. *Risk accepted:* a compromised Manager account can suspend/delete its own workspace's Venue Managers (not other workspaces', not Internal Managers, not the CEO). *Residual:* the scope check and the delegated action run in separate transactions (a profile's type/workspace does not change after creation). Tests: `venue-manager-venue-assignment` (28).
 
 **Open:** no workspace-scoped venue *unassign* (CEO route only).
+
 ## Staff same-shift Teams read (2026-10-16, local implementation)
 
 - Actor/data: authenticated Staff in `staff_app`, holding `attendance.clock`, can read first-name display labels and scheduled assignment intervals for confirmed coworkers on their own current confirmed shift. Response has only `displayName`, `startsAt`, `endsAt`, `isYou`; no IDs, last names, contact data, rates or attendance.
@@ -5213,6 +5215,7 @@ shift report scheduler, final timesheet) find their work: ONE workspace walk per
   is taken after the shared walk, so a second replica may repeat a member's read-only discovery and then skip it.
 - **Rollback.** `WORKER_SHIFT_SCAN_MODE=separate` and restart: no data change; the separate scans meet the same
   worker_event keys and do nothing twice (tested).
+
 ## Phase D-Q4b — delayed-job timer triggers, scans unchanged as backstop (branch phase-d/dq4b-timer-triggers, stacked on phase-d/dq4a-combined-scan, not merged)
 
 Flags `WORKER_TIMER_TRIGGERS=off|shadow|on` (default off = today exactly) and `WORKER_TIMER_TRIGGER_KINDS` (OD-3: on one
@@ -9492,6 +9495,7 @@ Reversal:   Upgrade / `resolutions` override (documented in "//resolutions") as 
 - **Tests.** run-prestart-shell-tests.cjs section 15 (slow database 57P03 then ready, unreachable timeout, 28000 counts as
   up, bounds 0-900, 0 = no wait, the compose wrapper path incl. mode a by host db, refusals not waited for, TERM); the four
   compose gates and their tests; real containers on InstaBox with the published 0.6.0 image (PR body).
+
 ## DB-SETUP the Twenty way: rab-api and rab-worker read PG_DATABASE_URL (crewflow_owner) from the environment (branch feat/twenty-style-db-url, owner instruction 2026-11-18; security review of PR #246: M1 owner decision, M2, L1-L4)
 
 - **Change.** Replaces PR #125 option 2's credential files. rab-api and rab-worker read `PG_DATABASE_URL`, always the
@@ -10572,6 +10576,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   CASCADE (tenant offboarding, LC-2) is unchanged. Tests: the runtime's delete of an attendance with a correction is refused
   and both rows remain; a real FK cascade started by the runtime login passes the guard (probe table, rolled back) while
   its direct DELETE gets 42501. The workspace copies get the same key change with the level-26 command (#310).
+
 ## CF-23 — notes on the user profile page no longer persist to browser storage (branch fix/cf23-staff-notes-no-browser-storage, 2026-11-21; no SQL, no server change)
 - **Finding (CF-23, LOW):** `packages/rab-front/src/features/users/UserProfile.tsx` (`/users/:id`) kept notes about a
   person in `localStorage` under `user-notes-<userId>`. Browser storage outlives logout and is shared by every account
@@ -10622,6 +10627,82 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Staff role rates — a staff member's own pay rate per job role, snapshotted at confirmation (branch feat/staff-role-rate, Lane C, DRAFT: new SQL, owner review first)
+
+New tenant table `core.staff_role_rate` (migration `StaffRoleRateSchema1786722210000`, SQL in
+`database/typeorm/core/staff-role-rate-sql.ts`), endpoints `GET|POST /rest/v1/staff/:staffProfileId/role-rates`,
+`PATCH|DELETE /rest/v1/staff/:staffProfileId/role-rates/:id` (`StaffRoleRateService`), and the staff-aware rate lookup
+`resolveSeatPayRate` used at confirmation (authoritative `shift_assignment.pay_rate_snapshot_pence`) and at send (seat
+snapshot + `job_offer.estimated_pay_pence`). Core-table shape (lead decision 2026-11-21, owner to confirm); the
+workspace-table shape (structure level 27) is the reviewed alternative.
+
+- **Assets:** pay rates of named people (personal, financial); the integrity of every confirmed seat's pay snapshot,
+  which attendance `earned_pence`, `payroll_record` (its insert policy requires `pay_rate_pence` = the snapshot) and
+  payroll runs copy.
+- **Threats and controls:**
+  - *Another tenant reads or writes rates* (other organisation, other workspace): RLS tenant predicate
+    (`organisation_id = core.current_org() AND workspace_id = core.current_workspace()`) on all four policies, ENABLE +
+    FORCE in the same migration; the service reads organisation/workspace from the bound session (`core.current_org()`,
+    `core.current_workspace()`), never from the client; staff profile and job role re-checked in scope on every call
+    (404, never 403).
+  - *A Venue Manager, staff member, custom workspace member or the Worker sees pay rates*: second RLS predicate — only a
+    non-venue, non-archived `manager_profile` of the bound workspace; routes need `payroll.view` (read) or `staff.edit` +
+    `payroll.view` (write), re-checked in the service before any read (403).
+  - *Mass assignment / forged author*: DTOs carry no `organisationId`, `workspaceId`, `createdBy`, `staffProfileId`
+    (`forbidNonWhitelisted` → 400); explicit field maps; INSERT `WITH CHECK created_by = core.current_uid()`; UPDATE
+    granted to `crewflow_app` only on `pay_rate_pence`, `effective_from`, `effective_to`, `updated_at`; the owner login is
+    held to the same columns and refused TRUNCATE by the existing `core.owner_login_grant_parity_guard()` (no new function).
+  - *Two rates in force at once (ambiguous pay)*: `EXCLUDE USING gist (workspace_id, staff_profile_id, job_role_id,
+    daterange(effective_from, effective_to, '[]') &&)` — the database decides under concurrency; the API answers 409.
+  - *Repricing history*: the rate is read only when a seat is priced (send, then confirmation); a confirmed seat's snapshot
+    is never recalculated; editing or deleting a rate changes no existing seat (integration test).
+  - *Orphans (no foreign key by design — the workspace rows live in another schema with HWS on)*: a rate is only read by
+    the (staff_profile_id, job_role_id) of a live seat or through the scope-checked service, so a row whose profile or role
+    is gone is never used; deactivated/archived staff cannot be offered; an archived job role takes no new rate (409).
+  - *Audit*: `staff_role_rate.created|updated|deleted` in the same transaction, with staff member, job role and dates —
+    never an amount; not shipped to the security sink (same class as `venue_role_rate.*`).
+- **Owner decisions applied (DECISIONS-PENDING.md 39, 40, 41, 48, 97):** 48: core tables, not workspace tables; 39: never
+  a £0 rate (shifts refused by fix/pay-rate-decisions-39-40; a staff role rate must be > 0, CHECK and DTO; the seat rate is
+  checked again by `resolveSeatPayRate`, so no seat is ever confirmed at £0); 40: rate periods are judged on the seat
+  start's organisation-local date (`core.organisation.timezone`), both ends inclusive, failing closed without a visible
+  organisation; 41 and 97: a staff role rate may apply only to a shift whose rate was RESOLVED (not typed) in its own
+  creating transaction. `SchedulingService.insertNewShiftTx` marks such a shift in `core.shift_resolved_rate` (migration
+  `ShiftResolvedRate1786722220000`) through the only writer, the crewflow-owned SECURITY DEFINER
+  `core.mark_shift_rate_resolved(uuid)` (pinned search_path, EXECUTE for crewflow_app only). The definer reads ONE
+  authoritative copy of the shift, chosen from `core.hws_cutover_state` / `core.hws_cutover_activation` exactly like P2's
+  AUTHORITATIVE_COPIES pattern (#337): a workspace mid-upgrade is refused (42501); a cut-over ('verified') workspace is read
+  only in its own schema (a row planted in its fenced core copy never counts); before the cutover the workspace schema is
+  read when it holds the row, otherwise `core.shift` (residual: the database cannot see HWS_RUNTIME_ENABLED; closed when
+  0.7.0 activates the cutover). That copy must hold the shift with `created_by` = the caller and `created_at = now()`, i.e.
+  only the transaction that inserted the shift can mark it: a non-existent shift, another manager's shift or an older shift
+  can never be marked. A venue of another workspace is refused before any insert (404), and the service refuses a marker
+  for a shift outside the bound workspace with 409 `SHIFT_WORKSPACE_MISMATCH`. A typed rate (41) and every shift created before the
+  migration (97, the owner default) carry no marker and keep the shift's own rate; the cut-over is derived from the
+  database, never from a client value. The marker table: organisation + workspace, ENABLE + FORCE RLS, SELECT for a
+  non-venue manager of the workspace, INSERT bound to the tenant and the caller as author; crewflow_app holds SELECT only,
+  the owner login is refused INSERT / UPDATE / DELETE / TRUNCATE by the reviewed parity guard; no amount stored.
+  Remaining assumptions: permission flags reused (read `payroll.view`, write `staff.edit` + `payroll.view`); the offer
+  summary's `payRatePence` shows the seat's rate; Venue Manager request shifts (`submitRequest`) carry no marker, so they
+  keep their resolved shift rate; the £1,000,000/h CHECK ceiling is a sanity bound; retention of rate rows follows the
+  staff member's (no automatic purge).
+- **SECURITY TRADE-OFF (review item 7):** the RLS predicates of `staff_role_rate` and `shift_resolved_rate` admit ANY
+  non-venue, non-archived manager of the bound workspace, wider than the services' creator scope (`assertOwned`). A core
+  policy cannot name the workspace-schema `staff_profile` / `shift` rows that hold the creator, and a seat can legitimately
+  be priced by a manager who did not create the staff member or the shift (replacement-request approval). Layers 2-3 (the
+  service flags and the creator scope, 404) stay the authority for the API; RLS stays the tenant + manager-type boundary.
+- **INFO (review item 8):** the rate shown at acceptance is an estimate; confirmation re-reads the seat rate, so a staff
+  role rate edited between acceptance and confirmation changes the confirmed figure (never after confirmation).
+- **Residual:** no foreign key from `staff_role_rate` to `staff_profile` / `job_role`: integrity of those ids rests on the
+  service scope checks (layer 3) and RLS cannot verify them; a rate row of a hard-deleted profile stays until a manager
+  deletes it (never read). A confirming session that is not a non-venue manager would see no staff rate and snapshot the
+  shift rate — today only the offer's sender (offer.send holders: Manager, CEO) can confirm.
+- **Tests:** `staff-role-rate.integration.spec.ts` (zero rows without tenant context; staff rate wins at confirmation over
+  venue rate and default; latest / future / ended; send-time estimate; snapshot unchanged after edit/delete; other
+  workspace / other organisation 404; Venue Manager and staff read nothing and are refused at the route; flag revoked →
+  403 nothing written; body `organisationId` / `workspaceId` / `createdBy` / `staffProfileId` → 400; overlap → 409; RLS
+  WITH CHECK refuses another author / another workspace; immutable columns 42501; orphans never used),
+  `staff-role-rate.service.spec.ts`, `staff-role-rate-resolution.spec.ts`, `staff-role-rate-sql.spec.ts`.
+
 ## Payroll: the database refuses writes to one's own payslip (decision 51, database half; branch fix/payroll-own-pay-rls-core, 2026-11-21; DRAFT, new SQL)
 
 - **What:** migration `PayslipOwnPayRls1786723000000` narrows two core policies by one conjunct each, WITH CHECK only:
@@ -10643,6 +10724,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   payslip (document INSERT passes RLS, fails only on the fake file FK); another manager can write the first manager's
   payslip; a non-manager staff member writes nothing; no tenant context reads nothing. `payslip-own-pay-rls-sql.spec.ts`
   (static): builders equal the deparsed text, hashes, goldens, one appended conjunct, no grant/role/DDL.
+
 ## Old User Profile page removed (owner decision 36, 2026-11-21; branch chore/front-remove-dead-user-profile, stacked on #275; no SQL, front only)
 - **Finding:** rab-front's `features/users/UserProfile.tsx` (`/users/:id`) called `GET/PATCH/DELETE /users/:id`, which no
   server route serves, so it always showed "User not found". It was the page that kept notes about a person in browser
@@ -10656,6 +10738,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Tests:** `App.spec.tsx`: the start-up purge test (from #275) still passes; a new test asserts the module is gone, App.tsx
   has no `users/:id` route or `UserProfile` reference, the registry and Layout no longer mention it, and App still calls
   `purgeLegacyNotes()`.
+
 ## Pay rate rules — £0 shifts refused, rate periods judged in the organisation's time zone (branch fix/pay-rate-decisions-39-40, owner decisions 39 and 40; no SQL)
 
 `SchedulingService.resolvePayRate` and the shift publish/approve paths. Decided by the owner 2026-11-22
@@ -10685,6 +10768,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Tests:** `resolve-pay-rate.spec.ts` (every precedence level, the £0 refusal at each level, the organisation-local date
   query), `resolve-pay-rate.integration.spec.ts` (create service + HTTP 409, create-and-send, publish of a £0 draft,
   inclusive end date, UTC+1 organisation, snapshot never recalculated).
+
 ## Copy previous week — preview + confirm, new DRAFT shifts only (branch feat/scheduling-copy-previous-week, 2026-11-21; no SQL)
 - **Feature:** `POST /rest/v1/shifts/copy-previous-week/preview` and `POST /rest/v1/shifts/copy-previous-week`
   (`DraftShiftBatchService`) copy the 7 days before an organisation-local `weekStart` into that week as new DRAFT
@@ -10763,6 +10847,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   would refuse.
 - **Tests:** unit test for 29 March 2026 (zero-length gap skipped, the hour-short night skipped for its break, the same
   pattern a week later created); schedule.bulk revoked → 403 at the route and in the service.
+
 ## Payroll approval: maker-checker and a fresh step-up, no override (decision 5, branch feat/payroll-approval-maker-checker, 2026-11-21; no SQL)
 
 - **Who can call this:** a workspace manager holding `payroll.approve` (approve / bulk-approve a payroll record; finalise a
@@ -10826,6 +10911,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   a second approval on the same proof 403; a reviewer who did not finalise: service 403 and DB 42501.
   payroll-maker-checker-rls (core, runtime login): finaliser / reviewer approving 42501, run preparer finalising 42501, a
   third manager allowed.
+
 ## Payroll adjustments: corrections, bonuses and expenses as separate approved lines (Lane P2, M5, owner decision 3, branch feat/payroll-adjustments, 2026-11-21; NEW SQL: PayrollAdjustmentSchema1786723100000, DRAFT for owner review)
 - **Asset / actors:** money added to a person's pay after their hours were approved. Attackers considered: a payroll
   manager paying themselves or a friend (insider), a manager approving their own entry, a Venue Manager or a staff member
