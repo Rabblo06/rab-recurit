@@ -160,6 +160,7 @@ export class ReportExportService {
       }
 
       const [row] = await m.query<ExportRow[]>(
+        // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
         `INSERT INTO core.report_export (organisation_id, workspace_id, requested_by, report_key, period_from, period_to, venue_id, payroll_run_id,
                                          include_pay, include_hours, scope_kind, scope_owner_user_id, scope_venue_ids)
          VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8, $9, $10, $11, $12, $13::uuid[])
@@ -189,6 +190,7 @@ export class ReportExportService {
     return this.tenantContext.runInWorkspaceContext(ctx, async (m) => {
       await this.permissions.assertPermissionTx(m, ctx, PermissionFlag.REPORT_VIEW);
       const rows = await m.query<ExportRow[]>(
+        // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
         `SELECT ${SUMMARY_COLUMNS} FROM core.report_export
           WHERE organisation_id = $1 AND workspace_id = $2 AND requested_by = $3
           ORDER BY created_at DESC, id DESC LIMIT 50`,
@@ -279,6 +281,7 @@ export class ReportExportService {
 
   private async ownRow(m: EntityManager, ctx: AuthContext, id: string): Promise<ExportRow> {
     const [row] = await m.query<ExportRow[]>(
+      // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
       `SELECT ${SUMMARY_COLUMNS} FROM core.report_export WHERE id = $1 AND organisation_id = $2 AND workspace_id = $3 AND requested_by = $4`,
       [id, ctx.organisationId, ctx.workspaceId, ctx.userId],
     );

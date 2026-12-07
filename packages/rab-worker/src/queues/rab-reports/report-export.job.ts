@@ -97,6 +97,7 @@ export async function runReportExportCycle(
     tenantContext,
     (m) =>
       m.query<DueRow[]>(
+        // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
         `SELECT id, organisation_id, workspace_id, CASE WHEN status = 'pending' THEN 'build' ELSE 'delete' END AS due
            FROM core.report_export
           WHERE organisation_id = core.current_org() AND workspace_id = core.current_workspace()
@@ -170,6 +171,7 @@ async function buildOne(
   let built: { csv: string; rowCount: number } | null = null;
   let errorCode: ReportExportErrorType | null = null;
   try {
+    // sql-injection-reviewed: BUILD_STATEMENT_TIMEOUT is this module's constant '120s' (no quote), no request value; SET cannot take bind parameters.
     await m.query(`SET LOCAL statement_timeout = '${BUILD_STATEMENT_TIMEOUT}'`);
     // The size budget is enforced WHILE building (row cap per query, byte cap per line): never a partial file.
     built = await buildReportCsv(m, job, { lateGraceMinutes: options.lateGraceMinutes });
