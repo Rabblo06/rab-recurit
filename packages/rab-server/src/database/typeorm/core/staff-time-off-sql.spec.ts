@@ -70,11 +70,14 @@ describe('core.staff_time_off SQL', () => {
     );
     expect(t).toContain('ELSE false END');
     expect(t).toContain(
-      "EXCLUDE USING gist ( workspace_id WITH =, staff_profile_id WITH =, daterange(starts_on, ends_on, '[]') WITH && ) WHERE (status = 'approved')",
+      "CONSTRAINT staff_time_off_no_overlapping_approved_excl EXCLUDE USING gist ( workspace_id WITH =, staff_profile_id WITH =, staff_user_id WITH =, daterange(starts_on, ends_on, '[]') WITH && ) WHERE (status = 'approved')",
     );
     expect(t).toContain(
       'FOREIGN KEY (workspace_id, organisation_id) REFERENCES core.manager_workspace(id, organisation_id) ON DELETE CASCADE',
     );
+    // Index hygiene: every foreign key has a covering index (organisation_id alone; (workspace_id, ...) leads two others).
+    expect(t).toContain('CREATE INDEX staff_time_off_organisation_idx ON core.staff_time_off (organisation_id)');
+    expect(t).toContain('CREATE INDEX staff_time_off_staff_idx ON core.staff_time_off (workspace_id, staff_profile_id, starts_on, ends_on)');
     // Core shape (decision 48): no foreign key into a workspace table.
     expect(t).not.toMatch(/REFERENCES core\.staff_profile\b/);
   });
@@ -227,6 +230,19 @@ describe('core.staff_time_off SQL', () => {
     expect(fn).toContain(
       "NEW.status IN ('approved', 'declined') AND NEW.decided_by = NEW.staff_user_id",
     );
+    // Database clock on every timestamp: INSERT pins created_at / updated_at / decided_at / cancelled_at, UPDATE stamps
+    // updated_at and the decision or cancellation time.
+    expect(security).toContain(
+      'CREATE TRIGGER staff_time_off_insert_guard BEFORE INSERT ON core.staff_time_off FOR EACH ROW EXECUTE FUNCTION core.staff_time_off_guard()',
+    );
+    const insertBranch = fn.slice(fn.indexOf("IF TG_OP = 'INSERT' THEN"), fn.indexOf('RETURN NEW; END IF;'));
+    for (const stamp of ['NEW.created_at := now();', 'NEW.updated_at := now();', 'NEW.decided_at := now();', 'NEW.cancelled_at := now();']) {
+      expect(insertBranch).toContain(stamp);
+    }
+    const updateBranch = fn.slice(fn.indexOf('RETURN NEW; END IF;'));
+    expect(updateBranch).toContain(
+      "IF NEW.status IN ('approved', 'declined') THEN NEW.decided_at := now(); ELSIF NEW.status = 'cancelled' THEN NEW.cancelled_at := now(); END IF; NEW.updated_at := now(); RETURN NEW;",
+    );
   });
 
   it('the exported parity trigger list names exactly the triggers created (counted by owner-login-guards)', () => {
@@ -234,7 +250,7 @@ describe('core.staff_time_off SQL', () => {
       .map((s) => /^CREATE TRIGGER (\S+) /.exec(s)?.[1])
       .filter(Boolean);
     expect([...created].sort()).toEqual(
-      [...STAFF_TIME_OFF_PARITY_TRIGGERS, 'staff_time_off_guard'].sort(),
+      [...STAFF_TIME_OFF_PARITY_TRIGGERS, 'staff_time_off_guard', 'staff_time_off_insert_guard'].sort(),
     );
   });
 

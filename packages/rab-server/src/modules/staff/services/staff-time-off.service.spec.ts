@@ -18,9 +18,22 @@ import {
   TIME_OFF_MANAGER_WRITE_FLAG,
   TIME_OFF_STAFF_FLAG,
 } from './staff-time-off.service';
+import {
+  assertNoConfirmedWorkClash,
+  StaffTimeOffConfirmedClashException,
+} from './staff-time-off-check';
 
 // The real StaffService pulls the whole identity / email graph in; only its scope method is used, and it is faked below.
 jest.mock('./staff.service', () => ({ StaffService: class StaffService {} }));
+// The confirmed-work check (decision 99) reads the workspace schema; its SQL runs against real PostgreSQL in
+// staff-time-off.integration.spec.ts. Here only its call and its refusal are observed.
+jest.mock('./staff-time-off-check', () => ({
+  ...jest.requireActual('./staff-time-off-check'),
+  assertNoConfirmedWorkClash: jest.fn(async () => undefined),
+}));
+const clashCheck = assertNoConfirmedWorkClash as jest.MockedFunction<
+  typeof assertNoConfirmedWorkClash
+>;
 
 /**
  * StaffTimeOffService without a database (owner decisions 42, 48): the order of the layers (permission BEFORE any read), the
@@ -522,7 +535,7 @@ describe('StaffTimeOffService', () => {
         {
           driverError: {
             code: '23P01',
-            constraint: 'staff_time_off_no_overlapping_approved',
+            constraint: 'staff_time_off_no_overlapping_approved_excl',
           },
         },
       );
@@ -546,6 +559,94 @@ describe('StaffTimeOffService', () => {
           endsOn: '2026-12-01',
         }),
       ).rejects.toThrow('boom');
+    });
+  });
+
+  describe('decision 99: never approve over confirmed work', () => {
+    beforeEach(() => clashCheck.mockClear());
+
+    it('approve and enter run the confirmed-work check on the profile and the dates, before anything is written', async () => {
+      const approving = build();
+      await approving.service.approve(managerCtx, 'tio-1');
+      expect(clashCheck).toHaveBeenCalledWith(expect.anything(), 'staff-1', {
+        startsOn: '2026-12-01',
+        endsOn: '2026-12-03',
+      });
+      const entering = build();
+      await entering.service.enter(managerCtx, 'staff-1', {
+        startsOn: '2026-12-05',
+        endsOn: '2026-12-06',
+      });
+      expect(clashCheck).toHaveBeenLastCalledWith(
+        expect.anything(),
+        'staff-1',
+        expect.objectContaining({
+          startsOn: '2026-12-05',
+          endsOn: '2026-12-06',
+        }),
+      );
+    });
+
+    it('a clash is a 409 STAFF_TIME_OFF_CONFIRMED_CLASH naming the assignment ids; nothing written', async () => {
+      clashCheck.mockRejectedValueOnce(
+        new StaffTimeOffConfirmedClashException(['sa-1', 'sa-2']),
+      );
+      const approving = build();
+      await expect(
+        approving.service.approve(managerCtx, 'tio-1'),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+          assignmentIds: ['sa-1', 'sa-2'],
+        },
+      });
+      expect(approving.manager.update).not.toHaveBeenCalled();
+      clashCheck.mockRejectedValueOnce(
+        new StaffTimeOffConfirmedClashException(['sa-3']),
+      );
+      const entering = build();
+      await expect(
+        entering.service.enter(managerCtx, 'staff-1', {
+          startsOn: '2026-12-05',
+          endsOn: '2026-12-05',
+        }),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+          assignmentIds: ['sa-3'],
+        },
+      });
+      expect(entering.manager.save).not.toHaveBeenCalled();
+    });
+
+    it('decline and cancel never need the check (they free the dates)', async () => {
+      await build().service.decline(managerCtx, 'tio-1', {
+        reason: 'busy week',
+      });
+      await build({
+        row: row({
+          status: 'approved',
+          decidedBy: 'manager-1',
+          decidedAt: new Date(),
+        }),
+      }).service.cancel(managerCtx, 'tio-1');
+      expect(clashCheck).not.toHaveBeenCalled();
+    });
+
+    it('enter refused by RLS (42501: staff.edit but no live non-venue manager profile) is a 404, not a 500 or a 403', async () => {
+      const denied = Object.assign(
+        new QueryFailedError('INSERT', [], new Error('rls')),
+        {
+          driverError: { code: '42501' },
+        },
+      );
+      const { service } = build({ saveError: denied });
+      await expect(
+        service.enter(managerCtx, 'staff-1', {
+          startsOn: '2026-12-01',
+          endsOn: '2026-12-01',
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 

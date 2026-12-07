@@ -1017,5 +1017,210 @@ describeIfDb(
       for (const r of audit)
         expect(JSON.stringify(r.metadata)).not.toMatch(/secret/);
     });
+
+    // ------------------------------------------------------------------------------------------------ review follow-ups
+
+    it('DECISION 99: approving or entering time off over CONFIRMED work is a 409 STAFF_TIME_OFF_CONFIRMED_CLASH naming the assignment ids; nothing written', async () => {
+      const d = day(150);
+      const shift = await shiftAt(at(d, '10:00'), 6);
+      const offer = await send(shift.id, worker);
+      await offers.staffAccept(ctxOf(worker), offer.id);
+      await offers.managerConfirm(ctxA, offer.id);
+      const seatTable = siblingTable(
+        await businessTableOf(admin, 'shift', shift.id),
+        'shift_assignment',
+      );
+      const [seat] = (await admin.query(
+        `SELECT id, status FROM ${seatTable} WHERE shift_id = $1`,
+        [shift.id],
+      )) as Array<{ id: string; status: string }>;
+      expect(seat!.status).toBe('confirmed');
+
+      const pending = await request_(worker, plusDays(d, -1), d);
+      await expect(timeOff.approve(ctxA, pending.id)).rejects.toMatchObject({
+        response: {
+          code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+          assignmentIds: [seat!.id],
+        },
+      });
+      const viaHttp = await http()
+        .post(`/rest/v1/time-off/${pending.id}/approve`)
+        .set(bearer(tokenA))
+        .send({});
+      expect(viaHttp.status).toBe(409);
+      expect(viaHttp.body).toMatchObject({
+        code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+        assignmentIds: [seat!.id],
+      });
+      expect((await rowOf(pending.id))!.status).toBe('requested');
+
+      const before = await countFor(worker);
+      await expect(
+        timeOff.enter(ctxA, worker.profileId!, { startsOn: d, endsOn: d }),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'STAFF_TIME_OFF_CONFIRMED_CLASH',
+          assignmentIds: [seat!.id],
+        },
+      });
+      expect(await countFor(worker)).toBe(before);
+
+      // The day after the shift is free (same organisation-local day rule as the offer block): approvable.
+      const nextDay = await request_(worker, plusDays(d, 1));
+      await expect(timeOff.approve(ctxA, nextDay.id)).resolves.toMatchObject({
+        status: 'approved',
+      });
+    });
+
+    it('the overlap exclusion keys on BOTH staff ids: an inconsistent approved row written by the owner never blocks the genuine approval', async () => {
+      const d = day(160);
+      // Profile = peer, user = worker: a row only the owner connection could write (the service and RLS never would).
+      await admin.query(
+        `INSERT INTO core.staff_time_off (organisation_id, workspace_id, staff_profile_id, staff_user_id, starts_on, ends_on, status, requested_by, decided_by, decided_at)
+         VALUES ($1, $2, $3, $4, $5, $5, 'approved', $6, $6, now())`,
+        [
+          a.organisationId,
+          a.workspaceId,
+          peer.profileId,
+          worker.userId,
+          d,
+          a.userId,
+        ],
+      );
+      await expect(
+        timeOff.enter(ctxA, peer.profileId!, { startsOn: d, endsOn: d }),
+      ).resolves.toMatchObject({
+        status: 'approved',
+        staffProfileId: peer.profileId,
+      });
+    });
+
+    it('every timestamp is the database clock: a raw INSERT, decision or cancellation that backdates created_at / updated_at / decided_at / cancelled_at is stamped now()', async () => {
+      const BACKDATED = '2001-01-01T00:00:00Z';
+      const recent = (v: unknown) =>
+        Math.abs(Date.now() - new Date(v as string).getTime()) < 15 * 60_000;
+      const stamps = async (id: string) =>
+        (
+          await admin.query(
+            `SELECT created_at, updated_at, decided_at, cancelled_at FROM core.staff_time_off WHERE id = $1`,
+            [id],
+          )
+        )[0] as Record<
+          'created_at' | 'updated_at' | 'decided_at' | 'cancelled_at',
+          Date | null
+        >;
+
+      const inserted = (await as(a, (m) =>
+        m.query(
+          `INSERT INTO core.staff_time_off (organisation_id, workspace_id, staff_profile_id, staff_user_id, starts_on, ends_on, status, requested_by, decided_by, decided_at, created_at, updated_at)
+           VALUES (core.current_org(), core.current_workspace(), $1, $2, $3, $3, 'approved', core.current_uid(), core.current_uid(), $4, $4, $4) RETURNING id`,
+          [peer.profileId, peer.userId, day(170), BACKDATED],
+        ),
+      )) as Array<{ id: string }>;
+      const afterInsert = await stamps(inserted[0]!.id);
+      expect(recent(afterInsert.created_at)).toBe(true);
+      expect(recent(afterInsert.updated_at)).toBe(true);
+      expect(recent(afterInsert.decided_at)).toBe(true);
+
+      const pending = await request_(peer, day(172));
+      await as(a, (m) =>
+        m.query(
+          `UPDATE core.staff_time_off SET status = 'approved', decided_by = core.current_uid(), decided_at = $2, updated_at = $2 WHERE id = $1`,
+          [pending.id, BACKDATED],
+        ),
+      );
+      const decided = await stamps(pending.id);
+      expect(recent(decided.decided_at)).toBe(true);
+      expect(recent(decided.updated_at)).toBe(true);
+
+      await as(a, (m) =>
+        m.query(
+          `UPDATE core.staff_time_off SET status = 'cancelled', cancelled_by = core.current_uid(), cancelled_at = $2 WHERE id = $1`,
+          [pending.id, BACKDATED],
+        ),
+      );
+      const cancelled = await stamps(pending.id);
+      expect(recent(cancelled.cancelled_at)).toBe(true);
+      // The cancellation keeps the approval exactly as it was.
+      expect(new Date(cancelled.decided_at!).getTime()).toBe(
+        new Date(decided.decided_at!).getTime(),
+      );
+    });
+
+    it('a caller holding staff.edit without a live non-venue manager profile: RLS refuses the insert (42501) and the service answers 404; nothing written', async () => {
+      const before = await countFor(peer);
+      await admin.query(
+        `UPDATE core.manager_profile SET archived_at = now(), archived_by = $1 WHERE user_id = $1 AND workspace_id = $2`,
+        [a.userId, a.workspaceId],
+      );
+      try {
+        await expect(
+          timeOff.enter(ctxA, peer.profileId!, {
+            startsOn: day(180),
+            endsOn: day(180),
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      } finally {
+        await admin.query(
+          `UPDATE core.manager_profile SET archived_at = NULL, archived_by = NULL WHERE user_id = $1 AND workspace_id = $2`,
+          [a.userId, a.workspaceId],
+        );
+      }
+      expect(await countFor(peer)).toBe(before);
+    });
+
+    it('the offer hard block holds for a CEO sender too (a non-venue manager of their own workspace reads the time off)', async () => {
+      const ceo = await factory.createCeo({ id: a.organisationId } as never, {
+        permissions: 'production',
+      });
+      const ctxCeo = ctxOf(ceo);
+      const ceoVenue = (
+        await venues.create(ctxCeo, {
+          name: `STO CEO Venue ${randomUUID().slice(0, 6)}`,
+          type: 'hotel',
+        } as never)
+      ).id;
+      const ceoRole = (
+        await scheduling.createJobRole(ctxCeo, {
+          name: `STO CEO Role ${randomUUID().slice(0, 8)}`,
+          defaultRatePence: 1500,
+        } as never)
+      ).id;
+      const ceoStaff = await factory.createStaff(
+        { id: a.organisationId } as never,
+        {
+          owner: ceo,
+          label: 'sto-ceo-staff',
+        },
+      );
+      await admin.query(
+        `UPDATE ${await businessTableOf(admin, 'staff_profile', ceoStaff.profileId)} SET employment_status = $2 WHERE id = $1`,
+        [ceoStaff.profileId, EmploymentStatus.ACTIVE],
+      );
+      const d = day(190);
+      await timeOff.enter(ctxCeo, ceoStaff.profileId!, {
+        startsOn: d,
+        endsOn: d,
+      });
+      const shift = await scheduling.create(ctxCeo, {
+        venueId: ceoVenue,
+        jobRoleId: ceoRole,
+        startsAt: at(d, '09:00').toISOString(),
+        endsAt: at(d, '15:00').toISOString(),
+        requiredCount: 1,
+        breakMinutes: 0,
+      } as never);
+      await scheduling.publish(ctxCeo, shift.id);
+      await expect(
+        offers.send(ctxCeo, shift.id, {
+          staffProfileId: ceoStaff.profileId!,
+        } as never),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'STAFF_TIME_OFF',
+          message: `This staff member has approved time off on ${d}.`,
+        },
+      });
+    });
   },
 );

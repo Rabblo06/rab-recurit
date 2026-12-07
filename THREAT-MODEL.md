@@ -10709,16 +10709,36 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   `search_path = pg_catalog, pg_temp`, owned by crewflow, no EXECUTE for PUBLIC) mirrors `STAFF_TIME_OFF_TRANSITIONS` at
   the database layer (any other edge, including an UPDATE that keeps the status, is 23514), keeps `decided_by` /
   `decided_at` unchanged on a cancellation, and refuses a decision whose decider is the staff member. The service still
-  refuses the same edges first (409); the guard is the backstop for any caller that skips the service. The approve and
-  cancel routes bind an empty-body DTO, so a body field such as `decidedBy` or `status` is a 400, never silently ignored.
+  refuses the same edges first (409); the guard is the backstop for any caller that skips the service. The same function
+  also fires BEFORE INSERT (`staff_time_off_insert_guard`): every timestamp is the database clock — on INSERT `created_at`,
+  `updated_at` and any `decided_at` / `cancelled_at` are set to `now()`; on UPDATE `updated_at` is set to `now()`, and so is
+  `decided_at` on a decision and `cancelled_at` on a cancellation — so no caller can backdate a request or a decision. The
+  approve and cancel routes bind an empty-body DTO, so a body field such as `decidedBy` or `status` is a 400, never
+  silently ignored. A caller with staff.edit but no live non-venue manager profile is refused by the INSERT policy (42501),
+  which the service answers as 404 (out of scope), never a 500.
+- **Confirmed work (decision 99, lead default a):** approving time off, and entering it (approved at once), is refused with
+  409 `STAFF_TIME_OFF_CONFIRMED_CLASH`, listing the clashing assignment ids, while the staff member holds a `confirmed` (or
+  `completed`) assignment touching any organisation-local day of the range — the same day rule as the offer block (start
+  and end − 1 µs `AT TIME ZONE core.organisation.timezone`, on the seat's own window). The check and the confirmation's
+  time-off check both take a per-staff transaction advisory lock first, so an approval and a confirmation for one person
+  serialise instead of both passing on stale reads. Paths that change a confirmed assignment's time: none widen it. The seat
+  window is written at send (checked by `assertStaffEligibleForOffer`) and re-checked at confirmation; the only later write
+  is the replacement/standby confirmation moving the window start up to `now()` (a subset, never a new day); shift time edits
+  are DRAFT-only and never touch a seat's window.
 - **SECURITY TRADE-OFF (owner may veto):** `staff_profile_id ↔ staff_user_id` consistency is enforced by the service (it
   copies the user id from the profile it scoped), not by a constraint: a core table cannot name the workspace-schema
-  staff_profile; the offer block matches BOTH ids, so an inconsistent row can never block someone else.
+  staff_profile. Only the owner connection could write an inconsistent row (profile X, user Y). Both readers key on both ids,
+  so such a row is inert for everyone else: the offer block matches BOTH ids (it blocks neither X's real user nor Y's own
+  profile), and the overlap exclusion is keyed on workspace + staff_profile_id + staff_user_id, so it never refuses X's
+  genuine approval. Neither list shows it either: both match the profile on both ids.
 - **Flagged assumptions:** requested (unapproved) time off does not block (reading of decision 42); a staff member cannot
   withdraw APPROVED time off (they ask a manager); a manager cancels only approved time off and declines requests; time off
   that already ended is refused (it blocks nothing); a manager never decides their own time off; the existing flags are
   reused (staff.view / staff.edit / offer.respond), no permission migration; custom workspace members see no time off (the
-  RLS second predicate); no notifications yet (a new notification type needs a CHECK change = more owner SQL).
+  RLS second predicate); no notifications yet (a new notification type needs a CHECK change = more owner SQL); decision 99
+  (lead default a): time off is never approved over confirmed work (409 with the assignment ids, a manager cancels or
+  reassigns the shift first), and a `completed` assignment counts as confirmed work (the statuses the no-double-booking
+  exclusion treats as booked); a staff member may still REQUEST time off over a confirmed shift (requests block nothing).
 - **Tests:** `staff-time-off.integration.spec.ts` (zero rows without tenant context; request → approve → send refused
   409 and cancel lifts it; requested does not block; approval after send stops confirmation with the claim rolled back;
   23:30 UTC in a UTC+1 organisation; overnight, end-at-midnight and daylight-saving day computation on real PostgreSQL;
@@ -10727,7 +10747,10 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   Manager sees nothing; other workspace / organisation 404; revoked flag 403 with nothing written; forbidden body fields
   400 (also on the empty-body approve / cancel routes); no DELETE privilege and immutable columns 42501; re-decision 409;
   the database guard refusing a raw re-decision, re-stamp or decision-rewriting cancellation 23514; overlapping approval
-  409; audit without the note), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
+  409; audit without the note; approving or entering over a confirmed shift 409 `STAFF_TIME_OFF_CONFIRMED_CLASH` with the
+  ids, the next day approvable; an owner-written inconsistent approved row does not block the genuine approval; raw
+  backdated INSERT / decision / cancellation stamped `now()`; staff.edit without a live manager profile 404; the offer block
+  for a CEO sender), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
   CHECK), `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
   `staff-time-off-transitions.spec.ts`, `StaffTimeOffTab.spec.tsx` (console: named actions with an empty body, decline
   needs a reason, cancel confirms first, 403 shows no add form).

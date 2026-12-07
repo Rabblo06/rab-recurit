@@ -32,7 +32,9 @@
  *     refused by the parity guard; TRUNCATE, which ignores RLS, likewise);
  *   - CHECKs: status in the four states; ends_on >= starts_on and at most 366 calendar days (both ends inclusive); note and
  *     decline reason at most 500 characters; the decision / cancellation columns consistent with the status;
- *   - no two APPROVED ranges of one staff member overlap (EXCLUDE USING gist, btree_gist from InitSchema, WHERE approved).
+ *   - no two APPROVED ranges of one staff member overlap (EXCLUDE USING gist, btree_gist from InitSchema, WHERE approved),
+ *     keyed on the workspace AND both staff ids, so a row whose staff_profile_id and staff_user_id disagree (only the owner
+ *     could write one) can never stand in the way of the genuine person's approval.
  *
  * Transition guard: a policy sees the old row (USING) and the new row (WITH CHECK) separately and permissive policies are
  * OR-ed, so RLS alone cannot pair a specific old status with a specific new one (within the manager branch it would allow
@@ -41,7 +43,9 @@
  * STAFF_TIME_OFF_TRANSITIONS (requested -> approved | declined | cancelled, approved -> cancelled; anything else, including
  * an UPDATE that keeps the status, is 23514), keeps the decision (decided_by / decided_at) unchanged on a cancellation, and
  * refuses a decision whose decider is the staff member. StaffTimeOffService still checks the same edges first with
- * assertTransition (409), so the guard is the backstop for every caller that does not go through the service.
+ * assertTransition (409), so the guard is the backstop for every caller that does not go through the service. The same
+ * function, BEFORE INSERT as staff_time_off_insert_guard, pins created_at / updated_at / decided_at / cancelled_at to the
+ * database clock and refuses a self-decided insert; on UPDATE it stamps updated_at and the decision or cancellation time.
  *
  * ACCESS: the table and core.staff_time_off_guard() are owned by crewflow (handed over inside withCrewflowCoreCreate);
  * crewflow_app holds SELECT, INSERT and the seven column UPDATEs on the table; nothing for PUBLIC on either.
@@ -104,14 +108,19 @@ CREATE TABLE core.staff_time_off (
     WHEN 'declined' THEN decided_by IS NOT NULL AND decided_at IS NOT NULL AND decline_reason IS NOT NULL AND cancelled_by IS NULL AND cancelled_at IS NULL
     WHEN 'cancelled' THEN cancelled_by IS NOT NULL AND cancelled_at IS NOT NULL AND decline_reason IS NULL AND ((decided_by IS NULL) = (decided_at IS NULL))
     ELSE false END),
-  CONSTRAINT staff_time_off_no_overlapping_approved EXCLUDE USING gist (
+  CONSTRAINT staff_time_off_no_overlapping_approved_excl EXCLUDE USING gist (
     workspace_id WITH =,
     staff_profile_id WITH =,
+    staff_user_id WITH =,
     daterange(starts_on, ends_on, '[]') WITH &&
   ) WHERE (status = 'approved')
 );
 CREATE INDEX staff_time_off_staff_idx ON core.staff_time_off (workspace_id, staff_profile_id, starts_on, ends_on);
-CREATE INDEX staff_time_off_status_idx ON core.staff_time_off (workspace_id, status, starts_on)`;
+CREATE INDEX staff_time_off_status_idx ON core.staff_time_off (workspace_id, status, starts_on);
+CREATE INDEX staff_time_off_organisation_idx ON core.staff_time_off (organisation_id)`;
+
+/** The exclusion constraint's name (the service maps its 23P01 to 409 STAFF_TIME_OFF_OVERLAP). */
+export const STAFF_TIME_OFF_OVERLAP_CONSTRAINT = 'staff_time_off_no_overlapping_approved_excl';
 
 /**
  * The three grant-parity triggers this migration adds with the reviewed core.owner_login_grant_parity_guard() (outside
@@ -124,7 +133,12 @@ export const STAFF_TIME_OFF_PARITY_TRIGGERS: readonly string[] = Object.freeze([
   '_staff_time_off_grant_parity_truncate',
 ]);
 
-/** BEFORE UPDATE transition guard; mirrors @rab/shared STAFF_TIME_OFF_TRANSITIONS (pinned by the spec). */
+/**
+ * The row guard, fired BEFORE INSERT and BEFORE UPDATE; mirrors @rab/shared STAFF_TIME_OFF_TRANSITIONS (pinned by the spec).
+ * Every timestamp is the database's: on INSERT created_at, updated_at and any decided_at / cancelled_at are set to now(); on
+ * UPDATE updated_at is set to now(), and so is decided_at on a decision and cancelled_at on a cancellation. A caller cannot
+ * backdate a decision or a request, whatever it writes into those columns.
+ */
 export const STAFF_TIME_OFF_GUARD_FUNCTION_SQL = `CREATE FUNCTION core.staff_time_off_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -132,6 +146,20 @@ SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
 AS $fn$
 BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.created_at := now();
+    NEW.updated_at := now();
+    IF NEW.decided_at IS NOT NULL THEN
+      NEW.decided_at := now();
+    END IF;
+    IF NEW.cancelled_at IS NOT NULL THEN
+      NEW.cancelled_at := now();
+    END IF;
+    IF NEW.status IN ('approved', 'declined') AND NEW.decided_by = NEW.staff_user_id THEN
+      RAISE EXCEPTION 'staff_time_off: a staff member never decides their own time off' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+  END IF;
   IF NOT ((OLD.status = 'requested' AND NEW.status IN ('approved', 'declined', 'cancelled'))
           OR (OLD.status = 'approved' AND NEW.status = 'cancelled')) THEN
     RAISE EXCEPTION 'staff_time_off: transition % -> % is not allowed', OLD.status, NEW.status USING ERRCODE = 'check_violation';
@@ -142,6 +170,12 @@ BEGIN
   IF NEW.status IN ('approved', 'declined') AND NEW.decided_by = NEW.staff_user_id THEN
     RAISE EXCEPTION 'staff_time_off: a staff member never decides their own time off' USING ERRCODE = 'check_violation';
   END IF;
+  IF NEW.status IN ('approved', 'declined') THEN
+    NEW.decided_at := now();
+  ELSIF NEW.status = 'cancelled' THEN
+    NEW.cancelled_at := now();
+  END IF;
+  NEW.updated_at := now();
   RETURN NEW;
 END;
 $fn$`;
@@ -175,6 +209,7 @@ export const STAFF_TIME_OFF_SECURITY_SQL: readonly string[] = Object.freeze([
   STAFF_TIME_OFF_GUARD_FUNCTION_SQL,
   'REVOKE ALL ON FUNCTION core.staff_time_off_guard() FROM PUBLIC',
   'CREATE TRIGGER staff_time_off_guard BEFORE UPDATE ON core.staff_time_off FOR EACH ROW EXECUTE FUNCTION core.staff_time_off_guard()',
+  'CREATE TRIGGER staff_time_off_insert_guard BEFORE INSERT ON core.staff_time_off FOR EACH ROW EXECUTE FUNCTION core.staff_time_off_guard()',
 ]);
 
 /** Run inside withCrewflowCoreCreate (crewflow needs CREATE on core to become the owner). */
@@ -256,7 +291,7 @@ export const EXPECTED_STAFF_TIME_OFF_STATE: Readonly<StaffTimeOffTableState> =
     policies:
       'staff_time_off_manager_insert:a,staff_time_off_manager_select:r,staff_time_off_manager_update:w,staff_time_off_own_insert:a,staff_time_off_own_select:r,staff_time_off_own_update:w',
     triggers:
-      '_staff_time_off_grant_parity_delete:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_truncate:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_update:O:core.owner_login_grant_parity_guard(),staff_time_off_guard:O:core.staff_time_off_guard()',
+      '_staff_time_off_grant_parity_delete:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_truncate:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_update:O:core.owner_login_grant_parity_guard(),staff_time_off_guard:O:core.staff_time_off_guard(),staff_time_off_insert_guard:O:core.staff_time_off_guard()',
     guard: 'crewflow:definer=false:config=search_path=pg_catalog, pg_temp:public_execute=false',
   });
 

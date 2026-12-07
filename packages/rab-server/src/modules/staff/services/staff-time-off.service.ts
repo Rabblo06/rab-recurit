@@ -35,7 +35,10 @@ import {
 import { StaffProfile } from '../entities/staff-profile.entity';
 import { StaffTimeOff } from '../entities/staff-time-off.entity';
 import { StaffService } from './staff.service';
-import { organisationToday } from './staff-time-off-check';
+import {
+  assertNoConfirmedWorkClash,
+  organisationToday,
+} from './staff-time-off-check';
 
 /**
  * Permission flags (existing flags only, so no permission migration — FLAGGED for the owner):
@@ -285,6 +288,8 @@ export class StaffTimeOffService {
       const profile = await this.staffInScope(manager, ctx, staffProfileId);
       assertNotSelf(ctx, profile.userId);
       assertRange(dto.startsOn, dto.endsOn, await organisationToday(manager));
+      // Decision 99: never approve over confirmed work (409 STAFF_TIME_OFF_CONFIRMED_CLASH with the assignment ids).
+      await assertNoConfirmedWorkClash(manager, profile.id, dto);
       const { organisationId, workspaceId } = await boundTenant(manager);
       const row = manager.create(StaffTimeOff, {
         organisationId,
@@ -299,7 +304,11 @@ export class StaffTimeOffService {
         decidedBy: ctx.userId,
         decidedAt: new Date(),
       });
-      const saved = await writing(() => manager.save(row));
+      // A caller holding staff.edit without a live non-venue manager profile of this workspace is refused by
+      // staff_time_off_manager_insert (42501): out of their scope, so 404 like every other out-of-scope staff id.
+      const saved = await writing(() => manager.save(row), {
+        rlsDenied: () => new NotFoundException('Staff member not found.'),
+      });
       await this.audit(
         manager,
         ctx,
@@ -371,6 +380,13 @@ export class StaffTimeOffService {
       const { row, profile } = await this.rowInScope(manager, ctx, id);
       assertNotSelf(ctx, profile.userId);
       assertTransition(STAFF_TIME_OFF_TRANSITIONS, row.status, to);
+      if (to === StaffTimeOffStatus.APPROVED) {
+        // Decision 99: never approve over confirmed work (409 STAFF_TIME_OFF_CONFIRMED_CLASH with the assignment ids).
+        await assertNoConfirmedWorkClash(manager, profile.id, {
+          startsOn: day(row.startsOn),
+          endsOn: day(row.endsOn),
+        });
+      }
       const updated = await writing(() =>
         this.transition(manager, row, {
           status: to,
@@ -569,7 +585,10 @@ export function assertRange(
 }
 
 /** The exclusion constraint is the authority on overlapping APPROVED ranges (concurrent approvals): 409, never a 500. */
-async function writing<T>(write: () => Promise<T>): Promise<T> {
+async function writing<T>(
+  write: () => Promise<T>,
+  options: { rlsDenied?: () => Error } = {},
+): Promise<T> {
   try {
     return await write();
   } catch (error) {
@@ -583,7 +602,7 @@ async function writing<T>(write: () => Promise<T>): Promise<T> {
         : undefined;
     if (
       driver?.code === '23P01' &&
-      driver.constraint === 'staff_time_off_no_overlapping_approved'
+      driver.constraint === 'staff_time_off_no_overlapping_approved_excl'
     ) {
       throw new ConflictException({
         statusCode: 409,
@@ -591,6 +610,8 @@ async function writing<T>(write: () => Promise<T>): Promise<T> {
         message: TIME_OFF_OVERLAP_MESSAGE,
       });
     }
+    if (driver?.code === '42501' && options.rlsDenied)
+      throw options.rlsDenied();
     throw error;
   }
 }

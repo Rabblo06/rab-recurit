@@ -7,6 +7,7 @@ import {
   STAFF_TIME_OFF_BLOCK_SQL,
   StaffTimeOffBlockRow,
   StaffTimeOffConflictException,
+  staffTimeOffConfirmedClashSql,
 } from './staff-time-off-check';
 
 /**
@@ -133,5 +134,41 @@ describe('organisationToday', () => {
     await expect(organisationToday(fake([]).manager)).rejects.toThrow(
       /refusing to guess/,
     );
+  });
+});
+
+describe('confirmed-work clash (decision 99)', () => {
+  const sql = staffTimeOffConfirmedClashSql({
+    shift_assignment: 'ws.shift_assignment',
+    shift: 'ws.shift',
+  }).replace(/\s+/g, ' ');
+
+  it('same day rule as the hard block: the seat window in the organisation zone, its last day at end - 1 microsecond', () => {
+    expect(sql).toContain(
+      '(COALESCE(lower(sa.period), s.starts_at) AT TIME ZONE o.timezone)::date <= $3::date',
+    );
+    expect(sql).toContain(
+      "((COALESCE(upper(sa.period), s.ends_at) - interval '1 microsecond') AT TIME ZONE o.timezone)::date >= $2::date",
+    );
+    expect(sql).toContain(
+      "sa.staff_profile_id = $1::uuid AND sa.status IN ('confirmed', 'completed')",
+    );
+    expect(sql).toContain(
+      'LEFT JOIN core.organisation o ON o.id = core.current_org()',
+    );
+    expect(sql).toContain('o.timezone IS NOT NULL AS zone_visible');
+  });
+
+  it('a lock taken via the advisory-lock helper keys on the staff profile', async () => {
+    const { manager, query } = fake([ok]);
+    await assertNoApprovedTimeOff(manager, staff, window, { lock: true });
+    expect(
+      (query.mock.calls[0] as unknown as [string, unknown[]])[0],
+    ).toContain(
+      "pg_advisory_xact_lock(pg_catalog.hashtextextended('staff_time_off:' || $1::uuid::text, 0))",
+    );
+    expect((query.mock.calls[0] as unknown as [string, unknown[]])[1]).toEqual([
+      'profile-1',
+    ]);
   });
 });

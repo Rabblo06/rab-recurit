@@ -2,6 +2,9 @@ import { STAFF_TIME_OFF_CONFLICT_CODE } from '@rab/shared';
 import { ConflictException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
+import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+
 /**
  * Owner decision 42 (decided): APPROVED time off is a HARD BLOCK on new offers for those dates, and the day is judged in the
  * ORGANISATION's time zone (core.organisation.timezone). A request that is still `requested` does NOT block (FLAGGED reading
@@ -75,6 +78,7 @@ export async function assertNoApprovedTimeOff(
   manager: EntityManager,
   staff: { staffProfileId: string; staffUserId: string },
   window: StaffTimeOffWindow,
+  options: { lock?: boolean } = {},
 ): Promise<void> {
   const startsAt = new Date(window.startsAt);
   const endsAt = new Date(window.endsAt);
@@ -85,6 +89,7 @@ export async function assertNoApprovedTimeOff(
   ) {
     throw unverifiable();
   }
+  if (options.lock) await lockStaffTimeOff(manager, staff.staffProfileId);
   const rows = (await manager.query(STAFF_TIME_OFF_BLOCK_SQL, [
     startsAt.toISOString(),
     endsAt.toISOString(),
@@ -95,6 +100,91 @@ export async function assertNoApprovedTimeOff(
   if (!row?.first_day || !row.last_day || row.reader !== true)
     throw unverifiable();
   if (row.blocked_on) throw new StaffTimeOffConflictException(row.blocked_on);
+}
+
+/**
+ * Decision 99 (lead default a): the reverse of the hard block. Approving time off (or entering it, which approves at once)
+ * is refused while the staff member holds CONFIRMED work on any organisation-local day the range covers, so an approved
+ * absence and a confirmed shift can never stand on the same day whichever was decided first. Same day rule as
+ * STAFF_TIME_OFF_BLOCK_SQL: an assignment touches the days from its start AT TIME ZONE o.timezone to (its end - 1
+ * microsecond) AT TIME ZONE o.timezone, on its own window (assignmentTimeSql: the seat's period, else the shift's).
+ * FLAGGED: `completed` counts with `confirmed` (the statuses the no-double-booking exclusion treats as booked work).
+ */
+export const STAFF_TIME_OFF_CONFIRMED_CLASH_CODE =
+  'STAFF_TIME_OFF_CONFIRMED_CLASH';
+
+export class StaffTimeOffConfirmedClashException extends ConflictException {
+  constructor(readonly assignmentIds: string[]) {
+    super({
+      statusCode: 409,
+      code: STAFF_TIME_OFF_CONFIRMED_CLASH_CODE,
+      message:
+        'This staff member has confirmed shifts on these dates. Cancel or reassign them before approving the time off.',
+      assignmentIds,
+    });
+  }
+}
+
+/** Code-constant SQL; the table names come from businessTables (the bound workspace schema), every value is bound. */
+export function staffTimeOffConfirmedClashSql(tables: {
+  shift_assignment: string;
+  shift: string;
+}): string {
+  const time = assignmentTimeSql('sa', 's');
+  return `
+SELECT o.timezone IS NOT NULL AS zone_visible,
+       coalesce((SELECT pg_catalog.array_agg(sa.id::text ORDER BY sa.id)
+                   FROM ${tables.shift_assignment} sa
+                   JOIN ${tables.shift} s ON s.id = sa.shift_id
+                  WHERE sa.staff_profile_id = $1::uuid
+                    AND sa.status IN ('confirmed', 'completed')
+                    AND (${time.start} AT TIME ZONE o.timezone)::date <= $3::date
+                    AND ((${time.end} - interval '1 microsecond') AT TIME ZONE o.timezone)::date >= $2::date),
+                '{}'::text[]) AS assignment_ids
+  FROM (SELECT 1) one
+  LEFT JOIN core.organisation o ON o.id = core.current_org()`;
+}
+
+/**
+ * Throws StaffTimeOffConfirmedClashException (409, with the clashing assignment ids) when confirmed work overlaps
+ * [startsOn, endsOn] (organisation-local, both inclusive). Takes the per-staff time-off lock first, the same lock the offer
+ * confirmation takes before its own check, so an approval and a confirmation for the same person can never both pass on
+ * stale reads. Fails closed (throws) when no organisation time zone is visible.
+ */
+export async function assertNoConfirmedWorkClash(
+  manager: EntityManager,
+  staffProfileId: string,
+  range: { startsOn: string; endsOn: string },
+): Promise<void> {
+  await lockStaffTimeOff(manager, staffProfileId);
+  const rows = (await manager.query(
+    staffTimeOffConfirmedClashSql(businessTables(manager)),
+    [staffProfileId, range.startsOn, range.endsOn],
+  )) as Array<{
+    zone_visible: boolean | null;
+    assignment_ids: string[] | null;
+  }>;
+  const row = rows.length === 1 ? rows[0] : undefined;
+  if (row?.zone_visible !== true)
+    throw new Error(
+      'assertNoConfirmedWorkClash: no organisation time zone is visible (missing tenant context); refusing to guess',
+    );
+  const ids = row.assignment_ids ?? [];
+  if (ids.length > 0) throw new StaffTimeOffConfirmedClashException(ids);
+}
+
+/**
+ * Transaction-scoped advisory lock per staff profile, serialising "approve time off" against "confirm a shift" for one person
+ * (each re-reads the other's committed rows after taking it; READ COMMITTED takes a fresh snapshot per statement).
+ */
+export async function lockStaffTimeOff(
+  manager: EntityManager,
+  staffProfileId: string,
+): Promise<void> {
+  await manager.query(
+    `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('staff_time_off:' || $1::uuid::text, 0))`,
+    [staffProfileId],
+  );
 }
 
 function unverifiable(): ConflictException {
