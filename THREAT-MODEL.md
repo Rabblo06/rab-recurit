@@ -2838,7 +2838,8 @@ Provider-side spend limits remain the owner's backstop (checklist).
 
 ### EX-2: owner-approved deviation from rule 1.1 (`AI_ENABLED` default true, owner 2026-10-25)
 Actor→action→consequence: an operator deploys without setting `AI_ENABLED` → AI is platform-on by default.
-Controls: production compose pins `AI_ENABLED: 'false'` (rab-api, rab-worker); every organisation's AI switch defaults
+Controls: production compose commits `AI_ENABLED: ${AI_ENABLED:-false}` on rab-api and rab-worker (was the literal
+`'false'` pin until the owner decision of 2026-11-20, "AI: operator-set in production" below); every organisation's AI switch defaults
 OFF and only a platform admin with step-up can change it; with no approved, keyed model the AI subsystem is
 unavailable (fail closed, boot unaffected); `AI_ENABLED=false` still blocks every AI route and queued turn.
 Residual risk: a non-production deployment made from this code (e.g. QA) starts with AI platform-on; it still does
@@ -2932,7 +2933,7 @@ platform admins the reasons, names only, and the key status as configured boolea
 | T1–T3, AI-F1 | AI | Open for veto before release |
 | TP-1 … TP-7 | AI Part A | TP-1 = owner decision 4; TP-2 confirmed by the owner 2026-10-25 (deviation from spec 4.3); the rest open for veto |
 | EX-1 (rule 3.7 exception) | AI Part A | Owner-approved 2026-10-25 for dev + synthetic data only; expires at the first of §3.7 recorded / real-data or production use / 2026-12-31 |
-| EX-2 (rule 1.1 deviation) | AI | Owner-approved 2026-10-25: `AI_ENABLED` code default true; production compose pins `AI_ENABLED: 'false'`; org switches stay default OFF; no ready model ⇒ AI unavailable |
+| EX-2 (rule 1.1 deviation) | AI | Owner-approved 2026-10-25: `AI_ENABLED` code default true; production compose commits `${AI_ENABLED:-false}` (operator-set, default off, owner decision 2026-11-20; was the `'false'` pin); org switches stay default OFF; no ready model ⇒ AI unavailable |
 | TP-8 (four inert Twenty key names) | AI Phase 1 real models | Owner-approved 2026-10-25 (D4); inert until an SDK + approval |
 | TP-9 (production legacy key = warning) | AI Phase 1 real models | Open until the owner confirms the production env (D2); release-checklist item |
 | TP-10 (env default lists not tier-checked) | AI Phase 1 real models | Open for veto |
@@ -3503,7 +3504,8 @@ names, shift notes); an insider with a narrower role; an operator editing permis
 - **Prompt caching:** request-level `cacheControl {type: ephemeral}` only when the catalogue fact is `anthropic-auto`
   AND (a real provider in NODE_ENV=development on the EX-1 path — synthetic organisation, non-test database — or an
   in-process test model under NODE_ENV=test). Never production, never a lifetime key (static test). Production compose
-  stays `AI_ENABLED: 'false'`.
+  stays `AI_ENABLED: 'false'` (since 2026-11-20: `${AI_ENABLED:-false}`, operator-set, default off; this caching rule is
+  unchanged).
 - **Residual / open:** the per-user ceiling default (PROVISIONAL); OpenAI `promptCacheKey` is not wired (no catalogue
   entry uses it); the front's text for the two new codes and the Usage tab belong to the front lane.
 
@@ -4829,11 +4831,12 @@ unchanged Dockerfile's (only the compiled test helpers are gone).
 - **Unpatched Chromium / Node / expat shipped silently (scanners blind).** Threat: a stale apk layer or base digest ships
   Chromium 155 (5 Critical / 65 High fixed in 156.0.8078.73/.79), Node 24.20.0 (24.22.1 security release) or libexpat
   2.9.0 (4 High), and neither Trivy nor Docker Scout can flag Chromium (Alpine's secdb stops at 144) or the tarball Node.
-  Control: `packages/rab-docker/rab/security-floors.env` is the one place for the floors (Node 24.22.1, Chromium
+  Control: `packages/rab-docker/rab/security-floors.env` is the one place for the floors (Node 24.22.3, Chromium
   156.0.8078.79-r0, libexpat 2.10.0-r0, Alpine v3.24 only); `security-floors.sh` runs at build time and FAILS the build on
   any version below a floor, a missing package, an unparsable version, or any apk repository other than the stable
   v3.24 main/community (no edge, no tagged repository). A build argument can only raise a floor. Base:
-  `node:24-alpine` index digest with Node 24.22.2 (amd64 + arm64). Residual: a floor is only as current as the last edit
+  `node:24-alpine` index digest with Node 24.22.3 on Alpine 3.24.4 (amd64 + arm64; floor and digest raised 2026-11-19
+  for the 2026-11-10 Node 24 security release). Residual: a floor is only as current as the last edit
   of that file (H5 release scanning re-checks against Chrome/Node releases).
 - **Runtime process rewrites its own code (persistence).** Threat: before H1 every file under `/app/node_modules` and
   `/app/packages` in the API image was owned by `node`, the API's own runtime user (≈109k writable paths), so a code
@@ -6702,6 +6705,20 @@ cache change. The layer-2 service checks stay in the services; this changes only
 - **Residual.**
   - Optional values without a default reach the containers as `""` on OpenShip. Every reader treats blank as unset
     (verified against env validation and the direct readers).
+  - Follow-up (2026-11-18, owner request): those optional keys are now committed as `${KEY:-}` (an empty default), so
+    OpenShip shows them as "fallback default" instead of "needs value", and plain Compose now passes `""` as well
+    (before: nothing). Every reader was re-checked for "" = unset (env.validation.ts drops blanks, but
+    `EnvironmentService.get` falls back to the raw `process.env` value, so each direct reader was checked too), including
+    the bundled-db CA rule in api-prestart.sh / worker-start.sh / db-setup.sh (`-z "${PG_SSL_CA_CERT_PATH:-}"`) and the
+    "both CA settings set" refusal (pg-config.ts `present()` trims and drops ""). One key stays bare: `WORKSPACE_BASE_DOMAIN`
+    (`GET /auth/config` answers `""` instead of `null`; no client reads it). The image-vs-production gate treats rab-api's
+    `PG_POOL_MAX_CONNECTIONS` `""` as "not set" (that key only); any other value is still compared exactly.
+    Refresh onto main (2026-11-20): db-harden's two CA keys get the same `${KEY:-}` as db-setup's, and
+    compose-owner-login.cjs's "PG_DATABASE_URL / PG_DATABASE_APP_PASSWORD only as the committed expression" rule now
+    matches those variable names EXACTLY (`${PG_DATABASE_URL` not followed by a name character), because the prefix match
+    refused `${PG_DATABASE_URL_IS_DIRECT:-}` (a different variable, a boolean, no credential). Every Compose form of the
+    two credential variables (`${V}`, `${V:-x}`, `${V-x}`, `${V:?x}`, `${V?x}`, `${V:+x}`, `${V+x}`) is still refused
+    outside the committed line (compose-owner-login.test.cjs denial cases).
   - `CREWFLOW_RUNTIME_ISOLATION` is listed with its default `warn`; `enforce` on OpenShip stops the API and the Worker.
 - **Tests.** `compose-one-image.test.cjs` (digest default accepted only as a full digest in production.yml; tags, `latest`,
   wrong lengths, other operators and mismatched expressions refused; image.yml has no default).
@@ -7349,7 +7366,7 @@ Phase X Part 2 finding XA-08 (`docs/plans/PHASE-X-STAGE0-PART2.md` §2.6). Front
 - **Residual.** As Twenty: the deployment configuration (compose.env, db-setup's definition) must be protected like the
   database itself; who can read it is outside Crewflow.
 
-### TM-DB-2 (new, Helm model) — the crewflow_owner password file on the setup volume
+### TM-DB-2 (SUPERSEDED 2026-11-18 by TM-DB-6: no password file any more) — the crewflow_owner password file on the setup volume
 - **Actor → action → consequence.** Anyone who can read the setup volume (root on the host, `docker run -v` on it, a copy
   of a volume backup) reads the `crewflow_owner` password → the schema owner login (RLS is FORCED, but the owner can alter
   policies).
@@ -9073,16 +9090,22 @@ Reversal:   Lower CLOCK_IN_CONFIRM_FLOOR_HOURS, or require a second approver (pa
   No dependent can drop it either: the current release of every one still requires picomatch (@nx/js and
   @nx/workspace 24.0.6 `^4.0.7`, vite 8.3.8 `^4.0.7`, jest-util / jest-haste-map / jest-message-util 30.5.1 `^4.0.3`,
   tinyglobby 0.2.17 `^4.0.4`, anymatch 3.1.3 `^2.0.4`, micromatch 4.0.8 `^2.3.1`; node-gyp 13.1.0 via tinyglobby).
-- **Paths (yarn.lock, 2.3.2 / 4.0.4 / 4.0.5):** PRODUCTION only through yarn's injected `node-gyp: latest`:
-  `@rab/server > argon2 > node-gyp@13.0.1 > tinyglobby > picomatch@4.0.5` and `@rab/worker > bullmq > msgpackr >
-  msgpackr-extract > node-gyp > tinyglobby > picomatch@4.0.5` (install-time native build tool, never imported at
-  runtime). Everything else is dev/build: root `@nx/jest`/`@nx/js` (4.0.4, 4.0.5), jest 29/30 via `@types/jest`,
+- **Paths (yarn.lock, 2.3.2 / 4.0.4 / 4.0.5):** PRODUCTION only through yarn's injected `node-gyp: latest`
+  (node-gyp@13.0.1, an install-time native build tool, never imported at runtime). node-gyp has THREE production
+  parents, each with an injected `node-gyp: npm:latest` edge: `argon2` directly (`@rab/server > argon2`),
+  `node-addon-api` (`@rab/server > argon2 > node-addon-api`) and `msgpackr-extract` (`@rab/worker > bullmq > msgpackr >
+  msgpackr-extract`). Below node-gyp there is exactly ONE picomatch chain: `node-gyp > tinyglobby > picomatch@4.0.5`.
+  (Corrected on branch fix/npm-audit-register-severity, 2026-11-18: the text above previously listed only the argon2
+  and msgpackr-extract parents.) Everything else is dev/build: root `@nx/jest`/`@nx/js` (4.0.4, 4.0.5), jest 29/30 via `@types/jest`,
   `jest-environment-jsdom`, `jest-haste-map > anymatch` (2.3.2, 4.0.5), rab-front `vite` (4.0.5), rab-server/worker
   `ts-node-dev > chokidar > anymatch/readdirp` (2.3.2). No first-party code imports a glob matcher; the rab-front
   production bundle contains no picomatch (built and grepped).
 - **Control (`tools/check-npm-audit.cjs` + `tools/npm-audit-decisions.json`, schema 2):** same
   `yarn npm audit --severity high --all --recursive`; a finding passes only with an entry that is
   - *scoped:* exactly one GHSA id + one package (`package`, a `packages` list is refused), `accepted-risk` only;
+    the entry also records the advisory `severity` it decided (`high` for this one, added on branch
+    fix/npm-audit-register-severity; the check binds it from the follow-up hardening PR on: a finding rated above
+    the recorded severity is not covered, so a re-scored advisory needs a new owner decision);
   - *owned and explained:* owner_decision_ref (issue/PR of this repo, no placeholder), decided_by, decided_on,
     `reason`, `drop_when`;
   - *time-boxed:* at most 30 days; expired / over-long / duplicate entries fail; no date override;
@@ -9426,6 +9449,1179 @@ Reversal:   Upgrade / `resolutions` override (documented in "//resolutions") as 
   (PG16/17/18): only the `metadata_version_bump()` body hash changes (5f6076df… → ccfd284e…); security-posture golden and
   the restricted-migrator drift review unchanged (a function body is not a privilege line).
 
+## db-setup waits for the database itself; no `depends_on: db` (branch fix/db-setup-waits-for-db, 2026-11-18; no SQL)
+- **What changed.** `docker-compose.production.yml` / `docker-compose.image.yml`: db-setup has no `depends_on`, rab-api no
+  longer depends on `db` (it keeps db-setup `service_completed_successfully` and rab-redis `service_healthy`). OpenShip
+  (v0.9.12+) skipped db-setup when `db` had no container (`CREWFLOW_BUNDLED_DB=0`). db-setup now waits, bounded
+  (`CREWFLOW_DB_WAIT_SECONDS`, default 170, 0-900), for the database it uses: Twenty's Helm wait-for-db init container,
+  re-implemented. The block lives in `rab/db-setup.sh` and, byte-identical, in a compose wrapper (`/bin/sh -c '<block>;
+  exec ./db-setup.sh'`) because the published 0.6.0 image has no wait. Gates: `scripts/db-setup-wait.cjs` (shared by
+  compose-owner-login, compose-credential-isolation, compose-one-image, verify-image-compose).
+- **Credentials.** The probe reads only the host and port of the URL db-setup already holds (bundled URL, PG_ADMIN_URL
+  or PG_DATABASE_URL); it never authenticates, never runs a query, never prints the URL, host, login or password (fixed
+  lines only; tests 15b/15c/15g/15h scan for the sentinel). The URL reaches the probe as an environment variable of its own
+  process (never argv); nothing but its host and port is used. No new service receives a URL.
+- **Security trade-off (convenience over a stricter control; §5.8, for veto).** The probe is pg_isready's check, not a
+  verify-full login: a plain-TCP protocol-3.0 startup message with the fixed placeholder login `crewflow_wait_for_db`, no
+  TLS, no password. Chosen because the image has no `pg_isready`, because it needs no credential and no CA (so it cannot
+  leak or misuse one), and because the real connection follows at once. What an on-path attacker gains: it can make the wait
+  end early (fake "ready") or last until the bound (drop packets); either way the bootstrap child's own verify-full
+  connection decides, exactly as before this change. It learns the placeholder name only. The server logs one
+  `no pg_hba.conf entry ... crewflow_wait_for_db ... no encryption` FATAL (bundled db: hostssl only) or an authentication
+  start per successful probe; nothing is authorised, so the admin-connection audit (run-db-setup-tests.cjs) is unchanged.
+- **Fail closed.** Timeout: one fixed line, exit 70, nothing changed (the child never ran; rab-api is not started).
+  An invalid bound: exit 64 before anything connects. Not waited for: a bad CREWFLOW_BUNDLED_DB, both URLs, neither with
+  CREWFLOW_BUNDLED_DB=0, the bundled db without its password, an unparseable URL. Correction (review L2): in the compose
+  wrapper ONLY those CREWFLOW_BUNDLED_DB / URL-presence checks come before the wait; db-setup.sh's own preamble refusals
+  (arguments, PG_DATABASE_PASSWORD or APP_SECRET present, the run lock) run after it, so with an unreachable database
+  such a setting is reported only after the bound. TERM during the wait exits 143 at once. The wrapper is checked
+  exactly (any edit fails the gates), and as Compose text every `$` must be doubled (review L3: a single `$` would be
+  interpolated by Compose).
+- **Residual (OpenShip).** OpenShip waits at most 180 s (db-setup has no health check) for db-setup to complete before it
+  fails rab-api. The default bound is therefore 170 s (review L1): on a dead database db-setup exits 70 with its own fixed
+  line inside that window, so the operator sees the cause, not only OpenShip's timeout; a slower database means a
+  redeploy (api-prestart.sh's own 120 s wait for db-setup's files is unchanged). A larger CREWFLOW_DB_WAIT_SECONDS gives
+  that up on OpenShip.
+- **Follow-up (review L2, not in this PR).** db-setup removes the previous `target.json` only once its child holds the run
+  lock, i.e. AFTER the wait. While db-setup waits, a platform that does not honour service_completed_successfully could
+  start rab-api, whose api-prestart.sh would read the PREVIOUS run's target and password files. They describe the last
+  good setup (same login, no admin URL), so nothing leaks, but api-prestart.sh should check that the target is fresh
+  (written by the current db-setup run) before it uses it. OpenShip ignores `deploy.replicas`, so `CREWFLOW_BUNDLED_DB=0` there needs the db service switched off in
+  OpenShip; otherwise the bundled db starts without a password, refuses (exit 64) and restarts, while db-setup and the app
+  use your database regardless.
+- **Tests.** run-prestart-shell-tests.cjs section 15 (slow database 57P03 then ready, unreachable timeout, 28000 counts as
+  up, bounds 0-900, 0 = no wait, the compose wrapper path incl. mode a by host db, refusals not waited for, TERM); the four
+  compose gates and their tests; real containers on InstaBox with the published 0.6.0 image (PR body).
+## DB-SETUP the Twenty way: rab-api and rab-worker read PG_DATABASE_URL (crewflow_owner) from the environment (branch feat/twenty-style-db-url, owner instruction 2026-11-18; security review of PR #246: M1 owner decision, M2, L1-L4)
+
+- **Change.** Replaces PR #125 option 2's credential files. rab-api and rab-worker read `PG_DATABASE_URL`, always the
+  `crewflow_owner` URL (direct host, `sslmode=verify-full`), from their environment, as Twenty's server and worker read the
+  app user's URL (`twentyhq/twenty@eedb0a73` `helm/twenty/templates/deployment-server.yaml:148-155`,
+  `deployment-worker.yaml:81-88`). The target file, the password file, the setup-volume flock, the derive step and the
+  `crewflow-db-target` volume are removed from every compose file (`crewflow-db-ca` stays). `PG_ADMIN_URL`, `DATABASE_URL` and
+  the other legacy URLs stay refused on rab-api / rab-worker. Modes: (a) bundled db, `PG_DATABASE_PASSWORD` (superuser) +
+  `PG_DATABASE_APP_PASSWORD` (crewflow_owner), each `openssl rand -hex 32`; (b) your database, `PG_ADMIN_URL` (db-setup and
+  db-harden only) + `PG_DATABASE_URL`, the same database; (c) your database, `PG_DATABASE_URL` only.
+- **db-setup** (modes a and b) creates `crewflow_owner` with the password inside `PG_DATABASE_URL` (SCRAM verifier only).
+  **A password mismatch SILENTLY ROTATES the owner password**: when the role exists and that password does not log in,
+  db-setup SETS it to the one in `PG_DATABASE_URL` (one log line, no prompt), after the safety checks (Q2b: not used by
+  another database of the cluster; ADMIN OPTION + CREATEROLE or superuser). Consequence: a typo in `PG_DATABASE_APP_PASSWORD`
+  or `PG_DATABASE_URL` changes the schema owner's password to the typo (the API then works with it), and any other client that
+  used the old password stops working. Mode c never changes the password (a mismatch is refused, 64). Every write runs in a
+  transaction under the existing advisory lock (`crewboot`), which replaces the flock.
+- **M2 (review): password strength floor.** db-setup refuses (64, before connecting) to create or set a `crewflow_owner`
+  password under 32 characters, with fewer than 10 different characters, or made of one short repeated block; in mode c
+  (check only) the same floor is enforced in production. The bundled db's password is additionally 32+ of `[A-Za-z0-9_-]`
+  (db-setup.sh). A heuristic floor, not an entropy measurement (a 32-character sequence such as `0123456789…` passes).
+- **L2 (review): an old compose.env.** Before 2026-11-18 `PG_DATABASE_URL` could hold the ADMIN URL. db-setup.sh,
+  api-prestart.sh and worker-start.sh now refuse (64, before any node process) a `PG_DATABASE_URL` whose userinfo login is not
+  `crewflow_owner` (a pure shell parse; no connection), and db-setup.sh a `PG_ADMIN_URL` that logs in as `crewflow_owner`.
+  REQUIRED preflight before every deploy: `node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose
+  <your compose.env>`; a non-zero exit is a stop.
+- **CREATEROLE (owner decision M1, "auto-close plus a grace period").** crewflow_owner is created CREATEROLE because the
+  first start's migrate child creates the schema roles. An admin marks it `COMMENT ON ROLE crewflow_owner IS
+  'crewflow:createrole-until-schema-current:<unix expiry>'`, the expiry computed by the SERVER as now + 24 h (db-setup; the
+  mode-c SQL files). L4 (live, PG16/17/18): a CREATEROLE crewflow_owner gets 42501 for `COMMENT ON ROLE crewflow_owner IS
+  '<mark>'` and `IS NULL`, cannot GRANT itself ADMIN OPTION, and cannot ALTER its own attributes, so it cannot forge, clear or
+  extend the mark. Modes a and b: the one-shot `db-harden` service (same image and code path, admin login, nothing depends on
+  it, no depends_on) polls read-only until the ledger holds every migration of the image, then removes CREATEROLE and the mark
+  in the SAME deploy (Q2b first; and only while no migrate child holds the migration lock, because the migrate child's
+  disableLegacyLogins after the chain still needs CREATEROLE). Timeout (`CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS`, default 1200,
+  60-7200): a non-zero exit, nothing changed; the next db-setup run removes it. Boot gate (API, Worker, CLI; production): no
+  valid mark -> refused; expired mark -> refused, naming `ALTER ROLE crewflow_owner NOCREATEROLE; COMMENT ON ROLE crewflow_owner
+  IS NULL;`; unexpired mark -> warning. The posture monitor treats exactly "crewflow_owner createrole true -> false" as the
+  expected hardening and re-baselines (no drift, no 503, no restart); CREATEROLE coming back, or any other change, is drift.
+  `transition-from-separated.sql` creates crewflow_owner NOCREATEROLE, so a transitioned deployment has nothing to harden.
+- **Boot refusals (exit 64, value never printed).** Entrypoints: empty `PG_DATABASE_URL`, empty password, a non-crewflow_owner
+  login (L2), `PG_DATABASE_APP_PASSWORD` / `PG_DATABASE_PASSWORD` / `PG_ADMIN_URL` / any other postgres URL. In process, before
+  connecting (production): not crewflow_owner, a transaction-pooler host. Boot gates: SUPERUSER, BYPASSRLS, CREATEDB,
+  REPLICATION, CREATEROLE without a valid unexpired mark, plus every existing RLS and owner-login posture check.
+- **Wait-for-db (merged with #254/#255; same trade-off as the section above, nothing new authorised).** db-setup keeps the
+  compose wait wrapper (no `depends_on`, default 170 s); db-harden has no `depends_on` either and uses the identical block
+  inside db-setup.sh (no wrapper: `harden` exists only in images that carry the block). Target selection changed for this
+  branch's modes: PG_ADMIN_URL's host when it is set (mode b is now BOTH URLs set; before, both URLs was a refusal and was not
+  waited for), else the bundled db, else PG_DATABASE_URL's host (mode c). An empty PG_DATABASE_URL or an empty crewflow_owner
+  password is refused at once, never waited for; db-harden in mode c exits before any wait. The section above's follow-up
+  about a stale `target.json` no longer applies: there is no target file.
+
+### TM-DB-6 (new, replaces TM-DB-2) — the crewflow_owner password is a platform environment value
+
+```
+SECURITY TRADE-OFF (TM-DB-6)
+Decision:   the crewflow_owner password is an operator-chosen platform environment value (compose.env /
+            PG_DATABASE_APP_PASSWORD, or inside PG_DATABASE_URL), interpolated into PG_DATABASE_URL of db-setup, db-harden,
+            rab-api and rab-worker, instead of a random 0400 file on a volume only db-setup could write.
+Reason:     owner instruction 2026-11-18 ("Twenty's way"): one setting, no volume, no derive step; the same model as
+            Twenty's compose (an env value, openssl rand -hex 32) and Helm chart (the app URL in the server's env).
+Risk:       the password now sits in each app CONTAINER DEFINITION: `docker inspect` of rab-api / rab-worker,
+            `docker compose config`, the platform UI's variables page and deploy logs that print the rendered definition all
+            show it, to anyone who can read them -> the schema-owner login (RLS is FORCED, but the owner can alter
+            policies). Not new: the running process always held the URL (/proc/<pid>/environ after the old derive step). Also
+            new: the password is OPERATOR-CHOSEN (it was random): M2's floor refuses weak values.
+Mitigation: the password never reaches a container as its own variable (refused by name everywhere); no other database
+            credential may sit beside it (gates + entrypoints); fixed log messages never print a URL or password; the login
+            is NOSUPERUSER / NOBYPASSRLS / NOCREATEDB / NOREPLICATION and NOCREATEROLE after the bootstrap, checked at every
+            boot; rotation = change the value and redeploy (db-setup sets the new password with the admin).
+Reversal:   a secret store mounted as a file per process (Docker secrets / Kubernetes Secret volume) with PG_DATABASE_URL
+            assembled in-process; the removed derive step showed the shape.
+```
+
+- **Residual: the orphaned `crewflow-db-target` volume still holds a credential.** After cutover the old named volume keeps
+  the previous random `owner-password` (no longer used, but still a valid password until db-setup rotates it, and readable by
+  anyone with access to Docker's volume store or a backup). Step after a verified cutover: `docker volume rm
+  <project>_crewflow-db-target` (keep it only while a rollback to the previous release is still planned, below).
+- **Rollback to the previous release.** It reads `owner-password` on the old volume. If db-setup rotated the password (a
+  `PG_DATABASE_APP_PASSWORD` different from the old file), that file is stale and the old db-setup refuses (64: "The stored
+  crewflow_owner password does not log in. Delete the password file ..."); deleting it lets the old db-setup reset the
+  password to a new random one (its A4 path). Setting `PG_DATABASE_APP_PASSWORD` to the old file's value avoids the rotation and
+  keeps rollback trivial. The old release accepts a NOCREATEROLE crewflow_owner.
+- **TM-DB-1 (updated).** The crewflow_owner URL now also sits in rab-api's and rab-worker's definitions (TM-DB-6);
+  `PG_ADMIN_URL` sits only in db-setup's and db-harden's.
+- **Residual: CREATEROLE window.** Modes a and b: from the first db-setup until db-harden finishes in the same deploy (or its
+  timeout; then until the next db-setup run, at most until the 24 h mark expires, after which the API / Worker refuse to
+  start). Mode c: up to 24 h, then the next start is refused until the operator runs the NOCREATEROLE step. In the window a
+  compromised app login can create roles.
+- **Tests.** Unit: owner-credential (M2), owner-bootstrap (db-harden, the expiring mark, L1, the migration-lock wait),
+  boot-gate CREATEROLE / expiry rule, posture-monitor re-baseline, runtime-login, never-in-runtime-env; mutation proofs for
+  every new refusal. Live (InstaBox, PG16/17/18 + PG15 refusal): the harness incl. M2, L1, L4, the expiry, db-harden happy /
+  already / timeout / other-database / mode c, and the CREATEROLE lifecycle with the real migrate child. Docker suites (CI):
+  run-prestart-shell-tests (L2, harden mode), the compose gates (db-harden).
+
+## SSL like Twenty, and the extra boot refusals (branch feat/twenty-ssl-boot, owner instruction 2026-11-19; read-only SQL only, no migration)
+
+- **sslmode (every URL the code parses: PG_DATABASE_URL, PG_DATABASE_REPLICA_URL, and PG_ADMIN_URL through the same
+  policy).** Production accepts exactly `sslmode=require`, `verify-ca` and `verify-full`, and all three build the SAME
+  verify-full `ssl` object (certificate chain against PG_SSL_CA_CERT / PG_SSL_CA_CERT_PATH or the system store, AND the host
+  name; bound to the IP for an IP host). `require` and `verify-ca` are therefore STRONGER than libpq's (no verification / no
+  host name). `disable`, `allow`, `prefer`, `no-verify` and a MISSING sslmode are refused in production with one fixed message
+  (pg-tls.ts PG_SSLMODE_PRODUCTION_REFUSAL). Behaviour change: a production URL without sslmode used to mean verify-full and
+  is now refused. Outside production nothing changes. Proved through a real TLS handshake (pg-tls-ca.integration.spec.ts):
+  with `sslmode=require` (and verify-ca, each with and without `channel_binding=require`) a wrong CA, a self-signed server,
+  the system store only, and a host the certificate does not name (127.0.0.1, ::1) are all refused; the right CA + host works.
+- **channel_binding=require.** Accepted and passed to pg as `enableChannelBinding` (SCRAM-SHA-256-PLUS whenever the server
+  offers it). Refused on a connection without TLS (outside production only; production always has TLS).
+
+```
+SECURITY TRADE-OFF (TLS-1)
+Decision:   channel_binding=require is accepted although pg 8.23 cannot REQUIRE channel binding: when the server does not
+            offer SCRAM-SHA-256-PLUS (or does not use SCRAM at all) pg silently authenticates without it
+            (pg/lib/crypto/sasl.js startSession).
+Reason:     owner instruction 2026-11-19 (accept the provider string as pasted, e.g. Neon's
+            sslmode=require&channel_binding=require); refusing it would break every pasted Neon URL.
+Risk:       a man in the middle who could terminate TLS could downgrade SCRAM-PLUS to SCRAM. He cannot terminate TLS: every
+            production connection verifies the certificate chain and the host name (above), which is what authenticates the
+            server; channel binding would be a second, redundant proof.
+Mitigation: verify-full on every accepted sslmode; channel_binding=require without TLS is refused.
+Reversal:   enforce it in the connection factory (refuse authenticationOk unless the session's SASL mechanism was
+            SCRAM-SHA-256-PLUS) once pg exposes it, or with a Client subclass.
+```
+
+- **Gate 6 (TLS in use), provider-neutral (owner instruction 2026-11-19: "trust our side of the connection ... No
+  proxy-specific exceptions").** In production the gate's connection must be encrypted. It is satisfied when the gate
+  session's own pg socket is a TLSSocket that Node marked `authorized` (certificate chain AND host name verified) under a
+  config that demanded it (`rejectUnauthorized: true`, and either Node's default host-name check or pg-tls.ts's own IP-bound
+  one: isVerifyFullSsl), whatever `pg_stat_ssl` says behind a TLS-terminating proxy (one warning line then); or when the
+  backend itself reports `pg_stat_ssl.ssl = true`. Otherwise refused, as before. No host, provider name or flag is read. The
+  replica validation keeps the server-side rule.
+
+```
+SECURITY TRADE-OFF (TLS-2)
+Decision:   verified client-side TLS satisfies gate 6 even when the backend reports pg_stat_ssl.ssl=false.
+Reason:     owner instruction 2026-11-19; a provider's TLS-terminating proxy (Neon's, for one) makes every backend report
+            ssl=false, which refused every such production start.
+Risk:       the hop between a terminating proxy and the backend is not visible to us; if the operator points the URL at a
+            TLS terminator they run themselves, that hop is theirs to protect.
+Mitigation: only a socket Node verified (chain + host name) under a verify-full config counts; production refuses every
+            config that could produce an unverified socket (PG_SSL_ALLOW_SELF_SIGNED, no-verify, disable, no sslmode); an
+            unverified or unknown client state falls back to the server-side requirement.
+Reversal:   drop the client-side branch of assertTlsGate (database-boot-gate-rules.ts).
+```
+
+- **Boot refusals added (API, Worker, CLI; production; read-only catalog queries).** The login (crewflow_owner) must not own
+  the current database: directly (`datdba`), through any role it is a member of (`pg_has_role(..., 'MEMBER')`, whatever the
+  INHERIT / SET / ADMIN options), or as a member of `pg_database_owner`. Refused in gate 1 (BOOT_FACTS_SQL, fail closed: a
+  missing column counts as ownership) and in posture rule 1 when production (the boot gate and the posture monitor, so a later
+  `ALTER DATABASE ... OWNER TO` is caught too). Outside production it is not checked (dev/test databases are owned by
+  rab_owner, postgres-init/01-roles.sql). Behaviour change: a production install that came from separated mode with rab_owner
+  still owning the database is refused until the admin runs `ALTER DATABASE <db> OWNER TO <admin>`. In every environment the
+  reachability walk now also refuses a reachable role with CREATEROLE (the login's own CREATEROLE keeps its mark rule). The
+  role-name lists are one shared module (database/owner-login/privileged-roles.ts), with `pg_checkpoint`,
+  `pg_use_reserved_connections`, `alloydbsuperuser` and `tsdbadmin` added; db-setup is to switch to it separately.
+- **Security review of #257 (2026-11-19, APPROVE WITH NITS), fixed here.**
+  - L-1: gate 6 needs a verify-full client config AND an authorized socket in production; pg_stat_ssl.ssl=true alone no
+    longer passes; the TLS gate is production when the process OR the connection factory says so.
+  - I-4: NODE_TLS_REJECT_UNAUTHORIZED=0 is refused at production boot.
+  - L-2: the reachability rule is closed-world. Any role the owner login reaches outside rab_owner, rab_app,
+    rab_secure_owner, crewflow, crewflow_app is refused by name; pg_database_owner is allowed only outside production.
+  - I-3: a role walk without the login's own row is refused.
+  - L-3 (partly): the new ownership columns use OPERATOR(pg_catalog.=).
+- **Follow-up (L-3, open): pin search_path for the boot-gate and posture-monitor sessions, with a search_path-independent
+  posture rendering.** Pinning `search_path=pg_catalog,pg_temp` (startup option; SET LOCAL for the monitor) was tried and
+  reverted the same day: the semantic posture renders types through format_type / regprocedure, which schema-qualify
+  anything outside the path (`public.citext` instead of the golden's `citext`), so the gate refused every start (ci-e2e
+  web-live). Until the rendering is search_path-independent, a planted `ALTER ROLE crewflow_owner SET search_path` or
+  `ALTER DATABASE ... SET search_path` applies to those sessions too; their SQL is schema-qualified, and db-setup already
+  refuses a database-wide or crewflow_owner search_path default (security review H1). The factory option
+  (create-pg-pool.ts `pinnedSearchPath`) exists and is tested, but unused.
+- **Tests.** Unit: pg-tls-sslmode.spec (the full sslmode x environment x channel_binding matrix), pg-config.spec, the boot-gate
+  spec (each ownership refusal, fail closed, the client-side gate 6 rule and its four denials), owner-login-posture.spec. Real
+  PostgreSQL (InstaBox): pg-tls-ca.integration.spec (wrong CA / wrong host refused with sslmode=require; gate 6 behind a real
+  TLS-terminating proxy: verified client TLS accepted with pg_stat_ssl.ssl=false, unverified refused), and
+  owner-login-boot-refusals.integration.spec (direct and role ownership, a reachable CREATEROLE role, the added predefined and
+  provider roles, each planted in a rolled-back transaction).
+
+## db-setup, provider-neutral: the password form and a pooled admin URL decided by capability (branch feat/twenty-neon-setup, owner decisions 2026-11-19; SQL listed in the PR)
+
+Trigger: the published 0.6.0 db-setup, against a managed PostgreSQL that refuses pre-hashed role passwords, looped "crewflow_owner
+was being created by another start" three times and exited 70. The server refused the SCRAM verifier at COMMIT with SQLSTATE
+XX000, and XX000 was in the race set. Owner rules: no provider-specific code (no host matching, no provider flag), decide by
+capability at run time, the same code everywhere; and (option 1, "Create login, you set password") Crewflow never sends a
+plain-text password. **Superseded for the password form by owner decision 2026-11-20 (PR #266, next section): a plain-text
+fallback over verified TLS; this option-1 path is now the last resort.**
+
+- **Who can call this?** Only the one-shot db-setup / db-harden services. They alone hold `PG_ADMIN_URL` and
+  `PG_ADMIN_DIRECT_URL`. rab-api / rab-worker refuse both by name (`never-in-runtime-env.ts`, `api-prestart.sh`,
+  `worker-start.sh`) and pin them to "" in both compose files; the placement lint allows exactly that pin.
+- **Whose data?** The crewflow_owner credential (the schema owner of every tenant) and the admin login.
+- **A server that refuses pre-hashed passwords (option 1).** The verifier is always sent first. A refusal of the password FORM
+  switches to the passwordless path. A refusal of the form is 22023 / 28P01 / 0A000 / XX000 (not "tuple concurrently
+  updated") from the CREATE / ALTER ROLE step (fixed DO-block HINT `crewflow-stage=role`) or from the COMMIT of a
+  transaction that set a password. Never 42501, never the DO block's own shape check, never a grant-only transaction.
+  The passwordless path runs under the same advisory lock and the same refusals:
+  - a missing crewflow_owner is created WITHOUT a password and NOLOGIN (`CREATE ROLE crewflow_owner NOLOGIN ...` with no
+    PASSWORD), marked `crewflow:awaiting-password:<unix expiry>` (security re-review R1: a pg_hba trust / peer / cert / ldap
+    rule could otherwise let anyone in as a passwordless CREATEROLE login). The mark expires after 24 h (server clock, like the
+    CREATEROLE mark; independent review L1). No secret leaves db-setup. Q2, both DO blocks and the re-checks accept a NOLOGIN
+    crewflow_owner ONLY with an unexpired mark; a NOLOGIN crewflow_owner with an expired mark is refused (64) with no ALTER
+    ROLE (an admin may have disabled it on purpose), and any other NOLOGIN crewflow_owner stays refused;
+  - an existing role's password is never written;
+  - the grant is added;
+  - exit 64 with fixed steps. The operator runs, once, as the admin login, all the printed lines together in one go
+    (a fresh session, one transaction; psql if the SQL editor runs lines separately): `BEGIN;`, then
+    `SELECT pg_catalog.set_config('crewflow.pw', '<PG_DATABASE_APP_PASSWORD>', true);` with the placeholder replaced by that
+    value, then a DO block that reads the value from that setting (never from its own text), runs
+    `ALTER ROLE crewflow_owner LOGIN PASSWORD %L` through format() and removes the mark, re-raising any inner error with its
+    SQLSTATE only, then `COMMIT;` (re-review N1). An empty setting (lines run separately) is refused with
+    "run all lines together in one go, inside one transaction". Option 2's CREATE ROLE uses the same shape. Re-check F2-F4:
+    the block starts with `ROLLBACK;` (ends a failed attempt; outside a transaction it only warns), the set_config line
+    returns only `value_set` (no value in a result grid), the SQL is printed between fixed BEGIN SQL / END SQL markers and the
+    instruction says to strip any log prefix, and, on failure, to ROLLBACK, use a NEW value and update the setting.
+  The next run's login probe decides: it logs in, so no write and setup continues; or it still does not, so the steps again,
+  with no password write, so never a loop.
+  If the server refuses the passwordless login role too, nothing is created and the reviewed CREATE ROLE + GRANT is printed
+  with a placeholder (option 2).
+- **Residual: the operator's statement** (independent review M1, re-review N1). The value is only in the set_config line.
+  The DO block that uses it holds no value, so a failing ALTER ROLE (a password-check hook, a typo) is quoted in the server
+  log (log_min_error_statement) without it, and pg_stat_statements stores the SELECT normalised (constants replaced) and the
+  DO block without a value. Proven on the pinned PostgreSQL 16 (harness N1): a refused first value and the real value, run
+  statement by statement, appear in no server log line and in no top-level pg_stat_statements row. What remains: the server
+  log at `log_statement = all`, `log_min_duration_statement` or `auto_explain` (they quote the statement text); any error when the editor sends ALL lines as ONE message (the whole message is quoted,
+  set_config line included); pg_stat_statements with `track = all`, which records the ALTER / CREATE ROLE run inside the DO
+  block WITH the value (seen live: one nested row; the default `track = top` does not record it); `pg_stat_activity` while
+  it runs; the provider's own logs, audit and SQL-editor history. The
+  printed steps say so, and: if pg_stat_statements is installed, `SELECT pg_stat_statements_reset();` where permitted,
+  otherwise treat the value as visible to anyone who can read query statistics. The earlier advice to run `SET log_statement = 'none'` first is removed (a non-superuser cannot set it on
+  most providers, and it never covered pg_stat_statements or pg_stat_activity). A provider-generated password is NOT accepted
+  instead (owner decision). That is the provider's tool, outside Crewflow; the same as `own-database-app-login.sql`'s manual
+  path. The plain-text trade-off of the earlier draft (a plain-text fallback sent
+  by db-setup, G1/G2/L1 log guards) is REMOVED.
+- **Between the two runs the role is NOLOGIN** (re-review R1), so no pg_hba rule can let anyone log in as it. Independently, a
+  login probe that succeeds is trusted only if a deliberately WRONG password fails too; otherwise db-setup refuses (64) "the
+  server lets crewflow_owner log in WITHOUT its password" (trust / peer / cert / similar). Re-review N2: that wrong-password
+  login runs on EVERY run that logs in, right after the successful real login (and once more after COMMIT after a creation,
+  a password change, or any run whose pre-lock login did not work, e.g. 42501 before the CONNECT grant: re-check F1), so a failure counter that a successful login resets never exceeds 1. **Residual:** a lockout that
+  counts total failed logins over a time window can still be reached by many deploys in that window (one failed login each).
+- **The app password's characters** (re-review a). In modes a and b (db-setup creates or sets it) the decoded password,
+  built or inside an explicit PG_DATABASE_URL, must be `^[A-Za-z0-9_-]{32,}$`, refused (64) before connecting; it is what
+  the operator types into the printed SQL, so no quote, `$$` or backslash can break or reshape it.
+- **Role squatting** (independent review L2). Q2 counts the members OF crewflow_owner other than this admin's own ADMIN-only
+  grant (admin_option, no inherit, no set: createrole_self_grant is emptied in the same transaction). Any such member is
+  refused (64) before any probe or write, and again under the advisory lock (Q4 facts), because whoever holds that membership
+  could reset or use the app login. Fix: `REVOKE crewflow_owner FROM <that role>`, or drop crewflow_owner; the member may be
+  the admin's own self-grant with SET or INHERIT (createrole_self_grant), removed with `REVOKE crewflow_owner FROM <admin>`.
+  Owner SQL review 1.17: every printed hint to give the admin rights on crewflow_owner reads exactly
+  `GRANT crewflow_owner TO <admin> WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;` (a plain WITH ADMIN OPTION defaults INHERIT
+  and SET to true on PG16, and this check would refuse the admin). Harness H1 runs the hint as printed, then db-setup: 0.
+  createrole_self_grant applies to CREATE ROLE only, so it plays no part in this GRANT. Owner SQL review 1.12: a password
+  change by db-setup is logged as one fixed line (`passwordSet`), never the value.
+  Re-review N1/N2: only a 28P01 / 28000 refusal of the wrong-password login counts as "password required" (any other
+  failure exits 70, never a pass), and a LOGIN crewflow_owner never keeps the awaiting-password mark (removed under the lock
+  in the CREATEROLE step), so a later NOLOGIN can never count as "awaiting its password".
+- **Verifier and lock waits (re-review F1 remainder).** Before the verifier DO block sets a password, the transaction's
+  lock_timeout is set below deadlock_timeout, so a blocked ALTER ROLE fails (55P03, caught) before `log_lock_waits` could
+  quote the EXECUTEd text with the verifier.
+- **Tampering / a hostile server.** A server that falsely refuses the verifier gains nothing: no password is sent.
+- **A pooled admin URL.** Refused by behaviour, before any read or write, in db-setup AND db-harden: the startup options
+  db-setup sends are refused (08P01), or the two-connection session-affinity probe (pg-session-probe.ts) fails. Never by its
+  address in db-setup's code or the compose.env lint. On this base, owner-credential / pg-url-policy still match documented
+  pooler host shapes; #258 removes that. `PG_ADMIN_DIRECT_URL` must name the same login and database as `PG_ADMIN_URL`.
+- **Races.** The genuine concurrent-update race is still retried (PostgreSQL's fixed text, compared, never printed); every
+  retry and exhaustion line names the SQLSTATE and the stage. Both DO blocks catch `query_canceled` too.
+- **Failure halfway.** Every write runs in one transaction under the advisory lock; a refusal at COMMIT rolls everything
+  back.
+- **Mode c and a crewflow_owner that owns the database** (lead audit item 6): NOT changed. The reviewed N1 rule keeps mode c
+  the supported path for a transition-shaped database; owner decision.
+- **Shared password ("You set one shared password").** compose builds `PG_DATABASE_URL` from `PG_DATABASE_APP_PASSWORD` and
+  `PG_DATABASE_HOST` / `_PORT` / `_NAME` for db-setup, rab-api and rab-worker alike; an explicit `PG_DATABASE_URL` is the
+  documented alternative, and the compose.env lint refuses both together. db-setup refuses an app URL that names another
+  host, port or database than the admin (direct) URL, and a password below the M2 floor. db-setup.sh checks a built URL's
+  parts at run time (`[A-Za-z0-9_-]{32,}` password; no `$ { } @ # / ?` in host or database; a port of 1 to 5 digits,
+  independent review I4; nothing after the database name but `?sslmode=verify-full`, re-review N3).
+
+---
+
+## db-setup: crewflow_owner's password in plain text over verified TLS when the server refuses pre-hashed; no automatic change of an existing password (PR #266, owner decision 2026-11-20)
+
+Supersedes, for the password FORM only, "Crewflow never sends a plain-text password" in the section above (owner decision
+2026-11-19, option 1). Owner's reason: on a provider that refuses pre-hashed passwords, the plain password reaches the server
+anyway when the operator types it into the SQL editor; db-setup sending it is no worse and removes the typo risk and the
+manual step. Reference: Twenty's Helm `ensure-database-exists` job (`CREATE USER ... WITH PASSWORD %L`; reference only,
+re-implemented).
+
+- **Who can call this?** Only the one-shot db-setup service (it alone holds `PG_ADMIN_URL`; unchanged). db-harden never sets a
+  password and refuses `CREWFLOW_ROTATE_APP_PASSWORD` (db-setup.sh); rab-api / rab-worker never receive it (compose gate).
+- **Whose data?** The crewflow_owner credential: the schema owner of every tenant's data.
+- **When the plain form is sent (all must hold).**
+  1. The pre-hashed SCRAM verifier was sent first and the server refused its FORM (the unchanged `isPasswordFormRefusal`:
+     22023 / 28P01 / 0A000 / XX000, not the race, from the role step or the COMMIT of a password transaction).
+  2. The admin connection is verified TLS on the CLIENT side: the driver config demands the certificate chain and the host
+     name (`isVerifyFullSsl`; `sslmode` require / verify-ca / verify-full are all built that way since #257). `no-verify`,
+     `PG_SSL_ALLOW_SELF_SIGNED`, `disable` are "not verified": no plain form, the last resort runs with a fixed line.
+     `pg_stat_ssl.ssl` for the own backend is read but does NOT gate (lead decision 2026-11-20): a managed database behind a
+     TLS-terminating proxy reports a non-TLS session; db-setup logs that by reason and continues. The internet hop is the
+     verified one; the proxy-to-database hop is the provider's internal network (residual below).
+  3. A NEW transaction, under the same advisory lock, with the facts and refusals re-read under it.
+- **How the value travels.** Only as bind parameter `$1` of `set_config('crewflow_bootstrap.plain_password', $1, true)`
+  (its own setting, never the verifier's): never in any statement text, `pg_stat_activity.query` or a top-level
+  `pg_stat_statements` row. `SET LOCAL password_encryption = 'scram-sha-256'` first, so the server stores SCRAM, never md5.
+  The short `lock_timeout` (below `deadlock_timeout`) before the role statement, so `log_lock_waits` can never quote it. The
+  DO block (`OWNER_BOOTSTRAP_Q4C_DO_PLAIN`) mirrors the pre-hashed block exactly from the role step on (same attributes,
+  awaiting handling, grant; unit-tested), reads the value from the setting, checks its shape (32+ of `[A-Za-z0-9_-]`, never
+  an md5-hash shape, SCRAM storage in force), runs `format('... PASSWORD %L')` through EXECUTE, and re-raises any error by
+  SQLSTATE with a fixed message and the `crewflow-stage` hint, so no CONTEXT carries the formatted statement. Then the same
+  login probe and wrong-password probe (a trust / peer / cert server is still refused, 64).
+- **Never in Crewflow's own output.** Every log line is fixed text plus a SQLSTATE; unit tests spy on every `io.log` call on
+  the plain path (success, refusal, lock timeout, race) and assert the value is in none, and in no statement text.
+- **Server logging.** The strict "server logging must be off" expectation is dropped for this fallback only (Q1 still turns
+  statement and parameter logging off for a superuser admin; every other path is unchanged). One fixed line says the value
+  may be in the provider's own logs and points to the rotation steps.
+- **Residual (owner-accepted).** The value can remain in: the server log, as the logged bind parameter `$1`, when the admin is
+  NOT a superuser (Q1 is then a no-op and `log_parameter_max_length` is superuser-only) and the server runs with any of
+  `log_statement = all`, `log_min_duration_statement >= 0`, `log_min_duration_sample >= 0`, `log_transaction_sample_rate > 0`,
+  `auto_explain` (PostgreSQL 16+ logs query parameters by default) or `pgaudit.log_parameter = on` (review F9); `pg_stat_statements` with `track = all` (the nested CREATE / ALTER ROLE; the default `top` does not
+  record it); the provider's own logs; and, behind a TLS-terminating proxy, the provider's internal hop. Not at
+  `log_statement = none / ddl / mod`, and not on error (`log_parameter_max_length_on_error = 0`, Q0). Mitigation: rotate
+  (OWNER-LOGIN-DEPLOYMENT.md, "Rotate the crewflow_owner password").
+- **Tampering / a hostile server.** A server (or a MITM, which the verified TLS excludes) that falsely refuses the verifier
+  now receives the plain password: the plain form goes only to the endpoint whose certificate and host name were verified,
+  the same endpoint the admin password already goes to. A server the operator does not trust with the app password should
+  not hold the app's data either.
+- **Independent security review of #266 (F1 part 3, F2, F3, F5), all implemented.** F5: the plain form follows only TWO
+  consecutive pre-hashed refusals with the same stage and SQLSTATE (one extra verifier attempt in a fresh transaction, never a
+  loop); a different second refusal goes to the last resort, never plain text. F3: every read-write bootstrap connection pins
+  `debug_print_parse`, `debug_print_rewritten`, `debug_print_plan` off and `log_parameter_max_length_on_error = 0` as startup
+  options (a database or role default could otherwise dump the nested ALTER ROLE or the bound `$1`). F2: before the plain
+  transaction the admin session sets `client_connection_check_interval = 0` and, on 17+, `transaction_timeout = 0` (messages
+  below ERROR and FATAL bypass the DO block's EXCEPTION handler and would carry the SPI CONTEXT), and the plain form is refused
+  when `deadlock_timeout` < 2 ms (L1's lock_timeout could not stay below it). **Residual (F2):** a backend terminated
+  (`pg_terminate_backend`, a server shutdown) or a logging extension hook (`emit_log_hook`, auditing extensions) acting while
+  the role statement runs can still emit the CONTEXT with the value. F1 part 3: a superuser admin's Q1 also turns off
+  duration / sampling logging, sets `log_min_messages = warning`, and, where loaded, `pg_stat_statements.track = top` and
+  `auto_explain.log_min_duration = -1` (best effort). F4: the notice says the provider receives the password itself and may
+  log or store it.
+- **Owner decision 2026-11-20, F1 a (send anyway, warn by name).** Before the plain transaction (after Q1) the admin session
+  reads, in one read-only SELECT (W1), `log_statement`, `log_min_duration_statement`, `log_min_duration_sample`,
+  `log_transaction_sample_rate`, `log_parameter_max_length`, and, where loaded, `auto_explain.log_min_duration`,
+  `auto_explain.log_parameter_max_length`, `pg_stat_statements.track`, `pgaudit.log_parameter`. When they prove the bound
+  value or the nested role statement will be logged or stored, one fixed warning names those settings (never a value). It
+  is NEVER a refusal: the plain form is sent anyway; an unreadable answer warns that it is unknown.
+- **Owner decision 2026-11-20, F6 a (the opt-in cannot stay on).** `CREWFLOW_ROTATE_APP_PASSWORD=1` with a password that
+  already logs in is a refusal (64, "nothing to rotate. Remove CREWFLOW_ROTATE_APP_PASSWORD from db-setup, then deploy
+  again."), so a forgotten opt-in stops the next deploy instead of silently allowing a later automatic password change. A
+  run that rotates exits 0 with the remove-it line; a run that creates crewflow_owner (nothing existed to rotate) exits 0
+  with one line.
+- **Last resort (unchanged).** No verified TLS, or the plain form refused too: the passwordless NOLOGIN role + printed step
+  (option 1), or the printed manual-role SQL (option 2), exactly as in the section above.
+- **No automatic change of an existing password (Twenty / ZITADEL).** A LOGIN crewflow_owner whose password does not match
+  `PG_DATABASE_URL` is refused (64) with `PG_DATABASE_URL password doesn't match crewflow_owner`, before any transaction and
+  before Q2b. Before this change db-setup SET it with the admin login (an operator typo in `PG_DATABASE_APP_PASSWORD` silently
+  re-keyed the role). Opt-in, one deploy: `CREWFLOW_ROTATE_APP_PASSWORD=1` (exactly `1`; any other non-empty value is
+  refused 64 before connecting, fail closed); then pre-hashed first, plain second, same rules; the ADMIN OPTION / CREATEROLE
+  and other-database (Q2b) guards still apply; a matching password is refused 64 ("nothing to rotate", F6 a below), a
+  rotation prints the remove-it line. Placement: db-setup only, exactly
+  `${CREWFLOW_ROTATE_APP_PASSWORD:-}` (compose-owner-login.cjs: raw text, rendered models, compose.env `1` or empty, refused
+  in database.env / runtime.env and on rab-api, rab-worker, db-harden). Mode c (no admin) ignores it with one line.
+- **ASSUMPTION flagged to the owner.** A NOLOGIN crewflow_owner that db-setup itself created without a password, with a valid
+  (unexpired) awaiting-password mark, is a first deploy in progress: its password is set without the opt-in (LOGIN, mark
+  cleared). An expired mark keeps the refusal (never re-enabled).
+- **Tests.** Unit (owner-bootstrap.spec.ts): no verified client TLS means no plain form; client verified + `pg_stat_ssl` false
+  runs it with the proxy line; a mismatch without the opt-in exits 64 with the exact line before any transaction; a bad
+  opt-in value exits 64 before connecting; the plain value in no log line and only in `$1`; pre-hashed first, then the plain
+  transaction in its exact statement order; a plain refusal falls to the last resort; 55P03 is 70; races retried; the
+  awaiting assumption; the opt-in obeys ADMIN OPTION and Q2b. Live (bootstrap-owner-login-check.ts, CI migration-security):
+  mismatch 64 then set with the opt-in; L4 and no-ADMIN-OPTION still refused with it. Capability harness (fallback-check,
+  N1-N4: refusing PG16 extension with a per-run TLS CA, one-run success with SCRAM stored, no-verified-TLS last resort,
+  refuse-plain last resort, rotation, server-log grep at `log_statement = ddl`). Compose gate self-tests.
+
+## First platform administrator at API boot from `BOOTSTRAP_ADMIN_EMAIL` (2026-11-19)
+
+Owner request: create the first platform admin when rab-api starts, without running a command. When `BOOTSTRAP_ADMIN_EMAIL`
+is set on rab-api, `PlatformAdminBootstrapOnBoot` (`modules/identity/platform-admin-bootstrap`, imported by `AppModule`
+only) runs `PlatformAdminBootstrapService` once in Nest's `onApplicationBootstrap`. That runs after main.ts's identity check,
+boot gates and posture monitor, and before the HTTP listener opens. The service is the `bootstrap-admin` command's own body,
+moved there unchanged; the command now calls it too. No new SQL, grant or migration. Optional inputs:
+`BOOTSTRAP_ADMIN_FIRST_NAME`, `_LAST_NAME`, `_ORG_SLUG`, `_ORG_NAME`. There is no password input.
+
+Who can call this? — Nobody over HTTP. It runs only inside the API process at start, once, from its environment. Whoever
+controls rab-api's environment picks the first administrator's email. That is the same party that already holds
+`PG_DATABASE_URL` (the schema-owning login), so it adds no new authority.
+Whose data is involved? — The new administrator's account (email, names), the bootstrap organisation, one `account_invite`,
+one `email_outbox` row and one `audit_log` row (`platform_admin.bootstrapped`, `actor_user_id` NULL, metadata
+`{ via: 'env_bootstrap', pendingActivation, createdOrganisation, trigger: 'api_boot' }`).
+What if that identity is compromised? — If an attacker can change rab-api's environment before the first admin exists, they
+can name their own email. They could equally replace the database URL, so this is no new capability. Once any admin exists,
+the variable does nothing: `core.bootstrap_first_platform_admin` returns ALREADY_BOOTSTRAPPED (an active admin) or CLOSED
+(admins existed, none active). It can never mint a second or a replacement administrator.
+What if it's malicious? — `BOOTSTRAP_ADMIN_PASSWORD` is refused in every runtime process: by the in-process runtime guard
+(`never-in-runtime-env.ts`, API, Worker and provisioner, before Nest), by `api-prestart.sh` (on the API start and on the
+one-off CLI form), and by the service-level boot hook. The env-file lint refuses it in every file and on every service. The
+five inputs are allowed on rab-api only (compose model gate). `database.env` and `runtime.env` are refused because they also
+reach rab-worker. `DB_TARGET` and `ALLOW_PRODUCTION_DB_COMMANDS` stay refused on the API start.
+What if the request is tampered with? — There is no request. The email is trimmed and lower-cased, then validated again
+inside the SECURITY DEFINER function (22023 on a malformed email, name or slug; the boot logs `invalid-input` and continues).
+What if two callers race? — Two replicas (or a replica and a CLI run) both call the function. It takes
+`pg_advisory_xact_lock(hashtext('rab_bootstrap_platform_admin'))` on the caller's transaction. The operational role, the
+invite, the outbox row and the audit row are written on that same transaction, so the lock covers them all. The loser
+blocks, then (READ COMMITTED, fresh snapshot per statement) sees the committed admin and answers ALREADY_BOOTSTRAPPED,
+writing nothing. The wait is bounded by the pool's 30 s `statement_timeout`. The integration suite runs four concurrent boots
+on two pools and expects exactly one admin, one invite and one outbox row.
+What if the DB returns data written by a lower-trust actor? — An existing non-deleted account with the configured email is
+granted instead of a new one being created (GRANTED_EXISTING, the command's existing rule). No email is sent, and that
+account's existing sessions are ended in the same transaction (CF-07). A match in more than one organisation is refused
+(REFUSED_AMBIGUOUS_EMAIL). See trade-off BOOT-3.
+What if a third party (email/push/storage provider) is compromised? — The activation link is the ordinary single-use
+account-invite token (24 h TTL), stored as a hash. A compromised mail provider can read the link, exactly as for every other
+invite. The Worker revalidates before delivery and cancels expired, revoked or superseded invites.
+What happens when authorisation fails? — The service checks `has_function_privilege` on the function before anything is
+written (layer 2). The runtime login `crewflow_owner` inherits EXECUTE from `crewflow` (BC-11). The schema role
+`crewflow_app` is refused (`not-authorised`) and the database refuses it again (42501). The boot logs one fixed line and
+continues.
+What happens when the operation fails halfway? — Everything is one transaction, so a failure rolls it all back, including
+the outbox row. No email can go out for a failed attempt. The queue publish happens only after commit; if it fails, the
+committed row is still delivered by the dispatcher.
+
+```
+SECURITY TRADE-OFF (BOOT-1): fail closed WITHOUT a crash loop
+Decision:   a failed boot-time bootstrap logs one fixed line (with a fixed reason label, never the error text) and the API
+            keeps starting. One attempt per process start; no in-process retry.
+Reason:     owner instruction. A crash loop would hammer the database and the restart policy for a step the platform can
+            serve without; retries could not spam email anyway (a failed attempt queues none), but they would spam logs.
+Risk:       a deploy can come up serving with no administrator, and the only signal is the error line. Each restart makes
+            one more attempt.
+Mitigation: the line names the reason (not-authorised, function-missing, invalid-input, organisation-suspended,
+            unexpected-result, database-error-<SQLSTATE>, unexpected-error); the bootstrap-admin command remains available;
+            nothing partial is ever committed.
+Reversal:   rethrow from PlatformAdminBootstrapOnBoot.runOnce, which turns any failure into a refused start.
+```
+
+```
+SECURITY TRADE-OFF (BOOT-2): the API process calls the one-time bootstrap function
+Decision:   the long-running API calls core.bootstrap_first_platform_admin at start. No new grant: crewflow_owner already
+            held EXECUTE through its INHERIT membership of crewflow (BC-11, accepted 2026-11-05), and the CLI already ran
+            it as crewflow_owner.
+Reason:     owner request (no command step).
+Risk:       the migration's original note ("crewflow_app gets nothing, a request path can never reach it") described the
+            pre-owner-login runtime. Under the owner login, SQL injection in the API could call the function, but only
+            on a database that has never had a platform admin. On such a database the same injection already controls
+            every table.
+Mitigation: the function is one-time (ALREADY_BOOTSTRAPPED / CLOSED forever after the first admin); the boot path writes
+            nothing once an admin exists (no self-heal, unlike the CLI).
+Reversal:   remove PlatformAdminBootstrapModule from AppModule.
+```
+
+```
+SECURITY TRADE-OFF (BOOT-3): an existing account matching the email is granted without an email round-trip
+Decision:   unchanged CLI rule. If BOOTSTRAP_ADMIN_EMAIL matches exactly one existing account, that account becomes the
+            platform admin, its sessions are ended, and no activation email is sent.
+Reason:     the account can already sign in; the command has always done this.
+Risk:       an operator typo that matches some other existing account makes that person the platform admin.
+Mitigation: on a fresh deploy (the case this feature exists for) there are no other accounts; the boot logs a distinct line
+            for this outcome; the audit row records pendingActivation=false.
+Reversal:   refuse GRANTED_EXISTING in the boot path only (PlatformAdminBootstrapOnBoot), leaving the CLI as it is.
+```
+
+- **MFA at first sign-in (confirmed, unchanged).** The command's path does not enforce MFA itself. The ordinary sign-in policy
+  (`LoginSecondFactorPolicyService`) makes a platform admin enrol at sign-in only when `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+  The default, including production compose, is false. When the switch is off, the boot logs a warning after creating or
+  granting the admin. ASSUMPTION FLAGGED: whether production should turn it on is the owner's decision; nothing here changes it.
+- **Residual (unchanged from the CLI).** If the 24 h link expires unused, neither a restart nor the command sends another
+  one: the bootstrap is one-time, and forgot-password serves ACTIVE accounts only. Recovery is a deliberate database action
+  today. A resend path for the bootstrap invite would be a separate owner decision.
+- **Operator log lines** are fixed text in `PLATFORM_ADMIN_BOOT_LOG` (no email, user id or database message), context
+  `PlatformAdminBootstrap`.
+- **Tests.** Unit: platform-admin-bootstrap-on-boot.spec (every outcome's line, password refused, no throw, one attempt per
+  process, failure labels), platform-admin-bootstrap.service.spec (ALREADY_BOOTSTRAPPED writes nothing; the one invite is
+  addressed to the configured email; authority refused before the function runs), never-in-runtime-env.spec,
+  compose-owner-login.test.cjs, run-prestart-shell-tests.cjs (cases 1d/1e/3/13b). PostgreSQL:
+  bootstrap-admin-at-boot.integration.spec (fresh, existing admin no-op, four concurrent boots, password refused,
+  crewflow_app refused, malformed email, CLOSED). The existing bootstrap-admin integration suites run the CLI unchanged.
+
+---
+
+## First platform administrator at API boot: independent security review of #264 fixed (2026-11-19)
+
+This entry supersedes these parts of the entry above: its MFA bullet ("unchanged ... the boot logs a warning"), trade-off
+BOOT-3, and the "Residual" bullet.
+
+- **F1 (HIGH), MFA at first sign-in is now required by the boot path.** `PlatformAdminBootstrapOnBoot.runOnce` refuses before
+  the bootstrap runs when `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` is not true. Nothing runs: no transaction, no write, no email. With
+  the switch on, `LoginSecondFactorPolicyService` answers `enroll` for a platform admin without a factor, so the
+  boot-created admin gets the enrolment challenge at its first sign-in and never a session. Proved through the HTTP app:
+  activate, then `POST /auth/login` returns 409 `SECOND_FACTOR_REQUIRED` with `requirement: 'enroll'`. The CLI is unchanged.
+- **F2 (MEDIUM), an existing account is granted at boot only when its email ownership was proven.** Boot policy
+  (`requireProvenExistingAccount`): GRANTED_EXISTING requires `status = 'active'`, `email_verified_at IS NOT NULL`, a
+  non-deleted row and a manager-tier profile. Anything else rolls the whole transaction back (the function's
+  `platform_admin` row included) and is reported as REFUSED_EXISTING_ACCOUNT_UNVERIFIED or REFUSED_EXISTING_ACCOUNT_NOT_MANAGER
+  (staff-only, F3). The check runs on the row the database function resolved, in the same transaction, under its advisory
+  lock and `FOR UPDATE`. That makes it atomic, unlike a separate pre-lookup. The migration and the function are unchanged.
+  The CLI keeps its rule.
+- **F2, defence in depth (all actors, all paths).** `assertPlatformAdminTargetAllowed` (engine/core-modules/platform-admin)
+  answers 404 when the target holds an active platform-admin claim and the actor does not. It is wired into
+  `ManagerService.findPendingProfileOrFail` (resend, re-point and cancel of a pending invitation; before the CEO rule's 403),
+  `ManagerService.changeEmail`, `StaffService.findPendingProfileOrFail` and `StaffService.changeEmail`, and
+  `UserDeletionService.assertCanDelete` (a tenant actor now gets 404 instead of 409 `CANNOT_DELETE_PLATFORM_ADMIN`; another
+  platform admin still gets the 409). The Admin Panel's platform-admin resend keeps working (the actor is an admin).
+- **F5, an existing admin that never activated.** On every later boot, when the existing admin is still invited and holds no
+  unexpired, unused invite, the boot logs a distinct warning (`activationExpired`) and re-sends nothing. **Supported recovery:
+  none exists today.** No command re-sends the bootstrap invite. `grant-platform-admin` needs an existing account and does not
+  send invites. Forgot-password serves ACTIVE accounts only. The tenant resend paths are closed to this account by F2. Do not
+  improvise SQL. A supported path (for example an audited `resend-bootstrap-invite` command) is an owner decision.
+- **F4.** `BOOTSTRAP_ADMIN_PASSWORD` must not exist in any platform environment before this deploys. rab-api and rab-worker
+  refuse to start with it (exit 64 / runtime guard).
+- **I1.** The deploy-file lint (`bootstrapAdminComposeTextProblems`, in the owner-login gate) allows `BOOTSTRAP_ADMIN_*` only
+  under rab-api, only the five inputs, and only as `KEY: ${KEY:-}`. The two compose files themselves are not edited in this PR
+  (see the PR body).
+
+```
+SECURITY TRADE-OFF (BOOT-3, revised): boot grants an existing account only if active, verified and manager-tier
+Decision:   the boot path refuses (rolls back) any other existing account; the operator uses grant-platform-admin for those.
+Reason:     security review F2/F3: an INVITED manager's address can be re-pointed by a tenant manager before activation.
+Risk:       none new; a legitimate existing account that is not manager-tier must be granted with the CLI.
+Mitigation: named refusal lines; nothing is written.
+Reversal:   drop requireProvenExistingAccount from PlatformAdminBootstrapOnBoot.runOnce.
+```
+
+- **Tests added.** Unit: the F1 refusal (bootstrap.run never called), the F2/F3 refusals and rollback, F5 activation states,
+  `assertPlatformAdminTargetAllowed`. PostgreSQL: MFA off is refused with no rows; the INVITED-manager email is refused with no
+  `platform_admin` or outbox row; ambiguous email and ambiguous organisation; a boot racing the CLI gives one admin and one
+  email; the activation token is absent from every log line and from `audit_log.metadata`; F5. HTTP app: F1 activate gives
+  the enrol challenge; a tenant CEO resend or cancel on the pending bootstrap admin gives 404; resend or delete on a granted
+  account gives 404; staff-only email refused. `user-deletion-abuse-cases` expects 404 for a tenant actor.
+
+- **Re-review follow-up (N1, Low) and CF-04 wording (2026-11-19).** `assertPlatformAdminTargetAllowed` (404 unless the actor is
+  an active platform admin) now also guards `ManagerService.update` (PATCH /managers/:id) and `ManagerService.resetPassword`,
+  `StaffService.resetPassword` and the staff status change (deactivate / reactivate), and `MembersService`'s member lookup
+  (suspend, reinstate, role change). Each check runs after the tenant-scoped lookup and before any permission-specific 403.
+  **CF-04 wording, superseded:** "a platform administrator's email cannot be changed through this path (403
+  PROTECTED_ACCOUNT)" is no longer what a tenant actor sees. A tenant actor now gets **404**, and the email stays
+  unchanged. `EmailChangeService`'s 403 `PROTECTED_ACCOUNT` stays as the inner layer, and a platform-admin actor still
+  receives it (tested). In the same way, a tenant actor deleting a platform admin gets 404, while another platform admin
+  still gets 409 `CANNOT_DELETE_PLATFORM_ADMIN`.
+- **REFUSED_AMBIGUOUS_EMAIL test seeding.** The database now refuses a second account with an email that already exists
+  ("This email address is not available for a new account"). So the integration test plants that legacy state with
+  triggers off (`SET LOCAL session_replication_role = replica`, fixture superuser, its own transaction). The function's
+  refusal of the state is still exercised.
+
+## AI: operator-set in production, default off (branch chore/ai-enabled-operator-set, owner decision 2026-11-20; compose and gates only, no SQL, no server code)
+
+The owner wants AI usable in production, Anthropic only. This reverses the "AI pinned off in production" decision: the
+production compose files (`docker-compose.production.yml`, `docker-compose.image.yml`; `docker-compose.local-build.yml` kept
+in step) no longer pin `AI_ENABLED: 'false'` on rab-api and rab-worker. They commit `AI_ENABLED: ${AI_ENABLED:-false}`
+(production: once, in the shared optional list both services merge), so AI is off unless the operator sets
+`AI_ENABLED=true`. No `OPENAI_API_KEY` or other provider key is added (owner: Anthropic only).
+
+- **Who can turn it on?** The operator who controls the deployment's interpolation values: `compose.env` (image compose) or
+  the platform's `AI_ENABLED` variable (OpenShip). The compose-owner-login lint refuses it in `database.env` / `runtime.env`
+  (the committed expression would silently override it there) and accepts exactly `true` or `false` (X3.1 strict switch).
+- **What else is needed (unchanged controls, all fail closed).** `ANTHROPIC_API_KEY` (already passed through, a secret, never
+  committed); each organisation's AI switch, default OFF, which only a platform admin with step-up can change (Settings →
+  AI); and a model the build marks `productionApproved` (catalog.ts). **Today no model is production-approved and
+  `realProviderEnvironment` refuses every real provider under NODE_ENV=production**, so `AI_ENABLED=true` alone gives "AI not
+  configured" (503 to eligible users) until a separate, reviewed code change records release checklist §3.7 (DPA, zero
+  retention, no training, region, sub-processors, DPIA, privacy notice). That change is not in this PR.
+- **Spend ceilings (unchanged, committed defaults).** `AI_DAILY_BUDGET_USD` (per organisation per UTC day, default 2),
+  `AI_USER_DAILY_BUDGET_USD` (per user, effective min with the organisation's, default 1), `AI_ORG_DAILY_TOKEN_BUDGET` (tokens
+  per organisation per day, default 200000), plus the rate and turn limits already in the shared list. A meter failure refuses
+  the step.
+- **Still refused.** `AI_DEV_ALLOW_REAL_PROVIDERS=true` outside development (boot refusal, `aiBootProblems`); it is not
+  listed in any production compose file and compose.env refuses it.
+- **Gates (fail closed).** `scripts/compose-owner-login.cjs`: every uncommented `AI_ENABLED` line of a compose file must be
+  exactly `AI_ENABLED: ${AI_ENABLED:-false}` (a literal `'true'` as much as the old `'false'`, another default, `:?`, no
+  default, a quoted or list form are refused), and `docker-compose.production.yml` must carry it; every rendered combination
+  gives both services a true/false value, the same on both; the gate's own renders (no `AI_ENABLED` in compose.env) must give
+  `"false"` on both (`aiDefaultOffProblems`); the child environment drops a stray `AI_ENABLED` of the machine running the
+  gate. `staging/verify-image-compose.cjs`: the reference render must give `"false"` on both services in both files; in the
+  operator's deployed model `AI_ENABLED` is exactly true or false, identical on rab-api and rab-worker, and never from an env
+  file.
+- **Abuse cases (tests).** A committed literal `'true'` → refused (raw text and rendered default). AI on for the API only, or
+  the Worker only → refused. `AI_ENABLED=yes` / `True` / `1` in compose.env → refused. `AI_ENABLED` in database.env /
+  runtime.env → refused. A blank compose.env value → renders `false`, never the code default.
+
+```
+SECURITY TRADE-OFF: AI_ENABLED is operator-set in production instead of pinned 'false'
+Decision:   a pinned-off control becomes an operator-controlled interpolation value, default off.
+Reason:     owner decision 2026-11-20: AI wanted in production (Anthropic only).
+Risk:       an operator (or anyone who can edit compose.env / the platform variables) can enable the platform AI switch
+            without a code change. Residual: the code default of AI_ENABLED is true (EX-2), so a BLANK service-scoped
+            platform override (OpenShip lets a service value win over the compose expression; no gate can see it)
+            would enable it; the compose expression itself maps blank to false.
+Mitigation: default off; exactly true/false; one value for both services; still needs ANTHROPIC_API_KEY, a per-organisation
+            switch (default OFF, platform admin + step-up) and a production-approved model (none today); budgets and rate
+            limits cap spend; AI_DEV_ALLOW_REAL_PROVIDERS stays refused outside development.
+Reversal:   restore AI_ENABLED: 'false' under PINNED on rab-api / rab-worker and revert the two gates' AI_ENABLED rules.
+```
+
+## SF-2 review L-1 — the Venue Manager route flag pins every per-record Manager action to the caller's own Venue Managers (branch fix/venue-manager-target-pin, 2026-11-18; no SQL)
+- **Threat:** a job, CLI command, AI tool or another service calls a per-record `ManagerService` method directly with
+  `requiredPermission = venue_manager.create` (the flag `VenueManagerService` passes for the `/venue-managers` routes):
+  `update`, `setActive`, `resetPassword`, `changePendingEmail`, `changeEmail`, `getTimeline`, `listNotes`, `addNote`,
+  `listEmails`. The service re-checked that flag (SF-2 part 1) but not the target: only
+  `VenueManagerService.assertOwnWorkspaceVenueManager` pinned it to a Venue Manager of the caller's own workspace, and in a
+  separate transaction. A caller holding `venue_manager.create` that can see an Internal Manager, a CEO or another
+  workspace's Venue Manager under RLS (e.g. a CEO granted the flag) could rename, suspend / reactivate, admin-reset the
+  password of, correct or change the email of, or add a note to that account, or read its timeline, notes and email log,
+  through the Venue Manager authority (finding L-1 of the PR #237 review; Low: needs a direct service call, no HTTP route
+  reaches it).
+- **Control:** `assertVenueRouteTargetTx` (the same helper, same name and signature, as PR #237 adds for `resendInvite` /
+  `cancelInvite`): when the flag is `venue_manager.create`, in the action's own transaction, after the route-flag check
+  (403) and before any row read, the target must be `{ id, organisationId, workspaceId: ctx.workspaceId, type: venue }`
+  (organisation and workspace from the verified context, never from the caller's input); anything else, or a context with
+  no organisation or workspace, is 404. All nine methods above call it (`addNote`: after its 400 body checks, which read no
+  row; `changeEmail`: before the direct correction and before the verified path's `EmailChangeService.request`). No-op for
+  the `/managers` flag (`manager.manage`), whose behaviour is unchanged. Layers: route guard
+  (`PermissionGuard(venue_manager.create)`) → `VenueManagerService` gate → this in-transaction pin → organisation-scoped
+  lookup → `manager_profile` RLS.
+- **Verified email change (security review of PR #248, Low):** `EmailChangeService.request` read the target only by
+  organisation, so a direct caller holding `venue_manager.create` (or `staff.edit`) and its own password could start a
+  verified email change (a token to an address it chooses, i.e. an account-takeover path) for any Internal Manager, CEO or
+  other Manager's staff member it can see. `request` now takes a required `targetScope` (`manager` | `venue_manager` |
+  `staff`) instead of a free permission flag; the scope fixes the flag re-checked (`manager.manage` /
+  `venue_manager.create` / `staff.edit`; anything else 403 before any read) and, against the target's `core.user` row
+  locked FOR UPDATE in the same transaction, the reach: `manager` = a Manager profile of the organisation (a CEO only for
+  an active platform administrator, 403, the existing `ManagerService` CEO rule); `venue_manager` = a `type: venue`
+  profile of `ctx.workspaceId`; `staff` = a staff profile in the caller's workspace that the caller created (mirrors
+  `StaffService.changeEmail`'s `assertOwned`). Out of scope, or no workspace for the two workspace scopes, is 404, before
+  any other check on the target. `ManagerService.changeEmail` passes `venue_manager` for the Venue Manager flag and
+  `manager` otherwise; `StaffService.changeEmail` passes `staff`.
+- **Invariant the pins rely on:** `manager_profile.type` never changes after creation and `manager_profile.workspace_id`
+  only goes from NULL to a value (first venue assignment, own-workspace creation), enforced in application code only. A
+  future "move a Venue Manager between workspaces" or "change a profile's type" feature must revisit
+  `assertVenueRouteTargetTx` and the `venue_manager` email-change scope (both say so in code).
+- **Behaviour change:** none over HTTP (the `/venue-managers` routes already 404 these targets in `VenueManagerService`). A
+  direct service call with the Venue Manager flag on a target that is not a Venue Manager of the caller's own workspace is
+  now 404 instead of acting or returning data.
+- **Related, different shape (flagged, not changed here):** `ManagerService.bulkEmail` also accepts `venue_manager.create`
+  but takes a list of ids, and only `VenueManagerService.bulkEmail` narrows that list to the caller's own Venue Managers. A
+  direct caller passing the Venue Manager flag can still email any Manager of the organisation it can see. Whether
+  out-of-scope ids should be skipped or refuse the whole batch (404) is an owner decision, so it is left for a follow-up.
+- **Tests:** `venue-manager-target-pin.integration.spec.ts` (real PostgreSQL, RLS on as `crewflow_app`, service called
+  directly): a CEO that CAN read the Internal Managers and the Internal Manager's notes under RLS (precondition asserted
+  through `ManagerService.get` / `listNotes`), holding `venue_manager.create` through a real per-user grant override plus
+  `user.reset_password`, with a workspace and a real signed-in session for the step-up-gated methods. On an Internal
+  Manager: `update`, `setActive` (suspend and reactivate), `resetPassword`, `changePendingEmail` (pending target),
+  `changeEmail` (direct path on a pending target, verified path on an active one) and `addNote` are 404 and leave the
+  organisation inert (audit log, outbox, reset tokens, revoked refresh tokens, invites and live invites, email-change
+  requests, notes, every user's email / name / phone / status / must-reset / security version, every manager profile's job
+  title / archive); `getTimeline`, `listNotes` and `listEmails` are 404, return nothing, and leave it inert. `update`,
+  `setActive` and `resetPassword` are also 404 + inert for the caller's own CEO profile and another workspace's Venue
+  Manager. Positive controls: the same caller updates, suspends, reactivates and resets an own-workspace Venue Manager
+  (audit rows written); corrects and changes a pending own-workspace Venue Manager's email; adds a note to and reads the
+  timeline, notes and emails of an own-workspace Venue Manager; the `/managers` flag still updates the Internal Manager.
+  The six newer methods are also 404 + inert (reads return nothing) for the caller's own CEO profile and another
+  workspace's Venue Manager; a context with no workspace gets 404 with the Venue Manager flag even on the caller's own Venue
+  Manager. `EmailChangeService.request`: the `venue_manager` scope on an Internal Manager, a CEO and another workspace's
+  Venue Manager, the `staff` scope on a staff member another Manager created (caller holding `staff.edit`), and the
+  `venue_manager` scope with no workspace are 404 + inert; an unknown scope is 403 + inert; positive controls start a
+  verified change for an active own-workspace Venue Manager (through `ManagerService.changeEmail`) and for the caller's own
+  staff member. Fail-first: with the `assertVenueRouteTargetTx` calls removed, every ManagerService refusal fails (the
+  calls act or return data); with only the email-change scope check removed, every `EmailChangeService.request` refusal
+  fails (a request is written).
+
+## Semantic posture: trigger definition hash, and a pinned search_path for the read (branch feat/posture-trigger-def-hash, 2026-11-18; split from #251 review F5; no migration)
+
+- **Finding (security finding format, §5.8).** Severity: Low (detection gap).
+  - **Actor:** anyone who can re-create a trigger. In the owner-login build that includes an injected statement as crewflow_owner (the owner-accepted G-02/G-03 class).
+  - **Action:** `DROP TRIGGER` plus `CREATE TRIGGER` under the same name and function, but with a different definition: AFTER instead of BEFORE, another `UPDATE OF` list, a WHEN clause that never matches, or other arguments (for example a widened grant-parity allow-list).
+  - **Consequence:** the guard silently stops guarding, and the semantic posture monitor (`posture-drift/semantic-posture.ts`) reports nothing.
+- **Root cause.** The trigger line was `trigger|table|name|enabled=…|function`. It pinned the name, the enabled state and the function, but not the definition.
+- **Fix.** Every trigger line now ends in `|def=<md5>`. The hash covers:
+  - tgtype (timing, level and events);
+  - the `UPDATE OF` column names;
+  - the whitespace-normalised WHEN text. It is cut out of `pg_get_triggerdef`, because `pg_get_expr` cannot deparse OLD and NEW together. Only an anchored qualifier of the trigger's own schema is removed;
+  - DEFERRABLE and INITIALLY DEFERRED;
+  - the arguments;
+  - the transition-table names.
+
+  No table or schema name goes into the hash, so workspace copies stay comparable. The PG16/17/18 goldens are regenerated from a migrations-only database, and only the `def=` suffix changes.
+- **Also.** `readSemanticPosture` pins `search_path = pg_catalog, public, pg_temp` for the read and restores a caller's value afterwards. Rendered names (regprocedure, pg_get_expr, pg_get_triggerdef) are qualified relative to search_path, so a role-level or database-level search_path can no longer change a line. Residual (security review L-3): `public` stays in the path so extension types such as citext render unqualified, as in the goldens, so operator and overload resolution through `public` remains a residual risk for this read until the L-3 follow-up lands (a session-level pin and/or OPERATOR(pg_catalog.…) in this query).
+- **Tests.**
+  - `semantic-posture-trigger-def.integration.spec.ts` (rolled back): re-creating a probe trigger as AFTER, with another column list, with a WHEN clause, with other arguments or with other events keeps the line prefix and changes `def=`. Re-creating the original definition restores the original line. A search_path that includes core renders the same lines, and the caller's value is restored.
+  - `semantic-posture-trigger-def.spec.ts` (static): SQL shape, the anchored strip, the goldens, and the pin/restore order.
+
+## Upgrade runner — reviewed upgrade-from lists, and a patch resumes its failed `.0` step (branch feat/runner-cross-upgrade, 2026-11-18; owner decisions 2026-11-18; no SQL)
+- **Threat:** (1) after #219, a minor release accepted only the LAST published version. Once 0.6.1 is published, a database
+  still at 0.6.0 is refused by 0.7.0 (65), so the operator's only way forward is an extra hop or `--force`, which skips the
+  previous-version check for everything. (2) A wider "accept anything older" rule would let a database two minors behind
+  skip the commands of the minor in between (0.5.0 → 0.7.0 would never run 0.6.0's workspace commands or the adoption).
+  (3) When a minor's instance command fails (the HWS switch-on: 0.7.0's cutover refuses without a verified backup), the
+  workspaces it blocked stay blocked (503) and a fixed patch (0.7.1) could not take over: it refused 65 because 0.7.0 was
+  not complete. The only way out was `--force`, and a forced patch skipped the `.0`'s instance commands, so the one-way
+  cutover sentinel and the copy never ran. (4) A retried step that is not idempotent could duplicate or corrupt data when
+  it runs a second time after a partial failure. (5) A patch that "resumes" a `.0` it cannot actually finish (a workspace
+  with no logbook row: only 0.6.0 adopts) would block that workspace forever instead of refusing the start.
+- **Control (a), Twenty's model (TWENTY_PREVIOUS_VERSIONS + TWENTY_CROSS_UPGRADE_SUPPORTED_VERSIONS @ eedb0a73,
+  re-implemented, not copied):** `CREWFLOW_UPGRADE_FROM_VERSIONS` (`upgrade-version.ts`) is an explicit list per MINOR release,
+  reviewed with that release. A minor release accepts exactly the versions on its list (0.7.0: every published 0.6.x it
+  lists); anything else is refused 65 with a message that names the list. Fail closed (`AppVersionError`, config 64, before
+  any outcome, fresh and rollback included): a missing or empty list, an unsorted or duplicate entry, an entry that is not
+  published (`CREWFLOW_PREVIOUS_VERSIONS`) or not older than the release, an inherited (prototype) key, and any entry that is
+  not on the PREVIOUS minor line (it would skip that line's commands, threat 2). The adoption release 0.6.0 must list exactly
+  0.4.0 and 0.5.0. Patches keep their own-line rule (no entry). The M-1 fold (a patch counts as complete only with its `.0`)
+  and the L-2 ascending check are unchanged. `crossUpgradeSupportedVersions` = list + code version, as Twenty.
+- **Control (b), Twenty's resume (upgrade-sequence-runner.service.ts:98-247 "Rerun the upgrade to resume from this step",
+  resumeWorkspaceCommandsFromCursors):** a patch start resumes its minor `.0`. `decideUpgradeStart` continues a patch when an
+  earlier UNFORCED, non-initial instance row was executed by the `.0` or by an earlier patch of its line (review O3: a fresh
+  0.7.1 whose 0.7.0 retry failed wrote rows as 0.7.1 only; 0.7.2 must still resume) AND every READY workspace has a logbook
+  row; otherwise it still refuses 65 (threat 5; forced rows never count). Every `.0` instance COMMAND whose latest attempt
+  is not completed runs again under the `.0`'s own step name with `executed_by_version` = the patch.
+  - **Order invariant (review R1):** the locked runner applies every pending migration between `beforeApply` and
+    `afterApply`, so the retry runs in `beforeApply`: BEFORE any migration of the patch's start (never after this start's
+    migrations; on the `.0` schema unless an earlier `--force` or fresh patch start applied later ones), and only when the
+    `.0`'s migrations step is completed (nothing maps a migration to a release, so that step proves every migration the `.0`
+    ships was applied). A `.0` command with its migrations step incomplete refuses 65 ("Nothing was applied") unless
+    `--force`. A command that fails again is recorded failed (attempt + 1): with migrations pending an unforced start refuses
+    (`MinorReleaseResumeFailedError`, 66, fail closed: the code cannot serve with its migrations unapplied); the patch's
+    migrations are NOT applied, and the log names the `.0` command and its attempt, never a migration (review A). Under
+    `--force` the start goes on (review B): the migrations apply and it serves degraded (70), every row forced, the blocked
+    workspaces stay 503. With nothing pending it serves degraded (70). Only after the `.0` is resumed is the patch's own
+    migrations step recorded.
+  - **Hotfix case:** when a `.0` MIGRATION failed and the patch ships the fix, and the `.0` has instance commands, the patch
+    start refuses 65 unless `--force`: the `.0`'s commands must never run on a schema whose `.0` migrations are not all
+    applied, and the patch cannot apply them without also applying its own, so there is no order that runs the commands
+    first. `--force` applies every migration, then runs the `.0`'s commands (WARNING; rows forced). A `.0` with no instance
+    command has no such conflict (its migrations step alone is recorded).
+    Exceptions, which run the `.0`'s commands after every migration: a start with no instance row (fresh install or an
+    unchecked local / test history: no data of the `.0` exists) and a `--force` start whose `.0` migrations step is
+    incomplete (logged as a WARNING). The invariant is stated in `upgrade-runner.ts`, `upgrade-version.ts` and
+    `upgrade-command.ts`.
+  - **`--force` (review O4):** a `--force` patch start that is resumable reports decision `continue`, not `forced` (the resume
+    check comes first); every logbook row it writes is still marked `forced = true`. A later retry of a `.0` step that an
+    earlier `--force` start attempted, run when nothing is pending (that start already applied this code's migrations), is
+    recorded `forced = true` too, with a WARNING that it runs on a schema the forced start moved past the `.0`. The
+    in-process `testUpgrade` seam is refused unless NODE_ENV=test on a disposable, non-production database (like
+    `readTestFailCommand`).
+  - Failed `.0` workspace steps are retried by the workspace pass under their `.0` names (it walks each cursor's sequence). A
+    blocked workspace stays blocked (503 "Workspace is being upgraded.") until its step passes. `/healthz` reads the `.0`'s
+    instance steps for a patch too, so a still-failed `.0` step reads `failed`, also when the patch's own step is completed
+    (review R2). A fresh 0.7.1 install now runs 0.7.0's instance commands, as a fresh 0.7.0 install does.
+- **Idempotency audit (threat 4):** 0.6.0 has no instance command. Its workspace commands re-run as no-ops:
+  StaffProfileMemberSelect (CREATE POLICY guarded by IF NOT EXISTS; ws-staff-member-select spec, crash after COMMIT),
+  DropWorkspaceCoreForeignKeys (DROP CONSTRAINT IF EXISTS; ws-core-fk-removal spec, second run up-to-date) and
+  SyncStandardObjects (plans nothing on a re-run; standard-objects-catalog spec). Every workspace step is one transaction,
+  rolled back whole on failure. 0.7.0 (not registered, #175 / #177): HwsCutover is resumable by design (it blocks first,
+  keeps per-workspace state started → verified, copies with ON CONFLICT DO NOTHING, skips verified workspaces, inserts the
+  activation sentinel ON CONFLICT DO NOTHING; hws-c3-cutover spec: kill and resume, second run copies nothing, failed then
+  completed through the logbook). #177's Q3 `VALIDATE CONSTRAINT` is a no-op on a validated constraint and the runner skips
+  the level bump at or past its level. The rule is written into `upgrade-command.ts` / `workspace-upgrade-command.ts`.
+- **Not changed:** no SQL, no migration, no grant. The shipped version stays 0.6.0; the shipped map holds only 0.6.0's
+  adoption entry. 0.7.0's release PR (#175) must add `CREWFLOW_UPGRADE_FROM_VERSIONS['0.7.0']` next to the version bump (a
+  release guard test refuses a minor code version without a valid entry).
+- **Tests:** `upgrade-cross-upgrade.spec.ts` (pure): the list rules and every fail-closed case (64), a refusal names the
+  list (65), M-1 and L-2 kept, the patch resume decision (resumable / not / forced / minor never resumes), the instance steps
+  of a start, a release guard on the shipped version. `cross-upgrade-resume.integration.spec.ts` (UpgradeRun on the locked
+  runtime login, a probe instance command shaped like the C3 cutover): 0.7.1 before 0.7.0 refuses 65; 0.7.0 from 0.6.0, the
+  cutover fails, workspace blocked (resolver 'upgrading'); a READY workspace with no logbook row stops the resume (65);
+  0.7.1 retries `0.7.0_ProbeHwsCutover` (attempt 2 by 0.7.1, still blocked, `/healthz` not ok); 0.7.1 again succeeds
+  (attempt 3), then 0.7.1_TypeOrmMigrations, unblocked, `/healthz` ok, a further start records nothing; a failed 0.7.0
+  workspace step is retried by 0.7.1 under its 0.7.0 name; R2: `/healthz` is exactly `failed` while the `.0` step is failed,
+  also with the patch's own step completed; R1, through the REAL locked start with a REAL patch-only migration: the cutover
+  runs before the migration (66 and the migration not applied when it fails again; 65 and nothing applied when 0.7.0's
+  migrations step is incomplete); O3: after a fresh 0.7.1 whose 0.7.0 retry failed, 0.7.2 resumes. Existing patch / ledger /
+  C3 specs updated for the list.
+
+## Worker marker bound only through the tenant-context binder (2026-11-18)
+
+- **Asset.** `rab.actor_type = 'worker'`: the RLS marker that opens the `*_worker_scan` / `*_worker_select` /
+  `*_worker_update` policies (staff_profile, payroll_record, payroll_run, payroll_run_line, shift_staff_review, ...).
+- **Threat.** A new code path writes the marker directly (a copied `set_config('rab.actor_type', 'worker', true)`), so a
+  wider read/write path opens outside the reviewed binder, without the binder's pool-safety checks and without anyone
+  noticing in review. Before this change `worker-actor-type-trusted-only.spec.ts` (#217) allowlisted three raw sites (HWS
+  backfill, the workspace -> core orphan check, the account-invite cleanup's level-22 pass), so a fourth raw site in one of
+  those files, or a moved one, was a matter of updating counts.
+- **Control.** All three now bind through `tenant-context.service.ts`, the one statement that writes the identity GUCs
+  (`bindGucsSql`, `rab.actor_type` from `ctx.actorType` only):
+  - HWS backfill read identity: `TenantContextService.bindCoreIdentityGucs` (RESET ROLE, then current_user = session_user,
+    then the binding statement), owner lookup, then the same binding with the owner as `rab.user_id`.
+  - Orphan check and level-22 pass: `bindMaintenanceSessionGucs`, the same statement and parameter mapping but no RESET
+    ROLE: the orphan connection acts as `crewflow` through a session-level SET ROLE on the owner login, which RESET ROLE
+    would drop for the rest of the connection (the check would then read as `crewflow_owner`). The orphan check stays
+    `BEGIN READ ONLY`. The level-22 pass re-binds the organisation, workspace and role in force, then binds them back with
+    the previous user and no marker, and refuses (the candidate is retained) if the marker or an optional scope GUC is
+    already set.
+  - The static spec's raw-GUC allowlists are now empty in rab-server and rab-worker: any direct `set_config` / `SET` of
+    `rab.actor_type` outside TenantContextService fails CI. The three files moved to the `actorType` allowlists (exactly one
+    literal `'worker'` site each).
+- **Behaviour change (none intended).** The binding statement also resets `rab.team_shift_id`, `rab.team_staff_id`,
+  `rab.admin_scope` and `rab.upgrade_scope` to `''`, and the orphan check's first binding sets `rab.user_id` / `rab.role` to
+  `''` instead of leaving the session value. None of these jobs sets those GUCs, and on a reused connection they already
+  read `''`, so the RLS outcome is unchanged; the HWS backfill gains RESET ROLE + the identity check (a no-op on its
+  connection, which never sets a role).
+- **Residual.** `bindMaintenanceSessionGucs` does not RESET ROLE or check the role (by design, see above). Two separate
+  misuses, two separate controls:
+  - *Setting the marker* through it needs an `actorType: 'worker'` literal in a file on the `actorType` allowlist of
+    `worker-actor-type-trusted-only.spec.ts`, which review sees.
+  - *Skipping RESET ROLE* needs NO such literal: a request path could call it with an ordinary context and lose the pool
+    safety layer of TenantContextService's binder (a session-level SET ROLE left on a pooled connection would survive).
+    `tenant-binder-callers.spec.ts` pins its callers to exactly the orphan check, the account-invite cleanup
+    and the Worker re-export; any other file that names the function fails CI.
+  - The Worker reaches it through `engine/worker-shared/maintenance-session-binder.ts`, a runtime re-export the
+    import-boundary checker cannot see through. `worker-shared-reexports.spec.ts` lists the runtime re-exports allowed in
+    that folder (today only this one), so a new one fails CI and needs an explicit entry (owner asked to accept the pattern).
+  - *Running the binding statement by hand* (`manager.query(bindGucsSql(), [..., 'worker'])`) needs neither a raw
+    set_config nor an `actorType` literal. `tenant-binder-callers.spec.ts` pins `bindGucsSql` too, with an EMPTY external
+    allow-list: only tenant-context.service.ts may name it outside tests.
+  - The raw-GUC pattern also catches `E'rab.actor_type'`, dollar quoting (`$$rab.actor_type$$`, `$tag$…$tag$`), a
+    parenthesised `('rab.actor_type')` and `UPDATE pg_settings … rab.actor_type`.
+  - **Known limits of these static fences (covered by review, deliberately not detected):**
+    - a wrapper exported from an allow-listed file (`export const g = bindMaintenanceSessionGucs`, or an exported function
+      that calls it or `bindGucsSql`) and then called elsewhere under its own name;
+    - a re-export under another name beyond its first hop, outside `engine/worker-shared/`;
+    - a run-time GUC name or a GUC name passed as a bound parameter, computed keys, access by a computed property name;
+    - non-`.ts` files.
+- **Tests.** `worker-actor-type-trusted-only.spec.ts` (empty raw allowlists; a raw site appended to any Worker file fails
+  it; the extended forms each tested), `tenant-binder-callers.spec.ts`, `worker-shared-reexports.spec.ts`; `hws-backfill.integration.spec.ts`, `ws-core-fk-removal` / `hws-c1-org-level-workspace-paths` (orphan check),
+  `account-invite-cleanup*.integration.spec.ts` and `phase-d-account-invite-cleanup-worker.integration.spec.ts` (level-22
+  pass), `tenant-context.service.spec.ts` (binding statement text unchanged).
+
+## CI supply chain — actions pinned to verified commit SHAs, release via gh, Dependabot covers composite actions (branch ci/actions-pins-sha, 2026-11-18; replaces Dependabot #222, #223, #224; no SQL, no runtime code)
+- **Threat:** *whoever can move a tag or push to an action's repository* (a compromised maintainer, a hijacked release, a
+  fork commit served through the parent's API) → has their code run in our jobs with the job's GITHUB_TOKEN and secrets
+  → for cd-deploy-tag that token held `contents: write` on the whole workflow and was handed to a third-party action
+  (softprops/action-gh-release). A SHA pin only helps if the SHA is a commit of the named repository: dorny/paths-filter
+  was pinned to `15192bc0…`, the annotated **tag object** `v3`, not a commit (it resolved to the v3.0.4 commit
+  `0e4a8c6e…`, which is now the pin; same code).
+- **Control (`tools/check-action-pins.cjs`, ci-security `action-pins`, in the gate's `needs`):** every `uses:` under
+  `.github/workflows/**` and `.github/actions/**` must be `owner/repo[/path]@<40 lowercase hex> # vX.Y.Z`; only
+  `./.github/actions/` and `./.github/workflows/` local references are exempt (any other `./` path fails); `docker://`
+  needs `@sha256:<64 hex>`. Two readings must agree (independent review of #236: an escaped quoted key `"uses"`, an
+  explicit `? uses` key and a fake block scalar inside an open `{` each hid an unpinned `uses` from a line scanner
+  alone): (1) a line scanner, which also refuses those three forms, flow mappings, aliases and a value on the next
+  line, and ignores `uses:` text inside `run: |` blocks and comments; (2) the real YAML parser (root devDependency
+  `yaml`; missing = fail): every mapping key `uses`, aliases and `<<` merges resolved, duplicate keys and parse errors
+  fail. The multiset of `uses` values must be identical. Before either reading, a file containing NEL / U+2028 /
+  U+2029, a bare CR or any other C0 control character (tab, LF, CR excepted) is refused: YAML 1.1 / libyaml-family
+  parsers may break a line there (`# c<U+2028>      - uses: evil/act@main` is a comment to a 1.2 parser, possibly a
+  step to Actions; re-review of #236). The parser must be yaml 2.x. `--remote` (GITHUB_TOKEN) asks the
+  API, per distinct repository@SHA: `git/commits/<sha>` must exist (else `git/tags/<sha>` tells a tag object apart and the
+  error names the commit to pin), and the comment's tag (`git/ref/tags/<tag>`, through tag objects) must resolve to
+  exactly that commit — this also refuses a fork-only "impostor" commit, which no tag of the parent points at. Any
+  lookup that cannot complete fails the job (fail closed). Limitation: the check proves the pin matches the named release
+  today; it does not review what that release does (Dependabot's 14-day cooldown and code review do).
+- **Release path:** cd-deploy-tag now runs `tools/create-github-release.sh` (`gh release create <tag> --repo …
+  --verify-tag --title <tag> --generate-notes --notes-file <our notes>`); workflow `permissions: {}`, the job
+  `contents: write` only, checkout `persist-credentials: false`. Behaviour changes, both fail closed: a tag that does not
+  exist on GitHub is never created, and an existing release for the tag is an error (softprops updated it silently).
+  The workflow only runs on a tag, so `tools/create-github-release.test.cjs` runs the script on every PR: exact argv
+  and notes through a recording `gh`, a dry run, refused inputs (no gh call), the installed gh's own flag list, and the
+  workflow's permissions/checkout wiring.
+- **Bumps:** actions/upload-artifact v4.6.2 → v7.0.2 (`cf430e03…`), actions/download-artifact v4.3.0 → v8.0.2
+  (`9000827c…`) together (v8 fails on an artifact digest mismatch instead of warning; since v5 a `pattern:` download
+  that matches ONE artifact lands in `path/` instead of `path/<name>/`, so image-security-gate's manifest job puts a
+  one-platform download back under its name before the merge; caught by this PR's own PR-mode gate), actions/setup-node v4.4.0 →
+  v7.1.0 (`949feb24…`, also in the yarn-install composite action; v5's automatic cache applies only to npm since v6, so
+  nothing changes for Yarn). Every SHA checked against `gh api repos/<owner>/<repo>/tags`. Version comments of the
+  unchanged checkout/cache pins corrected from `# v4` to the exact release (`v4.4.0`, `v4.3.0`).
+- **Dependabot:** `directories: ['/', '/.github/actions/*']` (composite actions were never scanned, so yarn-install's
+  setup-node pin could not be renewed) and `cooldown: default-days: 14` for github-actions; security updates are not
+  delayed by it. The docker ecosystem entry is unchanged.
+
+## Phone apps print money exactly like the website (branch fix/mobile-money-format-en-gb, not merged)
+
+Display only. No payroll, rate-resolution, rounding or pay-date rule changes; no endpoint, table, migration, role, grant
+or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting.swift`) and Flutter (`formatPence`,
+`lib/core/theme/money.dart`) formatters print the web's en-GB `Intl.NumberFormat` currency output, matching `@rab/shared`
+`formatPence`: sign before the pound sign and comma thousands separators (`-£1,234.56`; before: `£-1234.56`).
+
+- **Asset:** pay amounts shown to staff and venue managers (pay rates, estimated pay, earned pay, payslip net and
+  statement amounts).
+- **Risk addressed (Low, integrity of what a person reads):** the same amount printed differently on the website and on
+  a phone (`£-1.50` vs `-£1.50`, `£1234.56` vs `£1,234.56`) invites misreading a deduction or a total. Both apps still
+  format from integer pence with integer arithmetic (never a float, never the device locale), and the sign comes from
+  the value itself, so `Int64.min` / the most negative Dart int print correctly.
+- **Drift control:** one table, `packages/rab-shared/src/utils/money-format-cases.json`, is read by the web
+  (`money.spec.ts`, which also checks every case against `Intl.NumberFormat('en-GB', GBP)` where the float input is
+  exact), Flutter (`test/money_format_test.dart`) and iPhone (`MoneyTests`, bundled via `project.yml`) test suites.
+  `ci-iphone` now also runs when that file changes; `ci-mobile` already runs on any `packages/rab-shared/**` change.
+- **Callers checked:** every money display in both apps goes through `formatPence` / `payRateLabel` /
+  `estimatedPayLabel`; none pre-formats an amount or concatenates its own sign.
+
+## CI audit — owner exceptions read from the base ref; audit ignore lists, broken yarn, missing tree versions and re-scored advisories fail (branch ci/npm-audit-decisions-harden, 2026-11-18; review F1, F3-F8 of #229; register prerequisite: branch fix/npm-audit-register-severity)
+- **Re-checked first (2026-11-18), so the exception is still the only option:** GHSA-fc5q-39xc-vjpf has
+  `first_patched_version: null` (range `<= 4.0.7`); the registry's picomatch list ends at 4.0.7 with no prerelease ever
+  published; micromatch/picomatch#194 is open; the latest tinyglobby 0.2.17, anymatch 3.1.3, micromatch 4.0.8, jest-util
+  30.5.1, vite 8.3.8 and @nx/js / @nx/workspace 24.0.6 all still require picomatch. No `resolutions` target exists.
+- **F1 (Medium) — a PR could approve itself:** CI ran the PR's own `tools/npm-audit-decisions.json`, so a PR could add
+  an entry and the dependency it covers in one diff. Actor: anyone opening a PR → adds a register entry next to a
+  vulnerable dependency → the required audit passes on that PR's say-so. Fix (the #225 import-boundary pattern):
+  - `--base <ref>` (ci-security passes `origin/${GITHUB_BASE_REF}` on every PR) reads the decisions with
+    `git show <ref>:tools/npm-audit-decisions.json`. Fail closed: an unknown ref, a shallow clone (no merge-base) or any
+    git failure throws (exit 1); only git's "path does not exist in <ref>" means "no decisions". git runs without a
+    shell with `LC_ALL=C` and no `LANGUAGE`; `--base` accepts a plain ref plus `~N` / `^N` only. The head copy is
+    validated as well. The audit job checks out with `fetch-depth: 0`.
+  - Decision-only PR: when the merge-base diff touches only the register and THREAT-MODEL.md, the head decisions are
+    used, and every entry that is NEW OR CHANGED against the base (deep equality by id) must have `owner_decision_ref`
+    equal to this PR's `pull_request.html_url` from `$GITHUB_EVENT_PATH` (unreadable payload = fail). Removing an entry
+    needs no reference. **Owner to confirm:** the review asked for this on NEW entries; it is applied to CHANGED ones
+    too, because otherwise a register-only PR could move `decided_on` / `expires` of an existing entry (a renewal)
+    while still citing the old PR.
+  - CHANGED TOGETHER: `--base` fails when the diff adds or changes a register entry together with `yarn.lock`, any
+    `package.json`, `.yarnrc.yml`, anything under `.yarn/` or `.github/actions/yarn-install/`,
+    `tools/check-npm-audit.cjs`, `packages/rab-docker/rab/runtime-deps.cjs` (its `RUNTIME_PRUNE` decides the
+    production-closure condition), `ci-security.yaml` or `npm-audit-weekly.yaml` (the last four beyond the review's
+    list). A pure removal may go with any of them.
+  - No `--base` (push to main, the weekly run, local): the checked-out register decides; a `pull_request` event without
+    `--base` is refused.
+- **F3 (Low):** before auditing, `yarn config get npmAuditIgnoreAdvisories --json` and `npmAuditExcludePackages` must
+  both be `[]` and no `YARN_NPM_AUDIT_*` variable may be set; otherwise exit 1 without auditing.
+- **F4 (Low):** a yarn that cannot be spawned (`error`), is killed (`signal`) or exits outside {0, 1} for the audit
+  (outside {0} for `config get` / `npm info`) fails. `main(argv, deps)` takes `yarn`, `env`, `root`, `today`,
+  `fetchAdvisory` and `production` so this is tested.
+- **F5 (Low):** a finding with an empty `Tree Versions` cannot be checked for a fix: undecided ("cannot evaluate").
+- **F6 (Low):** each entry records the decided `severity` (`high` | `critical`); a finding rated above it is undecided
+  (a re-scored advisory needs a new owner decision); unknown severities are undecided. The picomatch entry records
+  `high` (prerequisite branch, merged first because CHANGED TOGETHER refuses register + tool in one PR).
+- **F7 (Info):** `decided_on` / `expires` must round-trip through `Date` (2026-02-30, 2026-11-31 refused).
+- **F8 (Info):** `.github/workflows/npm-audit-weekly.yaml` runs the same check every Monday 06:17 UTC (and on demand)
+  against main; any run prints `::warning::` when an in-force entry has 7 days or fewer left (expiry day = 0).
+- **Security review of #238 (2026-11-18):**
+  - **G1 (Low):** a register change mixed with a path that is NOT on the CHANGED TOGETHER list (e.g. `src/x.ts`) was
+    neither CHANGED TOGETHER nor decision-only: the base decided for that PR, but the new entry merged unbound and was
+    in force from the next PR on. Fix: outside a decision-only PR, `selectRegister` fails when the head has entries that
+    are new or changed against the MERGE-BASE (what this PR itself changed, so a base that moved on does not flag an
+    untouched entry); pure removals stay allowed anywhere.
+  - **G3:** the weekly run passes `--fail-on-expiring`, so it fails (and notifies) at 7 days or fewer left instead of
+    only warning; ci-security still only warns, so PRs stay green until the real expiry. Read-only token, no issue.
+  - **G4:** `npmAuditRegistry` must be unset (`null`) and `npmRegistryServer` `https://registry.yarnpkg.com` or
+    `https://registry.npmjs.org`; `YARN_NPM_REGISTRY_SERVER` is refused like every `YARN_NPM_AUDIT_*` variable. An audit
+    pointed at a server that reports nothing can no longer pass.
+  - **Re-review follow-ups (2026-11-18, approved at 11f52617):** (1) CHANGED TOGETHER binds only additions and
+    changes: a pure removal may go with yarn.lock / package.json / anything (the upgrade PR that drops an entry, as its
+    `drop_when` says); an addition next to yarn.lock still fails. (2) The audit's connection is pinned as well as its
+    URL: `httpsProxy`, `httpProxy`, `httpsCaFilePath` unset, `enableStrictSsl` true, `networkSettings` empty (yarn
+    prints `undefined` when unset), and `YARN_HTTPS_PROXY`, `YARN_HTTP_PROXY`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`,
+    `SSL_CERT_FILE`, `SSL_CERT_DIR` and `NODE_TLS_REJECT_UNAUTHORIZED=0` refused (the last three variables since the
+    22487db0 spot-check). **Plugins (corrected after the 22487db0 spot-check, Low):** the first version trusted
+    `yarn plugin runtime --json`, but yarn marks `builtin` by the plugin's DECLARED name, so a `.yarn/plugins/x.cjs`
+    that calls itself `@yarnpkg/plugin-npm-cli` (or `@@core`) and is listed under `plugins:` ran its `factory` inside
+    yarn while the runtime list looked identical to a clean run (reproduced locally with yarn 4.13). The control now
+    checks where plugins come from: no `plugins` key (even `[]`) in any `.yarnrc.yml` yarn reads (the project folder,
+    every ancestor folder, the home folder), no `YARN_RC_FILENAME`, and `.yarn/plugins/` absent or empty; the runtime
+    list stays as a supplementary check only. **Key allowlist (final check at 6d5365da, Low):** a `plugins` key
+    hidden under `__proto__:` (yarn's js-yaml makes it a prototype assignment, so yarn loads the plugin, while a
+    JS-object view of the file shows no `plugins` key), or the same under the legacy `# yarn lockfile v1` header (yarn
+    then uses its v1 parser), still loaded a plugin. Instead of chasing parser tricks the rc check is now fail-closed:
+    each `.yarnrc.yml` is read as a YAML DOCUMENT (keys as written, never through a JS object); its top-level keys must
+    all be in `RC_ALLOWED_KEYS` (the seven the repository uses today: `enableConstraintsChecks`, `enableHardenedMode`,
+    `enableInlineHunks`, `nodeLinker`, `yarnPath`, `networkConcurrency`, `httpRetry`, plus the nine whose values the
+    audit-config checks verify); `plugins`, `<<` merge keys and any other key fail; `__proto__`, `constructor` and
+    `prototype` fail at any depth; a non-mapping top level, a non-scalar key, a duplicate key or any YAML error or
+    warning fails; a file starting with the legacy header (`/^(#.*\r?\n)*?#\s+yarn\s+lockfile\s+v1\r?\n/i`) fails;
+    without the `yaml` library the check reports a problem. Adding a setting to `.yarnrc.yml` now needs the allowlist
+    extended in the tool (a CHANGED TOGETHER path when it comes with a register entry, a review item otherwise). The
+    repository's real `.yarnrc.yml` passes. Order (final review at bcff7c21): the plugin-source check runs first and
+    alone, before yarn is spawned at all, because every yarn invocation (even `config get`) loads the configured
+    plugins; only a clean result goes on to the yarn-based checks. `caFilePath` is not a yarn 4 setting: yarn
+    refuses to start ("Unrecognized or legacy configuration settings") when it is in .yarnrc.yml or the environment,
+    which already fails the check, so it is not queried. The repository's real effective config passes every check.
+    Not covered: generic `HTTP(S)_PROXY` variables (yarn 4 does not read them). (3) Any argument other than
+    `--base <ref>` / `--fail-on-expiring` exits 1, so a typo cannot turn the weekly expiry failure off. (4)
+    `.github/actions/yarn-install/**` is on the CHANGED TOGETHER list. Nits: the decision-only path compares with the
+    merge-base like G1, and the merge-base is computed once.
+  - **G2 (owner decision, not built):** there is no cap on the total time an advisory may be excepted across
+    renewals; each renewal is a new decision-only PR citing itself, at most 30 days each.
+- **F9 (Info):** wording corrected on the prerequisite branch (node-gyp@13.0.1 has three production parents — argon2,
+  node-addon-api, msgpackr-extract — and one picomatch chain, node-gyp > tinyglobby > picomatch@4.0.5).
+- **Residual (accepted):** CI still runs the PR's own copy of the tool and workflow, so a PR that edits the tool can
+  change the rules for itself (CHANGED TOGETHER makes it also impossible to touch the register in that PR, but the tool
+  edit itself is a review control: owner review, no CODEOWNERS file). The register on the base is trusted as reviewed.
+  A decision-only PR's owner reference proves only that this PR is the record, not who approved it; the owner's merge
+  is the decision. A push to main runs without `--base`, so a register that landed on main is used as is. Every
+  yarn-side check (ignore lists, registry, transport, plugins, the audit's own output) trusts the yarn binary:
+  `.yarnrc.yml`'s `yarnPath` pointing at a modified yarn release (or a modified `.yarn/releases/*.cjs`) defeats all of
+  them, and CHANGED TOGETHER catches a `.yarnrc.yml` / `.yarn/**` change only when the same PR also adds or changes a
+  register entry; otherwise it is a review control. Generic `HTTP(S)_PROXY` variables are not checked (yarn 4 does
+  not read them).
+- **Tests:** `tools/check-npm-audit.test.cjs` (45). End to end in throwaway git repositories (`main(argv, deps)`): a
+  head-only entry does not cover the finding on a non-decision PR, the same entry on the base does; a decision-only PR
+  passes, one citing another PR fails, a renewal keeping the old reference fails, a missing event payload fails, a
+  removal needs no reference; register + yarn.lock / package.json / the tool / ci-security.yaml fail CHANGED TOGETHER
+  (also uncommitted); an unknown ref, a non-ref argument, a missing `--base` value and a depth-1 clone throw; a base
+  without the register means no decisions; a German locale still reads a missing path as absent; the checkout decides
+  without `--base`, and a pull_request run without it exits 1; F3 ignore list (not audited) and env var exit 1; F4
+  `{error, status: null}`, a signal and exit 2 exit 1; F5 / F6 / F8 end to end; F7 dates; the workflows (`fetch-depth:
+  0`, `--base` on PRs, the weekly schedule); an invalid (expired) base entry fails a non-decision PR that drops it. G1:
+  adding or editing an entry next to `src/x.ts` exits 1, removing one next to it exits 0, an untouched entry is not
+  flagged when the base moved on. G3: `--fail-on-expiring` exits 1 at 7 days left, 0 at 8, warning only without it; the
+  weekly workflow passes it. G4: a non-default `npmAuditRegistry` / `npmRegistryServer` and both env variables are
+  refused (end to end: exit 1, not audited). Follow-ups: a removal plus yarn.lock exits 0 and an addition plus
+  yarn.lock exits 1; each transport setting, a non-built-in plugin, a failing `plugin runtime` and each env variable is
+  refused (`NODE_TLS_REJECT_UNAUTHORIZED=1` is not); unknown arguments exit 1 before auditing. Plugin sources: a
+  `plugins` key in the project, an ancestor or the home `.yarnrc.yml` (also `plugins: []`), a file in `.yarn/plugins/`,
+  `YARN_RC_FILENAME` and an unparseable `.yarnrc.yml` are refused; the repository itself passes; end to end, an
+  impostor plugin named `@yarnpkg/plugin-npm-cli` listed in `.yarnrc.yml` exits 1 before auditing even though the
+  runtime list looks clean. `NODE_OPTIONS`, `SSL_CERT_FILE`, `SSL_CERT_DIR` refused. Allowlist: the real
+  `.yarnrc.yml` passes and each of its keys is allowlisted; `__proto__` hiding `plugins`, the legacy header (also with
+  CRLF and a leading comment), an unknown key, a `<<` merge key, a quoted `"plugins"`, a duplicate key, `constructor` /
+  `prototype` nested under `networkSettings`, a list top level and a non-scalar key are refused; end to end, the
+  `__proto__` impostor, the legacy-header file and an unknown key each exit 1 before auditing; without the `yaml`
+  library a problem is reported; a YAML warning (an unresolved `!foo` tag, also on an allowed key) fails; a planted
+  plugin exits 1 with zero yarn invocations, a clean checkout calls `config get` first. Mutation check: 50 hand-made
+  mutants of the tool (one per control), each killed by at least one test.
+
+## CI release path — cd-deploy-tag on rab/vX.Y.Z tags, drafts only; publish-image starts from a person's publish (branch ci/release-tag-alignment, 2026-11-18, on top of ci/actions-pins-sha; no SQL, no runtime code)
+- **Finding:** cd-deploy-tag listened for `v*.*.*` while every release since rab/v0.1.0-beta.1 used `rab/vX.Y.Z`, and
+  publish-image's release guard (`release_guard.py` RELEASE_TAG, review F2) and the `release` environment's tag policy
+  accept only `rab/v*`. The workflow had never run (zero runs). Had it run, the release it created with GITHUB_TOKEN
+  would not have started publish-image: events caused by GITHUB_TOKEN start no workflow (only `workflow_dispatch` /
+  `repository_dispatch` are exempt). Releases were in fact cut by the owner in GitHub, whose `release: published`
+  event started publish-image directly (rab/v0.4.0); for rab/v0.6.0 the image was published by a dispatch from `main`
+  first, and the release-event run was rejected at the `release` approval.
+- **Control:** cd-deploy-tag triggers on `rab/v*.*.*`. `tools/create-github-release.sh` accepts exactly RELEASE_TAG
+  (a test compares the two on accepted and refused samples, in JS and through the real Python module). It refuses a tag
+  whose commit is not on `origin/main` (`git fetch --no-tags origin main` + `git merge-base --is-ancestor`, full-history
+  checkout), the rule release_guard.py applies before publishing, so a tag on an unreviewed branch commit gets no
+  release record at all (review of #250). It then looks the release up (`gh release view`, drafts
+  included) and, if one exists, changes nothing. Otherwise it creates a **draft** (`--draft`, `--prerelease` for a
+  `-suffix` tag, `--verify-tag`), never a published release, and its job summary tells the owner to publish the draft.
+  Publishing is a person's event, so publish-image starts on the tag and the `release` environment approval (required
+  reviewers) still gates the push. Fail closed: a failed fetch or merge-base, and any lookup error other than gh's exact
+  `release not found`, fail the job and create nothing; a release created between lookup and create makes
+  `gh release create` fail, never overwrite. The job has no `environment:` (it deploys nothing; `production` only
+  recorded a misleading deployment). RELEASE_TAG itself now uses `[0-9]`, not `\d`: Python's `\d` matched Unicode
+  digits (`rab/v\u0661.2.3`, U+0661 ARABIC-INDIC DIGIT ONE), which the guard accepted and the environment's tag
+  policy would then have had to stop.
+- **Not chosen:** a PAT or GitHub App token for cd-deploy-tag (a long-lived credential that could publish releases and
+  so start the image push, held by a tag-triggered workflow) and `gh workflow run publish-image --ref <tag>` with
+  `actions: write` (the guard allows dispatches only from `main`; widening it to tags is a change to review F2 and is
+  not needed when a person publishes the release anyway). The job keeps `contents: write` only.
+- **Tests:** `tools/create-github-release.test.cjs` (ci-security `action-pins`): a fake `git` (off-main -> refused
+  before any gh call; failed fetch / merge-base -> fail closed); missing release -> exact git calls, then `view` and
+  `create --draft` argv, notes and summary; prerelease tag; existing published / draft release -> no create;
+  lookup error -> fail, no create; dry run calls nothing; refused inputs (bare `v1.2.3`, `+build`, ...) call nothing;
+  RELEASE_TAG alignment including Unicode-digit samples (`test_release_guard.py` refuses them too); the installed gh's flags (`--draft`, `--prerelease`, `view --json isDraft`); the workflow's
+  trigger, permissions and wiring; publish-image still starts on `release: published`.
+- **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
+  drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
+
+## CSV export cells: formula neutralising reads values like a spreadsheet; every cell quoted (security review of decision 29, branch fix/csv-cell-formula-hardening, 2026-11-21; no SQL)
+- **Finding (Medium, existing):** `csvCell` (payroll run CSV export) tested only the first raw character for `= + - @ tab CR`.
+  A staff name such as ` =1+1` (leading space), ` @x` (NBSP), `＝1+1` (fullwidth, NFKC `=`) or `a;=1+1` (a new cell in a
+  semicolon-separated locale) reached Excel / Sheets unprefixed and could be evaluated when a manager opened the export.
+- **Control:** the value is NFKC-normalised and leading whitespace / NBSP / Unicode spaces / control / format characters are
+  skipped before the trigger test, and every piece a `,` `;` tab or line break could split it into is tested too; a hit is
+  prefixed with `'` (the original text kept), except a value or piece that is entirely a plain decimal number
+  (`-12.34`, re-review: a negative amount must stay a number in Excel). Every cell is now quoted (`"` doubled), so no separator inside a value starts a
+  new cell in any locale. The reports exports (decision 29) use the same function.
+- **Tests:** `field-policy.service.spec.ts` (` =1+1`, fullwidth `＝1+1`, ` @x`, NBSP + zero-width, a control character,
+  `a;=1+1`, `a,+1`, a line break, benign text quoted only); `payroll-runs.integration.spec.ts` header now quoted.
+
+
+## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8; S11 / architecture §5.7).** Severity: Medium (integrity of pay evidence).
+  Actor: any code path, CLI or injected statement running as the runtime login with a tenant bound (for example a Manager
+  context). Action: `UPDATE` or `DELETE` (or `TRUNCATE`) on `attendance_correction`. Consequence before: allowed. The
+  runtime login crewflow_owner inherits the table owner (owner-login BC-01 / BC-13), so the original `REVOKE UPDATE, DELETE`
+  never bound it; the schema role crewflow_app still held both (copied-grant drift); the tenant policy is FOR ALL; TRUNCATE is
+  never filtered by RLS. A correction row is the audit record of a pay change ("original values are never overwritten in
+  place"), so rewriting or removing it hides who changed someone's hours. Root cause: insert-only was only a grant.
+- **Change.** Migration AttendanceCorrectionInsertOnly1786722110000: three statement-level BEFORE UPDATE / DELETE / TRUNCATE
+  triggers on `core.attendance_correction` calling the existing, unchanged `core.owner_login_grant_parity_guard()` (the PAY-1
+  guard). The runtime login gets 42501 per statement, even when RLS leaves no row; INSERT and SELECT are unchanged. Definers,
+  the workspace migrator and foreign-key actions (they run as the table owner) and superusers pass.
+- **Retention unchanged (flagged for the owner).** Because FK actions pass, deleting the parent attendance (or the
+  organisation) still CASCADEs its corrections exactly as before. No code path deletes attendance today, and a
+  `payroll_record` already RESTRICTs deleting approved attendance. Making `attendance_correction.attendance_id` RESTRICT (as
+  the owner chose for breaks and receipts) would also block that path; it is a retention decision, so it is proposed, not done.
+- **Not in this PR.** `REVOKE UPDATE, DELETE ... FROM crewflow_app`: tools/check-rls-coverage.ts requires workspace grants to
+  equal core's, so that cosmetic schema-role grant moves with the workspace-schema copies (0.7.0 workspace command, after
+  #175 / #177 / #243). The workspace copies (HWS on) get the same three triggers then; until then they keep today's state.
+- **Residual risk.** An injected statement can `SET ROLE crewflow` or disable the trigger (BC-01); the semantic posture
+  monitor pins the three trigger lines (detection, not prevention).
+- **Tests.** `attendance-correction-insert-only.integration.spec.ts`, as the runtime login (asserted crewflow_owner, a
+  member of crewflow, not superuser / BYPASSRLS): a Manager who can read the correction gets 42501 for UPDATE and DELETE of
+  it, for an UPDATE / DELETE matching no row, and for TRUNCATE (with and without tenant context); the stored row is
+  unchanged; INSERT still works; `SET ROLE crewflow` (definer / FK-action path) can still delete (rolled back); zero rows
+  with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
+  `attendance-correction-insert-only-sql.spec.ts`: statement shape, end-state check, goldens.
+- **Security review fix (2026-11-21, Medium; owner decision 46).** The reviewer showed corrections still vanished through
+  `attendance_correction.attendance_id ON DELETE CASCADE` when the runtime deleted the parent attendance (core.attendance has
+  a FOR ALL policy and no delete guard; the FK action runs as the owner and passes the guard). New migration
+  AttendanceCorrectionEvidenceRestrict1786722115000 makes that key ON DELETE RESTRICT (the pay-evidence principle the owner
+  approved for breaks and receipts). Such a delete now fails (23503, or 23001 on PostgreSQL 18) and the correction stays;
+  a hard user delete that would reach it already falls back to a soft delete on a foreign-key refusal. The organisation
+  CASCADE (tenant offboarding, LC-2) is unchanged. Tests: the runtime's delete of an attendance with a correction is refused
+  and both rows remain; a real FK cascade started by the runtime login passes the guard (probe table, rolled back) while
+  its direct DELETE gets 42501. The workspace copies get the same key change with the level-26 command (#310).
+## CF-23 — notes on the user profile page no longer persist to browser storage (branch fix/cf23-staff-notes-no-browser-storage, 2026-11-21; no SQL, no server change)
+- **Finding (CF-23, LOW):** `packages/rab-front/src/features/users/UserProfile.tsx` (`/users/:id`) kept notes about a
+  person in `localStorage` under `user-notes-<userId>`. Browser storage outlives logout and is shared by every account
+  that signs in on the same browser profile, so a note written by one console user was shown to the next one on a shared
+  device and stayed readable in devtools indefinitely. It was also fake persistence: nothing reached the server.
+- **Control:** notes on that page live in React component memory only, keyed by the profile's user id (a note added on
+  one person's page is never shown on another's), and are lost on navigation or reload. The page says so ("Notes on
+  this page are not saved...") and the button reads "Add note", not "Save note". At app start-up (App.tsx, whatever page
+  opens first) and again when the page mounts, every `user-notes-*` key an older build left in `localStorage` is removed
+  (other keys untouched; `features/users/legacyNotes.ts`); storage errors (private mode,
+  blocked storage) are swallowed because nothing was stored there. No new table, endpoint or SQL.
+- **Assumption (data retention, flagged):** purging the legacy `user-notes-*` keys deletes notes a console user may
+  believe they saved. They existed only on that one browser, never on the server, and keeping them is the leak this
+  finding is about, so they are deleted rather than migrated. Veto if those notes must be kept.
+- **Note:** the server has no `/users/:id` route today (staff and manager notes go through the RLS-scoped
+  `/staff/:id/notes`, `/managers/:id/notes`, `/venue-managers/:id/notes` endpoints used by `UserDetailPanel`), so this
+  page currently renders "User not found" and the notes tab is unreachable in a live console. The fix still applies so
+  the page cannot leak if it is wired up again, and the purge cleans devices used with older builds.
+- **Tests:** `packages/rab-front/src/features/users/UserProfile.spec.tsx`: adding a note shows it while
+  `Storage.prototype.setItem` and `sessionStorage.setItem` are never called and both storages stay empty; notes seeded
+  under `user-notes-*` by an older build are not shown and are removed on mount, an unrelated key survives; a note added
+  on user A's page is not shown after navigating to user B's page. `App.spec.tsx`: rendering `<App>` (the login page) with
+  a seeded `user-notes-x` key removes it and keeps an unrelated key (fails without the start-up purge).
+- **Residual:** notes on this page are not saved at all until a server-side, RLS-scoped notes store backs it (a new
+  table = owner SQL review).
+
+## engine/ stops importing modules/ — identity entities, venue resource scope, entity cache (branches refactor/engine-owns-identity-entities, refactor/engine-modules-scope-and-cache, refactor/engine-modules-venue-summary, 2026-11-21; no migration)
+- **Finding:** CLAUDE.md's "engine/ never imports from modules/" had 24 production violations (ratchet baseline
+  `engine-to-modules`), 20 of them auth, permissions, audit, email, platform-admin and user-deletion services importing
+  identity entities from `modules/identity`. A dependency in that direction lets a domain-module change silently alter
+  platform security code (and a domain module could add an entity relation the auth path then loads).
+- **Control:** the 18 identity/access entities move to `engine/core-modules/identity/entities` (pure file move, re-exported
+  from `modules/identity/entities`); `ManagerVenue` moves to `engine/core-modules/resource-scope/entities`; the by-owner
+  workspace and venue display-cache reads move to `modules/manager-workspace` and `modules/venue` (same cache kinds, keys and
+  projections, through `CoreEntityCacheService.getOrFetch`). The baseline loses the rule entirely, so any new engine ->
+  modules import fails ci-security (`tools/check-import-boundaries.cjs`; owner-dated approvals are the only exception).
+- **Changed read (authorisation input):** `ResourceScopeService.resolveTx`'s venue-manager scope no longer joins the
+  `ManagerProfile` entity; it filters `mv.manager_profile_id IN (SELECT mp.id FROM core.manager_profile mp WHERE mp.user_id
+  = $1)`. Same rows (mp.id is the primary key, so each manager_venue row joined at most one profile), same RLS on both
+  tables, `manager_venue` still schema-qualified by the bound manager, user id still a bound parameter. A venue manager with
+  no assignment still gets `{ kind: 'venue', venueIds: [] }` (sees nothing), never an owner scope.
+- **Tests:** `resource-scope.service.spec.ts` (exact SQL under core routing and a bound workspace schema, parameter binding,
+  empty-assignment fail-closed, non-venue-manager never queries manager_venue); `manager-workspace-display-cache.spec.ts`
+  and `venue-summary-cache.spec.ts` (same cache kind/key, no extra enabled/TTL argument, same projection, null never
+  cached, hit skips the database); `core-entity-cache.integration.spec.ts` follows the moved reads; the live venue scope
+  stays covered by `venue-manager-scoping.integration.spec.ts` (assign -> visible, unassign -> gone, another manager's venue
+  invisible).
+- **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
+  `core.manager_workspace`); the ratchet sees imports, not table names.
+
 ## Release 0.7.0 — the C3 cutover registered; HWS switched on in the deploy change (DRAFT release PR #175; needs the owner's deploy approval)
 
 The copy path itself is threat-modelled in the C3 entry added by **PR #178**. That entry covers:
@@ -9445,7 +10641,7 @@ This entry covers only what release 0.7.0 adds to switch it on.
 
 - **Activation.**
   - The release registers the step: `'0-7'` in the upgrade registry, so `0.7.0_HwsCutover_1786721540100` runs.
-  - The version goes to 0.7.0, with `CREWFLOW_PREVIOUS_VERSIONS` + 0.6.0. The upgrade is strict from 0.6.0: an R254/R256 database is refused with 65 and must take 0.6.0 first.
+  - The version goes to 0.7.0, with `CREWFLOW_PREVIOUS_VERSIONS` + 0.6.0 and the reviewed upgrade-from list `CREWFLOW_UPGRADE_FROM_VERSIONS['0.7.0'] = ['0.6.0']` (every published 0.6.x; #240's rule: a missing entry refuses every start, 64). The upgrade is strict from 0.6.0: an R254/R256 database is refused with 65 and must take 0.6.0 first.
   - `HWS_RUNTIME_ENABLED` stays `"false"` in both production compose files in this release PR (security review M1). It flips to `"true"` only in the deploy change that also bumps the production digest to the published 0.7.0 image. An image older than 0.7.0 never runs with HWS on, because it never ran the cutover and would serve un-copied workspace schemas.
   - `staging/verify-image-compose.cjs` enforces this in the deployed model. It refuses `HWS_RUNTIME_ENABLED=true` unless the resolved rab-api / rab-worker image's baked `CREWFLOW_APP_VERSION` (from `docker image inspect`) is at least 0.7.0. An unknown version is refused (fail closed).
 - **The backup mount (proposed H6 exception; needs independent security review).** rab-api gets exactly one host mount: `${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro`.
@@ -9476,6 +10672,7 @@ This entry covers only what release 0.7.0 adds to switch it on.
     - **stops the release** (security review L1): no later instance command and no workspace pass of the version run;
     - so no later step can be recorded and the version stays incomplete; the next start runs the step again;
     - lets the next release's strict check refuse (65), without --force, unconditionally until the step has completed;
+    - on a PATCH start that resumes its .0 (#240) with migrations pending, a deferral refuses like a failure (66, flagged `deferred`, nothing applied or recorded); under --force the start records ONE forced marker attempt for the step (`failed`, error `DeferredUnderForce: ...`) before the migrations apply, so the later retry on that moved-past schema is recorded forced (#240's trace is kept), and the start then ends with no patch migrations step and no workspace pass (exit 0; /healthz `failed` until the step completes). Tests: `upgrade-runner-deferral.spec.ts`, `cross-upgrade-resume.integration.spec.ts` case 9;
     - and `PUBLISHED_VERSION_STEPS` pins each published version's steps (append-only), with a spec that fails if a registered step disappears, e.g. `UPGRADE_COMMANDS['0-7']` while 0.7.0 is the code or a previous version.
   - **Where the cutover uses it.** The cutover defers only when HWS is off and nothing is pending. HWS off with something pending still refuses.
   - **Host environment.** Upgrade commands now read host facts (HWS flag, marker path) from the start's own environment (`createUpgradeCommandHost({ env })`), not from `process.env` in an in-process run.
@@ -9488,3 +10685,108 @@ This entry covers only what release 0.7.0 adds to switch it on.
   - `verify-image-compose.test.cjs` refuses HWS switched off in one file, and a writable backup mount.
   - `deployment-worker.test.cjs` (H6) allows only the exact read-only mount on rab-api, and none on rab-worker.
   - The B2 ledger, runner and release-floor suites start from a 0.6.0-complete database with a backup marker that passes the real checks. No seam skips the cutover.
+
+## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
+
+- **Asset:** a shift's `required_count` and status, and the offers created against it.
+- **Threat:** a manager of another workspace or organisation resizes a shift by id; a retry or two concurrent sends add
+  places twice; a failed send leaves an inflated headcount; resize used to bypass the replacement or confirmation gates.
+- **Controls (five layers):** route `PermissionGuard(OFFER_SEND)`; service re-checks `offer.send` AND `schedule.create`
+  (`OfferService.increaseHeadcountTx`); workspace transaction with the shift row locked (`pessimistic_write`); the shift must
+  be the caller's own (`created_by`) in the caller's organisation and workspace (404 otherwise, never 403), not archived,
+  not ended (database clock) and in open/offered/partially_filled/fully_filled/confirmed; FORCE RLS on the workspace shift
+  table unchanged. The body carries an absolute `requiredCount` (1..1000, above the current value) and the
+  `expectedRequiredCount` the client last saw: a mismatch is 409, so a retry cannot add twice. A full shift reopens to
+  partially_filled only through `assertTransition`. Resize, audit row (`shift.headcount_increased`) and offers share one
+  transaction: zero successful offers rolls all of it back. Not combinable with replacement mode (400). Staff acceptance and
+  manager confirmation stay mandatory; no seat is claimed by the resize.
+- **Also:** create-with-offers accepts per-recipient windows (validated like sendBulk's, inside the parent shift) and
+  rejects duplicate recipients; a direct manager-created shift may open the venue offer pipeline (ownership unchanged).
+- **Tests:** `scheduling-offer-abuse-cases.integration.spec.ts` (concurrent resize, stale guard, rollback, foreign 404,
+  shrink 400, replacement 400, missing schedule.create 403, direct-shift pipeline owner-only).
+
+- **Review fix (2026-11-24):** per-recipient windows on sendBulk and create-with-offers must sit inside the shift's own
+  window (400 otherwise) and never extend the shift, so scheduled hours and estimated pay cannot grow from an individual
+  time (FLAGGED pay assumption for the owner). The Venue-Manager request path keeps its wider rule. Tests: windows before
+  the start / after the end refused with the shift and assignments unchanged; a second manager of the same workspace gets
+  404 on the resize and on the pipeline.
+
+## iPhone offline punch queue, encrypted at rest, off by construction (branch feat/iphone-offline-queue, 2026-11-21; M4 Lane B iPhone 1/3; no SQL, no server code)
+- **Surface:** the native iPhone Staff app can now hold attendance actions (check-in, clock-in, break start/end,
+  clock-out) on the phone for a later `POST /attendance/me/sync` (DESIGN `docs/plans/m4-offline/DESIGN.md` §3). It
+  touches attendance and therefore pay. Owner HARD RULE: offline stays off everywhere until M5 payroll adjustments
+  exist and the sync route is pen-tested.
+- **Controls:** (1) Off by construction: saving needs the Info.plist build switch `CrewflowOfflineAttendance` (set in no
+  configuration), a device-key signer (none exists until the server's device-key route; the live instance passes
+  `signer: nil`), the server's `offline.enabled: true` plus a well-formed ticket from `/attendance/me/active`, and a
+  ticket received in this boot less than 16 h ago; anything else fails closed (older server, reboot, malformed ticket,
+  ticket fetch > 10 s). (2) No paid time on the phone: the only time evidence is the boot clock (`CLOCK_MONOTONIC`,
+  counts sleep, + `kern.bootsessionuuid`); `ProcessInfo.systemUptime` is not used (stops in sleep, would date a punch
+  earlier); the wall clock is copied only as `deviceWallClockAt` diagnostics. (3) Entries carry exactly the DESIGN §3.2
+  members, never `organisationId` / `workspaceId` / `staffProfileId` / `status` / `clockInAt` / `clockOutAt` / money.
+  (4) Encrypted at rest in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), keyed by user id, so a
+  second user on the phone never reads, sends or overwrites it; never overwritten when unreadable. (5) D5 limits: 30
+  entries / 48 KB per user, 72 h maximum age on the server-anchored clock (too-old entries are never sent).
+  (6) `clientSeq` is persisted before use and never reused. (7) Each entry is signed over its RFC 8785 canonical bytes
+  (minus `sig`), so a queue edited in storage fails `SIGNATURE_INVALID` on the server.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflinePunchQueueTests.swift` (gate shut by default and in the live build;
+  each gate condition; server `enabled: false` / absent fields / malformed ticket close it; 10 s fetch rule; 16 h and
+  reboot refusals; entry members exact and boot-clock elapsed; no forbidden field; `clientSeq` monotonic across a
+  restart; per-user storage; unreadable queue kept; 30-entry and byte limits; 72 h; dependency checks; settle) and
+  `OfflineCanonicalJSONTests.swift` (RFC 8785 numbers, ordering, escaping, signature input excludes `sig`, tampering
+  changes the bytes). Built and run by `ci-iphone` on macOS (no Swift toolchain on the authoring machine).
+- **Residual:** a jailbroken, hooked app can sign false elapsed times within the server's bounds (DESIGN §2 trade-off:
+  schedule clamp D3, untrusted clock-out never applied D4, manager review before payroll). An encrypted backup restored
+  to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
+  registration are not built (server route missing).
+
+## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
+- **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it
+  while offline mode is off). It sends the caller's own saved attendance actions and reads per-item outcomes.
+- **Controls:** body is `{entries}` only, 1-25 entries in `clientSeq` order, one request at a time; no identifier the
+  server derives is sent. An entry is deleted only on an explicit `applied` / `duplicate` / `replayed` for its own
+  idempotency key; an unknown outcome, a result for another key, an undecodable answer or a timeout keeps it pending
+  (fail closed: never assumed received), and a resend is safe because the server answers `replayed` for a seen key.
+  An unanswered entry ends the run, so no later batch can overtake it. The signed-in user must equal the queue's owner
+  before every request. Rejection codes are stored only when they match the receipt CHECK shape (at most 49
+  characters); staff text comes from a client table, never from the server. Size limits apply to appends only.
+  400/413/422 for a batch: one-by-one resend, the offender parked as undeliverable (still blocks sign-out). 429 honours
+  `Retry-After` (capped at 15 min) for every trigger; failures back off 1 s to 5 min. A ticket in the answer renews
+  an open gate only (10 s rule), so the sync route can never switch offline on.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflineSyncEngineTests.swift` with a mocked URLProtocol through the real
+  APIClient: partial success; 25-entry batches in order with no forbidden member; whole-batch 400; 429 for automatic and
+  manual triggers; `Retry-After` cap; no later batch after an unanswered entry; owner mismatch sends nothing;
+  exponential backoff and its 5-minute cap; 404/500/503; timeout then `replayed` with the same keys; a
+  replayed rejection keeps its code; unknown outcome and malformed code; undecodable 200; 72 h entries never sent;
+  ticket renewal only on an open gate; single flight.
+- **Residual:** a server that answers `applied` for an entry it did not apply would make the phone drop it; the server
+  is the authority and keeps the receipt.
+
+## iPhone Staff clock screen saves unanswered clock actions offline, no timer until confirmed, sign-out guard (branch feat/iphone-offline-clock-wiring, 2026-11-21; M4 Lane B iPhone 3/3, stacked on feat/iphone-offline-sync-client; no SQL, no server code)
+- **Surface:** the Staff clock flow (check-in, clock-in, clock-out) can fall back to the offline queue, the Profile
+  screen lists saved actions, and Log out is guarded. Attendance and pay; the gate is shut in every build (HARD RULE).
+- **Controls:** (1) Online first; an action is saved only when the gate is open AND the online request got no HTTP
+  answer (connection / DNS / TLS failure, connection lost, or the client's own timeout); any HTTP answer, a server or
+  proxy 408 included (now `.http(408)`, distinct from the client timeout), is shown as today and never saved. While
+  saved actions wait, a new punch sends them first; only when that gets no HTTP answer is it saved behind them (or
+  refused with the gate shut). On any answer it goes online (server decides; out of order only pays less, D3), so a
+  server fault can never lock staff out of clocking (security review MEDIUM). The sync request is bound to the queue
+  owner where the bearer token is read; a failed Keychain read is never taken for an empty queue (review LOW). (2) `Idempotency-Key` only while the
+  gate is open, shared by the online attempt and the saved copy (D17), so the server applies it at most once; with the
+  gate shut no request changes. (3) Nothing optimistic: no attendance until the server answers; a saved clock-in shows
+  fixed text, never a ticking timer (D10), with the server-anchored time. (4) `RequestOptions.headers` cannot replace
+  transport headers (Authorization, platform, background flag). (5) D18: Log out with unsent actions asks first (Send
+  now / Discard and log out / Cancel); discard is explicit and never sends; an unreadable queue is never discarded
+  ("Log out and keep them"). (7) Every sync request first checks that the signed-in user owns the queue. (6) An `/attendance/me/active` answer
+  without `offline.enabled: true` + ticket (today's server) shuts the gate and forgets the ticket.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/StaffOfflineStoreTests.swift`: gate shut = no header, nothing saved,
+  today's uncertain message; gate open = saved with the same key, never resent online, no live attendance; timeout
+  saved with the transport retry sharing the key; 409 never saved; a successful read sends and then shows the server's
+  attendance; today's `/me/active` shuts the gate; a 408 answer is never saved; held behind saved ones only when the
+  sync gets no answer (gate shut + no network: refused); any sync answer (500, 429, 400, unknown outcome, undecodable
+  200, gate open or shut) lets the punch go online; an unreadable queue survives sign-out; clock-out after a saved clock-in (still offline, and after the
+  clock-in is received); sign-out count and discard; D10 words; transport headers cannot be forged. The existing
+  StaffStoreTests (no offline wiring) keep proving today's behaviour.
+- **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
+  act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
+  offline path (it needs a canned backend that toggles connectivity and the offline flag).

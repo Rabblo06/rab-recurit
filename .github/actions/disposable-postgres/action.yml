@@ -7,7 +7,8 @@ description: >-
   per run and masked before first use. Nothing is printed. CREWFLOW_OWNER_BOOTSTRAP_PASSWORD is the crewflow_owner password
   the owner-login test database build (twenty-mode-check.ts ci-db, through 01-crewflow-owner.sql) gives the one runtime
   login. CREWFLOW_WORKER_BOOTSTRAP_PASSWORD (E5) is the password the legacy M2 harness gives crewflow_worker when it creates
-  that role; only the legacy restricted-migrator build still uses it (until PR #9).
+  that role; only the legacy restricted-migrator build still uses it (until the separated-mode retirement, Phase X
+  X5.1 / LEGACY-NAMES-PLAN PR F; the former placeholder "PR #9" is an unrelated merged PR).
 
 inputs:
   postgres-major:
@@ -20,8 +21,13 @@ runs:
   steps:
     - name: Start disposable PostgreSQL ${{ inputs.postgres-major }}
       shell: bash
+      env:
+        PG_MAJOR: ${{ inputs.postgres-major }}
       run: |
         set -euo pipefail
+        # postgres:<major>-alpine pinned by index digest in .github/ci-images/postgres-<major>/image.yaml (Dependabot renews
+        # it); ref.sh fails for a major that has no pinned image, so a mutable tag is never pulled.
+        pg_image="$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" "postgres-${PG_MAJOR}")"
         su_pass="$(openssl rand -hex 24)"
         cf_pass="$(openssl rand -hex 24)"
         app_pass="$(openssl rand -hex 24)"
@@ -41,7 +47,7 @@ runs:
         docker run -d --name disposable-postgres -p 127.0.0.1:5432:5432 \
           -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
           -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
-          "postgres:${{ inputs.postgres-major }}-alpine" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
+          "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
         # Over TCP, not the socket: the image's temporary init server answers on the socket only, then restarts.
         for i in $(seq 1 90); do
           docker exec disposable-postgres pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null 2>&1 && break

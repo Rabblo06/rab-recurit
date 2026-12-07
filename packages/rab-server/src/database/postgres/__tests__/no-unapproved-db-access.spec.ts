@@ -58,6 +58,14 @@ const BASELINE: Record<string, { hits: number; why: string }> = {
     hits: 1,
     why: 'operator script reads its own DRIFT_DATABASE_URL; connects through the factory (createPgClientForUrl)',
   },
+  'packages/rab-server/src/database/typeorm/scripts/check-index-hygiene.ts': {
+    hits: 1,
+    why: 'CI / operator script reads its own INDEX_HYGIENE_DATABASE_URL; connects through the factory (createPgClientForUrl, read-only session); catalogue SELECTs only',
+  },
+  'packages/rab-server/src/database/typeorm/scripts/index-usage-report.ts': {
+    hits: 1,
+    why: 'operator report reads its own INDEX_REPORT_DATABASE_URL; connects through the factory (createPgClientForUrl, read-only session); SELECTs only',
+  },
   'packages/rab-server/src/database/typeorm/scripts/check-pending-migrations.ts': { hits: 1, why: 'TypeORM DataSource built from core.datasource factory options' },
   'packages/rab-server/src/database/typeorm/scripts/migrate-workspace-schemas.ts': { hits: 1, why: 'TypeORM DataSource built from factory options' },
   'packages/rab-server/src/database/typeorm/scripts/migrate/locked-migration-runner.ts': { hits: 1, why: 'the migration DataSource, built from pgTypeOrmConnectionOptions' },
@@ -85,6 +93,14 @@ const BASELINE: Record<string, { hits: number; why: string }> = {
   'packages/rab-server/src/database/typeorm/scripts/owner-login/owner-bootstrap.ts': {
     hits: 1,
     why: 'bootstrap child: new Client(config) on the factory pgClientConfig, only to fix application_name',
+  },
+  // PR #259: the db-setup capability harness (run-fallback-check.sh; CI job db-setup-capability and the owner's laptop under
+  // the shared lock). It runs only against throwaway PostgreSQL containers it starts itself, as their bootstrap superuser,
+  // plus the per-run admin it creates; it plays the operator's printed SQL and reads the evidence (logs, catalogs,
+  // pg_stat_statements), so it connects with raw clients on purpose, never through the factory.
+  'packages/rab-server/src/database/typeorm/scripts/owner-login/fallback-check/bootstrap-owner-login-fallback-check.ts': {
+    hits: 1,
+    why: 'db-setup capability harness on throwaway clusters: ONE rawClient() constructor (verify-full, loopback) for its superuser / per-run admin / operator-step / evidence connections',
   },
   'packages/rab-server/src/database/typeorm/scripts/generate-workspace-fingerprints.ts': {
     hits: 1,
