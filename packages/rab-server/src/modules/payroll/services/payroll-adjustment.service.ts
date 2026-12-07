@@ -274,7 +274,7 @@ export class PayrollAdjustmentService {
       );
       await this.audit.record(m, ctx, AuditAction.PAYROLL_ADJUSTMENT_APPROVED, {
         entityType: 'payroll_adjustment', entityId: id, targetUserId: row.staff_user_id,
-        metadata: { kind: row.kind, amountPence: Number(row.amount_pence), staffProfileId: row.staff_profile_id, createdBy: row.created_by },
+        metadata: { kind: row.kind, amountPence: assertSafePence(Number(row.amount_pence), 'payroll_adjustment.amount_pence'), staffProfileId: row.staff_profile_id, createdBy: row.created_by },
       });
       return (await this.views(m, ctx, await this.rows(m, ctx, [id])))[0]!;
     });
