@@ -109,12 +109,12 @@ $correction_restrict$`;
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-26 workspace per PostgreSQL major. Measured, never derived
  * (ws-attendance-correction-insert-only.integration.spec.ts `[l26-fp]`; the fingerprints ci run prints `MISMATCH (measured …)`).
- * PLACEHOLDERS until CI measures them (fail closed).
+ * Measured by the fingerprints ci job (owner-login (16|17|18, fingerprints), run 47887655952 on 72498d7cb, "v20 -> structure level 26").
  */
 export const ATTENDANCE_CORRECTION_INSERT_ONLY_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '0000000000000000000000000000000000000000000000000000000000000026',
-  17: '0000000000000000000000000000000000000000000000000000000000000027',
-  18: '0000000000000000000000000000000000000000000000000000000000000028',
+  16: '061884fe0849db1ceebfe703d4e4f9678689b44f36906f94968e1b9ab7e6787d',
+  17: 'a486a999fb1c23e1decf58485aba9abafa4a1b405f3b53670b18ffe179c3add5',
+  18: 'e1a8fd455b68bcfa31f3f6295e350d6e2f40cb0eccc847d88ec40e23823022b7',
 });
 
 export const ATTENDANCE_CORRECTION_INSERT_ONLY_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceAttendanceCorrectionInsertOnly1786722130000';
