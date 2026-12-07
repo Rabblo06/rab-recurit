@@ -218,9 +218,15 @@ function offerSummarySelect(manager: EntityManager): string {
     o.id, o.status, o.sent_at, o.expires_at, o.responded_at, o.decline_reason, o.estimated_pay_pence,
     o.staff_accepted_at, o.manager_confirmed_at, o.manager_rejected_at, o.rejection_reason, o.offer_batch_id,
     s.id AS shift_id, ${assignmentTimeSql().start} AS starts_at, ${assignmentTimeSql().end} AS ends_at,
-    -- A per-person request role (core.shift_staff_role) has its own resolved rate, snapshotted on the assignment; every other
-    -- seat shows the shift's rate as before.
-    CASE WHEN ${STAFF_ROLE_ALIAS}.job_role_id IS NULL OR ${STAFF_ROLE_ALIAS}.job_role_id = s.job_role_id THEN s.pay_rate_pence ELSE sa.pay_rate_snapshot_pence END AS pay_rate_pence,
+    -- A confirmed or completed seat shows the rate it was confirmed at (the frozen snapshot payroll uses), so neither a later
+    -- shift-rate change nor a removed per-person role row changes what the summary says it pays. Before confirmation a
+    -- per-person request role (core.shift_staff_role) shows its own resolved rate, snapshotted on the assignment at send;
+    -- every other seat shows the shift's rate as before.
+    CASE
+      WHEN sa.status IN ('confirmed', 'completed') AND sa.pay_rate_snapshot_pence IS NOT NULL THEN sa.pay_rate_snapshot_pence
+      WHEN ${STAFF_ROLE_ALIAS}.job_role_id IS NULL OR ${STAFF_ROLE_ALIAS}.job_role_id = s.job_role_id THEN s.pay_rate_pence
+      ELSE sa.pay_rate_snapshot_pence
+    END AS pay_rate_pence,
     s.address AS shift_address, s.notes AS shift_notes,
     o.offer_kind, COALESCE(s.default_starts_at, s.starts_at) AS original_starts_at, COALESCE(s.default_ends_at, s.ends_at) AS original_ends_at,
     v.name AS venue_name, v.photo_file_id AS venue_photo_file_id, jr.name AS role_name,

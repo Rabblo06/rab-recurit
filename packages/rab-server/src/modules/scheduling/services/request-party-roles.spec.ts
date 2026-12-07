@@ -19,7 +19,7 @@ import { ShiftAssignment } from '../entities/shift-assignment.entity';
 import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
-import { ROLE_NAME_LOCK_SQL, SchedulingService } from './scheduling.service';
+import { ROLE_CAP_LOCK_SQL, ROLE_NAME_LOCK_SQL, SchedulingService } from './scheduling.service';
 
 jest.mock('../utils/shift-action-window', () => ({ assertShiftActionWindowOpen: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../../staff/services/venue-team-scope', () => ({ assertVenueTeamSelection: jest.fn().mockResolvedValue(undefined) }));
@@ -108,6 +108,12 @@ describe('SchedulingService.createRequestRole (layer 2)', () => {
     // F5: the lock key is derived IN SQL from bound parameters (workspace, raw name), never concatenated in TypeScript.
     expect(manager.query).toHaveBeenCalledWith(ROLE_NAME_LOCK_SQL, [ctx.workspaceId, 'Host']);
     expect(ROLE_NAME_LOCK_SQL).toBe("SELECT pg_advisory_xact_lock(hashtextextended('request-role:' || $1 || ':' || lower(btrim($2)), 0))");
+    // The per-workspace cap lock comes first: before the name lock and before the cap count.
+    expect(ROLE_CAP_LOCK_SQL).toBe("SELECT pg_advisory_xact_lock(hashtextextended('request-role-cap:' || $1, 0))");
+    const capLock = manager.query.mock.calls.findIndex(([sql]: [string]) => sql === ROLE_CAP_LOCK_SQL);
+    const nameLock = manager.query.mock.calls.findIndex(([sql]: [string]) => sql === ROLE_NAME_LOCK_SQL);
+    expect(manager.query.mock.calls[capLock][1]).toEqual([ctx.workspaceId]);
+    expect(manager.query.mock.invocationCallOrder[capLock]).toBeLessThan(manager.query.mock.invocationCallOrder[nameLock]);
     // The advisory lock is taken BEFORE the duplicate read.
     const lockOrder = manager.query.mock.calls.findIndex(([sql]: [string]) => sql.includes('pg_advisory_xact_lock'));
     expect(lockOrder).toBeGreaterThanOrEqual(0);
@@ -318,6 +324,8 @@ describe('SchedulingService.createJobRole: same name lock as the Venue Manager p
     expect(manager.query).toHaveBeenCalledWith(ROLE_NAME_LOCK_SQL, [ctx.workspaceId, 'Host']);
     const lock = manager.query.mock.calls.findIndex(([sql]: [string]) => sql === ROLE_NAME_LOCK_SQL);
     expect(manager.query.mock.invocationCallOrder[lock]).toBeLessThan(manager.save.mock.invocationCallOrder[0]);
+    // The console never takes the Venue Manager cap lock (one lock order only: cap → name, never name → cap).
+    expect(manager.query).not.toHaveBeenCalledWith(ROLE_CAP_LOCK_SQL, expect.anything());
   });
 });
 

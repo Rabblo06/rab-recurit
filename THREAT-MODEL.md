@@ -10755,14 +10755,18 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
   - *Duplicate roles under concurrency*: a transaction advisory lock whose key is derived in SQL from bound parameters
     (`hashtextextended('request-role:' || workspace || ':' || lower(btrim(name)), 0)`) before a case-insensitive duplicate
     read (409); the console's `createJobRole` takes the same lock, so a console create and a Venue Manager create of one
-    name are serialised (concurrent integration test: exactly one row, the other 409); the existing unique key turns any
-    other race into 409 (23505). No new unique index (that would be new SQL). The console path itself still allows a
-    case variant of an existing name, as before.
+    name are serialised (deterministic integration test: while a transaction holding the lock has inserted "Hostess", the
+    Venue Manager's "hostess" is observed WAITING on that advisory lock, then answers 409 with one row; plus a concurrent
+    console-vs-VM HTTP race); the existing unique key turns any other race into 409 (23505). No new unique index (that
+    would be new SQL). Known limitation (follow-up): the console path itself still accepts a case / edge-space variant of
+    an existing name, as before.
   - *A Venue Manager floods the role catalogue*: at most 50 OUTSTANDING unpriced roles created by this path per workspace
     (not archived, default 0, no venue role rate, identified by their insert-only `job_role.created` audit row with
-    `source: venue_manager_request`); the 51st is 409 `REQUEST_ROLE_LIMIT` until a manager prices or archives one. Not
-    exact under concurrency of different names (a bound, not an invariant). The response no longer carries `createdBy`
-    (the owner's user id is internal).
+    `source: venue_manager_request`); the 51st is 409 `REQUEST_ROLE_LIMIT` until a manager prices or archives one. Exact
+    under a burst: the Venue Manager path first takes a per-workspace transaction advisory lock
+    (`hashtextextended('request-role-cap:' || workspace, 0)`) before the name lock and the count (integration test: 10
+    concurrent different names at 45 → exactly five 201, five 409). Only this path takes it, so the lock order is always
+    cap → name. The response no longer carries `createdBy` (the owner's user id is internal).
   - *A per-person role sent where it is not priced or reviewed*: `staffAssignments[].jobRoleId` exists only on
     `RequestStaffAssignmentDto`, used only by `SubmitShiftRequestDto`; `POST /shifts/:shiftId/offers/bulk` and
     `POST /shifts/with-offers` keep `RequestedStaffTimeDto`, so the field is a 400 there (`forbidNonWhitelisted`), and
@@ -10792,11 +10796,13 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
 - **FLAGGED assumption (payroll):** owner decision 39 ("never a £0 rate") is applied to the NEW per-person path only: a
   person whose own role resolves to no rate (> 0) is refused at send and at confirmation with 409 `REQUEST_ROLE_UNPRICED`
   (a role a Venue Manager just created has a 0 default until a manager prices it). Shift-role seats are unchanged.
-- **FLAGGED assumption (payroll), AWAITING OWNER DECISION (lead decision log #98):** a per-person role is priced venue-role
-  rate → role default, IGNORING the shift's own rate (`shift.pay_rate_pence`, which may be a manager's explicit override
-  for this shift). So a Venue Manager choosing a different role for one person can raise or lower that person's pay
-  relative to the shift's rate; the approving manager sees the role and the resolved rate before approval (above) and the
-  audit rows record it. Not decided here: whether a shift-level override should also cap or replace per-person rates.
+- **OWNER DECISION 98 (2026-12-07), option (a):** a per-person role is priced venue-role rate → role default, ignoring the
+  shift's own rate (`shift.pay_rate_pence`), and that rate is SHOWN to the approving manager before approval
+  (`GET /shifts/:id/requested-staff`, above) and AUDITED (`effectiveJobRoleId` + `payRateSnapshotPence` on `offer.sent` /
+  `offer.confirmed`). A Venue Manager choosing a different role for one person can therefore raise or lower that person's
+  pay relative to the shift's rate, visibly and on the record.
+- **FLAGGED (payroll), still open, for the owner:** decision 98 does not say whether a manager's explicit shift-level rate
+  override should also cap or replace per-person rates. Until decided, a per-person role ignores the override (as above).
 - **FLAGGED (data retention), for the owner:** `core.shift_party.party_name` is free text (1-200 characters) that a Venue
   Manager may fill with personal data (e.g. "Smith wedding", a guest's name). The table is insert-only to the runtime and
   the owner login, so there is no edit or delete path except organisation / workspace offboarding (cascade). A retention or
@@ -10828,8 +10834,9 @@ audit row names the Venue Manager as the actor. Alternative: a separate `request
 keeps DELETE (the approving manager removing a pending recipient deletes that person's role with it). What it means:
 BEFORE confirmation, deleting a row changes the price the confirmation snapshots (the person falls back to the shift's role
 and rate); AFTER confirmation, deleting a row only flips the role LABEL shown for the assignment back to the shift's role —
-pay is safe because `pay_rate_snapshot_pence` is snapshotted and never recalculated (integration test: an admin delete after
-`managerConfirm` leaves the snapshot and `earned_pence` unchanged). The application deletes only while the request is
+pay is safe because `pay_rate_snapshot_pence` is snapshotted and never recalculated, and offer summaries of a confirmed or
+completed seat show that snapshot rather than re-deriving a rate (integration test: an admin delete after `managerConfirm`
+leaves the snapshot, `earned_pence` and the batch summary's rate unchanged). The application deletes only while the request is
 `PENDING_MANAGER_APPROVAL` (`removeRequestedStaffTx`: 409 otherwise, row kept, integration test). Stricter control not
 used: a trigger refusing DELETE once the shift leaves pending approval (new SQL). Veto: say so and it lands with the owner's
 SQL review.

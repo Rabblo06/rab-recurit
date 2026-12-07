@@ -14,7 +14,7 @@ import { AuthContext } from '../../engine/core-modules/tenant/auth-context.inter
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { BulkOfferResult, OfferService } from '../../modules/offer/services/offer.service';
-import { SchedulingService } from '../../modules/scheduling/services/scheduling.service';
+import { ROLE_NAME_LOCK_SQL, SchedulingService } from '../../modules/scheduling/services/scheduling.service';
 import { VenueService } from '../../modules/venue/services/venue.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
@@ -330,6 +330,57 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     expect(await rolesNamed(name)).toHaveLength(1);
   });
 
+  it('F5, deterministic: a Venue Manager create of "host" WAITS on a console-side transaction holding the name lock for "Host", then is a 409', async () => {
+    const name = `Hostess ${SFX}`;
+    const variant = ` ${name.toLowerCase()} `;
+    const holder = admin.createQueryRunner();
+    await holder.connect();
+    let settled = false;
+    let pending: Promise<request.Response> | undefined;
+    try {
+      await holder.startTransaction();
+      // Exactly what the console's createJobRole takes, then its insert — still uncommitted.
+      await holder.query(ROLE_NAME_LOCK_SQL, [a.workspaceId, name]);
+      await holder.query(`INSERT INTO ${await jobRoleTable()} (organisation_id, workspace_id, name, default_rate_pence, created_by) VALUES ($1, $2, $3, 1500, $4)`, [
+        a.organisationId,
+        a.workspaceId,
+        name,
+        a.userId,
+      ]);
+      pending = createRole({ venueId, name: variant }).then((r) => {
+        settled = true;
+        return r;
+      });
+      // The Venue Manager's transaction is BLOCKED on the shared name lock (a waiting advisory lock), not answered.
+      let waiting = 0;
+      for (let i = 0; i < 100 && waiting === 0; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        waiting = Number(
+          (
+            (await admin.query(
+              `SELECT count(*)::int AS n FROM pg_locks
+                WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+                  AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('request-role:' || $1 || ':' || lower(btrim($2)), 0)`,
+              [a.workspaceId, variant],
+            )) as Array<{ n: number }>
+          )[0]!.n,
+        );
+      }
+      expect(waiting).toBeGreaterThan(0);
+      expect(settled).toBe(false);
+      await holder.commitTransaction();
+    } catch (e) {
+      if (holder.isTransactionActive) await holder.rollbackTransaction();
+      throw e;
+    } finally {
+      await holder.release();
+    }
+    const res = await pending!;
+    // Without the shared lock the case-insensitive read would have run before the commit and created "hostess …" (201).
+    expect(res.status).toBe(409);
+    expect(await rolesNamed(name)).toHaveLength(1);
+  });
+
   it('404 for a venue the Venue Manager is not assigned to, another organisation\'s venue or an unknown id; nothing is written', async () => {
     const name = `Porter ${SFX}`;
     for (const id of [unassignedVenueId, otherOrgVenueId, randomUUID()]) await createRole({ venueId: id, name }).expect(404);
@@ -459,6 +510,9 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     expect(await roleRow()).toEqual([]);
     expect(await seatOf(shiftId, staff.profileId!)).toEqual({ status: 'confirmed', pay_rate_snapshot_pence: '2600' });
     expect(await admin.query(`SELECT earned_pence FROM ${attendanceTable} WHERE shift_assignment_id = $1`, [seat.id])).toEqual([{ earned_pence: '13000' }]);
+    // The offer summary of a confirmed seat shows the frozen snapshot, not the shift's 1500 the role-less seat would fall back to.
+    const summary = await offers.getBatch(ctxA, approved.batchId);
+    expect(summary.recipients.find((r) => r.id === offerId)?.payRatePence).toBe(2600);
   });
 
   it('a per-person role from a sibling workspace of the same organisation is a 404 and writes nothing', async () => {
@@ -564,7 +618,7 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
   });
 
   // Last in this block: it fills the workspace's cap of outstanding unpriced Venue-Manager roles.
-  it('F6: the 51st outstanding unpriced Venue-Manager role is a 409; pricing one frees a slot', async () => {
+  it('F6: the cap of 50 outstanding unpriced Venue-Manager roles is exact under a burst of different names; pricing one frees a slot', async () => {
     const outstanding = async () =>
       Number(
         (
@@ -579,17 +633,21 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
         )[0]!.n,
       );
     const start = await outstanding();
-    expect(start).toBeLessThan(50);
-    let last = '';
-    for (let i = start; i < 50; i++) {
-      last = (await scheduling.createRequestRole(ctxOf(vm), { venueId, name: `Cap ${SFX} ${i}` })).id;
-    }
+    expect(start).toBeLessThan(45);
+    for (let i = start; i < 45; i++) await scheduling.createRequestRole(ctxOf(vm), { venueId, name: `Cap ${SFX} ${i}` });
+    expect(await outstanding()).toBe(45);
+    // A burst of 10 DIFFERENT names at 45: the per-workspace cap lock makes the cap exact — five created, five refused.
+    const burst = await Promise.all(Array.from({ length: 10 }, (_, i) => createRole({ venueId, name: `Burst ${SFX} ${i}` })));
+    expect(burst.filter((r) => r.status === 201)).toHaveLength(5);
+    const refused = burst.filter((r) => r.status === 409);
+    expect(refused).toHaveLength(5);
+    for (const r of refused) expect(r.body).toMatchObject({ code: 'REQUEST_ROLE_LIMIT' });
     expect(await outstanding()).toBe(50);
-    const refused = await createRole({ venueId, name: `Cap ${SFX} overflow` }).expect(409);
-    expect(refused.body).toMatchObject({ code: 'REQUEST_ROLE_LIMIT' });
+    await createRole({ venueId, name: `Cap ${SFX} overflow` }).expect(409);
     expect(await rolesNamed(`Cap ${SFX} overflow`)).toEqual([]);
     // A manager pricing one of them frees a slot.
-    await venues.createRoleRate(ctxA, venueId, { jobRoleId: last, payRatePence: 1800, effectiveFrom: day(-1) });
+    const created = burst.find((r) => r.status === 201)!.body as { id: string };
+    await venues.createRoleRate(ctxA, venueId, { jobRoleId: created.id, payRatePence: 1800, effectiveFrom: day(-1) });
     await createRole({ venueId, name: `Cap ${SFX} overflow` }).expect(201);
   });
 });

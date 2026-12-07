@@ -129,6 +129,13 @@ async function lockRoleNameTx(manager: EntityManager, workspaceId: string, name:
 /** Exported for the unit spec only (the exact statement the review asked for). */
 export const ROLE_NAME_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('request-role:' || $1 || ':' || lower(btrim($2)), 0))";
 
+/**
+ * Serialises the Venue Manager create path per WORKSPACE (any name) so the outstanding-unpriced-role cap is exact under a
+ * burst of different names (re-review of #364): taken before the name lock and the count, by createRequestRole only (the
+ * console path never takes it, so lock order cannot cycle). Transaction-scoped.
+ */
+export const ROLE_CAP_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('request-role-cap:' || $1, 0))";
+
 @Injectable()
 export class SchedulingService {
   @Inject(MemberAccessPolicyService)
@@ -271,7 +278,7 @@ export class SchedulingService {
    * transaction advisory lock on (workspace, lower(btrim(name))) — the console's createJobRole takes the same lock, so a
    * concurrent console create of the name is serialised against this check; the existing unique key still turns any other
    * race into 409. At most REQUEST_ROLE_UNPRICED_CAP outstanding unpriced roles from this path per workspace (409
-   * REQUEST_ROLE_LIMIT). The role's default rate is 0 and no rate field is accepted (400): managers keep rate
+   * REQUEST_ROLE_LIMIT), exact under concurrency (a per-workspace advisory lock taken first). The role's default rate is 0 and no rate field is accepted (400): managers keep rate
    * administration. Audited as job_role.created. The response omits created_by (the workspace owner's user id).
    */
   async createRequestRole(ctx: AuthContext, dto: CreateRequestRoleDto): Promise<Omit<JobRole, 'createdBy'>> {
@@ -296,6 +303,8 @@ export class SchedulingService {
           [ctx.workspaceId, ctx.organisationId],
         );
         if (!workspace?.owner_user_id) throw new NotFoundException('Venue not found.');
+        // One Venue Manager create at a time per workspace, so the cap count below cannot be raced by different names.
+        await manager.query(ROLE_CAP_LOCK_SQL, [ctx.workspaceId]);
         // Serialise case-insensitive creates of one name in one workspace — the console's createJobRole takes the same lock.
         await lockRoleNameTx(manager, ctx.workspaceId!, name);
         const duplicate = await manager
@@ -306,8 +315,8 @@ export class SchedulingService {
         if (duplicate) throw new ConflictException('A role with this name already exists.');
         // F6: cap OUTSTANDING unpriced roles this path created (not archived, default 0, no venue role rate). "Created by this
         // path" is read from the role's own job_role.created audit row (core.audit_log is insert-only, so it cannot be
-        // rewritten to dodge the cap). Counted under the same workspace RLS; not race-proof to the exact unit (two
-        // concurrent creates of DIFFERENT names may both pass at 50), which is acceptable for a flooding bound.
+        // rewritten to dodge the cap). Counted under the same workspace RLS, after the per-workspace cap lock above, so a burst
+        // of different names cannot overshoot it.
         const unpriced = await manager
           .createQueryBuilder(JobRole, 'role')
           .where('role.organisationId = :org AND role.workspaceId = :workspace', { org: ctx.organisationId, workspace: ctx.workspaceId })
