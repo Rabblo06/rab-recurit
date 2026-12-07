@@ -111,6 +111,33 @@ export interface AssistantStaffingSnapshot {
   unfilled: AssistantStaffingShift[];
 }
 
+/** What a Venue Manager may see of a job role (GET /job-roles, venue scope): no rate, no internal user ids. */
+export type VenueManagerJobRoleView = Pick<JobRole, 'id' | 'name' | 'workspaceId' | 'archivedAt'>;
+function toVenueManagerJobRoleView(role: JobRole): VenueManagerJobRoleView {
+  return { id: role.id, name: role.name, workspaceId: role.workspaceId, archivedAt: role.archivedAt ?? null };
+}
+
+/** POST /shifts/request response: the request's identity and envelope only — no pay_rate / charge_rate, no user ids. */
+export type ShiftRequestReceipt = Pick<
+  Shift,
+  'id' | 'venueId' | 'jobRoleId' | 'status' | 'startsAt' | 'endsAt' | 'defaultStartsAt' | 'defaultEndsAt' | 'breakMinutes' | 'requiredCount' | 'createdAt'
+>;
+function toShiftRequestReceipt(shift: Shift): ShiftRequestReceipt {
+  return {
+    id: shift.id,
+    venueId: shift.venueId,
+    jobRoleId: shift.jobRoleId,
+    status: shift.status,
+    startsAt: shift.startsAt,
+    endsAt: shift.endsAt,
+    defaultStartsAt: shift.defaultStartsAt ?? null,
+    defaultEndsAt: shift.defaultEndsAt ?? null,
+    breakMinutes: shift.breakMinutes,
+    requiredCount: shift.requiredCount,
+    createdAt: shift.createdAt,
+  };
+}
+
 @Injectable()
 export class SchedulingService {
   @Inject(MemberAccessPolicyService)
@@ -212,8 +239,9 @@ export class SchedulingService {
    * `Shift`. Rather than leave them unable to see role names on shifts they
    * can otherwise view (a real regression — the web console resolves job
    * role names via a separate `GET /job-roles` call), Venue Managers see
-   * every org job role — role names/default rates are org reference data,
-   * not privacy-sensitive the way Staff/Shift/Offer/Venue are.
+   * every org job role's NAME — names are org reference data. Default rates
+   * are pay data and are not returned to them (listJobRoles projects the
+   * venue branch to id / name / workspaceId / archivedAt).
    */
   private async assertJobRoleOwned(manager: EntityManager, ctx: AuthContext, jobRole: JobRole): Promise<void> {
     if (isJobRoleInScope(await this.resourceScope.resolveTx(manager, ctx), ctx, jobRole)) return;
@@ -225,12 +253,15 @@ export class SchedulingService {
    * shifts through it), so archived roles are still returned — each carries `archivedAt` and pickers hide them. The
    * write side enforces it: a shift or staff profile can never be created with an archived role (409 JOB_ROLE_ARCHIVED).
    */
-  listJobRoles(ctx: AuthContext): Promise<JobRole[]> {
+  listJobRoles(ctx: AuthContext): Promise<Array<JobRole | VenueManagerJobRoleView>> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertFlagTx(manager, ctx, PermissionFlag.SCHEDULE_VIEW, 'Permission required.');
       const scope = await this.resourceScope.resolveTx(manager, ctx);
       if (scope.kind === 'venue') {
-        return manager.find(JobRole, { order: { name: 'ASC' } });
+        // A Venue Manager needs role NAMES (pickers, historical shifts), never pay or who administers the catalogue: the
+        // default rate is pay data and created_by / archived_by are internal user ids. Projected to an explicit allowlist.
+        const roles = await manager.find(JobRole, { order: { name: 'ASC' } });
+        return roles.map(toVenueManagerJobRoleView);
       }
       // The caller's own job roles — or, for a custom workspace-member only, their workspace owner's.
       const roles = await manager.find(JobRole, { where: { createdBy: scope.ownerUserId }, order: { name: 'ASC' } });
@@ -1020,7 +1051,7 @@ export class SchedulingService {
     throw new ConflictException(`${label} ${names.length === 1 ? 'is' : 'are'} no longer available for this time — they may already be confirmed on another shift.`);
   }
 
-  async submitRequest(ctx: AuthContext, dto: SubmitShiftRequestDto): Promise<Shift> {
+  async submitRequest(ctx: AuthContext, dto: SubmitShiftRequestDto): Promise<ShiftRequestReceipt> {
     if (!await this.permissions.userHasPermission(ctx, PermissionFlag.STAFFING_REQUEST_CREATE)) throw new ForbiddenException('You cannot submit shift requests.');
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       const venue = await this.venueService.assertVenueAccessibleTx(manager, ctx, dto.venueId);
@@ -1128,7 +1159,9 @@ export class SchedulingService {
         organisationId: ctx.organisationId!, eventKey: `shift_request.created:${saved.id}`, eventType: RealtimeEventType.SHIFT_REQUEST_CREATED, entityType: 'shift', entityId: saved.id,
       }, async (m) => [...(await shiftAudience(m, saved.id)), ...(await approverAudience(m, ctx.organisationId!))]);
 
-      return saved;
+      // The submitter is a Venue Manager: the response never carries the resolved pay / charge rate (pay data) or
+      // internal user ids — an explicit allowlist, not the saved entity.
+      return toShiftRequestReceipt(saved);
     });
   }
 

@@ -10726,3 +10726,26 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## Venue Manager reads carry no pay data: GET /job-roles and POST /shifts/request projected (branch fix/vm-job-roles-pay-projection, 2026-12-07; #364 re-review finding 4, already on main; no SQL)
+
+- **Finding (MEDIUM):** a Venue Manager → `GET /rest/v1/job-roles` → received every job role's `defaultRatePence` plus the
+  `createdBy` / `archivedBy` user ids (the venue-scope branch of `SchedulingService.listJobRoles` returned whole
+  entities); the same Venue Manager → `POST /rest/v1/shifts/request` → received the saved `Shift`, including the resolved
+  `payRatePence` and `chargeRatePence` (pay and margin data the Venue Manager role is otherwise never shown) and internal
+  user ids. Root cause: entities returned directly instead of an explicit projection. Neither client reads those fields
+  (the Venue Manager app uses role `id` / `name` and the request's `id`).
+- **Fix (layer 2, the service, so every caller gets it):** the venue branch of `listJobRoles` maps to
+  `VenueManagerJobRoleView` = `{ id, name, workspaceId, archivedAt }`; `submitRequest` returns `ShiftRequestReceipt` =
+  `{ id, venueId, jobRoleId, status, startsAt, endsAt, defaultStartsAt, defaultEndsAt, breakMinutes, requiredCount,
+  createdAt }`. Both are allowlists, so a column added to `job_role` or `shift` later is not returned by default. Manager
+  and delegated-member reads of `/job-roles` are unchanged (the delegated member's existing `payRate` field gate stays).
+  The rate is still resolved and stored on the shift for the approver.
+- **Regression test:** `venue-manager-scoping.integration.spec.ts` "a Venue Manager never receives pay data or internal
+  user ids…": as the Venue Manager, every `/job-roles` row has exactly `id`, `name`, `workspaceId` and `archivedAt` (no
+  `defaultRatePence`, `createdBy` or `archivedBy`); the request response has no `payRatePence`, `chargeRatePence`,
+  `createdBy`, `requestedBy`, `organisationId` or `qrVersion`; positive controls: the owner still sees `defaultRatePence`
+  and the stored shift rate is 1200.
+- **Known limitation (follow-up, unchanged here):** role names that differ only by case or edge spaces can still be created
+  through the console path (#364 known limitation 3).
+
