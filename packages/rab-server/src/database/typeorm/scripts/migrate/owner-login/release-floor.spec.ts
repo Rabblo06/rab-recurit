@@ -48,14 +48,15 @@ describe('the frozen release manifests', () => {
     expect(R254.some((n) => n.endsWith('1786721330000'))).toBe(false); // the gated migration never shipped
   });
 
-  it("every release is inside this code's migrations directory; R254 / R256 are ordered prefixes of it; the newest release equals it as a set", () => {
+  it("every release is inside this code's migrations directory; R254 / R256 are ordered prefixes of it", () => {
     // Up to R256 a release's order is also TypeORM's run order. From R267 (lead decision 100) a manifest is release-history
     // order (the previous release, then the release's new names): 0.7.0 adds migrations OLDER than some of main's, so R267
     // is not a run-order prefix of this chain. attributeLedger reads manifests as sets only, so that order never matters.
     for (const m of RELEASE_MANIFESTS.filter((r) => r.count <= 256)) expect(CODE.slice(0, m.count)).toEqual([...m.names]);
     for (const m of RELEASE_MANIFESTS) expect(m.names.filter((n) => !CODE.includes(n))).toEqual([]);
-    const newest = RELEASE_MANIFESTS[RELEASE_MANIFESTS.length - 1]!;
-    expect([...newest.names].sort()).toEqual([...CODE].sort());
+    // A migration added after the newest release keeps this green; it needs a manifest only when it is published in a
+    // release (the 0.7.0 describe below pins main-head and 0.7.0 themselves).
+    expect(RELEASE_MANIFESTS[RELEASE_MANIFESTS.length - 1]!.names.length).toBeLessThanOrEqual(CODE.length);
   });
 
   it('every manifest at or after the oldest supported release is supported (a newer manifest added without its entry would refuse its databases)', () => {
@@ -184,13 +185,23 @@ describe('assertSupportedUpgradeStart: the decision table', () => {
 describe('release 0.7.0: a main-head database upgrades on production (lead decision 100; REQUIRED, ci-server unit suite)', () => {
   // "main-head" = this code's chain minus the migrations the 0.7.0 chain adds (an explicit list in release-floor.ts).
   const NEW = RELEASE_0_7_0_NEW_MIGRATIONS;
-  const MAIN_HEAD = CODE.filter((n) => !NEW.includes(n));
-  const MAIN = RELEASE_MANIFESTS[RELEASE_MANIFESTS.length - 2]!;
-  const RELEASE = RELEASE_MANIFESTS[RELEASE_MANIFESTS.length - 1]!;
+  const ts = (n: string) => Number(n.slice(-13));
+  // The 0.7.0 manifest is the one ending in the 0.7.0-new list; the main manifest is the one before it (found, not
+  // positional, so a later release's manifest appended after them changes nothing here).
+  const releaseAt = RELEASE_MANIFESTS.findIndex((m) => m.names.length > NEW.length && m.names.slice(-NEW.length).join('|') === NEW.join('|'));
+  const RELEASE = RELEASE_MANIFESTS[releaseAt]!;
+  const MAIN = RELEASE_MANIFESTS[releaseAt - 1]!;
+  const RELEASE_LAST = Math.max(...RELEASE.names.map(ts));
+  // main-head = this chain minus the 0.7.0-new migrations, up to 0.7.0's newest timestamp. A migration main gains below
+  // that (e.g. a queued PR that sorts inside the 0.7.0 range) is part of main-head and must be in the main manifest; one
+  // added later, above it, is a later release's business.
+  const MAIN_HEAD = CODE.filter((n) => !NEW.includes(n) && ts(n) <= RELEASE_LAST);
+  const toApply = CODE.filter((n) => !MAIN.names.includes(n)).length;
   const runOrder = (names: readonly string[]) => [...names].sort((a, b) => Number(a.slice(-13)) - Number(b.slice(-13)));
   const checked = ['production', 'staging'] as const;
 
   it('MERGE CONDITION: the main manifest equals main-head as a set (regenerate R267 / R275 from current main before merge)', () => {
+    expect(releaseAt).toBeGreaterThan(0);
     // Fails when main gains a migration (merged into this chain) that the main manifest does not hold, or when an
     // out-of-order migration is added to the 0.7.0 chain without being listed in RELEASE_0_7_0_NEW_MIGRATIONS.
     expect({ missingFromMainManifest: MAIN_HEAD.filter((n) => !MAIN.names.includes(n)), notInMainHead: MAIN.names.filter((n) => !MAIN_HEAD.includes(n)) }).toEqual({
@@ -212,7 +223,7 @@ describe('release 0.7.0: a main-head database upgrades on production (lead decis
     for (const applied of [MAIN_HEAD, [...MAIN_HEAD].reverse()]) {
       const d = assertSupportedUpgradeStart({ target: target as never, state: 'CHAIN-PARTIAL', fresh: false, applied, code: CODE });
       expect(d).toMatchObject({ allowed: true, release: MAIN.id });
-      expect(d.reason).toContain(`contains ${MAIN.id}; ${NEW.length} migration(s) to apply`);
+      expect(d.reason).toContain(`contains ${MAIN.id}; ${toApply} migration(s) to apply`);
     }
   });
 

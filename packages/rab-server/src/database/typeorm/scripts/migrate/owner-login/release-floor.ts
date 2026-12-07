@@ -11,7 +11,7 @@
  * runtime release identity; the migration list is the only intrinsic one). RELEASE_MANIFESTS is frozen: each entry records
  * the exact ordered class names, their count, the last name and the sha256 of the names joined by '\n'. The spec
  * (release-floor.spec.ts) proves each recorded set against its hash, that each is a prefix of the next, and that the newest
- * equals this code's migrations directory (as a set: see R267 / R275 for why the order can differ).
+ * is inside this code's migrations directory (R254 / R256 as ordered prefixes; see R267 / R275 for why later ones are not).
  *
  *   R254  rab/v0.4.0 (e1b1132a), cd7c7e32 (published adolphus:cd7c7e32…), 4c38aa1a: 254 migrations, last
  *         WorkspaceGrantParityGuards1786721430000. One set, three commits: a ledger cannot tell them apart and need not.
@@ -23,7 +23,8 @@
  *
  * MERGE CONDITION (tracked by the lead): R267 and R275 MUST be regenerated from CURRENT main immediately before the 0.7.0
  * chain merges (their ids, counts, last names and sha256 change with them). release-floor.spec.ts fails until they are:
- * "main-head" (this code's chain minus RELEASE_0_7_0_NEW_MIGRATIONS) must equal the main manifest as a set.
+ * "main-head" (this code's chain minus RELEASE_0_7_0_NEW_MIGRATIONS, up to R275's newest timestamp) must equal the main
+ * manifest as a set.
  *
  * Why 0.7.0 needs a manifest for main: the 0.7.0 chain adds core migrations OLDER than migrations already on main
  * (1786721595000, 1786721598000, 1786721600000, 1786722100000 sort before main's 1786722110000 / 1786722115000). TypeORM
