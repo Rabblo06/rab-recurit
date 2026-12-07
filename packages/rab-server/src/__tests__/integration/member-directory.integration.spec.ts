@@ -229,25 +229,6 @@ describeIfDb('member directory (integration)', () => {
     }
   });
 
-  it('ABUSE: as the runtime role with a Venue Manager or a custom member (no role.view) bound, a direct core.workspace_member_directory call raises 42501', async () => {
-    for (const userId of [vm.userId, withStaffView, withoutStaffView]) {
-      const [membership] = (await owner.query(`SELECT status FROM core.workspace_membership WHERE user_id = $1 AND workspace_id = $2`, [userId, a.workspaceId])) as Array<{ status: string }>;
-      // An ACTIVE member of the bound workspace: the refusal below is the role.view check, not the membership check.
-      expect(membership?.status).toBe('active');
-      const error = await runtime.transaction(async (m) => {
-        await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`, [userId, a.organisationId, a.workspaceId]);
-        return m.query(`SELECT core.workspace_member_directory('', 1, 25) AS r`).then(() => null, (e: { code?: string; message?: string }) => e);
-      });
-      expect({ userId, code: error?.code, message: error?.message }).toEqual({ userId, code: '42501', message: 'role.view required' });
-    }
-    // The workspace owner (system manager role, role.view) bound the same way is served.
-    const served = await runtime.transaction(async (m) => {
-      await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`, [a.userId, a.organisationId, a.workspaceId]);
-      return (await m.query(`SELECT core.workspace_member_directory('', 1, 100) AS r`)) as Array<{ r: { data: Array<{ userId: string }> } }>;
-    });
-    expect(served[0]!.r.data.map((row) => row.userId)).toEqual(expect.arrayContaining([a.userId, vm.userId]));
-  });
-
   it('the admin directory audits result ids and a keyed hash of the term (HMAC-SHA256, HKDF key from APP_SECRET), never the term', async () => {
     const adminToken = await factory.login(admin, { applicationTarget: 'manager_web' });
 

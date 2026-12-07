@@ -10758,13 +10758,13 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   `PermissionGuard(ROLE_VIEW)` like every other Members route; `MembersService.directory` re-checks role.view first (403
   before any read: jobs and other services never pass the guard), then requires a bound workspace and an ACTIVE membership
   row; the SECURITY DEFINER function re-checks the active membership from `core.current_uid/current_org/current_workspace`
-  (never a parameter) AND role.view held through a role of this organisation that is organisation-wide or bound to this
-  workspace (the join shape of `core.member_holds_workspace_permission`), raising 42501 otherwise, so a direct call as the
-  runtime role is refused in the database too; the service projects only userId, firstName, lastName, email. A Venue
-  Manager and a custom workspace member (with or without staff.view) hold no role.view: 403 at the route and service,
-  42501 at the function. **Flagged:** the function counts role grants only, so a user holding role.view through a per-user
-  `grant` override alone passes the service but is refused by the function (stricter, fail closed; no such override is
-  issued today).
+  (never a parameter) and the service projects only userId, firstName, lastName, email. A Venue Manager and a custom
+  workspace member (with or without staff.view) hold no role.view: 403 at the route and the service. **Open (owner
+  decision):** role.view is not re-checked inside the definer. Doing so means a rab_secure_owner definer reading
+  `core.role_permission` and `core.permission`, two crewflow-owned tables that are not in the frozen R4 list
+  (`secure-owner-invariants.ts`, "may only shrink by an owner-reviewed change"); the migration self-check refuses it
+  (`r4-table-added`). A direct call as the runtime role by an active member without role.view therefore still returns the
+  four fields of their own workspace's members (the data the route already withholds from them).
   `GET /rest/v1/admin/users/directory`: `JwtAuthGuard` + `PlatformAdminGuard`, `assertActivePlatformAdmin` in the service,
   `core.is_active_platform_admin(core.current_uid())` in the function; EVERY search shorter than 3 characters after
   trimming, an empty or missing one included, is a 400 `SEARCH_TOO_SHORT` in the service and 22023 in the function, so
@@ -10791,8 +10791,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   paging/organisationId 400, non-admin 403, 42501 with no context and with a foreign workspace bound; a Venue Manager and a
   custom member with and without staff.view 403; the four other secure-owner definers return unchanged output with a second
   member in the workspace, with the setting off and on; the admin search under 3 characters, empty and missing included,
-  400 at the route and the service and 22023 in the function; a direct `core.workspace_member_directory('',1,25)` as the
-  runtime role with a Venue Manager's or a custom member's context bound 42501 `role.view required`; the audit row carrying
+  400 at the route and the service and 22023 in the function; the audit row carrying
   the result ids and the keyed search hash, which is neither the old unkeyed SHA-256 nor the hash under another key, not
   the term); `admin-member-directory-sql.spec.ts`; `member-directory-search-hash.spec.ts` (not sha256(prefix + term), two
   keys give two hashes, a missing secret throws);

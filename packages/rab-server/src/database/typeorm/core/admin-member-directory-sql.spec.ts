@@ -36,7 +36,6 @@ describe('AdminMemberDirectory SQL', () => {
     const membership = fn.indexOf(
       "RAISE EXCEPTION 'Active workspace membership required'",
     );
-    const roleView = fn.indexOf("RAISE EXCEPTION 'role.view required'");
     const paging = fn.indexOf("RAISE EXCEPTION 'Invalid pagination'");
     const on = fn.indexOf(
       "PERFORM pg_catalog.set_config('rab.member_directory', 'on', true);",
@@ -47,24 +46,12 @@ describe('AdminMemberDirectory SQL', () => {
     const off = fn.indexOf(
       "PERFORM pg_catalog.set_config('rab.member_directory', '', true); RETURN result;",
     );
-    expect(
-      [membership, roleView, paging, on, read, off].every((i) => i > 0),
-    ).toBe(true);
-    expect(
-      membership < roleView &&
-        roleView < on &&
-        paging < on &&
-        on < read &&
-        read < off,
-    ).toBe(true);
+    expect([membership, paging, on, read, off].every((i) => i > 0)).toBe(true);
+    expect(membership < on && paging < on && on < read && read < off).toBe(
+      true,
+    );
     // Exactly one set to 'on' and one clear.
     expect(fn.match(/set_config\('rab\.member_directory'/g)).toHaveLength(2);
-  });
-
-  it('the workspace directory requires role.view (42501) through an organisation-wide or this-workspace role of the caller, with an active membership', () => {
-    expect(flat(WORKSPACE_MEMBER_DIRECTORY_FUNCTION_SQL)).toContain(
-      "IF NOT EXISTS (SELECT 1 FROM core.workspace_membership m JOIN core.user_role ur ON ur.user_id = m.user_id AND ur.organisation_id = m.organisation_id JOIN core.role r ON r.id = ur.role_id JOIN core.role_permission rp ON rp.role_id = r.id JOIN core.permission p ON p.id = rp.permission_id WHERE m.user_id = core.current_uid() AND m.organisation_id = core.current_org() AND m.workspace_id = core.current_workspace() AND m.status = 'active' AND r.organisation_id = core.current_org() AND (r.workspace_id IS NULL OR r.workspace_id = core.current_workspace()) AND p.key = 'role.view') THEN RAISE EXCEPTION 'role.view required' USING ERRCODE = '42501'; END IF;",
-    );
   });
 
   it('the admin directory: platform admins only, every search (an empty one too) under 3 characters refused (22023), STABLE, no set_config', () => {

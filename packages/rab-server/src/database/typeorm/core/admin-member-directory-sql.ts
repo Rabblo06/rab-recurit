@@ -5,13 +5,11 @@
  *
  *   - core.workspace_member_directory(search, page, limit) — SECURITY DEFINER, VOLATILE, owner rab_secure_owner, EXECUTE
  *     crewflow_app only. The caller must hold an ACTIVE membership of the bound workspace (core.current_uid / current_org /
- *     current_workspace, never a parameter) AND hold role.view through a role of this organisation that is organisation-wide
- *     (system) or bound to this workspace (the join shape of core.member_holds_workspace_permission; 42501 otherwise, so a
- *     direct call by a Venue Manager or a custom member without role.view is refused in the database too). Role grants
- *     only: a per-user `grant` override of role.view alone is refused here (stricter than the service, fail closed).
- *     Returns userId, firstName, lastName, email of that workspace's active or suspended members. Page ≤ 1,000,000,
- *     limit ≤ 100, search ≤ 100 characters. The service and the route require role.view as well (PermissionGuard +
- *     MembersService.directory).
+ *     current_workspace, never a parameter). role.view is NOT re-checked here: core.role_permission and core.permission
+ *     are not in the frozen R4 list of crewflow-owned tables a rab_secure_owner definer may read (secure-owner-invariants.ts),
+ *     so the route and the service are the role.view layers (PermissionGuard + MembersService.directory). Returns userId,
+ *     firstName, lastName, email of that workspace's active or suspended members. Page ≤ 1,000,000, limit ≤ 100,
+ *     search ≤ 100 characters.
  *   - core.admin_member_directory(search, page, limit) — SECURITY DEFINER, STABLE, owner rab_secure_owner, EXECUTE
  *     crewflow_app only. An ACTIVE platform administrator only (42501 otherwise); every search, an empty one included,
  *     shorter than 3 characters (after trimming) is refused (22023): there is no "list everyone" call. Every non-deleted
@@ -56,18 +54,6 @@ BEGIN
       AND m.workspace_id = core.current_workspace() AND m.status = 'active'
       AND u.deleted_at IS NULL AND u.status = 'active') THEN
     RAISE EXCEPTION 'Active workspace membership required' USING ERRCODE = '42501';
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM core.workspace_membership m
-      JOIN core.user_role ur ON ur.user_id = m.user_id AND ur.organisation_id = m.organisation_id
-      JOIN core.role r ON r.id = ur.role_id
-      JOIN core.role_permission rp ON rp.role_id = r.id
-      JOIN core.permission p ON p.id = rp.permission_id
-    WHERE m.user_id = core.current_uid() AND m.organisation_id = core.current_org()
-      AND m.workspace_id = core.current_workspace() AND m.status = 'active'
-      AND r.organisation_id = core.current_org()
-      AND (r.workspace_id IS NULL OR r.workspace_id = core.current_workspace())
-      AND p.key = 'role.view') THEN
-    RAISE EXCEPTION 'role.view required' USING ERRCODE = '42501';
   END IF;
   IF p_page IS NULL OR p_page < 1 OR p_page > 1000000 OR p_limit IS NULL OR p_limit < 1 OR p_limit > 100
     OR pg_catalog.length(coalesce(p_search, '')) > 100 THEN
@@ -177,9 +163,7 @@ SELECT pg_catalog.to_regprocedure('core.workspace_member_directory(text, integer
                   AND p.polname = 'workspace_directory_definer_select') AS policy_present,
        pg_catalog.to_regclass('core.workspace_membership') IS NOT NULL AND pg_catalog.to_regclass('core."user"') IS NOT NULL
          AND pg_catalog.to_regclass('core.organisation') IS NOT NULL AND pg_catalog.to_regclass('core.organisation_invitation') IS NOT NULL
-         AND pg_catalog.to_regclass('core.member_invitation') IS NOT NULL AND pg_catalog.to_regclass('core.user_role') IS NOT NULL
-         AND pg_catalog.to_regclass('core.role') IS NOT NULL AND pg_catalog.to_regclass('core.role_permission') IS NOT NULL
-         AND pg_catalog.to_regclass('core.permission') IS NOT NULL AS tables,
+         AND pg_catalog.to_regclass('core.member_invitation') IS NOT NULL AS tables,
        pg_catalog.to_regprocedure('core.current_org()') IS NOT NULL AND pg_catalog.to_regprocedure('core.current_workspace()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.current_uid()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.is_active_platform_admin(uuid)') IS NOT NULL AS functions,
@@ -207,7 +191,7 @@ export function memberDirectoryPreflightProblems(
     );
   if (!f.tables)
     problems.push(
-      'core.workspace_membership, core."user", core.organisation, core.organisation_invitation, core.member_invitation, core.user_role, core.role, core.role_permission and core.permission must exist',
+      'core.workspace_membership, core."user", core.organisation, core.organisation_invitation and core.member_invitation must exist',
     );
   if (!f.functions)
     problems.push(
