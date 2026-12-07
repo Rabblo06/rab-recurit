@@ -45,7 +45,8 @@ test('visual QA: venue Note/Break/Pay, venue-manager select, shift approval work
     // "+ New Manager" became an icon + "New manager" (2b683f6e, 2026-10-20); the type select is labelled "Manager type".
     await page.getByRole('button', { name: 'New manager', exact: true }).click();
     await page.getByLabel('Manager type').selectOption('venue');
-    await expect(page.getByText('Select Venue', { exact: true }).first()).toBeVisible();
+    // The venue field is a required StaffSelect picker now: its label reads 'Select Venue *' and names the trigger button.
+    await expect(page.getByRole('button', { name: /^Select Venue/ })).toBeVisible();
     await page.waitForTimeout(400); // let the drawer's slide-in transition finish before capturing
     await page.screenshot({ path: 'web/.qa-shots/02-create-manager-venue.png', fullPage: true });
     await page.keyboard.press('Escape');
@@ -55,8 +56,9 @@ test('visual QA: venue Note/Break/Pay, venue-manager select, shift approval work
     await page.getByRole('link', { name: 'Shifts', exact: true }).click();
     await expect(page.locator('.page-header-title')).toContainText('Shifts');
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
+    const pendingLoaded = page.waitForResponse((r) => r.url().includes('/rest/v1/shifts') && r.url().includes('status=pending_manager_approval')); // listen before the action that triggers it
     await addFilter(page, 'status', 'pending_manager_approval');
-    await page.waitForResponse((r) => r.url().includes('/rest/v1/shifts') && r.url().includes('status=pending_manager_approval'));
+    await pendingLoaded;
     await page.keyboard.press('Escape');
     await page.screenshot({ path: 'web/.qa-shots/03-shifts-pending.png', fullPage: true });
 

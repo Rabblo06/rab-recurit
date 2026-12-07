@@ -121,7 +121,7 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
     ); // listen before the action that triggers it
     await page.getByRole('button', { name: 'Sort' }).click();
     await page.getByRole('button', { name: 'Date added', exact: true }).click();
-    await page.getByRole('button', { name: 'Oldest first' }).click();
+    await page.getByRole('radio', { name: 'Oldest first' }).click();
     const oldestRes = await oldestResP;
     await page.keyboard.press('Escape');
     const oldestBody = (await oldestRes.json()) as { data: StaffRow[] };
@@ -134,7 +134,7 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
       .waitForResponse((r) => r.url().includes('/rest/v1/staff') && r.url().includes('direction=desc'), { timeout: 10_000 })
       .catch(() => null);
     await page.getByRole('button', { name: /Sort/ }).click();
-    await page.getByRole('button', { name: 'Newest first' }).click();
+    await page.getByRole('radio', { name: 'Newest first' }).click();
     const fresh = await newestFresh;
     let newestBody: { data: StaffRow[] };
     if (fresh) newestBody = await fresh.json();
@@ -176,8 +176,9 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
     const totalBefore = await listTotal(page);
 
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
+    const suspendedLoaded = page.waitForResponse((r) => r.url().includes('/rest/v1/staff') && r.url().includes('status=suspended')); // listen before the action that triggers it
     await addFilter(page, 'status', 'suspended');
-    await page.waitForResponse((r) => r.url().includes('/rest/v1/staff') && r.url().includes('status=suspended'));
+    await suspendedLoaded;
 
     await page.getByRole('button', { name: 'Clear all' }).click();
     await expect.poll(() => listTotal(page)).toBe(totalBefore);

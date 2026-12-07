@@ -108,14 +108,15 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
     expect(sortResp.status()).toBe(200);
     await page.keyboard.press('Escape');
 
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toBeVisible();
+    // Offers are grouped by shift: the outer .offers-table header and each nested .offer-staff-table both honour the Role column.
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toBeVisible();
     await page.getByRole('button', { name: 'Options' }).click();
     await page.getByLabel('Role', { exact: true }).uncheck();
     await page.keyboard.press('Escape');
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toHaveCount(0);
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Options' }).click();
     await page.getByRole('button', { name: 'Reset columns' }).click();
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toBeVisible();
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toBeVisible();
   });
 
   await test.step('Venues: default Active filter applies, Type filter, Sort (name Z-A), Options', async () => {
@@ -144,7 +145,7 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
     const sortRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/venues') && r.url().includes('direction=desc')); // listen before the action that triggers it
     await page.getByRole('button', { name: /^Sort/ }).click();
     await page.getByRole('button', { name: 'Name', exact: true }).click();
-    await page.getByRole('button', { name: 'Z–A' }).click();
+    await page.getByRole('radio', { name: 'Z–A' }).click();
     const sortResp = await sortRespP;
     expect(sortResp.status()).toBe(200);
     await page.keyboard.press('Escape');
@@ -246,7 +247,7 @@ test('Audit Log: Action filter, date sort actually reorders, Options', async ({ 
   const sortRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/audit-logs') && r.url().includes('direction=asc')); // listen before the action that triggers it
   await page.getByRole('button', { name: 'Sort' }).click();
   await page.getByRole('button', { name: 'Date', exact: true }).click();
-  await page.getByRole('button', { name: 'Oldest first' }).click();
+  await page.getByRole('radio', { name: 'Oldest first' }).click();
   const sortResp = await sortRespP;
   const sortBody = await sortResp.json();
   const timestamps = sortBody.items.map((i: { createdAt: string }) => new Date(i.createdAt).getTime());
