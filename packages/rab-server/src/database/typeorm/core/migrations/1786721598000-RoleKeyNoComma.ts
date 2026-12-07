@@ -25,7 +25,10 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  *      finding). A NOT VALID constraint never scans existing rows, so a 23514 here can only mean an EXISTING row has a
  *      comma: the migration then refuses with a named message and the whole transaction rolls back (nothing changed);
  *   5. the end state is re-read (present, validated, exact definition), then the secure-owner invariants.
- * Lock: ACCESS EXCLUSIVE on core.role (a small table: system roles + custom roles) until commit.
+ * Lock: ACCESS EXCLUSIVE on core.role (a small table: system roles + custom roles) until commit. The FIRST statement of
+ * the transaction (up and down) is `set_config('lock_timeout', '5s', true)`: if a long transaction holds any lock on
+ * core.role, the ALTER gives up after 5 s (55P03, rolled back, nothing changed) instead of queueing an ACCESS EXCLUSIVE
+ * request that every later reader of core.role (each authenticated request resolves roles) would queue behind.
  * Not changed: RLS, FORCE, policies, grants, ownership, triggers (`role_identity_immutable` already freezes a role's key
  * after insert, so the CHECK is only ever exercised on INSERT).
  *
@@ -33,6 +36,8 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  * because removing the CHECK under the widened policy is exactly the gap this closes.
  */
 export const ROLE_KEY_NO_COMMA_CONSTRAINT = 'role_key_no_comma';
+/** Transaction-local (is_local = true): reset at COMMIT/ROLLBACK, never leaks to the migrator's later statements. */
+export const ROLE_KEY_NO_COMMA_LOCK_TIMEOUT_SQL = `SELECT pg_catalog.set_config('lock_timeout', '5s', true)`;
 export const ROLE_KEY_NO_COMMA_ADD_SQL = `ALTER TABLE core.role ADD CONSTRAINT role_key_no_comma CHECK (pg_catalog.strpos(key, ',') = 0) NOT VALID`;
 export const ROLE_KEY_NO_COMMA_VALIDATE_SQL = `ALTER TABLE core.role VALIDATE CONSTRAINT role_key_no_comma`;
 export const ROLE_KEY_NO_COMMA_DROP_SQL = `ALTER TABLE core.role DROP CONSTRAINT IF EXISTS role_key_no_comma`;
@@ -93,6 +98,7 @@ export class RoleKeyNoComma1786721598000 implements MigrationInterface {
     const outer = queryRunner.isTransactionActive;
     if (!outer) await queryRunner.query('BEGIN');
     try {
+      await queryRunner.query(ROLE_KEY_NO_COMMA_LOCK_TIMEOUT_SQL);
       await queryRunner.query(`SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`);
       const [f] = (await queryRunner.query(BOOTSTRAP_IDENTITY_SQL)) as BootstrapIdentityFacts[];
       const problems = bootstrapIdentityProblems(f);
