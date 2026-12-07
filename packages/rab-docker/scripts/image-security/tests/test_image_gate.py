@@ -214,8 +214,16 @@ def grype_doc(matches):
     return {'matches': matches}
 
 
+def utc_today():
+    return g.dt.datetime.now(g.dt.timezone.utc).date()
+
+
 class Vulns(unittest.TestCase):
-    def evaluate(self, mode, trivy=(), grype=(), apk=None, decisions=(), watch=None, today='2026-11-20'):
+    def evaluate(self, mode, trivy=(), grype=(), apk=None, decisions=(), watch=None, today=None):
+        # pr mode pins IMAGE_GATE_TODAY; release mode always reads the real UTC date. Both must see the same day as
+        # decision() below, or a decision dated relative to the real clock drifts past a fixed pin (it did: a pin of
+        # 2026-11-20 made every decision() entry "decided in the future" from 2026-12-01 on).
+        today = today or utc_today().isoformat()
         d = tempfile.mkdtemp()
         with open(os.path.join(d, 'image-trivy-vuln.json'), 'w') as f:
             json.dump(trivy_doc(list(trivy)), f)
@@ -252,7 +260,7 @@ class Vulns(unittest.TestCase):
 
     @staticmethod
     def decision(cve, pkg, decided_days_ago=10, valid_days=60, kind='accepted-risk'):
-        now = g.dt.date.today()
+        now = utc_today()
         return {'id': cve, 'packages': [pkg], 'images': ['image'], 'decision': kind, 'owner_decision_ref': 'OWNER-1',
                 'decided_by': 'owner', 'decided_on': (now - g.dt.timedelta(days=decided_days_ago)).isoformat(),
                 'expires': (now - g.dt.timedelta(days=decided_days_ago) + g.dt.timedelta(days=valid_days)).isoformat(),
