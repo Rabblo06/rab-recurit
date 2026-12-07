@@ -10826,6 +10826,87 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   a second approval on the same proof 403; a reviewer who did not finalise: service 403 and DB 42501.
   payroll-maker-checker-rls (core, runtime login): finaliser / reviewer approving 42501, run preparer finalising 42501, a
   third manager allowed.
+## Payroll adjustments: corrections, bonuses and expenses as separate approved lines (Lane P2, M5, owner decision 3, branch feat/payroll-adjustments, 2026-11-21; NEW SQL: PayrollAdjustmentSchema1786723100000, DRAFT for owner review)
+- **Asset / actors:** money added to a person's pay after their hours were approved. Attackers considered: a payroll
+  manager paying themselves or a friend (insider), a manager approving their own entry, a Venue Manager or a staff member
+  writing pay lines, another organisation reading or approving by id, a stolen but live manager session, a bug or direct
+  SQL changing an approved or already-paid line, and a deduction taken from a worker without consent (Employment Rights
+  Act 1996 s.13).
+- **Controls (five layers):** (1) PermissionGuard: list `payroll.view`, add `payroll.calculate`, approve / reject
+  `payroll.approve`; console only (`@ManagerApplication`). (2) PayrollAdjustmentService re-checks the flag and refuses
+  Venue Managers before any read; nobody adds, approves or rejects a line that pays THEMSELVES (403
+  `PAYROLL_ADJUSTMENT_OWN_PAY`); the creator never approves or rejects their own line (403
+  `PAYROLL_ADJUSTMENT_SAME_PERSON`); approve needs a recent step-up of the session, checked before any read (403
+  `STEP_UP_REQUIRED`, `payroll.adjustment.approve` in STEP_UP_ACTIONS); a correction must point at an approved record of
+  the caller's workspace and takes the staff member from that record, never the body; a reduction can never exceed what
+  the original shift paid. (3) Every query pinned to the session's organisation AND workspace (404 for anything else).
+  (4) RLS tenant predicate, ENABLE + FORCE in the same migration. (5) RLS non-venue, non-archived workspace manager
+  predicate on every write and manager read; staff read only their OWN APPROVED lines. In the database itself: CHECKs
+  for exactly three kinds (no deduction kind exists), only a correction may be negative, a correction names its record,
+  creator != paid person, decider != creator and != paid person; `core.payroll_adjustment_guard()` refuses any change
+  once the run is finalised (locked_at), any change of the figures or authorship, any status change other than
+  pending_approval -> approved | rejected, a decision naming anyone but the session user, and moving a line out of its
+  run; crewflow_app has no DELETE and no UPDATE on the figures; the owner login is held to the same by the reviewed
+  grant-parity guard (UPDATE allow-list, DELETE, TRUNCATE). Every create / approve / reject / run inclusion is audited
+  (shipped as `payroll_approval`).
+- **Payroll lock:** an approved line joins the run of the agency period containing its approval date at prepare; the
+  run's finalise locks it in the same transaction. A line approved after that sits on the next period (carried forward),
+  so a finalised run, its payslips and its export never change. The approved original record is never edited.
+- **Not chosen / trade-off:** a workspace table (owner decision 48's approach: core table, no foreign key to
+  staff_profile / payroll_record / payroll_run, integrity by service checks; those rows are never hard-deleted by the
+  application). Staff do not see the free-text reason (it may name other people); they see kind and amount.
+- **Tests:** `payroll-adjustments.integration.spec.ts` (zero rows without tenant context as the runtime login without
+  BYPASSRLS; HTTP abuse cases: mass assignment of organisationId / status / createdBy / staffUserId / workspaceId = 400,
+  no deduction route, Venue Manager and staff 403, other organisation 404, creator 403, stale session 403 with the
+  refusal audited; RLS per role; CHECK and guard denials as the runtime login; locked rows refused even to the table
+  owner; carry-forward to the next period; staff payslip timeline shows only their own approved lines),
+  `payroll-adjustment.service.spec.ts` (layer 2 without a database), `payroll-adjustment-sql.spec.ts`,
+  `lane-d-step-up-adoption.integration.spec.ts` (the new step-up action), `constraint-regression` (transition table ==
+  DB CHECK), `owner-login-guards` (parity trigger count).
+- **Residual / flagged for the owner:** (a) a reduction is capped at the original shift's pay (assumption, see the PR);
+  (b) holiday pay is not added on adjustments (decision 4 PR states the rule); (c) RESOLVED with #335 merged in: approving
+  an adjustment uses Lane P1's `assertFreshSecondFactorForAction(ctx, 'payroll.adjustment.approve')` (an enrolled
+  authenticator is required; a single-use proof made for this action on this session, burnt on use).
+- **Independent review fixes (24 Nov):** (1) money fields of runs, payslip rows and adjustment lines follow the
+  'payroll_record' amount field at EVERY depth (`FieldPolicyService.omitDeep`, applied to run detail, run list, every run
+  action's response and the adjustment list / actions); (2) insert-only run facts `core.payroll_run_event` (`opened` at
+  prepare, `finalised` with its payroll records at finalise): the guard refuses an adjustment joining a run with no
+  `opened` fact in its own organisation and workspace (foreign or invented) or with a `finalised` fact (locked);
+  (4a) `core.payroll_adjustment_insert_guard()` requires staff_user_id to be the user of staff_profile_id in the bound
+  workspace (core copy and, when present, the workspace schema copy must agree), and sets the row clocks.
+- **Note (4c):** the adjustment REASON text is hidden from staff by the API projection only; RLS returns the staff
+  member's whole approved rows (reason included) to a direct query in their own session. Acceptable today (no staff path
+  runs raw SQL); a column-level split would be needed if staff ever get a generic query surface.
+- **Re-review fixes:** run facts can no longer be forged: `core.payroll_run_event_insert_guard()` (BEFORE INSERT) reads
+  the payroll run in the copy the application uses (workspace schema when it holds the run, else core) and accepts
+  `opened` only for a `prepared` run of the same organisation and workspace and `finalised` only for a `finalised` run
+  with EXACTLY its line set; a correction is bound to an approved record of the SAME staff member (insert guard).
+- **Residual (run facts):** runs finalised before this migration have no `finalised` fact (no back-fill: a migration
+  binds no tenant and the workspace payroll tables are FORCE RLS); they stay protected because no `opened` fact can be
+  written for a non-prepared run, and a holiday-pay line requires an `approved` record. The "copy the application uses"
+  rule is now chosen from database state (third review): a cut-over workspace ('verified' in core.hws_cutover_state) is read
+  ONLY in its own schema (its core copy is also fenced read-only), a workspace being cut over is refused, and joining a
+  run additionally needs the run LIVE `prepared` in that copy; locked_at can only be set once its run has a `finalised`
+  fact. Reads share-lock the row, so a concurrent finalise is waited for.
+- **Residual (before the 0.7.0 cutover):** the runtime switch HWS_RUNTIME_ENABLED is an environment setting the database
+  cannot see, so before the cutover a guard reads the workspace schema when it holds the row, otherwise core. A manager
+  with raw runtime-login SQL could plant a prepared run in the copy the application does NOT use and park an approved
+  line there (unpaid, never paid twice). This closes when 0.7.0 activates the cutover (owner: 0.7.0 before any real data).
+- **Accepted (G-02):** the guards' copy routing and the core fence both read core.hws_cutover_state /
+  core.hws_cutover_activation. The bare runtime login cannot write them (42501, regression test), but a session that can
+  `SET ROLE crewflow` (the owner login's inherited role) could change them and so steer routing or lift the fence. This is
+  the accepted G-02 / BC-01 class (an injected SET ROLE defeats the owner-login guards too); the semantic posture monitor
+  detects the drift afterwards.
+- **Residual (inherited, 0.7.0 follow-up with Lane P1):** payroll_run has no status-transition guard (#335 moved its run
+  rule to the 0.7.0 structure follow-up: a trigger on the workspace copies needs the structure chain), so a session with
+  DML on payroll_run could flip prepared/finalised and then write a matching fact. The adjustment guard's live-status
+  check and the finalised-fact requirement for locked_at narrow it; the run guard itself lands with the 0.7.0 follow-up.
+- **Not done here (re-review item 3, follow-up):** staff still read their whole approved adjustment rows through RLS (reason,
+  created_by, decided_by included); the API projection returns line fields only. A column-limited staff path needs a
+  view or definer, and under FORCE RLS a view's owner is itself subject to the table's policies, so it needs a dedicated
+  NOLOGIN owner role plus a policy branch for it, or a SECURITY DEFINER read function owned by a role that is not
+  `crewflow`. That is new role SQL of its own, so it is logged as a follow-up rather than added to this PR.
+
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
@@ -10880,6 +10961,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   schedule clamp D3, untrusted clock-out never applied D4, manager review before payroll). An encrypted backup restored
   to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
   registration are not built (server route missing).
+
 
 ## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
 - **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it

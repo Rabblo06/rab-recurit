@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 
 import { AuthCacheRedisClientProvider } from '../../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import type { ActionBoundStepUpAction } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { codeAt, earlyInStep, secretFromOtpauth } from './mfa-test-kit';
 import { TestSetupError } from './test-identities';
 
@@ -21,7 +22,7 @@ import { TestSetupError } from './test-identities';
  * `serviceApprovalSession`: the same grant for a service-direct call with a hand-built AuthContext; returns the session id to
  * put on the context.
  */
-export type ApprovalAction = 'payroll.record.approve' | 'payroll.run.finalise';
+export type ApprovalAction = ActionBoundStepUpAction;
 
 const sidOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
 const actionKey = (sessionId: string, action: ApprovalAction) =>
