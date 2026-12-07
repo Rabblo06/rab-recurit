@@ -43,7 +43,7 @@ const pence = (v: unknown, path = '$'): string[] => {
 const periodRow = { id: PERIOD, start: '2026-11-30', end: '2026-12-13', payday: '2026-12-23', note: null, needs_confirmation: false };
 const staffRow = (id: string, first: string, gross: string, payslip: boolean) => ({
   staff_profile_id: id, first_name: first, last_name: 'Staff', staff_ref: null, records: gross === '0' ? 0 : 1, minutes: gross === '0' ? 0 : 240,
-  gross, late: 0, payslip_id: payslip ? `ps-${id}` : null, version: 1, net_pence: payslip ? '4000' : null, net_source: payslip ? 'provider_document' : null,
+  gross, late: 0, holiday: gross === '0' ? '0' : '580', payslip_id: payslip ? `ps-${id}` : null, version: 1, net_pence: payslip ? '4000' : null, net_source: payslip ? 'provider_document' : null,
   paid_at: null, payment_reference: null, file_id: null, uploaded_at: null, filename: null,
 });
 
@@ -138,7 +138,7 @@ describe('payroll serialisers under a field policy that hides amount (review fix
   it('run detail, positive control: the same payload with nothing hidden does carry money at every depth', async () => {
     const out = await runService(NOTHING_HIDDEN()).detail(ctx, RUN);
     const keys = pence(out);
-    expect(keys).toEqual(expect.arrayContaining(['$.totals.totalPence', '$.staff[0].grossPence', '$.staff[0].adjustments[0].amountPence', '$.staff[0].payslip.netPence']));
+    expect(keys).toEqual(expect.arrayContaining(['$.totals.totalPence', '$.staff[0].grossPence', '$.staff[0].holidayPayPence', '$.staff[0].adjustments[0].amountPence', '$.staff[0].payslip.netPence']));
   });
 
   it('run list: no *Pence key on any period run summary', async () => {

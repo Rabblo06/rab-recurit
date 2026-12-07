@@ -20,7 +20,7 @@ import { payrollDate } from '../../modules/payroll/services/payroll-allocation';
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessTable } from './helpers/hws-fixtures';
+import { businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -276,8 +276,12 @@ describeIfDb('rolled-up holiday pay (integration, owner decision 4)', () => {
     expect(await asUser<unknown[]>(staff[2]!.userId, `SELECT 1 FROM core.payroll_record_holiday_pay`)).toHaveLength(0);
     const [vmUser] = await adminDataSource.query(`SELECT user_id FROM core.manager_profile WHERE workspace_id = $1 AND type = 'venue' LIMIT 1`, [a.workspaceId]);
     expect(await asUser<unknown[]>(vmUser.user_id, `SELECT 1 FROM core.payroll_record_holiday_pay`)).toHaveLength(0);
-    expect(await tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: c.userId, role: '' } as AuthContext,
-      (m) => m.query(`SELECT 1 FROM core.payroll_record_holiday_pay`))).toEqual([]);
+    // Another organisation: nothing (tenant predicate). With HWS on it cannot even resolve A's workspace schema (fails closed
+    // before any query), as in payroll-adjustments.
+    const forged = () => tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: c.userId, role: '' } as AuthContext,
+      (m) => m.query(`SELECT 1 FROM core.payroll_record_holiday_pay`));
+    if (hwsRuntimeOn()) await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
+    else expect(await forged()).toEqual([]);
   });
 
   it('runs: view and CSV show each frozen line; a finalised run never changes (late lines refused by the database, setting changes ignored)', async () => {
