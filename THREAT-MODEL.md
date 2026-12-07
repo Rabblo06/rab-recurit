@@ -10081,6 +10081,72 @@ Mitigation: default off; exactly true/false; one value for both services; still 
 Reversal:   restore AI_ENABLED: 'false' under PINNED on rab-api / rab-worker and revert the two gates' AI_ENABLED rules.
 ```
 
+## SF-2 review L-1 — the Venue Manager route flag pins every per-record Manager action to the caller's own Venue Managers (branch fix/venue-manager-target-pin, 2026-11-18; no SQL)
+- **Threat:** a job, CLI command, AI tool or another service calls a per-record `ManagerService` method directly with
+  `requiredPermission = venue_manager.create` (the flag `VenueManagerService` passes for the `/venue-managers` routes):
+  `update`, `setActive`, `resetPassword`, `changePendingEmail`, `changeEmail`, `getTimeline`, `listNotes`, `addNote`,
+  `listEmails`. The service re-checked that flag (SF-2 part 1) but not the target: only
+  `VenueManagerService.assertOwnWorkspaceVenueManager` pinned it to a Venue Manager of the caller's own workspace, and in a
+  separate transaction. A caller holding `venue_manager.create` that can see an Internal Manager, a CEO or another
+  workspace's Venue Manager under RLS (e.g. a CEO granted the flag) could rename, suspend / reactivate, admin-reset the
+  password of, correct or change the email of, or add a note to that account, or read its timeline, notes and email log,
+  through the Venue Manager authority (finding L-1 of the PR #237 review; Low: needs a direct service call, no HTTP route
+  reaches it).
+- **Control:** `assertVenueRouteTargetTx` (the same helper, same name and signature, as PR #237 adds for `resendInvite` /
+  `cancelInvite`): when the flag is `venue_manager.create`, in the action's own transaction, after the route-flag check
+  (403) and before any row read, the target must be `{ id, organisationId, workspaceId: ctx.workspaceId, type: venue }`
+  (organisation and workspace from the verified context, never from the caller's input); anything else, or a context with
+  no organisation or workspace, is 404. All nine methods above call it (`addNote`: after its 400 body checks, which read no
+  row; `changeEmail`: before the direct correction and before the verified path's `EmailChangeService.request`). No-op for
+  the `/managers` flag (`manager.manage`), whose behaviour is unchanged. Layers: route guard
+  (`PermissionGuard(venue_manager.create)`) → `VenueManagerService` gate → this in-transaction pin → organisation-scoped
+  lookup → `manager_profile` RLS.
+- **Verified email change (security review of PR #248, Low):** `EmailChangeService.request` read the target only by
+  organisation, so a direct caller holding `venue_manager.create` (or `staff.edit`) and its own password could start a
+  verified email change (a token to an address it chooses, i.e. an account-takeover path) for any Internal Manager, CEO or
+  other Manager's staff member it can see. `request` now takes a required `targetScope` (`manager` | `venue_manager` |
+  `staff`) instead of a free permission flag; the scope fixes the flag re-checked (`manager.manage` /
+  `venue_manager.create` / `staff.edit`; anything else 403 before any read) and, against the target's `core.user` row
+  locked FOR UPDATE in the same transaction, the reach: `manager` = a Manager profile of the organisation (a CEO only for
+  an active platform administrator, 403, the existing `ManagerService` CEO rule); `venue_manager` = a `type: venue`
+  profile of `ctx.workspaceId`; `staff` = a staff profile in the caller's workspace that the caller created (mirrors
+  `StaffService.changeEmail`'s `assertOwned`). Out of scope, or no workspace for the two workspace scopes, is 404, before
+  any other check on the target. `ManagerService.changeEmail` passes `venue_manager` for the Venue Manager flag and
+  `manager` otherwise; `StaffService.changeEmail` passes `staff`.
+- **Invariant the pins rely on:** `manager_profile.type` never changes after creation and `manager_profile.workspace_id`
+  only goes from NULL to a value (first venue assignment, own-workspace creation), enforced in application code only. A
+  future "move a Venue Manager between workspaces" or "change a profile's type" feature must revisit
+  `assertVenueRouteTargetTx` and the `venue_manager` email-change scope (both say so in code).
+- **Behaviour change:** none over HTTP (the `/venue-managers` routes already 404 these targets in `VenueManagerService`). A
+  direct service call with the Venue Manager flag on a target that is not a Venue Manager of the caller's own workspace is
+  now 404 instead of acting or returning data.
+- **Related, different shape (flagged, not changed here):** `ManagerService.bulkEmail` also accepts `venue_manager.create`
+  but takes a list of ids, and only `VenueManagerService.bulkEmail` narrows that list to the caller's own Venue Managers. A
+  direct caller passing the Venue Manager flag can still email any Manager of the organisation it can see. Whether
+  out-of-scope ids should be skipped or refuse the whole batch (404) is an owner decision, so it is left for a follow-up.
+- **Tests:** `venue-manager-target-pin.integration.spec.ts` (real PostgreSQL, RLS on as `crewflow_app`, service called
+  directly): a CEO that CAN read the Internal Managers and the Internal Manager's notes under RLS (precondition asserted
+  through `ManagerService.get` / `listNotes`), holding `venue_manager.create` through a real per-user grant override plus
+  `user.reset_password`, with a workspace and a real signed-in session for the step-up-gated methods. On an Internal
+  Manager: `update`, `setActive` (suspend and reactivate), `resetPassword`, `changePendingEmail` (pending target),
+  `changeEmail` (direct path on a pending target, verified path on an active one) and `addNote` are 404 and leave the
+  organisation inert (audit log, outbox, reset tokens, revoked refresh tokens, invites and live invites, email-change
+  requests, notes, every user's email / name / phone / status / must-reset / security version, every manager profile's job
+  title / archive); `getTimeline`, `listNotes` and `listEmails` are 404, return nothing, and leave it inert. `update`,
+  `setActive` and `resetPassword` are also 404 + inert for the caller's own CEO profile and another workspace's Venue
+  Manager. Positive controls: the same caller updates, suspends, reactivates and resets an own-workspace Venue Manager
+  (audit rows written); corrects and changes a pending own-workspace Venue Manager's email; adds a note to and reads the
+  timeline, notes and emails of an own-workspace Venue Manager; the `/managers` flag still updates the Internal Manager.
+  The six newer methods are also 404 + inert (reads return nothing) for the caller's own CEO profile and another
+  workspace's Venue Manager; a context with no workspace gets 404 with the Venue Manager flag even on the caller's own Venue
+  Manager. `EmailChangeService.request`: the `venue_manager` scope on an Internal Manager, a CEO and another workspace's
+  Venue Manager, the `staff` scope on a staff member another Manager created (caller holding `staff.edit`), and the
+  `venue_manager` scope with no workspace are 404 + inert; an unknown scope is 403 + inert; positive controls start a
+  verified change for an active own-workspace Venue Manager (through `ManagerService.changeEmail`) and for the caller's own
+  staff member. Fail-first: with the `assertVenueRouteTargetTx` calls removed, every ManagerService refusal fails (the
+  calls act or return data); with only the email-change scope check removed, every `EmailChangeService.request` refusal
+  fails (a request is written).
+
 ## Semantic posture: trigger definition hash, and a pinned search_path for the read (branch feat/posture-trigger-def-hash, 2026-11-18; split from #251 review F5; no migration)
 
 - **Finding (security finding format, §5.8).** Severity: Low (detection gap).
@@ -10457,250 +10523,19 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
-## engine/ stops importing modules/ — identity entities, venue resource scope, entity cache (branches refactor/engine-owns-identity-entities, refactor/engine-modules-scope-and-cache, refactor/engine-modules-venue-summary, 2026-11-21; no migration)
-- **Finding:** CLAUDE.md's "engine/ never imports from modules/" had 24 production violations (ratchet baseline
-  `engine-to-modules`), 20 of them auth, permissions, audit, email, platform-admin and user-deletion services importing
-  identity entities from `modules/identity`. A dependency in that direction lets a domain-module change silently alter
-  platform security code (and a domain module could add an entity relation the auth path then loads).
-- **Control:** the 18 identity/access entities move to `engine/core-modules/identity/entities` (pure file move, re-exported
-  from `modules/identity/entities`); `ManagerVenue` moves to `engine/core-modules/resource-scope/entities`; the by-owner
-  workspace and venue display-cache reads move to `modules/manager-workspace` and `modules/venue` (same cache kinds, keys and
-  projections, through `CoreEntityCacheService.getOrFetch`). The baseline loses the rule entirely, so any new engine ->
-  modules import fails ci-security (`tools/check-import-boundaries.cjs`; owner-dated approvals are the only exception).
-- **Changed read (authorisation input):** `ResourceScopeService.resolveTx`'s venue-manager scope no longer joins the
-  `ManagerProfile` entity; it filters `mv.manager_profile_id IN (SELECT mp.id FROM core.manager_profile mp WHERE mp.user_id
-  = $1)`. Same rows (mp.id is the primary key, so each manager_venue row joined at most one profile), same RLS on both
-  tables, `manager_venue` still schema-qualified by the bound manager, user id still a bound parameter. A venue manager with
-  no assignment still gets `{ kind: 'venue', venueIds: [] }` (sees nothing), never an owner scope.
-- **Tests:** `resource-scope.service.spec.ts` (exact SQL under core routing and a bound workspace schema, parameter binding,
-  empty-assignment fail-closed, non-venue-manager never queries manager_venue); `manager-workspace-display-cache.spec.ts`
-  and `venue-summary-cache.spec.ts` (same cache kind/key, no extra enabled/TTL argument, same projection, null never
-  cached, hit skips the database); `core-entity-cache.integration.spec.ts` follows the moved reads; the live venue scope
-  stays covered by `venue-manager-scoping.integration.spec.ts` (assign -> visible, unassign -> gone, another manager's venue
-  invisible).
-- **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
-  `core.manager_workspace`); the ratchet sees imports, not table names.
+## CSV export cells: formula neutralising reads values like a spreadsheet; every cell quoted (security review of decision 29, branch fix/csv-cell-formula-hardening, 2026-11-21; no SQL)
+- **Finding (Medium, existing):** `csvCell` (payroll run CSV export) tested only the first raw character for `= + - @ tab CR`.
+  A staff name such as ` =1+1` (leading space), ` @x` (NBSP), `＝1+1` (fullwidth, NFKC `=`) or `a;=1+1` (a new cell in a
+  semicolon-separated locale) reached Excel / Sheets unprefixed and could be evaluated when a manager opened the export.
+- **Control:** the value is NFKC-normalised and leading whitespace / NBSP / Unicode spaces / control / format characters are
+  skipped before the trigger test, and every piece a `,` `;` tab or line break could split it into is tested too; a hit is
+  prefixed with `'` (the original text kept), except a value or piece that is entirely a plain decimal number
+  (`-12.34`, re-review: a negative amount must stay a number in Excel). Every cell is now quoted (`"` doubled), so no separator inside a value starts a
+  new cell in any locale. The reports exports (decision 29) use the same function.
+- **Tests:** `field-policy.service.spec.ts` (` =1+1`, fullwidth `＝1+1`, ` @x`, NBSP + zero-width, a control character,
+  `a;=1+1`, `a,+1`, a line break, benign text quoted only); `payroll-runs.integration.spec.ts` header now quoted.
 
-## Release 0.7.0 — the C3 cutover registered; HWS switched on in the deploy change (DRAFT release PR #175; needs the owner's deploy approval)
 
-The copy path itself is threat-modelled in the C3 entry added by **PR #178**. That entry covers:
-- the cross-tenant copy;
-- the RLS bypass window (A′);
-- serving a partial copy and the one-way sentinel;
-- the backup marker rules;
-- the core write fence and the HWS-off refusal;
-- rows left behind;
-- forged state;
-- duplicate pay statements;
-- disclosure;
-- the 5-minute budget per start;
-- #150's tests.
-
-This entry covers only what release 0.7.0 adds to switch it on.
-
-- **Activation.**
-  - The release registers the step: `'0-7'` in the upgrade registry, so `0.7.0_HwsCutover_1786721540100` runs.
-  - The version goes to 0.7.0, with `CREWFLOW_PREVIOUS_VERSIONS` + 0.6.0 and the reviewed upgrade-from list `CREWFLOW_UPGRADE_FROM_VERSIONS['0.7.0'] = ['0.6.0']` (every published 0.6.x; #240's rule: a missing entry refuses every start, 64). The upgrade is strict from 0.6.0: an R254/R256 database is refused with 65 and must take 0.6.0 first.
-  - `HWS_RUNTIME_ENABLED` stays `"false"` in both production compose files in this release PR (security review M1). It flips to `"true"` only in the deploy change that also bumps the production digest to the published 0.7.0 image. An image older than 0.7.0 never runs with HWS on, because it never ran the cutover and would serve un-copied workspace schemas.
-  - `staging/verify-image-compose.cjs` enforces this in the deployed model. It refuses `HWS_RUNTIME_ENABLED=true` unless the resolved rab-api / rab-worker image's baked `CREWFLOW_APP_VERSION` (from `docker image inspect`) is at least 0.7.0. An unknown version is refused (fail closed).
-- **The backup mount (proposed H6 exception; needs independent security review).** rab-api gets exactly one host mount: `${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro`.
-  - It is read-only and rab-api only. The H6 test (`deployment-worker.test.cjs`) pins the exact string in both production files, and `verify-image-compose` refuses a writable mount.
-  - In the deployed model (`verify-image-compose`, security review L2), its source must be exactly `/dev/null`, or an existing directory that:
-    - is not the project directory, `CREWFLOW_SECRETS_DIR` or an env file's directory, nor an ancestor of one;
-    - is not under `/etc`, `/root`, `/home`, `/proc` or `/sys`.
-  - When the variable is unset it falls back to an empty file. No marker can be read there, so the copy is refused: fail closed.
-  - Exposure: read-only access to the pre-cutover dump of the same database rab-api already reaches. The operator encrypts the dump at rest and removes it after acceptance (MIGRATION-AND-ROLLBACK-PLAN.md §4.7, §5.1).
-  - `CREWFLOW_HWS_CUTOVER_BACKUP_MARKER` is committed on rab-api, and nothing can redirect it:
-    - an env file cannot set it (`compose-owner-login.cjs` `COMMITTED_KEYS`);
-    - a compose override cannot change it (`verify-image-compose` `PINNED_ENV`);
-    - the committed `environment:` value wins over `env_file` anyway.
-  - **Residual: erased data persists in the dump.** While the dump stays mounted, it keeps data that is erased after it was taken (GDPR erasure, user deletion). Unset `CREWFLOW_HWS_CUTOVER_BACKUP_DIR` and move the dump to the encrypted backup store as soon as the release is accepted. That store's retention (§5.1) then governs it.
-- **Timing.**
-  - The cutover runs in the migrate child before the API listens.
-  - The Worker starts only after the API is healthy, so no Worker writes during the copy.
-  - The migrations must be applied first. The 0.7.0 API refuses (503) every workspace against an unmigrated database: fail closed.
-- **Rollback after the cutover** (§4.7):
-  - the 0.7.0 image refuses to boot with HWS off;
-  - a previous image, where it starts at all, sees the core copies of cut-over workspaces as read-only (the fence);
-  - undoing the release means restoring the pre-cutover dump, and every write after the cutover is lost.
-- **Never silently skipped: the HWS-off / zero-workspace fix, a Part B runner change.**
-  - **Problem.** With HWS off and nothing pending, the step used to be recorded completed. It then never ran when HWS was switched on, so the sentinel was never written and fail-closed routing never turned on.
-  - **Runner change.** An upgrade command may now return `{ deferred }`. The runner then:
-    - records no logbook row and logs a WARNING;
-    - reports the step in `UpgradeRunReport.deferred`;
-    - **stops the release** (security review L1): no later instance command and no workspace pass of the version run;
-    - so no later step can be recorded and the version stays incomplete; the next start runs the step again;
-    - lets the next release's strict check refuse (65), without --force, unconditionally until the step has completed;
-    - and `PUBLISHED_VERSION_STEPS` pins each published version's steps (append-only), with a spec that fails if a registered step disappears, e.g. `UPGRADE_COMMANDS['0-7']` while 0.7.0 is the code or a previous version.
-  - **Where the cutover uses it.** The cutover defers only when HWS is off and nothing is pending. HWS off with something pending still refuses.
-  - **Host environment.** Upgrade commands now read host facts (HWS flag, marker path) from the start's own environment (`createUpgradeCommandHost({ env })`), not from `process.env` in an in-process run.
-- **Tests.**
-  - `hws-c3-cutover.integration.spec.ts` "release 0.7.0 no-op fix":
-    - (a) HWS off with zero workspaces is deferred: no row, no sentinel;
-    - (b) HWS off with every workspace verified is deferred;
-    - (c) the next HWS-on start completes and writes the sentinel;
-    - (d) a later HWS-off start leaves the completed step alone.
-  - `verify-image-compose.test.cjs` refuses HWS switched off in one file, and a writable backup mount.
-  - `deployment-worker.test.cjs` (H6) allows only the exact read-only mount on rab-api, and none on rab-worker.
-  - The B2 ledger, runner and release-floor suites start from a 0.6.0-complete database with a backup marker that passes the real checks. No seam skips the cutover.
-
-## Staff same-shift Teams read: role membership instead of equality on the comma-joined role (branch fix/shift-team-multi-role, 2026-11-17; needs owner approval)
-- **Bug (failed closed):** `ShiftTeamService.list` refused anyone whose `ctx.role !== 'staff'`. `AuthContext.role` is
-  `security.roles.join(',')` (`jwt-auth.guard.ts`), so a staff user who also holds another role (for example
-  `manager,staff`) got 403 on `GET /rest/v1/attendance/me/shift/:shiftId/team` even with a confirmed assignment.
-- **Change (widens access, owner approval needed):** the service now tests role MEMBERSHIP on the request's
-  server-resolved `ctx.security.roles` (the list `applicationAllowed` and the MFA checks read), still together with the
-  `staff_app` target and `attendance.clock`. A caller with no security snapshot (one that never passed `JwtAuthGuard`)
-  has no roles and is refused (fail closed). Everything else is unchanged: self is resolved first, the caller's own
-  confirmed assignment is locked, the transaction-local capability GUCs, the minimal fields (first name, interval, You)
-  and 404 for an unrelated, unconfirmed or foreign shift.
-- **Not changed (flagged):** layer 4 still compares by equality. The additive RLS policy `staff_profile_shift_team_select`
-  (workspace-schema module `v1.002-shift-team-policy`, migration `1786718100000`) requires
-  `current_setting('rab.role') = 'staff'`, and `rab.role` is the same comma-joined value. So a multi-role staff user now
-  passes the service gate but the database still hides every teammate's profile: the roster lists only "You". Fixing that
-  is a new workspace-schema policy version (`'staff' = ANY(string_to_array(current_setting('rab.role', true), ','))`) plus
-  its migration and posture goldens, which needs owner review of the SQL. Until then the gap fails closed (fewer names,
-  never more).
-- **Tests:** `shift-team.integration.spec.ts`: a single-role staff caller gets the roster at the service layer; a caller
-  with `manager` or `manager,venue_manager` and no `staff` is refused at the service layer on the staff app; a caller with
-  no snapshot is refused; a manager signed in to the staff app gets 403; a `manager` + `staff` user gets 200 with their
-  own row (was 403); an `it.failing` case pins the RLS gap above (full team expected) so it turns red once the policy is
-  fixed.
-
-## Staff same-shift Teams read, layer 4: the RLS policy tests staff role membership (branch db/shift-team-multi-role-level-24, 2026-11-18; release 0.7.0, structure level 24; DRAFT: new SQL, owner review first; depends on #175 and #177)
-- **Finding closed (security finding format, §5.8).** Severity: Low (availability of a roster, fail closed). Actor: a staff
-  user who also holds another role (for example `manager,staff`) and is confirmed on a live shift. Action: opens the
-  shift's team list on the staff app. Consequence before: the service gate (#205) let them in, but the policy
-  `staff_profile_shift_team_select` compared `current_setting('rab.role', true) = 'staff'`; `rab.role` is the roles joined
-  with commas, so the database hid every teammate and the roster showed only "You". Root cause: `v1/shift-team-policy.ts`
-  (frozen, ShiftTeamReadScope1786718100000) tests equality on a list value.
-- **Change (widens layer 4 to exactly the intended case).** `ALTER POLICY staff_profile_shift_team_select ... USING (...)`
-  with ONLY the role test replaced by `'staff' = ANY (pg_catalog.string_to_array(current_setting('rab.role', true), ','))`:
-  per workspace by the 0.7.0 workspace command `ShiftTeamSelectMultiRole` (structure level 24), on `core.staff_profile`
-  (the HWS-off copy) and in `core.provision_workspace` (new workspaces) by migration StaffShiftTeamMultiRole1786721600000.
-  Every other line of the predicate (tenant binding, the transaction-local capability GUCs `rab.team_shift_id` /
-  `rab.team_staff_id`, both assignments confirmed, the shift not cancelled or completed) and FOR SELECT / PERMISSIVE /
-  TO PUBLIC / no WITH CHECK are unchanged; no grant, no new policy, no data change.
-- **Why it cannot over-match.** `= ANY` compares whole elements, so `custom_staff`, `staffing`, ` staff` or `STAFF` never
-  match; role keys cannot contain a comma (system keys are fixed, custom keys are `custom_` + a `[a-z0-9_]` slug), so no
-  key can split into a fake `staff` element; an unset `rab.role` gives `string_to_array(NULL) = NULL` (no row) and an
-  empty one `'{}'` (no row). `rab.role` is bound only by TenantContextService from the server-resolved session, never
-  from a request.
-  **Stated premise (DB review of #243):** "no role key contains a comma" is enforced today ONLY in application code:
-  custom keys are `custom_` + `slugify(name, '_', 'role')` (`modules/identity/services/role.service.ts:193`,
-  `engine/utils/slug.util.ts`, which maps every run outside `[a-z0-9]` to `_`), and system keys are fixed. No database
-  CHECK forbids a comma in `core.role.key`; a key written by another path (SQL by hand, a future service) containing
-  `,staff` would make this predicate match. The coordinator is proposing that CHECK to the owner as a separate migration. The policy still admits a profile only when the caller's own confirmed assignment on that live shift is
-  the bound capability, so the widening is "multi-role staff see what single-role staff already see", nothing more.
-- **Fail closed in the migration and the runner.** The core ALTER replaces only a known expression (the 1786718100000 one
-  or its own, by semantic-golden USING hash) and re-checks PERMISSIVE / FOR SELECT / TO PUBLIC / no WITH CHECK before and
-  after; before any change, core.provision_workspace must be the expected predecessor body (#177's level-23 literal for
-  up(), this level-24 literal for down()); the workspace step is checked against the declared level-24 v2 fingerprint (a
-  workspace that does not reach it is blocked, 503); down() is refused while any workspace's shift-team policy is NOT the
-  level-23 equality form (canonicalised USING hash, so a different deparse on a future major also refuses: fail closed).
-- **Tests.** `ws-shift-team-multi-role.integration.spec.ts`: level-23 → 24 fingerprint measured and declared per major;
-  runner upgrade idempotent; both provisioners build the same level-24 structure; DB-level abuse cases as the runtime login
-  (single-role and multi-role staff see the confirmed team; `manager`, `custom_staff`, `staffing`, ` staff`, `STAFF`, `''`,
-  `manager;staff` and an unset role see nothing; a multi-role caller not confirmed on the shift, naming another shift, or
-  bound to another workspace / organisation sees nothing; zero rows with no tenant context); the core copy has the new
-  predicate; up() refuses a non-level-23 provision body; a cancelled or completed shift shows nobody; down() refused while a
-  level-24 workspace exists, and with none left (rolled back) down() restores the core equality predicate and #177's exact
-  level-23 body, refuses a second run, and up() then refuses an unknown core expression and restores level 24. `shift-team.integration.spec.ts`: the former
-  `it.failing` full-team case for a `manager` + `staff` user is now a normal `it`. `structure-level-24.spec.ts`: the
-  statement is the frozen predicate with only the role test changed, the level-24 template is level 23 + that statement,
-  and the goldens pin the new policy hash.
-
-## Attendance, layer 5: a staff-own-or-manager RLS predicate (branch fix/attendance-staff-scope-rls, 2026-11-21; release 0.7.0, structure level 25; DRAFT: new SQL, owner review first; stacked on #243, which depends on #175 and #177)
-- **Finding closed (security finding format, §5.8; M4 design §11 LOW).** Severity: Low. Actor: a staff user (`attendance.clock`)
-  reached through a code path that forgets `ownStaffProfile` / `attendanceReadScopeCondition`. Action: reads or writes another
-  staff member's attendance in the same workspace. Consequence before: the database allowed it: `attendance_tenant`
-  (template `workspace-schema-v1.sql:500`, and the core copy) bound only organisation + workspace, so the service layer was
-  the only staff-to-staff isolation (the fifth enforcement layer was missing). Root cause: attendance never got the second,
-  tighter predicate that `payroll_record_select` has.
-- **Change (narrows only).** `ALTER POLICY attendance_tenant ... USING (P) WITH CHECK (P)` where P = the unchanged tenant
-  binding AND one of: the worker marker (`rab.actor_type = 'worker'`, bound only by TenantContextService for Worker
-  contexts); the caller's own staff profile (`staff_profile.user_id = core.current_uid()`); a non-venue manager profile of
-  this workspace (Manager, CEO: `payroll_record_select`'s payrollManager); a Venue Manager linked (manager_venue) to the
-  shift's venue. Per workspace by the 0.7.0 workspace command `AttendanceStaffScope` (structure level 25), on
-  `core.attendance` (HWS off) and in `core.provision_workspace` (new workspaces) by migration
-  AttendanceStaffScopeRls1786722100000. FOR ALL / PERMISSIVE / TO PUBLIC unchanged; no grant, no new policy, no data change.
-  Every clause is a subset of the tenant-only policy it replaces, so no caller gains a row.
-- **Who loses rows (intended).** Staff see only their own attendance; a Venue Manager only attendance of shifts at their own
-  venues (as `attendanceReadScopeCondition` already scoped them); a manager profile bound to another workspace, a custom
-  workspace member (never granted `attendance.view`), and any session with no `rab.user_id` and no worker marker see none.
-  An unset user makes `core.current_uid()` NULL, so no staff / manager clause can match (fail closed).
-- **Residual risk.** The worker marker and `rab.user_id` are transaction-local GUCs set by TenantContextService; a
-  compromised runtime connection (injection) can set them (same trust level as `staff_profile_worker_scan`, BC-01). The
-  Venue Manager clause trusts `manager_venue` rows, which only workspace managers write. Internal Managers are scoped at
-  the database to the whole workspace (as payroll); the narrower "Staff they created" rule stays in the service.
-- **Fail closed in the migration and the runner.** The core ALTER replaces only a known pair of expressions (tenant-only,
-  or its own, by semantic-golden hash on USING and WITH CHECK) and re-checks PERMISSIVE / FOR ALL / TO PUBLIC before and
-  after; core.provision_workspace must be the expected predecessor body (#243's level-24 literal for up(), this level-25
-  literal for down()); each workspace step is checked against the declared level-25 v2 fingerprint (a workspace that does
-  not reach it is blocked, 503); down() is refused while any workspace's attendance policy is not the tenant-only form.
-- **Tests.** `ws-attendance-staff-scope.integration.spec.ts`, as the runtime login, on a workspace schema AND on core:
-  Staff A sees only their own row, gets 0 rows for Staff B's id, updates 0 rows of Staff B's attendance and is refused
-  (42501, WITH CHECK) inserting attendance for Staff B; a workspace Manager sees every row; a manager of another workspace
-  sees none; Venue Manager X sees only venue X's rows and Venue Manager Y only venue Y's; the worker marker sees every row,
-  and no user without the marker sees none; an unrelated user, an unknown user id, another organisation and another
-  workspace see none; zero rows with no tenant context. Plus: level-24 → 25 fingerprint measured and declared per major,
-  runner upgrade idempotent, both provisioners build the same level-25 structure, the core policy hash, up() refusing a
-  non-level-24 body, down() refused while a level-25 workspace exists, and (rolled back) down() / up() round trip with an
-  unknown core expression refused. `structure-level-25.spec.ts`: statement shape, template = level 24 + the statement,
-  goldens pin the predicate.
-## Attendance, layer 5: a staff-own-or-manager RLS predicate on core.attendance (branch fix/attendance-staff-scope-core, 2026-11-21; DRAFT: new SQL, owner review first)
-- **Finding closed (security finding format, §5.8; M4 design §11 LOW).** Severity: Low. Actor: a staff user
-  (`attendance.clock`) reached through a code path that forgets `ownStaffProfile` / `attendanceReadScopeCondition`.
-  Action: reads or writes another staff member's attendance in the same workspace. Consequence before: the database allowed
-  it, because `attendance_tenant` bound only organisation + workspace (the fifth enforcement layer was missing). Root cause:
-  attendance never got the second, tighter predicate that `payroll_record_select` has.
-- **Change (narrows only).** Migration AttendanceStaffScopeRls1786722100000: `ALTER POLICY attendance_tenant ON
-  core.attendance USING (P) WITH CHECK (P)`, P = the unchanged tenant binding AND one of: the worker marker
-  (`rab.actor_type = 'worker'`, bound only by TenantContextService for Worker contexts); the caller's own staff profile;
-  a non-venue manager profile of this workspace (Manager, CEO: `payroll_record_select`'s payrollManager); a Venue Manager
-  linked (manager_venue) to the shift's venue. FOR ALL / PERMISSIVE / TO PUBLIC unchanged; no grant, no new policy, no data
-  change. Every clause is a subset of the tenant-only policy, so no caller gains a row. The predicate lives in one place
-  (`upgrade-commands/0-7/attendance-staff-scope.ts`) so the workspace-schema copies get the identical text.
-- **Scope today.** `core.attendance` is the copy every request uses while HWS is off (production). The workspace-schema
-  copies (HWS on, dev/test) get the same predicate from a 0.7.0 workspace command once the 0.7.0 release chain (#175 / #177 /
-  #243) is on main (it needs a structure level); until then, staff isolation on workspace-schema attendance stays the
-  service layer alone, exactly as before.
-- **Who loses rows (intended).** Staff see only their own attendance; a Venue Manager only attendance of shifts at their own
-  venues (as `attendanceReadScopeCondition` already scoped them); a manager profile bound to another workspace, a custom
-  workspace member (never granted `attendance.view`) and any session with no `rab.user_id` and no worker marker see none.
-- **Residual risk.** The worker marker and `rab.user_id` are transaction-local GUCs set by TenantContextService; a
-  compromised runtime connection (injection) can set them (same trust level as `staff_profile_worker_scan`, BC-01). Internal
-  Managers are scoped at the database to the whole workspace (as payroll); the narrower "Staff they created" rule stays in
-  the service.
-- **Fail closed in the migration.** Only a known pair of expressions is replaced (tenant-only, or its own on a re-run, by
-  semantic-golden hash on USING and WITH CHECK); PERMISSIVE / FOR ALL / TO PUBLIC are re-checked before and after; then the
-  secure-owner invariants.
-- **Tests.** `attendance-staff-scope-rls.integration.spec.ts`, as the runtime login (asserted: crewflow_owner, not
-  superuser / BYPASSRLS): Staff A sees only their own row, gets 0 rows for Staff B's id, updates 0 rows of Staff B's
-  attendance and is refused (42501, WITH CHECK) inserting attendance for Staff B; a workspace Manager sees every row; a
-  manager of another workspace sees none; Venue Manager X sees only venue X's rows and Venue Manager Y only venue Y's; the
-  worker marker sees every row and no user without it sees none; an unrelated user, an unknown user id, another organisation
-  and another workspace see none; zero rows with no tenant context; the deparsed policy equals the reviewed text; down() /
-  up() round trip with an unknown expression refused (rolled back). `attendance-staff-scope-sql.spec.ts`: statement shape,
-  hashes, goldens, harness lines.
-- **Security review fixes (2026-11-21).** (1) `attendance_correction_tenant` on core now also requires the parent attendance to
-  be visible (`EXISTS (SELECT 1 FROM core.attendance a WHERE a.id = attendance_correction.attendance_id)`, USING and WITH
-  CHECK), so a correction has exactly its attendance's readers; before, staff could read each other's corrections. (2) The
-  attendance predicate's OR branches are ordered worker, manager (both uncorrelated), staff own, Venue Manager. (3)
-  UserDeletionService.findProtectedHistory is unchanged in behaviour: its hard-delete path runs only for a never-activated
-  invite (never signed in), which cannot be clock_in_by / clock_out_by, and its own history is caught through the
-  tenant-wide shift_assignment rows; a comment records why. (4) Positive
-  tests as the runtime login: own clock-in INSERT, own clock-out UPDATE, Manager and venue Venue Manager on-behalf updates (the
-  other venue's Venue Manager updates 0 rows), and a finalise-path payroll_record INSERT whose mirrorsApprovedAttendance check
-  reads attendance under the new RLS. Merge order: after #241 (the worker marker is bound only through the tenant-context
-  binder).
-- **Rebased onto #305 and the refreshed #175 (2026-11-22).** The core copies are now changed only by #305
-  (AttendanceStaffScopeRls1786722100000: attendance AND attendance_correction). This branch's level-25 migration is renamed
-  WorkspaceAttendanceStaffScope1786722120000: it changes no core policy (it refuses unless both core policies already carry
-  #305's predicates) and only re-creates core.provision_workspace over level 25. The 0.7.0 workspace command
-  `AttendanceStaffScope` (timestamp 1786722120000) applies the same two ALTER POLICY statements (attendance_tenant and
-  attendance_correction_tenant) to every workspace schema. down() is refused while a level-25 workspace exists and restores
-  the level-24 body only. Level-25 fingerprints are placeholders until CI measures them.
 ## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
 - **Finding closed (security finding format, §5.8; S11 / architecture §5.7).** Severity: Medium (integrity of pay evidence).
   Actor: any code path, CLI or injected statement running as the runtime login with a tenant bound (for example a Manager
@@ -10865,3 +10700,352 @@ This entry covers only what release 0.7.0 adds to switch it on.
 - **Core copies after the cutover:** `core.attendance_break` / `core.attendance_sync_receipt` carry the C3 fence
   (`core.hws_cutover_core_fence()`, as the 21 template copies): a cut-over workspace's core rows are read-only.
 - **Residual:** fingerprints for PostgreSQL 16/17/18 and the posture / semantic goldens are measured by CI on this DRAFT.
+## Release 0.7.0 — the C3 cutover registered; HWS switched on in the deploy change (DRAFT release PR #175; needs the owner's deploy approval)
+
+The copy path itself is threat-modelled in the C3 entry added by **PR #178**. That entry covers:
+- the cross-tenant copy;
+- the RLS bypass window (A′);
+- serving a partial copy and the one-way sentinel;
+- the backup marker rules;
+- the core write fence and the HWS-off refusal;
+- rows left behind;
+- forged state;
+- duplicate pay statements;
+- disclosure;
+- the 5-minute budget per start;
+- #150's tests.
+
+This entry covers only what release 0.7.0 adds to switch it on.
+
+- **Activation.**
+  - The release registers the step: `'0-7'` in the upgrade registry, so `0.7.0_HwsCutover_1786721540100` runs.
+  - The version goes to 0.7.0, with `CREWFLOW_PREVIOUS_VERSIONS` + 0.6.0 and the reviewed upgrade-from list `CREWFLOW_UPGRADE_FROM_VERSIONS['0.7.0'] = ['0.6.0']` (every published 0.6.x; #240's rule: a missing entry refuses every start, 64). The upgrade is strict from 0.6.0: an R254/R256 database is refused with 65 and must take 0.6.0 first.
+  - `HWS_RUNTIME_ENABLED` stays `"false"` in both production compose files in this release PR (security review M1). It flips to `"true"` only in the deploy change that also bumps the production digest to the published 0.7.0 image. An image older than 0.7.0 never runs with HWS on, because it never ran the cutover and would serve un-copied workspace schemas.
+  - `staging/verify-image-compose.cjs` enforces this in the deployed model. It refuses `HWS_RUNTIME_ENABLED=true` unless the resolved rab-api / rab-worker image's baked `CREWFLOW_APP_VERSION` (from `docker image inspect`) is at least 0.7.0. An unknown version is refused (fail closed).
+- **The backup mount (proposed H6 exception; needs independent security review).** rab-api gets exactly one host mount: `${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro`.
+  - It is read-only and rab-api only. The H6 test (`deployment-worker.test.cjs`) pins the exact string in both production files, and `verify-image-compose` refuses a writable mount.
+  - In the deployed model (`verify-image-compose`, security review L2), its source must be exactly `/dev/null`, or an existing directory that:
+    - is not the project directory, `CREWFLOW_SECRETS_DIR` or an env file's directory, nor an ancestor of one;
+    - is not under `/etc`, `/root`, `/home`, `/proc` or `/sys`.
+  - When the variable is unset it falls back to an empty file. No marker can be read there, so the copy is refused: fail closed.
+  - Exposure: read-only access to the pre-cutover dump of the same database rab-api already reaches. The operator encrypts the dump at rest and removes it after acceptance (MIGRATION-AND-ROLLBACK-PLAN.md §4.7, §5.1).
+  - `CREWFLOW_HWS_CUTOVER_BACKUP_MARKER` is committed on rab-api, and nothing can redirect it:
+    - an env file cannot set it (`compose-owner-login.cjs` `COMMITTED_KEYS`);
+    - a compose override cannot change it (`verify-image-compose` `PINNED_ENV`);
+    - the committed `environment:` value wins over `env_file` anyway.
+  - **Residual: erased data persists in the dump.** While the dump stays mounted, it keeps data that is erased after it was taken (GDPR erasure, user deletion). Unset `CREWFLOW_HWS_CUTOVER_BACKUP_DIR` and move the dump to the encrypted backup store as soon as the release is accepted. That store's retention (§5.1) then governs it.
+- **Timing.**
+  - The cutover runs in the migrate child before the API listens.
+  - The Worker starts only after the API is healthy, so no Worker writes during the copy.
+  - The migrations must be applied first. The 0.7.0 API refuses (503) every workspace against an unmigrated database: fail closed.
+- **Rollback after the cutover** (§4.7):
+  - the 0.7.0 image refuses to boot with HWS off;
+  - a previous image, where it starts at all, sees the core copies of cut-over workspaces as read-only (the fence);
+  - undoing the release means restoring the pre-cutover dump, and every write after the cutover is lost.
+- **Never silently skipped: the HWS-off / zero-workspace fix, a Part B runner change.**
+  - **Problem.** With HWS off and nothing pending, the step used to be recorded completed. It then never ran when HWS was switched on, so the sentinel was never written and fail-closed routing never turned on.
+  - **Runner change.** An upgrade command may now return `{ deferred }`. The runner then:
+    - records no logbook row and logs a WARNING;
+    - reports the step in `UpgradeRunReport.deferred`;
+    - **stops the release** (security review L1): no later instance command and no workspace pass of the version run;
+    - so no later step can be recorded and the version stays incomplete; the next start runs the step again;
+    - lets the next release's strict check refuse (65), without --force, unconditionally until the step has completed;
+    - on a PATCH start that resumes its .0 (#240) with migrations pending, a deferral refuses like a failure (66, flagged `deferred`, nothing applied or recorded); under --force the start records ONE forced marker attempt for the step (`failed`, error `DeferredUnderForce: ...`) before the migrations apply, so the later retry on that moved-past schema is recorded forced (#240's trace is kept), and the start then ends with no patch migrations step and no workspace pass (exit 0; /healthz `failed` until the step completes). Tests: `upgrade-runner-deferral.spec.ts`, `cross-upgrade-resume.integration.spec.ts` case 9;
+    - and `PUBLISHED_VERSION_STEPS` pins each published version's steps (append-only), with a spec that fails if a registered step disappears, e.g. `UPGRADE_COMMANDS['0-7']` while 0.7.0 is the code or a previous version.
+  - **Where the cutover uses it.** The cutover defers only when HWS is off and nothing is pending. HWS off with something pending still refuses.
+  - **Host environment.** Upgrade commands now read host facts (HWS flag, marker path) from the start's own environment (`createUpgradeCommandHost({ env })`), not from `process.env` in an in-process run.
+- **Tests.**
+  - `hws-c3-cutover.integration.spec.ts` "release 0.7.0 no-op fix":
+    - (a) HWS off with zero workspaces is deferred: no row, no sentinel;
+    - (b) HWS off with every workspace verified is deferred;
+    - (c) the next HWS-on start completes and writes the sentinel;
+    - (d) a later HWS-off start leaves the completed step alone.
+  - `verify-image-compose.test.cjs` refuses HWS switched off in one file, and a writable backup mount.
+  - `deployment-worker.test.cjs` (H6) allows only the exact read-only mount on rab-api, and none on rab-worker.
+  - The B2 ledger, runner and release-floor suites start from a 0.6.0-complete database with a backup marker that passes the real checks. No seam skips the cutover.
+
+## Staff same-shift Teams read: role membership instead of equality on the comma-joined role (branch fix/shift-team-multi-role, 2026-11-17; needs owner approval)
+- **Bug (failed closed):** `ShiftTeamService.list` refused anyone whose `ctx.role !== 'staff'`. `AuthContext.role` is
+  `security.roles.join(',')` (`jwt-auth.guard.ts`), so a staff user who also holds another role (for example
+  `manager,staff`) got 403 on `GET /rest/v1/attendance/me/shift/:shiftId/team` even with a confirmed assignment.
+- **Change (widens access, owner approval needed):** the service now tests role MEMBERSHIP on the request's
+  server-resolved `ctx.security.roles` (the list `applicationAllowed` and the MFA checks read), still together with the
+  `staff_app` target and `attendance.clock`. A caller with no security snapshot (one that never passed `JwtAuthGuard`)
+  has no roles and is refused (fail closed). Everything else is unchanged: self is resolved first, the caller's own
+  confirmed assignment is locked, the transaction-local capability GUCs, the minimal fields (first name, interval, You)
+  and 404 for an unrelated, unconfirmed or foreign shift.
+- **Not changed (flagged):** layer 4 still compares by equality. The additive RLS policy `staff_profile_shift_team_select`
+  (workspace-schema module `v1.002-shift-team-policy`, migration `1786718100000`) requires
+  `current_setting('rab.role') = 'staff'`, and `rab.role` is the same comma-joined value. So a multi-role staff user now
+  passes the service gate but the database still hides every teammate's profile: the roster lists only "You". Fixing that
+  is a new workspace-schema policy version (`'staff' = ANY(string_to_array(current_setting('rab.role', true), ','))`) plus
+  its migration and posture goldens, which needs owner review of the SQL. Until then the gap fails closed (fewer names,
+  never more).
+- **Tests:** `shift-team.integration.spec.ts`: a single-role staff caller gets the roster at the service layer; a caller
+  with `manager` or `manager,venue_manager` and no `staff` is refused at the service layer on the staff app; a caller with
+  no snapshot is refused; a manager signed in to the staff app gets 403; a `manager` + `staff` user gets 200 with their
+  own row (was 403); an `it.failing` case pins the RLS gap above (full team expected) so it turns red once the policy is
+  fixed.
+
+## Staff same-shift Teams read, layer 4: the RLS policy tests staff role membership (branch db/shift-team-multi-role-level-24, 2026-11-18; release 0.7.0, structure level 24; DRAFT: new SQL, owner review first; depends on #175 and #177)
+- **Finding closed (security finding format, §5.8).** Severity: Low (availability of a roster, fail closed). Actor: a staff
+  user who also holds another role (for example `manager,staff`) and is confirmed on a live shift. Action: opens the
+  shift's team list on the staff app. Consequence before: the service gate (#205) let them in, but the policy
+  `staff_profile_shift_team_select` compared `current_setting('rab.role', true) = 'staff'`; `rab.role` is the roles joined
+  with commas, so the database hid every teammate and the roster showed only "You". Root cause: `v1/shift-team-policy.ts`
+  (frozen, ShiftTeamReadScope1786718100000) tests equality on a list value.
+- **Change (widens layer 4 to exactly the intended case).** `ALTER POLICY staff_profile_shift_team_select ... USING (...)`
+  with ONLY the role test replaced by `'staff' = ANY (pg_catalog.string_to_array(current_setting('rab.role', true), ','))`:
+  per workspace by the 0.7.0 workspace command `ShiftTeamSelectMultiRole` (structure level 24), on `core.staff_profile`
+  (the HWS-off copy) and in `core.provision_workspace` (new workspaces) by migration StaffShiftTeamMultiRole1786721600000.
+  Every other line of the predicate (tenant binding, the transaction-local capability GUCs `rab.team_shift_id` /
+  `rab.team_staff_id`, both assignments confirmed, the shift not cancelled or completed) and FOR SELECT / PERMISSIVE /
+  TO PUBLIC / no WITH CHECK are unchanged; no grant, no new policy, no data change.
+- **Why it cannot over-match.** `= ANY` compares whole elements, so `custom_staff`, `staffing`, ` staff` or `STAFF` never
+  match; role keys cannot contain a comma (system keys are fixed, custom keys are `custom_` + a `[a-z0-9_]` slug), so no
+  key can split into a fake `staff` element; an unset `rab.role` gives `string_to_array(NULL) = NULL` (no row) and an
+  empty one `'{}'` (no row). `rab.role` is bound only by TenantContextService from the server-resolved session, never
+  from a request.
+  **Stated premise (DB review of #243):** "no role key contains a comma" is enforced today ONLY in application code:
+  custom keys are `custom_` + `slugify(name, '_', 'role')` (`modules/identity/services/role.service.ts:193`,
+  `engine/utils/slug.util.ts`, which maps every run outside `[a-z0-9]` to `_`), and system keys are fixed. No database
+  CHECK forbids a comma in `core.role.key`; a key written by another path (SQL by hand, a future service) containing
+  `,staff` would make this predicate match. **Closed in the database (owner-requested, 2026-12-07):** RoleKeyNoComma1786721598000
+  adds `role_key_no_comma CHECK (strpos(key, ',') = 0)` on `core.role`, ordered before this migration (see the entry below). The policy still admits a profile only when the caller's own confirmed assignment on that live shift is
+  the bound capability, so the widening is "multi-role staff see what single-role staff already see", nothing more.
+- **Fail closed in the migration and the runner.** The core ALTER replaces only a known expression (the 1786718100000 one
+  or its own, by semantic-golden USING hash) and re-checks PERMISSIVE / FOR SELECT / TO PUBLIC / no WITH CHECK before and
+  after; before any change, core.provision_workspace must be the expected predecessor body (#177's level-23 literal for
+  up(), this level-24 literal for down()); the workspace step is checked against the declared level-24 v2 fingerprint (a
+  workspace that does not reach it is blocked, 503); down() is refused while any workspace's shift-team policy is NOT the
+  level-23 equality form (canonicalised USING hash, so a different deparse on a future major also refuses: fail closed).
+- **Tests.** `ws-shift-team-multi-role.integration.spec.ts`: level-23 → 24 fingerprint measured and declared per major;
+  runner upgrade idempotent; both provisioners build the same level-24 structure; DB-level abuse cases as the runtime login
+  (single-role and multi-role staff see the confirmed team; `manager`, `custom_staff`, `staffing`, ` staff`, `STAFF`, `''`,
+  `manager;staff` and an unset role see nothing; a multi-role caller not confirmed on the shift, naming another shift, or
+  bound to another workspace / organisation sees nothing; zero rows with no tenant context); the core copy has the new
+  predicate; up() refuses a non-level-23 provision body; a cancelled or completed shift shows nobody; down() refused while a
+  level-24 workspace exists, and with none left (rolled back) down() restores the core equality predicate and #177's exact
+  level-23 body, refuses a second run, and up() then refuses an unknown core expression and restores level 24. `shift-team.integration.spec.ts`: the former
+  `it.failing` full-team case for a `manager` + `staff` user is now a normal `it`. `structure-level-24.spec.ts`: the
+  statement is the frozen predicate with only the role test changed, the level-24 template is level 23 + that statement,
+  and the goldens pin the new policy hash.
+
+## Attendance, layer 5: a staff-own-or-manager RLS predicate (branch fix/attendance-staff-scope-rls, 2026-11-21; release 0.7.0, structure level 25; DRAFT: new SQL, owner review first; stacked on #243, which depends on #175 and #177)
+- **Finding closed (security finding format, §5.8; M4 design §11 LOW).** Severity: Low. Actor: a staff user (`attendance.clock`)
+  reached through a code path that forgets `ownStaffProfile` / `attendanceReadScopeCondition`. Action: reads or writes another
+  staff member's attendance in the same workspace. Consequence before: the database allowed it: `attendance_tenant`
+  (template `workspace-schema-v1.sql:500`, and the core copy) bound only organisation + workspace, so the service layer was
+  the only staff-to-staff isolation (the fifth enforcement layer was missing). Root cause: attendance never got the second,
+  tighter predicate that `payroll_record_select` has.
+- **Change (narrows only).** `ALTER POLICY attendance_tenant ... USING (P) WITH CHECK (P)` where P = the unchanged tenant
+  binding AND one of: the worker marker (`rab.actor_type = 'worker'`, bound only by TenantContextService for Worker
+  contexts); the caller's own staff profile (`staff_profile.user_id = core.current_uid()`); a non-venue manager profile of
+  this workspace (Manager, CEO: `payroll_record_select`'s payrollManager); a Venue Manager linked (manager_venue) to the
+  shift's venue. Per workspace by the 0.7.0 workspace command `AttendanceStaffScope` (structure level 25), on
+  `core.attendance` (HWS off) and in `core.provision_workspace` (new workspaces) by migration
+  AttendanceStaffScopeRls1786722100000. FOR ALL / PERMISSIVE / TO PUBLIC unchanged; no grant, no new policy, no data change.
+  Every clause is a subset of the tenant-only policy it replaces, so no caller gains a row.
+- **Who loses rows (intended).** Staff see only their own attendance; a Venue Manager only attendance of shifts at their own
+  venues (as `attendanceReadScopeCondition` already scoped them); a manager profile bound to another workspace, a custom
+  workspace member (never granted `attendance.view`), and any session with no `rab.user_id` and no worker marker see none.
+  An unset user makes `core.current_uid()` NULL, so no staff / manager clause can match (fail closed).
+- **Residual risk.** The worker marker and `rab.user_id` are transaction-local GUCs set by TenantContextService; a
+  compromised runtime connection (injection) can set them (same trust level as `staff_profile_worker_scan`, BC-01). The
+  Venue Manager clause trusts `manager_venue` rows, which only workspace managers write. Internal Managers are scoped at
+  the database to the whole workspace (as payroll); the narrower "Staff they created" rule stays in the service.
+- **Fail closed in the migration and the runner.** The core ALTER replaces only a known pair of expressions (tenant-only,
+  or its own, by semantic-golden hash on USING and WITH CHECK) and re-checks PERMISSIVE / FOR ALL / TO PUBLIC before and
+  after; core.provision_workspace must be the expected predecessor body (#243's level-24 literal for up(), this level-25
+  literal for down()); each workspace step is checked against the declared level-25 v2 fingerprint (a workspace that does
+  not reach it is blocked, 503); down() is refused while any workspace's attendance policy is not the tenant-only form.
+- **Tests.** `ws-attendance-staff-scope.integration.spec.ts`, as the runtime login, on a workspace schema AND on core:
+  Staff A sees only their own row, gets 0 rows for Staff B's id, updates 0 rows of Staff B's attendance and is refused
+  (42501, WITH CHECK) inserting attendance for Staff B; a workspace Manager sees every row; a manager of another workspace
+  sees none; Venue Manager X sees only venue X's rows and Venue Manager Y only venue Y's; the worker marker sees every row,
+  and no user without the marker sees none; an unrelated user, an unknown user id, another organisation and another
+  workspace see none; zero rows with no tenant context. Plus: level-24 → 25 fingerprint measured and declared per major,
+  runner upgrade idempotent, both provisioners build the same level-25 structure, the core policy hash, up() refusing a
+  non-level-24 body, down() refused while a level-25 workspace exists, and (rolled back) down() / up() round trip with an
+  unknown core expression refused. `structure-level-25.spec.ts`: statement shape, template = level 24 + the statement,
+  goldens pin the predicate.
+## Attendance, layer 5: a staff-own-or-manager RLS predicate on core.attendance (branch fix/attendance-staff-scope-core, 2026-11-21; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8; M4 design §11 LOW).** Severity: Low. Actor: a staff user
+  (`attendance.clock`) reached through a code path that forgets `ownStaffProfile` / `attendanceReadScopeCondition`.
+  Action: reads or writes another staff member's attendance in the same workspace. Consequence before: the database allowed
+  it, because `attendance_tenant` bound only organisation + workspace (the fifth enforcement layer was missing). Root cause:
+  attendance never got the second, tighter predicate that `payroll_record_select` has.
+- **Change (narrows only).** Migration AttendanceStaffScopeRls1786722100000: `ALTER POLICY attendance_tenant ON
+  core.attendance USING (P) WITH CHECK (P)`, P = the unchanged tenant binding AND one of: the worker marker
+  (`rab.actor_type = 'worker'`, bound only by TenantContextService for Worker contexts); the caller's own staff profile;
+  a non-venue manager profile of this workspace (Manager, CEO: `payroll_record_select`'s payrollManager); a Venue Manager
+  linked (manager_venue) to the shift's venue. FOR ALL / PERMISSIVE / TO PUBLIC unchanged; no grant, no new policy, no data
+  change. Every clause is a subset of the tenant-only policy, so no caller gains a row. The predicate lives in one place
+  (`upgrade-commands/0-7/attendance-staff-scope.ts`) so the workspace-schema copies get the identical text.
+- **Scope today.** `core.attendance` is the copy every request uses while HWS is off (production). The workspace-schema
+  copies (HWS on, dev/test) get the same predicate from a 0.7.0 workspace command once the 0.7.0 release chain (#175 / #177 /
+  #243) is on main (it needs a structure level); until then, staff isolation on workspace-schema attendance stays the
+  service layer alone, exactly as before.
+- **Who loses rows (intended).** Staff see only their own attendance; a Venue Manager only attendance of shifts at their own
+  venues (as `attendanceReadScopeCondition` already scoped them); a manager profile bound to another workspace, a custom
+  workspace member (never granted `attendance.view`) and any session with no `rab.user_id` and no worker marker see none.
+- **Residual risk.** The worker marker and `rab.user_id` are transaction-local GUCs set by TenantContextService; a
+  compromised runtime connection (injection) can set them (same trust level as `staff_profile_worker_scan`, BC-01). Internal
+  Managers are scoped at the database to the whole workspace (as payroll); the narrower "Staff they created" rule stays in
+  the service.
+- **Fail closed in the migration.** Only a known pair of expressions is replaced (tenant-only, or its own on a re-run, by
+  semantic-golden hash on USING and WITH CHECK); PERMISSIVE / FOR ALL / TO PUBLIC are re-checked before and after; then the
+  secure-owner invariants.
+- **Tests.** `attendance-staff-scope-rls.integration.spec.ts`, as the runtime login (asserted: crewflow_owner, not
+  superuser / BYPASSRLS): Staff A sees only their own row, gets 0 rows for Staff B's id, updates 0 rows of Staff B's
+  attendance and is refused (42501, WITH CHECK) inserting attendance for Staff B; a workspace Manager sees every row; a
+  manager of another workspace sees none; Venue Manager X sees only venue X's rows and Venue Manager Y only venue Y's; the
+  worker marker sees every row and no user without it sees none; an unrelated user, an unknown user id, another organisation
+  and another workspace see none; zero rows with no tenant context; the deparsed policy equals the reviewed text; down() /
+  up() round trip with an unknown expression refused (rolled back). `attendance-staff-scope-sql.spec.ts`: statement shape,
+  hashes, goldens, harness lines.
+- **Security review fixes (2026-11-21).** (1) `attendance_correction_tenant` on core now also requires the parent attendance to
+  be visible (`EXISTS (SELECT 1 FROM core.attendance a WHERE a.id = attendance_correction.attendance_id)`, USING and WITH
+  CHECK), so a correction has exactly its attendance's readers; before, staff could read each other's corrections. (2) The
+  attendance predicate's OR branches are ordered worker, manager (both uncorrelated), staff own, Venue Manager. (3)
+  UserDeletionService.findProtectedHistory is unchanged in behaviour: its hard-delete path runs only for a never-activated
+  invite (never signed in), which cannot be clock_in_by / clock_out_by, and its own history is caught through the
+  tenant-wide shift_assignment rows; a comment records why. (4) Positive
+  tests as the runtime login: own clock-in INSERT, own clock-out UPDATE, Manager and venue Venue Manager on-behalf updates (the
+  other venue's Venue Manager updates 0 rows), and a finalise-path payroll_record INSERT whose mirrorsApprovedAttendance check
+  reads attendance under the new RLS. Merge order: after #241 (the worker marker is bound only through the tenant-context
+  binder).
+- **Rebased onto #305 and the refreshed #175 (2026-11-22).** The core copies are now changed only by #305
+  (AttendanceStaffScopeRls1786722100000: attendance AND attendance_correction). This branch's level-25 migration is renamed
+  WorkspaceAttendanceStaffScope1786722120000: it changes no core policy (it refuses unless both core policies already carry
+  #305's predicates) and only re-creates core.provision_workspace over level 25. The 0.7.0 workspace command
+  `AttendanceStaffScope` (timestamp 1786722120000) applies the same two ALTER POLICY statements (attendance_tenant and
+  attendance_correction_tenant) to every workspace schema. down() is refused while a level-25 workspace exists and restores
+  the level-24 body only. Level-25 fingerprints are placeholders until CI measures them.
+
+## core.role.key can never contain a comma (RoleKeyNoComma1786721598000; owner-requested hardening before #243; NEW SQL)
+
+- **Asset:** the multi-role RLS test `'staff' = ANY (string_to_array(rab.role, ','))` (#243) and any later policy that splits
+  the comma-joined `rab.role`.
+- **Threat:** a role whose key contains a comma (`custom_x,staff`), written by any path other than RoleService (SQL by hand,
+  a future service, an import), splits into a `staff` element and admits every holder of that role through the widened
+  policy: same-shift teammates' profiles become readable to a non-staff member.
+- **Control (database, every writer):** `role_key_no_comma CHECK (pg_catalog.strpos(key, ',') = 0)` on `core.role`. The
+  application already only writes `custom_` + `[a-z0-9_]` slugs and fixed system keys; `role_identity_immutable` freezes a
+  key after insert, so the CHECK is exercised on INSERT. Timestamp 1786721598000 runs before StaffShiftTeamMultiRole1786721600000,
+  so the policy never widens on a database without the CHECK.
+- **Preflight (fail closed):** the constraint is added NOT VALID and then VALIDATEd. Validation reads every row whatever RLS
+  says; a COUNT would not (core.role has FORCE RLS and the migrator is NOBYPASSRLS, so with no tenant bound it reads 0 and
+  would pass a violating database). A 23514 from VALIDATE can only come from an existing row: the migration then refuses
+  with a named message and rolls back. A same-named constraint with another definition also refuses. down() refuses while
+  the widened policy migration is applied.
+- **Tests:** `role-key-no-comma.integration.spec.ts`: constraint present, validated, exact definition; comma keys refused
+  (23514) for the superuser and for the runtime login inside its own tenant (`custom_x,staff`); clean keys insert; up()
+  refuses a database holding a comma key, adds the constraint on a clean one and is a no-op on a re-run; down() refused
+  while 1786721600000 is applied.
+- **Residual:** none for commas. Other separators are not a risk for `string_to_array(..., ',')`.
+
+## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
+
+- **Asset:** a shift's `required_count` and status, and the offers created against it.
+- **Threat:** a manager of another workspace or organisation resizes a shift by id; a retry or two concurrent sends add
+  places twice; a failed send leaves an inflated headcount; resize used to bypass the replacement or confirmation gates.
+- **Controls (five layers):** route `PermissionGuard(OFFER_SEND)`; service re-checks `offer.send` AND `schedule.create`
+  (`OfferService.increaseHeadcountTx`); workspace transaction with the shift row locked (`pessimistic_write`); the shift must
+  be the caller's own (`created_by`) in the caller's organisation and workspace (404 otherwise, never 403), not archived,
+  not ended (database clock) and in open/offered/partially_filled/fully_filled/confirmed; FORCE RLS on the workspace shift
+  table unchanged. The body carries an absolute `requiredCount` (1..1000, above the current value) and the
+  `expectedRequiredCount` the client last saw: a mismatch is 409, so a retry cannot add twice. A full shift reopens to
+  partially_filled only through `assertTransition`. Resize, audit row (`shift.headcount_increased`) and offers share one
+  transaction: zero successful offers rolls all of it back. Not combinable with replacement mode (400). Staff acceptance and
+  manager confirmation stay mandatory; no seat is claimed by the resize.
+- **Also:** create-with-offers accepts per-recipient windows (validated like sendBulk's, inside the parent shift) and
+  rejects duplicate recipients; a direct manager-created shift may open the venue offer pipeline (ownership unchanged).
+- **Tests:** `scheduling-offer-abuse-cases.integration.spec.ts` (concurrent resize, stale guard, rollback, foreign 404,
+  shrink 400, replacement 400, missing schedule.create 403, direct-shift pipeline owner-only).
+
+- **Review fix (2026-11-24):** per-recipient windows on sendBulk and create-with-offers must sit inside the shift's own
+  window (400 otherwise) and never extend the shift, so scheduled hours and estimated pay cannot grow from an individual
+  time (FLAGGED pay assumption for the owner). The Venue-Manager request path keeps its wider rule. Tests: windows before
+  the start / after the end refused with the shift and assignments unchanged; a second manager of the same workspace gets
+  404 on the resize and on the pipeline.
+
+## iPhone offline punch queue, encrypted at rest, off by construction (branch feat/iphone-offline-queue, 2026-11-21; M4 Lane B iPhone 1/3; no SQL, no server code)
+- **Surface:** the native iPhone Staff app can now hold attendance actions (check-in, clock-in, break start/end,
+  clock-out) on the phone for a later `POST /attendance/me/sync` (DESIGN `docs/plans/m4-offline/DESIGN.md` §3). It
+  touches attendance and therefore pay. Owner HARD RULE: offline stays off everywhere until M5 payroll adjustments
+  exist and the sync route is pen-tested.
+- **Controls:** (1) Off by construction: saving needs the Info.plist build switch `CrewflowOfflineAttendance` (set in no
+  configuration), a device-key signer (none exists until the server's device-key route; the live instance passes
+  `signer: nil`), the server's `offline.enabled: true` plus a well-formed ticket from `/attendance/me/active`, and a
+  ticket received in this boot less than 16 h ago; anything else fails closed (older server, reboot, malformed ticket,
+  ticket fetch > 10 s). (2) No paid time on the phone: the only time evidence is the boot clock (`CLOCK_MONOTONIC`,
+  counts sleep, + `kern.bootsessionuuid`); `ProcessInfo.systemUptime` is not used (stops in sleep, would date a punch
+  earlier); the wall clock is copied only as `deviceWallClockAt` diagnostics. (3) Entries carry exactly the DESIGN §3.2
+  members, never `organisationId` / `workspaceId` / `staffProfileId` / `status` / `clockInAt` / `clockOutAt` / money.
+  (4) Encrypted at rest in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), keyed by user id, so a
+  second user on the phone never reads, sends or overwrites it; never overwritten when unreadable. (5) D5 limits: 30
+  entries / 48 KB per user, 72 h maximum age on the server-anchored clock (too-old entries are never sent).
+  (6) `clientSeq` is persisted before use and never reused. (7) Each entry is signed over its RFC 8785 canonical bytes
+  (minus `sig`), so a queue edited in storage fails `SIGNATURE_INVALID` on the server.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflinePunchQueueTests.swift` (gate shut by default and in the live build;
+  each gate condition; server `enabled: false` / absent fields / malformed ticket close it; 10 s fetch rule; 16 h and
+  reboot refusals; entry members exact and boot-clock elapsed; no forbidden field; `clientSeq` monotonic across a
+  restart; per-user storage; unreadable queue kept; 30-entry and byte limits; 72 h; dependency checks; settle) and
+  `OfflineCanonicalJSONTests.swift` (RFC 8785 numbers, ordering, escaping, signature input excludes `sig`, tampering
+  changes the bytes). Built and run by `ci-iphone` on macOS (no Swift toolchain on the authoring machine).
+- **Residual:** a jailbroken, hooked app can sign false elapsed times within the server's bounds (DESIGN §2 trade-off:
+  schedule clamp D3, untrusted clock-out never applied D4, manager review before payroll). An encrypted backup restored
+  to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
+  registration are not built (server route missing).
+
+## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
+- **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it
+  while offline mode is off). It sends the caller's own saved attendance actions and reads per-item outcomes.
+- **Controls:** body is `{entries}` only, 1-25 entries in `clientSeq` order, one request at a time; no identifier the
+  server derives is sent. An entry is deleted only on an explicit `applied` / `duplicate` / `replayed` for its own
+  idempotency key; an unknown outcome, a result for another key, an undecodable answer or a timeout keeps it pending
+  (fail closed: never assumed received), and a resend is safe because the server answers `replayed` for a seen key.
+  An unanswered entry ends the run, so no later batch can overtake it. The signed-in user must equal the queue's owner
+  before every request. Rejection codes are stored only when they match the receipt CHECK shape (at most 49
+  characters); staff text comes from a client table, never from the server. Size limits apply to appends only.
+  400/413/422 for a batch: one-by-one resend, the offender parked as undeliverable (still blocks sign-out). 429 honours
+  `Retry-After` (capped at 15 min) for every trigger; failures back off 1 s to 5 min. A ticket in the answer renews
+  an open gate only (10 s rule), so the sync route can never switch offline on.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/OfflineSyncEngineTests.swift` with a mocked URLProtocol through the real
+  APIClient: partial success; 25-entry batches in order with no forbidden member; whole-batch 400; 429 for automatic and
+  manual triggers; `Retry-After` cap; no later batch after an unanswered entry; owner mismatch sends nothing;
+  exponential backoff and its 5-minute cap; 404/500/503; timeout then `replayed` with the same keys; a
+  replayed rejection keeps its code; unknown outcome and malformed code; undecodable 200; 72 h entries never sent;
+  ticket renewal only on an open gate; single flight.
+- **Residual:** a server that answers `applied` for an entry it did not apply would make the phone drop it; the server
+  is the authority and keeps the receipt.
+
+## iPhone Staff clock screen saves unanswered clock actions offline, no timer until confirmed, sign-out guard (branch feat/iphone-offline-clock-wiring, 2026-11-21; M4 Lane B iPhone 3/3, stacked on feat/iphone-offline-sync-client; no SQL, no server code)
+- **Surface:** the Staff clock flow (check-in, clock-in, clock-out) can fall back to the offline queue, the Profile
+  screen lists saved actions, and Log out is guarded. Attendance and pay; the gate is shut in every build (HARD RULE).
+- **Controls:** (1) Online first; an action is saved only when the gate is open AND the online request got no HTTP
+  answer (connection / DNS / TLS failure, connection lost, or the client's own timeout); any HTTP answer, a server or
+  proxy 408 included (now `.http(408)`, distinct from the client timeout), is shown as today and never saved. While
+  saved actions wait, a new punch sends them first; only when that gets no HTTP answer is it saved behind them (or
+  refused with the gate shut). On any answer it goes online (server decides; out of order only pays less, D3), so a
+  server fault can never lock staff out of clocking (security review MEDIUM). The sync request is bound to the queue
+  owner where the bearer token is read; a failed Keychain read is never taken for an empty queue (review LOW). (2) `Idempotency-Key` only while the
+  gate is open, shared by the online attempt and the saved copy (D17), so the server applies it at most once; with the
+  gate shut no request changes. (3) Nothing optimistic: no attendance until the server answers; a saved clock-in shows
+  fixed text, never a ticking timer (D10), with the server-anchored time. (4) `RequestOptions.headers` cannot replace
+  transport headers (Authorization, platform, background flag). (5) D18: Log out with unsent actions asks first (Send
+  now / Discard and log out / Cancel); discard is explicit and never sends; an unreadable queue is never discarded
+  ("Log out and keep them"). (7) Every sync request first checks that the signed-in user owns the queue. (6) An `/attendance/me/active` answer
+  without `offline.enabled: true` + ticket (today's server) shuts the gate and forgets the ticket.
+- **Tests:** `CrewflowTests/Staff/OfflineSync/StaffOfflineStoreTests.swift`: gate shut = no header, nothing saved,
+  today's uncertain message; gate open = saved with the same key, never resent online, no live attendance; timeout
+  saved with the transport retry sharing the key; 409 never saved; a successful read sends and then shows the server's
+  attendance; today's `/me/active` shuts the gate; a 408 answer is never saved; held behind saved ones only when the
+  sync gets no answer (gate shut + no network: refused); any sync answer (500, 429, 400, unknown outcome, undecodable
+  200, gate open or shut) lets the punch go online; an unreadable queue survives sign-out; clock-out after a saved clock-in (still offline, and after the
+  clock-in is received); sign-out count and discard; D10 words; transport headers cannot be forged. The existing
+  StaffStoreTests (no offline wiring) keep proving today's behaviour.
+- **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
+  act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
+  offline path (it needs a canned backend that toggles connectivity and the offline flag).
