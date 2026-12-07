@@ -20,7 +20,7 @@ import { payrollDate } from '../../modules/payroll/services/payroll-allocation';
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessSchema, businessTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -286,9 +286,12 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(s1.map((r) => r.id)).toEqual([ids.minus]);
     const [vmUser] = await adminDataSource.query(`SELECT user_id FROM core.manager_profile WHERE workspace_id = $1 AND type = 'venue' LIMIT 1`, [a.workspaceId]);
     expect(await asUser(vmUser.user_id, `SELECT id FROM core.payroll_adjustment`)).toEqual([]);
-    // Another organisation bound: nothing (tenant predicate).
-    expect(await tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: a.userId, role: '' } as AuthContext,
-      (m) => m.query(`SELECT id FROM core.payroll_adjustment`))).toEqual([]);
+    // Another organisation bound: nothing (tenant predicate). With HWS on, that organisation cannot even resolve A's workspace
+    // schema (Part C1: fail closed before any query).
+    const forged = () => tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: a.userId, role: '' } as AuthContext,
+      (m) => m.query(`SELECT id FROM core.payroll_adjustment`));
+    if (hwsRuntimeOn()) await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
+    else expect(await forged()).toEqual([]);
     // HTTP list: payroll.view only; Venue Manager refused.
     const list = await http().get('/rest/v1/payroll/adjustments?status=approved').set(auth(tokenA));
     expect(list.status).toBe(200);
@@ -358,7 +361,10 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     const upd = await tenantContext.runInTenantContext(ctxOf(a.userId), (m) =>
       m.query(`UPDATE core.hws_cutover_state SET state = 'started' WHERE organisation_id = $1`, [orgId])).then((r: unknown) => (r as [unknown, number])[1], (e: { code: string }) => e.code);
     expect([0, '42501']).toContain(upd);
-    await expect(asUser(a.userId, `DELETE FROM core.hws_cutover_activation`)).rejects.toMatchObject({ code: '42501' });
+    // A DELETE is refused (crewflow_app: no grant, 42501) or deletes nothing (owner login: FORCE RLS, no DELETE policy).
+    const del = await tenantContext.runInTenantContext(ctxOf(a.userId), (m) =>
+      m.query(`DELETE FROM core.hws_cutover_activation`)).then((r: unknown) => (r as [unknown, number])[1], (e: { code: string }) => e.code);
+    expect([0, '42501']).toContain(del);
     // Run facts are insert-only: no UPDATE / DELETE for the runtime (owner) login.
     await expect(asUser(c.userId, `UPDATE core.payroll_run_event SET event = 'opened'`)).rejects.toMatchObject({ code: '42501' });
     await expect(asUser(c.userId, `DELETE FROM core.payroll_run_event`)).rejects.toMatchObject({ code: '42501' });
