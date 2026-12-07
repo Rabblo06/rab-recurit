@@ -351,6 +351,9 @@ execute|login_handoff_create(uuid,text,integer)|crewflow|false
 execute|login_handoff_peek(text,text)|PUBLIC|false
 execute|login_handoff_peek(text,text)|crewflow_app|true
 execute|login_handoff_peek(text,text)|crewflow|false
+execute|mark_shift_rate_resolved(uuid)|PUBLIC|false
+execute|mark_shift_rate_resolved(uuid)|crewflow_app|true
+execute|mark_shift_rate_resolved(uuid)|crewflow|true
 execute|mark_workspace_schema_failed(uuid,text)|PUBLIC|false
 execute|mark_workspace_schema_failed(uuid,text)|crewflow_app|false
 execute|mark_workspace_schema_failed(uuid,text)|crewflow|true
@@ -421,8 +424,16 @@ execute|organisation_slug_taken(citext,uuid)|crewflow_app|true
 execute|organisation_slug_taken(citext,uuid)|crewflow|true
 execute|owner_login_grant_parity_guard()|crewflow_app|false
 execute|owner_login_grant_parity_guard()|crewflow|true
+execute|payroll_adjustment_guard()|crewflow_app|true
+execute|payroll_adjustment_guard()|crewflow|true
+execute|payroll_adjustment_insert_guard()|crewflow_app|true
+execute|payroll_adjustment_insert_guard()|crewflow|true
 execute|payroll_record_guard()|crewflow_app|true
 execute|payroll_record_guard()|crewflow|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow_app|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow|true
+execute|payroll_run_event_insert_guard()|crewflow_app|true
+execute|payroll_run_event_insert_guard()|crewflow|true
 execute|provision_workspace(uuid)|PUBLIC|false
 execute|provision_workspace(uuid)|crewflow_app|true
 execute|provision_workspace(uuid)|crewflow|true
@@ -467,6 +478,14 @@ execute|resolve_released_host_label(text)|crewflow|false
 execute|resolve_workspace_by_host_label(text)|PUBLIC|false
 execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
+execute|staff_document_guard()|crewflow_app|false
+execute|staff_document_guard()|crewflow|true
+execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
+execute|staff_document_offer_block(uuid,text[],date)|crewflow_app|true
+execute|staff_document_offer_block(uuid,text[],date)|crewflow|true
+execute|staff_document_record_scan(uuid,text)|PUBLIC|false
+execute|staff_document_record_scan(uuid,text)|crewflow_app|true
+execute|staff_document_record_scan(uuid,text)|crewflow|true
 execute|suspend_workspace_membership(uuid)|PUBLIC|false
 execute|suspend_workspace_membership(uuid)|crewflow_app|true
 execute|suspend_workspace_membership(uuid)|crewflow|true
@@ -657,6 +676,7 @@ owner|function|login_handoff_cleanup(integer)|rab_secure_owner|definer=true|sear
 owner|function|login_handoff_consume(text,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|login_handoff_create(uuid,text,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|login_handoff_peek(text,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|mark_shift_rate_resolved(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_failed(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_ready(uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_superseded(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -682,7 +702,11 @@ owner|function|organisation_invitation_state(uuid)|rab_secure_owner|definer=true
 owner|function|organisation_is_suspended(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|organisation_slug_taken(citext,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|owner_login_grant_parity_guard()|crewflow|definer=false
+owner|function|payroll_adjustment_guard()|crewflow|definer=false
+owner|function|payroll_adjustment_insert_guard()|crewflow|definer=false
 owner|function|payroll_record_guard()|crewflow|definer=false
+owner|function|payroll_record_holiday_pay_insert_guard()|crewflow|definer=false
+owner|function|payroll_run_event_insert_guard()|crewflow|definer=false
 owner|function|provision_workspace(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|provision_workspace_schema(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|purge_terminal_email_outbox(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -699,6 +723,9 @@ owner|function|resolve_membership_for_session(uuid)|rab_secure_owner|definer=tru
 owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_document_guard()|crewflow|definer=false
+owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|suspend_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|unlink_provider_identities_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|user_owns_manager_workspace(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -786,11 +813,15 @@ owner|table|organisation_ai_model_preference|crewflow
 owner|table|organisation_ai_setting|crewflow
 owner|table|organisation_invitation|rab_secure_owner
 owner|table|organisation_member|crewflow
+owner|table|organisation_payroll_setting|crewflow
 owner|table|organisation|rab_secure_owner
 owner|table|password_reset_token|rab_secure_owner
+owner|table|payroll_adjustment|crewflow
 owner|table|payroll_calendar_period|crewflow
 owner|table|payroll_calendar|crewflow
+owner|table|payroll_record_holiday_pay|crewflow
 owner|table|payroll_record|crewflow
+owner|table|payroll_run_event|crewflow
 owner|table|payroll_run_line|crewflow
 owner|table|payroll_run|crewflow
 owner|table|payslip_document|crewflow
@@ -813,10 +844,14 @@ owner|table|shift_assignment|crewflow
 owner|table|shift_party|crewflow
 owner|table|shift_report|crewflow
 owner|table|shift_request_staff|crewflow
+owner|table|shift_resolved_rate|crewflow
 owner|table|shift_staff_review|crewflow
 owner|table|shift_staff_role|crewflow
 owner|table|shift|crewflow
+owner|table|staff_document_requirement|crewflow
+owner|table|staff_document|crewflow
 owner|table|staff_profile|crewflow
+owner|table|staff_role_rate|crewflow
 owner|table|stored_file|crewflow
 owner|table|upgrade_migration|rab_secure_owner
 owner|table|user_auth_identity|rab_secure_owner
@@ -885,11 +920,15 @@ rls|organisation_ai_model_preference|enable=true|force=true
 rls|organisation_ai_setting|enable=true|force=true
 rls|organisation_invitation|enable=true|force=true
 rls|organisation_member|enable=true|force=true
+rls|organisation_payroll_setting|enable=true|force=true
 rls|organisation|enable=true|force=true
 rls|password_reset_token|enable=true|force=true
+rls|payroll_adjustment|enable=true|force=true
 rls|payroll_calendar_period|enable=true|force=true
 rls|payroll_calendar|enable=true|force=true
+rls|payroll_record_holiday_pay|enable=true|force=true
 rls|payroll_record|enable=true|force=true
+rls|payroll_run_event|enable=true|force=true
 rls|payroll_run_line|enable=true|force=true
 rls|payroll_run|enable=true|force=true
 rls|payslip_document|enable=true|force=true
@@ -912,10 +951,14 @@ rls|shift_assignment|enable=true|force=true
 rls|shift_party|enable=true|force=true
 rls|shift_report|enable=true|force=true
 rls|shift_request_staff|enable=true|force=true
+rls|shift_resolved_rate|enable=true|force=true
 rls|shift_staff_review|enable=true|force=true
 rls|shift_staff_role|enable=true|force=true
 rls|shift|enable=true|force=true
+rls|staff_document_requirement|enable=true|force=true
+rls|staff_document|enable=true|force=true
 rls|staff_profile|enable=true|force=true
+rls|staff_role_rate|enable=true|force=true
 rls|stored_file|enable=true|force=true
 rls|upgrade_migration|enable=true|force=true
 rls|user_auth_identity|enable=true|force=true
@@ -1040,16 +1083,24 @@ table|organisation_invitation|crewflow_app|
 table|organisation_invitation|crewflow|
 table|organisation_member|crewflow_app|S,I,U,D
 table|organisation_member|crewflow|S,I,U,D,T,R,G
+table|organisation_payroll_setting|crewflow_app|S,I
+table|organisation_payroll_setting|crewflow|S,I,U,D,T,R,G
 table|organisation|crewflow_app|S,I,U,D
 table|organisation|crewflow|S,I,U,D,R
 table|password_reset_token|crewflow_app|S,I,U,D
 table|password_reset_token|crewflow|S,I,U,D
+table|payroll_adjustment|crewflow_app|S,I
+table|payroll_adjustment|crewflow|S,I,U,D,T,R,G
 table|payroll_calendar_period|crewflow_app|S,I
 table|payroll_calendar_period|crewflow|S,I,U,D,T,R,G
 table|payroll_calendar|crewflow_app|S,I
 table|payroll_calendar|crewflow|S,I,U,D,T,R,G
+table|payroll_record_holiday_pay|crewflow_app|S,I
+table|payroll_record_holiday_pay|crewflow|S,I,U,D,T,R,G
 table|payroll_record|crewflow_app|S,I
 table|payroll_record|crewflow|S,I,U,D,T,R,G
+table|payroll_run_event|crewflow_app|S,I
+table|payroll_run_event|crewflow|S,I,U,D,T,R,G
 table|payroll_run_line|crewflow_app|S,I
 table|payroll_run_line|crewflow|S,I,U,D,T,R,G
 table|payroll_run|crewflow_app|S,I
@@ -1094,14 +1145,22 @@ table|shift_report|crewflow_app|S,I,U,D
 table|shift_report|crewflow|S,I,U,D,T,R,G
 table|shift_request_staff|crewflow_app|S,I,U,D
 table|shift_request_staff|crewflow|S,I,U,D,T,R,G
+table|shift_resolved_rate|crewflow_app|S
+table|shift_resolved_rate|crewflow|S,I,U,D,T,R,G
 table|shift_staff_review|crewflow_app|S,I,U
 table|shift_staff_review|crewflow|S,I,U,D,T,R,G
 table|shift_staff_role|crewflow_app|S,I,D
 table|shift_staff_role|crewflow|S,I,U,D,T,R,G
 table|shift|crewflow_app|S,I,U,D
 table|shift|crewflow|S,I,U,D,T,R,G
+table|staff_document_requirement|crewflow_app|S,I,D
+table|staff_document_requirement|crewflow|S,I,U,D,T,R,G
+table|staff_document|crewflow_app|S,I
+table|staff_document|crewflow|S,I,U,D,T,R,G
 table|staff_profile|crewflow_app|S,I,U,D
 table|staff_profile|crewflow|S,I,U,D,T,R,G
+table|staff_role_rate|crewflow_app|S,I,D
+table|staff_role_rate|crewflow|S,I,U,D,T,R,G
 table|stored_file|crewflow_app|S,I,U
 table|stored_file|crewflow|S,I,U,D,T,R,G
 table|upgrade_migration|crewflow_app|

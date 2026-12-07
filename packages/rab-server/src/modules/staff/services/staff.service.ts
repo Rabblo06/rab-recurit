@@ -81,7 +81,8 @@ const STAFF_SORT_COLUMNS: Record<string, string> = {
 };
 
 export const STAFF_ROLE_KEY = 'staff';
-export const STAFF_ROLE_PERMISSIONS = [PermissionFlag.OFFER_RESPOND, PermissionFlag.PAYSLIP_VIEW_OWN, PermissionFlag.ATTENDANCE_CLOCK];
+// STAFF_DOCUMENT_OWN: StaffDocumentPermissions1786722310000 (own documents: view + upload, never verify; OWNER DECISION).
+export const STAFF_ROLE_PERMISSIONS = [PermissionFlag.OFFER_RESPOND, PermissionFlag.PAYSLIP_VIEW_OWN, PermissionFlag.ATTENDANCE_CLOCK, PermissionFlag.STAFF_DOCUMENT_OWN];
 const MAX_SEND_ATTEMPTS = 3;
 
 /**
@@ -341,6 +342,18 @@ export class StaffService {
   private assertOwned(ctx: AuthContext, profile: StaffProfile): void {
     if (profile.createdBy === ctx.userId) return;
     throw new NotFoundException('Staff member not found.');
+  }
+
+  /**
+   * Lane C (StaffRoleRateService): the staff profile `id` inside the caller's transaction, under this service's strict
+   * write-path scope (`assertOwned`, the caller's own created_by; no delegated read scope). 404 for a missing profile, a
+   * profile RLS hides (another workspace / organisation) or one outside the caller's scope — never 403.
+   */
+  async findOwnedProfileTx(manager: EntityManager, ctx: AuthContext, id: string): Promise<StaffProfile> {
+    const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
+    if (!profile?.user) throw new NotFoundException('Staff member not found.');
+    this.assertOwned(ctx, profile);
+    return profile;
   }
 
   /**

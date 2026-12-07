@@ -18,6 +18,7 @@ import { Shift } from '../entities/shift.entity';
 import { ShiftAssignment } from '../entities/shift-assignment.entity';
 import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
+import { PayRateRequiredException } from '../utils/pay-rate-rules';
 import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
 import { ROLE_CAP_LOCK_SQL, ROLE_NAME_LOCK_SQL, SchedulingService } from './scheduling.service';
 
@@ -383,6 +384,20 @@ describe('SchedulingService.getRequestedStaff: the approver sees each person\'s 
     expect(service.resolvePayRate).toHaveBeenCalledWith(expect.anything(), { venueId, jobRoleId: otherRole, startsAt: shift.startsAt.toISOString() });
   });
 
+  it('an unpriced per-person role shows payRatePence null (decision 39 refuses it at send), the list still loads', async () => {
+    const service = readFixture({ kind: 'owner', ownerUserId: ctx.userId, delegated: false }, true);
+    service.resolvePayRate = jest.fn().mockRejectedValue(new PayRateRequiredException());
+    const result = await service.getRequestedStaff(ctx, shift.id);
+    expect(result.find((r: any) => r.staffProfileId === differentRole)).toMatchObject({ roleDiffersFromShift: true, payRatePence: null });
+    expect(result.find((r: any) => r.staffProfileId === sameRole)).toMatchObject({ payRatePence: 1500 });
+  });
+
+  it('any other preview error still fails closed (no silent null)', async () => {
+    const service = readFixture({ kind: 'owner', ownerUserId: ctx.userId, delegated: false }, true);
+    service.resolvePayRate = jest.fn().mockRejectedValue(new Error('organisationLocalDate: no organisation time zone is visible'));
+    await expect(service.getRequestedStaff(ctx, shift.id)).rejects.toThrow('no organisation time zone');
+  });
+
   it.each([
     ['a delegated member whose Shift field policy hides pay rates', { kind: 'owner', ownerUserId: 'x', delegated: true }, false],
     ['a Venue Manager (venue scope), even if the field were visible', { kind: 'venue', venueIds: [venueId] }, true],
@@ -401,15 +416,17 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     for (const m of bound.splice(0)) unbindBusinessSchema(m as never);
   });
 
-  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number } = {}) {
-    const shift = { id: randomUUID(), venueId, jobRoleId: roleId, status: 'offered' };
-    const assignment = { id: randomUUID(), shiftId: shift.id, staffProfileId: staffId, workspaceId: ctx.workspaceId, status: 'staff_accepted' } as any;
+  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number; localDay?: string } = {}) {
+    const shift = { id: randomUUID(), venueId, jobRoleId: roleId, status: 'offered', startsAt: new Date('2027-01-04T18:00:00Z'), endsAt: new Date('2027-01-05T02:00:00Z') };
+    // The seat's booked window (21:00Z -> 03:00Z) differs from the shift's: the rate window is judged on THIS start.
+    const assignment = { id: randomUUID(), shiftId: shift.id, staffProfileId: staffId, workspaceId: ctx.workspaceId, status: 'staff_accepted', period: '["2027-01-04 21:00:00+00","2027-01-05 03:00:00+00")' } as any;
     const offer = { id: randomUUID(), status: 'staff_accepted', staffProfileId: staffId, offerKind: 'standard' } as any;
     const venueRate = opts.venueRate === undefined ? 1800 : opts.venueRate;
     const qb: any = {
       where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), orderBy: jest.fn().mockReturnThis(),
       getOne: jest.fn().mockResolvedValue(venueRate == null ? null : { payRatePence: venueRate }),
     };
+    const dayQueries: unknown[][] = [];
     const manager: any = {
       // A live (fake) transaction, bound as a binder would bind it (businessTables(manager)).
       queryRunner: { isReleased: false, isTransactionActive: true },
@@ -422,16 +439,19 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
       createQueryBuilder: jest.fn().mockReturnValue(qb),
       update: jest.fn(),
       findOneByOrFail: jest.fn().mockResolvedValue(offer),
-      query: jest.fn(async (sql: string) => {
+      query: jest.fn(async (sql: string, params?: unknown[]) => {
         if (sql.includes("SET status = 'manager_confirmed'")) return [[{ id: offer.id }], 1];
         if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'offered' }], 1];
-        if (sql.includes('lower(period)')) return [{ starts_at: '2027-01-04T21:00:00Z' }];
+        // Owner decision 40: the organisation-local calendar date of the seat's start (PostgreSQL computes it).
+        if (sql.includes('AT TIME ZONE')) return dayQueries.push(params ?? []), [{ day: opts.localDay ?? '2027-01-04' }];
+        // A request shift never carries the resolved-rate marker (decision 97).
+        if (sql.includes('core.shift_resolved_rate')) return [{ resolved: false }];
         return [];
       }),
     };
     bindBusinessSchema(manager, 'core', null);
     bound.push(manager);
-    return { manager, offer, assignment };
+    return { manager, offer, assignment, qb, dayQueries };
   }
   const confirm = (f: ReturnType<typeof confirmFixture>) =>
     applyOfferConfirmation(f.manager, { record: jest.fn() } as any, { notify: jest.fn() } as any, { record: jest.fn() } as any, ctx, f.offer, f.assignment, ctx.userId);
@@ -470,5 +490,21 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     const f = confirmFixture(otherRole, { venueRate: null, defaultRate: 0 });
     await expect(confirm(f)).rejects.toMatchObject({ response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
     expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, expect.anything(), expect.anything());
+  });
+
+  it('decision 39 (#349): a per-person role whose venue rate in force is 0 is refused at confirmation, never confirmed at £0', async () => {
+    const f = confirmFixture(otherRole, { venueRate: 0, defaultRate: 1700 });
+    await expect(confirm(f)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+    expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, expect.anything(), expect.anything());
+  });
+
+  it('decision 40 (#349): the per-person venue rate window uses the ORGANISATION-LOCAL date of the booked start, both ends inclusive', async () => {
+    // 21:00Z on 4 Jan is 5 Jan in, e.g., Pacific/Auckland: the window is compared with the organisation-local '2027-01-05'.
+    const f = confirmFixture(otherRole, { localDay: '2027-01-05' });
+    await confirm(f);
+    expect(f.dayQueries).toEqual([['2027-01-04T21:00:00.000Z']]);
+    expect(f.qb.andWhere).toHaveBeenCalledWith('r.effective_from <= CAST(:day AS date)', { day: '2027-01-05' });
+    expect(f.qb.andWhere).toHaveBeenCalledWith('(r.effective_to IS NULL OR r.effective_to >= CAST(:day AS date))', { day: '2027-01-05' });
+    expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1800 }));
   });
 });

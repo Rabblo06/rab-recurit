@@ -4,6 +4,8 @@ import { rotateShiftQrLockSql, rotateShiftQrUpdateSql } from './rotate-shift-qr.
 import { SENT_SHIFT_VIEW_SQL, sentShiftsPageAndCountsSql } from './sent-shifts-sql';
 import { ListSentShiftsDto, SentShiftView } from '../dto/list-sent-shifts.dto';
 import { isJobRoleInScope } from '../utils/job-role-scope';
+import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
+import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
 import { resolveVenueOfferStatus } from '../../offer/services/venue-offer-presentation';
 import { venueSummaryCached } from '../../venue/services/venue-summary-cache';
@@ -136,6 +138,33 @@ export const ROLE_NAME_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended
  */
 export const ROLE_CAP_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('request-role-cap:' || $1, 0))";
 
+/** What a Venue Manager may see of a job role (GET /job-roles, venue scope): no rate, no internal user ids. */
+export type VenueManagerJobRoleView = Pick<JobRole, 'id' | 'name' | 'workspaceId' | 'archivedAt'>;
+function toVenueManagerJobRoleView(role: JobRole): VenueManagerJobRoleView {
+  return { id: role.id, name: role.name, workspaceId: role.workspaceId, archivedAt: role.archivedAt ?? null };
+}
+
+/** POST /shifts/request response: the request's identity and envelope only — no pay_rate / charge_rate, no user ids. */
+export type ShiftRequestReceipt = Pick<
+  Shift,
+  'id' | 'venueId' | 'jobRoleId' | 'status' | 'startsAt' | 'endsAt' | 'defaultStartsAt' | 'defaultEndsAt' | 'breakMinutes' | 'requiredCount' | 'createdAt'
+>;
+function toShiftRequestReceipt(shift: Shift): ShiftRequestReceipt {
+  return {
+    id: shift.id,
+    venueId: shift.venueId,
+    jobRoleId: shift.jobRoleId,
+    status: shift.status,
+    startsAt: shift.startsAt,
+    endsAt: shift.endsAt,
+    defaultStartsAt: shift.defaultStartsAt ?? null,
+    defaultEndsAt: shift.defaultEndsAt ?? null,
+    breakMinutes: shift.breakMinutes,
+    requiredCount: shift.requiredCount,
+    createdAt: shift.createdAt,
+  };
+}
+
 @Injectable()
 export class SchedulingService {
   @Inject(MemberAccessPolicyService)
@@ -237,8 +266,9 @@ export class SchedulingService {
    * `Shift`. Rather than leave them unable to see role names on shifts they
    * can otherwise view (a real regression — the web console resolves job
    * role names via a separate `GET /job-roles` call), Venue Managers see
-   * every org job role — role names/default rates are org reference data,
-   * not privacy-sensitive the way Staff/Shift/Offer/Venue are.
+   * every org job role's NAME — names are org reference data. Default rates
+   * are pay data and are not returned to them (listJobRoles projects the
+   * venue branch to id / name / workspaceId / archivedAt).
    */
   private async assertJobRoleOwned(manager: EntityManager, ctx: AuthContext, jobRole: JobRole): Promise<void> {
     if (isJobRoleInScope(await this.resourceScope.resolveTx(manager, ctx), ctx, jobRole)) return;
@@ -250,12 +280,15 @@ export class SchedulingService {
    * shifts through it), so archived roles are still returned — each carries `archivedAt` and pickers hide them. The
    * write side enforces it: a shift or staff profile can never be created with an archived role (409 JOB_ROLE_ARCHIVED).
    */
-  listJobRoles(ctx: AuthContext): Promise<JobRole[]> {
+  listJobRoles(ctx: AuthContext): Promise<Array<JobRole | VenueManagerJobRoleView>> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertFlagTx(manager, ctx, PermissionFlag.SCHEDULE_VIEW, 'Permission required.');
       const scope = await this.resourceScope.resolveTx(manager, ctx);
       if (scope.kind === 'venue') {
-        return manager.find(JobRole, { order: { name: 'ASC' } });
+        // A Venue Manager needs role NAMES (pickers, historical shifts), never pay or who administers the catalogue: the
+        // default rate is pay data and created_by / archived_by are internal user ids. Projected to an explicit allowlist.
+        const roles = await manager.find(JobRole, { order: { name: 'ASC' } });
+        return roles.map(toVenueManagerJobRoleView);
       }
       // The caller's own job roles — or, for a custom workspace-member only, their workspace owner's.
       const roles = await manager.find(JobRole, { where: { createdBy: scope.ownerUserId }, order: { name: 'ASC' } });
@@ -811,15 +844,17 @@ export class SchedulingService {
   }
 
   /**
-   * Rate resolution, `assignment → staff role rate → venue role rate → org
-   * default` (rab-workforce-architecture.md §1 A6) — staff-specific
-   * overrides don't exist yet (no per-staff rate table built), so this
-   * resolves venue role rate → job role default. An explicit `payRatePence`
-   * always wins over both. Public (not private) and takes an already-open,
-   * transaction-participating `manager` — `OfferService.createShiftAndSend`
-   * reuses this rather than duplicating the lookup for its own shift-creation
-   * path. The body lives in utils/resolve-pay-rate.ts (unchanged), shared with
-   * the offer confirmation path for a per-person request role.
+   * Shift rate resolution (rab-workforce-architecture.md §1 A6): explicit `payRatePence` → the venue role rate in force on
+   * the shift's start → the job role default. The staff role rate step is applied per seat, at send and confirmation, never
+   * here (the shift has no staff). Public and transaction-participating: `insertNewShiftTx` (create, createDraftTx,
+   * OfferService.createShiftAndSend, the batch builders) and `submitRequest` call it.
+   *   - Owner decision 40: "in force" uses the shift start's ORGANISATION-LOCAL calendar date (core.organisation.timezone),
+   *     both ends inclusive: `effective_from <= day AND (effective_to IS NULL OR effective_to >= day)`; latest
+   *     effective_from wins.
+   *   - Owner decision 39: a result of £0 (or less) is refused with PayRateRequiredException (409 PAY_RATE_REQUIRED, "Set a
+   *     pay rate for this role first.") instead of creating a £0 shift — including an explicit 0.
+   *   - The body lives in utils/resolve-pay-rate.ts (one implementation), shared with the per-person request role path
+   *     (owner decision 98 a: approver preview, send and confirmation), so both are priced under decisions 39 and 40.
    */
   async resolvePayRate(
     manager: EntityManager,
@@ -874,8 +909,16 @@ export class SchedulingService {
    * → the INSERT (workspace inherited from the venue) → the `shift.created` audit row in the same transaction. The
    * caller's own permission flag is checked by the caller, before this runs. An INSERT value is not a status transition,
    * so `assertTransition` does not apply; only DRAFT and OPEN are accepted as the initial status.
+   * `opts.recurrenceGroupId` is set only by the server-side recurring pattern builder (a server-generated uuid); it is a
+   * separate argument, never a field of `input`, so no client DTO passed as `input` can carry it.
    */
-  async insertNewShiftTx(manager: EntityManager, ctx: AuthContext, input: NewShiftInput, initialStatus: NewShiftStatus): Promise<Shift> {
+  async insertNewShiftTx(
+    manager: EntityManager,
+    ctx: AuthContext,
+    input: NewShiftInput,
+    initialStatus: NewShiftStatus,
+    opts: { recurrenceGroupId?: string } = {},
+  ): Promise<Shift> {
     if (initialStatus !== ShiftStatus.DRAFT && initialStatus !== ShiftStatus.OPEN) throw new ConflictException('A new shift can only start as a draft or open.');
     const { venue } = await this.resolveDraftTargetsTx(manager, ctx, input.venueId, input.jobRoleId);
 
@@ -900,9 +943,21 @@ export class SchedulingService {
       notes: input.notes,
       address: input.address,
       status: initialStatus,
+      recurrenceGroupId: opts.recurrenceGroupId,
       createdBy: ctx.userId,
     });
     const saved = await manager.save(shift);
+    // Owner decisions 41 / 97: only a shift whose rate was RESOLVED here (no typed payRatePence) may later take a staff role
+    // rate. The shift row stores only the number, so a resolved rate is marked in core.shift_resolved_rate, in this same
+    // transaction, by the guarded definer; a typed rate (and every shift created before the marker existed) has no marker.
+    if (input.payRatePence === undefined) {
+      // The marker is bound to the session's workspace; a venue of another workspace is refused with a clear error rather
+      // than the definer's 42501 (in practice resolveDraftTargetsTx already answers 404 for a venue outside the caller's scope).
+      if (saved.workspaceId !== ctx.workspaceId) {
+        throw new ConflictException({ code: 'SHIFT_WORKSPACE_MISMATCH', message: 'This venue belongs to another workspace. Switch to that workspace to create the shift.' });
+      }
+      await markShiftRateResolved(manager, saved.id);
+    }
     // Wave 5 timeline: the lifecycle's first step, in the same transaction (no pay in metadata).
     await this.auditService.record(manager, ctx, AuditAction.SHIFT_CREATED, {
       entityType: 'shift',
@@ -991,6 +1046,8 @@ export class SchedulingService {
       // backstop for any other writer).
       if (shift.archivedAt) throw new ConflictException({ code: 'SHIFT_ARCHIVED', message: 'This draft shift is archived. Restore it before publishing.' });
       assertTransition(SHIFT_TRANSITIONS, shift.status, ShiftStatus.OPEN);
+      // Owner decision 39: a draft priced at £0 (created before the rule) is never published.
+      assertPayRateSet(shift.payRatePence);
       await manager.update(Shift, id, { status: ShiftStatus.OPEN, publishedAt: new Date() });
       await this.auditService.record(manager, ctx, AuditAction.SHIFT_PUBLISHED, { entityType: 'shift', entityId: id, metadata: { previousStatus: shift.status } });
       // C1b realtime (same transaction): shift.updated (published) → shift owner + venue managers. Ids only.
@@ -1143,7 +1200,7 @@ export class SchedulingService {
     throw new ConflictException(`${label} ${names.length === 1 ? 'is' : 'are'} no longer available for this time — they may already be confirmed on another shift.`);
   }
 
-  async submitRequest(ctx: AuthContext, dto: SubmitShiftRequestDto): Promise<Shift> {
+  async submitRequest(ctx: AuthContext, dto: SubmitShiftRequestDto): Promise<ShiftRequestReceipt> {
     if (!await this.permissions.userHasPermission(ctx, PermissionFlag.STAFFING_REQUEST_CREATE)) throw new ForbiddenException('You cannot submit shift requests.');
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       const venue = await this.venueService.assertVenueAccessibleTx(manager, ctx, dto.venueId);
@@ -1284,7 +1341,9 @@ export class SchedulingService {
         organisationId: ctx.organisationId!, eventKey: `shift_request.created:${saved.id}`, eventType: RealtimeEventType.SHIFT_REQUEST_CREATED, entityType: 'shift', entityId: saved.id,
       }, async (m) => [...(await shiftAudience(m, saved.id)), ...(await approverAudience(m, ctx.organisationId!))]);
 
-      return saved;
+      // The submitter is a Venue Manager: the response never carries the resolved pay / charge rate (pay data) or
+      // internal user ids — an explicit allowlist, not the saved entity.
+      return toShiftRequestReceipt(saved);
     });
   }
 
@@ -1297,7 +1356,7 @@ export class SchedulingService {
    * manager even clicks Approve — `OfferService.approveShiftRequest` re-runs
    * this exact same check server-side regardless of what the UI shows.
    */
-  async getRequestedStaff(ctx: AuthContext, shiftId: string): Promise<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; available: boolean; startsAt: Date; endsAt: Date; jobRoleId: string; roleName: string | null; roleDiffersFromShift: boolean; payRatePence?: number }[]> {
+  async getRequestedStaff(ctx: AuthContext, shiftId: string): Promise<{ staffProfileId: string; firstName: string; lastName: string; email: string; stillActive: boolean; available: boolean; startsAt: Date; endsAt: Date; jobRoleId: string; roleName: string | null; roleDiffersFromShift: boolean; payRatePence?: number | null }[]> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertFlagTx(manager, ctx, PermissionFlag.SCHEDULE_VIEW, 'Permission required.');
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
@@ -1339,12 +1398,15 @@ export class SchedulingService {
         const startsAt = row.startsAt ?? defaultAssignmentTime(shift).startsAt, endsAt = row.endsAt ?? defaultAssignmentTime(shift).endsAt;
         const busy = await this.availabilityService.findBusyStaffIds(manager, [row.staffProfileId], startsAt, endsAt, shift.id);
         const roleDiffersFromShift = row.jobRoleId !== shift.jobRoleId;
-        const result: typeof row & { startsAt: Date; endsAt: Date; available: boolean; roleDiffersFromShift: boolean; payRatePence?: number } = {
+        const result: typeof row & { startsAt: Date; endsAt: Date; available: boolean; roleDiffersFromShift: boolean; payRatePence?: number | null } = {
           ...row, startsAt, endsAt, available: !busy.has(row.staffProfileId), roleDiffersFromShift,
         };
         if (showRate) {
+          // Decision 39 refuses a £0 per-person role at send and confirmation; here (display only) an unpriced role shows
+          // `null` ("no rate set yet") instead of failing the whole list, so the approver can see which rate to set first.
           result.payRatePence = roleDiffersFromShift
             ? await this.resolvePayRate(manager, { venueId: shift.venueId, jobRoleId: row.jobRoleId, startsAt: new Date(startsAt).toISOString() })
+              .catch((error: unknown) => { if (error instanceof PayRateRequiredException) return null; throw error; })
             : shift.payRatePence;
         }
         if (!this.memberAccess.isFieldVisible(staffPolicy, 'email')) delete (result as Partial<typeof result>).email;
