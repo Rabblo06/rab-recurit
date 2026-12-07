@@ -298,6 +298,22 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
+      "key": "core.payroll_adjustment(created_by) -> core.user",
+      "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.payroll_adjustment(decided_by) -> core.user",
+      "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.payroll_adjustment(organisation_id) -> core.organisation",
+      "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
+    },
+    {
+      "key": "core.payroll_adjustment(staff_user_id) -> core.user",
+      "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
       "key": "core.payroll_calendar(created_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
@@ -340,6 +356,10 @@
     {
       "key": "core.payroll_run(prepared_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.payroll_run_event(created_by) -> core.user",
+      "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
       "key": "core.payroll_run_line(organisation_id) -> core.organisation",
