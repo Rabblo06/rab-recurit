@@ -1,5 +1,5 @@
 import { ConflictException } from '@nestjs/common';
-import { EntityManager } from 'typeorm';
+import { EntityManager, Raw } from 'typeorm';
 
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 
@@ -26,9 +26,22 @@ export function effectiveRoleSql(shiftAlias: string): string {
   return `COALESCE(${STAFF_ROLE_ALIAS}.job_role_id, ${shiftAlias}.job_role_id)`;
 }
 
-/** The effective role of one person on a shift. */
+/**
+ * The effective role of one person on a shift. The row is bound to the session's organisation AND workspace in the query
+ * itself (`core.current_org()` / `core.current_workspace()`), as defence in depth on top of the table's FORCE RLS, matching
+ * the other lookups of resolveSeatPayRate (the ids come from the locked seat, never the client).
+ */
 export async function effectiveStaffRole(manager: EntityManager, shift: { id: string; jobRoleId: string }, staffProfileId: string): Promise<string> {
-  const row = await manager.findOne(ShiftStaffRole, { where: { shiftId: shift.id, staffProfileId } });
+  const row = await manager.findOne(ShiftStaffRole, {
+    where: {
+      shiftId: shift.id,
+      staffProfileId,
+      // sql-injection-reviewed: `alias` is TypeORM's own column alias; the right-hand side is a constant function call.
+      organisationId: Raw((alias) => `${alias} = core.current_org()`),
+      // sql-injection-reviewed: `alias` is TypeORM's own column alias; the right-hand side is a constant function call.
+      workspaceId: Raw((alias) => `${alias} = core.current_workspace()`),
+    },
+  });
   return row?.jobRoleId ?? shift.jobRoleId;
 }
 

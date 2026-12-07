@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { EmploymentStatus, PermissionFlag, PermissionFlagType } from '@rab/shared';
-import { ConflictException, INestApplication } from '@nestjs/common';
+import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
@@ -13,7 +13,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
-import { BulkOfferResult, OfferService } from '../../modules/offer/services/offer.service';
+import { OfferService } from '../../modules/offer/services/offer.service';
 import { ROLE_NAME_LOCK_SQL, SchedulingService } from '../../modules/scheduling/services/scheduling.service';
 import { VenueService } from '../../modules/venue/services/venue.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -195,6 +195,7 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
   let sibling: TestIdentity; // manager of ANOTHER workspace of the same organisation
   let vm: TestIdentity; // Venue Manager of `venueId`
   let staff: TestIdentity; // on the Venue Manager's team
+  let teammate: TestIdentity; // also on the Venue Manager's team (multi-person requests)
   let outsider: TestIdentity; // same workspace, NOT on the team
   let ctxA: AuthContext;
   let venueId: string;
@@ -272,7 +273,8 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     vm = await factory.createVenueManager(seeded.organisation, { owner: a, venueIds: [venueId], label: 'rpr-vm' });
     staff = await factory.createStaff(seeded.organisation, { owner: a, label: 'rpr-staff' });
     outsider = await factory.createStaff(seeded.organisation, { owner: a, label: 'rpr-outsider' });
-    for (const s of [staff, outsider]) {
+    teammate = await factory.createStaff(seeded.organisation, { owner: a, label: 'rpr-teammate' });
+    for (const s of [staff, outsider, teammate]) {
       await admin.query(`UPDATE ${await businessTableOf(admin, 'staff_profile', s.profileId)} SET employment_status = $2 WHERE id = $1`, [s.profileId, EmploymentStatus.ACTIVE]);
     }
     tokenA = await factory.login(a);
@@ -281,7 +283,7 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     await http()
       .post(`/rest/v1/venue-managers/${vm.profileId}/staff`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ staffProfileIds: [staff.profileId] })
+      .send({ staffProfileIds: [staff.profileId, teammate.profileId] })
       .expect(201);
   });
 
@@ -295,9 +297,12 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
   it('a Venue Manager creates a name-only role in the session workspace, owned by the workspace owner, audited', async () => {
     const name = `Bartender ${SFX}`;
     const res = await createRole({ venueId, name: `  ${name}  ` }).expect(201);
-    expect(res.body).toMatchObject({ name, organisationId: a.organisationId, workspaceId: a.workspaceId, defaultRatePence: 0 });
-    // Stored as the owner's role, but the owner's user id is not returned to the Venue Manager (review I1).
+    expect(res.body).toMatchObject({ name, workspaceId: a.workspaceId });
+    // Stored as the owner's role at a 0 default (rolesNamed below), but the Venue Manager gets the pay-free projection
+    // (review I1, F2): no created_by, no default rate, no organisation id.
     expect(res.body).not.toHaveProperty('createdBy');
+    expect(res.body).not.toHaveProperty('defaultRatePence');
+    expect(res.body).not.toHaveProperty('organisationId');
     expect(await rolesNamed(name)).toEqual([{ id: res.body.id, created_by: a.userId, default_rate_pence: '0' }]);
     const audit = (await admin.query(`SELECT actor_user_id, metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'job_role.created' AND entity_id = $2`, [
       a.organisationId,
@@ -587,20 +592,37 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     expect(await admin.query(`SELECT 1 FROM core.shift_party WHERE party_name = 'Never stored' AND organisation_id = $1`, [a.organisationId])).toEqual([]);
   });
 
-  it('FLAGGED owner decision 39: an unpriced per-person role is not offered (no £0 seat)', async () => {
+  it('owner decision 39 on the per-person path (review F3): a Venue Manager names a role they just created (default 0) for one person; at approval that person is refused REQUEST_ROLE_UNPRICED with no seat and no offer, and the others are still sent', async () => {
     const shiftRole = await scheduling.createJobRole(ctxA, { name: `Barback ${SFX}`, defaultRatePence: 1500 } as never);
     const unpriced = (await createRole({ venueId, name: `Unpriced ${SFX}` }).expect(201)).body as { id: string };
+    expect(await admin.query(`SELECT default_rate_pence FROM ${await jobRoleTable()} WHERE id = $1`, [unpriced.id])).toEqual([{ default_rate_pence: '0' }]);
     const time = window();
-    const res = await asVm('/rest/v1/shifts/request')
-      .send({
-        venueId, jobRoleId: shiftRole.id, ...time, staffRequired: 1, staffProfileIds: [staff.profileId],
-        staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: unpriced.id, ...time }],
-      })
-      .expect(201);
-    const outcome: unknown = await offers.approveShiftRequest(ctxA, res.body.id, {}).then((r) => r, (e: unknown) => e);
-    if (outcome instanceof Error) expect(outcome).toBeInstanceOf(ConflictException);
-    else expect((outcome as BulkOfferResult).results.find((r) => r.staffProfileId === staff.profileId)?.ok).toBe(false);
-    expect(await seatOf(res.body.id, staff.profileId!)).toBeUndefined();
+    const shiftId = (
+      await asVm('/rest/v1/shifts/request')
+        .send({
+          venueId, jobRoleId: shiftRole.id, ...time, staffRequired: 2, staffProfileIds: [staff.profileId, teammate.profileId],
+          staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: unpriced.id, ...time }],
+        })
+        .expect(201)
+    ).body.id as string;
+
+    const approved = await offers.approveShiftRequest(ctxA, shiftId, {});
+    expect(approved.results.find((r) => r.staffProfileId === staff.profileId)).toMatchObject({ ok: false, code: 'REQUEST_ROLE_UNPRICED' });
+    expect(approved.results.find((r) => r.staffProfileId === teammate.profileId)).toMatchObject({ ok: true, offerId: expect.any(String) });
+
+    // The refused person's savepoint rolled back: no shift_assignment and no job_offer exist for them on this shift.
+    const assignmentTable = siblingTable(await businessTableOf(admin, 'shift', shiftId), 'shift_assignment');
+    const offerTable = siblingTable(await businessTableOf(admin, 'shift', shiftId), 'job_offer');
+    expect(await seatOf(shiftId, staff.profileId!)).toBeUndefined();
+    expect(
+      await admin.query(
+        `SELECT o.id FROM ${offerTable} o WHERE o.staff_profile_id = $1 AND (o.offer_batch_id = $2 OR o.shift_assignment_id IN (SELECT id FROM ${assignmentTable} WHERE shift_id = $3))`,
+        [staff.profileId, approved.batchId, shiftId],
+      ),
+    ).toEqual([]);
+    // The teammate (the shift's own role) was sent at the shift's rate.
+    expect(await seatOf(shiftId, teammate.profileId!)).toEqual({ status: 'offered', pay_rate_snapshot_pence: '1500' });
+    expect(await admin.query(`SELECT count(*)::int AS n FROM ${offerTable} WHERE staff_profile_id = $1 AND offer_batch_id = $2`, [teammate.profileId, approved.batchId])).toEqual([{ n: 1 }]);
   });
 
   // ------------------------------------------------------------------------------------------------ team directory

@@ -11287,7 +11287,9 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
     under a burst: the Venue Manager path first takes a per-workspace transaction advisory lock
     (`hashtextextended('request-role-cap:' || workspace, 0)`) before the name lock and the count (integration test: 10
     concurrent different names at 45 → exactly five 201, five 409). Only this path takes it, so the lock order is always
-    cap → name. The response no longer carries `createdBy` (the owner's user id is internal).
+    cap → name. The response is the same pay-free Venue Manager projection as `GET /job-roles`
+    (`toVenueManagerJobRoleView`: `id`, `name`, `workspaceId`, `archivedAt`; review F2): no `createdBy` (the owner's user
+    id is internal), no `defaultRatePence`, no `organisationId` (integration test).
   - *A per-person role sent where it is not priced or reviewed*: `staffAssignments[].jobRoleId` exists only on
     `RequestStaffAssignmentDto`, used only by `SubmitShiftRequestDto`; `POST /shifts/:shiftId/offers/bulk` and
     `POST /shifts/with-offers` keep `RequestedStaffTimeDto`, so the field is a 400 there (`forbidNonWhitelisted`), and
@@ -11303,14 +11305,16 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
     `shift_staff_role` exists only for the request-edit path (`removeRequestedStaffTx`), RLS-scoped.
   - *Mispricing or repricing work*: the shift keeps its own role and rate; a person in a different role is priced by the
     ONE role-level resolver (`utils/resolve-pay-rate.ts`, also behind `SchedulingService.resolvePayRate`: venue role rate
-    in force on the booked start's organisation-local date, both ends inclusive (owner decision 40) → job role default;
+    in force on the organisation-local date of the seat's window start before the replacement/standby trim, both ends
+    inclusive (owner decision 40; lead default, decision 102.2, keeps #311's pre-trim start) → job role default;
     £0 refused (decision 39)), reached through THE seat lookup `resolveSeatPayRate` at send and again at confirmation; it
     never takes a per-staff rate (decision 97: a Venue Manager request never does). The confirmed snapshot is never
     recalculated (a later venue-rate change leaves it, integration test). The client never sends a rate (400).
   - *The approver cannot see the price a Venue Manager's role choice sets*: `GET /shifts/:id/requested-staff` returns, per
     person, `roleDiffersFromShift` and — only to manager scopes whose shift field policy shows `payRate` (owner / Internal
     Manager; a delegated member without the field gets none; a Venue Manager never) — `payRatePence`, resolved for that
-    person's effective role and booked start with the same precedence the send uses. `offer.sent` and `offer.confirmed`
+    person's effective role and the seat's window start (no replacement/standby trim has happened yet at preview) with
+    the same precedence the send uses. `offer.sent` and `offer.confirmed`
     audit rows carry `effectiveJobRoleId` and `payRateSnapshotPence` whenever the person's role differs from the shift's
     (integration test).
   - *Audit*: `job_role.created` (name, `source: venue_manager_request`, venue) in the same transaction; the request's own
@@ -11319,7 +11323,9 @@ same shape as #311's `core.staff_role_rate` (lead decision 2026-11-21).
 - **Owner decision 39 on the per-person path (rework onto #372):** a person whose own role resolves to no rate (> 0) is
   refused at send and at confirmation with 409 `REQUEST_ROLE_UNPRICED` (a role a Venue Manager just created has a 0
   default until a manager prices it) — the same `assertPayRateSet` check as every shift path (#349), re-worded so the
-  approver knows which role to price. Shift-role seats follow #349 / #311 unchanged (409 `PAY_RATE_REQUIRED`). The
+  approver knows which role to price. Shift-role seats follow #349 / #311 unchanged (409 `PAY_RATE_REQUIRED`). On
+  approval of a Venue Manager request the refused person's row is `ok: false, code: 'REQUEST_ROLE_UNPRICED'`, their seat
+  and offer are rolled back (savepoint), and the other people are still sent (integration test, review F3). The
   approver preview (`GET /shifts/:id/requested-staff`) shows `payRatePence: null` for such a person instead of failing
   the list (display only; nothing is created at £0).
 - **FLAGGED (payroll), for the owner:** decision 97 says a stored £0 rate blocks a Venue Manager's request "both when it's

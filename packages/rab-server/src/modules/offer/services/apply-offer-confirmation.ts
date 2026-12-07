@@ -202,13 +202,17 @@ export async function applyOfferConfirmation(
     );
   }
 
-  // Snapshotted at confirmation, not at send or staff-accept (§1 A6), by THE seat rate lookup (resolveSeatPayRate):
+  // Snapshotted at confirmation, not at send or staff-accept (§1 A6), by THE seat rate lookup (resolveSeatPayRate). "In
+  // force" is judged on the seat's window start BEFORE the replacement/standby trim above (`assignment` as loaded, i.e.
+  // `effectiveAssignmentTime(assignment, shift)`; lead default, decision 102.2, keeping #311's choice), never on the trimmed
+  // start now(): a replacement approved after midnight for a seat that started the evening before takes the earlier day's rate.
   //   - a person the Venue Manager requested in a DIFFERENT role (core.shift_staff_role; owner decision 98 a) takes that
-  //     role's rate — venue role rate in force on the seat's booked start, organisation-local, both ends inclusive (decision
-  //     40) → the role's default — never a per-staff rate (decision 97); £0 is refused, 409 REQUEST_ROLE_UNPRICED (39);
+  //     role's rate — venue role rate in force on the seat's window start before the replacement/standby trim,
+  //     organisation-local, both ends inclusive (decision 40) → the role's default — never a per-staff rate (decision 97);
+  //     £0 is refused, 409 REQUEST_ROLE_UNPRICED (39);
   //   - otherwise a rate typed on the shift (decision 41), else the staff member's own rate for this job role in force on the
-  //     seat's booked start, organisation-local (decision 40), else the shift's rate re-read from the row just locked by the
-  //     UPDATE above; £0 refused, 409 PAY_RATE_REQUIRED (39).
+  //     seat's window start before the replacement/standby trim, organisation-local (decision 40), else the shift's rate
+  //     re-read from the row just locked by the UPDATE above; £0 refused, 409 PAY_RATE_REQUIRED (39).
   // Written once here and never recalculated: a later rate change never reprices this confirmed work.
   const seatRate = await resolveSeatPayRate(manager, {
     shiftId: shift.id,

@@ -101,10 +101,14 @@ describe('SchedulingService.createRequestRole (layer 2)', () => {
   it('creates a name-only role in the session workspace, owned by the workspace owner, serialised and audited', async () => {
     const { service, manager } = fixture();
     const role = await service.createRequestRole(ctx, { venueId, name: '  Host  ' });
-    expect(role).toMatchObject({ name: 'Host', organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, defaultRatePence: 0 });
-    // Saved as the workspace owner's role, but the owner's user id is not returned to the Venue Manager (review I1).
-    expect(manager.save).toHaveBeenCalledWith(expect.objectContaining({ createdBy: ownerUserId }));
+    expect(role).toMatchObject({ name: 'Host', workspaceId: ctx.workspaceId, archivedAt: null });
+    // Saved as the workspace owner's role at a 0 default, but the Venue Manager gets the pay-free projection (review I1, F2):
+    // no created_by, no default rate, no organisation id.
+    expect(manager.save).toHaveBeenCalledWith(expect.objectContaining({ createdBy: ownerUserId, defaultRatePence: 0, organisationId: ctx.organisationId }));
+    expect(Object.keys(role).sort()).toEqual(['archivedAt', 'id', 'name', 'workspaceId']);
     expect(role).not.toHaveProperty('createdBy');
+    expect(role).not.toHaveProperty('defaultRatePence');
+    expect(role).not.toHaveProperty('organisationId');
     expect(service.permissions.userHasPermissionTx).toHaveBeenCalledWith(manager, ctx, 'staffing_request.create');
     // F5: the lock key is derived IN SQL from bound parameters (workspace, raw name), never concatenated in TypeScript.
     expect(manager.query).toHaveBeenCalledWith(ROLE_NAME_LOCK_SQL, [ctx.workspaceId, 'Host']);
@@ -498,7 +502,44 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, expect.anything(), expect.anything());
   });
 
-  it('decision 40 (#349): the per-person venue rate window uses the ORGANISATION-LOCAL date of the booked start, both ends inclusive', async () => {
+  it('F1 / decision 102.2: a replacement approved after local midnight takes the rate in force on the seat window start BEFORE the replacement/standby trim', async () => {
+    // Organisation in Europe/Paris (UTC+1 in January). The seat starts 23:30 local on 4 Jan (22:30Z); the replacement is
+    // approved at 00:30 local on 5 Jan (23:30Z), so the trim moves the seat's start to now() = 5 Jan local. Venue rate A
+    // (1800) ends 4 Jan, rate B (2500) starts 5 Jan. Both instants are 4 Jan in UTC: only the pre-trim, organisation-local
+    // day picks A; a regression to the trimmed start would pick B.
+    jest.useFakeTimers({ now: new Date('2027-01-04T23:30:00Z') });
+    try {
+      const f = confirmFixture(otherRole);
+      f.offer.offerKind = 'replacement';
+      f.assignment.period = '["2027-01-04 22:30:00+00","2027-01-05 04:00:00+00")';
+      const parisDay = (iso: string) => new Date(new Date(iso).getTime() + 3_600_000).toISOString().slice(0, 10);
+      const days: string[] = [];
+      const base = f.manager.query.getMockImplementation()!;
+      f.manager.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('AT TIME ZONE')) return [{ day: parisDay(String(params![0])) }];
+        // The database's view after the trim (were anything to re-read it): the seat now starts at the approval instant.
+        if (sql.includes('SELECT lower(period)')) return [{ starts_at: '2027-01-04T23:30:00Z' }];
+        if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'in_progress' }], 1];
+        return base(sql, params);
+      });
+      f.qb.andWhere.mockImplementation((clause: string, p?: { day?: string }) => {
+        if (clause.startsWith('r.effective_from <=') && p?.day) days.push(p.day);
+        return f.qb;
+      });
+      f.qb.getOne.mockImplementation(async () => ({ payRatePence: days[days.length - 1]! <= '2027-01-04' ? 1800 : 2500 }));
+
+      await confirm(f);
+
+      // The trim ran (replacement), yet the rate window was judged on the pre-trim start's local day: 4 Jan -> rate A.
+      expect(f.manager.query.mock.calls.some(([sql]: [string]) => sql.includes('SET period = tstzrange(now()'))).toBe(true);
+      expect(days).toEqual(['2027-01-04']);
+      expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1800 }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('decision 40 (#349): the per-person venue rate window uses the ORGANISATION-LOCAL date of the seat window start, both ends inclusive', async () => {
     // 21:00Z on 4 Jan is 5 Jan in, e.g., Pacific/Auckland: the window is compared with the organisation-local '2027-01-05'.
     const f = confirmFixture(otherRole, { localDay: '2027-01-05' });
     await confirm(f);

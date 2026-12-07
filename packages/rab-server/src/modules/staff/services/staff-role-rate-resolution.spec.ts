@@ -26,6 +26,7 @@ function fakeManager(opts: {
   personRoleId?: string;
   /** The venue role rate PostgreSQL would return for the query built (null = none in force). */
   venueRate?: number | null;
+  /** The job role's default rate; omitted = the JobRole lookup finds no row (null). */
   roleDefault?: number;
 }) {
   const query = jest.fn(async (sql: string, _params: unknown[]) => {
@@ -45,7 +46,9 @@ function fakeManager(opts: {
           }
         : null;
     if (entity === JobRole)
-      return { id: opts.personRoleId, defaultRatePence: opts.roleDefault ?? 0 };
+      return opts.roleDefault === undefined
+        ? null
+        : { id: opts.personRoleId, defaultRatePence: opts.roleDefault };
     return null;
   });
   const venueWhere: Array<{ sql: string; params?: Record<string, unknown> }> =
@@ -201,6 +204,24 @@ describe('resolveSeatPayRate', () => {
       ).toEqual({ jobRoleId: 'role-2' });
     });
 
+    it('the per-person role lookup is bound to the session organisation AND workspace in the query (defence in depth)', async () => {
+      const fake = fakeManager({ personRoleId: 'role-2', venueRate: 1900 });
+      await resolveSeatPayRate(fake.manager, params);
+      const [entity, options] = fake.findOne.mock.calls.find(
+        ([e]) => e === ShiftStaffRole,
+      ) as unknown as [unknown, { where: Record<string, unknown> }];
+      expect(entity).toBe(ShiftStaffRole);
+      const where = options.where;
+      expect(where.shiftId).toBe('shift-1');
+      expect(where.staffProfileId).toBe('staff-1');
+      const sqlOf = (op: unknown) =>
+        (op as { getSql: (alias: string) => string }).getSql('ssr.col');
+      expect(sqlOf(where.organisationId)).toBe('ssr.col = core.current_org()');
+      expect(sqlOf(where.workspaceId)).toBe(
+        'ssr.col = core.current_workspace()',
+      );
+    });
+
     it('falls back to the role default when no venue rate is in force', async () => {
       await expect(
         resolveSeatPayRate(
@@ -218,6 +239,8 @@ describe('resolveSeatPayRate', () => {
       for (const opts of [
         { venueRate: 0 },
         { venueRate: null, roleDefault: 0 },
+        // No venue rate and the JobRole lookup returns null (row not visible / gone): refused, never £0.
+        { venueRate: null },
       ]) {
         await expect(
           resolveSeatPayRate(

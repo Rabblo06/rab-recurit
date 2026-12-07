@@ -312,9 +312,10 @@ export class SchedulingService {
    * concurrent console create of the name is serialised against this check; the existing unique key still turns any other
    * race into 409. At most REQUEST_ROLE_UNPRICED_CAP outstanding unpriced roles from this path per workspace (409
    * REQUEST_ROLE_LIMIT), exact under concurrency (a per-workspace advisory lock taken first). The role's default rate is 0 and no rate field is accepted (400): managers keep rate
-   * administration. Audited as job_role.created. The response omits created_by (the workspace owner's user id).
+   * administration. Audited as job_role.created. The response is the Venue Manager projection (`toVenueManagerJobRoleView`):
+   * no rate, no organisation id, no created_by (the workspace owner's user id).
    */
-  async createRequestRole(ctx: AuthContext, dto: CreateRequestRoleDto): Promise<Omit<JobRole, 'createdBy'>> {
+  async createRequestRole(ctx: AuthContext, dto: CreateRequestRoleDto): Promise<VenueManagerJobRoleView> {
     // Anti mass-assignment for internal callers too (the DTO's forbidNonWhitelisted covers HTTP).
     if (Object.keys(dto ?? {}).some((key) => key !== 'venueId' && key !== 'name')) throw new BadRequestException('Only a venue and a role name can be sent.');
     const name = typeof dto?.name === 'string' ? dto.name.trim() : '';
@@ -381,9 +382,9 @@ export class SchedulingService {
           entityId: role.id,
           metadata: { name, source: 'venue_manager_request', venueId: venue.id },
         });
-        // I1: the owner's user id is internal (whose catalogue the role joins), not something the Venue Manager needs.
-        const { createdBy: _owner, ...created } = role;
-        return created;
+        // I1 / review F2: the Venue Manager gets the same pay-free projection as GET /job-roles (id, name, workspace,
+        // archivedAt) — no default rate, no organisation id, no created_by (the workspace owner's internal user id).
+        return toVenueManagerJobRoleView(role);
       });
     } catch (e) {
       // A concurrent console create of the same exact name: the unique key answers, kept generic (no other row disclosed).

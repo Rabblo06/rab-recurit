@@ -95,6 +95,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong.';
 }
 
+/** The stable `code` of a coded HttpException body (`{ code, message }`), else undefined; never internal detail. */
+function errorCode(error: unknown): { code: string } | Record<string, never> {
+  if (!(error instanceof HttpException)) return {};
+  const response = error.getResponse();
+  const code = typeof response === 'object' && response !== null ? (response as { code?: unknown }).code : undefined;
+  return typeof code === 'string' ? { code } : {};
+}
+
 export interface OfferSummary {
   id: string;
   status: string;
@@ -153,7 +161,8 @@ export interface OfferSummary {
 
 export interface BulkOfferResult {
   batchId: string;
-  results: Array<{ staffProfileId: string; ok: boolean; offerId?: string; message?: string }>;
+  /** `code`: the refusal's stable code when it has one (e.g. REQUEST_ROLE_UNPRICED on a Venue Manager request approval). */
+  results: Array<{ staffProfileId: string; ok: boolean; offerId?: string; message?: string; code?: string }>;
 }
 
 /** The 409 code of a refused multi-shift send: nothing was sent; the body's `results` says why, row by row. */
@@ -1401,7 +1410,7 @@ export class OfferService {
           results.push({ staffProfileId, ok: true, offerId: offer.id });
         } catch (error) {
           await manager.query('ROLLBACK TO SAVEPOINT sp_approve_and_send');
-          results.push({ staffProfileId, ok: false, message: errorMessage(error) });
+          results.push({ staffProfileId, ok: false, message: errorMessage(error), ...errorCode(error) });
         }
       }
 
