@@ -103,6 +103,11 @@ class VenueFixture {
   final reportRequests = <String>[];
   Map<String, dynamic> Function(String path)? reportOverride;
   bool sendFails = false;
+  // Send Shift availability: a 409 STAFF_AVAILABILITY_CONFLICT body returned
+  // by /shifts/request until the request acknowledges it (declared-day, soft),
+  // and a directory that fails for windowed (availability) lookups.
+  Map<String, dynamic>? requestConflict;
+  bool windowedDirectoryFails = false;
   Completer<void>? sending;
   Map<String, dynamic>? sentBody;
   List<Map<String, dynamic>> get shifts => List.generate(
@@ -319,6 +324,9 @@ class VenueFixture {
         final tag = params['tag'];
         final windowed =
             params.containsKey('startAt') && params.containsKey('endAt');
+        if (windowed && windowedDirectoryFails) {
+          return http.Response('{"message":"Internal server error"}', 500);
+        }
         final rows = [
           for (var i = 0; i < staffCount; i++)
             if (!unassigned.contains('staff-$i'))
@@ -382,6 +390,10 @@ class VenueFixture {
       } else if (path == '/shifts/request') {
         posted.add(path);
         sentBody = jsonDecode(r.body) as Map<String, dynamic>;
+        if (requestConflict != null &&
+            sentBody!['acknowledgedAvailabilityConflicts'] == null) {
+          return http.Response(jsonEncode(requestConflict), 409);
+        }
         if (sending != null) await sending!.future;
         if (sendFails) return http.Response('{"message":"Unavailable"}', 503);
         body = {

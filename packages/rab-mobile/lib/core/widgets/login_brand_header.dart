@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import '../../core/widgets/crewflow_identity.dart';
+import 'crewflow_identity.dart';
 
 class LoginBrandHeader extends StatefulWidget {
   const LoginBrandHeader({super.key});

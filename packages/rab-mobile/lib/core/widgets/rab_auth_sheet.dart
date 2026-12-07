@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../theme/tokens.dart';
-import '../../features/auth_flow/login_brand_header.dart';
+import 'login_brand_header.dart';
 import 'rab_round_back_button.dart';
 
 /// The shared bottom sheet for every "docked" auth-flow step (Login,

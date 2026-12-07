@@ -269,6 +269,104 @@ void main() {
     },
   );
 
+  group('Send Shift availability', () {
+    DirectoryUser staff(String id, String first, {bool? available}) =>
+        DirectoryUser.fromJson({
+          'id': id,
+          'firstName': first,
+          'lastName': 'Example',
+          'employmentStatus': 'active',
+          'available': ?available,
+        });
+    Future<void> pickRoleAndSend(WidgetTester tester) async {
+      await tester.tap(find.text('Select role').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bartender'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use Bartender'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Send Shift Offer'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a hard booking conflict is blocked before sending', (
+      tester,
+    ) async {
+      // staff-1 has a confirmed overlapping assignment in the window: the
+      // directory reports it unavailable (the server would refuse it).
+      final source = VenueFixture()..sendAllowed = true;
+      await mount(
+        tester,
+        SendShiftScreen(initialStaff: {'staff-1': staff('staff-1', 'Sam')}),
+        source: source,
+      );
+      await pickRoleAndSend(tester);
+      expect(find.text('Staff not available'), findsOneWidget);
+      expect(source.posted, isEmpty);
+    });
+
+    testWidgets(
+      'a declared-day (soft) conflict is acknowledged and resent with acknowledgedAvailabilityConflicts',
+      (tester) async {
+        final source = VenueFixture()
+          ..sendAllowed = true
+          ..requestConflict = {
+            'statusCode': 409,
+            'code': 'STAFF_AVAILABILITY_CONFLICT',
+            'message':
+                'Alice Example has marked themselves as unavailable on Tuesday.',
+            'totalRecipients': 1,
+            'conflicts': [
+              {
+                'staffProfileId': 'staff-0',
+                'staffName': 'Alice Example',
+                'availableDays': ['Monday', 'Friday'],
+                'conflictDates': [
+                  {'date': '2026-12-08', 'weekday': 'Tuesday'},
+                ],
+              },
+            ],
+            'unknownAvailability': [],
+          };
+        await mount(
+          tester,
+          SendShiftScreen(initialStaff: {'staff-0': staff('staff-0', 'Alice')}),
+          source: source,
+        );
+        await pickRoleAndSend(tester);
+        // Not blocked client-side: the server's 409 asks for acknowledgement.
+        expect(find.text('Staff not available'), findsNothing);
+        expect(find.text('Check staff availability'), findsOneWidget);
+        expect(source.posted, ['/shifts/request']);
+        await tester.tap(find.text('Confirm anyway'));
+        await tester.pumpAndSettle();
+        expect(source.posted, ['/shifts/request', '/shifts/request']);
+        final acks =
+            source.sentBody!['acknowledgedAvailabilityConflicts'] as List;
+        expect((acks.single as Map)['staffProfileId'], 'staff-0');
+        expect(find.text('Shift submitted successfully'), findsOneWidget);
+      },
+    );
+
+    testWidgets('an availability lookup that fails does not block sending', (
+      tester,
+    ) async {
+      final source = VenueFixture()
+        ..sendAllowed = true
+        ..windowedDirectoryFails = true;
+      // Availability unknown everywhere: the server decides.
+      await mount(
+        tester,
+        SendShiftScreen(initialStaff: {'staff-1': staff('staff-1', 'Sam')}),
+        source: source,
+      );
+      await pickRoleAndSend(tester);
+      expect(find.text('Staff not available'), findsNothing);
+      expect(source.posted, ['/shifts/request']);
+      expect(source.sentBody!['staffProfileIds'], ['staff-1']);
+    });
+  });
+
   testWidgets(
     'flag ON: sending preserves supported request payload and checks availability',
     (tester) async {

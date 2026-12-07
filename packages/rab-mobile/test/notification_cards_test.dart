@@ -32,6 +32,44 @@ void main() {
           .load();
     }
   });
+  testWidgets('first load shows a loading indicator, then the list', (
+    t,
+  ) async {
+    final gate = Completer<void>();
+    final provider = NotificationsProvider(
+      ApiClient(
+        httpClient: MockClient((r) async {
+          if (r.url.path.endsWith('/unread-count')) {
+            return http.Response('{"count":0}', 200);
+          }
+          if (r.url.path.endsWith('/notifications')) {
+            await gate.future;
+            return http.Response('[]', 200);
+          }
+          return http.Response('{}', 200);
+        }),
+      ),
+    );
+    await t.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: provider,
+        child: MaterialApp(
+          theme: buildLightTheme(),
+          home: const NotificationsScreen(),
+        ),
+      ),
+    );
+    await t.pump();
+    expect(find.byKey(const ValueKey('notifications-loading')), findsOneWidget);
+    expect(find.text('No notifications yet.'), findsNothing);
+    gate.complete();
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('notifications-loading')), findsNothing);
+    expect(find.text('No notifications yet.'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+    provider.dispose();
+  });
+
   for (final dark in [false, true]) {
     for (final scale in [1.0, 2.0]) {
       testWidgets('Notification reference cards dark=$dark scale=$scale', (

@@ -99,6 +99,14 @@ abstract final class ScheduleToast {
   /// Removes every toast (visible and queued) from [context]'s root overlay.
   static void dismissOn(OverlayState overlay) => _controllers[overlay]?.clear();
 
+  /// Removes only the toast(s) showing exactly [message] (and [title]) from
+  /// [overlay], visible or queued; every other toast stays.
+  static void dismissMessageOn(
+    OverlayState overlay,
+    String message, {
+    String? title,
+  }) => _controllers[overlay]?.removeMatching(message.trim(), title?.trim());
+
   static void dismissAll(BuildContext context) {
     final overlay = overlayOf(context);
     if (overlay != null) _controllers[overlay]?.clear();
@@ -151,6 +159,14 @@ class _ToastController extends ChangeNotifier {
     if (_queue.isNotEmpty) visible.add(_queue.removeFirst());
     if (visible.isEmpty) _removeEntry();
     notifyListeners();
+  }
+
+  void removeMatching(String message, String? title) {
+    bool matches(_ToastData t) => t.message == message && t.title == title;
+    _queue.removeWhere(matches);
+    for (final data in visible.where(matches).toList()) {
+      remove(data);
+    }
   }
 
   void clear() {

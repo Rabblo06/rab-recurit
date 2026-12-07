@@ -81,6 +81,16 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.all(AppSpace.s5),
             children: [
+              // First load: nothing to show yet, so say it is loading (a
+              // refresh keeps the list on screen instead).
+              if (provider.isLoading && provider.notifications.isEmpty)
+                const Padding(
+                  key: ValueKey('notifications-loading'),
+                  padding: EdgeInsets.only(top: AppSpace.s8),
+                  child: Center(
+                    child: CrewSpinner(semanticsLabel: 'Loading notifications'),
+                  ),
+                ),
               if (!provider.isLoading && provider.notifications.isEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: AppSpace.s8),

@@ -299,8 +299,32 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
     // Intrinsic content height grows for long names/accessibility text. Avoid
     // adding artificial blank space proportional to the text scale.
     final height = spacious ? 186.0 : 166.0;
-    // This opens the clock screen; eligibility remains enforced there.
-    final canClock = !loading;
+    // The owner's single "Clock in/out" action is offered only when there
+    // is something to clock: an open attendance, or today's shift that has
+    // not already ended (main's eligibility; the clock screen and the server
+    // still enforce it). A confirmed shift for today that has already ended
+    // is a distinct state from "clockable now".
+    final isCompletedToday =
+        !loading &&
+        live == null &&
+        today != null &&
+        (const {
+              'clockedOut',
+              'complete',
+              'expired',
+              'ended',
+            }.contains(today.presentation?.state) ||
+            (today.presentation == null &&
+                DateTime.now().isAfter(today.endsAt)) ||
+            attendance.history.any(
+              (record) => record.shiftId == today.shiftId && record.hasEnded,
+            ));
+    final canClock =
+        !loading &&
+        (live != null ||
+            (today != null &&
+                !isCompletedToday &&
+                (today.presentation?.isToday ?? data.today != null)));
     return Column(
       key: const ValueKey('organization-view'),
       crossAxisAlignment: CrossAxisAlignment.start,

@@ -277,6 +277,18 @@ void main() {
     expect(find.text('Clock in/out'), findsOneWidget);
     expect(find.text('Clock in'), findsNothing);
     expect(find.text('Clock out'), findsNothing);
+    // Today's shift is already clocked out: nothing left to clock.
+    expect(
+      tester
+          .widget<InkWell>(
+            find.ancestor(
+              of: find.text('Clock in/out'),
+              matching: find.byType(InkWell),
+            ).first,
+          )
+          .onTap,
+      isNull,
+    );
   });
 
   for (final count in [1, 5]) {
@@ -1200,6 +1212,18 @@ void main() {
     expect(find.text('No Shift'), findsOneWidget);
     expect(find.text('Not available'), findsNothing);
     expect(find.text('Clock in/out'), findsOneWidget);
+    // Nothing to clock today: the entry is disabled.
+    expect(
+      tester
+          .widget<InkWell>(
+            find.ancestor(
+              of: find.text('Clock in/out'),
+              matching: find.byType(InkWell),
+            ).first,
+          )
+          .onTap,
+      isNull,
+    );
     await shot(tester, 'schedule-empty');
     await tester.tap(find.text('My Space'));
     await tester.pumpAndSettle();

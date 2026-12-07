@@ -1,3 +1,4 @@
+import 'dart:async';
 import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -268,11 +269,17 @@ class _HistoryContent extends StatefulWidget {
 class _HistoryContentState extends State<_HistoryContent> {
   List<ReportSummary> _rows = [];
   final Set<String> _approved = {};
+  // Per shift: whether every staff row is reviewed, and the summary
+  // signature it was computed from. A detail is fetched again only when that
+  // shift's own summary changed (or after it was opened), never for every
+  // shift on every refresh.
+  final Map<String, ({String signature, bool approved})> _approval = {};
   HistoryPeriod _period = HistoryPeriod.month(DateTime.now());
   int _filter = 0, _generation = 0;
   bool _loading = true;
   String? _error;
   DateTime? _seenRefresh;
+  Timer? _refreshDebounce;
   static const _labels = ['Shifts given', 'Need review', 'Approved'];
   @override
   void initState() {
@@ -280,52 +287,98 @@ class _HistoryContentState extends State<_HistoryContent> {
     _reload();
   }
 
-  Future<void> _reload() async {
+  @override
+  void dispose() {
+    _refreshDebounce?.cancel();
+    super.dispose();
+  }
+
+  static String _signature(ReportSummary r) => [
+    r.shiftStatus,
+    r.reportStatus,
+    r.filledCount,
+    r.staffCount,
+    r.clockedOut,
+    r.noShows,
+    r.lifecycle.displayStatus,
+    r.lifecycle.needsAttendanceReview,
+    r.lifecycle.deliveryState,
+  ].join('|');
+
+  Future<void> _reload({bool background = false}) async {
     final generation = ++_generation;
     final provider = context.read<VenueManagerProvider>();
+    // The current list stays on screen while it refreshes; only a first
+    // load (nothing to show yet) shows the spinner.
     setState(() {
-      _loading = true;
+      _loading = _rows.isEmpty;
       _error = null;
     });
     try {
       final rows = await loadCompleteHistory(
-        (bucket, page) => provider.loadReports(bucket, page: page, limit: 100),
+        (bucket, page) => provider.loadReports(
+          bucket,
+          page: page,
+          limit: 100,
+          background: background,
+        ),
       );
-      final periodRows = rows
-          .where((r) => _period.contains(r.startsAt))
+      final stale = rows
+          .where(
+            (r) =>
+                _period.contains(r.startsAt) &&
+                _approval[r.shiftId]?.signature != _signature(r),
+          )
           .toList();
-      final approved = <String>{};
       // Bounded concurrency; existing scoped detail endpoint is the authority.
-      for (var i = 0; i < periodRows.length; i += 4) {
+      for (var i = 0; i < stale.length; i += 4) {
         if (!mounted || generation != _generation) return;
+        final batch = stale.skip(i).take(4).toList();
         final details = await Future.wait(
-          periodRows.skip(i).take(4).map((r) => provider.loadReport(r.shiftId)),
+          batch.map(
+            (r) => provider.loadReport(r.shiftId, background: background),
+          ),
         );
-        for (final detail in details) {
-          if (detail.staff.isNotEmpty &&
-              detail.staff.every((s) => s.attendanceReviewed)) {
-            approved.add(detail.shiftId);
-          }
+        for (var j = 0; j < batch.length; j++) {
+          final detail = details[j];
+          _approval[batch[j].shiftId] = (
+            signature: _signature(batch[j]),
+            approved:
+                detail.staff.isNotEmpty &&
+                detail.staff.every((s) => s.attendanceReviewed),
+          );
         }
       }
       if (!mounted || generation != _generation) return;
+      final ids = rows.map((r) => r.shiftId).toSet();
+      _approval.removeWhere((id, _) => !ids.contains(id));
       setState(() {
         _rows = rows;
         _approved
           ..clear()
-          ..addAll(approved);
+          ..addAll([
+            for (final e in _approval.entries)
+              if (e.value.approved) e.key,
+          ]);
         _loading = false;
       });
     } catch (e) {
       if (!mounted || generation != _generation) return;
+      final message = userMessageFor(
+        e,
+        fallback: 'Could not load all history. Please retry.',
+      );
+      if (_rows.isNotEmpty) {
+        // Keep what is on screen; say the refresh failed.
+        setState(() => _loading = false);
+        ScheduleToast.show(context, message, kind: ScheduleMessageKind.error);
+        return;
+      }
       setState(() {
         _rows = [];
         _approved.clear();
         _loading = false;
-        _error = userMessageFor(
-          e,
-          fallback: 'Could not load all history. Please retry.',
-        );
+        _error = message;
       });
     }
   }
@@ -340,6 +393,8 @@ class _HistoryContentState extends State<_HistoryContent> {
             : VenueSentShiftDetail(shiftId: report.shiftId),
       ),
     );
+    // Anything may have changed for this shift while it was open.
+    _approval.remove(report.shiftId);
     if (mounted) await _reload();
   }
 
@@ -352,8 +407,11 @@ class _HistoryContentState extends State<_HistoryContent> {
       final hadRefresh = _seenRefresh != null;
       _seenRefresh = refresh;
       if (hadRefresh) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _reload();
+        // Provider refreshes can arrive in bursts (realtime, resume, pull to
+        // refresh elsewhere): one quiet reload after they settle.
+        _refreshDebounce?.cancel();
+        _refreshDebounce = Timer(const Duration(milliseconds: 600), () {
+          if (mounted) _reload(background: true);
         });
       }
     }

@@ -621,11 +621,13 @@ class VenueManagerProvider extends ChangeNotifier {
       '${endAt == null ? '' : '&endAt=${Uri.encodeQueryComponent(endAt.toUtc().toIso8601String())}'}'
       '${excludeShiftId == null ? '' : '&excludeShiftId=${Uri.encodeQueryComponent(excludeShiftId)}'}',
     );
+    final users = (response['data'] as List)
+        .map((j) => DirectoryUser.fromJson(j as Map<String, dynamic>))
+        .toList();
+    // A missing total ends paging at this page instead of throwing.
     return (
-      users: (response['data'] as List)
-          .map((j) => DirectoryUser.fromJson(j as Map<String, dynamic>))
-          .toList(),
-      total: response['total'] as int,
+      users: users,
+      total: (response['total'] as num?)?.toInt() ?? users.length,
     );
   }
 
@@ -867,12 +869,11 @@ class VenueManagerProvider extends ChangeNotifier {
               background: background,
             )
             as Map<String, dynamic>;
-    return (
-      rows: (json['data'] as List)
-          .map((r) => ReportSummary.fromJson(r as Map<String, dynamic>))
-          .toList(),
-      total: (json['total'] as num).toInt(),
-    );
+    final rows = (json['data'] as List)
+        .map((r) => ReportSummary.fromJson(r as Map<String, dynamic>))
+        .toList();
+    // A missing total ends paging at this page instead of throwing.
+    return (rows: rows, total: (json['total'] as num?)?.toInt() ?? rows.length);
   }
 
   Future<({StaffReview? review, bool editable})> loadReview(

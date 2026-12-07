@@ -13,6 +13,7 @@ import 'package:rab_staff/core/widgets/history_period.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
 import 'package:rab_staff/features/venue_manager/shift_report.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
+import 'support/biometric_test_support.dart';
 
 ReportSummary summary(String id, DateTime date, {bool review = false}) =>
     ReportSummary.fromJson({
@@ -50,6 +51,7 @@ class HistoryFixture extends VenueManagerProvider {
   }
   bool approved = false, fail = false;
   final calls = <String>[];
+  final detailCalls = <String>[];
   DateTime get day =>
       DateTime(DateTime.now().year, DateTime.now().month, 4, 12);
   @override
@@ -84,8 +86,9 @@ class HistoryFixture extends VenueManagerProvider {
   Future<ShiftReportDetail> loadReport(
     String id, {
     bool background = false,
-  }) async =>
-      ShiftReportDetail.fromJson({
+  }) async {
+    detailCalls.add(id);
+    return ShiftReportDetail.fromJson({
         'shiftId': id,
         'roleName': 'Bartender',
         'venueName': 'The Riverside Hotel',
@@ -105,6 +108,14 @@ class HistoryFixture extends VenueManagerProvider {
             },
         ],
       });
+  }
+
+  /// A provider refresh with nothing changed on the server.
+  void touch() {
+    updatedAt = updatedAt!.add(const Duration(seconds: 1));
+    notifyListeners();
+  }
+
   void reviewAll() {
     approved = true;
     updatedAt = updatedAt!.add(const Duration(seconds: 1));
@@ -231,6 +242,9 @@ void main() {
     expect(find.text('Bartender reviewed'), findsOneWidget);
     // Review submission elsewhere refreshes the authoritative provider timestamp.
     f.reviewAll();
+    // Provider refreshes are debounced into one quiet reload.
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 700));
     await t.pumpAndSettle();
     expect(find.text('2'), findsOneWidget);
     expect(find.text('Bartender review'), findsOneWidget);
@@ -239,6 +253,58 @@ void main() {
     expect(find.text('Nothing to review'), findsOneWidget);
     expect(t.takeException(), isNull);
   });
+  test('a list response without total ends paging instead of throwing', () async {
+    stubSecureStorageChannel({'rab.accessToken': 'test'});
+    addTearDown(clearSecureStorageChannel);
+    final provider = VenueManagerProvider(
+      ApiClient(
+        httpClient: MockClient(
+          (r) async => http.Response(
+            r.url.path.endsWith('/venue-directory')
+                ? '{"data":[{"id":"staff-0","firstName":"Alice","lastName":"Example","employmentStatus":"active"}]}'
+                : '{"data":[]}',
+            200,
+          ),
+        ),
+      ),
+      'fixture',
+    );
+    addTearDown(provider.dispose);
+    final reports = await provider.loadReports('history');
+    expect(reports.total, 0);
+    final users = await provider.searchUsers('', 1);
+    expect(users.total, 1);
+  });
+  testWidgets(
+    'refreshes are debounced, keep the list on screen, and refetch only changed shifts',
+    (t) async {
+      final f = HistoryFixture();
+      await mount(t, f);
+      expect(f.detailCalls.toSet(), {'review', 'overlap', 'reviewed'});
+      f.detailCalls.clear();
+      final listCalls = f.calls.length;
+      // A burst of provider refreshes with nothing changed.
+      for (var i = 0; i < 3; i++) {
+        f.touch();
+        await t.pump(const Duration(milliseconds: 100));
+      }
+      // The list never blanks while it refreshes.
+      expect(find.text('Bartender review'), findsOneWidget);
+      await t.pump(const Duration(milliseconds: 700));
+      expect(find.text('Bartender review'), findsOneWidget);
+      await t.pumpAndSettle();
+      // One reload (3 list pages), and no detail was fetched again.
+      expect(f.calls.length - listCalls, 3);
+      expect(f.detailCalls, isEmpty);
+      // Only the shift whose summary changed is fetched again.
+      f.reviewAll();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 700));
+      await t.pumpAndSettle();
+      expect(f.detailCalls, ['review']);
+      expect(t.takeException(), isNull);
+    },
+  );
   testWidgets(
     'failed pagination hides totals and partial cards, retry recovers',
     (t) async {

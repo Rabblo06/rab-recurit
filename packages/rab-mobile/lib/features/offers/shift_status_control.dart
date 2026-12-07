@@ -72,17 +72,12 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
   Widget build(BuildContext context) {
     final provider = context.watch<OffersProvider>();
     final p = widget.offer.presentation;
-    // The owner's December copy shows a worked shift whose post-shift window
-    // has closed as "Complete". The server's 'expired' state also covers an
-    // offer that expired unanswered (never worked), so only a shift with a
-    // server clock-in reads as "Complete"; an unworked one stays "Expired".
-    final workedAndClosed = p?.state == 'expired' && p?.clockInAt != null;
+    // "Complete" only for a worked shift (StaffShiftPresentation.workedAndClosed).
+    final workedAndClosed = p?.workedAndClosed == true;
     // An acceptance still waiting for a manager reads as exactly that (the
     // projection's generic 'pending' covers open offers too).
     var label = widget.offer.isAwaitingManagerConfirmation
         ? ConfirmationDeadlineCopy.awaiting
-        : workedAndClosed
-        ? 'Complete'
         : p?.label ?? widget.fallback;
     if (!widget.reconciling && p?.state == 'live' && p?.clockInAt != null) {
       final now = provider.trustedNow ?? p!.serverNow;

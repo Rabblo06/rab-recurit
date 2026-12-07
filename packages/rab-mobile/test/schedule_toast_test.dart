@@ -246,6 +246,32 @@ void main() {
     expect(_cards, findsNothing);
   });
 
+  testWidgets('dismissing one message keeps every other toast', (tester) async {
+    final context = await _mount(tester);
+    final overlay = ScheduleToast.overlayOf(context)!;
+    ScheduleToast.show(
+      context,
+      'Checking your credentials...',
+      title: 'Signing in',
+    );
+    ScheduleToast.show(
+      context,
+      'Connection lost.',
+      kind: ScheduleMessageKind.error,
+    );
+    await tester.pump();
+    expect(_cards, findsNWidgets(2));
+    ScheduleToast.dismissMessageOn(
+      overlay,
+      'Checking your credentials...',
+      title: 'Signing in',
+    );
+    await tester.pump();
+    expect(_cards, findsOneWidget);
+    expect(find.text('Connection lost.'), findsOneWidget);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('an identical message and kind is not stacked twice', (
     tester,
   ) async {

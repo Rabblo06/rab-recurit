@@ -139,7 +139,14 @@ void main() {
     await reachPasswordForm(tester, auth);
 
     expect(find.text('Verify your sign-in'), findsNothing);
-    expect(find.textContaining('Set it up in the Crewflow web console'), findsOneWidget);
+    // Shown inline on the sheet (persistent) and as a toast (transient).
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('login-error')),
+        matching: find.textContaining('Set it up in the Crewflow web console'),
+      ),
+      findsOneWidget,
+    );
     expect(cancelled, [
       {'challengeToken': 'mfc_enrol'},
     ]);

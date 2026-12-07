@@ -37,6 +37,8 @@ class LoginSheetContent extends StatefulWidget {
 }
 
 class _LoginSheetContentState extends State<LoginSheetContent> {
+  static const _checkingMessage = 'Checking your credentials...';
+  static const _checkingTitle = 'Signing in';
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   String _error = '';
@@ -77,8 +79,8 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
     if (overlay != null) {
       ScheduleToast.showOn(
         overlay,
-        'Checking your credentials...',
-        title: 'Signing in',
+        _checkingMessage,
+        title: _checkingTitle,
         duration: const Duration(seconds: 30),
       );
     }
@@ -135,7 +137,12 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       }
     } finally {
       if (overlay != null && overlay.mounted) {
-        ScheduleToast.dismissOn(overlay);
+        // Only this sign-in's progress toast; any other toast stays.
+        ScheduleToast.dismissMessageOn(
+          overlay,
+          _checkingMessage,
+          title: _checkingTitle,
+        );
         if (mounted && _error.isNotEmpty) {
           ScheduleToast.showOn(
             overlay,
@@ -316,6 +323,25 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // The failure stays on the sheet (wrong credentials, 429 wait,
+          // server fault) after the toast has gone, and also when there is
+          // no overlay to show a toast on.
+          if (_error.isNotEmpty) ...[
+            Container(
+              key: const ValueKey('login-error'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(AppSpace.s3),
+              decoration: BoxDecoration(
+                color: colors.dangerSoft,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+              ),
+              child: Text(
+                _error,
+                style: TextStyle(color: colors.danger, fontSize: 13),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           AuthPrimaryButton(
             label: _loading ? 'Signing in...' : 'Sign In',
             icon: Icons.key_outlined,

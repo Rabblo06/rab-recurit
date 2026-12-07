@@ -105,6 +105,13 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       breaks.text = '${e.json['breakMinutes'] ?? 0}';
     }
     draft.select(widget.initialStaff, startsAt, endsAt);
+    // Staff chosen before this screen (Users quick action) have not been
+    // checked against this shift's window yet.
+    if (widget.initialStaff.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) refreshAssignmentAvailability();
+      });
+    }
   }
 
   @override
@@ -160,12 +167,25 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         });
       }
     } catch (_) {
-      // Advisory presentation only. Submission performs a fresh, blocking check.
+      // Unknown, not unavailable: nothing is blocked on a failed lookup (the
+      // server still refuses a real booking conflict when the shift is sent).
       if (mounted && generation == availabilityGeneration) {
-        setState(assignmentAvailability.clear);
+        setState(() {
+          assignmentAvailability
+            ..clear()
+            ..addAll({for (final a in assignments) a.staff.id: null});
+        });
       }
     }
   }
+
+  /// The server-evaluated availability for [a]'s current window: the latest
+  /// refresh for the selection, else what the picker returned. Null when
+  /// unknown (never treated as unavailable).
+  bool? knownAvailability(StaffAssignmentDraft a) =>
+      assignmentAvailability.containsKey(a.staff.id)
+      ? assignmentAvailability[a.staff.id]
+      : a.staff.available;
 
   Future<void> chooseStaff() async {
     final result = await Navigator.of(context).push<Map<String, DirectoryUser>>(
@@ -909,67 +929,66 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       setState(() => error = 'Break must be shorter than the shift.');
       return;
     }
+    // Hard booking conflict: the directory's `available: false` is the
+    // server's own check for a confirmed, overlapping assignment in this
+    // person's window (AvailabilityService.findBusyStaffIds). The server
+    // refuses those even with an acknowledgement, so they stop here, using
+    // the availability already loaded for the current selection and times
+    // (no extra request per Send). Unknown availability never blocks: the
+    // server decides. Declared-day (soft) conflicts are not blocked here;
+    // they come back as a 409 STAFF_AVAILABILITY_CONFLICT and are
+    // acknowledged in the sheet below.
+    final hard = draft.assignments.values
+        .where((a) => knownAvailability(a) == false)
+        .firstOrNull;
+    if (hard != null) {
+      final review = await showScheduleSheet<bool>(
+        context: context,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        animationStyle: MediaQuery.disableAnimationsOf(context)
+            ? AnimationStyle.noAnimation
+            : null,
+        builder: (sheet) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Icon(
+              Icons.warning_amber_rounded,
+              color: Colors.amber,
+              size: 32,
+            ),
+            const Text(
+              'Staff not available',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+            Text(
+              '${hard.staff.name} is not available for this shift. Review your staff selection to continue.',
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(sheet, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.black,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(44, 48),
+              ),
+              onPressed: () => Navigator.pop(sheet, true),
+              child: const Text('Review selection'),
+            ),
+          ],
+        ),
+      );
+      if (mounted && review == true) await chooseStaff();
+      return;
+    }
     setState(() {
       busy = true;
       error = null;
     });
     var mutationStarted = false;
     try {
-      for (final assignment in draft.assignments.values) {
-        final current = await lookupAssignment(assignment);
-        if (current == null) {
-          if (mounted) {
-            setState(
-              () => error =
-                  'Staff selection has changed. Review your selection before sending.',
-            );
-          }
-          return;
-        }
-        if (current.available == false) {
-          if (!mounted) return;
-          final review = await showScheduleSheet<bool>(
-            context: context,
-            backgroundColor: Theme.of(context).colorScheme.surface,
-            animationStyle: MediaQuery.disableAnimationsOf(context)
-                ? AnimationStyle.noAnimation
-                : null,
-            builder: (sheet) => Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Icon(
-                  Icons.warning_amber_rounded,
-                  color: Colors.amber,
-                  size: 32,
-                ),
-                const Text(
-                  'Staff not available',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-                ),
-                Text(
-                  '${assignment.staff.name} is not available for this shift. Review your staff selection to continue.',
-                ),
-                TextButton(
-                  onPressed: () => Navigator.pop(sheet, false),
-                  child: const Text('Cancel'),
-                ),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: Colors.black,
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(44, 48),
-                  ),
-                  onPressed: () => Navigator.pop(sheet, true),
-                  child: const Text('Review selection'),
-                ),
-              ],
-            ),
-          );
-          if (mounted && review == true) await chooseStaff();
-          return;
-        }
-      }
       final dynamic response;
       if (createdId == null) {
         mutationStarted = true;
@@ -1063,6 +1082,8 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
             'staffAssignments': draft.assignments.values
                 .map((a) => a.toJson(includeRole: partyAndRoles))
                 .toList(),
+            'acknowledgedAvailabilityConflicts':
+                ?acknowledgedAvailabilityConflicts,
           },
         );
       }

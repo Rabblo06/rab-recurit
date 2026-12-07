@@ -11,6 +11,8 @@ import 'package:rab_staff/features/home/attendance_provider.dart';
 import 'package:rab_staff/features/home/home_dashboard_data.dart';
 import 'package:rab_staff/features/offers/offers_provider.dart';
 import 'package:rab_staff/features/offers/schedule_offer_detail_screen.dart';
+import 'package:rab_staff/features/offers/offer_detail_ui_state.dart';
+import 'package:rab_staff/features/calendar/calendar_presentation.dart';
 import 'support/biometric_test_support.dart';
 
 Map<String, dynamic> fixture(
@@ -157,6 +159,37 @@ void main() {
       attendance.dispose();
     });
   }
+  test('expired reads Complete only for a worked shift, on every surface', () {
+    final worked = OfferSummary.fromJson(
+      fixture('expired', clockInAt: '2026-09-22T09:00:00Z'),
+    );
+    final unworked = OfferSummary.fromJson(fixture('expired'));
+    expect(worked.presentation!.workedAndClosed, isTrue);
+    expect(worked.presentation!.label, 'Complete');
+    expect(worked.presentation!.homeLabel, 'Complete');
+    expect(calendarStatus(worked), CalendarStatus.complete);
+    expect(
+      OfferDetailUiState.resolve(
+        offer: worked,
+        active: null,
+        history: const [],
+        clockableShiftId: null,
+      ),
+      OfferDetailUiState.completed,
+    );
+    expect(unworked.presentation!.workedAndClosed, isFalse);
+    expect(unworked.presentation!.label, 'Expired');
+    expect(calendarStatus(unworked), CalendarStatus.expired);
+    expect(
+      OfferDetailUiState.resolve(
+        offer: unworked,
+        active: null,
+        history: const [],
+        clockableShiftId: null,
+      ),
+      OfferDetailUiState.expired,
+    );
+  });
   test('Home picks authoritative live before today and future', () {
     final next = OfferSummary.fromJson({
       ...fixture('confirmed', today: false),
