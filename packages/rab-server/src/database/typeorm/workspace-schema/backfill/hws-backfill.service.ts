@@ -2,7 +2,8 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 
-import { SchemaResolverService, workspaceSchemaName, WorkspaceRoutingError } from '../../../../engine/core-modules/tenant/schema-resolver.service';
+import { SchemaResolverService, WorkspaceRoutingError } from '../../../../engine/core-modules/tenant/schema-resolver.service';
+import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../../engine/core-modules/tenant/workspace-schema-name';
 import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
 import { WORKSPACE_TABLES } from '../provision-workspace-schema';
 import { WORKSPACE_TABLE_COPY_ORDER } from './fk-graph';
@@ -46,8 +47,8 @@ type BackfillRoute = 'serving' | 'cutover-copy';
 interface RoutedCandidate extends WorkspaceCandidate {
   readonly route: BackfillRoute;
 }
-/** The same statement and key as HwsCutover's enter() (hws-cutover.ts), so both serialise on one lock per workspace. */
-export const HWS_CUTOVER_WORKSPACE_LOCK_SQL = 'SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))';
+/** The same statement and key as HwsCutover's enter() (one definition: tenant/workspace-schema-name.ts, review A-2). */
+export { HWS_CUTOVER_WORKSPACE_LOCK_SQL };
 const routed = (ctx: WorkspaceCandidate, route: BackfillRoute): RoutedCandidate => ({ workspaceId: ctx.workspaceId, organisationId: ctx.organisationId, route });
 
 export interface TableDryRunReport {

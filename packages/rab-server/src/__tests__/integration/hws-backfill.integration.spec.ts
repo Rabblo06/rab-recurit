@@ -637,7 +637,16 @@ describeIfDb('hws:backfill (integration)', () => {
       // The copy reaches its first physical read and blocks on S's lock (an ungranted advisory lock request appears).
       const deadline = Date.now() + 30_000;
       for (;;) {
-        const [{ n }] = (await adminDataSource.query(`SELECT count(*)::int AS n FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND NOT granted`)) as Array<{ n: number }>;
+        // Review A-3: exactly THIS workspace's key, not any advisory wait in the cluster. A one-bigint advisory key shows as
+        // classid = high 32 bits, objid = low 32 bits, objsubid = 1 (hashtext is int4, sign-extended to bigint).
+        const [{ n }] = (await adminDataSource.query(
+          `SELECT count(*)::int AS n FROM pg_catalog.pg_locks l
+            WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1
+              AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
+              AND l.classid = ((pg_catalog.hashtext($1)::bigint >> 32) & 4294967295)::pg_catalog.oid
+              AND l.objid = (pg_catalog.hashtext($1)::bigint & 4294967295)::pg_catalog.oid`,
+          [a.schemaName],
+        )) as Array<{ n: number }>;
         if (n > 0) break;
         if (settled || Date.now() > deadline) throw new Error(`the cutover copy never waited on the workspace lock (settled=${settled})`);
         await new Promise((r) => setTimeout(r, 100));

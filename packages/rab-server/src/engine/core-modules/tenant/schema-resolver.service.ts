@@ -6,34 +6,10 @@ import { codeWorkspaceStructureLevel } from '../upgrade/workspace-structure-leve
 import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverCopyRefused, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
 import { isUpgradeBlocked } from '../upgrade/workspace-upgrade-block';
 import { CachedResolvedSchema, WorkspaceMetadataCacheService } from '../entity-cache/workspace-metadata-cache.service';
+import { workspaceSchemaName } from './workspace-schema-name';
 
-/**
- * The ONE canonical builder of a workspace schema name (Hyper Workspace Phase 3, steps 2 and 8).
- * Nothing else may build `workspace_…` identifiers.
- *
- * - Input must be a UUID in any letter case, with or without hyphens. Anything else throws.
- * - Output is `workspace_` + the 32 lowercase hex digits (42 characters, under PostgreSQL's 63-byte limit).
- * - The database enforces the same derivation: core.workspace_schema_registry CHECK
- *   (schema_name = 'workspace_' || replace(workspace_id::text,'-','')). A test asserts both agree.
- *
- * Inputs are server-derived workspace ids only. Never a request field, route parameter, header, JWT claim or DTO.
- */
-export const WORKSPACE_SCHEMA_PREFIX = 'workspace_';
-
-const UUID_PATTERN = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
-const SCHEMA_NAME_PATTERN = /^workspace_[0-9a-f]{32}$/;
-
-export function workspaceSchemaName(workspaceId: unknown): string {
-  if (typeof workspaceId !== 'string' || !UUID_PATTERN.test(workspaceId)) {
-    throw new Error('Workspace id must be a UUID.');
-  }
-  const name = WORKSPACE_SCHEMA_PREFIX + workspaceId.replace(/-/g, '').toLowerCase();
-  if (!SCHEMA_NAME_PATTERN.test(name)) {
-    // Unreachable when the input passed UUID_PATTERN; kept as a fail-closed backstop.
-    throw new Error('Derived workspace schema name failed canonical check.');
-  }
-  return name;
-}
+// The canonical builder lives in a pure module (review A-2) so the HwsCutover command can import it too; re-exported here.
+export { WORKSPACE_SCHEMA_PREFIX, workspaceSchemaName } from './workspace-schema-name';
 
 /** Schema versions this runtime knows how to route to. Raise deliberately when a new template version ships. */
 export const SUPPORTED_WORKSPACE_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1]);
