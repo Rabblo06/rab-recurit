@@ -10747,3 +10747,36 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## SMTP-TLS-01: STARTTLS required for outbound SMTP; plain-text SMTP refused in production (branch fix/smtp-require-tls, 2026-12-07; no SQL)
+- **Finding (security finding format, architecture §5.8).** Severity: **Medium** (confidentiality of credentials and of
+  account-takeover links; higher on hosts that block port 465, e.g. DigitalOcean droplets block 25 / 465 / 587, so the relay is
+  reached on another port with STARTTLS). Actor: anyone on the network path between rab-worker (or rab-api) and the SMTP relay.
+  Action: strips `STARTTLS` from the relay's EHLO answer (or the relay simply does not offer it). Consequence before: nodemailer's
+  default STARTTLS is opportunistic, so the Worker carried on in clear text: `AUTH` with the relay password, then every message
+  body, including password-reset, activation and invitation links (account takeover). Separately, `EMAIL_SMTP_NO_TLS=true` was
+  accepted in production, and an admin's "STARTTLS" SMTP test could fall back to clear text with the stored SMTP password.
+- **Where (before the fix):** `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts:37-38` (`secure` only for
+  port 465, `requireTLS` never set); the same options in the admin probes `platform-admin/admin-health.service.ts:244-245` and
+  `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:245-246` (`encryption: 'starttls'`
+  not enforced); `environment/env.validation.ts:318` (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
+- **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false), and a development-only switch with no
+  production refusal (fail-open configuration).
+- **Fix:** one pure helper, `email/smtp-tls-options.ts` `smtpTlsOptions(port, noTls)`: port 465 = implicit TLS; any other port =
+  `requireTLS: true` (the send fails if the server does not upgrade; nodemailer docs: "If the server does not support STARTTLS,
+  sending fails with an error"); `EMAIL_SMTP_NO_TLS=true` = plain text, for a local test sink only. Used by the send driver and
+  both admin probes (so the health cards report what a real send would do). The admin SMTP test sets `requireTLS` when the admin
+  chose `starttls`. `productionConfigurationProblems` refuses `EMAIL_SMTP_NO_TLS=true` whatever `EMAIL_DRIVER` says, so
+  rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when `NODE_ENV=production`.
+  Development, test and the two local compose harnesses that use a plain SMTP sink (`NODE_ENV=development`) are unchanged.
+- **Regression tests:** `email/drivers/smtp.driver.require-tls.spec.ts`: a local fake SMTP server that advertises AUTH but not
+  STARTTLS; the factory-built driver's send is rejected and the server never receives `AUTH`, `MAIL` or `DATA`; a control proves
+  the old options did authenticate in clear text against the same server. `email/email-driver.factory.spec.ts`: the options
+  passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit,
+  plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper. `environment/env.validation.production.spec.ts` (the refusal,
+  also with `EMAIL_DRIVER=RESEND`) and `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or
+  unset boots; development and test still accept true).
+- **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets `rejectUnauthorized:
+  false`), but the relay itself sees every message (provider trust, unchanged). An admin may still choose `none` for the
+  SMTP test against a public host (an explicit choice in the admin panel, reached only after `assertPublicHost`); the stored
+  SMTP settings are used only by that test, not for sends.

@@ -7,6 +7,7 @@ import { AuditAction, AuditService } from '../audit/audit.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { EnvironmentService } from '../environment/environment.service';
+import { smtpTlsOptions } from '../email/smtp-tls-options';
 import { SecretEncryptionService } from '../secret-encryption/secret-encryption.service';
 import { FileService } from '../storage/file.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
@@ -243,6 +244,9 @@ export class AdminPanelService {
       host: dto.host,
       port: dto.port,
       secure: dto.encryption === 'tls',
+      // SMTP-TLS-01: "starttls" means STARTTLS is required, never a silent clear-text fallback that would send the stored
+      // password unencrypted.
+      requireTLS: dto.encryption === 'starttls',
       ignoreTLS: dto.encryption === 'none',
       auth: dto.username && password ? { user: dto.username, pass: password } : undefined,
     });
@@ -300,8 +304,8 @@ export class AdminPanelService {
       const transport = nodemailer.createTransport({
         host: this.env.get('EMAIL_SMTP_HOST'),
         port: this.env.get('EMAIL_SMTP_PORT'),
-        secure: !this.env.get('EMAIL_SMTP_NO_TLS') && this.env.get('EMAIL_SMTP_PORT') === 465,
-        ignoreTLS: this.env.get('EMAIL_SMTP_NO_TLS'),
+        // SMTP-TLS-01: the same TLS options as the real sends, so the probe reports what a send would do.
+        ...smtpTlsOptions(this.env.get('EMAIL_SMTP_PORT'), this.env.get('EMAIL_SMTP_NO_TLS')),
       });
       await transport.verify();
       return { name: 'Email / SMTP', status: HealthStatus.OPERATIONAL };

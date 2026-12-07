@@ -316,6 +316,11 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
     }
   }
   if (env.EMAIL_DRIVER === 'LOGGER') problems.push('EMAIL_DRIVER=LOGGER writes live reset and invitation links to the logs. Configure a real email driver.');
+  // SMTP-TLS-01 (THREAT-MODEL.md): plain-text SMTP sends the SMTP password and every reset / invitation link readable on
+  // the network. Refused whatever EMAIL_DRIVER says, so switching the driver later can never bring it back silently.
+  if (env.EMAIL_SMTP_NO_TLS === true) {
+    problems.push('EMAIL_SMTP_NO_TLS=true sends the SMTP password and every reset and invitation link in clear text. Remove it (TLS is implicit on port 465 and STARTTLS is required on any other port).');
+  }
   if (env.STORAGE_DRIVER === 'LOCAL') problems.push('STORAGE_DRIVER=LOCAL keeps uploads on one container disk. Configure S3-compatible storage.');
   if (env.PUSH_ENABLED && env.PUSH_PROVIDER === 'FAKE') problems.push('PUSH_ENABLED=true with PUSH_PROVIDER=FAKE sends nothing. Configure a real push provider or disable push.');
   for (const [name, value] of [['APP_URL', env.APP_URL], ['ACCOUNTS_URL', env.ACCOUNTS_URL]] as const) {

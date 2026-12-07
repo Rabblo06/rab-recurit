@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { AuditEventQueueService } from '../audit-events/audit-event-queue.service';
 import { EnvironmentService } from '../environment/environment.service';
+import { smtpTlsOptions } from '../email/smtp-tls-options';
 import { FileService } from '../storage/file.service';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
@@ -241,8 +242,8 @@ export class AdminHealthService {
       const transport = nodemailer.createTransport({
         host,
         port: this.env.get('EMAIL_SMTP_PORT'),
-        secure: !this.env.get('EMAIL_SMTP_NO_TLS') && this.env.get('EMAIL_SMTP_PORT') === 465,
-        ignoreTLS: this.env.get('EMAIL_SMTP_NO_TLS'),
+        // SMTP-TLS-01: the same TLS options as the real sends, so the probe reports what a send would do.
+        ...smtpTlsOptions(this.env.get('EMAIL_SMTP_PORT'), this.env.get('EMAIL_SMTP_NO_TLS')),
         connectionTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
         greetingTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
         socketTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
