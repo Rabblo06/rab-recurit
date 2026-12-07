@@ -10726,3 +10726,59 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## attendance staff-punch guard, core copy (branch fix/attendance-clock-column-guard, 2026-12-07; finding ATT-GUARD from the review of #353; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8; architecture §5.7 layers 4 and 5).** Severity: LOW (defence in depth:
+  the API never does this). Actor: a staff member's own database session, that is the runtime login (crewflow_owner) with
+  their tenant context bound (`rab.user_id` = their user), reached through any application bug in a staff request path.
+  Action: `UPDATE core.attendance SET clock_in_at = ...` (or clock_out_at, worked_minutes, earned_pence, break_minutes,
+  status) on their own row; `INSERT` of a finished or back-dated attendance; `DELETE` of their record followed by a new
+  insert. Consequence before: allowed. `attendance_tenant` is FOR ALL and binds only organisation + workspace, the runtime
+  login inherits the table owner (column grants never bound it), and no trigger limited the columns. Inflated worked
+  minutes flow into `payroll_record` at finalisation. Root cause: the "server timestamps only" rule lived in the service
+  alone. Location: `core.attendance` (AttendanceSchema1786667000000 and later), `AttendanceService.clockIn` /
+  `performClockOut`.
+- **Change.** Migration AttendanceStaffPunchGuard1786722160000: `core.attendance_staff_punch_guard()` (plpgsql, SECURITY
+  INVOKER, search_path pinned, owner crewflow, no PUBLIC EXECUTE) and one ROW BEFORE INSERT OR UPDATE OR DELETE trigger on
+  `core.attendance`. When the caller is the staff member the row is about (before or after the change), only the two punches
+  the service performs pass: INSERT = their live clock-in (status `clocked_in`, method `staff`, their own `confirmed` booking
+  for that shift, every clock-out / pay / break / on-behalf / post-shift column empty) and UPDATE = their live clock-out of an
+  OPEN row (`clocked_in` / `on_break` -> `clocked_out`, method `manual` / `auto_geofence`, worked_minutes <= the elapsed
+  minutes rounded up, location_verified never turned off, and only the ten columns that UPDATE writes may change: an
+  allow-list, so a later column is frozen for staff by default). Both stamps must be within ±120 s of the database's now()
+  (the owner's ±2 minute rule for staff times, as #353's break guard); outside it is 23514 `attendance_staff_punch_window`,
+  everything else 42501; DELETE is always refused for them. Every decision is `coalesce(..., false)`: a NULL never admits a
+  write. Owner roles, superusers, definers and foreign-key actions pass; anyone who is not the row's staff member (managers'
+  corrections, on-behalf punches, recorded attendance, finalisation; the Worker, which binds no user) is unchanged.
+- **Assumption flagged for the owner (not invented silently).** The guard keys on "the caller is the row's staff member",
+  not on roles, so a user who is BOTH a manager and the staff member on a row cannot correct their own attendance times in
+  the database (they can still punch in and out). This mirrors the owner's existing segregation rule on payroll
+  (`payroll_record_update`: the approver is never the staff member the hours belong to). Reversal: add a manager exemption to
+  the subject test.
+- **Not here.** Row scope (Staff B writing Staff A's row) is the RLS policy's job: #305 narrows `attendance_tenant` to
+  staff-own-or-manager; until it lands, a colleague's session can still change another staff member's row (no pay gain for
+  themselves). The workspace-schema copies (HWS on; production runs HWS off) need a structure level of their own after the
+  levels the open 0.7.0 PRs hold (#177 / #243 / #300 / #310 / #353); the function already resolves its lookups through
+  `TG_TABLE_SCHEMA`, so that command only creates the trigger. `attendance_correction` is already insert-only for the runtime
+  (AttendanceCorrectionInsertOnly1786722110000) and RESTRICTed (1786722115000). #353 (staff breaks) moves a staff member's
+  own row `clocked_in` <-> `on_break`: when it lands it must extend this guard (a new migration), or its break start / end
+  is refused by design.
+- **Residual risk.** (1) Within the one clock-out, worked_minutes is bounded by elapsed time, not recomputed (the one
+  calculation stays in @rab/shared duration.ts), so a forged clock-out could skip the unpaid break; the attendance is
+  reviewed by a manager before finalisation. (2) earned_pence is not recomputed; payroll finalisation re-derives it from
+  worked_minutes and the booking's rate snapshot and refuses a mismatch, and `payroll_record_insert` requires the figures to
+  mirror. (3) ±120 s of skew in either stamp (a few minutes of pay at most). (4) Geofence evidence columns (lat / lng /
+  location_verified false -> true) come from the device and cannot be verified in SQL. (5) An injected statement can
+  `SET ROLE crewflow` or disable the trigger (BC-01, owner-accepted); the semantic posture monitor pins the function body and
+  the trigger (detection, not prevention). (6) The subject test reads the caller's own `staff_profile` under their RLS (the
+  same row the service reads to clock in); if that row were hidden from them the guard would not apply.
+- **Tests.** `attendance-staff-punch-guard.integration.spec.ts`, as the runtime login (asserted crewflow_owner, member of
+  crewflow, not superuser / BYPASSRLS): Staff A's own session is refused (42501) moving clock_in_at, zeroing the break,
+  inflating worked_minutes / earned_pence, moving clock_out_at of a closed row, approving or re-opening it, faking on-behalf
+  provenance, moving the punch to another booking, clocking out with more minutes than elapsed or as a manager correction,
+  and deleting open or closed attendance (row unchanged each time); a clock-out three hours ahead and a clock-in three hours
+  back are 23514; Staff C cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded
+  clock-in or one with a break; the live clock-in and performClockOut's exact UPDATE still pass; a Manager's correction and
+  recorded attendance, the Worker's missing-clock-out flag and post-shift stamp, and a definer still pass; zero rows and a
+  zero-row UPDATE with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
+  `attendance-staff-punch-guard-sql.spec.ts`: statement shape, fail-closed decisions, end-state check, goldens.
