@@ -1,4 +1,7 @@
 import '../../core/widgets/schedule_feedback.dart';
+import '../../core/widgets/venue_photo.dart';
+import '../../core/widgets/home_header.dart';
+import '../../core/widgets/home_scroll_frame.dart';
 import '../../core/widgets/schedule_home_components.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -35,6 +38,8 @@ class ScheduleHomeScreen extends StatefulWidget {
 
 class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
   bool _mySpace = false;
+  List<OfferSummary>? _displayedOffers;
+  DateTime? _offersUpdatedAt;
   final _dismissed = <String>{};
   final _primaryKey = GlobalKey();
   bool _primaryHidden = false, _openingPrimary = false;
@@ -45,13 +50,20 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
     required Widget child,
     VoidCallback? onTap,
   }) {
-    final surface = SchedulePanel(color: color, child: child);
+    final surface = SchedulePanel(
+      color: color,
+      homeTreatment: true,
+      radius: 26,
+      child: child,
+    );
     return SizedBox(
       key: _primaryKey,
       child: Opacity(
         opacity: _primaryHidden ? 0 : 1,
         child: SchedulePanel(
           color: color,
+          homeTreatment: true,
+          radius: 26,
           onTap: onTap == null || offer == null
               ? null
               : () => _openPrimary(offer, surface),
@@ -73,7 +85,7 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
               name: '/shift/${offer.shiftId}',
               page: ScheduleOfferDetailScreen(offer: offer),
               sourceCard: sourceCard,
-              sourceColor: ScheduleTokens.homePeach,
+              sourceColor: HomeAppearance.peach(context),
             )
             as TransitionRoute<void>;
     final navigation = Navigator.of(context).push(route);
@@ -113,13 +125,23 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(title, style: ScheduleTokens.heading),
+        Text(
+          title,
+          style: ScheduleTokens.heading.copyWith(
+            color: HomeAppearance.ink(context),
+          ),
+        ),
         const SizedBox(height: 12),
-        Text(message, style: ScheduleTokens.body),
+        Text(
+          message,
+          style: ScheduleTokens.body.copyWith(
+            color: HomeAppearance.ink(context),
+          ),
+        ),
         const SizedBox(height: 16),
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('Got it'),
+          child: Text('Got it'),
         ),
       ],
     ),
@@ -129,6 +151,12 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
   Widget build(BuildContext context) {
     final user = context.watch<AuthProvider>().user;
     final offers = context.watch<OffersProvider>();
+    if (!offers.isLoading &&
+        offers.loadError == null &&
+        !identical(_displayedOffers, offers.offers)) {
+      _displayedOffers = offers.offers;
+      _offersUpdatedAt = DateTime.now();
+    }
     final attendance = context.watch<AttendanceProvider>();
     final unread = context.watch<NotificationsProvider>().unreadCount;
     final data = HomeDashboardData(offers.offers);
@@ -144,21 +172,31 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
         ? 'afternoon'
         : 'evening';
     final loading = offers.isLoading || attendance.isLoadingActive;
+    final reduced = ShiftMotion.reduced(context);
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle.dark.copyWith(
+      value: SystemUiOverlayStyle.light.copyWith(
         statusBarColor: Colors.transparent,
         systemNavigationBarColor: Colors.transparent,
       ),
       child: DecoratedBox(
         key: const ValueKey('schedule-home'),
-        decoration: BoxDecoration(
-          color: ScheduleTokens.homeBackground,
-          border: Border.all(color: ScheduleTokens.edge, width: .5),
-        ),
+        decoration: BoxDecoration(color: HomeAppearance.base(context)),
         child: SafeArea(
+          top: false,
           bottom: false,
-          child: RefreshIndicator(
-            color: ScheduleTokens.accent,
+          child: HomeScrollFrame(
+            headerBuilder: (collapse) => HomeHeader(
+              first: first,
+              greeting: greeting,
+              initials: initials,
+              unread: unread,
+              mySpace: _mySpace,
+              collapse: collapse,
+              onProfile: () => AppShell.of(context)?.goToTab(3),
+              onNotifications: () => _push(const NotificationsScreen()),
+              onSpaceChanged: (v) => setState(() => _mySpace = v),
+            ),
+
             // `offers.refresh()` is already silent internally (see
             // `OffersProvider.refresh`) — `RefreshIndicator`'s own spinner is
             // the loading indication for a pull-to-refresh; matching that
@@ -169,46 +207,42 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
               attendance.refreshActive(silent: true),
               attendance.loadHistory(silent: true),
             ]),
-            child: ListView(
-              key: const PageStorageKey('schedule-home-scroll'),
-              padding: EdgeInsets.fromLTRB(
-                ScheduleTokens.homeInset,
-                16,
-                ScheduleTokens.homeInset,
-                MediaQuery.viewPaddingOf(context).bottom + 92,
-              ),
-              children: [
-                ScheduleHeader(
-                  first: first,
-                  greeting: greeting,
-                  initials: initials,
-                  unread: unread,
-                  onNotifications: () => _push(const NotificationsScreen()),
-                  onProfile: () => AppShell.of(context)?.goToTab(3),
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  HomeAppearance.compactHome(MediaQuery.of(context)) ? 8 : 20,
+                  20,
+                  0,
                 ),
-                const SizedBox(height: 16),
-                ScheduleSpaceSelector(
-                  mySpace: _mySpace,
-                  onChanged: (value) => setState(() => _mySpace = value),
-                ),
-                const SizedBox(height: ScheduleTokens.homeSectionGap),
-                MotionContent(
-                  identity: offers.loadError != null && offers.offers.isEmpty
-                      ? 'error'
-                      : _mySpace,
-                  reverse: !_mySpace,
+                child: AnimatedSwitcher(
+                  duration: reduced
+                      ? Duration.zero
+                      : ScheduleTokens.styleMotion,
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: const Offset(0, .015),
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  ),
                   child: offers.loadError != null && offers.offers.isEmpty
                       ? Column(
                           children: [
                             Text(
                               offers.loadError!,
-                              style: ScheduleTokens.body.copyWith(
-                                color: ScheduleTokens.errorText,
-                              ),
+                              style: ScheduleTokens.body
+                                  .copyWith(color: HomeAppearance.ink(context))
+                                  .copyWith(color: ScheduleTokens.errorText),
                             ),
                             TextButton(
                               onPressed: offers.refresh,
-                              child: const Text('Retry'),
+                              child: Text('Retry'),
                             ),
                           ],
                         )
@@ -216,8 +250,8 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
                       ? _personal(data, loading)
                       : _organization(data, attendance, loading),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -238,271 +272,319 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
               .where((offer) => offer.shiftId == live.shiftId)
               .firstOrNull;
     final role = live?.roleName ?? today?.roleName;
-    final venue = live?.venueName ?? today?.venueName;
+    final venue = (live?.venueName ?? today?.venueName)?.trim();
+    final hasShift = live != null || today != null;
     final start = live?.startsAt ?? today?.startsAt;
     final end = live?.endsAt ?? today?.endsAt;
     // Only show supplementary fields when they belong to the displayed shift.
     final details = live == null || live.shiftId == today?.shiftId
         ? today
         : null;
-    final height =
-        // Fits the staff type scale at 320dp before user text scaling.
-        228.0 +
-        (MediaQuery.textScalerOf(context).scale(16) - 16).clamp(0, 32) *
-            (MediaQuery.sizeOf(context).width < 360 ? 22 : 13);
-    // A confirmed shift for today that has already ended (and was never
-    // clocked into, or already clocked out) is a distinct real state from
-    // "clockable now" — never offered as "Clock in" once its own endsAt has
-    // passed (§4/§28: differentiate available vs completed, don't collapse
-    // both into one fallback).
-    final isCompletedToday =
-        !loading &&
-        live == null &&
-        today != null &&
-        (const {
-              'clockedOut',
-              'complete',
-              'expired',
-              'ended',
-            }.contains(today.presentation?.state) ||
-            (today.presentation == null &&
-                DateTime.now().isAfter(today.endsAt)) ||
-            attendance.history.any(
-              (record) => record.shiftId == today.shiftId && record.hasEnded,
-            ));
-    final canClock =
-        !loading &&
-        (live != null ||
-            (today != null &&
-                !isCompletedToday &&
-                (today.presentation?.isToday ?? data.today != null)));
+    final address = details?.venueAddress?.trim();
+    final hasAddress = address != null && address.isNotEmpty;
+    final venueLabel = venue?.isNotEmpty == true
+        ? venue!
+        : hasAddress
+        ? 'Venue not specified'
+        : 'Venue details pending';
+    final spacious = MediaQuery.sizeOf(context).height >= 820;
+    final summaryLabel = ScheduleTokens.label.copyWith(
+      fontFamily: 'CrewflowArial',
+      letterSpacing: 0,
+    );
+    final summaryBody = ScheduleTokens.body.copyWith(
+      fontFamily: 'CrewflowArial',
+      letterSpacing: 0,
+    );
+    // Intrinsic content height grows for long names/accessibility text. Avoid
+    // adding artificial blank space proportional to the text scale.
+    final height = spacious ? 186.0 : 166.0;
+    // This opens the clock screen; eligibility remains enforced there.
+    final canClock = !loading;
     return Column(
       key: const ValueKey('organization-view'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('Offer Details', style: ScheduleTokens.heading),
-        const SizedBox(height: 2),
         Text(
-          loading ? 'Updating your offers…' : 'Your latest offers',
-          style: ScheduleTokens.label,
+          'Offer Details',
+          style: ScheduleTokens.heading.copyWith(
+            fontWeight: FontWeight.w700,
+            color: HomeAppearance.ink(context),
+          ),
         ),
-        const SizedBox(height: 14),
+        Text(
+          loading
+              ? 'Updating your offers\u2026'
+              : _offersUpdatedAt == null
+              ? 'Update unavailable'
+              : 'Updated at ${DateFormat('h:mm a').format(_offersUpdatedAt!)}',
+          style: ScheduleTokens.label.copyWith(
+            fontSize: 11,
+            color: HomeAppearance.muted(context),
+          ),
+        ),
         SizedBox(
-          height: height,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                flex: 6,
-                child: _primaryPanel(
-                  today,
-                  color: ScheduleTokens.homePeach,
-                  // Priority matches the heading text below ("Live Shift" vs
-                  // "Today's Shift"): a live clock-in always wins, so tapping
-                  // never contradicts what the card just told the user it
-                  // was showing (previously `today` took priority even while
-                  // live, sending a tap on a card labelled "Live Shift" to
-                  // the static confirmed-offer page instead of the running
-                  // clock).
-                  onTap: loading
-                      ? null
-                      : live != null
-                      ? () => _push(const ScheduleClockScreen())
-                      : today != null
-                      ? () => _push(
-                          ScheduleOfferDetailScreen(
-                            offer: today,
-                            visualStyle: ShiftVisualStyle.forShift(
-                              today.shiftId,
+          height: HomeAppearance.compactHome(MediaQuery.of(context)) ? 8 : 14,
+        ),
+        IntrinsicHeight(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: height),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  flex: 6,
+                  child: _primaryPanel(
+                    today,
+                    color: HomeAppearance.peach(context),
+                    // Priority matches the heading text below ("Live Shift" vs
+                    // "Today's Shift"): a live clock-in always wins, so tapping
+                    // never contradicts what the card just told the user it
+                    // was showing (previously `today` took priority even while
+                    // live, sending a tap on a card labelled "Live Shift" to
+                    // the static confirmed-offer page instead of the running
+                    // clock).
+                    onTap: loading
+                        ? null
+                        : live != null
+                        ? () => _push(const ScheduleClockScreen())
+                        : today != null
+                        ? () => _push(
+                            ScheduleOfferDetailScreen(
+                              offer: today,
+                              visualStyle: ShiftVisualStyle.forShift(
+                                today.shiftId,
+                              ),
                             ),
-                          ),
-                        )
-                      : null,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        today?.presentation?.homeLabel ??
-                            (live != null
-                                ? 'Live Shift'
-                                : data.today == null && today != null
-                                ? 'Next Shift'
-                                : "Today's Shift"),
-                        style: ScheduleTokens.label,
-                      ),
-                      const Divider(height: 12, color: ScheduleTokens.border),
-                      if (loading)
-                        const Expanded(
-                          child: Center(
-                            child: Text(
-                              'Loading…',
-                              style: ScheduleTokens.label,
-                            ),
-                          ),
-                        )
-                      else if (venue == null)
-                        const Expanded(
-                          child: Center(
-                            child: Text(
-                              'No Shift',
-                              textAlign: TextAlign.center,
-                              style: ScheduleTokens.body,
-                            ),
-                          ),
-                        )
-                      else ...[
-                        Text(
-                          role ?? '',
-                          textAlign: TextAlign.left,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: ScheduleTokens.body.copyWith(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        const Spacer(),
-                        Text(
-                          venue,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.left,
-                          style: ScheduleTokens.body.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (start != null)
-                          Text(
-                            DateFormat('EEE dd/MM/yy').format(start.toLocal()),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: ScheduleTokens.label.copyWith(fontSize: 11),
-                          ),
-                        if (details != null) ...[
-                          const Spacer(),
-                          Text.rich(
-                            TextSpan(
-                              children: [
-                                const TextSpan(
-                                  text: 'Pay rate : ',
-                                  style: ScheduleTokens.label,
+                          )
+                        : null,
+                    child: Column(
+                      key: const ValueKey('home-primary-shift-content'),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                live != null
+                                    ? 'Live Shift'
+                                    : today?.presentation?.homeLabel ??
+                                          (data.today == null && today != null
+                                              ? 'Next Shift'
+                                              : "Today's Shift"),
+                                style: summaryLabel.copyWith(
+                                  color: HomeAppearance.ink(context),
+                                  fontSize: 12,
+                                  height: 1.15,
                                 ),
-                                TextSpan(
-                                  text: payRateLabel(details.payRatePence),
-                                  style: ScheduleTokens.body.copyWith(
-                                    fontSize: 12,
+                              ),
+                            ),
+                            if (details != null)
+                              Text(
+                                payRateLabel(details.payRatePence),
+                                maxLines: 1,
+                                softWrap: false,
+                                style: summaryLabel.copyWith(
+                                  color: HomeAppearance.ink(context),
+                                  fontSize: 10,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const Divider(height: 12, color: ScheduleTokens.border),
+                        if (loading)
+                          Expanded(
+                            child: Center(
+                              child: Text(
+                                'Loading…',
+                                style: summaryLabel.copyWith(
+                                  color: HomeAppearance.muted(context),
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (!hasShift)
+                          Expanded(
+                            child: Center(
+                              child: Text(
+                                'No Shift',
+                                textAlign: TextAlign.center,
+                                style: summaryBody.copyWith(
+                                  color: HomeAppearance.ink(context),
+                                ),
+                              ),
+                            ),
+                          )
+                        else ...[
+                          Row(
+                            children: [
+                              VenuePhoto(
+                                fileId: details?.venuePhotoFileId,
+                                size: 28,
+                                circle: true,
+                                placeholderColor: Colors.white,
+                                iconSize: 17,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  role ?? '',
+                                  style: summaryBody.copyWith(
+                                    fontSize: 16,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w700,
+                                    color: HomeAppearance.ink(context),
                                   ),
                                 ),
-                              ],
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            venueLabel,
+                            softWrap: true,
+                            overflow: TextOverflow.clip,
+                            textAlign: TextAlign.left,
+                            style: summaryBody
+                                .copyWith(color: HomeAppearance.ink(context))
+                                .copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 12,
+                                  height: 1.35,
+                                ),
+                          ),
+                          if (hasAddress) ...[
+                            const SizedBox(height: 3),
+                            Text(
+                              address,
+                              softWrap: true,
+                              style: summaryLabel
+                                  .copyWith(
+                                    color: HomeAppearance.muted(context),
+                                  )
+                                  .copyWith(fontSize: 11, height: 1.4),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          const Spacer(),
+                          Text(
+                            '${DateFormat('hh:mm a').format(start!.toLocal())} – ${DateFormat('hh:mm a').format(end!.toLocal())}',
+                            style: summaryLabel.copyWith(
+                              color: HomeAppearance.ink(context),
+                              fontSize: 12,
+                              height: 1.3,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ],
-                        const Spacer(),
-                        Text(
-                          '${DateFormat('HH:mm').format(start!.toLocal())} – ${DateFormat('HH:mm').format(end!.toLocal())}',
-                          style: ScheduleTokens.label,
-                        ),
                       ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 5,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: SchedulePanel(
+                          color: HomeAppearance.neutral(context),
+                          homeTreatment: true,
+                          radius: 26,
+                          elevation: 1,
+                          onTap: loading
+                              ? null
+                              : () => _push(
+                                  const ScheduleOffersScreen(confirmed: true),
+                                ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Open Shifts\nConfirmed',
+                                style: summaryLabel.copyWith(
+                                  color: HomeAppearance.muted(context),
+                                  fontSize: 13,
+                                  height: 1.0,
+                                ),
+                              ),
+                              SizedBox(height: spacious ? 16 : 8),
+                              Text(
+                                loading
+                                    ? 'Loading…'
+                                    : '${data.confirmed} ${data.confirmed == 1 ? 'Shift' : 'Shifts'} \u2013\n${data.confirmed > 0 ? 'Join!' : 'View'}',
+                                style: summaryBody
+                                    .copyWith(
+                                      color: HomeAppearance.ink(context),
+                                    )
+                                    .copyWith(
+                                      fontSize: 20,
+                                      height: 1.0,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Material(
+                        color: HomeAppearance.clock(context),
+                        borderRadius: BorderRadius.circular(16),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: canClock
+                              ? () => _push(const ScheduleClockScreen())
+                              : null,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 48),
+                            child: Container(
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.all(8),
+                              child: Text(
+                                loading ? 'Loading\u2026' : 'Clock in/out',
+                                textAlign: TextAlign.center,
+                                style: summaryBody
+                                    .copyWith(
+                                      color: HomeAppearance.ink(context),
+                                    )
+                                    .copyWith(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: canClock
+                                          ? HomeAppearance.clockInk(context)
+                                          : HomeAppearance.clockInk(
+                                              context,
+                                            ).withValues(alpha: .6),
+                                    ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 5,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: SchedulePanel(
-                        color: ScheduleTokens.homeMint,
-                        onTap: loading ? null : _offers,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Open Shift Offers',
-                              style: ScheduleTokens.label,
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              loading
-                                  ? 'Loading…'
-                                  : '${data.pending} ${data.pending == 1 ? 'offer' : 'offers'} – View',
-                              style: ScheduleTokens.body.copyWith(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            const Spacer(),
-                            Text(
-                              loading
-                                  ? 'Checking shifts…'
-                                  : '${data.confirmed} confirmed',
-                              style: ScheduleTokens.label,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Material(
-                      color: ScheduleTokens.lavender,
-                      borderRadius: BorderRadius.circular(16),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(16),
-                        onTap: canClock
-                            ? () => _push(const ScheduleClockScreen())
-                            : null,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minHeight: ScheduleTokens.actionHeight,
-                          ),
-                          child: Container(
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.all(8),
-                            child: Text(
-                              // Every branch here is a distinct, real state —
-                              // never a shared "Not available" fallback for
-                              // loading/empty/completed alike (§28).
-                              loading
-                                  ? 'Loading…'
-                                  : live != null
-                                  ? 'Clock out'
-                                  : isCompletedToday
-                                  ? today.presentation?.label ?? 'Completed'
-                                  : today != null
-                                  ? (today.presentation?.isToday ??
-                                            data.today != null)
-                                        ? attendance.needsCheckIn(today)
-                                              ? 'Check In'
-                                              : 'Clock in'
-                                        : 'Be Ready'
-                                  : 'No Shift',
-                              textAlign: TextAlign.center,
-                              style: ScheduleTokens.body.copyWith(
-                                fontSize: 17,
-                                color: canClock
-                                    ? ScheduleTokens.ink
-                                    : ScheduleTokens.muted,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
-        const SizedBox(height: 14),
-        UpcomingShiftDeck(
-          offers: data.upcoming,
-          loading: loading,
-          schedule: true,
-          cardHeight: UpcomingShiftCard.homeHeightFor(context),
+        SizedBox(
+          height: HomeAppearance.compactHome(MediaQuery.of(context)) ? 8 : 14,
+        ),
+        LayoutBuilder(
+          builder: (context, constraints) => UpcomingShiftDeck(
+            offers: data.upcoming,
+            loading: loading,
+            schedule: true,
+            homeTreatment: true,
+            cardHeight: UpcomingShiftCard.homeHeightFor(
+              context,
+              offers: data.upcoming,
+              cardWidth: constraints.maxWidth,
+            ),
+          ),
         ),
       ],
     );
@@ -513,7 +595,12 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       if (_dismissed.length < 2) ...[
-        const Text('First steps', style: ScheduleTokens.heading),
+        Text(
+          'First steps',
+          style: ScheduleTokens.heading.copyWith(
+            color: HomeAppearance.ink(context),
+          ),
+        ),
         const SizedBox(height: 14),
         if (!_dismissed.contains('discover'))
           _step(
@@ -539,10 +626,15 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
           ),
       ],
       const SizedBox(height: 6),
-      const Text('Overview', style: ScheduleTokens.heading),
+      Text(
+        'Overview',
+        style: ScheduleTokens.heading.copyWith(
+          color: HomeAppearance.ink(context),
+        ),
+      ),
       const SizedBox(height: 14),
       Container(
-        decoration: ScheduleTokens.panel(ScheduleTokens.surface),
+        decoration: ScheduleTokens.panel(HomeAppearance.neutral(context)),
         padding: const EdgeInsets.symmetric(vertical: 8),
         child: Column(
           children: [
@@ -576,30 +668,36 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
     ],
   );
 
-  Widget _step(
-    String id,
-    String title,
-    IconData icon,
-    VoidCallback onTap,
-  ) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: DecoratedBox(
-      decoration: ScheduleTokens.panel(ScheduleTokens.surface, lifted: true),
-      child: ListTile(
-        minTileHeight: 64,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        leading: Icon(icon, size: 20, color: ScheduleTokens.ink),
-        title: Text(title, style: ScheduleTokens.body),
-        onTap: onTap,
-        trailing: IconButton(
-          tooltip: 'Dismiss $title',
-          icon: const Icon(Icons.close, size: 18),
-          color: ScheduleTokens.muted,
-          onPressed: () => setState(() => _dismissed.add(id)),
+  Widget _step(String id, String title, IconData icon, VoidCallback onTap) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: DecoratedBox(
+          decoration: ScheduleTokens.panel(
+            HomeAppearance.neutral(context),
+            lifted: true,
+          ),
+          child: ListTile(
+            minTileHeight: 64,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(24),
+            ),
+            leading: Icon(icon, size: 20, color: HomeAppearance.ink(context)),
+            title: Text(
+              title,
+              style: ScheduleTokens.body.copyWith(
+                color: HomeAppearance.ink(context),
+              ),
+            ),
+            onTap: onTap,
+            trailing: IconButton(
+              tooltip: 'Dismiss $title',
+              icon: const Icon(Icons.close, size: 18),
+              color: HomeAppearance.muted(context),
+              onPressed: () => setState(() => _dismissed.add(id)),
+            ),
+          ),
         ),
-      ),
-    ),
-  );
+      );
   Widget _overview(
     String title,
     IconData icon,
@@ -609,11 +707,16 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
     minTileHeight: 50,
     enabled: onTap != null,
     onTap: onTap,
-    leading: Icon(icon, size: 20, color: ScheduleTokens.ink),
-    title: Text(title, style: ScheduleTokens.body),
+    leading: Icon(icon, size: 20, color: HomeAppearance.ink(context)),
+    title: Text(
+      title,
+      style: ScheduleTokens.body.copyWith(color: HomeAppearance.ink(context)),
+    ),
     trailing: Text(
       count,
-      style: ScheduleTokens.label.copyWith(color: ScheduleTokens.ink),
+      style: ScheduleTokens.label
+          .copyWith(color: HomeAppearance.muted(context))
+          .copyWith(color: HomeAppearance.ink(context)),
     ),
   );
 }

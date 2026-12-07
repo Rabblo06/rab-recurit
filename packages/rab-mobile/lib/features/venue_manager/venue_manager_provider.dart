@@ -9,16 +9,25 @@ import 'confirmed_staff.dart';
 import 'shift_report.dart';
 
 class VenueEvent implements ShiftDeckRecord {
-  VenueEvent(this.json, {required String role, required this.venue})
-    : role = displayRoleName(role);
+  VenueEvent(
+    this.json, {
+    required String role,
+    required this.venue,
+    this.venueAddress = '',
+  }) : role = displayRoleName(role);
   final Map<String, dynamic> json;
-  final String role, venue;
+  final String role, venue, venueAddress;
+  String get title => (json['partyName'] as String?)?.trim().isNotEmpty == true
+      ? (json['partyName'] as String).trim()
+      : role;
   @override
   String get id => json['id'] as String;
   @override
   String get shiftId => id;
   String get createdBy => json['createdBy'] as String? ?? '';
-  String get address => json['address'] as String? ?? '';
+  String get address => (json['address'] as String?)?.trim().isNotEmpty == true
+      ? json['address'] as String
+      : venueAddress;
   String get notes => json['notes'] as String? ?? '';
   String get status => json['status'] as String;
   DateTime get start => DateTime.parse(json['startsAt'] as String).toLocal();
@@ -79,8 +88,8 @@ String? _blankToNull(Object? value) {
 }
 
 /// `GET /staff/venue-directory/:staffId` — every optional field is rendered
-/// only when the server provides it. There are no review ratings in the
-/// backend, so this model deliberately has no rating field.
+/// only when the server provides it. Per-shift reviews exist, but this scoped
+/// endpoint does not expose a review aggregate, so it has no rating field.
 class VenueStaffProfile {
   VenueStaffProfile.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
@@ -311,6 +320,17 @@ class VenueManagerProvider extends ChangeNotifier {
   bool _disposed = false;
   int _generation = 0;
   bool allows(String permission) => capabilities[permission] == true;
+
+  /// Display-only lookup from already-authorized shift/request data. Older
+  /// report endpoints do not project the party name; never invent one.
+  String? partyNameForShift(String shiftId) {
+    final event = events.where((event) => event.id == shiftId).firstOrNull;
+    final eventName = (event?.json['partyName'] as String?)?.trim();
+    if (eventName?.isNotEmpty == true) return eventName;
+    final sent = sentShifts.where((shift) => shift.id == shiftId).firstOrNull;
+    return sent?.partyName?.isNotEmpty == true ? sent!.partyName : null;
+  }
+
   ShiftVisualStyle style(VenueEvent event) =>
       ShiftVisualStyle.forShift(event.shiftId);
   List<VenueEvent> get upcoming => events
@@ -489,6 +509,15 @@ class VenueManagerProvider extends ChangeNotifier {
       final venueNames = {
         for (final v in results[1]) v['id']: v['name'] as String,
       };
+      final venueAddresses = {
+        for (final v in results[1])
+          v['id']: [
+            for (final key in ['line1', 'line2', 'city', 'postcode'])
+              if (v['address'] is Map &&
+                  (v['address'][key] as String?)?.trim().isNotEmpty == true)
+                (v['address'][key] as String).trim(),
+          ].join(', '),
+      };
       final roles = {for (final r in results[2]) r['id']: r['name'] as String};
       events =
           results[0]
@@ -497,6 +526,7 @@ class VenueManagerProvider extends ChangeNotifier {
                   j,
                   role: roles[j['jobRoleId']] ?? 'Shift',
                   venue: venueNames[j['venueId']] ?? 'Venue unavailable',
+                  venueAddress: venueAddresses[j['venueId']] ?? '',
                 ),
               )
               .toList()

@@ -150,7 +150,10 @@ void main() {
           venue.width,
           staff.width,
         ); // Role legends may wrap to different heights.
-        expect(t.getSize(find.byTooltip('Profile').first), const Size(44, 44));
+        // Profile is the accessible destination in the compact navigation.
+        final profileTarget = t.getSize(find.byTooltip('Profile').first);
+        expect(profileTarget.width, greaterThanOrEqualTo(48));
+        expect(profileTarget.height, greaterThanOrEqualTo(48));
         expect(t.getRect(find.byKey(const ValueKey('navigation-shell'))), nav);
         expect(find.byTooltip('Offers'), findsOneWidget);
         await t.scrollUntilVisible(
@@ -176,6 +179,9 @@ void main() {
             .jumpTo(0);
         await t.pumpAndSettle();
         await t.tap(find.byTooltip('Next month'));
+        await t.pumpAndSettle();
+        final nextMonth = DateTime(now.year, now.month + 1, 1);
+        await t.tap(find.byKey(ValueKey('calendar-day-${nextMonth.toIso8601String().substring(0, 10)}')));
         await t.pumpAndSettle();
         await t.scrollUntilVisible(
           find.text('No scheduled events'),

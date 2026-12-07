@@ -9,22 +9,35 @@ class SchedulePanel extends StatelessWidget {
     required this.child,
     this.onTap,
     this.padding = const EdgeInsets.all(14),
+    this.homeTreatment = false,
+    this.radius,
+    this.elevation = 0,
   });
   final Color color;
+  final bool homeTreatment;
+  final double? radius;
+  final double elevation;
   final Widget child;
   final VoidCallback? onTap;
   final EdgeInsetsGeometry padding;
   @override
-  Widget build(BuildContext context) => PressFeedback(
-    enabled: onTap != null,
-    child: Material(
-      color: color,
+  Widget build(BuildContext context) => Material(
+    color: color,
+    elevation: elevation,
+    shadowColor: const Color(0x24000000),
+    shape: homeTreatment
+        ? RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(radius ?? 20),
+            side: BorderSide(color: HomeAppearance.edge(context)),
+          )
+        : null,
+    borderRadius: homeTreatment
+        ? null
+        : BorderRadius.circular(radius ?? ScheduleTokens.panelRadius),
+    child: InkWell(
+      onTap: onTap,
       borderRadius: BorderRadius.circular(ScheduleTokens.panelRadius),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(ScheduleTokens.panelRadius),
-        child: Padding(padding: padding, child: child),
-      ),
+      child: Padding(padding: padding, child: child),
     ),
   );
 }
@@ -34,8 +47,10 @@ class ScheduleSpaceSelector extends StatelessWidget {
     super.key,
     required this.mySpace,
     required this.onChanged,
+    this.onDarkHeader = false,
   });
   final bool mySpace;
+  final bool onDarkHeader;
   final ValueChanged<bool> onChanged;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -46,12 +61,18 @@ class ScheduleSpaceSelector extends StatelessWidget {
       return Container(
         padding: const EdgeInsets.all(3),
         height:
-            50 +
+            (onDarkHeader ? 42 : 50) +
             (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0, 28) * 2,
         decoration: BoxDecoration(
-          color: ScheduleTokens.surface,
+          color: onDarkHeader
+              ? const Color(0xFF242427)
+              : ScheduleTokens.surface,
           borderRadius: BorderRadius.circular(40),
-          border: Border.all(color: ScheduleTokens.border),
+          border: Border.all(
+            color: onDarkHeader
+                ? const Color(0xFF363638)
+                : ScheduleTokens.border,
+          ),
         ),
         child: Stack(
           children: [
@@ -62,7 +83,9 @@ class ScheduleSpaceSelector extends StatelessWidget {
               child: Container(
                 width: (constraints.maxWidth - 8) / 2,
                 decoration: BoxDecoration(
-                  color: ScheduleTokens.accent,
+                  color: onDarkHeader
+                      ? const Color(0xFFF5F4F7)
+                      : ScheduleTokens.accent,
                   borderRadius: BorderRadius.circular(40),
                 ),
               ),
@@ -82,8 +105,12 @@ class ScheduleSpaceSelector extends StatelessWidget {
                           duration: duration,
                           tween: ColorTween(
                             end: mySpace == space
-                                ? ScheduleTokens.surface
-                                : ScheduleTokens.ink,
+                                ? (onDarkHeader
+                                      ? const Color(0xFF171719)
+                                      : ScheduleTokens.surface)
+                                : (onDarkHeader
+                                      ? const Color(0xFFAAA9B2)
+                                      : ScheduleTokens.ink),
                           ),
                           builder: (context, color, _) => Row(
                             mainAxisAlignment: MainAxisAlignment.center,
@@ -98,7 +125,11 @@ class ScheduleSpaceSelector extends StatelessWidget {
                               const SizedBox(width: 8),
                               Flexible(
                                 child: Text(
-                                  space ? 'My Space' : 'organization',
+                                  space
+                                      ? 'My Space'
+                                      : (onDarkHeader
+                                            ? 'Organization'
+                                            : 'organization'),
                                   style: TextStyle(fontSize: 14, color: color),
                                 ),
                               ),

@@ -18,6 +18,7 @@ Map<String, dynamic> fixture(
   int elapsed = 1,
   String? note,
   bool today = true,
+  String? clockInAt,
 }) => {
   'id': 'offer',
   'shiftId': 'shift',
@@ -48,7 +49,7 @@ Map<String, dynamic> fixture(
       22,
       9,
     ).add(Duration(seconds: elapsed)).toIso8601String(),
-    'clockInAt': state == 'live' ? '2026-09-22T09:00:00Z' : null,
+    'clockInAt': state == 'live' ? '2026-09-22T09:00:00Z' : clockInAt,
     'nextTransitionAt': null,
   },
 };
@@ -63,15 +64,23 @@ void main() {
     ('live', '01:01:01', 3661),
     ('clockedOut', 'Clocked Out', 1),
     ('complete', 'Complete', 1),
+    // An offer that expired unanswered was never worked: still "Expired".
     ('expired', 'Expired', 1),
+    // A worked shift past its post-shift window: the owner's "Complete".
+    ('expiredWorked', 'Complete', 1),
     ('reconciling', 'Updating status', 1),
   ]) {
     testWidgets('Details central state ${sample.$1} ${sample.$2}', (
       tester,
     ) async {
       final json = fixture(
-        sample.$1 == 'reconciling' ? 'live' : sample.$1,
+        sample.$1 == 'reconciling'
+            ? 'live'
+            : sample.$1 == 'expiredWorked'
+            ? 'expired'
+            : sample.$1,
         elapsed: sample.$3,
+        clockInAt: sample.$1 == 'expiredWorked' ? '2026-09-22T09:00:00Z' : null,
       );
       final api = ApiClient(
         httpClient: MockClient(
@@ -132,7 +141,12 @@ void main() {
       );
       expect(find.text('Be Ready'), findsNothing);
       expect(find.text('Back to shifts'), findsNothing);
-      if (const ['clockedOut', 'complete', 'expired'].contains(sample.$1)) {
+      if (const [
+        'clockedOut',
+        'complete',
+        'expired',
+        'expiredWorked',
+      ].contains(sample.$1)) {
         expect(find.text(sample.$2), findsOneWidget);
       }
       expect(find.text('NOTE'), findsOneWidget);

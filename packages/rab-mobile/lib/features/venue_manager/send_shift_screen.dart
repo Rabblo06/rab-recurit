@@ -1,4 +1,6 @@
+import 'package:flutter/cupertino.dart';
 import 'availability_conflict.dart';
+import 'send_shift_backend_support.dart';
 import 'shift_assignment_draft.dart';
 import '../../core/widgets/schedule_feedback.dart';
 import '../../core/widgets/schedule_toast.dart';
@@ -9,9 +11,7 @@ import '../../core/api/api_client.dart';
 import '../../core/theme/schedule_tokens.dart';
 import 'venue_manager_provider.dart';
 import 'venue_manager_screens.dart';
-import 'venue_staff_directory.dart';
 
-const _fieldBorder = Color(0xFFE2E8F0);
 const _labelColor = Color(0xFF64748B);
 const _navy = Color(0xFF0F172A);
 
@@ -20,9 +20,14 @@ class SendShiftScreen extends StatefulWidget {
     super.key,
     this.initialStaff = const {},
     this.existingEvent,
+    this.partyAndRoles = sendShiftPartyAndRolesEnabled,
   });
   final Map<String, DirectoryUser> initialStaff;
   final VenueEvent? existingEvent;
+
+  /// Party name, per-person roles and "Add role" need backend support that
+  /// is not on main yet; see [sendShiftPartyAndRolesEnabled].
+  final bool partyAndRoles;
   @override
   State<SendShiftScreen> createState() => _SendShiftScreenState();
 }
@@ -36,8 +41,17 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   // server-side, see SchedulingService.submitRequest); it is never
   // silently prefilled with a number the submitter didn't choose.
   final breaks = TextEditingController();
+  final partyName = TextEditingController();
+  final scroll = ScrollController();
+  bool compactTitle = false;
+  int availabilityGeneration = 0;
+  final assignmentAvailability = <String, bool?>{};
   final draft = ShiftAssignmentDraft();
   Map<String, DirectoryUser> get selected => draft.selected;
+  bool get partyAndRoles => widget.partyAndRoles;
+
+  /// The party name is required only when the server can store it.
+  bool get missingPartyName => partyAndRoles && partyName.text.trim().isEmpty;
   String? venueId, roleId, createdId, error;
   bool busy = false, uncertain = false, completed = false;
   DateTime date = DateUtils.dateOnly(
@@ -65,6 +79,10 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   @override
   void initState() {
     super.initState();
+    scroll.addListener(() {
+      final compact = scroll.offset > 32;
+      if (compact != compactTitle) setState(() => compactTitle = compact);
+    });
     final e = widget.existingEvent;
     if (e != null) {
       createdId = e.id;
@@ -83,6 +101,7 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       date = DateUtils.dateOnly(defaultStart);
       start = TimeOfDay.fromDateTime(defaultStart);
       end = TimeOfDay.fromDateTime(defaultEnd);
+      partyName.text = e.json['partyName'] as String? ?? '';
       breaks.text = '${e.json['breakMinutes'] ?? 0}';
     }
     draft.select(widget.initialStaff, startsAt, endsAt);
@@ -91,8 +110,61 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   @override
   void dispose() {
     breaks.dispose();
+    partyName.dispose();
+    scroll.dispose();
 
     super.dispose();
+  }
+
+  Future<DirectoryUser?> lookupAssignment(
+    StaffAssignmentDraft assignment,
+  ) async {
+    final p = context.read<VenueManagerProvider>();
+    var page = 1;
+    DirectoryUser? current;
+    while (current == null) {
+      final result = await p.searchUsers(
+        assignment.staff.name,
+        page,
+        startAt: assignment.startsAt.toUtc(),
+        endAt: assignment.endsAt.toUtc(),
+        excludeShiftId: createdId,
+      );
+      for (final user in result.users) {
+        if (user.id == assignment.staff.id) current = user;
+      }
+      if (current != null ||
+          result.users.isEmpty ||
+          page * 30 >= result.total) {
+        break;
+      }
+      page++;
+    }
+    return current;
+  }
+
+  Future<void> refreshAssignmentAvailability() async {
+    final generation = ++availabilityGeneration;
+    final assignments = draft.assignments.values.toList();
+    final values = <String, bool?>{};
+    try {
+      for (final assignment in assignments) {
+        final current = await lookupAssignment(assignment);
+        values[assignment.staff.id] = current?.available;
+      }
+      if (mounted && generation == availabilityGeneration) {
+        setState(() {
+          assignmentAvailability
+            ..clear()
+            ..addAll(values);
+        });
+      }
+    } catch (_) {
+      // Advisory presentation only. Submission performs a fresh, blocking check.
+      if (mounted && generation == availabilityGeneration) {
+        setState(assignmentAvailability.clear);
+      }
+    }
   }
 
   Future<void> chooseStaff() async {
@@ -100,6 +172,13 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       MaterialPageRoute(
         builder: (_) => VenueSelectStaffScreen(
           initialSelection: selected,
+          staffWindows: {
+            for (final entry in draft.assignments.entries)
+              entry.key: (
+                start: entry.value.startsAt.toUtc(),
+                end: entry.value.endsAt.toUtc(),
+              ),
+          },
           startAt: startsAt.toUtc(),
           endAt: endsAt.toUtc(),
           excludeShiftId: createdId,
@@ -108,11 +187,397 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
     );
     if (mounted && result != null) {
       setState(() => draft.select(result, startsAt, endsAt));
+      refreshAssignmentAvailability();
+    }
+  }
+
+  Future<TimeOfDay?> pickTime({
+    required BuildContext context,
+    required TimeOfDay initialTime,
+  }) async {
+    var pending = DateTime(2026, 1, 1, initialTime.hour, initialTime.minute);
+    return showScheduleSheet<TimeOfDay>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (sheet) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 200,
+            child: CupertinoDatePicker(
+              mode: CupertinoDatePickerMode.time,
+              use24hFormat: false,
+              initialDateTime: pending,
+              onDateTimeChanged: (value) => pending = value,
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton(
+                  onPressed: () => Navigator.pop(sheet),
+                  child: const Text('Cancel'),
+                ),
+              ),
+              Expanded(
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.black,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(44, 48),
+                  ),
+                  onPressed: () =>
+                      Navigator.pop(sheet, TimeOfDay.fromDateTime(pending)),
+                  child: const Text('Save'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> chooseRole([StaffAssignmentDraft? assignment]) async {
+    final provider = context.read<VenueManagerProvider>();
+    final roles = provider.jobRoles
+        .where((r) => r['archivedAt'] == null)
+        .toList();
+    var pending = assignment == null ? roleId : assignment.roleOverride ?? '';
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, update) {
+          final effective = pending == '' ? roleId : pending;
+          final matches = roles.where((r) => r['id'] == effective);
+          final name = matches.isEmpty ? null : matches.first['name'] as String;
+          return SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    assignment == null ? 'Choose a role' : 'Staff shift role',
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (assignment != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: Text(
+                        assignment.staff.name,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  const SizedBox(height: 16),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        children: [
+                          if (assignment != null)
+                            roleOption(
+                              sheet,
+                              'Use shift role',
+                              pending == '',
+                              () => update(() => pending = ''),
+                              subtitle: roleName(roleId) ?? 'Not selected yet',
+                            ),
+                          for (final role in roles)
+                            roleOption(
+                              sheet,
+                              role['name'] as String,
+                              pending == role['id'],
+                              () =>
+                                  update(() => pending = role['id'] as String),
+                            ),
+                          if (partyAndRoles &&
+                              venueId != null &&
+                              provider.allows('staffing_request.create'))
+                            TextButton.icon(
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('Add role'),
+                              onPressed: () async {
+                                final role = await addRole(roles);
+                                if (role != null && sheet.mounted) {
+                                  update(() {
+                                    roles.add(role);
+                                    pending = role['id'] as String;
+                                  });
+                                }
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton(
+                    style: primaryStyle,
+                    onPressed: name == null
+                        ? null
+                        : () => Navigator.pop(sheet, pending),
+                    child: Text(name == null ? 'Choose a role' : 'Use $name'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (mounted && result != null) {
+      setState(() {
+        if (assignment == null) {
+          roleId = result;
+        } else {
+          assignment.roleOverride = result.isEmpty ? null : result;
+        }
+      });
+    }
+  }
+
+  String? roleName(String? id) {
+    final roles = context.read<VenueManagerProvider>().jobRoles.where(
+      (r) => r['id'] == id,
+    );
+    return roles.isEmpty ? null : roles.first['name'] as String;
+  }
+
+  ButtonStyle get primaryStyle => FilledButton.styleFrom(
+    backgroundColor: Colors.black,
+    foregroundColor: Colors.white,
+    minimumSize: const Size(44, 48),
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+  );
+
+  Widget roleOption(
+    BuildContext sheet,
+    String name,
+    bool chosen,
+    VoidCallback action, {
+    String? subtitle,
+  }) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Material(
+      color: chosen
+          ? Theme.of(sheet).colorScheme.surfaceContainerHighest
+          : Theme.of(sheet).colorScheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: chosen
+              ? Theme.of(sheet).colorScheme.onSurface
+              : Theme.of(sheet).dividerColor.withValues(alpha: .3),
+        ),
+      ),
+      child: ListTile(
+        title: Text(name, style: const TextStyle(fontSize: 14)),
+        subtitle: subtitle == null
+            ? null
+            : Text(subtitle, style: const TextStyle(fontSize: 12)),
+        selected: chosen,
+        trailing: Icon(
+          chosen ? Icons.check_circle : Icons.radio_button_off,
+          size: 20,
+        ),
+        onTap: action,
+      ),
+    ),
+  );
+
+  Future<Map<String, dynamic>?> addRole(
+    List<Map<String, dynamic>> roles,
+  ) async {
+    var name = '', saving = false;
+    String? failure;
+    return showScheduleSheet<Map<String, dynamic>>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, update) => PopScope(
+          canPop: !saving,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Add role',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                autofocus: true,
+                enabled: !saving,
+                maxLength: 255,
+                decoration: const InputDecoration(
+                  labelText: 'Role name',
+                  hintText: 'e.g. Bar supervisor',
+                ),
+                onChanged: (value) => update(() {
+                  name = value;
+                  failure = null;
+                }),
+              ),
+              if (failure != null)
+                Text(
+                  failure!,
+                  style: TextStyle(color: Theme.of(sheet).colorScheme.error),
+                ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: saving ? null : () => Navigator.pop(sheet),
+                      child: const Text('Back'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton(
+                      style: primaryStyle,
+                      onPressed: saving || name.trim().isEmpty
+                          ? null
+                          : () async {
+                              final clean = name.trim();
+                              if (roles.any(
+                                (r) =>
+                                    (r['name'] as String)
+                                        .trim()
+                                        .toLowerCase() ==
+                                    clean.toLowerCase(),
+                              )) {
+                                update(
+                                  () => failure =
+                                      'A role with this name already exists.',
+                                );
+                                return;
+                              }
+                              update(() {
+                                saving = true;
+                                failure = null;
+                              });
+                              try {
+                                final provider = context
+                                    .read<VenueManagerProvider>();
+                                final value = Map<String, dynamic>.from(
+                                  await provider.api.post(
+                                        '/shifts/request/roles',
+                                        body: {
+                                          'venueId': venueId,
+                                          'name': clean,
+                                        },
+                                      )
+                                      as Map,
+                                );
+                                provider.jobRoles.add(value);
+                                if (sheet.mounted) Navigator.pop(sheet, value);
+                              } catch (e) {
+                                if (sheet.mounted) {
+                                  update(() {
+                                    saving = false;
+                                    failure = userMessageFor(
+                                      e,
+                                      fallback:
+                                          'Could not create the role. Please try again.',
+                                    );
+                                  });
+                                }
+                              }
+                            },
+                      child: Text(saving ? 'Saving...' : 'Add role'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> chooseBreak() async {
+    var pending = draftBreak.clamp(0, 120);
+    final controller = FixedExtentScrollController(initialItem: pending);
+    final result = await showScheduleSheet<int>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (sheet) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'Break duration',
+            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+          ),
+          SizedBox(
+            height: 180,
+            child: CupertinoPicker(
+              scrollController: controller,
+              itemExtent: 44,
+              onSelectedItemChanged: (value) => pending = value,
+              children: [
+                for (var i = 0; i <= 120; i++)
+                  Center(child: Text('$i minutes')),
+              ],
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton(
+                  onPressed: () => Navigator.pop(sheet),
+                  child: const Text('Cancel'),
+                ),
+              ),
+              Expanded(
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.black,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(44, 48),
+                  ),
+                  onPressed: () => Navigator.pop(sheet, pending),
+                  child: const Text('Save'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (mounted && result != null) {
+      setState(() => breaks.text = result.toString());
     }
   }
 
   Future<void> chooseTime(bool first) async {
-    final result = await showTimePicker(
+    final result = await pickTime(
       context: context,
       initialTime: first ? start : end,
     );
@@ -125,6 +590,7 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         }
         draft.parentChanged(startsAt, endsAt);
       });
+      refreshAssignmentAvailability();
     }
   }
 
@@ -142,138 +608,152 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   bool get invalidAssignments => draft.assignments.values.any(
     (a) => !a.valid(startsAt, endsAt, draftBreak),
   );
-  String timeLabel(DateTime time) =>
-      '${DateFormat('HH:mm').format(time)}${DateUtils.isSameDay(time, startsAt) ? '' : ' (+1 day)'}';
+  String timeLabel(DateTime time) => DateFormat('h:mm a').format(time);
 
   Future<void> editAssignment(StaffAssignmentDraft assignment) async {
     var from = assignment.startsAt, to = assignment.endsAt;
-    var individualBreak = assignment.breakMinutes?.toString() ?? '';
-    final saved = await showModalBottomSheet<bool>(
+    var editingStart = true;
+    final saved = await showScheduleSheet<bool>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
       builder: (sheet) => StatefulBuilder(
         builder: (sheet, update) {
-          Future<void> pick(bool first) async {
-            final value = await showTimePicker(
-              context: sheet,
-              initialTime: TimeOfDay.fromDateTime(first ? from : to),
-            );
-            if (value == null || !sheet.mounted) return;
-            var candidate = DateTime(
-              startsAt.year,
-              startsAt.month,
-              startsAt.day,
-              value.hour,
-              value.minute,
-            );
-            if (!first && candidate.isBefore(from)) {
-              candidate = DateTime(
-                candidate.year,
-                candidate.month,
-                candidate.day + 1,
-                value.hour,
-                value.minute,
-              );
-            }
-            update(() {
-              if (first) {
-                from = candidate;
-              } else {
-                to = candidate;
-              }
-            });
-          }
-
           final valid = StaffAssignmentDraft(
             assignment.staff,
             from,
             to,
-            breakMinutes: individualBreak.trim().isEmpty
-                ? null
-                : int.tryParse(individualBreak.trim()) ?? -1,
+            breakMinutes: assignment.breakMinutes,
           ).valid(startsAt, endsAt, draftBreak);
-          return SafeArea(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                24,
-                12,
-                24,
-                24 + MediaQuery.viewInsetsOf(sheet).bottom,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(assignment.staff.name, style: ScheduleTokens.heading),
-                    const SizedBox(height: 16),
-                    const Text('Shift time'),
-                    const SizedBox(height: 12),
-                    pair(
-                      field(
-                        'Start time',
-                        fieldButton(
-                          icon: Icons.schedule,
-                          label: timeLabel(from),
-                          onPressed: () => pick(true),
-                        ),
-                      ),
-                      field(
-                        'End time',
-                        fieldButton(
-                          icon: Icons.schedule,
-                          label: timeLabel(to),
-                          onPressed: () => pick(false),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    field(
-                      'Break (minutes) (Optional)',
-                      TextFormField(
-                        key: const ValueKey('assignment-break'),
-                        initialValue: individualBreak,
-                        keyboardType: TextInputType.number,
-                        decoration: decoration().copyWith(
-                          hintText: 'Inherit $draftBreak minutes',
-                        ),
-                        onChanged: (value) =>
-                            update(() => individualBreak = value),
-                      ),
-                    ),
-                    if (!valid)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
-                        child: Text(
-                          'End must follow start; break must be a whole number shorter than the assignment.',
-                          style: TextStyle(color: ScheduleTokens.errorText),
-                        ),
-                      ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(sheet, false),
-                          child: const Text('Cancel'),
-                        ),
-                        FilledButton(
-                          onPressed: valid
-                              ? () => Navigator.pop(sheet, true)
-                              : null,
-                          child: const Text('Save'),
-                        ),
-                      ],
-                    ),
-                  ],
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Center(
+                child: Text(
+                  'Staff shift time',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                 ),
               ),
-            ),
+              const Divider(height: 28),
+              Text(
+                assignment.staff.name,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              Text(
+                roleName(assignment.effectiveRole(roleId)) ??
+                    'Role not selected',
+                style: const TextStyle(fontSize: 12, color: _labelColor),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  for (final first in [true, false])
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(right: first ? 8 : 0),
+                        child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor: editingStart == first
+                                ? _navy
+                                : null,
+                            foregroundColor: editingStart == first
+                                ? Colors.white
+                                : Theme.of(sheet).colorScheme.onSurface,
+                            minimumSize: const Size(44, 56),
+                          ),
+                          onPressed: () => update(() => editingStart = first),
+                          child: Column(
+                            children: [
+                              Text(
+                                first ? 'Start time' : 'End time',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              Text(
+                                timeLabel(first ? from : to),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              SizedBox(
+                height: 180,
+                child: CupertinoDatePicker(
+                  key: ValueKey(editingStart),
+                  mode: CupertinoDatePickerMode.time,
+                  use24hFormat: false,
+                  initialDateTime: editingStart ? from : to,
+                  onDateTimeChanged: (value) => update(() {
+                    if (editingStart) {
+                      from = DateTime(
+                        startsAt.year,
+                        startsAt.month,
+                        startsAt.day,
+                        value.hour,
+                        value.minute,
+                      );
+                    } else {
+                      to = DateTime(
+                        startsAt.year,
+                        startsAt.month,
+                        startsAt.day,
+                        value.hour,
+                        value.minute,
+                      );
+                    }
+                    to = DateTime(
+                      from.year,
+                      from.month,
+                      from.day,
+                      to.hour,
+                      to.minute,
+                    );
+                    if (!to.isAfter(from)) {
+                      to = DateTime(
+                        from.year,
+                        from.month,
+                        from.day + 1,
+                        to.hour,
+                        to.minute,
+                      );
+                    }
+                  }),
+                ),
+              ),
+              if (!valid)
+                const Text(
+                  'Break must be shorter than the assignment.',
+                  style: TextStyle(color: ScheduleTokens.errorText),
+                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(sheet, false),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton(
+                      style: primaryStyle,
+                      onPressed: valid
+                          ? () => Navigator.pop(sheet, true)
+                          : null,
+                      child: const Text('Save'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           );
         },
       ),
@@ -286,113 +766,124 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
             to != assignment.endsAt;
         assignment.startsAt = from;
         assignment.endsAt = to;
-        assignment.breakMinutes = individualBreak.trim().isEmpty
-            ? null
-            : int.parse(individualBreak.trim());
       });
+      refreshAssignmentAvailability();
     }
   }
 
   Widget assignmentCard(StaffAssignmentDraft assignment) {
-    final valid = assignment.valid(startsAt, endsAt, draftBreak);
-    final identity = Row(
-      children: [
-        CircleAvatar(
-          radius: 18,
-          backgroundColor: ScheduleTokens.lavender,
-          child: Text(
-            initials(assignment.staff.name),
+    final effective = roleName(assignment.effectiveRole(roleId));
+    final role = OutlinedButton(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: _cardSurface,
+        foregroundColor: _formInk,
+        surfaceTintColor: Colors.transparent,
+        side: BorderSide.none,
+        minimumSize: const Size(44, 48),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      onPressed: busy || completed || uncertain
+          ? null
+          : () => chooseRole(assignment),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              effective ?? 'Select role',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const Icon(Icons.keyboard_arrow_down, size: 16),
+        ],
+      ),
+    );
+    final time = OutlinedButton(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: _formInk,
+        minimumSize: const Size(44, 48),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      onPressed: busy || completed || uncertain
+          ? null
+          : () => editAssignment(assignment),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 5,
+        children: [
+          const Icon(Icons.edit_outlined, size: 15),
+          Text(
+            '${timeLabel(assignment.startsAt)} - ${timeLabel(assignment.endsAt)}',
             style: const TextStyle(fontSize: 11),
           ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
+        ],
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            CircleAvatar(
+              radius: 15,
+              child: Text(
+                initials(assignment.staff.name),
+                style: const TextStyle(fontSize: 10),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
                 assignment.staff.name,
                 style: const TextStyle(
+                  fontSize: 14,
                   fontWeight: FontWeight.w600,
-                  fontSize: 13,
                 ),
               ),
-              Text(
-                valid
-                    ? (employmentFilters[assignment.staff.status] ??
-                          assignment.staff.status)
-                    : 'Edit time or break duration',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: valid ? Colors.grey : ScheduleTokens.errorText,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-    final action = Semantics(
-      label: 'Edit assignment time for ${assignment.staff.name}',
-      child: TextButton(
-        style: TextButton.styleFrom(
-          backgroundColor: _navy,
-          foregroundColor: Colors.white,
-          minimumSize: const Size(44, 44),
-        ),
-        onPressed: busy || completed || uncertain
-            ? null
-            : () => editAssignment(assignment),
-        child: Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 4,
-          children: [
-            Text(
-              '${timeLabel(assignment.startsAt)} - ${timeLabel(assignment.endsAt)}',
-              style: const TextStyle(fontSize: 10),
             ),
-            const Icon(Icons.edit_outlined, size: 15),
           ],
         ),
-      ),
-    );
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: valid ? null : Border.all(color: Colors.red),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          if (constraints.maxWidth < 300 ||
-              MediaQuery.textScalerOf(context).scale(1) > 1.3) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                identity,
-                const SizedBox(height: 4),
-                Align(alignment: Alignment.centerRight, child: action),
-              ],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: identity),
-              const SizedBox(width: 8),
-              action,
-            ],
-          );
-        },
-      ),
+        const SizedBox(height: 8),
+        if (!partyAndRoles)
+          time
+        else
+          LayoutBuilder(
+            builder: (context, constraints) =>
+                constraints.maxWidth < 285 ||
+                    MediaQuery.textScalerOf(context).scale(1) > 1.3
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [role, const SizedBox(height: 8), time],
+                  )
+                : Row(
+                    children: [
+                      Expanded(flex: 4, child: role),
+                      const SizedBox(width: 8),
+                      Expanded(flex: 6, child: time),
+                    ],
+                  ),
+          ),
+        if (assignmentAvailability[assignment.staff.id] == false)
+          const Text(
+            'Not available',
+            style: TextStyle(color: ScheduleTokens.errorText, fontSize: 12),
+          ),
+      ],
     );
   }
 
   Future<void> send({
     List<Map<String, dynamic>>? acknowledgedAvailabilityConflicts,
   }) async {
-    if (busy || completed || uncertain || invalidAssignments) return;
+    if (busy ||
+        completed ||
+        uncertain ||
+        invalidAssignments ||
+        missingPartyName ||
+        draft.assignments.values.any((a) => a.effectiveRole(roleId) == null)) {
+      return;
+    }
     final p = context.read<VenueManagerProvider>();
     if (!form.currentState!.validate()) return;
     if (selected.isEmpty) {
@@ -422,13 +913,71 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       busy = true;
       error = null;
     });
+    var mutationStarted = false;
     try {
+      for (final assignment in draft.assignments.values) {
+        final current = await lookupAssignment(assignment);
+        if (current == null) {
+          if (mounted) {
+            setState(
+              () => error =
+                  'Staff selection has changed. Review your selection before sending.',
+            );
+          }
+          return;
+        }
+        if (current.available == false) {
+          if (!mounted) return;
+          final review = await showScheduleSheet<bool>(
+            context: context,
+            backgroundColor: Theme.of(context).colorScheme.surface,
+            animationStyle: MediaQuery.disableAnimationsOf(context)
+                ? AnimationStyle.noAnimation
+                : null,
+            builder: (sheet) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Icon(
+                  Icons.warning_amber_rounded,
+                  color: Colors.amber,
+                  size: 32,
+                ),
+                const Text(
+                  'Staff not available',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  '${assignment.staff.name} is not available for this shift. Review your staff selection to continue.',
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(sheet, false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.black,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(44, 48),
+                  ),
+                  onPressed: () => Navigator.pop(sheet, true),
+                  child: const Text('Review selection'),
+                ),
+              ],
+            ),
+          );
+          if (mounted && review == true) await chooseStaff();
+          return;
+        }
+      }
       final dynamic response;
       if (createdId == null) {
+        mutationStarted = true;
         final request = await p.api.post(
           '/shifts/request',
           body: {
             'venueId': venueId,
+            if (partyAndRoles) 'partyName': partyName.text.trim(),
             'jobRoleId': roleId,
             'startsAt': startsAt.toUtc().toIso8601String(),
             'endsAt': endsAt.toUtc().toIso8601String(),
@@ -436,7 +985,10 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
             'staffRequired': selected.length,
             'staffProfileIds': selected.keys.toList(),
             'staffAssignments': draft.assignments.values
-                .map((a) => a.toJson())
+                .map(
+                  (a) =>
+                      a.toJson(defaultRole: roleId, includeRole: partyAndRoles),
+                )
                 .toList(),
             'acknowledgedAvailabilityConflicts':
                 ?acknowledgedAvailabilityConflicts,
@@ -449,6 +1001,10 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         setState(() => busy = false);
         await showScheduleSheet<void>(
           context: context,
+          backgroundColor: Theme.of(context).colorScheme.surface,
+          animationStyle: MediaQuery.disableAnimationsOf(context)
+              ? AnimationStyle.noAnimation
+              : null,
           isDismissible: false,
           enableDrag: false,
           builder: (sheet) => Column(
@@ -499,12 +1055,13 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         if (mounted) Navigator.pop(context, createdId);
         return;
       } else {
+        mutationStarted = true;
         response = await p.api.post(
           '/shifts/$createdId/offers/bulk',
           body: {
             'staffProfileIds': selected.keys.toList(),
             'staffAssignments': draft.assignments.values
-                .map((a) => a.toJson())
+                .map((a) => a.toJson(includeRole: partyAndRoles))
                 .toList(),
           },
         );
@@ -564,7 +1121,9 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       }
       // This API has no idempotency key. Do not blindly repeat an ambiguous
       // create request after a lost response and risk creating a second shift.
-      if (createdId == null && (e is! ApiException || e.statusCode >= 500)) {
+      if (mutationStarted &&
+          createdId == null &&
+          (e is! ApiException || e.statusCode >= 500)) {
         uncertain = true;
       }
       setState(
@@ -580,45 +1139,42 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
     }
   }
 
-  Widget field(String label, Widget child) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(
-        label,
-        style: const TextStyle(
-          fontSize: 11.5,
-          color: _labelColor,
-          fontWeight: FontWeight.w500,
+  bool get _darkForm => Theme.of(context).brightness == Brightness.dark;
+  Color get _cardSurface => _darkForm
+      ? Theme.of(context).colorScheme.surfaceContainerHigh
+      : Colors.white;
+  Color get _cardBorder => _darkForm
+      ? Theme.of(context).colorScheme.outlineVariant
+      : const Color(0xFFE4E5EB);
+  Color get _formInk => _darkForm
+      ? Theme.of(context).colorScheme.onSurface
+      : const Color(0xFF17202A);
+  Color get _formLabel => _darkForm
+      ? Theme.of(context).colorScheme.onSurfaceVariant
+      : const Color(0xFF65758B);
+  Color get _formDivider => _darkForm
+      ? Theme.of(context).colorScheme.outlineVariant
+      : const Color(0xFFECECF1);
+
+  Widget panel(List<Widget> children) => Material(
+    color: _cardSurface,
+    surfaceTintColor: Colors.transparent,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(18),
+      side: BorderSide(color: _cardBorder, width: 1),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.all(8),
+      child: DefaultTextStyle.merge(
+        style: TextStyle(color: _formInk),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
         ),
       ),
-      const SizedBox(height: 6),
-      child,
-    ],
+    ),
   );
-  InputDecoration decoration({Widget? prefixIcon, Widget? suffixIcon}) =>
-      InputDecoration(
-        isDense: true,
-        filled: true,
-        fillColor: Colors.white,
-        prefixIcon: prefixIcon,
-        suffixIcon: suffixIcon,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
-          borderSide: const BorderSide(color: _fieldBorder),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
-          borderSide: const BorderSide(color: _fieldBorder),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
-          borderSide: const BorderSide(color: _navy),
-        ),
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: 12,
-        ),
-      );
+
   Widget pair(Widget left, Widget right) => Row(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -632,13 +1188,15 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   /// fields (thin border, small chevron) — used for Date/Start/End so they
   /// read as fields, not pill-shaped OutlinedButtons.
   Widget fieldButton({
+    String? eyebrow,
     required IconData icon,
     required String label,
     required VoidCallback? onPressed,
-  }) => SizedBox(
-    height: 46,
+  }) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 48),
     child: Material(
-      color: Colors.white,
+      color: _cardSurface,
+      surfaceTintColor: Colors.transparent,
       borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
       child: InkWell(
         borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
@@ -646,26 +1204,32 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(ScheduleTokens.fieldRadius),
-            border: Border.all(color: _fieldBorder),
           ),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
           child: Row(
             children: [
-              Icon(icon, size: 16, color: _labelColor),
+              Icon(icon, size: 16, color: _formLabel),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  label,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13.5, color: _navy),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (eyebrow != null)
+                      Text(
+                        eyebrow,
+                        style: TextStyle(fontSize: 11, color: _formLabel),
+                      ),
+                    Text(
+                      label,
+                      style: TextStyle(fontSize: 14, color: _formInk),
+                    ),
+                  ],
                 ),
               ),
               Icon(
                 Icons.keyboard_arrow_down_rounded,
                 size: 18,
-                color: _labelColor.withValues(
-                  alpha: onPressed == null ? .4 : 1,
-                ),
+                color: _formLabel.withValues(alpha: onPressed == null ? .4 : 1),
               ),
             ],
           ),
@@ -677,10 +1241,15 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
   @override
   Widget build(BuildContext context) {
     final p = context.watch<VenueManagerProvider>();
+    if (venueId == null && p.venues.length == 1) {
+      venueId = p.venues.single['id'] as String;
+    }
     return PopScope(
       canPop: !busy,
       child: Scaffold(
-        backgroundColor: ScheduleTokens.homeBackground,
+        backgroundColor: _darkForm
+            ? Theme.of(context).scaffoldBackgroundColor
+            : const Color(0xFFF6F6FA),
         body: SafeArea(
           bottom: false,
           child: p.loading || p.error != null
@@ -709,32 +1278,42 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
                           IconButton(
                             tooltip: 'Back',
                             onPressed: () => Navigator.maybePop(context),
-                            icon: const Icon(Icons.arrow_back, size: 20),
-                            color: _navy,
+                            style: IconButton.styleFrom(
+                              backgroundColor: Theme.of(
+                                context,
+                              ).colorScheme.surface,
+                              side: BorderSide(
+                                color: Theme.of(
+                                  context,
+                                ).dividerColor.withValues(alpha: .2),
+                              ),
+                            ),
+                            icon: const Icon(Icons.chevron_left, size: 20),
+                            color: Theme.of(context).colorScheme.onSurface,
                           ),
                           const SizedBox(width: 2),
-                          const Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Send Shift',
-                                  style: TextStyle(
-                                    fontSize: 19,
-                                    fontWeight: FontWeight.w700,
-                                    color: _navy,
+                          Expanded(
+                            child: SizedBox(
+                              height: 48,
+                              child: AnimatedOpacity(
+                                opacity: compactTitle ? 1 : 0,
+                                duration:
+                                    MediaQuery.disableAnimationsOf(context)
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 180),
+                                child: const Center(
+                                  child: Text(
+                                    'Send Shift',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
-                                Text(
-                                  'Create and send a shift offer to staff',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: _labelColor,
-                                  ),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
+                          const SizedBox(width: 48),
                           if (!p.allows('staffing_request.create'))
                             const Tooltip(
                               triggerMode: TooltipTriggerMode.tap,
@@ -757,104 +1336,99 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
                       child: Form(
                         key: form,
                         child: ListView(
+                          controller: scroll,
                           padding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
                           children: [
-                            pair(
-                              field(
-                                'Venue',
-                                DropdownButtonFormField<String>(
-                                  key: const ValueKey('send-venue'),
-                                  initialValue:
-                                      p.venues.any((v) => v['id'] == venueId)
-                                      ? venueId
-                                      : null,
-                                  isExpanded: true,
-                                  icon: const Icon(
-                                    Icons.keyboard_arrow_down_rounded,
-                                    size: 18,
-                                  ),
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    color: _navy,
-                                  ),
-                                  decoration: decoration(
-                                    prefixIcon: const Icon(
-                                      Icons.storefront_outlined,
-                                      size: 16,
-                                      color: _labelColor,
-                                    ),
-                                  ),
-                                  hint: const Text(
-                                    'Select venue',
-                                    style: TextStyle(fontSize: 13.5),
-                                  ),
-                                  items: [
-                                    for (final v in p.venues)
-                                      DropdownMenuItem(
-                                        value: v['id'] as String,
-                                        child: Text(
-                                          v['name'] as String,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                  ],
-                                  onChanged: locked
-                                      ? null
-                                      : (v) => setState(() => venueId = v),
-                                  validator: (v) =>
-                                      v == null ? 'Choose a venue' : null,
-                                ),
-                              ),
-                              field(
-                                'Role',
-                                DropdownButtonFormField<String>(
-                                  key: const ValueKey('send-role'),
-                                  initialValue:
-                                      p.jobRoles.any((r) => r['id'] == roleId)
-                                      ? roleId
-                                      : null,
-                                  isExpanded: true,
-                                  icon: const Icon(
-                                    Icons.keyboard_arrow_down_rounded,
-                                    size: 18,
-                                  ),
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    color: _navy,
-                                  ),
-                                  decoration: decoration(
-                                    prefixIcon: const Icon(
-                                      Icons.badge_outlined,
-                                      size: 16,
-                                      color: _labelColor,
-                                    ),
-                                  ),
-                                  hint: const Text(
-                                    'Select role',
-                                    style: TextStyle(fontSize: 13.5),
-                                  ),
-                                  items: [
-                                    for (final r in p.jobRoles)
-                                      DropdownMenuItem(
-                                        value: r['id'] as String,
-                                        child: Text(
-                                          r['name'] as String,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                  ],
-                                  onChanged: locked
-                                      ? null
-                                      : (v) => setState(() => roleId = v),
-                                  validator: (v) =>
-                                      v == null ? 'Choose a role' : null,
+                            const Padding(
+                              padding: EdgeInsets.only(bottom: 20),
+                              child: Text(
+                                'Send Shift',
+                                style: TextStyle(
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 14),
-                            field(
-                              'Date',
+                            Text(
+                              'Shift details',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            panel([
+                              if (partyAndRoles) ...[
+                                TextFormField(
+                                  key: const ValueKey('send-party-name'),
+                                  controller: partyName,
+                                  enabled: !locked,
+                                  maxLength: 200,
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    color: _formInk,
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                  decoration: InputDecoration(
+                                    labelStyle: TextStyle(color: _formLabel),
+                                    hintStyle: TextStyle(color: _formLabel),
+                                    labelText: 'Party name',
+                                    floatingLabelBehavior:
+                                        FloatingLabelBehavior.always,
+                                    hintText: 'e.g. Winter reception',
+                                    counterText: '',
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: UnderlineInputBorder(),
+                                    filled: false,
+                                    contentPadding: EdgeInsets.zero,
+                                  ),
+                                  onChanged: (_) => setState(() {}),
+                                  validator: (value) =>
+                                      value == null || value.trim().isEmpty
+                                      ? 'Enter the party name'
+                                      : null,
+                                ),
+                                Divider(
+                                  height: 1,
+                                  thickness: .5,
+                                  color: _formDivider,
+                                ),
+                              ],
                               fieldButton(
+                                eyebrow: 'Role',
+                                icon: Icons.badge_outlined,
+                                label:
+                                    p.jobRoles
+                                        .where((r) => r['id'] == roleId)
+                                        .isEmpty
+                                    ? 'Select role'
+                                    : p.jobRoles.firstWhere(
+                                            (r) => r['id'] == roleId,
+                                          )['name']
+                                          as String,
+                                onPressed: locked ? null : chooseRole,
+                              ),
+                            ]),
+                            if (venueId == null)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 8),
+                                child: Text(
+                                  'A single assigned venue is required. Contact your manager to confirm your venue.',
+                                ),
+                              ),
+                            const SizedBox(height: 20),
+                            Text(
+                              'Schedule',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            panel([
+                              fieldButton(
+                                eyebrow: 'Date',
                                 icon: Icons.calendar_today_outlined,
                                 label: DateFormat(
                                   'EEE d MMM yyyy',
@@ -862,202 +1436,224 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
                                 onPressed: locked
                                     ? null
                                     : () async {
-                                        final d = await showDatePicker(
-                                          context: context,
-                                          initialDate: date,
-                                          firstDate: DateTime(2020),
-                                          lastDate: DateTime(2100),
-                                        );
-                                        if (mounted && d != null) {
+                                        var pending = date;
+                                        final value =
+                                            await showScheduleSheet<DateTime>(
+                                              context: context,
+                                              backgroundColor: Theme.of(
+                                                context,
+                                              ).colorScheme.surface,
+                                              animationStyle:
+                                                  MediaQuery.disableAnimationsOf(
+                                                    context,
+                                                  )
+                                                  ? AnimationStyle.noAnimation
+                                                  : null,
+                                              builder: (sheet) => Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  CalendarDatePicker(
+                                                    initialDate: date,
+                                                    firstDate: DateTime(2020),
+                                                    lastDate: DateTime(2100),
+                                                    onDateChanged: (value) =>
+                                                        pending = value,
+                                                  ),
+                                                  Row(
+                                                    children: [
+                                                      Expanded(
+                                                        child: TextButton(
+                                                          onPressed: () =>
+                                                              Navigator.pop(
+                                                                sheet,
+                                                              ),
+                                                          child: Text('Cancel'),
+                                                        ),
+                                                      ),
+                                                      Expanded(
+                                                        child: FilledButton(
+                                                          style:
+                                                              FilledButton.styleFrom(
+                                                                backgroundColor:
+                                                                    Colors
+                                                                        .black,
+                                                                foregroundColor:
+                                                                    Colors
+                                                                        .white,
+                                                                minimumSize:
+                                                                    const Size(
+                                                                      44,
+                                                                      48,
+                                                                    ),
+                                                              ),
+                                                          onPressed: () =>
+                                                              Navigator.pop(
+                                                                sheet,
+                                                                pending,
+                                                              ),
+                                                          child: Text(
+                                                            'Use date',
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                        if (mounted && value != null) {
                                           setState(() {
-                                            date = d;
+                                            date = value;
                                             draft.parentChanged(
                                               startsAt,
                                               endsAt,
                                             );
+                                            refreshAssignmentAvailability();
                                           });
                                         }
                                       },
                               ),
-                            ),
-                            const SizedBox(height: 14),
-                            pair(
-                              field(
-                                'Start time',
+                              Divider(
+                                height: 1,
+                                thickness: .5,
+                                color: _formDivider,
+                              ),
+                              pair(
                                 fieldButton(
+                                  eyebrow: 'Start time',
                                   icon: Icons.schedule,
-                                  label: DateFormat('HH:mm').format(startsAt),
+                                  label: timeLabel(startsAt),
                                   onPressed: locked
                                       ? null
                                       : () => chooseTime(true),
                                 ),
-                              ),
-                              field(
-                                'End time',
                                 fieldButton(
+                                  eyebrow: 'End time',
                                   icon: Icons.schedule,
-                                  label:
-                                      '${DateFormat('HH:mm').format(endsAt)}${endsAt.day != startsAt.day ? ' (+1 day)' : ''}',
+                                  label: timeLabel(endsAt),
                                   onPressed: locked
                                       ? null
                                       : () => chooseTime(false),
                                 ),
                               ),
-                            ),
-                            const SizedBox(height: 14),
-                            field(
-                              'Break (minutes)',
-                              TextFormField(
-                                key: const ValueKey('send-break'),
-                                controller: breaks,
-                                onChanged: (_) => setState(() {}),
-                                enabled: !locked,
-                                keyboardType: TextInputType.number,
-                                style: const TextStyle(fontSize: 13.5),
-                                decoration: decoration(
-                                  prefixIcon: const Icon(
-                                    Icons.timer_outlined,
-                                    size: 16,
-                                    color: _labelColor,
-                                  ),
-                                ),
-                                // Empty is a valid, intended state (use the
-                                // server-resolved default) — only a
-                                // non-empty, non-numeric or negative value
-                                // is actually invalid.
-                                validator: (v) => v == null || v.trim().isEmpty
-                                    ? null
-                                    : (int.tryParse(v.trim()) == null ||
-                                              int.parse(v.trim()) < 0
-                                          ? 'Enter zero or more minutes'
-                                          : null),
+                              Divider(
+                                height: 1,
+                                thickness: .5,
+                                color: _formDivider,
+                              ),
+                              fieldButton(
+                                eyebrow: 'Break',
+                                icon: Icons.timer_outlined,
+                                label: breaks.text.isEmpty
+                                    ? 'Default ($draftBreak minutes)'
+                                    : '${breaks.text} minutes',
+                                onPressed: locked ? null : chooseBreak,
+                              ),
+                            ]),
+                            const SizedBox(height: 20),
+                            Text(
+                              'Staff assignment',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                            const SizedBox(height: 14),
-                            field(
-                              'Number of staff required',
-                              // Non-editable by design — the count shown is
-                              // always derived from the real Staff
-                              // selection, never a number the submitter can
-                              // type themselves. "Select staff" is the only
-                              // way to change it.
-                              SizedBox(
-                                height: 46,
-                                child: Material(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(
-                                    ScheduleTokens.fieldRadius,
-                                  ),
-                                  child: InkWell(
-                                    key: const ValueKey('send-required'),
-                                    borderRadius: BorderRadius.circular(
-                                      ScheduleTokens.fieldRadius,
-                                    ),
-                                    onTap: busy || completed || uncertain
+                            const SizedBox(height: 8),
+                            panel([
+                              LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final count = Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.groups_outlined,
+                                        size: 22,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              'Staff required',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: _formLabel,
+                                              ),
+                                            ),
+                                            Text(
+                                              '${selected.length} selected',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                  final select = FilledButton(
+                                    style: primaryStyle,
+                                    onPressed: busy || completed || uncertain
                                         ? null
                                         : chooseStaff,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(
-                                          ScheduleTokens.fieldRadius,
-                                        ),
-                                        border: Border.all(color: _fieldBorder),
-                                      ),
-                                      padding: const EdgeInsets.only(
-                                        left: 12,
-                                        right: 6,
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          const Icon(
-                                            Icons.groups_outlined,
-                                            size: 16,
-                                            color: _labelColor,
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Expanded(
-                                            child: Text(
-                                              '${selected.length} selected',
-                                              overflow: TextOverflow.ellipsis,
-                                              maxLines: 1,
-                                              style: const TextStyle(
-                                                fontSize: 13.5,
-                                                color: _navy,
-                                              ),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          // Capped at the system text scale
-                                          // this small chip-style button was
-                                          // designed at — otherwise a large
-                                          // accessibility text scale grows
-                                          // "Select staff" enough to overflow
-                                          // this narrow, fixed-height field
-                                          // (the live count text above
-                                          // already carries the scaled
-                                          // information the user needs).
-                                          MediaQuery(
-                                            data: MediaQuery.of(context)
-                                                .copyWith(
-                                                  textScaler:
-                                                      TextScaler.noScaling,
-                                                ),
-                                            child: TextButton(
-                                              style: TextButton.styleFrom(
-                                                tapTargetSize:
-                                                    MaterialTapTargetSize
-                                                        .shrinkWrap,
-                                                backgroundColor: _navy,
-                                                foregroundColor: Colors.white,
-                                                minimumSize: const Size(0, 32),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 10,
-                                                    ),
-                                                shape: RoundedRectangleBorder(
-                                                  borderRadius:
-                                                      BorderRadius.circular(8),
-                                                ),
-                                                textStyle: const TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                              onPressed:
-                                                  busy || completed || uncertain
-                                                  ? null
-                                                  : chooseStaff,
-                                              child: const Text('Select staff'),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
+                                    child: Text(
+                                      'Select staff',
+                                      style: TextStyle(fontSize: 13),
                                     ),
-                                  ),
-                                ),
+                                  );
+                                  return MediaQuery.textScalerOf(
+                                            context,
+                                          ).scale(1) >
+                                          1.4
+                                      ? Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            count,
+                                            const SizedBox(height: 8),
+                                            select,
+                                          ],
+                                        )
+                                      : Row(
+                                          children: [
+                                            Expanded(child: count),
+                                            const SizedBox(width: 10),
+                                            select,
+                                          ],
+                                        );
+                                },
                               ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              child: Divider(
-                                height: 1,
-                                color: _navy.withValues(alpha: .08),
-                              ),
-                            ),
-                            const Text(
+                            ]),
+                            const SizedBox(height: 16),
+                            Text(
                               'Selected staff',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: _labelColor,
-                              ),
+                              style: TextStyle(fontSize: 13),
                             ),
+                            const SizedBox(height: 10),
                             if (selected.isEmpty)
-                              const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 16),
-                                child: Text('Select staff to build your team.'),
-                              ),
-                            for (final assignment in draft.assignments.values)
-                              assignmentCard(assignment),
+                              Text(
+                                'Select staff to build your team.',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: _formLabel,
+                                ),
+                              )
+                            else
+                              panel([
+                                for (final assignment
+                                    in draft.assignments.values) ...[
+                                  if (assignment !=
+                                      draft.assignments.values.first)
+                                    Divider(
+                                      height: 1,
+                                      thickness: .5,
+                                      color: _formDivider,
+                                    ),
+                                  assignmentCard(assignment),
+                                ],
+                              ]),
                             if (error != null)
                               Padding(
                                 padding: const EdgeInsets.only(top: 16),
@@ -1078,13 +1674,15 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
           minimum: const EdgeInsets.only(bottom: 8),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 8),
-            child: SchedulePrimaryButton(
-              label: 'Send Shift Offer',
-              icon: Icons.send_outlined,
-              busy: busy,
+            child: FilledButton.icon(
+              style: primaryStyle,
+              label: Text(busy ? 'Sending...' : 'Send Shift Offer'),
+              icon: const Icon(Icons.send_outlined, size: 18),
               onPressed:
                   busy ||
+                      missingPartyName ||
                       venueId == null ||
+                      draftBreak >= endsAt.difference(startsAt).inMinutes ||
                       roleId == null ||
                       selected.isEmpty ||
                       invalidAssignments ||
