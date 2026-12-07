@@ -6,10 +6,10 @@ import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
  * the frozen C3 copy list (hws-cutover-tables.ts) stays at 21 tables, so these rows are never written before the cutover.
  *
  * THE statements, in one place, for every copy:
- *   - `core` (HWS off): migration AttendanceBreaksReceipts1786722140000 (+ core.attendance_device_key and the break / device key
+ *   - `core` (HWS off): migration AttendanceBreaksReceipts1786723520000 (+ core.attendance_device_key and the break / device key
  *     guard functions, core-only objects);
- *   - every `workspace_<hex>` (HWS on): the level-27 workspace command at the end of this file, and
- *     WorkspaceAttendanceBreaksReceipts1786722150000 folds the same SQL into core.provision_workspace.
+ *   - every `workspace_<hex>` (HWS on): the level-28 workspace command at the end of this file, and
+ *     WorkspaceAttendanceBreaksReceipts1786723530000 folds the same SQL into core.provision_workspace.
  *
  * For one schema, in order (every statement idempotent; no DROP of any kind, so `mayDrop` is unset):
  *   1. A.2: attendance +5 columns and their CHECK (NOT VALID, then VALIDATE: existing rows all take the defaults) + the
@@ -75,7 +75,7 @@ export const ATTENDANCE_BREAK_STAFF_WINDOW = 'attendance_break_staff_window';
 export const ATTENDANCE_BREAK_CLOCK_OUT_END = 'attendance_break_clock_out_end';
 
 /**
- * The core-only trigger function (AttendanceBreaksReceipts1786722140000 creates it; every copy's trigger calls it, ROW BEFORE
+ * The core-only trigger function (AttendanceBreaksReceipts1786723520000 creates it; every copy's trigger calls it, ROW BEFORE
  * INSERT OR UPDATE). SECURITY INVOKER (its reads run under the writer's own RLS), search_path pinned, owner crewflow (as
  * core.owner_login_grant_parity_guard), EXECUTE revoked from PUBLIC. It never changes NEW. Owner roles (crewflow,
  * rab_secure_owner) and superusers pass; for everyone else (the runtime login):
@@ -556,22 +556,21 @@ export function attendanceBreaksReceiptsSql(schema: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Workspace structure level 27 (lead allocation 2026-11-24; levels 27/28 of Lane C were not needed, owner decision 48).
-// Registered in the 0-7 bucket for now; when the lead opens 0.8.0 it moves to 0-8 (lead answer 2026-11-24: one-line move,
-// the step name prefix becomes 0.8.0_). Additive only: `mayDrop` unset. WorkspaceAttendanceBreaksReceipts1786722150000
-// re-creates core.verify_workspace_schema_v1 (23 tables at level 27) and folds this SQL into core.provision_workspace.
+// Workspace structure level 28, release 0.8.0 (the 0-8 bucket): lead decision (e) / review E-2 moved it out of 0.7.0, where it
+// was level 27 ("[after 0.7.0 cutover]", owner decision 44), on top of 0.7.0's level 27 (PayrollRunTransitionGuard). Additive only: `mayDrop` unset. WorkspaceAttendanceBreaksReceipts1786723530000
+// re-creates core.verify_workspace_schema_v1 (23 tables at level 28) and folds this SQL into core.provision_workspace.
 
-export const ATTENDANCE_BREAKS_RECEIPTS_TIMESTAMP = 1786722150000;
+export const ATTENDANCE_BREAKS_RECEIPTS_TIMESTAMP = 1786723530000;
 
-/** The level-27 statements for one workspace schema (the same builder as core, workspace mode). */
+/** The level-28 statements for one workspace schema (the same builder as core, workspace mode). */
 export function workspaceAttendanceBreaksReceiptsSql(schema: string): string {
   if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('Invalid workspace schema');
   return attendanceBreaksReceiptsSql(schema);
 }
 
 /**
- * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
- * (ws-attendance-breaks-receipts.integration.spec.ts `[l27-fp]`; the fingerprints ci run prints `MISMATCH (measured …)`).
+ * Expected `core.workspace_schema_fingerprint_v2` of a level-28 workspace per PostgreSQL major. Measured, never derived
+ * (ws-attendance-breaks-receipts.integration.spec.ts `[l28-fp]`; the fingerprints ci run prints `MISMATCH (measured …)`).
  * PLACEHOLDERS until CI measures them (fail closed).
  */
 export const ATTENDANCE_BREAKS_RECEIPTS_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
@@ -580,7 +579,7 @@ export const ATTENDANCE_BREAKS_RECEIPTS_FINGERPRINTS_V2: Readonly<Partial<Record
   18: '0000000000000000000000000000000000000000000000000000000000000038',
 });
 
-export const ATTENDANCE_BREAKS_RECEIPTS_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786722150000';
+export const ATTENDANCE_BREAKS_RECEIPTS_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786723530000';
 
 export const ATTENDANCE_BREAKS_RECEIPTS: WorkspaceUpgradeCommand = Object.freeze({
   kind: 'workspace',
@@ -588,7 +587,7 @@ export const ATTENDANCE_BREAKS_RECEIPTS: WorkspaceUpgradeCommand = Object.freeze
   timestamp: ATTENDANCE_BREAKS_RECEIPTS_TIMESTAMP,
   sql: workspaceAttendanceBreaksReceiptsSql,
   structure: Object.freeze({
-    level: 27,
+    level: 28,
     fingerprints: ATTENDANCE_BREAKS_RECEIPTS_FINGERPRINTS_V2,
     provisionFunctionLiteral: ATTENDANCE_BREAKS_RECEIPTS_PROVISION_LITERAL,
   }),

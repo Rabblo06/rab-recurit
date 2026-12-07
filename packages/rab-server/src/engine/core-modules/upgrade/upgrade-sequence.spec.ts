@@ -47,7 +47,7 @@ describe('published versions keep their steps (security review of the 0.7.0 rele
     // already published version's steps. (No CODEOWNERS file exists in this repository; adding one changes review rules for the
     // whole repository and is a lead / owner decision, so the second pin lives here.)
     const published = CREWFLOW_PREVIOUS_VERSIONS.map((v) => [v, PUBLISHED_VERSION_STEPS[v]]);
-    expect(createHash('sha256').update(JSON.stringify(published)).digest('hex')).toBe('b9cfb033f211551c3008dcd223898def4fa480abd7e83fabe2937f23acf54ee7');
+    expect(createHash('sha256').update(JSON.stringify(published)).digest('hex')).toBe('d2d5f57996d7004e4dd18f18cb45aa065648267ed2640f0d701b462c2352ff35'); // 0.7.0 appended (release 0.8.0, #353)
   });
 
   it('the HWS cutover stays registered while 0.7.0 is the code version or a previous one', () => {

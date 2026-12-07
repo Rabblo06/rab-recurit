@@ -1,5 +1,5 @@
 /**
- * Metadata engine M1 / E2: Crewflow's 23 workspace tables (21 template + 2 of structure level 27) as Twenty-style STANDARD objects, plus the four read-only core
+ * Metadata engine M1 / E2: Crewflow's 23 workspace tables (21 template + 2 of structure level 28) as Twenty-style STANDARD objects, plus the four read-only core
  * reference objects their relations point at (OWNER-METADATA-ENGINE.md §0.3 and §1 E2; mapping, locks and surprises S1–S13 in
  * docs/plans/phase-x4/M0-STANDARD-OBJECTS.md; owner decisions D1–D6 approved as recommended on 2026-11-13).
  *
@@ -166,7 +166,7 @@ export const CREWFLOW_STANDARD_OBJECTS: readonly StandardObjectDefinition[] = [
       { column: 'archived_at', pgType: 'timestamp with time zone', nullable: true, name: 'archivedAt', label: 'Archived at', type: 'DATE_TIME', isSystem: true, isUIReadOnly: true },
       { column: 'archived_by', pgType: 'uuid', nullable: true, name: 'archivedBy', label: 'Archived by', type: 'UUID', isSystem: true, isUIReadOnly: true },
       { column: 'search_vector', pgType: 'tsvector', nullable: true, name: 'searchVector', label: 'Search vector', type: 'TS_VECTOR', isSystem: true, isUIReadOnly: true },
-      // Structure level 27 (design A.2, D1 default off; owner decision 91). Read-only: only the attendance settings service may
+      // Structure level 28 (design A.2, D1 default off; owner decision 91). Read-only: only the attendance settings service may
       // enable it, and never before M5 adjustments and the /me/sync pen test (D12, HARD RULE).
       { column: 'offline_attendance_enabled', pgType: 'boolean', nullable: false, name: 'offlineAttendanceEnabled', label: 'Offline attendance enabled', type: 'BOOLEAN', isUIReadOnly: true },
     ],
@@ -356,7 +356,7 @@ export const CREWFLOW_STANDARD_OBJECTS: readonly StandardObjectDefinition[] = [
       { column: 'check_in_distance_m', pgType: 'integer', nullable: true, name: 'checkInDistanceM', label: 'Check-in distance', type: 'NUMBER', isUIReadOnly: true, settings: { dataType: 'int', unit: 'metres' } },
       { column: 'check_in_accuracy_m', pgType: 'integer', nullable: true, name: 'checkInAccuracyM', label: 'Check-in accuracy', type: 'NUMBER', isUIReadOnly: true, settings: { dataType: 'int', unit: 'metres' } },
       { column: 'check_in_captured_at', pgType: 'timestamp with time zone', nullable: true, name: 'checkInCapturedAt', label: 'Check-in device time', type: 'DATE_TIME', isUIReadOnly: true },
-      // Structure level 27 (design A.2; owner decision 91).
+      // Structure level 28 (design A.2; owner decision 91).
       { column: 'check_in_offline', pgType: 'boolean', nullable: false, name: 'checkInOffline', label: 'Checked in offline', type: 'BOOLEAN', isUIReadOnly: true },
     ],
   },
@@ -465,7 +465,7 @@ export const CREWFLOW_STANDARD_OBJECTS: readonly StandardObjectDefinition[] = [
       { column: 'clock_out_by', pgType: 'uuid', nullable: true, name: 'clockOutBy', label: 'Clocked out by', type: 'RELATION', isUIReadOnly: true, relation: { target: 'workspaceMember', enforcedBy: 'service:CoreReferenceService' } },
       { column: 'clock_out_reason', pgType: 'text', nullable: true, name: 'clockOutReason', label: 'Clock-out reason', type: 'TEXT', isUIReadOnly: true },
       { column: 'clock_in_captured_at', pgType: 'timestamp with time zone', nullable: true, name: 'clockInCapturedAt', label: 'Clock-in device time', type: 'DATE_TIME', isUIReadOnly: true },
-      // Structure level 27 (M4 offline attendance, design A.2; owner decision 91: minimal M1 catalogue change).
+      // Structure level 28 (M4 offline attendance, design A.2; owner decision 91: minimal M1 catalogue change).
       { column: 'offline_recorded', pgType: 'boolean', nullable: false, name: 'offlineRecorded', label: 'Recorded offline', type: 'BOOLEAN', isUIReadOnly: true },
       { column: 'clock_in_time_source', pgType: 'text', nullable: true, name: 'clockInTimeSource', label: 'Clock-in time source', type: 'SELECT', isUIReadOnly: true, options: ['server', 'offline_anchored', 'offline_untrusted', 'manager'] },
       { column: 'clock_out_time_source', pgType: 'text', nullable: true, name: 'clockOutTimeSource', label: 'Clock-out time source', type: 'SELECT', isUIReadOnly: true, options: ['server', 'offline_anchored', 'offline_untrusted', 'manager'] },
@@ -693,7 +693,7 @@ export const CREWFLOW_STANDARD_OBJECTS: readonly StandardObjectDefinition[] = [
     ],
   },
   {
-    // Structure level 27 (M4 design A.3 + A.7; owner decisions 45 and 91): an ordinary locked standard object, read-only in every
+    // Structure level 28 (M4 design A.3 + A.7; owner decisions 45 and 91): an ordinary locked standard object, read-only in every
     // field, no custom fields (pay evidence; the database triggers make it tamper-proof).
     table: 'attendance_break',
     kind: 'standard',
@@ -720,7 +720,7 @@ export const CREWFLOW_STANDARD_OBJECTS: readonly StandardObjectDefinition[] = [
     ],
   },
   {
-    // Structure level 27 (M4 design A.4 + A.7; owner decisions 45 and 91): idempotency and offline evidence, insert-only.
+    // Structure level 28 (M4 design A.4 + A.7; owner decisions 45 and 91): idempotency and offline evidence, insert-only.
     table: 'attendance_sync_receipt',
     kind: 'standard',
     nameSingular: 'attendanceSyncReceipt',

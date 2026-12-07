@@ -4,41 +4,41 @@ import { PROVISION_WORKSPACE_PRIVILEGE_SHAPE, PROVISION_WORKSPACE_STATE_SQL } fr
 import { secureOwnerInvariantViolations } from '../secure-owner-invariants';
 import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProblems } from '../worker-dispatch-pointer-sql';
 import { workspaceFingerprintMajor } from '../../workspace-schema/v1/expected-fingerprints';
+import { assertMeasuredFingerprints } from '../../workspace-schema/placeholder-fingerprints';
 import { CORE_BREAKS_RECEIPTS_STATE_SQL, CoreStateRow, coreBreaksReceiptsProblems } from '../../workspace-schema/attendance-breaks-receipts-sql';
 import { provisionWorkspaceFunctionLevelSql } from '../../workspace-schema/structure-level-21';
 import { PROVISION_PREDECESSOR_SQL } from '../../workspace-schema/structure-level-24';
-import { composeServerPathTemplateLevel26 } from '../../workspace-schema/structure-level-26';
+import { composeServerPathTemplateLevel27 } from '../../workspace-schema/structure-level-27';
 import {
-  composeServerPathTemplateLevel27,
-  LEVEL_27_WORKSPACES_SQL,
-  VERIFY_WORKSPACE_SCHEMA_V1_BEFORE_LEVEL_27_SQL,
-  VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_27_SQL,
-} from '../../workspace-schema/structure-level-27';
+  composeServerPathTemplateLevel28,
+  LEVEL_28_WORKSPACES_SQL,
+  VERIFY_WORKSPACE_SCHEMA_V1_BEFORE_LEVEL_28_SQL,
+  VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL,
+} from '../../workspace-schema/structure-level-28';
 import { moduleChecksum, modulesThrough } from '../../workspace-schema/workspace-schema-modules';
-import { ATTENDANCE_BREAKS_RECEIPTS } from '../../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-breaks-receipts';
-import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
+import { ATTENDANCE_BREAKS_RECEIPTS } from '../../../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
+import { PAYROLL_RUN_TRANSITION_GUARD } from '../../../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
 
-const LEVEL = 27;
+const LEVEL = 28;
 
 /**
- * DRAFT — NEW SQL, owner SQL review FIRST (M4 design §13 PR 2; "[after 0.7.0 cutover]", owner decision 44; structure level 27
- * by lead allocation, on top of #310's level 26). The core half of workspace structure level 27, the first level that adds
- * workspace tables; the workspace half is `0.7.0_AttendanceBreaksReceipts_1786722150000` (moves to 0.8.0 when that release
- * opens), applied per existing READY workspace by the workspace command runner after level 26.
+ * DRAFT — NEW SQL, owner SQL review FIRST (M4 design §13 PR 2; "[after 0.7.0 cutover]", owner decision 44; structure level 28
+ * by lead allocation, 0.8.0, on top of #370's level 27, the last 0.7.0 level; lead decision (e), review E-2). The core half of workspace structure level 28, the first level that adds
+ * workspace tables; the workspace half is `0.8.0_AttendanceBreaksReceipts_1786723530000`, applied per existing READY workspace by the workspace command runner after level 27.
  *
- * Read-only first: the core copies must already be AttendanceBreaksReceipts1786722140000's exact end state (the workspace
+ * Read-only first: the core copies must already be AttendanceBreaksReceipts1786723520000's exact end state (the workspace
  * triggers call its core.attendance_break_write_guard()). Then, in ONE transaction:
- *  1. core.verify_workspace_schema_v1 re-created with the level-27 counts (structure-level-27.ts: 23 tables, 112 indexes,
- *     47 policies, 62 foreign keys, 23 bound CHECKs at level 27; every rule below level 27 unchanged);
- *  2. core.provision_workspace re-created (guarded v3 body) over template(20) + levels 21-26 + the level-27 statements,
- *     recording module_version 27 and checking the declared level-27 v2 fingerprint of this server's major;
+ *  1. core.verify_workspace_schema_v1 re-created with the level-28 counts (structure-level-28.ts: 23 tables, 112 indexes,
+ *     47 policies, 62 foreign keys, 23 bound CHECKs at level 28; every rule below level 28 unchanged);
+ *  2. core.provision_workspace re-created (guarded v3 body) over template(20) + levels 21-27 + the level-28 statements,
+ *     recording module_version 28 and checking the declared level-28 v2 fingerprint of this server's major;
  *  3. privilege shape, body literal and the secure-owner invariants re-verified.
- * Before any change: core.provision_workspace must be the level-26 body (up) or this level-27 body (down).
- * down(): refused while any workspace schema has attendance_break or attendance_sync_receipt; otherwise the level-26
+ * Before any change: core.provision_workspace must be the level-27 body (up) or this level-28 body (down).
+ * down(): refused while any workspace schema has attendance_break or attendance_sync_receipt; otherwise the level-27
  * provision body and the level-22 verify body are restored (the core copies stay: they are AttendanceBreaksReceipts').
  */
-export class WorkspaceAttendanceBreaksReceipts1786722150000 implements MigrationInterface {
-  name = 'WorkspaceAttendanceBreaksReceipts1786722150000';
+export class WorkspaceAttendanceBreaksReceipts1786723530000 implements MigrationInterface {
+  name = 'WorkspaceAttendanceBreaksReceipts1786723530000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     const structure = ATTENDANCE_BREAKS_RECEIPTS.structure!;
@@ -46,15 +46,17 @@ export class WorkspaceAttendanceBreaksReceipts1786722150000 implements Migration
     if (structure.level !== LEVEL || !expected || !/^[0-9a-f]{64}$/.test(expected) || structure.provisionFunctionLiteral !== `db:provision_workspace@${this.name}`) {
       throw new Error(`${this.name}: the level-${LEVEL} command declares no v2 fingerprint for PostgreSQL ${workspaceFingerprintMajor()} (or a different level / literal); refusing.`);
     }
+    // Review C-1c: never a placeholder on a real database (refused by name before anything changes).
+    await assertMeasuredFingerprints((sql, params) => queryRunner.query(sql, params), this.name, LEVEL, structure.fingerprints);
     const fp: string = expected;
     const literal: string = structure.provisionFunctionLiteral;
     await this.inTransaction(queryRunner, async () => {
       const rows = (await queryRunner.query(CORE_BREAKS_RECEIPTS_STATE_SQL)) as CoreStateRow[];
       const problems = coreBreaksReceiptsProblems(rows);
-      if (problems.length) throw new Error(`${this.name}: refusing: the core copies are not AttendanceBreaksReceipts1786722140000's state (nothing changed):\n  ${problems.join('\n  ')}`);
-      await this.assertProvisionPredecessor(queryRunner, 'up', ATTENDANCE_CORRECTION_INSERT_ONLY.structure!.provisionFunctionLiteral!, literal);
-      await queryRunner.query(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_27_SQL);
-      await queryRunner.query(provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel27(), modules20(), LEVEL, fp, literal));
+      if (problems.length) throw new Error(`${this.name}: refusing: the core copies are not AttendanceBreaksReceipts1786723520000's state (nothing changed):\n  ${problems.join('\n  ')}`);
+      await this.assertProvisionPredecessor(queryRunner, 'up', PAYROLL_RUN_TRANSITION_GUARD.structure!.provisionFunctionLiteral!, literal);
+      await queryRunner.query(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL);
+      await queryRunner.query(provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel28(), modules20(), LEVEL, fp, literal));
       await this.verifyProvisionFunction(queryRunner, literal);
       const violations = await secureOwnerInvariantViolations((sql) => queryRunner.query(sql));
       if (violations.length) throw new Error(`${this.name}: secure-owner invariants violated (rolled back):\n  ${violations.join('\n  ')}`);
@@ -63,20 +65,20 @@ export class WorkspaceAttendanceBreaksReceipts1786722150000 implements Migration
 
   public async down(queryRunner: QueryRunner): Promise<void> {
     await this.inTransaction(queryRunner, async () => {
-      const [{ n }] = (await queryRunner.query(LEVEL_27_WORKSPACES_SQL)) as Array<{ n: number }>;
+      const [{ n }] = (await queryRunner.query(LEVEL_28_WORKSPACES_SQL)) as Array<{ n: number }>;
       if (Number(n) > 0) {
         throw new Error(
-          `${this.name}: down() refused: ${Number(n)} workspace schema(s) are at structure level 27 (they have attendance_break / attendance_sync_receipt). ` +
-            'Nothing was changed. Those tables hold pay evidence and are never dropped by a rollback; a level-26 provision body next to them would make the fleet inconsistent.',
+          `${this.name}: down() refused: ${Number(n)} workspace schema(s) are at structure level 28 (they have attendance_break / attendance_sync_receipt). ` +
+            'Nothing was changed. Those tables hold pay evidence and are never dropped by a rollback; a level-27 provision body next to them would make the fleet inconsistent.',
         );
       }
-      const s26 = ATTENDANCE_CORRECTION_INSERT_ONLY.structure!;
-      await this.assertProvisionPredecessor(queryRunner, 'down', ATTENDANCE_BREAKS_RECEIPTS.structure!.provisionFunctionLiteral!, s26.provisionFunctionLiteral!);
-      const fp26 = s26.fingerprints[workspaceFingerprintMajor()];
-      if (!fp26) throw new Error(`${this.name}: no level-26 fingerprint for this major`);
-      await queryRunner.query(provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel26(), modules20(), 26, fp26, s26.provisionFunctionLiteral!));
-      await this.verifyProvisionFunction(queryRunner, s26.provisionFunctionLiteral!);
-      await queryRunner.query(VERIFY_WORKSPACE_SCHEMA_V1_BEFORE_LEVEL_27_SQL);
+      const s27 = PAYROLL_RUN_TRANSITION_GUARD.structure!;
+      await this.assertProvisionPredecessor(queryRunner, 'down', ATTENDANCE_BREAKS_RECEIPTS.structure!.provisionFunctionLiteral!, s27.provisionFunctionLiteral!);
+      const fp27 = s27.fingerprints[workspaceFingerprintMajor()];
+      if (!fp27) throw new Error(`${this.name}: no level-27 fingerprint for this major`);
+      await queryRunner.query(provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel27(), modules20(), 27, fp27, s27.provisionFunctionLiteral!));
+      await this.verifyProvisionFunction(queryRunner, s27.provisionFunctionLiteral!);
+      await queryRunner.query(VERIFY_WORKSPACE_SCHEMA_V1_BEFORE_LEVEL_28_SQL);
     });
   }
 

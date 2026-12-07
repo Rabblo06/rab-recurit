@@ -16,13 +16,13 @@ import {
   ATTENDANCE_BREAK_WRITE_GUARD_FUNCTION_SQL,
   ATTENDANCE_DEVICE_KEY_REVOKED_GUARD_FUNCTION_SQL,
   attendanceBreaksReceiptsSql,
-} from '../../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-breaks-receipts';
+} from '../../../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
 
 /**
  * DRAFT — NEW SQL, owner SQL review FIRST (M4 design §13 PR 2: Appendix A with the owner's A.7 changes; "[after 0.7.0
  * cutover]", owner decision 44). The core half: the copies every request uses while HWS is off, plus the core-only objects.
- * Statements and reasoning: upgrade-commands/0-7/attendance-breaks-receipts.ts (the same builder makes the workspace copies,
- * structure level 27, WorkspaceAttendanceBreaksReceipts1786722150000) and core/attendance-device-key-sql.ts.
+ * Statements and reasoning: upgrade-commands/0-8/attendance-breaks-receipts.ts (the same builder makes the workspace copies,
+ * structure level 28, WorkspaceAttendanceBreaksReceipts1786723530000) and core/attendance-device-key-sql.ts.
  *
  * In ONE transaction (CREATE on core held by crewflow only inside the scoped window, core-schema-create-scope.ts):
  *  1. core.attendance_break_write_guard() (closed breaks frozen, each source tied to its writer, the ±2 minute rule; A.7 and
@@ -39,8 +39,8 @@ import {
  * down(): refused while any evidence row exists (a break, a receipt, a device key, or a non-default new column value);
  * otherwise everything above is dropped (the state before).
  */
-export class AttendanceBreaksReceipts1786722140000 implements MigrationInterface {
-  name = 'AttendanceBreaksReceipts1786722140000';
+export class AttendanceBreaksReceipts1786723520000 implements MigrationInterface {
+  name = 'AttendanceBreaksReceipts1786723520000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.inTransaction(queryRunner, async () => {

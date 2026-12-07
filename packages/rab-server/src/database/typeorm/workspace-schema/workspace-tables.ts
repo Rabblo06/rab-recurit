@@ -7,7 +7,7 @@
  * lower-case names.
  *
  * The first 21 are the frozen template's (WORKSPACE_TEMPLATE_TABLES below); attendance_break and attendance_sync_receipt are
- * added by workspace structure level 27 (WorkspaceAttendanceBreaksReceipts1786722150000, the first structure level that adds
+ * added by workspace structure level 28 (WorkspaceAttendanceBreaksReceipts1786723530000, the first structure level that adds
  * tables), after the C3 cutover (owner decision 44: HWS_CUTOVER_TABLE_LIST stays the 21 template tables).
  */
 export const WORKSPACE_TABLES = [
@@ -32,6 +32,6 @@ export const WORKSPACE_TEMPLATE_TABLES = [
 
 /** The tables a structure level above the template adds, with that level (the table exists from that level on). */
 export const WORKSPACE_STRUCTURE_LEVEL_TABLES: Readonly<Record<string, number>> = Object.freeze({
-  attendance_break: 27,
-  attendance_sync_receipt: 27,
+  attendance_break: 28,
+  attendance_sync_receipt: 28,
 });

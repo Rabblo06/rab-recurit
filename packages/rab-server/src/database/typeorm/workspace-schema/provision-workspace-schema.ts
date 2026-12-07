@@ -232,7 +232,7 @@ async function applyTemplate(client: Client, schemaName: string): Promise<void> 
  * allow NULL workspace_id (legacy shared-core nullability). RLS rejects NULL today, but the schema binding must not depend on RLS alone.
  */
 async function bindWorkspace(client: Client, schemaName: string, workspaceId: string): Promise<void> {
-  // The frozen template's 21 tables: a table a later structure level adds (level 27+) is bound by that level's own SQL.
+  // The frozen template's 21 tables: a table a later structure level adds (level 28+) is bound by that level's own SQL.
   for (const table of WORKSPACE_TEMPLATE_TABLES) {
     await client.query(
       `ALTER TABLE ${schemaName}.${table} ADD CONSTRAINT ${table}_workspace_bound CHECK (workspace_id IS NOT NULL AND workspace_id = '${workspaceId}'::uuid)`,

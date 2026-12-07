@@ -424,8 +424,8 @@ export class UserDeletionService {
    */
   private async findProtectedHistory(manager: EntityManager, userId: string): Promise<string | null> {
     const t = businessTables(manager); // C2: the scope inEveryScope bound for this visit
-    // Structure level 27 (M4 §13 PR 2): breaks and sync receipts are pay evidence (A11: anonymise, retain) and RESTRICT the
-    // delete of their staff profile, attendance and shift. A READY workspace schema still below level 27 has neither table:
+    // Structure level 28 (M4 §13 PR 2): breaks and sync receipts are pay evidence (A11: anonymise, retain) and RESTRICT the
+    // delete of their staff profile, attendance and shift. A READY workspace schema still below level 28 has neither table:
     // it cannot be checked, so the hard delete is not safe there (soft delete instead), never a 42P01.
     const [present] = await manager.query<Array<{ ok: boolean }>>(`SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL AS ok`, [
       t.attendance_break,

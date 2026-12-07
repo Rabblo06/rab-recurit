@@ -115,8 +115,9 @@ describe('patch releases carry no upgrade commands and no structure levels', () 
     expect(sequence.filter((s) => s.version === '0.6.1').map((s) => [s.name, s.kind])).toEqual([['0.6.1_TypeOrmMigrations', 'instance']]);
     expect(sequence.filter((s) => s.kind === 'workspace').every((s) => s.version === '0.6.0')).toBe(true);
     // The code structure level does not depend on the version: a 0.6.1 image provisions and expects level 22, as 0.6.0 does.
-    // A 0.6.x image knows only the 0.6 line's commands: this code's registry without the 0.7 release (which adds level 23).
-    const line06 = Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => key !== '0-7'));
+    // A 0.6.x image knows only the 0.6 line's commands: this code's registry without the 0.7 release (which adds level 23)
+    // or any later one (0.8.0 adds level 28).
+    const line06 = Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => key === '0-6'));
     expect(codeWorkspaceStructureLevel(line06)).toBe(22);
   });
 
@@ -212,7 +213,8 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
 
 describe('0.6.1 → 0.7.0 still runs the 0.7 commands', () => {
   const INSTANCE = { ...UPGRADE_COMMANDS, '0-7': [inst('HwsProbe', 1786900000000)] };
-  const WORKSPACE = { ...WORKSPACE_UPGRADE_COMMANDS, '0-7': [wsc('Ws07Structural', 1786900000100, { sql: () => 'SELECT 1', run: undefined, structure: { level: 23, fingerprints: {} } }), wsc('Ws07Data', 1786900000200)] };
+  // The 0.6 line plus probe 0.7 commands (a later release's levels, e.g. 0.8.0's 28, are not part of this 0.6.1 -> 0.7.0 case).
+  const WORKSPACE = { '0-6': WORKSPACE_UPGRADE_COMMANDS['0-6']!, '0-7': [wsc('Ws07Structural', 1786900000100, { sql: () => 'SELECT 1', run: undefined, structure: { level: 23, fingerprints: {} } }), wsc('Ws07Data', 1786900000200)] };
   const sequence = sequenceForVersions([...PREV_070, '0.7.0'], INSTANCE, WORKSPACE);
 
   it('the sequence holds 0.7.0 migrations, its instance command, then its workspace commands; levels 21, 22, 23', () => {

@@ -66,8 +66,8 @@ after the cutover is then lost.
 
 ## Not in 0.7.0 (separate decisions)
 
-- **Attendance breaks and offline sync receipts** (AttendanceBreaksReceipts: core migration 1786722140000 and workspace
-  level 1786722150000) move to 0.8.0 (owner decision 44, "after 0.7.0 cutover"; lead decision (e)). In 0.7.0 they would
+- **Attendance breaks and offline sync receipts** (AttendanceBreaksReceipts: core migration 1786723520000 and workspace
+  level 1786723530000) move to 0.8.0 (owner decision 44, "after 0.7.0 cutover"; lead decision (e)). In 0.7.0 they would
   add columns to core tables the cutover copies, so no workspace still at level 22 could pass the copy's column check.
 
 - C3 Q3, `VALIDATE staff_profile_workspace_required`, as workspace structure level 23. It is a separate draft PR with new

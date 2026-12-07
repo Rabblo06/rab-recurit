@@ -5,10 +5,10 @@ import {
   ATTENDANCE_BREAK_TRIGGERS,
   ATTENDANCE_SYNC_RECEIPT_POLICIES,
   ATTENDANCE_SYNC_RECEIPT_TRIGGERS,
-} from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-breaks-receipts';
+} from '../../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
 
 /**
- * End-state checks for AttendanceBreaksReceipts1786722140000 (the core copies, M4 design §13 PR 2). Read-only catalog queries;
+ * End-state checks for AttendanceBreaksReceipts1786723520000 (the core copies, M4 design §13 PR 2). Read-only catalog queries;
  * the migration runs them before COMMIT and refuses (rolled back) on any difference.
  */
 export const CORE_NEW_TABLES = ['attendance_break', 'attendance_sync_receipt', 'attendance_device_key'] as const;

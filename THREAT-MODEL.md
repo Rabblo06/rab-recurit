@@ -10639,7 +10639,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
-## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786722140000 + structure level 27 WorkspaceAttendanceBreaksReceipts1786722150000; DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #310)
+## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786723520000 + structure level 28 WorkspaceAttendanceBreaksReceipts1786723530000, release 0.8.0 on top of 0.7.0's level 27 (lead decision (e), review E-2); DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #370)
 - **What:** M4 design §13 PR 2 (Appendix A with the owner's A.7 changes). Schema only: no route, service or job writes these
   tables yet (PRs 3-6), and offline clock-in stays off until M5 adjustments and the /me/sync pen test (D12, HARD RULE).
   `core` and every workspace schema get `attendance_break` and `attendance_sync_receipt`, plus attendance (+5 columns),
@@ -10690,13 +10690,13 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
     `NO_CUSTOM_FIELD_TABLES`, decision 91 pending). Their inverse relation fields are not flagged sensitive (that rule keys
     on system objects in engine/metadata, unchanged).
 - **UserDeletionService:** breaks and receipts count as history that blocks the never-activated-invite hard delete (soft
-  delete instead; A11 anonymise, retain); a READY workspace still below level 27 is treated as unverifiable (soft delete),
+  delete instead; A11 anonymise, retain); a READY workspace still below level 28 is treated as unverifiable (soft delete),
   never a 500.
 - **Tests:** `attendance-breaks-receipts.integration.spec.ts` (core) and `ws-attendance-breaks-receipts.integration.spec.ts`
-  (level 27: fingerprint `[l27-fp]`, runner + both provisioners, verify counts, bound CHECKs, no core key, migration
+  (level 28: fingerprint `[l28-fp]`, runner + both provisioners, verify counts, bound CHECKs, no core key, migration
   guards) share `helpers/attendance-break-abuse.ts`: staff isolation both ways, the open-attendance insert rule, one open
   break / no overlap, the allow-list, ±2 min, insert-only receipts, CHECKs, RESTRICT, exact crewflow_app grants, zero rows
-  without context, the runtime login is crewflow_owner. `structure-level-27.spec.ts` (static).
+  without context, the runtime login is crewflow_owner. `structure-level-28.spec.ts` (static).
 - **Core copies after the cutover:** `core.attendance_break` / `core.attendance_sync_receipt` carry the C3 fence
   (`core.hws_cutover_core_fence()`, as the 21 template copies): a cut-over workspace's core rows are read-only.
 - **Residual:** fingerprints for PostgreSQL 16/17/18 and the posture / semantic goldens are measured by CI on this DRAFT.
@@ -11109,7 +11109,7 @@ This entry covers only what release 0.7.0 adds to switch it on.
   'started' workspace below the code level, and this branch one that the floor is called once, inside resolve().
 - **Release blocker found while testing C-1a, fixed by lead decision (e):** the cutover cannot verify a workspace whose
   core copies carry a column its schema lacks (`hws_cutover_verify_range` column_gap, every table, rows or not).
-  AttendanceBreaksReceipts (core 1786722140000 + workspace level 1786722150000) added such columns to core.attendance /
+  AttendanceBreaksReceipts (core 1786723520000 + workspace level 1786723530000) added such columns to core.attendance /
   shift_assignment / venue in 0.7.0's migrations, while the workspace pass that would add them runs only after a successful
   cutover: every workspace at main's level 22 would fail the copy forever, and with C-1a in place the fleet would answer 503
   without end. Decision (e): AttendanceBreaksReceipts leaves 0.7.0 for 0.8.0 (owner decision 44, "after 0.7.0 cutover");

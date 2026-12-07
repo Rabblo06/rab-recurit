@@ -69,6 +69,14 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
+  it('0.8.0 has one workspace command (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts) and no instance command', () => {
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck)])).toEqual([
+      ['AttendanceBreaksReceipts', 1786723530000, 28, false, false],
+    ]);
+    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_TypeOrmMigrations');
+    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_AttendanceBreaksReceipts_1786723530000');
+  });
+
   it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
     for (const command of [...WORKSPACE_UPGRADE_COMMANDS['0-6'], ...WORKSPACE_UPGRADE_COMMANDS['0-7']].filter((c) => c.structure)) {
       const fps = command.structure!.fingerprints;
@@ -181,7 +189,7 @@ describe('Part D (review M3): the code structure level drives the gates', () => 
 
   it('20 with no structural command; 21, 22 with probes; a gap is refused', () => {
     expect(codeWorkspaceStructureLevel({})).toBe(20);
-    expect(codeWorkspaceStructureLevel()).toBe(27);
+    expect(codeWorkspaceStructureLevel()).toBe(28);
     const reg = { '0-7': [probe(21, { provisionFunctionLiteral: 'db:provision_workspace@Probe1799999999991' })], '0-8': [probe(22)] };
     expect(codeWorkspaceStructureLevel(reg)).toBe(22);
     expect(structuralCommandsThrough(21, reg).map((s) => s.structure.level)).toEqual([21]);
@@ -306,7 +314,10 @@ describe('Part D (review N4): a structural command cannot land unreviewed', () =
   // accepts any status change the CHECK allows, the service's assertTransition is then the only layer; this code reads
   // nothing it creates). The floor stays 20; once the HWS cutover is active the resolver refuses a workspace below 27
   // ('upgrading', review C-1a). AttendanceBreaksReceipts is 0.8.0 content (lead decision (e)).
-  const REVIEWED_STRUCTURE_LEVEL = 27;
+  // 28 since AttendanceBreaksReceipts (release 0.8.0, M4 §13 PR 2, DRAFT: two new tables; below 28 the tables do not exist, so a
+  // break / receipt query fails with 42P01 (never another workspace's rows), and UserDeletionService treats such a schema as
+  // unverifiable and soft-deletes; this code writes neither table yet).
+  const REVIEWED_STRUCTURE_LEVEL = 28;
   const REVIEWED_ROUTING_FLOOR = 20;
   it('the code structure level and the routing floor equal their reviewed values', () => {
     expect(codeWorkspaceStructureLevel()).toBe(REVIEWED_STRUCTURE_LEVEL);

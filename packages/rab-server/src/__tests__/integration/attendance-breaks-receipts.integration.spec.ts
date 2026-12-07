@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 
-import { AttendanceBreaksReceipts1786722140000 } from '../../database/typeorm/core/migrations/1786722140000-AttendanceBreaksReceipts';
+import { AttendanceBreaksReceipts1786723520000 } from '../../database/typeorm/core/migrations/1786723520000-AttendanceBreaksReceipts';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { CORE_BREAKS_RECEIPTS_STATE_SQL, CoreStateRow, coreBreaksReceiptsProblems } from '../../database/typeorm/workspace-schema/attendance-breaks-receipts-sql';
 import { BreakFixture, seedBreakFixture } from './helpers/attendance-break-fixture';
@@ -10,7 +10,7 @@ import { registerBreakAbuseCases } from './helpers/attendance-break-abuse';
 import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
- * M4 design §13 PR 2 (DRAFT SQL, throwaway databases only): AttendanceBreaksReceipts1786722140000, the core copies (HWS off).
+ * M4 design §13 PR 2 (DRAFT SQL, throwaway databases only): AttendanceBreaksReceipts1786723520000, the core copies (HWS off).
  * Proves, as the RUNTIME login (crewflow_owner): the A.3 / A.4 / A.7 abuse cases on core.attendance_break and
  * core.attendance_sync_receipt (helpers/attendance-break-abuse.ts: staff isolation both ways, the open-attendance insert rule,
  * one open break and no overlap, the closing-column allow-list, ±2 minutes on staff times, insert-only receipts, the CHECKs,
@@ -125,7 +125,7 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
         `INSERT INTO core.attendance_break (organisation_id, workspace_id, attendance_id, staff_profile_id, started_at, start_source) VALUES ($1, $2, $3, $4, now(), 'staff')`,
         [w.org, w.id, fx.att.xA, fx.profiles.a],
       );
-      await expect(new AttendanceBreaksReceipts1786722140000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: pay evidence exists \(breaks=\d+/);
+      await expect(new AttendanceBreaksReceipts1786723520000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: pay evidence exists \(breaks=\d+/);
     } finally {
       await admin.query('ROLLBACK');
     }
@@ -136,7 +136,7 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
     await admin.query('BEGIN');
     try {
       await admin.query('SET LOCAL ROLE crewflow_owner');
-      await expect(new AttendanceBreaksReceipts1786722140000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: the pay evidence could not be counted without row-level security/);
+      await expect(new AttendanceBreaksReceipts1786723520000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: the pay evidence could not be counted without row-level security/);
     } finally {
       await admin.query('ROLLBACK');
     }

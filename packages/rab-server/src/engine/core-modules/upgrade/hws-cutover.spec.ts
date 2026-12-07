@@ -26,7 +26,7 @@ import { join } from 'node:path';
 /** OWNER-DB-ULTIMATE Part C3 (option A′, pending owner choice): the pure parts of the HWS cutover command. */
 describe('C3 HWS cutover: frozen lists stay equal to their sources', () => {
   it('the command table list, the SQL closed list and WORKSPACE_TABLES are the same 21 tables', () => {
-    // Owner decision 44: the cutover copies the 21 template tables; tables added by a later structure level (27+) never are.
+    // Owner decision 44: the cutover copies the 21 template tables; tables added by a later structure level (28+) never are.
     expect([...HWS_CUTOVER_TABLE_LIST]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
     expect([...HWS_CUTOVER_TABLES]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
     expect(new Set(HWS_CUTOVER_TABLE_LIST).size).toBe(21);
