@@ -107,6 +107,11 @@ async function buildDatabase(db: string): Promise<void> {
   await withClient(adminUrl('postgres'), async (c) => {
     // sql-injection-reviewed: db is a generated fp_gen_/fp_verify_ name validated by assertGeneratedDatabaseName above
     await c.query(`CREATE DATABASE "${db}"`);
+    // Review C-1c: the structural migrations refuse PLACEHOLDER fingerprints unless the database carries this marker. This
+    // tool exists to MEASURE them (disposable cluster only, asserted in main), so its own throwaway database is marked; the
+    // marker enables no test seam here (NODE_ENV=development below).
+    // sql-injection-reviewed: db is a generated fp_gen_/fp_verify_ name validated by assertGeneratedDatabaseName above
+    await c.query(`ALTER DATABASE "${db}" SET crewflow.disposable_test_database = 'true'`);
     const exists = (await c.query(`SELECT 1 FROM pg_roles WHERE rolname = 'crewflow_owner'`)).rows.length > 0;
     if (!exists) {
       // The two statements of the committed provider-admin file (its psql wrapper reads a secret file; here the values are
