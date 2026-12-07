@@ -1,14 +1,16 @@
 import 'reflect-metadata';
 import { ForbiddenException, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
-import { memberDirectorySearchHash } from '../../engine/core-modules/platform-admin/admin-users.service';
+import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
+import { AdminUsersService } from '../../engine/core-modules/platform-admin/admin-users.service';
+import { memberDirectorySearchHash, memberDirectorySearchKey } from '../../engine/core-modules/platform-admin/member-directory-search-hash';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { MembersService } from '../../modules/membership/services/members.service';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -35,6 +37,8 @@ describeIfDb('member directory (integration)', () => {
   let b: TestIdentity;
   let admin: TestIdentity;
   let members: MembersService;
+  let adminUsers: AdminUsersService;
+  let appSecret: string;
   let vm: TestIdentity;
   let withStaffView: string;
   let withoutStaffView: string;
@@ -85,6 +89,8 @@ describeIfDb('member directory (integration)', () => {
     const adminOrg = await factory.createOrganisation('mdir-admin');
     admin = await factory.createInternalManager(adminOrg, { permissions: 'all', label: 'mdiradm', platformAdmin: true });
     members = moduleRef.get(MembersService);
+    adminUsers = moduleRef.get(AdminUsersService);
+    appSecret = String(moduleRef.get(EnvironmentService).get('APP_SECRET'));
     vm = await factory.createVenueManager(orgA, { owner: a, label: 'mdirvm' });
     withStaffView = await customMember(a, 'staff.view', 'mdir-sv');
     withoutStaffView = await customMember(a, null, 'mdir-nosv');
@@ -205,11 +211,45 @@ describeIfDb('member directory (integration)', () => {
     }
   });
 
-  it('ABUSE: the admin directory refuses a 1-2 character search (400), and audits result ids and a hash of the term, never the term', async () => {
+  it('ABUSE: the admin directory refuses every search under 3 characters, an empty or missing one too (400 SEARCH_TOO_SHORT; the function 22023)', async () => {
     const adminToken = await factory.login(admin, { applicationTarget: 'manager_web' });
-    const short = await http().get('/rest/v1/admin/users/directory?search=ab').set(bearer(adminToken));
-    expect(short.status).toBe(400);
-    expect(short.body.code).toBe('SEARCH_TOO_SHORT');
+    for (const query of ['', '?search=', '?search=%20%20%20', '?search=ab', '?page=1&limit=25']) {
+      const res = await http().get(`/rest/v1/admin/users/directory${query}`).set(bearer(adminToken));
+      expect({ query, status: res.status, code: res.body.code }).toEqual({ query, status: 400, code: 'SEARCH_TOO_SHORT' });
+    }
+    const actor = { userId: admin.userId, organisationId: admin.organisationId, workspaceId: null, sessionId: undefined, inspectedBy: undefined };
+    await expect(adminUsers.memberDirectory(actor)).rejects.toMatchObject({ status: 400, response: { code: 'SEARCH_TOO_SHORT' } });
+    // The function itself, as the runtime role with the platform administrator bound: an empty search is 22023, never a full listing.
+    for (const search of ['', '  ', 'ab']) {
+      const error = await runtime.transaction(async (m) => {
+        await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', '', true)`, [admin.userId, admin.organisationId]);
+        return m.query(`SELECT core.admin_member_directory($1, 1, 25) AS r`, [search]).then(() => null, (e: { code?: string }) => e);
+      });
+      expect({ search, code: error?.code }).toEqual({ search, code: '22023' });
+    }
+  });
+
+  it('ABUSE: as the runtime role with a Venue Manager or a custom member (no role.view) bound, a direct core.workspace_member_directory call raises 42501', async () => {
+    for (const userId of [vm.userId, withStaffView, withoutStaffView]) {
+      const [membership] = (await owner.query(`SELECT status FROM core.workspace_membership WHERE user_id = $1 AND workspace_id = $2`, [userId, a.workspaceId])) as Array<{ status: string }>;
+      // An ACTIVE member of the bound workspace: the refusal below is the role.view check, not the membership check.
+      expect(membership?.status).toBe('active');
+      const error = await runtime.transaction(async (m) => {
+        await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`, [userId, a.organisationId, a.workspaceId]);
+        return m.query(`SELECT core.workspace_member_directory('', 1, 25) AS r`).then(() => null, (e: { code?: string; message?: string }) => e);
+      });
+      expect({ userId, code: error?.code, message: error?.message }).toEqual({ userId, code: '42501', message: 'role.view required' });
+    }
+    // The workspace owner (system manager role, role.view) bound the same way is served.
+    const served = await runtime.transaction(async (m) => {
+      await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`, [a.userId, a.organisationId, a.workspaceId]);
+      return (await m.query(`SELECT core.workspace_member_directory('', 1, 100) AS r`)) as Array<{ r: { data: Array<{ userId: string }> } }>;
+    });
+    expect(served[0]!.r.data.map((row) => row.userId)).toEqual(expect.arrayContaining([a.userId, vm.userId]));
+  });
+
+  it('the admin directory audits result ids and a keyed hash of the term (HMAC-SHA256, HKDF key from APP_SECRET), never the term', async () => {
+    const adminToken = await factory.login(admin, { applicationTarget: 'manager_web' });
 
     const res = await http().get(`/rest/v1/admin/users/directory?search=${encodeURIComponent(b.email)}`).set(bearer(adminToken));
     expect(res.status).toBe(200);
@@ -219,7 +259,10 @@ describeIfDb('member directory (integration)', () => {
     )) as Array<{ metadata: { resultIds: string[]; searchHash: string | null; resultCount: number } }>;
     expect(audit!.metadata.resultIds).toEqual(res.body.data.map((r: { id: string }) => r.id));
     expect(audit!.metadata.resultIds).toContain(`user:${b.userId}`);
-    expect(audit!.metadata.searchHash).toBe(memberDirectorySearchHash(b.email));
+    expect(audit!.metadata.searchHash).toBe(memberDirectorySearchHash(memberDirectorySearchKey(appSecret), b.email));
+    // Not the earlier unkeyed digest anyone could recompute from a guessed term, and not under another key.
+    expect(audit!.metadata.searchHash).not.toBe(createHash('sha256').update(`crewflow-admin-member-directory-search-v1:${b.email.trim().toLowerCase()}`).digest('hex'));
+    expect(audit!.metadata.searchHash).not.toBe(memberDirectorySearchHash(memberDirectorySearchKey(`${appSecret}-other`), b.email));
     expect(JSON.stringify(audit!.metadata)).not.toContain(b.email);
     expect(JSON.stringify(audit!.metadata).toLowerCase()).not.toContain(b.email.toLowerCase());
   });

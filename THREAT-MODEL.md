@@ -10758,13 +10758,21 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   `PermissionGuard(ROLE_VIEW)` like every other Members route; `MembersService.directory` re-checks role.view first (403
   before any read: jobs and other services never pass the guard), then requires a bound workspace and an ACTIVE membership
   row; the SECURITY DEFINER function re-checks the active membership from `core.current_uid/current_org/current_workspace`
-  (never a parameter) and the service projects only userId, firstName, lastName, email. A Venue Manager and a custom
-  workspace member (with or without staff.view) hold no role.view: 403.
+  (never a parameter) AND role.view held through a role of this organisation that is organisation-wide or bound to this
+  workspace (the join shape of `core.member_holds_workspace_permission`), raising 42501 otherwise, so a direct call as the
+  runtime role is refused in the database too; the service projects only userId, firstName, lastName, email. A Venue
+  Manager and a custom workspace member (with or without staff.view) hold no role.view: 403 at the route and service,
+  42501 at the function. **Flagged:** the function counts role grants only, so a user holding role.view through a per-user
+  `grant` override alone passes the service but is refused by the function (stricter, fail closed; no such override is
+  issued today).
   `GET /rest/v1/admin/users/directory`: `JwtAuthGuard` + `PlatformAdminGuard`, `assertActivePlatformAdmin` in the service,
-  `core.is_active_platform_admin(core.current_uid())` in the function; a non-empty search shorter than 3 characters is a 400
-  `SEARCH_TOO_SHORT` in the service and 22023 in the function (as `admin_search_users`); audited as `admin.user_searched`
-  with kind member_directory, page, result count, the result ids, and a SHA-256 of the normalised search term (never the
-  term itself). Both: `search_path = pg_catalog, pg_temp`, owner rab_secure_owner, EXECUTE revoked from PUBLIC and
+  `core.is_active_platform_admin(core.current_uid())` in the function; EVERY search shorter than 3 characters after
+  trimming, an empty or missing one included, is a 400 `SEARCH_TOO_SHORT` in the service and 22023 in the function, so
+  there is no "list everyone" call; audited as `admin.user_searched` with kind member_directory, page, result count, the
+  result ids, and an HMAC-SHA256 of the normalised search term (never the term itself) under a key derived from the
+  existing `APP_SECRET` with HKDF-SHA256 (info `crewflow-admin-member-directory-search-v1`, empty salt, 32 bytes;
+  `member-directory-search-hash.ts`). No new environment variable (a deploy cannot crash-loop on it); a missing secret
+  throws before any read (fail closed, never an unkeyed fallback). Both: `search_path = pg_catalog, pg_temp`, owner rab_secure_owner, EXECUTE revoked from PUBLIC and
   crewflow, granted to crewflow_app only; page ≤ 1,000,000, limit ≤ 100, search ≤ 100 chars (DTO 400 and function 22023).
   No token, hash or credential column is read.
 - **New policy:** `workspace_directory_definer_select` (SELECT, TO rab_secure_owner) on `core.workspace_membership`:
@@ -10782,8 +10790,12 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Tests:** `member-directory.integration.spec.ts` (401, foreign workspace and organisation absent, four fields only,
   paging/organisationId 400, non-admin 403, 42501 with no context and with a foreign workspace bound; a Venue Manager and a
   custom member with and without staff.view 403; the four other secure-owner definers return unchanged output with a second
-  member in the workspace, with the setting off and on; the admin search under 3 characters 400 and the audit row carrying
-  the result ids and the search hash, not the term); `admin-member-directory-sql.spec.ts`;
+  member in the workspace, with the setting off and on; the admin search under 3 characters, empty and missing included,
+  400 at the route and the service and 22023 in the function; a direct `core.workspace_member_directory('',1,25)` as the
+  runtime role with a Venue Manager's or a custom member's context bound 42501 `role.view required`; the audit row carrying
+  the result ids and the keyed search hash, which is neither the old unkeyed SHA-256 nor the hash under another key, not
+  the term); `admin-member-directory-sql.spec.ts`; `member-directory-search-hash.spec.ts` (not sha256(prefix + term), two
+  keys give two hashes, a missing secret throws);
   `admin-panel-routes.integration.spec.ts` (401/403 lists and layer-2 refusal include the new route/service).
 - **Rebuild notes (2026-12-07):** first written in 84ef484aa and reverted from the UI clean-up (d92a934fd); re-applied on
   current main with the same SQL and timestamp (1786723400000 collides with no migration on main or in an open PR). The
@@ -10791,6 +10803,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   leave through the route; the new policy has its reviewed line in `REVIEWED_MIGRATION_DRIFT` (migration-security-check).
 - **Residual:** the admin directory reads `core.organisation_invitation`, `core.member_invitation` and `core."user"` (all
   three FORCE RLS) through their existing `*_secure_owner_definer` policies for rab_secure_owner; it is read-only and
-  audited, but it is a cross-organisation listing by design (platform admins only). The audited search hash is unkeyed:
-  anyone who can read the audit log can confirm a guessed term (an email, say), which is the point of recording it, but it
-  also means the hash is not a secret.
+  audited, but it is a cross-organisation listing by design (platform admins only). The audited search hash is keyed
+  (HMAC under an APP_SECRET-derived key): a reader of the audit log alone cannot confirm a guessed term; someone who also
+  holds APP_SECRET can, which is how a review confirms what was searched for. Rotating APP_SECRET changes the key, so
+  hashes recorded before a rotation can no longer be matched (the result ids still say what was returned).

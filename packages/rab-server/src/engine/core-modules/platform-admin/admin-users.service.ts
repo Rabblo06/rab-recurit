@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { createHash } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
 import { AuditService } from '../audit/audit.service';
+import { EnvironmentService } from '../environment/environment.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { AuthContext } from '../tenant/auth-context.interface';
@@ -25,6 +25,7 @@ import {
   RawWorkspaceRow,
 } from './admin-panel.mappers';
 import { PlatformAdminService } from './platform-admin.service';
+import { memberDirectorySearchHash, memberDirectorySearchKey } from './member-directory-search-hash';
 import { deactivateAllPushDevicesForUser } from '../push/push-device-deactivation';
 
 type Actor = Pick<AuthContext, 'userId' | 'organisationId' | 'workspaceId' | 'sessionId' | 'inspectedBy'>;
@@ -44,12 +45,6 @@ const APPLICATION_TARGETS = ['manager_web', 'venue_manager_app', 'staff_app'] as
  * D10 (owner, 2026-10-24): searches are audited (`admin.user_searched` / `admin.organisation_searched`, in the ACTOR's
  * organisation) with the match kind, the result count and the result ids — never the raw query text.
  */
-/** SHA-256 (hex) of the trimmed, lower-cased search term with a fixed domain prefix; null for an empty search. */
-export function memberDirectorySearchHash(search: string): string | null {
-  const q = search.trim().toLowerCase();
-  return q === '' ? null : createHash('sha256').update(`crewflow-admin-member-directory-search-v1:${q}`).digest('hex');
-}
-
 @Injectable()
 export class AdminUsersService {
   constructor(
@@ -58,13 +53,22 @@ export class AdminUsersService {
     private readonly audit: AuditService,
     private readonly stepUp: StepUpReauthService,
     private readonly securityVersion: SecurityVersionService,
+    private readonly env: EnvironmentService,
   ) {}
 
+  /** The member-directory audit fingerprint key, derived once from APP_SECRET (throws when it is missing: fail closed). */
+  private directorySearchKey: Buffer | null = null;
+  private memberDirectorySearchKey(): Buffer {
+    this.directorySearchKey ??= memberDirectorySearchKey(this.env.get('APP_SECRET'));
+    return this.directorySearchKey;
+  }
+
   /**
-   * The cross-organisation member directory (core.admin_member_directory). An empty search lists everyone (paged); a
-   * non-empty one must be 3 to 100 characters (400 SEARCH_TOO_SHORT, as searchUsers; the SQL function refuses it too,
-   * 22023). Every call is audited in the actor's organisation (D10): page, result count, the result ids, and a SHA-256 of
-   * the normalised search term (never the term itself), so a later review can confirm what was searched for.
+   * The cross-organisation member directory (core.admin_member_directory). Every search, an empty one included, must be
+   * 3 to 100 characters (400 SEARCH_TOO_SHORT; the SQL function refuses it too, 22023): there is no "list everyone" call.
+   * Every call is audited in the actor's organisation (D10): page, result count, the result ids, and an HMAC-SHA256 of the
+   * normalised search term under a key HKDF-derived from APP_SECRET (member-directory-search-hash.ts; never the term
+   * itself, and not confirmable by hashing a guess), so a later review holding the key can confirm what was searched for.
    */
   async memberDirectory(actor: Actor, search = '', page = 1, limit = 25) {
     await assertActivePlatformAdmin(this.platformAdmin, actor);
@@ -72,9 +76,11 @@ export class AdminUsersService {
     if (search.length > 100 || !Number.isInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new BadRequestException('Invalid directory pagination.');
     }
-    if (q !== '' && q.length < 3) {
+    if (q.length < 3) {
       throw new BadRequestException({ code: 'SEARCH_TOO_SHORT', message: 'Type at least 3 characters to search.' });
     }
+    // Before any read: no key (APP_SECRET missing) → throw, so nothing is listed that could not be audited.
+    const searchKey = this.memberDirectorySearchKey();
     return this.actorTx(actor, async manager => {
       let row: { result: { data: Array<Record<string, unknown>>; total: number | string } };
       try {
@@ -89,7 +95,7 @@ export class AdminUsersService {
           page,
           resultCount: result.data.length,
           resultIds: result.data.map((item) => String(item.id)),
-          searchHash: memberDirectorySearchHash(q),
+          searchHash: memberDirectorySearchHash(searchKey, q),
         },
       });
       return { total: Number(result.total), page, limit, data: result.data.map((item: Record<string, unknown>) => ({

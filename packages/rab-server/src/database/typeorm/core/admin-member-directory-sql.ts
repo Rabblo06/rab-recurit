@@ -5,13 +5,18 @@
  *
  *   - core.workspace_member_directory(search, page, limit) — SECURITY DEFINER, VOLATILE, owner rab_secure_owner, EXECUTE
  *     crewflow_app only. The caller must hold an ACTIVE membership of the bound workspace (core.current_uid / current_org /
- *     current_workspace, never a parameter). Returns userId, firstName, lastName, email of that workspace's active or
- *     suspended members. Page ≤ 1,000,000, limit ≤ 100, search ≤ 100 characters. The service and the route also require
- *     role.view (PermissionGuard + MembersService.directory).
+ *     current_workspace, never a parameter) AND hold role.view through a role of this organisation that is organisation-wide
+ *     (system) or bound to this workspace (the join shape of core.member_holds_workspace_permission; 42501 otherwise, so a
+ *     direct call by a Venue Manager or a custom member without role.view is refused in the database too). Role grants
+ *     only: a per-user `grant` override of role.view alone is refused here (stricter than the service, fail closed).
+ *     Returns userId, firstName, lastName, email of that workspace's active or suspended members. Page ≤ 1,000,000,
+ *     limit ≤ 100, search ≤ 100 characters. The service and the route require role.view as well (PermissionGuard +
+ *     MembersService.directory).
  *   - core.admin_member_directory(search, page, limit) — SECURITY DEFINER, STABLE, owner rab_secure_owner, EXECUTE
- *     crewflow_app only. An ACTIVE platform administrator only (42501 otherwise); a non-empty search shorter than 3
- *     characters is refused (22023), as core.admin_search_users. Every non-deleted user of every organisation plus pending
- *     organisation (CEO) and member invitations, with organisation name and status; no token, hash or credential column.
+ *     crewflow_app only. An ACTIVE platform administrator only (42501 otherwise); every search, an empty one included,
+ *     shorter than 3 characters (after trimming) is refused (22023): there is no "list everyone" call. Every non-deleted
+ *     user of every organisation plus pending organisation (CEO) and member invitations, with organisation name and
+ *     status; no token, hash or credential column.
  *   - Policy workspace_directory_definer_select on core.workspace_membership, FOR SELECT TO rab_secure_owner: the bound
  *     organisation + workspace AND the transaction-local setting `rab.member_directory = 'on'`. Only
  *     workspace_member_directory sets it (set_config(..., true)) around its one read and clears it before returning, so the
@@ -51,6 +56,18 @@ BEGIN
       AND m.workspace_id = core.current_workspace() AND m.status = 'active'
       AND u.deleted_at IS NULL AND u.status = 'active') THEN
     RAISE EXCEPTION 'Active workspace membership required' USING ERRCODE = '42501';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM core.workspace_membership m
+      JOIN core.user_role ur ON ur.user_id = m.user_id AND ur.organisation_id = m.organisation_id
+      JOIN core.role r ON r.id = ur.role_id
+      JOIN core.role_permission rp ON rp.role_id = r.id
+      JOIN core.permission p ON p.id = rp.permission_id
+    WHERE m.user_id = core.current_uid() AND m.organisation_id = core.current_org()
+      AND m.workspace_id = core.current_workspace() AND m.status = 'active'
+      AND r.organisation_id = core.current_org()
+      AND (r.workspace_id IS NULL OR r.workspace_id = core.current_workspace())
+      AND p.key = 'role.view') THEN
+    RAISE EXCEPTION 'role.view required' USING ERRCODE = '42501';
   END IF;
   IF p_page IS NULL OR p_page < 1 OR p_page > 1000000 OR p_limit IS NULL OR p_limit < 1 OR p_limit > 100
     OR pg_catalog.length(coalesce(p_search, '')) > 100 THEN
@@ -93,7 +110,7 @@ BEGIN
     OR pg_catalog.length(coalesce(p_search, '')) > 100 THEN
     RAISE EXCEPTION 'Invalid directory pagination' USING ERRCODE = '22023';
   END IF;
-  IF v_search <> '' AND pg_catalog.char_length(v_search) < 3 THEN
+  IF pg_catalog.char_length(v_search) < 3 THEN
     RAISE EXCEPTION 'admin_member_directory: a search must be at least 3 characters' USING ERRCODE = '22023';
   END IF;
   WITH entries AS (
@@ -160,7 +177,9 @@ SELECT pg_catalog.to_regprocedure('core.workspace_member_directory(text, integer
                   AND p.polname = 'workspace_directory_definer_select') AS policy_present,
        pg_catalog.to_regclass('core.workspace_membership') IS NOT NULL AND pg_catalog.to_regclass('core."user"') IS NOT NULL
          AND pg_catalog.to_regclass('core.organisation') IS NOT NULL AND pg_catalog.to_regclass('core.organisation_invitation') IS NOT NULL
-         AND pg_catalog.to_regclass('core.member_invitation') IS NOT NULL AS tables,
+         AND pg_catalog.to_regclass('core.member_invitation') IS NOT NULL AND pg_catalog.to_regclass('core.user_role') IS NOT NULL
+         AND pg_catalog.to_regclass('core.role') IS NOT NULL AND pg_catalog.to_regclass('core.role_permission') IS NOT NULL
+         AND pg_catalog.to_regclass('core.permission') IS NOT NULL AS tables,
        pg_catalog.to_regprocedure('core.current_org()') IS NOT NULL AND pg_catalog.to_regprocedure('core.current_workspace()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.current_uid()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.is_active_platform_admin(uuid)') IS NOT NULL AS functions,
@@ -188,7 +207,7 @@ export function memberDirectoryPreflightProblems(
     );
   if (!f.tables)
     problems.push(
-      'core.workspace_membership, core."user", core.organisation, core.organisation_invitation and core.member_invitation must exist',
+      'core.workspace_membership, core."user", core.organisation, core.organisation_invitation, core.member_invitation, core.user_role, core.role, core.role_permission and core.permission must exist',
     );
   if (!f.functions)
     problems.push(
