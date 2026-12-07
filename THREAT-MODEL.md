@@ -10632,6 +10632,11 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   row repeated or leaked across pages, filters still narrow the count, another manager sees none of the offers);
   `Offers.paging.spec.tsx` ("107 records", then "100 of many" / "Page 2" / Next enabled, then Next disabled on the last
   page); the c1 keyset walk tolerates a null total.
+- **Phone clients:** the Venue Manager apps read every page of this list (`rab-mobile` `VenueManagerProvider.all()`,
+  `rab-iphone` `VenueManagerRepository.all()`). They used to cast `total` to a number on every page, so a null total
+  crashed the refresh. Both now stop on `hasMore: false`, fall back to `total` only on a route that sends no `hasMore`,
+  still fail on an empty page while more are expected, and refuse a page that carries neither (never a guessed short
+  list). Tests: `rab-mobile/test/venue_manager_paging_test.dart`; `VMRepositoryTests.swift` (null total on pages 2+).
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 

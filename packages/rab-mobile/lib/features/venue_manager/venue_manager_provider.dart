@@ -119,6 +119,19 @@ class VenueStaffProfile {
 bool isArchivedVenue(Map<String, dynamic> venue) =>
     venue['status'] == 'archived' || venue['archivedAt'] != null;
 
+/// Whether the `{data, total, hasMore}` page just read is the last one, given
+/// [loaded] rows read so far across every page. `hasMore` decides when the
+/// server sends it; otherwise the list ends at `total`. `GET /offers` sends
+/// `total: null` after page 1 (owner decision 60). A page with neither cannot
+/// say where the list ends, so it throws rather than guessing a short list.
+bool isLastListPage(Map<dynamic, dynamic> response, int loaded) {
+  final hasMore = response['hasMore'];
+  if (hasMore is bool) return !hasMore;
+  final total = response['total'];
+  if (total is num) return loaded >= total;
+  throw StateError('The list could not be loaded. Please refresh.');
+}
+
 /// Consumes the existing scoped APIs using the authenticated session client.
 /// No venue, organisation or workspace selectors are sent by this provider.
 class VenueManagerProvider extends ChangeNotifier {
@@ -390,6 +403,11 @@ class VenueManagerProvider extends ChangeNotifier {
   /// Every page of an offset-paged list (limit 100, within the server's 200
   /// cap). [onFirstPage] receives the first response (e.g. `/shifts/sent`
   /// `counts`).
+  ///
+  /// A page envelope ends on `hasMore: false`. A route that sends no `hasMore`
+  /// ends at `total`. `total` is `null` after page 1 on `GET /offers` (owner
+  /// decision 60), so it is never the only signal read. A page with neither
+  /// cannot say where the list ends and is refused, never guessed.
   Future<List<Map<String, dynamic>>> all(
     String path, {
     void Function(Map<String, dynamic> response)? onFirstPage,
@@ -406,7 +424,7 @@ class VenueManagerProvider extends ChangeNotifier {
       }
       final rows = response is List ? response : response['data'] as List;
       result.addAll(rows.cast<Map<String, dynamic>>());
-      if (response is List || result.length >= (response['total'] as int)) {
+      if (response is List || isLastListPage(response as Map, result.length)) {
         break;
       }
       if (rows.isEmpty) {
