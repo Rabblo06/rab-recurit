@@ -12,6 +12,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
+import { workspaceSchemaName } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { AttendanceQrService } from '../../modules/attendance/services/attendance-qr.service';
@@ -19,7 +20,7 @@ import { payrollDate } from '../../modules/payroll/services/payroll-allocation';
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTable } from './helpers/hws-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -371,6 +372,52 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     });
     // Reject the guard-test line so it stays out of the run (decided by C, a different person).
     expect((await http().post(`/rest/v1/payroll/adjustments/${pendingId}/reject`).set(auth(tokenC)).send({ reason: 'Guard test line' })).status).toBe(200);
+  });
+
+  it('insert guard reads the authoritative staff_profile copies: a conflicting copy, a stale core copy after verified, and a started cutover are refused', async () => {
+    // Fixture writes through the superuser connection (RLS and the core fence do not apply to it; the insert guard trigger
+    // still fires for it), each planted row and cutover state removed in finally so no later scenario sees it.
+    const STAFF_MISMATCH = 'payroll_adjustment staff_user_id must be the user of staff_profile_id in this workspace';
+    const adminInsert = (profileId: string, userId: string) =>
+      adminDataSource.query(
+        `INSERT INTO core.payroll_adjustment (organisation_id, workspace_id, staff_profile_id, staff_user_id, kind, amount_pence, reason, created_by)
+         VALUES ($1, $2, $3, $4, 'bonus', 100, 'Authoritative copy test', $5)`, [orgId, a.workspaceId, profileId, userId, a.userId]);
+    const home = businessSchema(a.workspaceId!);
+    const other = home === 'core' ? workspaceSchemaName(a.workspaceId!) : 'core';
+
+    // (a) Before the cutover both copies are read: staff 0's profile in its home copy names staff 0, a second copy of the
+    // same profile id in the other schema names someone else (C) → refused (23514). The same insert without the planted
+    // copy is accepted above (the guard-test line).
+    await adminDataSource.query(
+      `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
+    try {
+      await expect(adminInsert(staff[0]!.profileId, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
+    } finally {
+      await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
+    }
+
+    // (b) After 'verified' only the workspace schema counts: a profile that exists only in the stale core copy (naming the
+    // very user the line names) is found nowhere authoritative → refused (23514).
+    const staleId = randomUUID();
+    await adminDataSource.query(
+      `INSERT INTO core.staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [staleId, orgId, a.workspaceId, c.userId, `ADJ-B-${randomUUID().slice(0, 8)}`, a.userId]);
+    await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at) VALUES ($1, $2, 'verified', now())`, [a.workspaceId, orgId]);
+    try {
+      await expect(adminInsert(staleId, c.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
+    } finally {
+      await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
+      await adminDataSource.query(`DELETE FROM core.staff_profile WHERE id = $1`, [staleId]);
+    }
+
+    // (c) While the cutover is 'started' every insert is refused (42501, "being upgraded"), a plain bonus included.
+    await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')`, [a.workspaceId, orgId]);
+    try {
+      await expect(adminInsert(staff[0]!.profileId, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('this workspace is being upgraded') });
+    } finally {
+      await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
+    }
   });
 
   it('runs: approved lines join the run of their period, appear in totals and the CSV, and are locked at finalise', async () => {
