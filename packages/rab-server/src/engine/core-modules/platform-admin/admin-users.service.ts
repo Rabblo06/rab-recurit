@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
 import { AuditService } from '../audit/audit.service';
@@ -43,6 +44,12 @@ const APPLICATION_TARGETS = ['manager_web', 'venue_manager_app', 'staff_app'] as
  * D10 (owner, 2026-10-24): searches are audited (`admin.user_searched` / `admin.organisation_searched`, in the ACTOR's
  * organisation) with the match kind, the result count and the result ids — never the raw query text.
  */
+/** SHA-256 (hex) of the trimmed, lower-cased search term with a fixed domain prefix; null for an empty search. */
+export function memberDirectorySearchHash(search: string): string | null {
+  const q = search.trim().toLowerCase();
+  return q === '' ? null : createHash('sha256').update(`crewflow-admin-member-directory-search-v1:${q}`).digest('hex');
+}
+
 @Injectable()
 export class AdminUsersService {
   constructor(
@@ -53,16 +60,37 @@ export class AdminUsersService {
     private readonly securityVersion: SecurityVersionService,
   ) {}
 
+  /**
+   * The cross-organisation member directory (core.admin_member_directory). An empty search lists everyone (paged); a
+   * non-empty one must be 3 to 100 characters (400 SEARCH_TOO_SHORT, as searchUsers; the SQL function refuses it too,
+   * 22023). Every call is audited in the actor's organisation (D10): page, result count, the result ids, and a SHA-256 of
+   * the normalised search term (never the term itself), so a later review can confirm what was searched for.
+   */
   async memberDirectory(actor: Actor, search = '', page = 1, limit = 25) {
     await assertActivePlatformAdmin(this.platformAdmin, actor);
+    const q = (search ?? '').trim();
     if (search.length > 100 || !Number.isInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new BadRequestException('Invalid directory pagination.');
     }
+    if (q !== '' && q.length < 3) {
+      throw new BadRequestException({ code: 'SEARCH_TOO_SHORT', message: 'Type at least 3 characters to search.' });
+    }
     return this.actorTx(actor, async manager => {
-      const [row] = await manager.query('SELECT core.admin_member_directory($1,$2,$3) AS result', [search.trim(), page, limit]);
+      let row: { result: { data: Array<Record<string, unknown>>; total: number | string } };
+      try {
+        [row] = await manager.query('SELECT core.admin_member_directory($1,$2,$3) AS result', [q, page, limit]);
+      } catch (error) {
+        return mapAdminFunctionError(error);
+      }
       const result = row.result;
       await recordAdminPanelAudit(this.audit, manager, actor, ADMIN_PANEL_AUDIT_ACTION.USER_SEARCHED, {
-        metadata: { kind: 'member_directory', page, resultCount: result.data.length },
+        metadata: {
+          kind: 'member_directory',
+          page,
+          resultCount: result.data.length,
+          resultIds: result.data.map((item) => String(item.id)),
+          searchHash: memberDirectorySearchHash(q),
+        },
       });
       return { total: Number(result.total), page, limit, data: result.data.map((item: Record<string, unknown>) => ({
         id: item.id, userId: item.userId, kind: item.kind, firstName: item.firstName, lastName: item.lastName,

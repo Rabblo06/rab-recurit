@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { INestApplication } from '@nestjs/common';
+import { ForbiddenException, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
@@ -8,7 +8,9 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { memberDirectorySearchHash } from '../../engine/core-modules/platform-admin/admin-users.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { MembersService } from '../../modules/membership/services/members.service';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
@@ -32,6 +34,38 @@ describeIfDb('member directory (integration)', () => {
   let aSameOrgOtherWorkspace: TestIdentity;
   let b: TestIdentity;
   let admin: TestIdentity;
+  let members: MembersService;
+  let vm: TestIdentity;
+  let withStaffView: string;
+  let withoutStaffView: string;
+  const ctxFor = (userId: string, organisationId: string, workspaceId: string | null) => ({ organisationId, workspaceId, userId, role: '' });
+  /** A custom workspace member of `of`'s workspace (a user, a custom role of that workspace, an active membership). */
+  const customMember = async (of: TestIdentity, permissionKey: string | null, label: string): Promise<string> => {
+    const [user] = await owner.query(
+      `INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'Custom', 'Member', 'active') RETURNING id`,
+      [of.organisationId, `${label}-${randomUUID().slice(0, 8)}@mdir.invalid`],
+    );
+    const key = `custom_mdir_${randomUUID().slice(0, 8)}`;
+    const [role] = await owner.query(`INSERT INTO core.role(organisation_id, key, name, is_system, workspace_id) VALUES ($1, $2, $2, false, $3) RETURNING id`, [
+      of.organisationId,
+      key,
+      of.workspaceId,
+    ]);
+    if (permissionKey) {
+      await owner.query(`INSERT INTO core.role_permission(role_id, permission_id, organisation_id) SELECT $1, id, $2 FROM core.permission WHERE key = $3`, [
+        role.id,
+        of.organisationId,
+        permissionKey,
+      ]);
+    }
+    await owner.query(`INSERT INTO core.user_role(user_id, role_id, organisation_id) VALUES ($1, $2, $3)`, [user.id, role.id, of.organisationId]);
+    await owner.query(`INSERT INTO core.workspace_membership(organisation_id, user_id, workspace_id, status) VALUES ($1, $2, $3, 'active')`, [
+      of.organisationId,
+      user.id,
+      of.workspaceId,
+    ]);
+    return user.id as string;
+  };
   const http = () => request(app.getHttpServer());
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 
@@ -50,6 +84,10 @@ describeIfDb('member directory (integration)', () => {
     b = await factory.createInternalManager(orgB, { permissions: 'production', label: 'mdirb' });
     const adminOrg = await factory.createOrganisation('mdir-admin');
     admin = await factory.createInternalManager(adminOrg, { permissions: 'all', label: 'mdiradm', platformAdmin: true });
+    members = moduleRef.get(MembersService);
+    vm = await factory.createVenueManager(orgA, { owner: a, label: 'mdirvm' });
+    withStaffView = await customMember(a, 'staff.view', 'mdir-sv');
+    withoutStaffView = await customMember(a, null, 'mdir-nosv');
   });
 
   afterAll(async () => {
@@ -111,5 +149,78 @@ describeIfDb('member directory (integration)', () => {
       return m.query(`SELECT core.workspace_member_directory('', 1, 25) AS r`).then(() => null, (e: { code?: string }) => e);
     });
     expect(error?.code).toBe('42501');
+  });
+
+  it('ABUSE: role.view is required (route and service): a Venue Manager and a custom member with or without staff.view get 403', async () => {
+    const vmToken = await factory.login(vm);
+    expect((await http().get('/rest/v1/members/directory').set(bearer(vmToken))).status).toBe(403);
+    for (const userId of [vm.userId, withStaffView, withoutStaffView]) {
+      await expect(members.directory(ctxFor(userId, a.organisationId, a.workspaceId), {})).rejects.toBeInstanceOf(ForbiddenException);
+    }
+    // The workspace owner (role.view) sees both custom members: the definer reads the bound workspace through the gated policy.
+    const own = await members.directory(ctxFor(a.userId, a.organisationId, a.workspaceId), { limit: 100 });
+    expect(own.data.map((m) => m.userId)).toEqual(expect.arrayContaining([a.userId, withStaffView, withoutStaffView]));
+  });
+
+  it('the four other rab_secure_owner definers reading workspace_membership return unchanged output with a second member present, rab.member_directory off or on', async () => {
+    await factory.login(a);
+    const [family] = (await owner.query(
+      `SELECT family_id FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL AND family_expires_at > now() ORDER BY family_expires_at DESC LIMIT 1`,
+      [a.userId],
+    )) as Array<{ family_id: string }>;
+    expect(family).toBeDefined();
+    const statusOf = async (userId: string) =>
+      ((await owner.query(`SELECT status FROM core.workspace_membership WHERE user_id = $1 AND workspace_id = $2`, [userId, a.workspaceId])) as Array<{ status: string }>)[0]!
+        .status;
+    for (const setting of ['', 'on']) {
+      const bind = async (m: { query: (sql: string, params?: unknown[]) => Promise<unknown> }) => {
+        await m.query(
+          `SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true), pg_catalog.set_config('rab.member_directory', $4, true)`,
+          [a.userId, a.organisationId, a.workspaceId, setting],
+        );
+      };
+      const resolved = await runtime.transaction(async (m) => {
+        await bind(m);
+        return {
+          user: await m.query(`SELECT organisation_id, workspace_id FROM core.resolve_membership_for_user($1)`, [a.userId]),
+          session: await m.query(`SELECT user_id, organisation_id, workspace_id FROM core.resolve_membership_for_session($1)`, [family!.family_id]),
+        };
+      });
+      expect(resolved.user).toEqual([{ organisation_id: a.organisationId, workspace_id: a.workspaceId }]);
+      expect(resolved.session).toEqual([{ user_id: a.userId, organisation_id: a.organisationId, workspace_id: a.workspaceId }]);
+
+      await runtime.transaction(async (m) => {
+        await bind(m);
+        await m.query(`SELECT core.suspend_workspace_membership($1)`, [withStaffView]);
+      });
+      expect(await statusOf(withStaffView)).toBe('suspended');
+      expect(await statusOf(withoutStaffView)).toBe('active');
+      expect(await statusOf(a.userId)).toBe('active');
+      await runtime.transaction(async (m) => {
+        await bind(m);
+        await m.query(`SELECT core.reinstate_workspace_membership($1)`, [withStaffView]);
+      });
+      expect(await statusOf(withStaffView)).toBe('active');
+      expect(await statusOf(withoutStaffView)).toBe('active');
+    }
+  });
+
+  it('ABUSE: the admin directory refuses a 1-2 character search (400), and audits result ids and a hash of the term, never the term', async () => {
+    const adminToken = await factory.login(admin, { applicationTarget: 'manager_web' });
+    const short = await http().get('/rest/v1/admin/users/directory?search=ab').set(bearer(adminToken));
+    expect(short.status).toBe(400);
+    expect(short.body.code).toBe('SEARCH_TOO_SHORT');
+
+    const res = await http().get(`/rest/v1/admin/users/directory?search=${encodeURIComponent(b.email)}`).set(bearer(adminToken));
+    expect(res.status).toBe(200);
+    const [audit] = (await owner.query(
+      `SELECT metadata FROM core.audit_log WHERE actor_user_id = $1 AND action = 'admin.user_searched' AND metadata->>'kind' = 'member_directory' ORDER BY created_at DESC LIMIT 1`,
+      [admin.userId],
+    )) as Array<{ metadata: { resultIds: string[]; searchHash: string | null; resultCount: number } }>;
+    expect(audit!.metadata.resultIds).toEqual(res.body.data.map((r: { id: string }) => r.id));
+    expect(audit!.metadata.resultIds).toContain(`user:${b.userId}`);
+    expect(audit!.metadata.searchHash).toBe(memberDirectorySearchHash(b.email));
+    expect(JSON.stringify(audit!.metadata)).not.toContain(b.email);
+    expect(JSON.stringify(audit!.metadata).toLowerCase()).not.toContain(b.email.toLowerCase());
   });
 });

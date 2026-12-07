@@ -10733,29 +10733,43 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   organisation name plus pending invitation emails.
 - **Threat:** a workspace member enumerates another workspace's or organisation's members; a non-admin reaches the
   cross-organisation list; private profile fields, tokens or invitation secrets leak; the call works with no tenant context.
-- **Controls:** `GET /rest/v1/members/directory`: `JwtAuthGuard` + `@ManagerApplication()`; service requires a bound
-  workspace and an ACTIVE membership row; the SECURITY DEFINER function re-checks the active membership from
-  `core.current_uid/current_org/current_workspace` (never a parameter) and projects only userId, firstName, lastName, email.
+- **Controls:** `GET /rest/v1/members/directory`: `JwtAuthGuard` + `@ManagerApplication()` + the class-level
+  `PermissionGuard(ROLE_VIEW)` like every other Members route; `MembersService.directory` re-checks role.view first (403
+  before any read: jobs and other services never pass the guard), then requires a bound workspace and an ACTIVE membership
+  row; the SECURITY DEFINER function re-checks the active membership from `core.current_uid/current_org/current_workspace`
+  (never a parameter) and the service projects only userId, firstName, lastName, email. A Venue Manager and a custom
+  workspace member (with or without staff.view) hold no role.view: 403.
   `GET /rest/v1/admin/users/directory`: `JwtAuthGuard` + `PlatformAdminGuard`, `assertActivePlatformAdmin` in the service,
-  `core.is_active_platform_admin(core.current_uid())` in the function; audited as `admin.user_searched`
-  (kind member_directory, page, count; never the search text). Both: `search_path = pg_catalog, pg_temp`, owner
-  rab_secure_owner, EXECUTE revoked from PUBLIC and crewflow, granted to crewflow_app only; page ≤ 1,000,000, limit ≤ 100,
-  search ≤ 100 chars (DTO 400 and function 22023). No token, hash or credential column is read.
-- **New policy:** `workspace_directory_definer_select` (SELECT, TO rab_secure_owner) on `core.workspace_membership`,
-  bound organisation + workspace. It widens what ANY rab_secure_owner definer may read from that table to the bound
-  workspace's memberships (before: only the caller's own row through `*_self_select`). workspace_membership is already in
-  the frozen R4 list.
-- **SECURITY TRADE-OFF (for owner accept/veto):** `members/directory` drops the class-level `PermissionGuard(ROLE_VIEW)`
-  for this one route: any active workspace member (not only role managers) can list the names and emails of the other
-  members of their own workspace. The other Members routes keep ROLE_VIEW (and ROLE_MANAGE for writes). Stricter
-  alternative: keep ROLE_VIEW on the directory too (the new UI's member pickers then show nothing for non-role-viewers).
+  `core.is_active_platform_admin(core.current_uid())` in the function; a non-empty search shorter than 3 characters is a 400
+  `SEARCH_TOO_SHORT` in the service and 22023 in the function (as `admin_search_users`); audited as `admin.user_searched`
+  with kind member_directory, page, result count, the result ids, and a SHA-256 of the normalised search term (never the
+  term itself). Both: `search_path = pg_catalog, pg_temp`, owner rab_secure_owner, EXECUTE revoked from PUBLIC and
+  crewflow, granted to crewflow_app only; page ≤ 1,000,000, limit ≤ 100, search ≤ 100 chars (DTO 400 and function 22023).
+  No token, hash or credential column is read.
+- **New policy:** `workspace_directory_definer_select` (SELECT, TO rab_secure_owner) on `core.workspace_membership`:
+  bound organisation + workspace AND the transaction-local setting `rab.member_directory = 'on'`. Only
+  `core.workspace_member_directory` sets it (`set_config(..., true)`, after its membership and paging checks) and clears it
+  before returning, so the four other rab_secure_owner definers that read workspace_membership
+  (`resolve_membership_for_user`, `resolve_membership_for_session`, `suspend_workspace_membership`,
+  `reinstate_workspace_membership`) see exactly what they saw before. The runtime login can set the same setting, but the
+  policy names rab_secure_owner only, so that grants crewflow_app nothing. workspace_membership is already in the frozen R4
+  list. The directory function is VOLATILE (it sets a setting); the admin function stays STABLE.
+- **Migration shape:** one transaction (refused otherwise), pre-flight (refuses if any of the three objects already
+  exists), a catalog post-condition before commit (each function's owner, SECURITY DEFINER, volatility, search_path and ACL;
+  the policy's command, roles and stored predicate), then `secureOwnerInvariantViolations()`; `down()` refuses a partial
+  state instead of `DROP ... IF EXISTS`. SQL kept as data in `core/admin-member-directory-sql.ts`.
 - **Tests:** `member-directory.integration.spec.ts` (401, foreign workspace and organisation absent, four fields only,
-  paging/organisationId 400, non-admin 403, 42501 with no context and with a foreign workspace bound);
+  paging/organisationId 400, non-admin 403, 42501 with no context and with a foreign workspace bound; a Venue Manager and a
+  custom member with and without staff.view 403; the four other secure-owner definers return unchanged output with a second
+  member in the workspace, with the setting off and on; the admin search under 3 characters 400 and the audit row carrying
+  the result ids and the search hash, not the term); `admin-member-directory-sql.spec.ts`;
   `admin-panel-routes.integration.spec.ts` (401/403 lists and layer-2 refusal include the new route/service).
 - **Rebuild notes (2026-12-07):** first written in 84ef484aa and reverted from the UI clean-up (d92a934fd); re-applied on
   current main with the same SQL and timestamp (1786723400000 collides with no migration on main or in an open PR). The
   service now projects the workspace directory explicitly to the four fields, so a future column in the function cannot
   leave through the route; the new policy has its reviewed line in `REVIEWED_MIGRATION_DRIFT` (migration-security-check).
-- **Residual:** the admin directory reads `core.organisation_invitation` through its existing
-  `organisation_invitation_secure_owner_definer` policy and `core.member_invitation` / `core."user"` as their owner
-  (NOT FORCE); it is read-only and audited, but it is a cross-organisation listing by design (platform admins only).
+- **Residual:** the admin directory reads `core.organisation_invitation`, `core.member_invitation` and `core."user"` (all
+  three FORCE RLS) through their existing `*_secure_owner_definer` policies for rab_secure_owner; it is read-only and
+  audited, but it is a cross-organisation listing by design (platform admins only). The audited search hash is unkeyed:
+  anyone who can read the audit log can confirm a guessed term (an email, say), which is the point of recording it, but it
+  also means the hash is not a secret.

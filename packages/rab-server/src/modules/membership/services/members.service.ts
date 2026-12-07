@@ -162,9 +162,10 @@ export class MembersService {
 
   /**
    * Settings → Members directory (AdminMemberDirectory1786723400000): userId, firstName, lastName and email of the bound
-   * workspace's active or suspended members, for any ACTIVE member of that workspace (no role flag: SECURITY TRADE-OFF in
-   * THREAT-MODEL "Members directory"). The workspace comes from the session only; the SECURITY DEFINER function re-checks
-   * the active membership from core.current_uid / current_org / current_workspace, never from a parameter.
+   * workspace's active or suspended members. Layers: route PermissionGuard(ROLE_VIEW) → role.view re-checked here, first
+   * (403 before any read; jobs and other services never pass the guard) → an ACTIVE membership of the bound workspace →
+   * the SECURITY DEFINER function re-checks that membership from core.current_uid / current_org / current_workspace, never
+   * from a parameter. A Venue Manager or a custom workspace member (with or without staff.view) holds no role.view: 403.
    */
   async directory(
     ctx: AuthContext,
@@ -172,6 +173,9 @@ export class MembersService {
   ): Promise<{ data: MemberDirectoryItem[]; total: number; page: number; limit: number }> {
     if (!ctx.workspaceId || !ctx.userId || !ctx.organisationId) throw new ForbiddenException();
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW))) {
+        throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
+      }
       const [membership] = await manager.query(
         `SELECT 1 FROM core.workspace_membership WHERE user_id = $1 AND workspace_id = $2 AND organisation_id = $3 AND status = 'active'`,
         [ctx.userId, ctx.workspaceId, ctx.organisationId],
