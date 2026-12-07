@@ -63,10 +63,10 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
       ['ShiftTeamSelectMultiRole', 1786721600000, 24, false, false],
       ['AttendanceStaffScope', 1786722120000, 25, false, false],
       ['AttendanceCorrectionInsertOnly', 1786722130000, 26, true, false],
-      ['AttendanceBreaksReceipts', 1786722150000, 27, false, false],
+      ['PayrollRunTransitionGuard', 1786723510000, 27, false, false],
     ]);
     expect(lastInstanceStepOfVersion('0.7.0')).toBe('0.7.0_HwsCutover_1786721540100');
-    expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_AttendanceBreaksReceipts_1786722150000');
+    expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
   it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
@@ -302,9 +302,10 @@ describe('Part D (review N4): a structural command cannot land unreviewed', () =
   // below the code level is BLOCKED by the runner (review P1). The pair is pinned explicitly, never derived.
   // 26 since AttendanceCorrectionInsertOnly (S11, DRAFT: a narrower grant, triggers and a RESTRICT key; below 26 a correction
   // stays updatable / cascade-deletable by the runtime in that workspace, as before; this code writes none of that).
-  // 27 since AttendanceBreaksReceipts (M4 §13 PR 2, DRAFT: two new tables; below 27 the tables do not exist, so a break /
-  // receipt query fails with 42P01 (never another workspace's rows), and UserDeletionService treats such a schema as
-  // unverifiable and soft-deletes; this code writes neither table yet).
+  // 27 since PayrollRunTransitionGuard (review C-1: one BEFORE UPDATE row trigger on payroll_run; below 27 the workspace copy
+  // accepts any status change the CHECK allows, the service's assertTransition is then the only layer; this code reads
+  // nothing it creates). The floor stays 20; once the HWS cutover is active the resolver refuses a workspace below 27
+  // ('upgrading', review C-1a). AttendanceBreaksReceipts is 0.8.0 content (lead decision (e)).
   const REVIEWED_STRUCTURE_LEVEL = 27;
   const REVIEWED_ROUTING_FLOOR = 20;
   it('the code structure level and the routing floor equal their reviewed values', () => {

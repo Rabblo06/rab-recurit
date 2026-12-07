@@ -427,6 +427,8 @@ execute|owner_login_grant_parity_guard()|crewflow_app|false
 execute|owner_login_grant_parity_guard()|crewflow|true
 execute|payroll_record_guard()|crewflow_app|true
 execute|payroll_record_guard()|crewflow|true
+execute|payroll_run_transition_guard()|crewflow_app|false
+execute|payroll_run_transition_guard()|crewflow|true
 execute|provision_workspace(uuid)|PUBLIC|false
 execute|provision_workspace(uuid)|crewflow_app|true
 execute|provision_workspace(uuid)|crewflow|true
@@ -689,6 +691,7 @@ owner|function|organisation_is_suspended(uuid)|rab_secure_owner|definer=true|sea
 owner|function|organisation_slug_taken(citext,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|owner_login_grant_parity_guard()|crewflow|definer=false
 owner|function|payroll_record_guard()|crewflow|definer=false
+owner|function|payroll_run_transition_guard()|crewflow|definer=false
 owner|function|provision_workspace(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|provision_workspace_schema(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|purge_terminal_email_outbox(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -1616,6 +1619,7 @@ ws|trigger|payroll_run_line|_payroll_run_line_grant_parity_update|enabled=O|core
 ws|trigger|payroll_run|_payroll_run_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|payroll_run|payroll_run_transition_guard|enabled=O|core.payroll_run_transition_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()

@@ -369,18 +369,30 @@ rule from 0.7.0 on): deploy and complete 0.6.0 first.
    503 for every workspace).
 8. Start the release: `docker compose pull && docker compose up -d`.
 
+**Start 0.7.0 with HWS on, and let that start finish (lead decision (e), review C-1a).** The workspace structure levels of
+0.7.0 (23-27; 27 is the payroll_run transition guard) are applied by the workspace pass of a start, and a start runs that
+pass only after every instance step of the release succeeded. A start with HWS off fails or defers the cutover, so it
+never runs the pass. Once the cutover is active, every API and Worker process refuses a workspace below this code's
+structure level with 503 "workspace is being upgraded" (never cached), including workspaces the cutover already verified,
+until a start completes the pass for them (a failed cutover, e.g. one workspace's mismatch, leaves the others verified but
+still 503 until the next successful start). With migrate-on-start disabled on some replicas, those replicas answer 503 for
+such workspaces until the migrate child's start (the one with migrate-on-start) has completed the pass.
+
 **What the cutover checks by itself** (it cannot take or restore the backup): the marker's exact fields; this database's
 name and, when readable, this cluster's `system_identifier`; the backup is **at most 24 hours old by the database clock**
 and not from the future; the dump sits next to the marker, starts with `PGDMP`, and has exactly the recorded size and
 sha256 — the **whole dump is re-hashed** (about a few seconds per GB). It cannot verify that nothing wrote after the dump:
 step 1 is that control.
 
-**Outcomes.** Exit 0: done, every workspace is served from its schema. Exit 70: the step failed (logbook `failed`); the
-blocked workspaces answer 503 "workspace is being upgraded" until a later start succeeds; read the `hws cutover: ...` log
-lines (workspace ids, table names, counts only). The step is resumable: a crash or a 5-minute time budget leaves the
+**Outcomes.** Exit 0: done; the same start ran the workspace pass, and every workspace is served from its schema at level
+27. Exit 70: the step failed (logbook `failed`). **Every workspace of the deployment answers 503 "workspace is being
+upgraded"**: the failed or deferred ones because they are blocked, and the verified ones because the workspace pass did not
+run, so they are still below level 27 (above). This lasts until a later start succeeds (§4.8). Read the `hws cutover: ...`
+log lines (workspace ids, table names, counts only). The step is resumable: a crash or a 5-minute time budget leaves the
 remaining workspaces blocked and the next start continues (idempotent copy). Refusals that need an operator (never resolved
-automatically, nothing dropped): `NO_BACKUP`, `HWS_CUTOVER_BOTH_POPULATED`, `HWS_CUTOVER_USER_NOTE_AMBIGUOUS` /
-`_UNMAPPED` (the log names the note ids), `HWS_CUTOVER_UNOWNED_ROWS`, `WORKSPACE_NOT_READY`.
+automatically, nothing dropped): `NO_BACKUP`, `HWS_CUTOVER_MISMATCH`, `HWS_CUTOVER_BOTH_POPULATED`,
+`HWS_CUTOVER_ORG_MISMATCH`, `HWS_CUTOVER_USER_NOTE_AMBIGUOUS` / `_UNMAPPED` (the log names the note ids),
+`HWS_CUTOVER_UNOWNED_ROWS`, `WORKSPACE_NOT_READY`. §4.8 covers each of them.
 
 **Locks.** Each copy / verify call holds ACCESS EXCLUSIVE on the core table it reads (all organisations) and on the
 workspace's table until its transaction ends; `lock_timeout` 10 s. Only in the migrate child, before the API listens, with
@@ -393,6 +405,90 @@ the Worker stopped (compose starts it after the API is healthy).
   since the cutover is not visible to it;
 - to undo the release entirely, restore the pre-cutover dump into a new database (R-7, §6): every write after the cutover
   is lost. Keep the backup until the release is accepted.
+
+### 4.8 Release 0.7.0: recovering a blocked cutover (review E-1(a))
+
+**The whole fleet stays 503 until the blocked workspace is resolved.** A start runs the 0.7.0 workspace pass (levels 23-27)
+only when every instance step succeeded. While one workspace fails or is deferred, the cutover step fails, the pass never
+runs, and the resolver refuses EVERY workspace below level 27 with 503 "workspace is being upgraded". That includes every
+workspace the cutover has already verified (review C-1a). One bad workspace therefore takes every tenant of the deployment
+offline until it is resolved and a start completes. 0.7.0 has no way to park one workspace and serve the rest.
+
+**So a rehearsal on a copy comes first (required before the production start).** Restore the pre-cutover dump (§4.7 step 2)
+on the disposable restore host (§5.2, never the source host). Give it its own backup marker for that database (§4.7 steps
+4-6), and run the 0.7.0 start with HWS on against it. That start runs exactly the production checks (probe, copy, verify,
+time budget). Start production only after the rehearsal ends with exit 0, or after every refusal it reported has been
+resolved at the source and a new rehearsal passed. Note how many starts the rehearsal needed under the time budget: the
+production start needs the same number. `hws:backfill --dry-run --all` is a report-only preview (registry status, row
+counts, conflicts, blocked rows). It does not run the cutover's checks and does not replace the rehearsal.
+
+**Inspect (read-only).** As the operator login of §5.1 (the superuser over the local socket, or the provider admin; the
+cutover tables are FORCE RLS), always inside `BEGIN READ ONLY; ... ROLLBACK;`:
+
+```sql
+-- every workspace that is blocked or not yet verified, with its class
+SELECT r.workspace_id, r.organisation_id, r.schema_name, r.status, r.module_version, r.migration_error, s.state, s.started_at
+  FROM core.workspace_schema_registry r
+  LEFT JOIN core.hws_cutover_state s ON s.workspace_id = r.workspace_id
+ WHERE r.migration_error LIKE 'upgrade-blocked: %' OR s.state IS DISTINCT FROM 'verified'
+ ORDER BY r.migration_error NULLS LAST, r.workspace_id;
+
+-- the cutover step's logbook rows (newest first)
+SELECT name, status, attempt, executed_by_version, created_at, error_message
+  FROM core.upgrade_migration
+ WHERE workspace_id IS NULL AND name LIKE '0.7.0_HwsCutover_%'
+ ORDER BY attempt DESC
+ LIMIT 5;
+```
+
+The marker is `upgrade-blocked: HwsCutover (<class>)`. Each failed workspace also has a log line
+`hws cutover: ERROR: workspace <id> <class>: <problems>` naming the tables and counts (never row contents or money).
+
+**Per class.** No fix below is automatic, and no data is ever dropped. A data change is an owner decision (CLAUDE.md:
+never invent a rule that touches payroll, attendance or retention). The owner login makes it in one reviewed, recorded
+transaction, after a fresh backup (§5.1). Then restart rab-api (`docker compose restart rab-api`): its migrate child runs
+the start again and re-probes only the workspaces that are not yet verified.
+
+- **`HWS_CUTOVER_MISMATCH`** (state `started`, still blocked): the copy ran, and verification found differences listed per
+  table. The core copy is untouched and fenced read-only for the application.
+  - `core column(s) missing in the workspace table`: a structure problem, not data. Do not edit anything. Stop and escalate:
+    it needs a code fix in a release.
+  - `row count`, `missing or different`, `not in core or different`, `checksum mismatch`, `money total differs`,
+    `worked-minutes total differs`: first restart once. The copy is idempotent, and a transient failure such as a lock
+    timeout reports a different class. If the same problems come back, the workspace schema holds rows that differ from
+    core under the same keys. 0.7.0 has no repair tool and no rule for which copy wins. Escalate to the owner with the
+    problem list. The fallback that always exists is R-7: restore the pre-cutover dump, correct the source, and rehearse
+    again.
+- **`HWS_CUTOVER_BOTH_POPULATED`** (no state, blocked): the workspace's own schema already holds rows in the listed tables
+  while core still holds rows of it. They were written by HWS-on serving before 0.7.0. Copying would resurrect rows that
+  were deleted there, so the cutover never merges. Count both sides per listed table (read-only):
+  `SELECT count(*) FROM core.<table> WHERE workspace_id = '<workspace_id>'` and `SELECT count(*) FROM "<schema_name>".<table>`.
+  Owner decision Q5 applies: an operator merges by hand, and core rows are never discarded. The code accepts the workspace
+  again only when the probe finds no rows in its schema for those tables, or once its state is `started`. This runbook
+  does not prescribe the merge SQL: it is an owner-approved, per-case change.
+- **`HWS_CUTOVER_ORG_MISMATCH`** (blocked, nothing copied): core rows that carry this workspace's id but another
+  organisation's id. Treat it as a possible cross-tenant integrity incident first (THREAT-MODEL, HWS cutover entry) and find
+  out how the rows arose. Count them per listed table, read-only:
+  `SELECT organisation_id, count(*) FROM core.<table> WHERE workspace_id = '<workspace_id>' AND organisation_id IS DISTINCT FROM '<organisation_id>' GROUP BY 1`.
+  Which tenant the rows belong to is an owner decision. They are never copied and never deleted. After the owner's
+  correction, the next start probes again.
+- **`HWS_CUTOVER_USER_NOTE_AMBIGUOUS`** (blocked): notes whose subject has a staff or manager profile in this workspace
+  and another profile elsewhere in the organisation. The log names up to 100 note ids. Inspect them, read-only:
+  `SELECT n.id, n.subject_user_id, (SELECT array_agg(s.workspace_id) FROM core.staff_profile s WHERE s.user_id = n.subject_user_id) AS staff_ws, (SELECT array_agg(m.workspace_id) FROM core.manager_profile m WHERE m.user_id = n.subject_user_id) AS manager_ws FROM core.user_note n WHERE n.id = ANY('{<ids>}'::uuid[])`.
+  Owner decision Q2: each note is assigned by hand, never dropped and never guessed. **Gap, flagged:** 0.7.0 has no
+  assignment mechanism. `core.user_note` has no `workspace_id`, and the cutover maps a note only when its subject has
+  exactly one profile in the organisation. The code accepts the workspace again only when no note of the organisation is
+  ambiguous for it. How the assignment is recorded needs an owner decision before a production start. The rehearsal shows
+  whether any such note exists. `HWS_CUTOVER_USER_NOTE_UNMAPPED` (a subject with no profile) and `HWS_CUTOVER_UNOWNED_ROWS`
+  (rows of the organisation with no workspace) are the same kind of owner decision.
+- **`HWS_CUTOVER_TIME_BUDGET`** (deferred workspaces stay blocked; not an error in the data): a start spends at most 5
+  minutes on copies. After that it starts no further workspace (the one in progress finishes) and records the step
+  failed. Restart rab-api: every start processes at least one more workspace and continues where the last stopped. The
+  fleet stays 503 until the start that processes the last workspace, because only that start runs the workspace pass. Plan
+  the window with the number of starts the rehearsal needed. The budget is fixed in 0.7.0 (no environment override).
+- **`LOCK_TIMEOUT`, `SQLSTATE_<code>`, `INTERNAL`** (an unexpected error during that workspace's copy or verification;
+  the class is the SQLSTATE or the error name, never the message): restart rab-api once. If the same class repeats on
+  the same workspace, escalate with the log lines. Do not edit data.
 
 ## 5. Backup and restore
 

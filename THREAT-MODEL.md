@@ -11049,3 +11049,99 @@ This entry covers only what release 0.7.0 adds to switch it on.
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## 2026-12-07 — payroll_run state machine in the database (PayrollRunTransitionGuard1786723500000; NEW SQL; planned for 0.7.0)
+
+- **Asset:** a payroll run's lock. `finalised` means its lines are fixed, its records moved approved → processing and its
+  payslips exist; payroll_run_line_insert admits lines only into a `prepared` run.
+- **Threat:** a payroll manager session (RLS payroll_run_update, column grant on status / finalised_at / finalised_by, and
+  the owner-login parity guard all admit it), a definer or an operator UPDATEs a finalised run back to `prepared` (clearing
+  finalised_at / finalised_by satisfies payroll_run_finalised_check), appends lines to a run whose payslips already exist,
+  then finalises again; or restamps who finalised it. The service only ever finalises a prepared run, so only the database
+  stood between a direct write and a reopened run.
+- **Control (two layers):** `PAYROLL_RUN_TRANSITIONS` (`@rab/shared`: prepared → finalised; finalised terminal) via
+  `assertTransition` in PayrollRunService.finalise (409), and `core.payroll_run_transition_guard()`, a BEFORE UPDATE row
+  trigger on core.payroll_run (INVOKER, owner crewflow, no PUBLIC / crewflow_app EXECUTE): any other status change, and any
+  change of a finalised run's finalised_at / finalised_by, is refused with 23514 for every writer, the superuser included
+  (an owner-run repair must DISABLE the trigger explicitly). INSERT stays with RLS (payroll_run_insert requires `prepared`).
+- **Not yet covered (here):** the workspace-schema copies (HWS on). The function names no schema and is ready for them;
+  the trigger on each workspace copy is structure level 27 (next entry). HWS is not active anywhere.
+- **Assumption flagged (payroll):** "a finalised run's stamp never changes" is read from the run's documented meaning
+  (finalised = locked, terminal) rather than an explicit owner decision; updated_at may still be touched.
+- **Tests:** `payroll-run-transition-guard.integration.spec.ts` (runtime login as the payroll manager: prepared → finalised
+  works; finalised → prepared refused; restamp refused; the superuser is refused too; updated_at touch allowed; no tenant
+  context updates nothing; down/up idempotent), `payroll-run-transition-guard-sql.spec.ts` (statics, end-state check,
+  goldens), `payroll-transitions.spec.ts` (exhaustive table, finalised terminal).
+
+## 2026-12-07 — payroll_run guard on every workspace copy (structure level 27) and the HWS cutover gate (review C-1, C-1a, C-1c, lead decision (e); NEW SQL)
+
+- **Asset:** the same payroll run lock as the previous entry, for the copies HWS-on serving reads and writes
+  (`workspace_<hex>.payroll_run`), and the availability of every workspace through the 0.7.0 cutover.
+- **Threat:** after the HWS cutover, payroll is served from each workspace schema. With the guard only on core.payroll_run,
+  a payroll manager session (RLS, column grant and parity guard of the workspace copy admit it) could reopen a finalised run
+  or restamp it there: the service's assertTransition would be the only layer.
+- **Control:** workspace command `0.7.0_PayrollRunTransitionGuard_1786723510000` (structure level 27, after #310's level 26)
+  puts the same BEFORE UPDATE row trigger, calling the same core function, on every existing READY workspace's payroll_run
+  (created only when missing; nothing dropped, no grant / policy / table change); WorkspacePayrollRunTransitionGuard
+  1786723510000 re-creates core.provision_workspace over level 27 so new workspaces are built with it (it refuses unless the
+  core guard is exactly PayrollRunTransitionGuard1786723500000's state and the provision body is the level-26
+  WorkspaceAttendanceCorrectionInsertOnly predecessor; down() refuses while any workspace carries the trigger and restores
+  the level-26 body). The HWS cutover (instance step) refuses with PAYROLL_RUN_GUARD_MISSING, before writing anything (no
+  sentinel, no block), unless core.payroll_run's guard is installed and enabled AND core.provision_workspace creates it in
+  new workspaces (both catalog checks stay as the release gate).
+- **Not done as asked (flagged, accepted):** "HwsCutover refuses while any READY workspace is below the level" would never
+  clear: a release's workspace commands run only AFTER its instance steps complete.
+- **Re-review C-1a (fixed, lead decision): the serving-time refusal.** The gate alone failed when HwsCutover itself ENDS
+  FAILED (one workspace's copy mismatches): the workspaces it verified already had their block lifted (review M-2), the
+  instance pass returns false, the start skips the workspace pass, and those workspaces were served below the level, with
+  no payroll_run guard, until a later fully successful start. Control: `SchemaResolverService.resolve()` (the one routing
+  point of API and Worker binds) refuses with 'upgrading' (503, never cached) when the cutover is active
+  (`core.hws_cutover_activation`, read in the same statement as the registry row) and `module_version` is below
+  `hwsMinServingLevel()` = `codeWorkspaceStructureLevel()`; a cutover_active that is null or missing counts as active (fail
+  closed); a cached value below that level is dropped and decided from Postgres (it may predate the activation or come from
+  an older image). A schema AHEAD of the code (image rollback) is still served; before activation nothing changes. **This
+  reverses M-2's "served right away" only for workspaces below the code's structure level**: a verified workspace already at
+  the level is still served at once. The upgrade runner's enterWorkspace does not use the resolver and is unaffected.
+  The backfill's cutover-copy resolver (`resolveForCutoverCopy`, #356) gets NO such floor: it admits only a 'started'
+  workspace, which serving already refuses, it only INSERTs (the trigger is BEFORE UPDATE), and a floor there would
+  deadlock (the copy runs before the workspace pass). Merge note: when this branch meets #356, `assertHwsServingLevel` stays
+  in resolve() only, never in the shared `readRoutingRow()`; #356 carries a unit assert that resolveForCutoverCopy admits a
+  'started' workspace below the code level, and this branch one that the floor is called once, inside resolve().
+- **Release blocker found while testing C-1a, fixed by lead decision (e):** the cutover cannot verify a workspace whose
+  core copies carry a column its schema lacks (`hws_cutover_verify_range` column_gap, every table, rows or not).
+  AttendanceBreaksReceipts (core 1786722140000 + workspace level 1786722150000) added such columns to core.attendance /
+  shift_assignment / venue in 0.7.0's migrations, while the workspace pass that would add them runs only after a successful
+  cutover: every workspace at main's level 22 would fail the copy forever, and with C-1a in place the fleet would answer 503
+  without end. Decision (e): AttendanceBreaksReceipts leaves 0.7.0 for 0.8.0 (owner decision 44, "after 0.7.0 cutover");
+  the payroll guard becomes level 27. Checked: no other 0.7.0 core migration after 1786721540000 adds, drops, renames or
+  retypes a column of the 21 copied tables (1786721550000-1786721570000 create metadata tables; 1786721595000 / 1786722120000
+  / 1786722130000 / 1786723510000 change workspace structure or provision bodies; 1786721598000 a core.role CHECK;
+  1786721600000 / 1786722100000 policies; 1786722110000 / 1786722115000 a trigger, grants and an FK action;
+  1786723500000 a trigger), and main (35edd4615) has none either.
+- **Operational rule (runbook §4.7, release notes):** 0.7.0 must be started with HWS on and that start must finish, because
+  only it runs the workspace pass. With migrate-on-start off on some replicas, those replicas answer 503 for workspaces below
+  the level until the migrate child's start has completed the pass.
+- **Residual:** a workspace verified below the code level is unavailable (503) between a failed start and the next
+  successful one, instead of being served without its newer structure; the step's failure is reported (warn and serve, exit
+  70) and the next start retries.
+- **Fingerprints (review C-1c):** the level-26 and 27 v2 values are placeholders until CI measures them (`[lNN-fp]`). The
+  two migrations REFUSE in up(), before anything changes, when any declared major of their level is a placeholder (32
+  leading zeros; `placeholder-fingerprints.ts`), naming each one, except on a database carrying the catalog-level
+  `crewflow.disposable_test_database=true` marker (accepted trade-off: CI can still build and measure). **Merge gate:** none
+  of main's required checks builds a non-disposable database (ci-deployment-owner-login and upgrade-with-data are not
+  required), so a unit test in the required ci-server gate (`placeholder-fingerprints.spec.ts`, "MERGE GATE") fails while
+  any declared fingerprint matches ^0{32}; it stays red on this chain until the measured values are committed.
+- **Tests:** `ws-payroll-run-transition-guard.integration.spec.ts` (fingerprint measurement; runner 26 → 27, idempotent,
+  verify clean, counts unchanged; both provisioners; against a provisioned workspace payroll_run: the payroll manager as the
+  runtime login cannot reopen or restamp a finalised run (23514), the superuser cannot reopen it (23514), prepared →
+  finalised works, a historical finalised INSERT works, updated_at touch works, no tenant context reads and updates nothing;
+  the migration's core-state, predecessor and down() guards, down/up), `structure-level-27.spec.ts` (statics),
+  `hws-cutover.spec.ts` + `hws-c3-cutover.integration.spec.ts` (the cutover gate: a disabled core guard refuses before any
+  write; decision (e): two READY workspaces at level 22 with core data, one HWS-on 0.7.0 start verifies both, runs the
+  workspace pass, both reach the code level and resolve() returns their schemas; C-1a: two READY level-26 workspaces, W2's
+  copy planted with a difference, the start fails, W1 is verified with its block lifted yet resolve() refuses it
+  'upgrading'; a successful start brings both to 27 and resolve() returns their schemas), `schema-resolver.service.spec.ts`
+  (the floor: refused below the level once active, never cached, null / missing activation counts as active, a cached value
+  below the level is dropped, ahead still served, inactive unchanged, called once inside resolve()),
+  `placeholder-fingerprints.spec.ts` (C-1c and the merge gate), `provisioning-drafts.integration.spec.ts` (the installed
+  body is the level-27 body byte for byte), goldens.

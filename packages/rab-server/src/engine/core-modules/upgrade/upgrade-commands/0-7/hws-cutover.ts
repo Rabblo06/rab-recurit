@@ -14,6 +14,16 @@
  * One run, on the locked migration session (each statement group in its own short transaction, role crewflow, tenant bound
  * to exactly one workspace, search_path pg_catalog). Per-workspace state lives in core.hws_cutover_state (started →
  * verified; crewflow-owned, no runtime DML — security review L-2), never in audit_log (written as a human-readable record):
+ *   0a. (review C-1, release gate) HWS on, but core.payroll_run's transition guard (PayrollRunTransitionGuard1786723500000)
+ *      is not installed and enabled, or core.provision_workspace does not build it into new workspaces (structure level 27,
+ *      WorkspacePayrollRunTransitionGuard1786723510000) → refuse (PAYROLL_RUN_GUARD_MISSING) before anything is written (no
+ *      sentinel, no block). Existing workspaces get the guard from the level-27 workspace command, which runs AFTER this
+ *      instance step, and only when the whole instance pass succeeded: a start that ends with this step failed lifts the
+ *      blocks of the workspaces it verified (step 4) yet skips the workspace pass, so those stay below level 27 until a later
+ *      successful start (review C-1a). They are not served meanwhile: once the cutover is active the resolver refuses any
+ *      workspace below this code's structure level with 'upgrading' (503, never cached; SchemaResolverService.resolve,
+ *      hwsMinServingLevel). (A per-workspace "below level 27" refusal HERE would never clear: the levels are applied only
+ *      after this step completes.)
  *   0. HWS runtime OFF and any workspace not yet verified → refuse (HWS_RUNTIME_OFF), nothing written: the core copies stay
  *      served; the first start with HWS on does the cutover. HWS OFF and nothing pending → DEFERRED (release 0.7.0): nothing
  *      written and the step NOT recorded, so it runs again at every start until one with HWS on. HWS ON → first of all the one-way "cutover active" sentinel
@@ -34,9 +44,10 @@
  *      kill), statement pointers of the rows each batch inserted reconciled in that batch (Q13 / review M-1); then verify
  *      every table by key range (row counts, rows both directions, md5 checksum, money and worked-minute totals, column
  *      gaps, no NOT VALID constraint beyond the known one). Verified → state 'verified', audit record, its core-source
- *      statement pointers purged, its block LIFTED straight away (review M-2). Failed → it stays blocked with the class.
+ *      statement pointers purged, its block LIFTED straight away (review M-2); served at once only if it is already at this
+ *      code's structure level (review C-1a, above). Failed → it stays blocked with the class.
  *   5. Any workspace failed or refused (including not-READY ones and ones blocked by another step) → the step fails (warn and
- *      serve, exit 70); the others are already served from their schemas. The next start retries only the unverified ones.
+ *      serve, exit 70); the others are unblocked but, below this code's structure level, still 503 until a start runs the workspace pass (review C-1a). The next start retries only the unverified ones.
  * The core copies are never written. attendance_correction is only ever INSERTed. Money never passes through a JS number and
  * is never logged or audited per workspace (review Info-4: only checksums are recorded).
  */
@@ -61,6 +72,27 @@ export const HWS_CUTOVER_DEFAULT_BATCH = 5000;
  */
 export const HWS_CUTOVER_TIME_BUDGET_MS = 5 * 60 * 1000;
 const SCHEMA_RE = /^workspace_[0-9a-f]{32}$/;
+
+/**
+ * Review C-1 (release gate): is the payroll_run state machine in place for HWS-on serving? Catalog only, any role.
+ * core_guard: core.payroll_run carries the enabled trigger calling core.payroll_run_transition_guard();
+ * provision_guard: core.provision_workspace's body creates that trigger in every new workspace (level 27 and later).
+ */
+export const HWS_CUTOVER_PAYROLL_GUARD_SQL = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+                  JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'core' AND c.relname = 'payroll_run' AND t.tgname = 'payroll_run_transition_guard' AND NOT t.tgisinternal
+                   AND t.tgenabled = 'O' AND t.tgfoid = pg_catalog.to_regprocedure('core.payroll_run_transition_guard()')) AS core_guard,
+       coalesce((SELECT pg_catalog.strpos(p.prosrc, 'CREATE TRIGGER payroll_run_transition_guard BEFORE UPDATE ON') > 0
+                   FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')), false) AS provision_guard`;
+
+/** Pure: what HWS_CUTOVER_PAYROLL_GUARD_SQL's row says is missing (empty = the gate passes). An unreadable row fails closed. */
+export function payrollGuardGateProblems(row: { core_guard?: boolean | null; provision_guard?: boolean | null } | undefined): string[] {
+  const problems: string[] = [];
+  if (row?.core_guard !== true) problems.push('core.payroll_run has no enabled payroll_run_transition_guard trigger (PayrollRunTransitionGuard1786723500000)');
+  if (row?.provision_guard !== true) problems.push('core.provision_workspace does not create the payroll_run guard in new workspaces (structure level 27)');
+  return problems;
+}
 
 export function hwsCutoverBlockMarker(errorClass: string): string {
   const cls = errorClass.replace(/[^A-Za-z0-9_]/g, '').slice(0, 60) || 'UNKNOWN';
@@ -424,6 +456,13 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
       `hws cutover refused: HWS runtime routing is OFF in this deployment (HWS_RUNTIME_ENABLED) and ${pending.length} workspace(s) are not cut over. A copy made now would be a snapshot that later writes to core make stale. Start this release with HWS on. Nothing was written.`,
     );
   }
+  // 0a. Review C-1 (release gate): HWS-on payroll copies only with the payroll_run guard in place. Nothing written yet.
+  // Existing workspaces below the code level are refused at serving time by the resolver (review C-1a), not here.
+  const [guard] = (await q(HWS_CUTOVER_PAYROLL_GUARD_SQL)) as Array<{ core_guard: boolean; provision_guard: boolean }>;
+  const guardProblems = payrollGuardGateProblems(guard);
+  if (guardProblems.length) {
+    throw new HwsCutoverRefused('PAYROLL_RUN_GUARD_MISSING', `hws cutover refused: ${guardProblems.join('; ')}. Nothing was written.`);
+  }
   // HWS on: the cutover is active from now on (one-way). Role crewflow: the sentinel's only INSERT policy.
   await q('BEGIN');
   try {
@@ -600,12 +639,12 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
     if (!failures.length) {
       throw new HwsCutoverRefused(
         'HWS_CUTOVER_TIME_BUDGET',
-        `hws cutover: the per-start time budget was reached; ${deferred.length} workspace(s) stay blocked (503) and continue on the next start. Every verified workspace is served from its own schema.`,
+        `hws cutover: the per-start time budget was reached; ${deferred.length} workspace(s) stay blocked (503) and continue on the next start. Every workspace stays 503 until a start completes the workspace pass (verified ones too: below this code's structure level).`,
       );
     }
     throw new HwsCutoverRefused(
       'HWS_CUTOVER_WORKSPACE_FAILED',
-      `hws cutover: ${failures.length} workspace(s) failed (${failures.slice(0, 20).map((f) => `${f.workspaceId} ${f.errorClass}`).join(', ')}); they stay blocked (503) and the next start retries them. Every other workspace is served from its own schema.`,
+      `hws cutover: ${failures.length} workspace(s) failed (${failures.slice(0, 20).map((f) => `${f.workspaceId} ${f.errorClass}`).join(', ')}); they stay blocked (503) and the next start retries them. Every other workspace stays 503 until a start completes the workspace pass (below this code's structure level).`,
     );
   }
   log(`hws cutover: complete (${report.workspaces.filter((o) => o.status === 'verified').length} copied and verified this run)`);
