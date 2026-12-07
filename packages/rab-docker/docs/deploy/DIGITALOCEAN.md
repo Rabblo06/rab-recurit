@@ -5,10 +5,20 @@ London; the full hardened compose file under plain `docker compose`, `CREWFLOW_R
 password, a Cloudflare-only firewall; no standby node yet; managed daily backups + 7-day point-in-time restore + a weekly
 restore drill.
 
-**Status: prepared, not rehearsed.** Written 2026-11-21 against `main`. Nothing here has run on DigitalOcean yet: no
-account, cluster, droplet, DNS record or certificate was created, and no credential was used. Lines marked **to
-confirm** must be checked in the rehearsal (§4.10) before go-live. DigitalOcean is "expected to work" with the setup flow
-(`OWNER-LOGIN-DEPLOYMENT.md` §4a, `docs/DEPLOY-OWN-DATABASE.md`), never tested.
+**Status: prepared, not rehearsed.** Written 2026-11-21, refreshed 2026-12-07 against `main`. Nothing here has run on
+DigitalOcean yet: no account, cluster, droplet, DNS record or certificate was created, and no credential was used. Lines
+marked **to confirm** must be checked in the rehearsal (§4.10) before go-live. DigitalOcean is "expected to work" with
+the setup flow (`OWNER-LOGIN-DEPLOYMENT.md` §4a), never tested.
+
+This is the ONE owner runbook for the move. The repository root `docs/` folder is git-ignored by owner decision
+(2026-10-09), so files cited from it (`docs/DECISIONS-PENDING.md`, `docs/DEPLOY-OWN-DATABASE.md`, a local
+`docs/DEPLOY-DIGITALOCEAN.md` summary) exist only on the owner's machine; this file is the committed source of truth.
+Names in angle brackets (`<your-domain>`, `<api-host>`, `<console-host>`, `<droplet-ip>`) are placeholders: no real host
+name, address, e-mail or secret belongs in this file.
+
+**Where to start:** §0 (what must be merged first), then §3 (what only you can do), §4 (the steps in order), and the
+go-live checklist (§11). The current Neon / OpenShip / Vercel setup is a **temporary test deploy**: the default is a
+fresh install (§4.13); carrying its data over is an option with a warning (§4.13a).
 
 | File | What it is |
 |---|---|
@@ -20,8 +30,28 @@ confirm** must be checked in the rehearsal (§4.10) before go-live. DigitalOcean
 | `packages/rab-docker/digitalocean/env/redis-users.acl.example` | the Redis ACL with a password-protected `default` user |
 | `packages/rab-docker/digitalocean/edge/Caddyfile.example` | the TLS edge on the droplet host (Origin CA, per-hostname Authenticated Origin Pulls with our own client CA, `strict_sni_host`) |
 | `packages/rab-docker/digitalocean/verify-digitalocean.cjs` | the gate: templates, the rendered shape, and lints for the real env / ACL files |
+| `packages/rab-docker/scripts/compose-owner-login.cjs` | the generic env-file lint (`--lint-env-file <compose, database or runtime> <file>`) |
+| `packages/rab-docker/staging/verify-image-compose.cjs` | the generic `--environment` preflight (CA file rules, database settings) |
+| `packages/rab-docker/rab/db-setup.sh` | the one-shot `db-setup` (creates `crewflow_owner`) and `db-harden` (`db-setup.sh harden`, removes CREATEROLE) services |
 
 ---
+
+## 0. Before you start: what must be in the image
+
+The first production deploy uses one approved image digest. These open PRs must be merged (and a release image built
+from `main` and approved) first; none of them is part of this runbook's PR:
+
+| PR | Why it is needed |
+|---|---|
+| this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
+| #327 | makes `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` the production rule (decision 2, step 1). Set it in runtime.env either way (§4.7) |
+| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
+| #312 | the two load-test indexes (§7) |
+| the refresh pool-deadlock fix | HIGH, from the load test (§7) |
+| #313 | the restore drill and load-test evidence this runbook cites (`docs/hardening/RESTORE-DRILL.md`, `LOAD-TEST.md`); until it merges those two files are only on its branch |
+| #355 | the new web front end; build the front from `main` after it merges (§4.8a) |
+
+Re-check this table against `main` on the day: a PR listed here may already be merged.
 
 ## 1. What runs where
 
@@ -38,7 +68,7 @@ confirm** must be checked in the rehearsal (§4.10) before go-live. DigitalOcean
  │                         VPC (private) │ TLS verify-full, port 25060                                                │
  │ Managed PostgreSQL 16, 2 GiB / 1 vCPU, trusted source = the droplet only, daily backups + 7-day PITR               │
  ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- Files: Cloudflare R2 (or Spaces lon1). Front end: Cloudflare (Pages / Workers), unchanged by this runbook.
+ Files: Cloudflare R2 (or Spaces lon1). Web front end: static build on Cloudflare (Workers static assets or Pages, §4.8a).
 ```
 
 The droplet holds no database. Redis holds queued jobs (AOF), so the droplet's own daily backup still matters.
@@ -78,7 +108,7 @@ database storage $0.215/GiB/month; Spaces overage $0.02/GiB stored, $0.01/GiB tr
 Agents never create accounts, hold credentials, or change DNS. These steps are yours:
 
 1. **Accounts:** create the DigitalOcean account (turn on its 2FA, add a billing alert), and confirm the Cloudflare
-   account that holds `rabworkspaceteams.co.uk` (its 2FA on). Create the DigitalOcean project "Crewflow", region London.
+   account that holds `<your-domain>` (its 2FA on). Create the DigitalOcean project "Crewflow", region London.
 2. **Resources:** create the VPC, the database cluster, the droplet, the Cloud Firewall, and the bucket (§4.2-4.5).
 3. **Secrets:** generate every password ON THE SERVER (`openssl rand -hex 32`), write them only into
    `/etc/crewflow/` (§4.7), and keep an offline copy in your password manager. Never paste one into chat, a ticket, a PR
@@ -89,7 +119,8 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
 5. **MFA flags:** set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER` / `_INITIAL_MANAGER` when you are ready (decision 2, step 2);
    agents never change them.
 6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
-7. **Cutover:** switch the `api` record, then turn OpenShip off and, once happy, delete the Neon project (§4.13).
+7. **Cutover:** decide fresh install (default) or carrying the test data (§4.13a, with its warning); switch the `api`
+   record and the front end, then turn OpenShip / Vercel off and, once happy, delete the Neon project (§4.13).
 8. **Weekly:** run (or watch) the restore drill and keep its record (§5.2).
 
 ## 4. Steps, in order
@@ -98,7 +129,7 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
 
 - DigitalOcean: project "Crewflow" (environment Production), default region **LON1**. Account 2FA on. Team members only
   as needed; nobody else gets the database's Connection Details page.
-- Cloudflare: the zone `rabworkspaceteams.co.uk` is active (Full setup, Cloudflare nameservers).
+- Cloudflare: the zone `<your-domain>` is active (Full setup, Cloudflare nameservers).
 
 ### 4.2 VPC
 
@@ -126,6 +157,48 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
 8. **To confirm in the rehearsal:** that verify-full succeeds against the **private** host name. If DigitalOcean's
    certificate does not cover it, db-setup refuses (fail closed); use the public host name instead, still with trusted
    sources limited to the droplet.
+
+### 4.3a Database roles: what gets created, by whom (you create none of them by hand)
+
+The image runs the **owner-login architecture** (owner decision 2026-11-04; `OWNER-LOGIN-DEPLOYMENT.md`, opening
+section and §1). You do not run `CREATE ROLE` on DigitalOcean. You give the one-shot `db-setup` service the cluster's
+admin URL (`doadmin`, compose.env `PG_ADMIN_URL`, "mode b"), and the tooling does the rest:
+
+| Role | Created by | Shape after a good first deploy | Used for |
+|---|---|---|---|
+| `doadmin` | DigitalOcean | the provider admin | ONLY the one-shot `db-setup` and `db-harden` (compose pins `PG_ADMIN_URL` to `""` on rab-api and rab-worker; their entrypoints refuse any value) |
+| `crewflow_owner` | `db-setup` (`rab/db-setup.sh`, mode b) with the password you put in compose.env `PG_DATABASE_APP_PASSWORD` | `LOGIN NOSUPERUSER NOBYPASSRLS NOREPLICATION NOCREATEDB`, INHERIT; CREATEROLE **removed** by `db-harden` once every migration of the image is applied | the ONE runtime login of rab-api and rab-worker, and the login that runs the migrations (the migrator). It owns the schema |
+| `rab_owner`, `rab_app`, `rab_secure_owner` | the migrate child's bootstrap, as `crewflow_owner` (`scripts/migrate/owner-login/bootstrap.ts`) | `NOLOGIN NOBYPASSRLS`; `crewflow_owner` is a member (INHERIT, SET) | schema roles: object owners. `rab_secure_owner` owns the pre-auth tables and their SECURITY DEFINER functions |
+| `crewflow`, `crewflow_app` | the same bootstrap | `NOBYPASSRLS`, made `NOLOGIN` with no password at the end of a fresh install (`legacy-logins.ts`, BC-17) | schema roles (grantees, SET ROLE targets). No longer runtime logins |
+| `crewflow_worker` | the same bootstrap (through a throwaway role, so it has zero members) | `LOGIN` kept, **no password**, `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION`, member of `crewflow_app` | schema role the worker-dispatch definers check. Nothing logs in with it (it has no password) |
+
+Notes:
+- **This differs from the older "separated" model** (a `crewflow` migrator login, a `crewflow_app` runtime login, a
+  `crewflow_worker` login) that parts of `CLAUDE.md` still describe. That model is retired for new installs; do not
+  create those logins with passwords on DigitalOcean. A database still on the separated model moves with
+  `postgres-init/owner-login/transition-from-separated.sql` (only relevant to §4.13a).
+- **What owner-login means for RLS** (accepted by you as PT-01; read `OWNER-LOGIN-DEPLOYMENT.md` §1 before go-live):
+  `crewflow_owner` is NOBYPASSRLS and the tenant tables FORCE RLS, but a schema-owning login is exempt from RLS on the
+  tables that do not FORCE it and can change policies. Container isolation does not limit what the database login can
+  do. The compensating controls (§1 there: off-host audit sink, private network plus verify-full, PITR, a tested
+  restore) are the reason for §4.3 step 5, §5 and Q2.
+- **One Crewflow deployment per cluster:** roles are cluster-wide, so a second deployment on the same cluster would share
+  `crewflow_owner`. Restore drills therefore restore into a NEW cluster (§5.2).
+- If DigitalOcean refuses the pre-hashed password form, db-setup has a documented plain-text fallback over verified TLS
+  (**to confirm** in the rehearsal, §4.10 step 3).
+
+Read-only check after the first deploy (as `doadmin`, e.g. from the cluster's console; it changes nothing):
+
+```sql
+SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
+  FROM pg_roles
+ WHERE rolname IN ('crewflow_owner','rab_owner','rab_app','rab_secure_owner','crewflow','crewflow_app','crewflow_worker')
+ ORDER BY rolname;
+```
+
+Expected: `rolbypassrls`, `rolsuper`, `rolcreatedb`, `rolreplication` false on every row; `rolcreaterole` false on every
+row (true on `crewflow_owner` only until `db-harden` has finished); `rolcanlogin` true only for `crewflow_owner` and
+`crewflow_worker`. Anything else: stop and do not go live.
 
 ### 4.4 Droplet
 
@@ -156,7 +229,7 @@ Networking → Firewalls → Create `crewflow-prod`, apply to the droplet:
 | Inbound | TCP 80 | the same Cloudflare ranges (Caddy answers only with a redirect; you may leave 80 closed, see note) |
 | Inbound | TCP 22 | **your own public IP /32 only** |
 | Inbound | everything else | none (UDP 443 / HTTP/3 stays closed) |
-| Outbound | all TCP/UDP | all (image pulls, SMTP/Resend, R2, the database over the VPC, apt, NTP) |
+| Outbound | all TCP/UDP | all (image pulls, the SMTP relay on its non-blocked port (§4.7a), R2, the database over the VPC, apt, NTP) |
 
 Cloudflare ranges, snapshot 2026-11-21 (always re-copy from https://www.cloudflare.com/ips-v4 and
 https://www.cloudflare.com/ips-v6 on the day):
@@ -214,7 +287,7 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
 - runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL=redis://crewflow:<APP_PW>@rab-redis:6379`,
   `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, the https URLs, email, the bucket (a key scoped to that one bucket),
   `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2, step 1).
-- **Workspace host routing (option B).** `WORKSPACE_BASE_DOMAIN=rabworkspaceteams.co.uk` and
+- **Workspace host routing (option B).** `WORKSPACE_BASE_DOMAIN=<your-domain>` and
   `WORKSPACE_HOST_ROUTING_ENABLED=true` are accepted runtime.env values. `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED`, the
   third part of option B as set on OpenShip on 2026-11-20, is **refused by the env-file lint** (it is on the "separate
   owner approval" list in `compose-owner-login.cjs`). This runbook does not relax that; see open question Q1 (§10).
@@ -230,27 +303,96 @@ for k in compose database runtime; do
 done
 ```
 
+### 4.7a Environment variable NAMES, per service (values only ever on the server)
+
+rab-api and rab-worker read the **same** `database.env` and `runtime.env` (compose `env_file`), so every runtime.env
+name below reaches both. The Worker is the service that **dispatches email** (the API only queues it), so the email
+settings must be right in runtime.env or the Worker sends nothing (activation, invitations, password resets).
+
+| File | Read by | Names |
+|---|---|---|
+| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_PG_CA_FILE`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; once only: `BOOTSTRAP_ADMIN_EMAIL` (rab-api); one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
+| database.env | db-setup, db-harden, rab-api, rab-worker | `PG_SSL_CA_CERT_PATH`, `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
+| runtime.env: secrets and URLs | rab-api, rab-worker | `APP_SECRET` (optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`), `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS`, `TRUSTED_PROXY_CIDRS` |
+| runtime.env: database budget | rab-api, rab-worker | `PG_POOL_MAX_CONNECTIONS`, `PG_EXPECTED_API_POOL_MAX`, `PG_EXPECTED_API_INSTANCES`, `PG_EXPECTED_WORKER_INSTANCES`, `PG_EXPECTED_WORKER_POOL_MAX` |
+| runtime.env: Redis | rab-api, rab-worker | `REDIS_URL` |
+| runtime.env: email (**the Worker sends**) | rab-api, rab-worker | `EMAIL_DRIVER=SMTP`, `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_SMTP_USER`, `EMAIL_SMTP_PASSWORD`, `EMAIL_FROM_ADDRESS`; optional `EMAIL_REPLY_TO`. Leave `EMAIL_SMTP_NO_TLS` unset (false). (Alternative: `EMAIL_DRIVER=RESEND` with `RESEND_API_KEY`.) |
+| runtime.env: object storage (Cloudflare R2) | rab-api, rab-worker | `S3_BUCKET`, `S3_REGION` (`auto` for R2), `S3_ENDPOINT` (the account's R2 S3 endpoint), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (an R2 API token scoped to that one bucket). `STORAGE_DRIVER=S3` is committed in compose, not set here |
+| runtime.env: MFA | rab-api, rab-worker | `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2 step 1; required for the first-admin bootstrap and the production rule once #327 merges); later, you: `AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER` |
+| runtime.env: audit and workspace hosts | rab-api, rab-worker | `CREWFLOW_AUDIT_SINK=stdout`; option B: `WORKSPACE_BASE_DOMAIN`, `WORKSPACE_HOST_ROUTING_ENABLED` |
+| runtime.env: optional | as named | `SENTRY_DSN`, `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` (rab-api), `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` (rab-worker) |
+
+Committed in the compose file, never set by you (the lints refuse them in env files): `PG_DATABASE_URL` and
+`PG_ADMIN_URL` on rab-api / rab-worker (pinned), `NODE_ENV=production`, `STORAGE_DRIVER=S3`,
+`CREWFLOW_RUNTIME_ISOLATION=enforce`, `AI_ENABLED` (compose.env only, keep it unset = off), the notification and Phase D
+worker switches. The production refusals (`env.validation.ts`, `security-audit-sink.ts`): the API and the Worker refuse to boot unless
+`EMAIL_DRIVER` is SMTP or RESEND, storage is S3, the URLs are https and not localhost, `CORS_ORIGINS` is https only and
+`TRUSTED_PROXY_CIDRS` is set and narrow, and `CREWFLOW_AUDIT_SINK=stdout`.
+
+**SMTP from a droplet: DigitalOcean blocks outbound ports 25, 465 and 587 on all droplets** (DigitalOcean docs, "Why is
+SMTP blocked?" and "Droplet limits"). With `EMAIL_DRIVER=SMTP`, set `EMAIL_SMTP_PORT` to a port your relay offers that
+is not blocked (many relays offer 2525), or ask DigitalOcean support to lift the block, or use `EMAIL_DRIVER=RESEND`
+(HTTPS). The driver uses implicit TLS only on port 465; on any other port it upgrades with STARTTLS when the relay
+offers it, but does **not** require it (see Q5, §10). **To confirm in the rehearsal:** the activation email of §4.12
+arrives.
+
 ### 4.8 Cloudflare DNS
 
 | Type | Name | Content | Proxy |
 |---|---|---|---|
 | A | `api` | the droplet's public IPv4 | **Proxied** (orange cloud) |
 | AAAA | `api` | the droplet's IPv6 (only if you enabled IPv6 on the droplet) | Proxied |
-| (wildcard) | `*` | where the **front end** serves workspace hosts (`<label>.rabworkspaceteams.co.uk`) | Proxied |
+| (wildcard) | `*` | where the **front end** serves workspace hosts (`<label>.<your-domain>`) | Proxied |
 
 - The explicit `api` record always wins over `*` in DNS. If the front end uses a wildcard **Workers route**
-  (`*.rabworkspaceteams.co.uk/*`), add an exclusion route `api.rabworkspaceteams.co.uk/*` with no Worker, so API traffic
+  (`*.<your-domain>/*`), add an exclusion route `api.<your-domain>/*` with no Worker, so API traffic
   never reaches the front end. Reserved labels (`api`, `www`, `admin`, `app`, ...; `@rab/shared` RESERVED_SUBDOMAINS)
   are never workspaces.
 - Universal SSL (free) covers the apex and first-level names (`api.` and `<label>.`), so the wildcard needs no paid
-  certificate. A deeper name (`x.y.rabworkspaceteams.co.uk`) would not be covered.
+  certificate. A deeper name (`x.y.<your-domain>`) would not be covered.
 - Before the cutover (§4.13) the `api` record still points where it points today; you switch it last.
+
+### 4.8a Web front end (`rab-front`): build and hosting
+
+The web console is a static Vite build; it holds no secret and talks to the API over HTTPS with cookies
+(`withCredentials`). Build it from the approved `main` commit (after #355 merges, §0), on your machine or in CI, never
+on the droplet:
+
+```sh
+corepack enable && yarn install --immutable && npx nx build rab-front
+# output: dist/packages/rab-front  (vite.config.ts outDir)
+```
+
+- **Build-time setting (the only one):** `VITE_API_URL=https://<api-host>/rest/v1`. It is baked into the bundle at build
+  time; without it the bundle falls back to `http://localhost:3000/rest/v1` and every API call fails. It is not a
+  secret.
+- **Where it is hosted: Cloudflare**, in the same zone. Today (temporary test deploy) it is on Vercel
+  (`packages/rab-front/vercel.json`). Two Cloudflare options:
+  - **Workers static assets (recommended if you use workspace host names, option B):** a Worker serving
+    `dist/packages/rab-front` with SPA fallback (`assets.not_found_handling = "single-page-application"`), on a custom
+    domain for `<console-host>` and a wildcard route `*.<your-domain>/*` for workspace hosts, plus the
+    `api.<your-domain>/*` exclusion of §4.8. No Worker / wrangler config is committed in this repository: creating it is
+    a separate, reviewed PR (or the Cloudflare dashboard). The "Workers Builds" check already connected to this
+    repository fails on every PR today; fix or disconnect it before relying on it.
+  - **Cloudflare Pages (simpler; no wildcard):** Direct Upload of `dist/packages/rab-front`, or a Git-connected build
+    with build command `corepack enable && yarn install --immutable && npx nx build rab-front`, output directory
+    `dist/packages/rab-front`, environment variable `VITE_API_URL`. Pages falls back to `index.html` for unknown paths
+    when there is no top-level `404.html` (SPA routing works). Pages **cannot** take a wildcard custom domain, so
+    workspace host names (`<label>.<your-domain>`) do not work there.
+- **Security headers:** `vercel.json` sets a Content-Security-Policy (`connect-src 'self' https://<api-host>`),
+  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS and `Permissions-Policy`.
+  Carry the same headers over (a `_headers` file at the root of the build output for Pages; **to confirm** for Workers
+  static assets, or a Cloudflare response-header Transform Rule). Check them on the live site before go-live
+  (`curl -sI https://<console-host>/`).
+- `APP_URL`, `ACCOUNTS_URL` and `CORS_ORIGINS` in runtime.env must be exactly `https://<console-host>`; if the console
+  host changes, change all three and rebuild nothing else (the API URL is unchanged).
+- The phone apps only need the API host; they are unaffected by where the web console is hosted.
 
 ### 4.9 TLS: Cloudflare Full (strict) to Caddy
 
 1. SSL/TLS → Overview: **Full (strict)**. Edge Certificates: **Always Use HTTPS** on, **Minimum TLS 1.2**, TLS 1.3 on.
    HSTS: turn it on only after a week of clean running (it cannot be undone quickly for browsers that saw it).
-2. SSL/TLS → Origin Server → **Create Certificate** (RSA or ECC, hostnames `api.rabworkspaceteams.co.uk`, 15 years).
+2. SSL/TLS → Origin Server → **Create Certificate** (RSA or ECC, hostnames `api.<your-domain>`, 15 years).
    Save the certificate as `/etc/caddy/tls/origin.crt` and the private key (shown once) as `/etc/caddy/tls/origin.key`,
    both `root:caddy 0640`.
 3. **Per-hostname Authenticated Origin Pulls with OUR OWN client certificate** (security review of #332). Never the
@@ -264,7 +406,7 @@ done
    openssl req -x509 -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 \
      -subj '/CN=Crewflow AOP CA' -addext 'basicConstraints=critical,CA:TRUE' \
      -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout crewflow-aop-ca.key -out crewflow-aop-ca.pem
-   openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -subj '/CN=api.rabworkspaceteams.co.uk origin pull' \
+   openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -subj '/CN=api.<your-domain> origin pull' \
      -keyout aop-client.key -out aop-client.csr
    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > aop-client.ext
    openssl x509 -req -in aop-client.csr -CA crewflow-aop-ca.pem -CAkey crewflow-aop-ca.key -CAcreateserial \
@@ -272,7 +414,7 @@ done
    ```
 
    - Cloudflare → SSL/TLS → Origin Server → Authenticated Origin Pulls → **Per-hostname** → Upload certificate: paste
-     `aop-client.crt` and `aop-client.key`, associate **only** `api.rabworkspaceteams.co.uk`, save. (Or the API:
+     `aop-client.crt` and `aop-client.key`, associate **only** `api.<your-domain>`, save. (Or the API:
      `POST /zones/{zone_id}/origin_tls_client_auth/hostnames/certificates`, then enable the hostname.) Leave zone-level
      Authenticated Origin Pulls OFF.
    - Copy only `crewflow-aop-ca.pem` (the public CA certificate) to the droplet as
@@ -282,13 +424,13 @@ done
    - Renewal: the client certificate expires after 825 days; Cloudflare emails 30 and 14 days before. Sign a new one
      with the same CA and upload it, then remove the old one.
 4. Copy `digitalocean/edge/Caddyfile.example` to `/etc/caddy/Caddyfile`, replace `<api-host>` with
-   `api.rabworkspaceteams.co.uk`, then:
+   `api.<your-domain>`, then:
    `sudo caddy validate --config /etc/caddy/Caddyfile`,
    `sudo node $R/digitalocean/verify-digitalocean.cjs --lint-caddyfile /etc/caddy/Caddyfile` (refuses a missing
    `strict_sni_host on`, any mode but `require_and_verify`, a trust pool named like or issued by Cloudflare, a non-CA
    trust pool, a non-loopback upstream), and `sudo systemctl reload caddy`.
-5. Check from your laptop after the cutover: `curl -sI https://api.rabworkspaceteams.co.uk/healthz` → 200 through
-   Cloudflare; and directly against the droplet IP (`curl -k --resolve api.rabworkspaceteams.co.uk:443:<droplet-ip> ...`)
+5. Check from your laptop after the cutover: `curl -sI https://api.<your-domain>/healthz` → 200 through
+   Cloudflare; and directly against the droplet IP (`curl -k --resolve api.<your-domain>:443:<droplet-ip> ...`)
    → refused by the firewall (and, if the firewall were open, by the TLS client-certificate check).
 
 ### 4.10 Rehearsal with test data (decision step 4) — before go-live
@@ -314,11 +456,50 @@ cluster before any real data:
 7. **Must fail: a request through ANOTHER Cloudflare zone** (proves the per-hostname client certificate is what admits
    traffic, not "any Cloudflare edge"). In a second zone you control (or a free test zone), add a proxied A record, e.g.
    `aop-test.<other-zone>` → the droplet IP, and an Origin Rule on it that overrides the Host header (and, if your plan
-   offers it, the SNI) to `api.rabworkspaceteams.co.uk`. Then `curl -sI https://aop-test.<other-zone>/healthz` must
+   offers it, the SNI) to `api.<your-domain>`. Then `curl -sI https://aop-test.<other-zone>/healthz` must
    **fail** (Cloudflare 525/526: the origin refused the TLS handshake, because that zone presents Cloudflare's shared
    certificate, not ours; or 421 from `strict_sni_host` if the SNI and Host differ). It must never return 200. Delete
-   the test record afterwards. Also: `curl -sI https://api.rabworkspaceteams.co.uk/healthz` → 200 (our zone works).
+   the test record afterwards. Also: `curl -sI https://api.<your-domain>/healthz` → 200 (our zone works).
 8. The first **restore drill** (§5.2), with its RTO and RPO recorded.
+9. **To confirm:** an email actually arrives (a password reset to a test account), proving the Worker's SMTP settings and
+   the non-blocked port (§4.7a).
+
+### 4.10a What `up` does: start order and migrations (no separate migration step)
+
+There is no `rab-migrate` service and nothing to run by hand (owner decisions O3 / C1-C5, `OWNER-LOGIN-DEPLOYMENT.md`).
+One `$C up -d` runs, in this order, enforced by compose `depends_on` conditions:
+
+1. **rab-redis** becomes healthy.
+2. **db-setup** (one-shot; the only holder of `PG_ADMIN_URL` besides db-harden) waits for the cluster, creates or
+   checks `crewflow_owner` (§4.3a), writes the credential-free target file, exits 0. A refusal exits non-zero (64 config,
+   70 wait timeout) and nothing else starts.
+3. **rab-api** (`depends_on: db-setup: service_completed_successfully`) runs `api-prestart.sh`: the refusals, the
+   runtime-isolation check (`mode=enforce`), then the **migrate child as `crewflow_owner`** (the migrator) under a
+   database lock, then the job-scheduler registration, and only then starts serving. A failed migration never serves
+   (exit 66; the next start retries). A fresh install applies the whole chain before `/healthz` answers
+   (`start_period` 900 s).
+4. **rab-worker** (`depends_on: rab-api: service_healthy, restart: true`) starts only after the API is healthy, i.e.
+   after the migrations. It never migrates. On a redeploy compose stops the old Worker before replacing the API.
+5. **db-harden** (one-shot, no dependencies) polls read-only until the ledger holds every migration of this image, then
+   removes CREATEROLE from `crewflow_owner` and exits 0 (timeout `CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS`, default 1200 s).
+
+Run ONE API and ONE Worker; deploy stop-then-start (C5). Never scale rab-api, never point a second stack at the same
+database (the drill stack of §5.2 uses its own copy).
+
+### 4.10b Health checks
+
+| What | How | Healthy means |
+|---|---|---|
+| rab-api (compose) | `wget -qO- http://localhost:3000/healthz` every 10 s, 15 retries, `start_period` 900 s | the database ping, a NEW `crewflow_owner` login, the security posture unchanged since boot, and the upgrade status (always `up`; `upgradeFailed` true or false) |
+| rab-worker (compose) | `worker-bundle-health.cjs` every 30 s, 3 retries, `start_period` 120 s | the Worker's own health probe |
+| rab-redis (compose) | PING as the PING-only `healthcheck` ACL user | Redis answers |
+| on the droplet | `$C ps -a` (db-setup and db-harden `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/healthz` | HTTP 200, `"status":"ok"` |
+| through Cloudflare | `curl -sI https://<api-host>/healthz` | 200 (and the direct-to-IP and other-zone requests of §4.9 step 5 and §4.10 step 7 fail) |
+| web console | `curl -sI https://<console-host>/` and a deep link such as `https://<console-host>/login` | 200 with the security headers (§4.8a) |
+| outside monitoring | an uptime check on `https://<api-host>/healthz` (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
+
+A `/healthz` that turns unready after boot because of `security-posture-drift` stays unready until a restart passes
+the boot checks again: treat it as an incident (someone changed database security objects), not a flake.
 
 ### 4.11 First production deploy
 
@@ -338,17 +519,57 @@ production values. Keep the previous digest in a comment in compose.env with its
 6. Decision 2, step 2 (before real data): you set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
    `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
 
-### 4.13 Cutover from OpenShip (decision step 7: a fresh install, no data migration)
+### 4.13 Cutover from the temporary test deploy (decision step 7: by default a fresh install)
 
-OpenShip/Neon holds test data only, so nothing is copied.
+The current Neon / OpenShip / Vercel setup is a temporary test deploy holding test data only. The default, and the
+recommended path, is a **fresh install: nothing is copied** (plan "P-fresh", `MIGRATION-AND-ROLLBACK-PLAN.md` §2.3).
+If you decide to carry the data over, read §4.13a first; it replaces step 1 below.
 
 1. DigitalOcean is up, healthy, rehearsed, first admin active (§4.10-4.12).
-2. Cloudflare: change the `api` record to the droplet IP (proxied). Proxied records switch within seconds; clients keep
-   the same hostname, so the web console and the phone app need no new build (their API URL is unchanged).
-3. Watch for 30 minutes: `$C logs -f rab-api`, Caddy's `/var/log/caddy/api-access.log`, Cloudflare Analytics.
-   Everyone signs in again (a new `APP_SECRET` and a new database).
-4. **You:** turn the OpenShip services off (do not delete them yet). After you are happy (suggest one week), delete the
-   OpenShip project and then the Neon project. Agents never touch either.
+2. The web console build for production is ready on Cloudflare (§4.8a), built with `VITE_API_URL` = the API host.
+3. Cloudflare: change the `api` record to the droplet IP (proxied), and point `<console-host>` (and the wildcard, if
+   used) at the Cloudflare front end. Proxied records switch within seconds; clients keep the same hostname, so the phone
+   apps need no new build (their API URL is unchanged).
+4. Watch for 30 minutes: `$C logs -f rab-api rab-worker`, Caddy's `/var/log/caddy/api-access.log`, Cloudflare
+   Analytics. Everyone signs in again (a new `APP_SECRET` and a new database).
+5. **You:** turn the OpenShip services and the Vercel project off (do not delete them yet). After you are happy
+   (suggest one week), delete the OpenShip project, the Vercel project and then the Neon project. Agents never touch
+   any of them.
+
+### 4.13a OPTION: carry the test deploy's data over ("P-carry") — read the warning first
+
+> **Warning.** The test deploy is temporary and was never treated as production: its migration ledger is **unknown**
+> (`MIGRATION-AND-ROLLBACK-PLAN.md` §2.2, "DO NOT MIGRATE", R4), it may still be on the retired separated role model,
+> and it holds test accounts and test data. Carrying it over brings all of that into production, needs several separate
+> owner approvals, and is untested end to end. **Starting fresh is simpler and safer.** Choose this only if there is
+> data you genuinely need, and rehearse it on a throwaway cluster first.
+
+If you choose it, the order is (each step is the plan's, not new tooling):
+
+1. **Approve and run the read-only ledger inventory** on a Neon **branch** (never the pooler host, never the primary):
+   `node packages/rab-docker/staging/print-ledger-inventory-sql.cjs > ledger-inventory.sql`, then `psql` with
+   `default_transaction_read_only=on` as in plan §2.2. Its result decides the case: L1 (only the 64 known migrations
+   pending), L2 (more missing: the role split onwards), or **unknown names (STOP: every process refuses an interleaved
+   ledger)**.
+2. **Back up the source** with the plan's encrypted logical dump (§5.1: `pg_dump -Fc` as the provider admin, streamed
+   into `age` to an offline key, plus `pg_dumpall --roles-only --no-role-passwords`). The free-plan restore window and
+   egress quota of the test deploy apply.
+3. **Restore into a throwaway DigitalOcean cluster first** (plan §5.2): load the roles, new random passwords, then
+   `pg_restore --exit-on-error` keeping owners and ACLs (never `--no-owner`: the security model depends on
+   `rab_secure_owner` ownership). **To confirm:** `doadmin` is not a superuser on DigitalOcean, so a restore that must
+   create roles and set ownership may be refused; and `RESTORE-DRILL.md` (#313) found that a logical restore can trip
+   the semantic-posture boot gate. Either is a stop until fixed.
+4. If the copy is on the separated model, move it to the owner login with
+   `postgres-init/owner-login/transition-from-separated.sql` (`OWNER-LOGIN-DEPLOYMENT.md` §5), then give compose.env the
+   resulting `crewflow_owner` URL as `PG_DATABASE_URL` (mode c) instead of `PG_ADMIN_URL`.
+5. **Rebind the deployment identity** to the new host (`db:bind-identity`, audited; plan §2.3 and §5.2 step 4): the
+   copy refuses every process until then. Production gets its own deployment id.
+6. Start the stack (§4.10 steps 1-3): the API applies the pending set. Verify (plan §5.2 step 3): ledger count, the
+   posture check, `tools/check-rls-coverage.ts`, row counts per business table against the source.
+7. Only after a clean rehearsal on the throwaway copy: repeat on the production cluster, then continue with §4.13
+   steps 2-5. Revoke all sessions afterwards; `APP_SECRET` must be the test deploy's value or every stored encrypted
+   secret is unreadable (a security trade-off you must accept explicitly: the test secret then becomes the production
+   secret).
 
 ### 4.14 Rollback
 
@@ -358,6 +579,7 @@ OpenShip/Neon holds test data only, so nothing is copied.
 | After the switch, the app misbehaves, schema unchanged | Previous image digest in compose.env, `$C pull && $C up -d` (both services go back together). Only a digest whose start lines showed `mode=enforce` (`MIGRATION-AND-ROLLBACK-PLAN.md` §6, R-3). The first DigitalOcean release has no predecessor: roll forward. |
 | After the switch, DigitalOcean itself fails in the first week | Point `api` back at OpenShip (still off, not deleted: turn it on first). It serves the OLD test database: anything written on DigitalOcean meanwhile is not there. A decision for you, not automatic. |
 | Data loss or a bad migration | Point-in-time restore into a NEW cluster (§5.1), rebind the deployment identity (R-7), set the new host in compose.env, `$C up -d`. Revoke all sessions afterwards. |
+| The new web console misbehaves | Cloudflare keeps previous deployments: roll back to the previous one (Pages / Workers deployment history), or point `<console-host>` back at the old front end while it is still switched on. The API is unaffected. |
 | The droplet is lost | Create a droplet from its latest daily backup (or a new one plus §4.4-4.9), same firewall, same trusted source; the database is unaffected. Queued jobs since the backup are lost; the sweeps re-create the time-based ones. |
 
 ## 5. Backups (decision 53)
@@ -375,7 +597,7 @@ OpenShip/Neon holds test data only, so nothing is copied.
 - Not in decision 53, so not set up here: an off-site logical dump (`MIGRATION-AND-ROLLBACK-PLAN.md` §5.1, age-encrypted
   to R2). `RESTORE-DRILL.md` §4 recommends it before real payroll data; see Q3 (§10).
 
-### 5.2 Weekly restore drill (using `packages/rab-docker/docs/hardening/RESTORE-DRILL.md`)
+### 5.2 Weekly restore drill (using `packages/rab-docker/docs/hardening/RESTORE-DRILL.md`, from PR #313; on that branch until it merges)
 
 Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster time:
 
@@ -484,17 +706,89 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 - **Q4 (owner):** high availability later now means Advanced Edition (from $130/month), not "+$30" (§2 finding 1).
 - **A1:** PostgreSQL 16 (matches the evidence); 17 or 18 also work with the image.
 - **A2:** port 80 open to Cloudflare as decision 25.4 says; closing it is allowed and stricter.
-- **A3:** the front end's hosting (Cloudflare Pages / Workers) and its wildcard route are outside this runbook; only the
-  DNS and TLS facts it depends on are here.
+- **Q5 (security finding, open; format of architecture §5.8).** Severity: **Medium** on DigitalOcean (the port block
+  rules out implicit TLS on 465). Actor: anyone on the network path between the droplet and the SMTP relay. Action: strips
+  the relay's `STARTTLS` capability from the greeting. Consequence: the Worker authenticates and sends in clear text, so
+  the SMTP credentials and the message bodies (password-reset and invitation links) are readable. Where:
+  `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts` (the SMTP case, lines 33-40) builds the
+  transport with `secure` only for port 465 and never sets nodemailer's `requireTLS`; `EMAIL_SMTP_NO_TLS=true` is not
+  refused in production. Root cause: opportunistic STARTTLS. Fix (a separate code PR, not this runbook): `requireTLS:
+  true` whenever TLS is not explicitly disabled, and a production refusal of `EMAIL_SMTP_NO_TLS=true`. Regression test:
+  the factory spec asserts `requireTLS` in production, and a send to an SMTP test server that offers no STARTTLS fails.
+  Until it lands: prefer `EMAIL_DRIVER=RESEND` (HTTPS), or accept the risk explicitly for SMTP on a non-blocked port.
+- **Q6 (owner):** where the web console runs on Cloudflare (Workers static assets for workspace host names, or Pages
+  without them, §4.8a), and who writes and reviews the Worker / headers configuration (not committed today).
+- **A1:** PostgreSQL 16 (matches the evidence); 17 or 18 also work with the image.
+- **A2:** port 80 open to Cloudflare as decision 25.4 says; closing it is allowed and stricter.
+- **A3:** the web front end is a static build on Cloudflare (§4.8a). Its exact Worker / Pages configuration is not in
+  this repository yet (Q6); this runbook gives the build, the one build-time setting, the headers and the DNS facts.
 - **A4:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` in the template implements decision 2 step 1 and is required by the
   first-admin bootstrap; the other MFA flags stay as they are until you set them.
+- **A5:** the database role model is the owner-login architecture of `main` (§4.3a), not the older separated logins.
 
-## Sources (checked 2026-11-21)
+## 11. Go-live checklist
+
+Tick every line; any "no" is a stop. Nothing here is done by an agent.
+
+**Code and image**
+- [ ] The PRs of §0 are merged (or consciously deferred by you); one release image built from `main`; its index digest
+      approved and written to `CREWFLOW_IMAGE_TAG`; the Redis digest pinned.
+- [ ] `verify-digitalocean.cjs` and `compose-owner-login.cjs` pass in CI on that commit (ci-security, deployment-config).
+
+**DigitalOcean**
+- [ ] Account 2FA on, billing alert set, project "Crewflow" in LON1.
+- [ ] VPC; Managed PostgreSQL 16 (2 GiB or larger) in the VPC; database `crewflow` created; CA downloaded; trusted source
+      = the droplet only; maintenance window set.
+- [ ] Droplet: SSH keys only, root login and passwords off, unattended upgrades, Docker Engine 28+, Compose 2.24+,
+      Caddy 2.8+, Node 24, daily backups on; release checkout at the approved commit.
+- [ ] Cloud Firewall: 443 (and 80, or closed) from Cloudflare's current ranges only, 22 from your address only.
+
+**Secrets and env files (§4.6-4.7a)**
+- [ ] Every secret generated on the server, stored in `/etc/crewflow/` with the modes of §4.7, copied offline to your
+      password manager; none in chat, tickets, PRs or commits.
+- [ ] Every env file and the ACL pass both lints; `--environment --caddyfile` passes.
+- [ ] runtime.env has `EMAIL_DRIVER=SMTP` (or RESEND) with a non-blocked port, the R2 `S3_*` names, the https URLs,
+      `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+- [ ] An off-host, append-only log shipper collects rab-api and rab-worker stdout (Q2).
+
+**Cloudflare**
+- [ ] DNS: `api` proxied to the droplet; console host and (if used) the wildcard proxied to the front end; Workers-route
+      exclusion for `api` if a wildcard route exists.
+- [ ] SSL/TLS: Full (strict), Always Use HTTPS, minimum TLS 1.2; Origin CA certificate on Caddy.
+- [ ] Per-hostname Authenticated Origin Pulls with OUR client certificate on the api host only; zone-level AOP off; the
+      AOP CA key offline.
+- [ ] Web console deployed from the approved commit with `VITE_API_URL=https://<api-host>/rest/v1`; SPA deep links
+      work; security headers present.
+- [ ] R2: the bucket exists, the API token is scoped to that one bucket.
+
+**Rehearsal and first deploy (§4.10-4.12)**
+- [ ] db-setup and db-harden `Exited (0)`; rab-api and rab-worker healthy; both log `mode=enforce`.
+- [ ] The role check of §4.3a matches; the connection budget check passes (40 of 47 on 2 GiB).
+- [ ] `/healthz` 200 through Cloudflare; direct-to-IP refused; the other-zone request fails (§4.10 step 7).
+- [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
+- [ ] An email arrives (§4.10 step 9).
+- [ ] First restore drill done, RTO and RPO recorded (§5.2).
+- [ ] First platform admin activated with MFA enrolled; `BOOTSTRAP_ADMIN_EMAIL` removed again.
+- [ ] Decision 2 step 2 (`AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER`) set before any real data.
+
+**Cutover (§4.13)**
+- [ ] Fresh install chosen, or §4.13a completed on a throwaway copy first and every approval it needs given.
+- [ ] Rollback options of §4.14 understood; OpenShip / Vercel switched off but not deleted for the first week.
+- [ ] Weekly restore drill scheduled; monthly Cloudflare-range re-check scheduled (§8).
+
+## Sources (checked 2026-11-21; refreshed 2026-12-07)
 
 - DigitalOcean: pricing pages for Droplets, Managed Databases, Spaces; docs "PostgreSQL Pricing" (updated 2026-09-30),
   "PostgreSQL Limits" (connections 22 / 47 / 97; PITR 7 days), "How to Connect to PostgreSQL" (verify-full on Standard
   and Advanced; CA download on Standard), "Regional Availability" (Managed PostgreSQL and Spaces in LON1).
-- Cloudflare: "Universal SSL" (apex + first-level subdomains, free); https://www.cloudflare.com/ips-v4 and /ips-v6.
+- DigitalOcean (2026-12-07): "Why is SMTP blocked?" and "Droplet limits" (ports 25, 465 and 587 blocked on droplets).
+- Cloudflare: "Universal SSL" (apex + first-level subdomains, free); https://www.cloudflare.com/ips-v4 and /ips-v6;
+  (2026-12-07) Pages "Serving Pages" (SPA fallback without a top-level 404.html), Pages "Known issues" (no wildcard
+  custom domain), Pages "Headers" (`_headers`), Workers "Static assets: single-page application"
+  (`not_found_handling`).
 - This repository: `docker-compose.image.yml`, `docs/release/OPENSHIP-COMPATIBILITY.md`, `OWNER-LOGIN-DEPLOYMENT.md`,
   `MIGRATION-AND-ROLLBACK-PLAN.md`, `docs/hardening/LOAD-TEST.md` and `RESTORE-DRILL.md` (PR #313),
-  `packages/rab-server/src/database/runtime/connection-budget.ts`, `docs/DECISIONS-PENDING.md` items 2, 14, 24-26, 49, 52, 53.
+  `packages/rab-server/src/database/runtime/connection-budget.ts`, `docs/DECISIONS-PENDING.md` items 2, 14, 24-26, 49, 52, 53
+  (local-only); refreshed 2026-12-07 from `rab/db-setup.sh`, `scripts/migrate/owner-login/bootstrap.ts` and
+  `legacy-logins.ts` (roles), `engine/core-modules/health/health.controller.ts`, `email-driver.factory.ts`,
+  `environment-variables.ts`, `env/runtime.env.example`, `packages/rab-front/vercel.json` and `vite.config.ts`.
