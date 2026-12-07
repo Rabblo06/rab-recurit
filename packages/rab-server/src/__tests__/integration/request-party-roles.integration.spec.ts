@@ -337,9 +337,11 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     await createRole({ venueId, name }, tokenA).expect(403);
     await expect(scheduling.createRequestRole(ctxA, { venueId, name })).rejects.toMatchObject({ status: 403 });
     await withRevoked(vm, PermissionFlag.STAFFING_REQUEST_CREATE, async () => {
-      await createRole({ venueId, name }).expect(403);
+      // A fresh sign-in after the revocation (the security-version bump ends the earlier session): the guard refuses.
+      await createRole({ venueId, name }, await factory.login(vm)).expect(403);
       await expect(scheduling.createRequestRole(ctxOf(vm), { venueId, name })).rejects.toMatchObject({ status: 403 });
     });
+    vmToken = await factory.login(vm); // the bumps above may have ended the earlier session
     expect(await rolesNamed(name)).toEqual([]);
   });
 
