@@ -127,7 +127,7 @@ export const SEMANTIC_GOLDEN_PG18: readonly string[] = Object.freeze([
   "function|organisation_slug_taken(p_slug citext, p_exclude_org_id uuid)|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core, pg_temp|body=c706e105fac497a8f7f41912fb95e350",
   "function|owner_login_grant_parity_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=d60a7958cd845756cd9f6b7dafcdc077",
   "function|payroll_adjustment_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core|body=e7b6907a5b4ad2cd8c6031419d410538",
-  "function|payroll_adjustment_insert_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core|body=8ca10ccaa243442ad54d7051296b2aae",
+  "function|payroll_adjustment_insert_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core|body=728d8ecda64f2c8aca0ec7b5a0d6f13f",
   "function|payroll_record_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core|body=e66cc3313f4f8cbfeef8fcdc84124fa7",
   "function|payroll_run_event_insert_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, core|body=4bf91569c9dd48e6d5017c510dfa5e52",
   "function|provision_workspace(p_workspace_id uuid)|owner=crewflow|definer=true|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp;lock_timeout=30s|body=df9f9bda436463f44b3c60ee41988a05",

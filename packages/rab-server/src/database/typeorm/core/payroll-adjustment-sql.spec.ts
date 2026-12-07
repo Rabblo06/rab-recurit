@@ -156,13 +156,18 @@ describe('core.payroll_adjustment SQL (owner decision 3)', () => {
     expect(security.some((s) => /payroll_run_event AS PERMISSIVE FOR (UPDATE|DELETE)/.test(s) || /GRANT UPDATE .* core\.payroll_run_event/.test(s))).toBe(false);
   });
 
-  it('review fix: the insert guard binds staff_user_id to staff_profile_id in the bound workspace (core and workspace copy), fail closed', () => {
+  it('review fix: the insert guard binds staff_user_id to staff_profile_id in the bound workspace (authoritative copies), fail closed', () => {
     const g = flat(PAYROLL_ADJUSTMENT_INSERT_GUARD_FUNCTION_SQL);
     expect(g).toContain('SET search_path = pg_catalog, core');
     expect(g).not.toMatch(/SECURITY DEFINER/);
     expect(g).toContain("ws_schema text := 'workspace_' || pg_catalog.replace(NEW.workspace_id::text, '-', '')");
-    expect(g).toContain("pg_catalog.format('SELECT sp.user_id FROM %I.staff_profile sp WHERE sp.id = $1 AND sp.workspace_id = $2 AND sp.organisation_id = $3', ws_schema)");
-    expect(g).toContain('IF (core_user IS NULL AND ws_user IS NULL) OR (core_user IS NOT NULL AND core_user IS DISTINCT FROM NEW.staff_user_id) OR (ws_user IS NOT NULL AND ws_user IS DISTINCT FROM NEW.staff_user_id) THEN');
+    // Before the cutover both copies (workspace schema, core), after it only the workspace schema; never a bare core.staff_profile.
+    expect(g).toContain(flat(AUTHORITATIVE_COPIES_SQL));
+    expect(g).not.toMatch(/core\.staff_profile/);
+    expect(g).toContain("CONTINUE WHEN pg_catalog.to_regclass(pg_catalog.format('%I.staff_profile', sch)) IS NULL;");
+    expect(g).toContain("pg_catalog.format('SELECT sp.user_id FROM %I.staff_profile sp WHERE sp.id = $1 AND sp.workspace_id = $2 AND sp.organisation_id = $3', sch)");
+    expect(g).toContain('IF prof_user IS DISTINCT FROM NEW.staff_user_id THEN');
+    expect(g).toContain('IF NOT prof_found THEN');
     expect(g).toContain('NEW.created_at := pg_catalog.now();');
     expect(security).toContain('CREATE TRIGGER payroll_adjustment_insert_guard BEFORE INSERT ON core.payroll_adjustment FOR EACH ROW EXECUTE FUNCTION core.payroll_adjustment_insert_guard()');
     // Re-review item 4: a correction is bound to an approved record of the SAME staff member in this workspace.

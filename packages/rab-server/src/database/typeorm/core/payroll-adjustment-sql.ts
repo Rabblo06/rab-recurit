@@ -240,14 +240,16 @@ $fn$`;
 /**
  * BEFORE INSERT: staff_user_id is the user of staff_profile_id in the bound workspace. The business table lives in `core`
  * (HWS off) or in the workspace schema `workspace_<32 hex>` (HWS on, the schema name derived from the uuid, so `%I` only
- * ever quotes hex); every copy that holds the profile must name the same user, and at least one must hold it. Fail
- * closed: a profile found nowhere, or a different user, is refused (23514). The row's clocks are the database's.
+ * ever quotes hex). The copies read are the authoritative ones (AUTHORITATIVE_COPIES_SQL): before the cutover both the
+ * workspace schema and `core`, after it ('verified') only the workspace schema. Every copy read that holds the profile must
+ * name the same user, and at least one must hold it. Fail closed: a profile found nowhere, or a different user, is refused
+ * (23514). The row's clocks are the database's.
  */
 export const PAYROLL_ADJUSTMENT_INSERT_GUARD_FUNCTION_SQL = `CREATE FUNCTION core.payroll_adjustment_insert_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, core AS $fn$
 DECLARE
   ws_schema text := 'workspace_' || pg_catalog.replace(NEW.workspace_id::text, '-', '');
-  core_user uuid;
-  ws_user uuid;
+  prof_user uuid;
+  prof_found boolean := false;
   sch text;
   rec_id uuid;
   rec_staff uuid;
@@ -257,20 +259,24 @@ DECLARE
 BEGIN
   NEW.created_at := pg_catalog.now();
   NEW.updated_at := pg_catalog.now();
-  SELECT sp.user_id INTO core_user FROM core.staff_profile sp
-   WHERE sp.id = NEW.staff_profile_id AND sp.workspace_id = NEW.workspace_id AND sp.organisation_id = NEW.organisation_id;
-  IF pg_catalog.to_regclass(pg_catalog.format('%I.staff_profile', ws_schema)) IS NOT NULL THEN
-    EXECUTE pg_catalog.format('SELECT sp.user_id FROM %I.staff_profile sp WHERE sp.id = $1 AND sp.workspace_id = $2 AND sp.organisation_id = $3', ws_schema)
-      INTO ws_user USING NEW.staff_profile_id, NEW.workspace_id, NEW.organisation_id;
-  END IF;
-  IF (core_user IS NULL AND ws_user IS NULL)
-     OR (core_user IS NOT NULL AND core_user IS DISTINCT FROM NEW.staff_user_id)
-     OR (ws_user IS NOT NULL AND ws_user IS DISTINCT FROM NEW.staff_user_id) THEN
+  -- The authoritative copies (AUTHORITATIVE_COPIES_SQL), for the staff profile and for a corrected payroll record.
+  ${AUTHORITATIVE_COPIES_SQL}
+  FOREACH sch IN ARRAY copies LOOP
+    CONTINUE WHEN pg_catalog.to_regclass(pg_catalog.format('%I.staff_profile', sch)) IS NULL;
+    prof_user := NULL;
+    EXECUTE pg_catalog.format('SELECT sp.user_id FROM %I.staff_profile sp WHERE sp.id = $1 AND sp.workspace_id = $2 AND sp.organisation_id = $3', sch)
+      INTO prof_user USING NEW.staff_profile_id, NEW.workspace_id, NEW.organisation_id;
+    IF prof_user IS NOT NULL THEN
+      IF prof_user IS DISTINCT FROM NEW.staff_user_id THEN
+        RAISE EXCEPTION 'payroll_adjustment staff_user_id must be the user of staff_profile_id in this workspace' USING ERRCODE = '23514';
+      END IF;
+      prof_found := true;
+    END IF;
+  END LOOP;
+  IF NOT prof_found THEN
     RAISE EXCEPTION 'payroll_adjustment staff_user_id must be the user of staff_profile_id in this workspace' USING ERRCODE = '23514';
   END IF;
   IF NEW.corrects_payroll_record_id IS NOT NULL THEN
-    -- The authoritative copy (AUTHORITATIVE_COPIES_SQL).
-    ${AUTHORITATIVE_COPIES_SQL}
     FOREACH sch IN ARRAY copies LOOP
       CONTINUE WHEN pg_catalog.to_regclass(pg_catalog.format('%I.payroll_record', sch)) IS NULL;
       EXECUTE pg_catalog.format('SELECT pr.id, pr.staff_profile_id, pr.status FROM %I.payroll_record pr WHERE pr.id = $1 AND pr.organisation_id = $2 AND pr.workspace_id = $3', sch)
@@ -403,7 +409,7 @@ SELECT pg_catalog.to_regclass('core.payroll_adjustment') IS NOT NULL AS table_pr
        pg_catalog.to_regprocedure('core.owner_login_grant_parity_guard()') IS NOT NULL AS parity_guard,
        pg_catalog.to_regprocedure('core.current_org()') IS NOT NULL AND pg_catalog.to_regprocedure('core.current_workspace()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.current_uid()') IS NOT NULL AS tenant_functions,
-       pg_catalog.to_regclass('core.staff_profile') IS NOT NULL AS core_staff_profile,
+       pg_catalog.to_regclass(pg_catalog.format('%I.staff_profile', 'core')) IS NOT NULL AS core_staff_profile,
        EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'core.manager_profile'::pg_catalog.regclass
                  AND a.attname = 'archived_at' AND NOT a.attisdropped) AS manager_archived_at,
        EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
