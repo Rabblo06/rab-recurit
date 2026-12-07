@@ -10643,6 +10643,19 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   payslip (document INSERT passes RLS, fails only on the fake file FK); another manager can write the first manager's
   payslip; a non-manager staff member writes nothing; no tenant context reads nothing. `payslip-own-pay-rls-sql.spec.ts`
   (static): builders equal the deparsed text, hashes, goldens, one appended conjunct, no grant/role/DDL.
+## Old User Profile page removed (owner decision 36, 2026-11-21; branch chore/front-remove-dead-user-profile, stacked on #275; no SQL, front only)
+- **Finding:** rab-front's `features/users/UserProfile.tsx` (`/users/:id`) called `GET/PATCH/DELETE /users/:id`, which no
+  server route serves, so it always showed "User not found". It was the page that kept notes about a person in browser
+  storage (CF-23, #275), and its shell "Send Email" button and `trigger-send-email` event existed only for it. Dead code
+  that touches another person's data is attack surface with no owner (a future server `/users/:id` route would have
+  silently brought it back to life with its old assumptions).
+- **Control:** the page, its spec, its lazy registry entry (`shell/consolePages.ts`), its route, and the Layout button and
+  event are deleted. `/users/<anything>` now falls through to the console's "Page not found". Staff details live in the
+  user detail panel. #275's App start-up purge of the old `user-notes-*` keys stays (owner decision 37), now the only
+  caller of `purgeLegacyNotes`.
+- **Tests:** `App.spec.tsx`: the start-up purge test (from #275) still passes; a new test asserts the module is gone, App.tsx
+  has no `users/:id` route or `UserProfile` reference, the registry and Layout no longer mention it, and App still calls
+  `purgeLegacyNotes()`.
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
 - **Asset:** a shift's `required_count` and status, and the offers created against it.
