@@ -294,6 +294,10 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
     },
     {
+      "key": "core.organisation_payroll_setting(updated_by) -> core.user",
+      "reason": "new in PayrollHolidayPay1786723110000 (#339, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
       "key": "core.password_reset_token(organisation_id) -> core.organisation",
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
@@ -340,6 +344,14 @@
     {
       "key": "core.payroll_record(statement_file_id) -> core.stored_file",
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.payroll_record_holiday_pay(created_by) -> core.user",
+      "reason": "new in PayrollHolidayPay1786723110000 (#339, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
+    },
+    {
+      "key": "core.payroll_record_holiday_pay(staff_user_id) -> core.user",
+      "reason": "new in PayrollHolidayPay1786723110000 (#339, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
       "key": "core.payroll_run(finalised_by) -> core.user",
