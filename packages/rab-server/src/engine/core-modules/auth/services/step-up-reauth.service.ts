@@ -101,6 +101,8 @@ export const STEP_UP_ACTIONS = [
   'payroll.run.finalise',
   // M5 payroll adjustments (owner decisions 3 + 5): approving a correction, bonus or expense needs a fresh proof.
   'payroll.adjustment.approve',
+  // M5 holiday pay (owner decision 4): the organisation's rolled-up rate or "payroll provider handles it".
+  'payroll.holiday_pay.update',
 ] as const;
 export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
 
@@ -110,7 +112,7 @@ export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
  * grant earned for another action, and burns the grant on use (one proof = one approval call). Lane P2 adds
  * `payroll.adjustment.approve` and `payroll.holiday_pay.update` here (each must also be in STEP_UP_ACTIONS).
  */
-export const ACTION_BOUND_STEP_UP_ACTIONS = ['payroll.record.approve', 'payroll.run.finalise', 'payroll.adjustment.approve'] as const satisfies readonly StepUpAction[];
+export const ACTION_BOUND_STEP_UP_ACTIONS = ['payroll.record.approve', 'payroll.run.finalise', 'payroll.adjustment.approve', 'payroll.holiday_pay.update'] as const satisfies readonly StepUpAction[];
 export type ActionBoundStepUpAction = (typeof ACTION_BOUND_STEP_UP_ACTIONS)[number];
 
 type FailureReason = 'password' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';

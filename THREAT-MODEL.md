@@ -10907,6 +10907,57 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   NOLOGIN owner role plus a policy branch for it, or a SECURITY DEFINER read function owned by a role that is not
   `crewflow`. That is new role SQL of its own, so it is logged as a follow-up rather than added to this PR.
 
+## Rolled-up holiday pay: per-organisation setting and a frozen per-record line (Lane P2, M5, owner decision 4 / assumption A3, branch feat/payroll-holiday-pay, 2026-11-21; NEW SQL: PayrollHolidayPay1786723110000, DRAFT for owner review)
+- **Asset / actors:** the holiday pay added to every approved shift, and the rule that decides it. Attackers considered: a
+  manager switching the organisation to "provider handles it" (or a tiny rate) to under-pay staff, or to a high rate to
+  over-pay; a stale or stolen session doing it; a Venue Manager or staff member reading or writing it; another
+  organisation; a later setting change silently repricing approved or already-paid work; a figure stored that does not
+  follow the stated rounding rule.
+- **Controls:** the setting (`core.organisation_payroll_setting`, ENABLE + FORCE RLS) is read by the organisation's
+  non-venue managers and written only by its CURRENT Initial Manager naming themselves (RLS WITH CHECK), the same
+  authority as the agency payment calendar; layer 2 re-checks payroll.calculate, the Venue Manager exclusion and the
+  Initial Manager, after a recent step-up checked FIRST (`payroll.holiday_pay.update`); every change is audited with
+  before / after (shipped as `payroll_approval`, warning). The snapshot (`core.payroll_record_holiday_pay`, ENABLE + FORCE
+  RLS) is written in the APPROVAL transaction by the approving workspace payroll manager, one row per record, INSERT-only
+  for the runtime login (no UPDATE / DELETE grant; the owner login refused by the grant-parity guard), and a CHECK
+  re-derives `holiday_pay_pence = (base * rate + 5000) / 10000` (nearest penny, half up), equal to `@rab/shared`
+  `rolledUpHolidayPayPence` (BigInt, never a float). A setting change only affects later approvals; run views, the export
+  and the staff timeline read the frozen rows, so a finalised run never changes. Staff read only their own rows; the
+  Worker reads them for the statement PDF; Venue Managers and other organisations read nothing.
+- **Payslips:** the Approved Shift Statement itemises "Rolled-up holiday pay (rate)" as its own line and a total including
+  it (rolled-up holiday pay is only lawful when itemised); "provider handles it" prints no line, exactly as before.
+- **Not chosen / trade-off:** a workspace table (owner decision 48's approach); a snapshot at record creation (the
+  finaliser may be a Venue Manager, who must never write pay rows). Records approved before this feature have no row;
+  run prepare back-fills them at the CURRENT setting only under an explicit rolled-up choice (flagged; review fix 3).
+- **Tests:** `payroll-holiday-pay.integration.spec.ts` (zero rows without tenant context on both tables; default 12.07%;
+  non-Initial manager, Venue Manager, other organisation 403; stale session STEP_UP_REQUIRED with nothing written;
+  mass assignment 400; RLS WITH CHECK refusals; snapshot equals the shared function; UPDATE / DELETE refused; a figure
+  breaking the rounding rule refused even to the superuser; per-role reads; provider = zero line; earlier records never
+  recalculated; prepare back-fill; locked run unchanged after a later setting change; staff timeline), worker
+  `shift-statement.integration.spec.ts` (the PDF line), `holiday-pay.service.spec.ts`, `payroll-holiday-pay-sql.spec.ts`,
+  `approved-shift-statement.view-model.spec.ts`, shared `money.spec.ts` (rounding edges), `lane-d-step-up-adoption`.
+- **Residual / flagged for the owner:** decision 4's own caveat (rolled-up pay is lawful only for irregular-hours and
+  part-year workers, leave years from 1 April 2024; to confirm with the payroll adviser); holiday pay is not added to
+  adjustments; the provider's official payslip must itemise it too (outside Crewflow).
+- **Independent review fixes (24 Nov):** (2) a BEFORE INSERT guard (`core.payroll_record_holiday_pay_insert_guard()`)
+  refuses a holiday line for any payroll record a FINALISED run holds (the `finalised` fact of core.payroll_run_event,
+  same organisation and workspace) and sets created_at to the database clock; the run view and the staff timeline also
+  ignore lines created after the run's finalisation, so runs finalised before the facts existed cannot change either.
+  (3) FAIL-SAFE default: no settings row = "provider handles it"; an approval then freezes a zero provider line, and
+  run prepare back-fills pre-ship records ONLY when the organisation has explicitly chosen rolled-up (count audited as
+  `holidayBackfilled` on `payroll_run.prepared`); this follows owner decision 78's recommendation. (4b) UNIQUE per
+  (organisation, workspace, record) and a plain insert: a conflict throws, nothing is silently skipped. (1) holidayPayPence
+  follows the 'payroll_record' amount field at every depth.
+- **Re-review fix (item 2):** the insert guard binds every figure: the record must be `approved` in this organisation
+  and workspace (copy the application uses), with the line's staff_profile_id, staff user and base_pence = its approved
+  gross; mode and rate must equal the organisation's setting (no row = provider). A manager session can no longer insert
+  a line at 100% or on an invented base, or for another person.
+- **Third review:** the record is read in the ONE authoritative copy chosen from the cutover state (no core fallback once a
+  workspace is cut over; same residual before the 0.7.0 cutover as for adjustments) and share-locked (FOR SHARE), so a
+  holiday insert racing a finalise waits, re-reads 'processing' and is refused.
+- **Decision 5 proof (with #335):** changing the setting uses `assertFreshSecondFactorForAction(ctx,
+  'payroll.holiday_pay.update')`: an enrolled authenticator and a single-use proof made for this action on this session.
+
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
@@ -10961,6 +11012,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   schedule clamp D3, untrusted clock-out never applied D4, manager review before payroll). An encrypted backup restored
   to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
   registration are not built (server route missing).
+
 
 
 ## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)

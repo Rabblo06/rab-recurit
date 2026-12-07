@@ -427,6 +427,8 @@ execute|payroll_adjustment_insert_guard()|crewflow_app|true
 execute|payroll_adjustment_insert_guard()|crewflow|true
 execute|payroll_record_guard()|crewflow_app|true
 execute|payroll_record_guard()|crewflow|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow_app|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow|true
 execute|payroll_run_event_insert_guard()|crewflow_app|true
 execute|payroll_run_event_insert_guard()|crewflow|true
 execute|provision_workspace(uuid)|PUBLIC|false
@@ -699,6 +701,7 @@ owner|function|owner_login_grant_parity_guard()|crewflow|definer=false
 owner|function|payroll_adjustment_guard()|crewflow|definer=false
 owner|function|payroll_adjustment_insert_guard()|crewflow|definer=false
 owner|function|payroll_record_guard()|crewflow|definer=false
+owner|function|payroll_record_holiday_pay_insert_guard()|crewflow|definer=false
 owner|function|payroll_run_event_insert_guard()|crewflow|definer=false
 owner|function|provision_workspace(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|provision_workspace_schema(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -806,11 +809,13 @@ owner|table|organisation_ai_model_preference|crewflow
 owner|table|organisation_ai_setting|crewflow
 owner|table|organisation_invitation|rab_secure_owner
 owner|table|organisation_member|crewflow
+owner|table|organisation_payroll_setting|crewflow
 owner|table|organisation|rab_secure_owner
 owner|table|password_reset_token|rab_secure_owner
 owner|table|payroll_adjustment|crewflow
 owner|table|payroll_calendar_period|crewflow
 owner|table|payroll_calendar|crewflow
+owner|table|payroll_record_holiday_pay|crewflow
 owner|table|payroll_record|crewflow
 owner|table|payroll_run_event|crewflow
 owner|table|payroll_run_line|crewflow
@@ -907,11 +912,13 @@ rls|organisation_ai_model_preference|enable=true|force=true
 rls|organisation_ai_setting|enable=true|force=true
 rls|organisation_invitation|enable=true|force=true
 rls|organisation_member|enable=true|force=true
+rls|organisation_payroll_setting|enable=true|force=true
 rls|organisation|enable=true|force=true
 rls|password_reset_token|enable=true|force=true
 rls|payroll_adjustment|enable=true|force=true
 rls|payroll_calendar_period|enable=true|force=true
 rls|payroll_calendar|enable=true|force=true
+rls|payroll_record_holiday_pay|enable=true|force=true
 rls|payroll_record|enable=true|force=true
 rls|payroll_run_event|enable=true|force=true
 rls|payroll_run_line|enable=true|force=true
@@ -1064,6 +1071,8 @@ table|organisation_invitation|crewflow_app|
 table|organisation_invitation|crewflow|
 table|organisation_member|crewflow_app|S,I,U,D
 table|organisation_member|crewflow|S,I,U,D,T,R,G
+table|organisation_payroll_setting|crewflow_app|S,I
+table|organisation_payroll_setting|crewflow|S,I,U,D,T,R,G
 table|organisation|crewflow_app|S,I,U,D
 table|organisation|crewflow|S,I,U,D,R
 table|password_reset_token|crewflow_app|S,I,U,D
@@ -1074,6 +1083,8 @@ table|payroll_calendar_period|crewflow_app|S,I
 table|payroll_calendar_period|crewflow|S,I,U,D,T,R,G
 table|payroll_calendar|crewflow_app|S,I
 table|payroll_calendar|crewflow|S,I,U,D,T,R,G
+table|payroll_record_holiday_pay|crewflow_app|S,I
+table|payroll_record_holiday_pay|crewflow|S,I,U,D,T,R,G
 table|payroll_record|crewflow_app|S,I
 table|payroll_record|crewflow|S,I,U,D,T,R,G
 table|payroll_run_event|crewflow_app|S,I
