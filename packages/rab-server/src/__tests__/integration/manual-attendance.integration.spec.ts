@@ -558,7 +558,7 @@ describeIfDb('manual attendance recording and confirmed no-show (integration)', 
   // finalise needs a second approver (it never skips the row, which would be unapprovable once the report is final).
   it('a manager who is also the staff member on the seat: correction, record attendance, both on-behalf punches and finalise are 409 OWN_ATTENDANCE_REVIEW, nothing written', async () => {
     const w = endedAgo(2 * HOUR);
-    const s = await seedSeat({ ...w, attendance: 'clocked_in' });
+    const s = await seedSeat({ ...w, attendance: 'missing_clock_out' });
     const staffProfiles = businessTable(s.workspaceId, 'staff_profile');
     const [{ user_id: staffUserId }] = await adminDataSource.query(`SELECT user_id FROM ${staffProfiles} WHERE id = $1`, [s.staff]);
     await adminDataSource.query(`UPDATE ${staffProfiles} SET user_id = $2 WHERE id = $1`, [s.staff, s.venueManager.userId]);
@@ -586,7 +586,10 @@ describeIfDb('manual attendance recording and confirmed no-show (integration)', 
 
     // Control: once the seat is someone else's again, the same Venue Manager records the missing clock-out.
     await adminDataSource.query(`UPDATE ${staffProfiles} SET user_id = $2 WHERE id = $1`, [s.staff, staffUserId]);
-    const recorded = await record(s.vmToken, s.shiftId, s.staff, { clockOutAt: at(w.endsAt, 0), reasonCode: 'forgot_clock_out' });
+    const seat = (await reportOf(s.vmToken, s.shiftId)).staff[0];
+    const recorded = await record(s.vmToken, s.shiftId, s.staff, {
+      clockInAt: seat.clockInAt, clockOutAt: at(w.endsAt, 0), breakMinutes: 30, reasonCode: 'forgot_clock_out', expectedVersion: seat.attendanceVersion,
+    });
     expect(recorded.status).toBe(200);
     expect((await attendanceRows(s.shiftId))[0].clock_out_at).not.toBeNull();
   });
