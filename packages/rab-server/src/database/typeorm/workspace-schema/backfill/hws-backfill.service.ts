@@ -2,7 +2,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 
-import { SchemaResolverService, WorkspaceRoutingError } from '../../../../engine/core-modules/tenant/schema-resolver.service';
+import { SchemaResolverService, workspaceSchemaName, WorkspaceRoutingError } from '../../../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
 import { WORKSPACE_TABLES } from '../provision-workspace-schema';
 import { WORKSPACE_TABLE_COPY_ORDER } from './fk-graph';
@@ -46,6 +46,8 @@ type BackfillRoute = 'serving' | 'cutover-copy';
 interface RoutedCandidate extends WorkspaceCandidate {
   readonly route: BackfillRoute;
 }
+/** The same statement and key as HwsCutover's enter() (hws-cutover.ts), so both serialise on one lock per workspace. */
+export const HWS_CUTOVER_WORKSPACE_LOCK_SQL = 'SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))';
 const routed = (ctx: WorkspaceCandidate, route: BackfillRoute): RoutedCandidate => ({ workspaceId: ctx.workspaceId, organisationId: ctx.organisationId, route });
 
 export interface TableDryRunReport {
@@ -338,6 +340,7 @@ export class HwsBackfillService {
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SET TRANSACTION READ ONLY');
       await this.bindReadIdentity(manager, ctx);
+      await this.lockCutoverCopy(manager, ctx);
       const schema = await this.resolveTarget(manager, ctx);
       await manager.query(`SELECT set_config('search_path', $1, true)`, [schema]);
       return fn(manager, schema);
@@ -375,10 +378,24 @@ export class HwsBackfillService {
         `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', '', true)`,
         [ctx.organisationId, ctx.workspaceId, owner.owner_user_id],
       );
+      await this.lockCutoverCopy(manager, ctx);
       const schema = await this.resolveTarget(manager, ctx);
       await manager.query(`SELECT set_config('search_path', $1, true)`, [schema]);
       return fn(manager, schema);
     });
+  }
+
+  /**
+   * Cutover-copy route only (review A-1): the per-workspace advisory lock HwsCutover takes in enter() for every one of its
+   * transactions, setState() included: pg_advisory_xact_lock(hashtext('workspace_<32 hex>')). Taken BEFORE the target is
+   * resolved and held until this transaction ends, so the 'started' check and the read or write it guards are one critical
+   * section with respect to the cutover: a concurrent setState('verified') either commits first (this transaction then
+   * resolves, sees 'verified' and refuses, nothing written) or waits until this copy transaction has committed. The serving
+   * route takes no lock (API / Worker parity: resolve() is lock-free).
+   */
+  private async lockCutoverCopy(manager: EntityManager, ctx: RoutedCandidate): Promise<void> {
+    if (ctx.route !== 'cutover-copy') return;
+    await manager.query(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(ctx.workspaceId)]);
   }
 
   /** The target schema for this route (see BackfillRoute); both resolvers fail closed with WorkspaceRoutingError. */

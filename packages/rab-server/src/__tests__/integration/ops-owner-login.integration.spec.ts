@@ -467,12 +467,23 @@ function userOf(url: string): string {
       // An approved cutover step copies only a workspace whose cutover is in progress (hwsCutoverCopyRefusal): mark this one
       // 'started' through the disposable cluster's superuser (fixtures only; RLS and the core fence do not apply to it), and
       // remove the row afterwards so no other suite sees a cutover in progress.
+      // One source row to copy (#356 review A-1: the copy must really land, not just report): a core job_role of this workspace.
+      const { rows: jobRole } = await adminClient.query(
+        `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Bartender', 1500, $2, $3) RETURNING id`,
+        [ws.org, ws.owner, ws.id],
+      );
       await adminClient.query("INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')", [ws.id, ws.org]);
       try {
         const reportFile = join(scratch, 'hws-report.json');
         await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
         const report = JSON.parse(readFileSync(reportFile, 'utf8'));
         expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
+        expect(report.apply).toHaveLength(1);
+        expect(report.apply[0].overall).toBe('completed');
+        expect(report.apply[0].tables.find((t: { table: string }) => t.table === 'job_role')).toMatchObject({ state: 'completed', rowsCopied: 1 });
+        // The row landed in the workspace's physical schema, same id (read as the disposable cluster's superuser).
+        const { rows: landed } = await adminClient.query(`SELECT id::text AS id, workspace_id::text AS workspace_id FROM "${ws.schema}".job_role`);
+        expect(landed).toEqual([{ id: jobRole[0].id, workspace_id: ws.id }]);
         const rows = await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED);
         expect(rows).toHaveLength(1);
         expect(rows[0]!.entity_id).toBe(ws.id);
@@ -481,6 +492,35 @@ function userOf(url: string): string {
         expect(rows[0]!.metadata.databaseVerified.elevatedLogin).toBeUndefined(); // no narrowed session for this command
         expect(rows[0]!.metadata.hwsCutover).toBe(true);
       } finally {
+        await adminClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id]);
+      }
+    });
+
+    it("hws:backfill --apply --hws-cutover refuses a workspace whose cutover is 'verified': REFUSED, nothing copied, no audit row", async () => {
+      const label = `x22-hwsv-${randomBytes(4).toString('hex')}`;
+      const ws = await seedWorkspace(adminClient, label);
+      expect(await provisionTypeScript(adminUrl, ws)).toBeTruthy();
+      await adminClient.query(
+        `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Verified', 1500, $2, $3)`,
+        [ws.org, ws.owner, ws.id],
+      );
+      await adminClient.query(
+        "INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at) VALUES ($1, $2, 'verified', pg_catalog.now())",
+        [ws.id, ws.org],
+      );
+      const refused = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const reportFile = join(scratch, 'hws-verified-report.json');
+        await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
+        const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+        expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
+        expect(report.apply).toEqual([]);
+        expect(refused.mock.calls.map((c) => String(c[0])).some((line) => line.includes(`workspace=${ws.id} REFUSED`))).toBe(true);
+        expect(await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED)).toHaveLength(0);
+        const { rows } = await adminClient.query(`SELECT count(*)::int AS n FROM "${ws.schema}".job_role`);
+        expect(rows[0].n).toBe(0);
+      } finally {
+        refused.mockRestore();
         await adminClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id]);
       }
     });

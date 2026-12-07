@@ -609,6 +609,61 @@ describeIfDb('hws:backfill (integration)', () => {
     expect(await physicalRowCount(a, 'staff_profile')).toBe(0); // confirmed still zero writes happened
   });
 
+  // ------------------------------------------------------------------ #356 review A-1: the cutover copy and HwsCutover's
+  // setState serialise on one per-workspace advisory lock (pg_advisory_xact_lock(hashtext('workspace_<32 hex>'))).
+
+  it("the --hws-cutover copy waits on HwsCutover's workspace lock and, once 'verified' commits, refuses with nothing written", async () => {
+    const a = await seedReadyWorkspace('bf-cutover-lock');
+    await seedLegacyBusinessData(a);
+    // The cutover is in progress ('started', committed), as HwsCutover leaves it before its copy. Fixture through the
+    // disposable cluster's superuser (RLS and the core fence do not apply to it); removed in finally.
+    await ownerClient.query("INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')", [a.workspaceId, a.organisationId]);
+    // Session S plays HwsCutover's setState('verified'): it takes the workspace lock and flips the state, NOT committed yet.
+    const s = new Client({ connectionString: resolveIntegrationTestDatabase(process.env).adminUrl });
+    await s.connect();
+    let settled = false;
+    let applying: Promise<Awaited<ReturnType<HwsBackfillService['apply']>>> | undefined;
+    try {
+      await s.query('BEGIN');
+      await s.query('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))', [a.schemaName]);
+      await s.query("UPDATE core.hws_cutover_state SET state = 'verified', verified_at = pg_catalog.now() WHERE workspace_id = $1", [a.workspaceId]);
+
+      backfill.ownerDataSource = backfillWriter;
+      applying = backfill.apply({ workspaceId: a.workspaceId, organisationId: a.organisationId }, { hwsCutoverCopy: true });
+      void applying.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      // The copy reaches its first physical read and blocks on S's lock (an ungranted advisory lock request appears).
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const [{ n }] = (await adminDataSource.query(`SELECT count(*)::int AS n FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND NOT granted`)) as Array<{ n: number }>;
+        if (n > 0) break;
+        if (settled || Date.now() > deadline) throw new Error(`the cutover copy never waited on the workspace lock (settled=${settled})`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      expect(settled).toBe(false); // still blocked: it cannot resolve the target while S holds the lock
+
+      await s.query('COMMIT'); // 'verified' is now committed; the copy proceeds, resolves, sees 'verified' and refuses
+      const result = await applying;
+      expect(result.overall).toBe('failed');
+      const failed = result.tables.find((t) => t.state === 'failed')!;
+      expect(failed.safeError).toBe('WorkspaceRoutingError');
+      expect(result.tables.every((t) => t.rowsCopied === 0)).toBe(true);
+    } finally {
+      backfill.ownerDataSource = undefined;
+      await s.query('ROLLBACK').catch(() => undefined);
+      await s.end();
+      await applying?.catch(() => undefined);
+      await ownerClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [a.workspaceId]);
+    }
+    // Nothing was written into the workspace's physical schema.
+    for (const table of ['job_role', 'venue', 'staff_profile', 'shift', 'shift_assignment', 'job_offer', 'attendance', 'user_note']) {
+      expect(await physicalRowCount(a, table)).toBe(0);
+    }
+  });
+
   // ------------------------------------------------------------------ Part 12 (partial): the ACTUAL production
   // runtime path, not just HwsBackfillService's own internal resolution, reads backfilled data correctly.
 
