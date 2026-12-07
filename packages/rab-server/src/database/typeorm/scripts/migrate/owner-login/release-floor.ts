@@ -11,26 +11,26 @@
  * runtime release identity; the migration list is the only intrinsic one). RELEASE_MANIFESTS is frozen: each entry records
  * the exact ordered class names, their count, the last name and the sha256 of the names joined by '\n'. The spec
  * (release-floor.spec.ts) proves each recorded set against its hash, that each is a prefix of the next, and that the newest
- * is inside this code's migrations directory (R254 / R256 as ordered prefixes; see R267 / R275 for why later ones are not).
+ * is inside this code's migrations directory (R254 / R256 as ordered prefixes; see R268 / R276 for why later ones are not).
  *
  *   R254  rab/v0.4.0 (e1b1132a), cd7c7e32 (published adolphus:cd7c7e32…), 4c38aa1a: 254 migrations, last
  *         WorkspaceGrantParityGuards1786721430000. One set, three commits: a ledger cannot tell them apart and need not.
  *   R256  0e0a6edd (Phase D, published sha256:d7750043…) = main at 3df7855c: R254 + OutboxClaimIndexes1786721440000 +
  *         RefreshTokenReplacedByIndex1786721450000.
- *   R267  main as it stands when the 0.7.0 chain merges (lead decision 100, fix (b) of review round 4 step 6). Built from
- *         main 35edd4615's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
- *   R275  release 0.7.0 = R267 + RELEASE_0_7_0_NEW_MIGRATIONS (appended in that order).
+ *   R268  main as it stands when the 0.7.0 chain merges (lead decision 100, fix (b) of review round 4 step 6). Built from
+ *         main e1ab425f7's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
+ *   R276  release 0.7.0 = R268 + RELEASE_0_7_0_NEW_MIGRATIONS (appended in that order).
  *
- * MERGE CONDITION (tracked by the lead): R267 and R275 MUST be regenerated from CURRENT main immediately before the 0.7.0
+ * MERGE CONDITION (tracked by the lead): R268 and R276 MUST be regenerated from CURRENT main immediately before the 0.7.0
  * chain merges (their ids, counts, last names and sha256 change with them). release-floor.spec.ts fails until they are:
- * "main-head" (this code's chain minus RELEASE_0_7_0_NEW_MIGRATIONS, up to R275's newest timestamp) must equal the main
+ * "main-head" (this code's chain minus RELEASE_0_7_0_NEW_MIGRATIONS, up to R276's newest timestamp) must equal the main
  * manifest as a set.
  *
  * Why 0.7.0 needs a manifest for main: the 0.7.0 chain adds core migrations OLDER than migrations already on main
  * (1786721595000, 1786721598000, 1786721600000, 1786722100000 sort before main's 1786722110000 / 1786722115000). TypeORM
  * applies them (MigrationExecutor's timestamp-order refusal is commented out), but without a manifest for main a main
- * ledger is "R256 plus a non-contiguous run" and attributeLedger refuses it (exit 65). With R267 the ledger attributes to
- * R267 and the eight 0.7.0 migrations are the contiguous remainder. The contiguity rule itself is unchanged. From R267 on,
+ * ledger is "R256 plus a non-contiguous run" and attributeLedger refuses it (exit 65). With R268 the ledger attributes to
+ * R268 and the eight 0.7.0 migrations are the contiguous remainder. The contiguity rule itself is unchanged. From R268 on,
  * a manifest's order is release-history order (the previous release, then the new names); it need not be TypeORM's run
  * order, which attributeLedger never reads from a manifest (it uses manifests as sets and orders the code by timestamp).
  *
@@ -167,21 +167,21 @@ const R254_NAMES: readonly string[] = Object.freeze([
 const R256_NAMES: readonly string[] = Object.freeze([...R254_NAMES, 'OutboxClaimIndexes1786721440000', 'RefreshTokenReplacedByIndex1786721450000']);
 
 /**
- * R267: main 35edd4615's migration set (generated from its core/migrations directory). REGENERATE FROM CURRENT MAIN
+ * R268: main e1ab425f7's migration set (generated from its core/migrations directory). REGENERATE FROM CURRENT MAIN
  * IMMEDIATELY BEFORE THE 0.7.0 CHAIN MERGES (see the header).
  */
-const R267_NAMES: readonly string[] = Object.freeze([
+const R268_NAMES: readonly string[] = Object.freeze([
   ...R256_NAMES,
   'TokenCleanupRotationOrder1786721460000', 'UpgradeMigrationLedger1786721470000', 'WorkspaceStaffMemberSelect1786721480000',
   'InviteCleanupSkipsSoftDeleted1786721520000', 'WorkspaceCoreForeignKeyRemoval1786721530000', 'HwsCutoverCopyFunctions1786721540000',
   'MetadataEngineTables1786721550000', 'MetadataVersionState1786721560000', 'MetadataVersionBumpOwnTransaction1786721570000',
-  'AttendanceCorrectionInsertOnly1786722110000', 'AttendanceCorrectionEvidenceRestrict1786722115000',
+  'AttendanceCorrectionInsertOnly1786722110000', 'AttendanceCorrectionEvidenceRestrict1786722115000', 'PayslipOwnPayRls1786723000000',
 ]);
 
 /**
  * The core migrations release 0.7.0 adds to main, in TypeORM run order (timestamp). Explicit on purpose: "main-head" in the
  * spec is this code's chain minus exactly these names, so an out-of-order migration added to the 0.7.0 chain without being
- * listed here (and so in R275) fails release-floor.spec.ts instead of refusing every main database in production.
+ * listed here (and so in R276) fails release-floor.spec.ts instead of refusing every main database in production.
  */
 export const RELEASE_0_7_0_NEW_MIGRATIONS: readonly string[] = Object.freeze([
   'WorkspaceStaffProfileWorkspaceRequiredValidated1786721595000',
@@ -194,8 +194,8 @@ export const RELEASE_0_7_0_NEW_MIGRATIONS: readonly string[] = Object.freeze([
   'WorkspacePayrollRunTransitionGuard1786723510000',
 ]);
 
-/** R275: release 0.7.0 = R267 + RELEASE_0_7_0_NEW_MIGRATIONS (release-history order, not run order). */
-const R275_NAMES: readonly string[] = Object.freeze([...R267_NAMES, ...RELEASE_0_7_0_NEW_MIGRATIONS]);
+/** R276: release 0.7.0 = R268 + RELEASE_0_7_0_NEW_MIGRATIONS (release-history order, not run order). */
+const R276_NAMES: readonly string[] = Object.freeze([...R268_NAMES, ...RELEASE_0_7_0_NEW_MIGRATIONS]);
 
 /** Oldest first. Frozen: append only. */
 export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
@@ -216,20 +216,20 @@ export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
     names: R256_NAMES,
   },
   {
-    id: 'R267',
-    refs: ['main 35edd4615 (REGENERATE from current main immediately before the 0.7.0 chain merges)'],
-    count: 267,
-    last: 'AttendanceCorrectionEvidenceRestrict1786722115000',
-    sha256: '4e71af2ddf1277092eb1119deba46b1b9173f1f7de81f9c8053b576b86acb87b',
-    names: R267_NAMES,
+    id: 'R268',
+    refs: ['main e1ab425f7 (REGENERATE from current main immediately before the 0.7.0 chain merges)'],
+    count: 268,
+    last: 'PayslipOwnPayRls1786723000000',
+    sha256: 'd4e82397402b6de3087c545fcef54be2f2ec4f06d1a2a4eb82e54356f05368bf',
+    names: R268_NAMES,
   },
   {
-    id: 'R275',
-    refs: ['release 0.7.0 (#305 / #300 / #310 / #370 on main 35edd4615; REGENERATE with R267)'],
-    count: 275,
+    id: 'R276',
+    refs: ['release 0.7.0 (#305 / #300 / #310 / #370 on main e1ab425f7; REGENERATE with R268)'],
+    count: 276,
     last: 'WorkspacePayrollRunTransitionGuard1786723510000',
-    sha256: '4d82348288ea36ee10c5769f40481e01188310f079f778e5124ff2b32df9d969',
-    names: R275_NAMES,
+    sha256: '81333767bdf21543c54b6da3229464681799d5499fc830c19cbaeba3c1d5e001',
+    names: R276_NAMES,
   },
 ]);
 
@@ -237,7 +237,7 @@ export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
  * Owner decision P1-2 (2026-11-11): upgrades are supported from R254 and later. The first entry is the floor (moved only by
  * owner decision); every newer manifest MUST also be listed here (release-floor.spec.ts enforces it).
  */
-export const SUPPORTED_UPGRADE_FROM: readonly string[] = Object.freeze(['R254', 'R256', 'R267', 'R275']);
+export const SUPPORTED_UPGRADE_FROM: readonly string[] = Object.freeze(['R254', 'R256', 'R268', 'R276']);
 
 /**
  * Pure: the problems with a supported list (empty = consistent). Its first entry is the floor; every manifest from the

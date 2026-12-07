@@ -49,8 +49,8 @@ describe('the frozen release manifests', () => {
   });
 
   it("every release is inside this code's migrations directory; R254 / R256 are ordered prefixes of it", () => {
-    // Up to R256 a release's order is also TypeORM's run order. From R267 (lead decision 100) a manifest is release-history
-    // order (the previous release, then the release's new names): 0.7.0 adds migrations OLDER than some of main's, so R267
+    // Up to R256 a release's order is also TypeORM's run order. From R268 (lead decision 100) a manifest is release-history
+    // order (the previous release, then the release's new names): 0.7.0 adds migrations OLDER than some of main's, so R268
     // is not a run-order prefix of this chain. attributeLedger reads manifests as sets only, so that order never matters.
     for (const m of RELEASE_MANIFESTS.filter((r) => r.count <= 256)) expect(CODE.slice(0, m.count)).toEqual([...m.names]);
     for (const m of RELEASE_MANIFESTS) expect(m.names.filter((n) => !CODE.includes(n))).toEqual([]);
@@ -67,12 +67,12 @@ describe('the frozen release manifests', () => {
     const r258: ReleaseManifest = { ...byId('R256'), id: 'R258' };
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], SUPPORTED_UPGRADE_FROM)).toEqual(['R258 is newer than the floor but not supported']);
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], [...SUPPORTED_UPGRADE_FROM, 'R258'])).toEqual([]);
-    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256', 'R267', 'R275'])).toEqual([]); // moving the floor up (owner decision) stays consistent
+    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256', 'R268', 'R276'])).toEqual([]); // moving the floor up (owner decision) stays consistent
     expect(supportedListProblems(RELEASE_MANIFESTS, ['R999'])).toEqual(['the floor R999 is not a recorded release']);
   });
 
   it('the supported upgrade window is R254 and later (owner decision P1-2) and names only recorded releases', () => {
-    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256', 'R267', 'R275']);
+    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256', 'R268', 'R276']);
     for (const id of SUPPORTED_UPGRADE_FROM) expect(byId(id)).toBeDefined();
   });
 
@@ -200,7 +200,7 @@ describe('release 0.7.0: a main-head database upgrades on production (lead decis
   const runOrder = (names: readonly string[]) => [...names].sort((a, b) => Number(a.slice(-13)) - Number(b.slice(-13)));
   const checked = ['production', 'staging'] as const;
 
-  it('MERGE CONDITION: the main manifest equals main-head as a set (regenerate R267 / R275 from current main before merge)', () => {
+  it('MERGE CONDITION: the main manifest equals main-head as a set (regenerate R268 / R276 from current main before merge)', () => {
     expect(releaseAt).toBeGreaterThan(0);
     // Fails when main gains a migration (merged into this chain) that the main manifest does not hold, or when an
     // out-of-order migration is added to the 0.7.0 chain without being listed in RELEASE_0_7_0_NEW_MIGRATIONS.
