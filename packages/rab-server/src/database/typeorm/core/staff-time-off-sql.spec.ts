@@ -4,11 +4,13 @@ import { join } from 'node:path';
 import {
   STAFF_TIME_OFF_MAX_DAYS,
   STAFF_TIME_OFF_TEXT_MAX,
+  STAFF_TIME_OFF_TRANSITIONS,
   StaffTimeOffStatus,
 } from '@rab/shared';
 
 import {
   EXPECTED_STAFF_TIME_OFF_STATE,
+  STAFF_TIME_OFF_GUARD_FUNCTION_SQL,
   STAFF_TIME_OFF_MAX_DAYS_1786722230000,
   STAFF_TIME_OFF_OWNERSHIP_SQL,
   STAFF_TIME_OFF_PARITY_TRIGGERS,
@@ -168,7 +170,7 @@ describe('core.staff_time_off SQL', () => {
     }
   });
 
-  it('the owner login is held to the same columns and cannot DELETE or TRUNCATE (the reviewed grant-parity guard, no new function)', () => {
+  it('the owner login is held to the same columns and cannot DELETE or TRUNCATE (the reviewed grant-parity guard)', () => {
     expect(security).toContain(
       "CREATE TRIGGER _staff_time_off_grant_parity_update BEFORE UPDATE ON core.\"staff_time_off\" FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard('status', 'decided_by', 'decided_at', 'decline_reason', 'cancelled_by', 'cancelled_at', 'updated_at')",
     );
@@ -178,10 +180,53 @@ describe('core.staff_time_off SQL', () => {
     expect(security).toContain(
       'CREATE TRIGGER _staff_time_off_grant_parity_truncate BEFORE TRUNCATE ON core."staff_time_off" FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard()',
     );
-    expect(security.join('\n')).not.toMatch(/CREATE (OR REPLACE )?FUNCTION/);
+    // The only new function is the transition guard below; never CREATE OR REPLACE (a silent redefinition).
+    expect(security.join('\n')).not.toMatch(/CREATE OR REPLACE FUNCTION/);
+    expect(
+      security
+        .filter((s) => /CREATE FUNCTION/.test(s))
+        .map((s) => /CREATE FUNCTION (\S+)/.exec(s)![1]),
+    ).toEqual(['core.staff_time_off_guard()']);
     expect(STAFF_TIME_OFF_OWNERSHIP_SQL).toEqual([
       'ALTER TABLE core.staff_time_off OWNER TO crewflow',
+      'ALTER FUNCTION core.staff_time_off_guard() OWNER TO crewflow',
     ]);
+  });
+
+  it('the transition guard: BEFORE UPDATE, SECURITY INVOKER, fixed search_path, no PUBLIC EXECUTE, mirrors STAFF_TIME_OFF_TRANSITIONS', () => {
+    const fn = flat(STAFF_TIME_OFF_GUARD_FUNCTION_SQL);
+    expect(security).toContain(fn);
+    expect(fn).toContain(
+      'RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp',
+    );
+    expect(fn).not.toMatch(/SECURITY DEFINER/);
+    expect(security).toContain(
+      'REVOKE ALL ON FUNCTION core.staff_time_off_guard() FROM PUBLIC',
+    );
+    expect(security).toContain(
+      'CREATE TRIGGER staff_time_off_guard BEFORE UPDATE ON core.staff_time_off FOR EACH ROW EXECUTE FUNCTION core.staff_time_off_guard()',
+    );
+    // Each edge the guard allows is exactly one edge of the shared table, and every shared edge is allowed.
+    const allowed: string[] = [];
+    for (const m of fn.matchAll(
+      /OLD\.status = '(\w+)' AND NEW\.status (?:IN \(([^)]*)\)|= '(\w+)')/g,
+    )) {
+      const targets = m[2]
+        ? [...m[2].matchAll(/'(\w+)'/g)].map((t) => t[1]!)
+        : [m[3]!];
+      for (const t of targets) allowed.push(`${m[1]}->${t}`);
+    }
+    const shared = Object.entries(STAFF_TIME_OFF_TRANSITIONS).flatMap(
+      ([from, tos]) => (tos as readonly string[]).map((to) => `${from}->${to}`),
+    );
+    expect(allowed.sort()).toEqual(shared.sort());
+    expect(fn).toContain("ERRCODE = 'check_violation'");
+    expect(fn).toContain(
+      'NEW.decided_by IS DISTINCT FROM OLD.decided_by OR NEW.decided_at IS DISTINCT FROM OLD.decided_at',
+    );
+    expect(fn).toContain(
+      "NEW.status IN ('approved', 'declined') AND NEW.decided_by = NEW.staff_user_id",
+    );
   });
 
   it('the exported parity trigger list names exactly the triggers created (counted by owner-login-guards)', () => {
@@ -189,7 +234,7 @@ describe('core.staff_time_off SQL', () => {
       .map((s) => /^CREATE TRIGGER (\S+) /.exec(s)?.[1])
       .filter(Boolean);
     expect([...created].sort()).toEqual(
-      [...STAFF_TIME_OFF_PARITY_TRIGGERS].sort(),
+      [...STAFF_TIME_OFF_PARITY_TRIGGERS, 'staff_time_off_guard'].sort(),
     );
   });
 
@@ -207,6 +252,12 @@ describe('core.staff_time_off SQL', () => {
         acl: 'crewflow_app:DELETE,crewflow_app:INSERT,crewflow_app:SELECT',
       }),
     ).toHaveLength(2);
+    expect(
+      staffTimeOffStateProblems({
+        ...EXPECTED_STAFF_TIME_OFF_STATE,
+        guard: 'crewflow:definer=false:config=search_path=pg_catalog, pg_temp:public_execute=true',
+      }),
+    ).toHaveLength(1);
   });
 
   it('the migration hands the table to crewflow only inside withCrewflowCoreCreate and self-checks before commit', () => {

@@ -10703,14 +10703,17 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   day (end − 1 µs) with `AT TIME ZONE core.organisation.timezone` in one statement and FAILS CLOSED (409
   `STAFF_TIME_OFF_UNVERIFIABLE`) when no organisation is visible or the session is not one whose RLS shows that staff
   member's time off — never a silent pass. Overlapping approved ranges are refused by an exclusion constraint (409).
-- **SECURITY TRADE-OFF (owner may veto):** RLS sees the old row (USING) and the new row (WITH CHECK) separately and
-  permissive policies are OR-ed, so the manager UPDATE policy cannot pair a specific old status with a specific new one: at
-  the database layer a manager of the workspace could re-decide approved time off (approved → approved / declined) or mark a
-  request cancelled while stamping a decision. The service refuses both (transition table, 409) before any write; no guard
-  trigger function was added to keep the SQL surface small. Likewise `staff_profile_id ↔ staff_user_id` consistency is
-  enforced by the service (it copies the user id from the profile it scoped), not by a constraint: a core table cannot name
-  the workspace-schema staff_profile; the offer block matches BOTH ids, so an inconsistent row can never block someone
-  else.
+- **Transition guard (closes the earlier RLS gap):** RLS sees the old row (USING) and the new row (WITH CHECK) separately
+  and permissive policies are OR-ed, so the manager UPDATE policy alone cannot pair a specific old status with a specific
+  new one (it would allow approved → approved / declined). `core.staff_time_off_guard()` (BEFORE UPDATE, SECURITY INVOKER,
+  `search_path = pg_catalog, pg_temp`, owned by crewflow, no EXECUTE for PUBLIC) mirrors `STAFF_TIME_OFF_TRANSITIONS` at
+  the database layer (any other edge, including an UPDATE that keeps the status, is 23514), keeps `decided_by` /
+  `decided_at` unchanged on a cancellation, and refuses a decision whose decider is the staff member. The service still
+  refuses the same edges first (409); the guard is the backstop for any caller that skips the service. The approve and
+  cancel routes bind an empty-body DTO, so a body field such as `decidedBy` or `status` is a 400, never silently ignored.
+- **SECURITY TRADE-OFF (owner may veto):** `staff_profile_id ↔ staff_user_id` consistency is enforced by the service (it
+  copies the user id from the profile it scoped), not by a constraint: a core table cannot name the workspace-schema
+  staff_profile; the offer block matches BOTH ids, so an inconsistent row can never block someone else.
 - **Flagged assumptions:** requested (unapproved) time off does not block (reading of decision 42); a staff member cannot
   withdraw APPROVED time off (they ask a manager); a manager cancels only approved time off and declines requests; time off
   that already ended is refused (it blocks nothing); a manager never decides their own time off; the existing flags are
@@ -10722,11 +10725,18 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   fail-closed without tenant context and for a Venue Manager session; staff cannot read / cancel a colleague's row (404),
   insert approved rows or decide (42501, routes 401/403); raw inserts with someone else's staff_user_id 42501; Venue
   Manager sees nothing; other workspace / organisation 404; revoked flag 403 with nothing written; forbidden body fields
-  400; no DELETE privilege and immutable columns 42501; re-decision 409; overlapping approval 409; audit without the note),
-  `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
-  `staff-time-off-transitions.spec.ts`.
-- **Residual:** the front end is not built yet (no console or mobile screens); the block is checked at send and at
-  confirmation only, not at staff accept (the confirmation re-check covers it).
+  400 (also on the empty-body approve / cancel routes); no DELETE privilege and immutable columns 42501; re-decision 409;
+  the database guard refusing a raw re-decision, re-stamp or decision-rewriting cancellation 23514; overlapping approval
+  409; audit without the note), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
+  CHECK), `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
+  `staff-time-off-transitions.spec.ts`, `StaffTimeOffTab.spec.tsx` (console: named actions with an empty body, decline
+  needs a reason, cancel confirms first, 403 shows no add form).
+- **Console:** a "Time off" tab in the staff detail panel (`features/users/StaffTimeOffTab.tsx`) lists that staff member's
+  time off from `GET /staff/:id/time-off` and offers only the edges the server allows (approve / decline with a reason for
+  requests, cancel for approved, add approved time off); it never sends a status, an organisation or a person id in a body.
+- **Residual:** no staff app (iPhone / mobile) request screen yet, so staff requests arrive only through the API; no
+  workspace-wide pending list in the console (the route exists); the block is checked at send and at confirmation only,
+  not at staff accept (the confirmation re-check covers it).
 
 ## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
 - **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it

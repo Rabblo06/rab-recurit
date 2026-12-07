@@ -822,6 +822,22 @@ describeIfDb(
             .send({ decidedBy: b.userId })
         ).status,
       ).toBe(400);
+      expect(
+        (
+          await http()
+            .post(`/rest/v1/time-off/${row.id}/cancel`)
+            .set(bearer(tokenA))
+            .send({ cancelledBy: b.userId })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await http()
+            .post(`/rest/v1/me/time-off/${row.id}/cancel`)
+            .set(bearer(tokenWorker))
+            .send({ status: 'cancelled' })
+        ).status,
+      ).toBe(400);
       expect((await rowOf(row.id))!.status).toBe('requested');
     });
 
@@ -906,6 +922,33 @@ describeIfDb(
         { response: { code: 'STAFF_TIME_OFF_OVERLAP' } },
       );
       expect((await rowOf(overlapping.id))!.status).toBe('requested');
+    });
+
+    it('the database transition guard refuses what RLS alone would allow: re-deciding or re-stamping approved time off, a cancellation rewriting the decision (23514)', async () => {
+      const entered = await timeOff.enter(ctxA, peer.profileId!, {
+        startsOn: day(112),
+        endsOn: day(113),
+      });
+      const before = await rowOf(entered.id);
+      for (const sql of [
+        // approved -> declined: the manager UPDATE policy's USING and WITH CHECK both pass; only the guard refuses.
+        `UPDATE core.staff_time_off SET status = 'declined', decided_by = core.current_uid(), decided_at = now(), decline_reason = 'x' WHERE id = $1`,
+        // approved -> approved (a re-stamp of the decision): not an edge of STAFF_TIME_OFF_TRANSITIONS.
+        `UPDATE core.staff_time_off SET status = 'approved', decided_by = core.current_uid(), decided_at = now() WHERE id = $1`,
+        // approved -> cancelled is an edge, but the approval it cancels must be kept as it was.
+        `UPDATE core.staff_time_off SET status = 'cancelled', cancelled_by = core.current_uid(), cancelled_at = now(), decided_at = now() - interval '1 day' WHERE id = $1`,
+      ]) {
+        expect(await sqlState(as(a, (m) => m.query(sql, [entered.id])))).toBe(
+          '23514',
+        );
+      }
+      expect(await rowOf(entered.id)).toEqual(before);
+      // The real edge still works through the service (the guard is a backstop, not a second rule set).
+      await timeOff.cancel(ctxA, entered.id);
+      expect(await rowOf(entered.id)).toMatchObject({
+        status: 'cancelled',
+        decided_by: before!.decided_by,
+      });
     });
 
     it('HTTP manager views and audit: listed by workspace and by staff member; every write audited with ids and dates, never the note or reason', async () => {

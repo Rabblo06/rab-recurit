@@ -19,7 +19,7 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { PaginationDto } from '../../../engine/dto/pagination.dto';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
-import { RequestTimeOffDto } from '../dto/staff-time-off.dto';
+import { RequestTimeOffDto, TimeOffEmptyBodyDto } from '../dto/staff-time-off.dto';
 import { StaffTimeOffService } from '../services/staff-time-off.service';
 
 /**
@@ -50,7 +50,11 @@ export class MyTimeOffController {
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
   @UseGuards(PermissionGuard(PermissionFlag.OFFER_RESPOND))
-  cancel(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
+  cancel(
+    @AuthUser() ctx: AuthContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() _body: TimeOffEmptyBodyDto,
+  ) {
     return this.timeOff.cancelMine(ctx, id);
   }
 }

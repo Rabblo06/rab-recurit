@@ -51,6 +51,13 @@ export class RequestTimeOffDto extends TimeOffRangeDto {}
 /** `POST /rest/v1/staff/:staffProfileId/time-off` — manager-entered time off, approved immediately (set by the server). */
 export class CreateStaffTimeOffDto extends TimeOffRangeDto {}
 
+/**
+ * The body of `approve` and both `cancel` actions, which must be EMPTY: the decider, the status and the time are all set by
+ * the server. With the global `forbidNonWhitelisted`, any property (`decidedBy`, `status`, `organisationId`, ...) is a 400
+ * instead of being silently ignored, which is what happens to a body a handler never binds.
+ */
+export class TimeOffEmptyBodyDto {}
+
 /** `POST /rest/v1/time-off/:id/decline`. The reason is shown to the staff member; never written to the audit log. */
 export class DeclineTimeOffDto {
   @Transform(trim)

@@ -22,6 +22,7 @@ import {
   CreateStaffTimeOffDto,
   DeclineTimeOffDto,
   ListTimeOffDto,
+  TimeOffEmptyBodyDto,
 } from '../dto/staff-time-off.dto';
 import { StaffTimeOffService } from '../services/staff-time-off.service';
 
@@ -67,6 +68,7 @@ export class StaffTimeOffController {
   approve(
     @AuthUser() ctx: AuthContext,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() _body: TimeOffEmptyBodyDto,
   ) {
     return this.timeOff.approve(ctx, id);
   }
@@ -85,7 +87,11 @@ export class StaffTimeOffController {
   @Post('time-off/:id/cancel')
   @HttpCode(HttpStatus.OK)
   @UseGuards(PermissionGuard(PermissionFlag.STAFF_EDIT))
-  cancel(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
+  cancel(
+    @AuthUser() ctx: AuthContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() _body: TimeOffEmptyBodyDto,
+  ) {
     return this.timeOff.cancel(ctx, id);
   }
 }

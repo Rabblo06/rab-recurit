@@ -34,14 +34,17 @@
  *     decline reason at most 500 characters; the decision / cancellation columns consistent with the status;
  *   - no two APPROVED ranges of one staff member overlap (EXCLUDE USING gist, btree_gist from InitSchema, WHERE approved).
  *
- * SECURITY TRADE-OFF (also in THREAT-MODEL.md): a policy sees the old row (USING) and the new row (WITH CHECK) separately and
- * permissive policies are OR-ed, so RLS cannot pair a specific old status with a specific new one. Within the manager branch it
- * allows approved → approved / declined (a re-decision) on top of the real edges; StaffTimeOffService refuses those with
- * assertTransition (STAFF_TIME_OFF_TRANSITIONS, 409) before any write. No new trigger function was added for this (owner may
- * ask for one — a BEFORE UPDATE guard like core.staff_document_guard()).
+ * Transition guard: a policy sees the old row (USING) and the new row (WITH CHECK) separately and permissive policies are
+ * OR-ed, so RLS alone cannot pair a specific old status with a specific new one (within the manager branch it would allow
+ * approved -> approved / declined, a re-decision). core.staff_time_off_guard() (BEFORE UPDATE, SECURITY INVOKER, fixed
+ * search_path, owned by crewflow, no EXECUTE for PUBLIC) closes that at the database layer: it mirrors
+ * STAFF_TIME_OFF_TRANSITIONS (requested -> approved | declined | cancelled, approved -> cancelled; anything else, including
+ * an UPDATE that keeps the status, is 23514), keeps the decision (decided_by / decided_at) unchanged on a cancellation, and
+ * refuses a decision whose decider is the staff member. StaffTimeOffService still checks the same edges first with
+ * assertTransition (409), so the guard is the backstop for every caller that does not go through the service.
  *
- * ACCESS: owned by crewflow (handed over inside withCrewflowCoreCreate); crewflow_app holds SELECT, INSERT and the seven column
- * UPDATEs; nothing for PUBLIC.
+ * ACCESS: the table and core.staff_time_off_guard() are owned by crewflow (handed over inside withCrewflowCoreCreate);
+ * crewflow_app holds SELECT, INSERT and the seven column UPDATEs on the table; nothing for PUBLIC on either.
  */
 
 export const STAFF_TIME_OFF_TABLE = 'staff_time_off';
@@ -121,6 +124,28 @@ export const STAFF_TIME_OFF_PARITY_TRIGGERS: readonly string[] = Object.freeze([
   '_staff_time_off_grant_parity_truncate',
 ]);
 
+/** BEFORE UPDATE transition guard; mirrors @rab/shared STAFF_TIME_OFF_TRANSITIONS (pinned by the spec). */
+export const STAFF_TIME_OFF_GUARD_FUNCTION_SQL = `CREATE FUNCTION core.staff_time_off_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+  IF NOT ((OLD.status = 'requested' AND NEW.status IN ('approved', 'declined', 'cancelled'))
+          OR (OLD.status = 'approved' AND NEW.status = 'cancelled')) THEN
+    RAISE EXCEPTION 'staff_time_off: transition % -> % is not allowed', OLD.status, NEW.status USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.status = 'cancelled' AND (NEW.decided_by IS DISTINCT FROM OLD.decided_by OR NEW.decided_at IS DISTINCT FROM OLD.decided_at) THEN
+    RAISE EXCEPTION 'staff_time_off: a cancellation keeps the decision unchanged' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.status IN ('approved', 'declined') AND NEW.decided_by = NEW.staff_user_id THEN
+    RAISE EXCEPTION 'staff_time_off: a staff member never decides their own time off' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$fn$`;
+
 export const STAFF_TIME_OFF_SECURITY_SQL: readonly string[] = Object.freeze([
   'ALTER TABLE core.staff_time_off ENABLE ROW LEVEL SECURITY',
   'ALTER TABLE core.staff_time_off FORCE ROW LEVEL SECURITY',
@@ -147,16 +172,21 @@ export const STAFF_TIME_OFF_SECURITY_SQL: readonly string[] = Object.freeze([
   `CREATE TRIGGER _staff_time_off_grant_parity_update BEFORE UPDATE ON core."staff_time_off" FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${STAFF_TIME_OFF_UPDATABLE_COLUMNS.map((c) => `'${c}'`).join(', ')})`,
   'CREATE TRIGGER _staff_time_off_grant_parity_delete BEFORE DELETE ON core."staff_time_off" FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard()',
   'CREATE TRIGGER _staff_time_off_grant_parity_truncate BEFORE TRUNCATE ON core."staff_time_off" FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard()',
+  STAFF_TIME_OFF_GUARD_FUNCTION_SQL,
+  'REVOKE ALL ON FUNCTION core.staff_time_off_guard() FROM PUBLIC',
+  'CREATE TRIGGER staff_time_off_guard BEFORE UPDATE ON core.staff_time_off FOR EACH ROW EXECUTE FUNCTION core.staff_time_off_guard()',
 ]);
 
 /** Run inside withCrewflowCoreCreate (crewflow needs CREATE on core to become the owner). */
 export const STAFF_TIME_OFF_OWNERSHIP_SQL: readonly string[] = Object.freeze([
   'ALTER TABLE core.staff_time_off OWNER TO crewflow',
+  'ALTER FUNCTION core.staff_time_off_guard() OWNER TO crewflow',
 ]);
 
 /** Pre-flight facts: what the migration relies on, and whether the table already exists. */
 export const STAFF_TIME_OFF_PREFLIGHT_SQL = `
 SELECT pg_catalog.to_regclass('core.staff_time_off') IS NOT NULL AS table_present,
+       pg_catalog.to_regprocedure('core.staff_time_off_guard()') IS NOT NULL AS guard_present,
        pg_catalog.to_regprocedure('core.owner_login_grant_parity_guard()') IS NOT NULL AS parity_guard,
        pg_catalog.to_regprocedure('core.current_org()') IS NOT NULL AND pg_catalog.to_regprocedure('core.current_workspace()') IS NOT NULL
          AND pg_catalog.to_regprocedure('core.current_uid()') IS NOT NULL AS tenant_functions,
@@ -172,9 +202,12 @@ export const STAFF_TIME_OFF_DOWN_UNFORCE_SQL =
   'ALTER TABLE core.staff_time_off NO FORCE ROW LEVEL SECURITY';
 export const STAFF_TIME_OFF_ROWS_SQL =
   'SELECT pg_catalog.count(*)::int AS n FROM core.staff_time_off';
-export const STAFF_TIME_OFF_DOWN_SQL = 'DROP TABLE core.staff_time_off';
+export const STAFF_TIME_OFF_DOWN_SQL: readonly string[] = Object.freeze([
+  'DROP TABLE core.staff_time_off',
+  'DROP FUNCTION core.staff_time_off_guard()',
+]);
 
-/** Post-condition: owner, RLS, ACL (non-owner grantees), column ACL, policies and triggers. */
+/** Post-condition: owner, RLS, ACL (non-owner grantees), column ACL, policies, triggers and the guard function. */
 export const STAFF_TIME_OFF_STATE_SQL = `
 SELECT pg_catalog.pg_get_userbyid(c.relowner)::text AS owner,
        c.relrowsecurity AS rls,
@@ -189,7 +222,12 @@ SELECT pg_catalog.pg_get_userbyid(c.relowner)::text AS owner,
        coalesce((SELECT pg_catalog.string_agg(p.polname || ':' || p.polcmd::text, ',' ORDER BY p.polname)
           FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid), '') AS policies,
        coalesce((SELECT pg_catalog.string_agg(t.tgname || ':' || t.tgenabled::text || ':' || t.tgfoid::pg_catalog.regprocedure::text, ',' ORDER BY t.tgname)
-          FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), '') AS triggers
+          FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), '') AS triggers,
+       coalesce((SELECT pg_catalog.pg_get_userbyid(p.proowner)::text || ':definer=' || p.prosecdef::text
+                        || ':config=' || coalesce(pg_catalog.array_to_string(p.proconfig, ';'), '-')
+                        || ':public_execute=' || EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+                                                          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')::text
+          FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.staff_time_off_guard()')), 'missing') AS guard
   FROM pg_catalog.pg_class c
  WHERE c.oid = pg_catalog.to_regclass('core.staff_time_off')`;
 
@@ -201,6 +239,7 @@ export interface StaffTimeOffTableState {
   column_acl: string;
   policies: string;
   triggers: string;
+  guard: string;
 }
 
 const sortedCsv = (values: readonly string[]) => [...values].sort().join(',');
@@ -217,7 +256,8 @@ export const EXPECTED_STAFF_TIME_OFF_STATE: Readonly<StaffTimeOffTableState> =
     policies:
       'staff_time_off_manager_insert:a,staff_time_off_manager_select:r,staff_time_off_manager_update:w,staff_time_off_own_insert:a,staff_time_off_own_select:r,staff_time_off_own_update:w',
     triggers:
-      '_staff_time_off_grant_parity_delete:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_truncate:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_update:O:core.owner_login_grant_parity_guard()',
+      '_staff_time_off_grant_parity_delete:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_truncate:O:core.owner_login_grant_parity_guard(),_staff_time_off_grant_parity_update:O:core.owner_login_grant_parity_guard(),staff_time_off_guard:O:core.staff_time_off_guard()',
+    guard: 'crewflow:definer=false:config=search_path=pg_catalog, pg_temp:public_execute=false',
   });
 
 /** Every difference between the catalog and EXPECTED_STAFF_TIME_OFF_STATE (empty = as reviewed). */

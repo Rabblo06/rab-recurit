@@ -19,12 +19,12 @@ import {
  * Lane C, owner decisions 42 and 48 (DRAFT — owner SQL review FIRST, run only on throwaway databases until approved):
  * date-specific staff time off. Creates core.staff_time_off (a CORE table with organisation_id + workspace_id, decision 48)
  * with ENABLE + FORCE ROW LEVEL SECURITY, its six policies (USING / WITH CHECK: tenant + either a non-venue manager of the
- * bound workspace or the staff member themselves, per command), grants (no DELETE: time off is only declined or cancelled)
- * and three grant-parity triggers in THIS migration (CLAUDE.md). Exact SQL and reasoning: ../staff-time-off-sql.ts.
+ * bound workspace or the staff member themselves, per command), grants (no DELETE: time off is only declined or cancelled),
+ * three grant-parity triggers and the transition guard core.staff_time_off_guard() in THIS migration (CLAUDE.md). Exact SQL and reasoning: ../staff-time-off-sql.ts.
  *
  * The table is not read before authentication, so it does not take the NOT-FORCE exception. tools/check-rls-coverage.ts
  * finds it through organisation_id. Self-check before commit (rolled back on any difference): owner, RLS, ACL, column ACL,
- * policies and triggers, then secureOwnerInvariantViolations() empty. down() refuses while any time-off row exists
+ * policies, triggers and the guard function's owner / SECURITY INVOKER / search_path / no PUBLIC EXECUTE, then secureOwnerInvariantViolations() empty. down() refuses while any time-off row exists
  * (retention).
  */
 export class StaffTimeOffSchema1786722230000 implements MigrationInterface {
@@ -72,7 +72,7 @@ export class StaffTimeOffSchema1786722230000 implements MigrationInterface {
       throw new Error(
         `${this.name}: refusing down(): core.staff_time_off holds ${n} row(s). Nothing was dropped.`,
       );
-    await queryRunner.query(STAFF_TIME_OFF_DOWN_SQL);
+    for (const sql of STAFF_TIME_OFF_DOWN_SQL) await queryRunner.query(sql);
   }
 
   /** Every statement (the set_config(..., true) pin, NO FORCE in down(), the post-condition) relies on ONE transaction. */
@@ -102,6 +102,7 @@ export class StaffTimeOffSchema1786722230000 implements MigrationInterface {
       STAFF_TIME_OFF_PREFLIGHT_SQL,
     )) as Array<{
       table_present: boolean;
+      guard_present: boolean;
       parity_guard: boolean;
       tenant_functions: boolean;
       btree_gist: boolean;
@@ -131,8 +132,12 @@ export class StaffTimeOffSchema1786722230000 implements MigrationInterface {
         );
       if (direction === 'up' && f.table_present)
         problems.push('core.staff_time_off already exists');
+      if (direction === 'up' && f.guard_present)
+        problems.push('core.staff_time_off_guard() already exists');
       if (direction === 'down' && !f.table_present)
         problems.push('core.staff_time_off does not exist');
+      if (direction === 'down' && !f.guard_present)
+        problems.push('core.staff_time_off_guard() does not exist');
     }
     if (problems.length)
       throw new Error(
