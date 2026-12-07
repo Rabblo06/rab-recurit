@@ -67,7 +67,7 @@ describeIfDb('core.shift_party / core.shift_staff_role: RLS, WITH CHECK and guar
     ).rows;
     const [ws] = (
       await admin.query(
-        `INSERT INTO core.manager_workspace(organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $3, 'active', 'CREATING') RETURNING id`,
+        `INSERT INTO core.manager_workspace(organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3::text, $3::text, 'active', 'CREATING') RETURNING id`,
         [w.org, owner.id, `rpr-b-${SFX}`],
       )
     ).rows;
