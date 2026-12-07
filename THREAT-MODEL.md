@@ -10988,3 +10988,26 @@ This entry covers only what release 0.7.0 adds to switch it on.
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## 2026-12-07 — payroll_run state machine in the database (PayrollRunTransitionGuard1786723500000; NEW SQL; planned for 0.7.0)
+
+- **Asset:** a payroll run's lock. `finalised` means its lines are fixed, its records moved approved → processing and its
+  payslips exist; payroll_run_line_insert admits lines only into a `prepared` run.
+- **Threat:** a payroll manager session (RLS payroll_run_update, column grant on status / finalised_at / finalised_by, and
+  the owner-login parity guard all admit it), a definer or an operator UPDATEs a finalised run back to `prepared` (clearing
+  finalised_at / finalised_by satisfies payroll_run_finalised_check), appends lines to a run whose payslips already exist,
+  then finalises again; or restamps who finalised it. The service only ever finalises a prepared run, so only the database
+  stood between a direct write and a reopened run.
+- **Control (two layers):** `PAYROLL_RUN_TRANSITIONS` (`@rab/shared`: prepared → finalised; finalised terminal) via
+  `assertTransition` in PayrollRunService.finalise (409), and `core.payroll_run_transition_guard()`, a BEFORE UPDATE row
+  trigger on core.payroll_run (INVOKER, owner crewflow, no PUBLIC / crewflow_app EXECUTE): any other status change, and any
+  change of a finalised run's finalised_at / finalised_by, is refused with 23514 for every writer, the superuser included
+  (an owner-run repair must DISABLE the trigger explicitly). INSERT stays with RLS (payroll_run_insert requires `prepared`).
+- **Not yet covered:** the workspace-schema copies (HWS on). The function names no schema and is ready for them; the
+  trigger on each workspace copy needs a 0.7.0 workspace structure level (after level 27). HWS is not active anywhere.
+- **Assumption flagged (payroll):** "a finalised run's stamp never changes" is read from the run's documented meaning
+  (finalised = locked, terminal) rather than an explicit owner decision; updated_at may still be touched.
+- **Tests:** `payroll-run-transition-guard.integration.spec.ts` (runtime login as the payroll manager: prepared → finalised
+  works; finalised → prepared refused; restamp refused; the superuser is refused too; updated_at touch allowed; no tenant
+  context updates nothing; down/up idempotent), `payroll-run-transition-guard-sql.spec.ts` (statics, end-state check,
+  goldens), `payroll-transitions.spec.ts` (exhaustive table, finalised terminal).
