@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 import isolatedConfig from './playwright.isolated.config';
+import { cookieNoticeAcknowledged } from './web/support/cookie-notice';
 import { LIVE_SPEC_MATCH } from './playwright.live.config';
 
 // E2E_WEB_PORT (default 5173, what CI uses) lets a local run start its own Vite away from the dev stack's 5173.
@@ -25,6 +26,7 @@ export default defineConfig({
   reporter: [['list'], ['html', { outputFolder: '../../playwright-report', open: 'never' }]],
   use: {
     baseURL: `http://localhost:${WEB_PORT}`,
+    storageState: cookieNoticeAcknowledged(`http://localhost:${WEB_PORT}`),
     trace: 'on-first-retry',
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import { listTotal } from './support/live-list';
+import { addFilter } from './support/filter-menu';
 
 /**
  * Global Filter/Sort/Options system — Users page. Exercises the real
@@ -34,7 +35,7 @@ const SEED_PASSWORD = process.env.E2E_SEED_PASSWORD ?? 'ChangeMe123!';
 const BASE_URL = process.env.E2E_WEB_ORIGIN ?? 'http://127.0.0.1:5173';
 // The toolbar's Filter toggle ("Filter" / "Filter 2"), never the open popover's "Remove Status filter" buttons.
 const FILTER_BUTTON = /^Filter(\s*\d+)?$/;
-// Filter values are picked from the popover's <select> (role combobox): the Options popover's column checkboxes carry the
+// Filters are added through support/filter-menu.ts (Arc's field/value menu, keyed by API values). The Options popover's column checkboxes carry the
 // same names ("Status", "Type", ...) and can still be in the DOM while it closes.
 const API_ORIGIN = process.env.E2E_API_ORIGIN ?? 'http://127.0.0.1:3000';
 
@@ -73,8 +74,7 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
     // Listen before choosing the filter: a fast server can answer before a listener added afterwards exists.
     const filtered = page.waitForResponse((r) => r.url().includes('/rest/v1/staff') && r.url().includes('status=active'));
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('status');
-    await page.getByRole('combobox', { name: 'Status', exact: true }).selectOption('active');
+    await addFilter(page, 'status', 'active');
     await expect(page.getByRole('button', { name: /Filter\s*\d/ })).toBeVisible();
 
     const response = await filtered;
@@ -96,8 +96,7 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
       (r) => r.url().includes('/rest/v1/staff') && r.url().includes('employmentType=Full-time') && r.url().includes('status=active'),
     ); // listen before the action that triggers it
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('employmentType');
-    await page.getByRole('combobox', { name: 'Employment type', exact: true }).selectOption('Full-time');
+    await addFilter(page, 'employmentType', 'Full-time');
     const response = await responseP;
     await page.keyboard.press('Escape');
 
@@ -177,8 +176,7 @@ test('Users: Filter, Sort, Options, and Clear all work against real server-backe
     const totalBefore = await listTotal(page);
 
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('status');
-    await page.getByRole('combobox', { name: 'Status', exact: true }).selectOption('suspended');
+    await addFilter(page, 'status', 'suspended');
     await page.waitForResponse((r) => r.url().includes('/rest/v1/staff') && r.url().includes('status=suspended'));
 
     await page.getByRole('button', { name: 'Clear all' }).click();

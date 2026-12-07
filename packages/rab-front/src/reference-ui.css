@@ -228,14 +228,21 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--control-checke
 .auth-form-card { padding-bottom: 37px; }
 .auth-form-card h1 { font-size: 21px !important; line-height: 31.5px !important; letter-spacing: -.4px !important; margin: 0 0 12px !important; color: #343434 !important; }
 .auth-form-card h1 + p:not([role="alert"]) { font-size: 12px !important; line-height: 18px !important; color: #9a9a9a !important; margin: 0 0 44px !important; }
+/* A success message in the subtitle position keeps the subtitle typography but stays green, like errors stay red. */
+.auth-form-card h1 + p.auth-success-text { color: var(--feedback-success) !important; }
 .auth-form-card label { font-size: 11px !important; font-weight: 400 !important; line-height: 16.5px !important; color: #999 !important; margin-bottom: 6px !important; }
 .auth-form-card input:not([type="file"]) { height: 35px !important; padding: 0 11px !important; border-radius: 8px !important; background: #f6f6f6 !important; font-family: inherit !important; margin-bottom: 0 !important; }
 .auth-form-card input:not([aria-invalid="true"]) { border-color: #e9e9e9 !important; }
 .auth-form-card input + label { margin-top: 20px !important; }
 .auth-form-card .auth-last-action { margin-top: 13px; }
-.auth-form-card button[type="submit"] { min-height: 35px !important; padding: 7px 16px !important; border-radius: 8px !important; background: linear-gradient(#363636,#2c2c2c) !important; border: 1px solid #555 !important; box-shadow: 0 1px 3px #0002; font-size: 12px !important; line-height: 18px !important; margin-top: 0 !important; gap: 9px; }
+/* The success state's link to sign in is the same primary action as the form's submit button. */
+.auth-form-card button[type="submit"], .auth-form-card .auth-primary-action { min-height: 35px !important; padding: 7px 16px !important; border-radius: 8px !important; background: linear-gradient(#363636,#2c2c2c) !important; border: 1px solid #555 !important; box-shadow: 0 1px 3px #0002; font-size: 12px !important; line-height: 18px !important; margin-top: 0 !important; gap: 9px; }
 .auth-legal { color: #a0a0a0; }.auth-legal a { color: #888; }
 .auth-page--onboarding .auth-form-card input { margin-bottom: 20px !important; }
+/* The sign-in and onboarding pages are always drawn light (the hard-coded surface above). Under the dark theme they keep
+   the light tokens too, so input text, feedback and secondary copy never take dark-theme colours on a light surface.
+   Values mirror :root in index.css. */
+[data-theme="dark"] .auth-page { color-scheme: light; --feedback-error: #c62828; --feedback-error-bg: #fff1f0; --feedback-error-border: #f2b8b5; --feedback-success: #18713b; --feedback-warning: #8a6100; --feedback-warning-bg: #fff6dd; --feedback-info: #1a56c4; --feedback-info-bg: #eef4ff; --feedback-success-bg: #edf7ee; --feedback-success-border: #b5d9be; --bg-primary: #ffffff; --bg-secondary: #f8f8f9; --bg-tertiary: #f0f1f3; --bg-transparent-light: rgba(36, 37, 43, 0.04); --bg-transparent-medium: rgba(36, 37, 43, 0.08); --border-light: #e5e7eb; --border-medium: #dddde2; --border-strong: #b1b5be; --font-primary: #24252b; --font-secondary: #646873; --font-tertiary: #818794; --font-light: #9ba1ab; --color-brand: #ff7a1a; --color-brand-hover: #f26b0a; --color-accent: #b9520a; --color-accent-soft: #fff1e6; --ink-surface: #24252b; --ink-surface-raised: #2e3036; --on-ink: #f4f4f5; --on-ink-muted: rgba(244, 244, 245, 0.64); --on-brand: #24252b; --status-success-bg: #d4efd9; --status-warning-bg: #fff1d6; --status-danger-bg: #fde7e8; --status-neutral-bg: #ececee; --status-info-bg: #e3ecfb; --status-text: #3f4542; --chart-1: #24252b; --chart-2: #ff7a1a; --chart-3: #9ba1ab; --chart-4: #e5e7eb; --chart-track: #f1f2f4; --shadow-menu: 0 8px 24px rgba(23, 25, 29, 0.10), 0 2px 6px rgba(23, 25, 29, 0.06); --control-checked: #24252b; --control-check-mark: #ffffff; --row-selected-bg: #ffffff; --row-selected-edge: #e5e7eb; --workspace-canvas: #f6f7f8; --nav-selected: #ffffff; }
 [data-theme="dark"] .auth-mark img, [data-theme="dark"] .onboarding-pulsing-logo img, [data-theme="dark"] .welcome-overlay img[alt="Crewflow"] { filter: none; }
 @media(max-width:850px){.auth-form-side{padding:40px 24px}.auth-form-card>.auth-mark{margin-bottom:53px}}
 

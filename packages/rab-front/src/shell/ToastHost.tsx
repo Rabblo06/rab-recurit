@@ -200,6 +200,18 @@ function ToastCard({ item, onDismiss, interacting }: { item: ToastItem; onDismis
       autopilot: { expand: reduced ? 0 : 120, collapse: 2147483647 },
     });
   }, [item, reduced]);
-  useEffect(() => () => sileo.dismiss(String(item.id)), [item.id]);
+  // Dismiss from Sileo only when the card is really gone. Sileo removes a dismissed id from its store after its exit
+  // animation, by id, so a dismiss immediately followed by a re-show of the same id (React StrictMode's dev re-run of
+  // effects) would delete the re-shown toast ~0.6 s later. The dismiss is therefore deferred one microtask and skipped
+  // when the effect has been set up again in the meantime.
+  const live = useRef(false);
+  useEffect(() => {
+    live.current = true;
+    const id = String(item.id);
+    return () => {
+      live.current = false;
+      void Promise.resolve().then(() => { if (!live.current) sileo.dismiss(id); });
+    };
+  }, [item.id]);
   return null;
 }

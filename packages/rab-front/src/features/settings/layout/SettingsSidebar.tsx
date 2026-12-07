@@ -71,8 +71,9 @@ export default function SettingsSidebar({
           <p className="sidebar-section-label">Workspace</p>
           <nav className="sidebar-nav">
             {workspaceNav.filter((item) => !isPlatformAdminOnly || item.label === 'Members').map(({ to, label, Icon }) => (
-              // `end` on General: /settings/my-workspace must not also light up on /settings/my-workspace/domains.
-              <SettingsLink key={to} to={isPlatformAdminOnly ? `${to}?tab=add` : to} label={label} Icon={Icon} end={to === '/settings/my-workspace'} />
+              // No `end`: the Subdomain page (/settings/my-workspace/domains) is reached from General and has no row of its
+              // own, so General stays selected there (its breadcrumb is "Workspace / General / Subdomain").
+              <SettingsLink key={to} to={isPlatformAdminOnly ? `${to}?tab=add` : to} label={label} Icon={Icon} />
             ))}
             {showAi && !isPlatformAdminOnly && <SettingsLink to="/settings/ai" label="AI" Icon={IconSparkles} />}
           </nav>

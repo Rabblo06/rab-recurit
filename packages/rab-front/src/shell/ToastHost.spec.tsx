@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import ToastHost from './ToastHost';
 import { defaultToastDuration, toast, TOAST_DURATION_MS, TOAST_MAX_VISIBLE } from '../shared/lib/toast';
 
@@ -306,6 +307,18 @@ describe('next-step actions, persistence and reading time (feedback pass 2026-10
     await waitFor(() => expect(screen.queryByText('Profile updated.')).toBeNull());
     expect(screen.getByRole('alert')).toBeInTheDocument();
     advance(errorMs);
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('StrictMode (dev effect re-run): the toast stays for its display time, not just the exit animation', async () => {
+    // Regression: the card dismissed its Sileo id on effect cleanup and re-showed it on the re-run; Sileo then removed
+    // the re-shown toast by id when the dismissed one's exit finished (~0.6 s), so in dev every toast vanished early.
+    render(<StrictMode><ToastHost /></StrictMode>);
+    act(() => void toast.error(NOT_READY));
+    await act(async () => { await Promise.resolve(); });
+    advance(1500);
+    expect(screen.getByRole('alert')).toHaveTextContent(NOT_READY);
+    advance(TOAST_DURATION_MS.error);
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 

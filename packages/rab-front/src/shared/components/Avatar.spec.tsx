@@ -21,16 +21,24 @@ test('waits for decode before revealing and releases private object URLs', async
   unmount();
   expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:photo');
 });
-test('failed downloads retain initials', async () => {
+// New UI: with no usable photo the avatar shows the person's generated Blobatar (decorative, aria-hidden) where it
+// used to show initials; the label stays the accessible name wherever the avatar is used.
+const expectGeneratedFallback = async (container: HTMLElement) => {
+  await waitFor(() => expect(container.querySelector('.avatar-image-placeholder img')).not.toBeNull());
+  expect(container.querySelector('.avatar-image-placeholder')).toHaveAttribute('aria-hidden', 'true');
+  expect(screen.queryByAltText('Sam Smith')).toBeNull();
+  expect(container.querySelector('.progressive-avatar')).toHaveAttribute('aria-busy', 'false');
+};
+test('failed downloads fall back to the generated avatar', async () => {
   (api.get as jest.Mock).mockRejectedValue(new Error('unavailable'));
-  render(<Avatar imageKey="missing" label="Sam Smith"/>);
-  expect(await screen.findByText('SS')).toBeInTheDocument();
+  const { container } = render(<Avatar imageKey="missing" label="Sam Smith"/>);
+  await expectGeneratedFallback(container);
 });
 test('decode failures show fallback rather than an invisible image', async () => {
   (HTMLImageElement.prototype.decode as jest.Mock).mockRejectedValue(new Error('invalid'));
-  render(<Avatar previewUrl="blob:first" label="Sam Smith"/>);
+  const { container } = render(<Avatar previewUrl="blob:first" label="Sam Smith"/>);
   fireEvent.load(screen.getByAltText('Sam Smith'));
-  expect(await screen.findByText('SS')).toBeInTheDocument();
+  await expectGeneratedFallback(container);
 });
 test('changing photos drops the old image and ignores its pending decode', async () => {
   let decode!: () => void;
