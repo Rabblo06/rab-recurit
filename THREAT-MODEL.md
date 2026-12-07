@@ -10732,7 +10732,8 @@ This entry covers only what release 0.7.0 adds to switch it on.
   custom keys are `custom_` + `slugify(name, '_', 'role')` (`modules/identity/services/role.service.ts:193`,
   `engine/utils/slug.util.ts`, which maps every run outside `[a-z0-9]` to `_`), and system keys are fixed. No database
   CHECK forbids a comma in `core.role.key`; a key written by another path (SQL by hand, a future service) containing
-  `,staff` would make this predicate match. The coordinator is proposing that CHECK to the owner as a separate migration. The policy still admits a profile only when the caller's own confirmed assignment on that live shift is
+  `,staff` would make this predicate match. **Closed in the database (owner-requested, 2026-12-07):** RoleKeyNoComma1786721598000
+  adds `role_key_no_comma CHECK (strpos(key, ',') = 0)` on `core.role`, ordered before this migration (see the entry below). The policy still admits a profile only when the caller's own confirmed assignment on that live shift is
   the bound capability, so the widening is "multi-role staff see what single-role staff already see", nothing more.
 - **Fail closed in the migration and the runner.** The core ALTER replaces only a known expression (the 1786718100000 one
   or its own, by semantic-golden USING hash) and re-checks PERMISSIVE / FOR SELECT / TO PUBLIC / no WITH CHECK before and
@@ -10751,6 +10752,28 @@ This entry covers only what release 0.7.0 adds to switch it on.
   `it.failing` full-team case for a `manager` + `staff` user is now a normal `it`. `structure-level-24.spec.ts`: the
   statement is the frozen predicate with only the role test changed, the level-24 template is level 23 + that statement,
   and the goldens pin the new policy hash.
+
+## core.role.key can never contain a comma (RoleKeyNoComma1786721598000; owner-requested hardening before #243; NEW SQL)
+
+- **Asset:** the multi-role RLS test `'staff' = ANY (string_to_array(rab.role, ','))` (#243) and any later policy that splits
+  the comma-joined `rab.role`.
+- **Threat:** a role whose key contains a comma (`custom_x,staff`), written by any path other than RoleService (SQL by hand,
+  a future service, an import), splits into a `staff` element and admits every holder of that role through the widened
+  policy: same-shift teammates' profiles become readable to a non-staff member.
+- **Control (database, every writer):** `role_key_no_comma CHECK (pg_catalog.strpos(key, ',') = 0)` on `core.role`. The
+  application already only writes `custom_` + `[a-z0-9_]` slugs and fixed system keys; `role_identity_immutable` freezes a
+  key after insert, so the CHECK is exercised on INSERT. Timestamp 1786721598000 runs before StaffShiftTeamMultiRole1786721600000,
+  so the policy never widens on a database without the CHECK.
+- **Preflight (fail closed):** the constraint is added NOT VALID and then VALIDATEd. Validation reads every row whatever RLS
+  says; a COUNT would not (core.role has FORCE RLS and the migrator is NOBYPASSRLS, so with no tenant bound it reads 0 and
+  would pass a violating database). A 23514 from VALIDATE can only come from an existing row: the migration then refuses
+  with a named message and rolls back. A same-named constraint with another definition also refuses. down() refuses while
+  the widened policy migration is applied.
+- **Tests:** `role-key-no-comma.integration.spec.ts`: constraint present, validated, exact definition; comma keys refused
+  (23514) for the superuser and for the runtime login inside its own tenant (`custom_x,staff`); clean keys insert; up()
+  refuses a database holding a comma key, adds the constraint on a clean one and is a no-op on a re-run; down() refused
+  while 1786721600000 is applied.
+- **Residual:** none for commas. Other separators are not a risk for `string_to_array(..., ',')`.
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
