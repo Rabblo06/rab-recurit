@@ -464,17 +464,25 @@ function userOf(url: string): string {
       expect(JSON.parse(readFileSync(dryReport, 'utf8'))).toMatchObject({ mode: 'dry-run', workspacesSelected: 1 });
       expect(await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED)).toHaveLength(0);
 
-      const reportFile = join(scratch, 'hws-report.json');
-      await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
-      const report = JSON.parse(readFileSync(reportFile, 'utf8'));
-      expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
-      const rows = await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED);
-      expect(rows).toHaveLength(1);
-      expect(rows[0]!.entity_id).toBe(ws.id);
-      expect(rows[0]!.actor_user_id).toBeNull();
-      expectOwnerLoginAudit(rows[0]!.metadata, 'hws:backfill', 'apply');
-      expect(rows[0]!.metadata.databaseVerified.elevatedLogin).toBeUndefined(); // no narrowed session for this command
-      expect(rows[0]!.metadata.hwsCutover).toBe(true);
+      // An approved cutover step copies only a workspace whose cutover is in progress (hwsCutoverCopyRefusal): mark this one
+      // 'started' through the disposable cluster's superuser (fixtures only; RLS and the core fence do not apply to it), and
+      // remove the row afterwards so no other suite sees a cutover in progress.
+      await adminClient.query("INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')", [ws.id, ws.org]);
+      try {
+        const reportFile = join(scratch, 'hws-report.json');
+        await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
+        const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+        expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
+        const rows = await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.entity_id).toBe(ws.id);
+        expect(rows[0]!.actor_user_id).toBeNull();
+        expectOwnerLoginAudit(rows[0]!.metadata, 'hws:backfill', 'apply');
+        expect(rows[0]!.metadata.databaseVerified.elevatedLogin).toBeUndefined(); // no narrowed session for this command
+        expect(rows[0]!.metadata.hwsCutover).toBe(true);
+      } finally {
+        await adminClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id]);
+      }
     });
 
     it('user-session:backfill --verify runs as crewflow_owner; --apply narrows, inserts, and writes one audit row per organisation', async () => {
