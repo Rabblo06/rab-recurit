@@ -235,6 +235,14 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   '1786721560000-MetadataVersionState': [
     "+ policy|workspace_metadata_state|workspace_metadata_state_tenant|*|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
   ],
+  // Members directory (DRAFT, owner SQL review pending; THREAT-MODEL "Members directory and platform-admin member
+  // directory"): one SELECT policy on core.workspace_membership for rab_secure_owner only, bound organisation + workspace, so
+  // the core.workspace_member_directory() definer can read the bound workspace's memberships (before: only the caller's own
+  // row through *_self_select). Added only; no runtime login gains a table privilege. The two definer functions (owner
+  // rab_secure_owner, EXECUTE crewflow_app only) are pinned by the golden posture snapshot.
+  '1786723400000-AdminMemberDirectory': [
+    '+ policy|workspace_membership|workspace_directory_definer_select|r|permissive=true|roles=rab_secure_owner|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=',
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
