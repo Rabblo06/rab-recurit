@@ -10,15 +10,5 @@
     "  \"target\": \"packages/rab-server/src/<path>.ts\", \"approved\": \"owner YYYY-MM-DD\", \"reason\": \"PR #NNN: imports <target>, because ...\" }",
     "`target` is the resolved import target exactly as --list prints it; with it, the growth must be edges to that target."
   ],
-  "approved": [
-    {
-      "rule": "worker-deep-import",
-      "file": "packages/rab-worker/src/queues/rab-reports/report-export.job.ts",
-      "from": 0,
-      "to": 1,
-      "target": "packages/rab-server/src/modules/reports/services/report-builders.ts",
-      "approved": "owner 2026-12-07",
-      "reason": "PR #340: the worker builds report CSVs with the server's report builders (shared scoping, field policy and CSV hardening); single edge; cannot move to engine because it imports modules"
-    }
-  ]
+  "approved": []
 }
