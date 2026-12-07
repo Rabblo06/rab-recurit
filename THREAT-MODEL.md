@@ -11247,3 +11247,37 @@ workspace-table shape (structure level 27) is the reviewed alternative.
 - **Residual:** offers are not persisted, so after the app is killed while offline the clock screen has no shift to
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
+
+## 2026-12-07 — #356: the owner-login cutover copy resolves a 'started' workspace through its own path (no SQL)
+
+- **Asset:** fail-closed routing during the HWS cutover (block → 'started' → copy → verify → 'verified'): no request or Worker
+  job may be served from a workspace schema whose copy has started but not verified.
+- **Problem:** `hws:backfill --apply --hws-cutover` was restricted to a 'started' cutover, but its target resolution went
+  through SchemaResolverService.resolve(), which refuses 'started' (cutoverStateRefused), so the copy could never run.
+- **Control:** a dedicated `SchemaResolverService.resolveForCutoverCopy()`, reached only through HwsBackfillService's
+  'cutover-copy' route, which apply() selects only when the owner-login command passes `--hws-cutover` (after its own state
+  check). Same validated registry read and checks as resolve(); the cutover rule is inverted to admit ONLY state 'started'
+  with no block marker or the cutover's own `HwsCutover` marker (another step's marker, 'verified', no row → refused). The
+  workspace metadata cache is never read or written on this path, so a 'started' resolution can never leak into serving
+  routing. resolve(), TenantContextService routing, dryRun() and verify() are unchanged and still refuse 'started'.
+- **Threat considered:** a caller selecting the copy route for serving traffic. The route is built inside HwsBackfillService
+  (never taken from a caller object), and only the ops command (owner login, one-off, audited) passes the option.
+- **Threat considered (review A-1):** a time-of-check/time-of-use race with the cutover itself: the copy resolves 'started',
+  HwsCutover commits 'verified' (lifting the block, serving resumes), and the copy then writes into a live schema. Control:
+  on the cutover-copy route only, every physical read and write transaction takes HwsCutover's own per-workspace lock,
+  `pg_advisory_xact_lock(hashtext('workspace_<32 hex>'))` (the lock enter()/setState take), BEFORE resolving the target,
+  and holds it to commit. A concurrent setState('verified') then either commits first (the copy re-resolves, sees
+  'verified', refuses, nothing written) or waits for the copy transaction. The serving route takes no lock.
+  Review A-2: the statement and the key derivation have ONE definition, `engine/core-modules/tenant/workspace-schema-name.ts`
+  (`HWS_CUTOVER_WORKSPACE_LOCK_SQL`, `workspaceSchemaName`; import-free, added to the command runner's approved pure modules),
+  imported by HwsCutover's enter(), the backfill and the resolver, so the two lock keys cannot drift apart.
+- **Tests:** `schema-resolver.service.spec.ts` (serving refuses 'started' with and without the cutover marker; the copy path
+  admits exactly those two and refuses no row / verified / unknown / another step's marker; every other resolve() check kept;
+  no cache call), `hws-backfill.service.spec.ts` (apply() without the option, dryRun() and verify() use resolve() only and
+  never lock; the copy route uses resolveForCutoverCopy only, each physical resolution preceded by the lock),
+  `hws-backfill.integration.spec.ts` (a session holding the lock with an uncommitted 'verified' blocks the copy, seen as an
+  ungranted advisory lock on exactly that workspace's key (review A-3); after its commit the copy refuses with nothing written), `ops-owner-login.integration.spec.ts` (the 'started' apply completes, the row
+  lands and is audited; a 'verified' workspace is REFUSED with nothing copied and no audit row), `hws-cutover.spec.ts` (hws-cutover.ts
+  and the backfill build no lock statement or schema name of their own).
+- **Residual:** `--verify` still resolves like serving traffic, so it cannot check a workspace while its cutover is 'started'
+  (the SQL cutover verifies its own copy before marking it verified).
