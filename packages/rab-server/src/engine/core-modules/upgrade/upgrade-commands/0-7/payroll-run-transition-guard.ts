@@ -104,13 +104,13 @@ export function workspacePayrollRunTransitionGuardSql(schema: string): string {
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
- * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). PLACEHOLDERS until CI measures them (fail closed), as the
- * level-26 values of this chain still are.
+ * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). Measured by the fingerprints ci job (owner-login
+ * (16|17|18, fingerprints), run 47925237427 on 6821d9d7f, "v20 -> structure level 27").
  */
 export const PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '0000000000000000000000000000000000000000000000000000000000000046',
-  17: '0000000000000000000000000000000000000000000000000000000000000047',
-  18: '0000000000000000000000000000000000000000000000000000000000000048',
+  16: '423f9cee7e0c1230b52f9e810513db51999ad4d7608b747ed731bfaa89f8a921',
+  17: '5c9cbe431fc9fd02e1736841332916c1edd9d2bfcb4b6bd9e40bb3cdf6a87b9f',
+  18: '3ff8b44d4624d141d3f9193ea171936294f12177b6f8d89b0b90a767bbbbaca9',
 });
 
 export const PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000';
