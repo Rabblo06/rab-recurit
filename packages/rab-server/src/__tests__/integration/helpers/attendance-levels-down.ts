@@ -1,17 +1,20 @@
 import { Client } from 'pg';
 
+import { WorkspacePayrollRunTransitionGuard1786723510000 } from '../../../database/typeorm/core/migrations/1786723510000-WorkspacePayrollRunTransitionGuard';
 import { WorkspaceAttendanceCorrectionInsertOnly1786722130000 } from '../../../database/typeorm/core/migrations/1786722130000-WorkspaceAttendanceCorrectionInsertOnly';
 import { WorkspaceAttendanceStaffScope1786722120000 } from '../../../database/typeorm/core/migrations/1786722120000-WorkspaceAttendanceStaffScope';
 import { correctionAttendanceFkSql } from '../../../database/typeorm/workspace-schema/attendance-correction-evidence-restrict-sql';
 import { attendanceCorrectionInsertOnlyDownSql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
 import { attendanceCorrectionTenantOnlySql, attendanceTenantOnlySql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
+import { payrollRunTransitionGuardDownSql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
 
 /**
  * Test-only (inside a transaction the caller rolls back): takes the attendance workspace structure levels ABOVE `level` down,
  * newest first, the way an owner-run rollback would: every workspace schema back to the previous form, then the migration's own
  * down(). A spec of an older level uses it before calling its own migration's down(), which needs its own body installed.
- * Levels: 26 = WorkspaceAttendanceCorrectionInsertOnly1786722130000, 25 = WorkspaceAttendanceStaffScope1786722120000. The core
- * copies (#305 / #306) are not touched: they are not structure levels.
+ * Levels: 27 = WorkspacePayrollRunTransitionGuard1786723510000 (not an attendance level, but above them: every lower level's
+ * down() needs its own provision body back first), 26 = WorkspaceAttendanceCorrectionInsertOnly1786722130000,
+ * 25 = WorkspaceAttendanceStaffScope1786722120000. The core copies (#305 / #306) are not touched: they are not structure levels.
  */
 export async function takeAttendanceLevelsDownTo(admin: Client, level: number): Promise<void> {
   const runner = { isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows } as never;
@@ -23,6 +26,10 @@ export async function takeAttendanceLevelsDownTo(admin: Client, level: number): 
         [table],
       )
     ).rows.map((r) => String(r.nspname));
+  if (level < 27 && (await applied('WorkspacePayrollRunTransitionGuard1786723510000'))) {
+    for (const s of await schemas('payroll_run')) await admin.query(payrollRunTransitionGuardDownSql(s));
+    await new WorkspacePayrollRunTransitionGuard1786723510000().down(runner);
+  }
   if (level < 26 && (await applied('WorkspaceAttendanceCorrectionInsertOnly1786722130000'))) {
     for (const s of await schemas('attendance_correction')) {
       await admin.query(attendanceCorrectionInsertOnlyDownSql(s));

@@ -1,11 +1,13 @@
+import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
+
 /**
  * payroll_run state machine in the database (architecture §1.1 / §5.7: five layers; planned for 0.7.0 by the #337 review:
  * "the payroll_run transition guard moves to the 0.7.0 follow-up"). NEW SQL, pasted in the SQL review with its head SHA.
  *
  * THE statements, in one place, for every copy of `payroll_run`:
  *   - `core.payroll_run` (HWS off: production today): migration PayrollRunTransitionGuard1786723500000;
- *   - every `workspace_<hex>.payroll_run` (HWS on): a later 0.7.0 workspace structure level importing this file. No command
- *     object lives here yet (nothing registered), exactly like attendance-correction-insert-only.ts before #310.
+ *   - every `workspace_<hex>.payroll_run` (HWS on): the 0.7.0 workspace command at the end of this file (structure level 27,
+ *     review C-1), folded into core.provision_workspace by WorkspacePayrollRunTransitionGuard1786723510000.
  *
  * The gap: the service moves a run prepared → finalised only (PayrollRunService.finalise, now via
  * assertTransition(PAYROLL_RUN_TRANSITIONS)), but the database accepted any status the CHECK allows. A payroll manager session
@@ -82,3 +84,45 @@ export function payrollRunTransitionGuardDownSql(schema: string): string {
   // sql-injection-reviewed: the schema is validated above; the trigger name is a constant of this file.
   return `DROP TRIGGER IF EXISTS ${PAYROLL_RUN_GUARD_TRIGGER} ON "${s}".payroll_run`;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Release 0.7.0, workspace structure level 27 (review C-1, release gate: the core guard alone leaves every HWS-on copy of
+// payroll_run unguarded). NEW SQL, owner SQL review FIRST. The core copy got the function and its trigger
+// (PayrollRunTransitionGuard1786723500000). This command applies to every existing READY workspace schema exactly the trigger
+// statement the core copy got (payrollRunTransitionGuardSql, created only when missing), calling the SAME core function (it
+// names no schema). Nothing is dropped (no mayDrop), no grant changes, no table / index / policy / key / CHECK changes, so
+// core.verify_workspace_schema_v1 is unchanged. WorkspacePayrollRunTransitionGuard1786723510000 folds the same statement into
+// core.provision_workspace so new workspaces are built at level 27.
+
+export const PAYROLL_RUN_TRANSITION_GUARD_TIMESTAMP = 1786723510000;
+
+/** The level-27 statements for one workspace schema (a validated `workspace_<32 hex>` name; 'core' is refused here). */
+export function workspacePayrollRunTransitionGuardSql(schema: string): string {
+  if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('Invalid workspace schema');
+  return payrollRunTransitionGuardSql(schema);
+}
+
+/**
+ * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
+ * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). PLACEHOLDERS until CI measures them (fail closed), as the
+ * level-26 values of this chain still are.
+ */
+export const PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
+  16: '0000000000000000000000000000000000000000000000000000000000000046',
+  17: '0000000000000000000000000000000000000000000000000000000000000047',
+  18: '0000000000000000000000000000000000000000000000000000000000000048',
+});
+
+export const PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000';
+
+export const PAYROLL_RUN_TRANSITION_GUARD: WorkspaceUpgradeCommand = Object.freeze({
+  kind: 'workspace',
+  name: 'PayrollRunTransitionGuard',
+  timestamp: PAYROLL_RUN_TRANSITION_GUARD_TIMESTAMP,
+  sql: workspacePayrollRunTransitionGuardSql,
+  structure: Object.freeze({
+    level: 27,
+    fingerprints: PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2,
+    provisionFunctionLiteral: PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL,
+  }),
+});

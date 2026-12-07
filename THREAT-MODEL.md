@@ -11003,11 +11003,44 @@ This entry covers only what release 0.7.0 adds to switch it on.
   trigger on core.payroll_run (INVOKER, owner crewflow, no PUBLIC / crewflow_app EXECUTE): any other status change, and any
   change of a finalised run's finalised_at / finalised_by, is refused with 23514 for every writer, the superuser included
   (an owner-run repair must DISABLE the trigger explicitly). INSERT stays with RLS (payroll_run_insert requires `prepared`).
-- **Not yet covered:** the workspace-schema copies (HWS on). The function names no schema and is ready for them; the
-  trigger on each workspace copy needs a 0.7.0 workspace structure level (after level 27). HWS is not active anywhere.
+- **Not yet covered (here):** the workspace-schema copies (HWS on). The function names no schema and is ready for them;
+  the trigger on each workspace copy is structure level 28 (next entry). HWS is not active anywhere.
 - **Assumption flagged (payroll):** "a finalised run's stamp never changes" is read from the run's documented meaning
   (finalised = locked, terminal) rather than an explicit owner decision; updated_at may still be touched.
 - **Tests:** `payroll-run-transition-guard.integration.spec.ts` (runtime login as the payroll manager: prepared → finalised
   works; finalised → prepared refused; restamp refused; the superuser is refused too; updated_at touch allowed; no tenant
   context updates nothing; down/up idempotent), `payroll-run-transition-guard-sql.spec.ts` (statics, end-state check,
   goldens), `payroll-transitions.spec.ts` (exhaustive table, finalised terminal).
+
+## 2026-12-07 — payroll_run guard on every workspace copy (structure level 28) and the HWS cutover gate (review C-1; NEW SQL)
+
+- **Asset:** the same payroll run lock as the previous entry, for the copies HWS-on serving reads and writes
+  (`workspace_<hex>.payroll_run`).
+- **Threat:** after the HWS cutover, payroll is served from each workspace schema. With the guard only on core.payroll_run,
+  a payroll manager session (RLS, column grant and parity guard of the workspace copy admit it) could reopen a finalised run
+  or restamp it there: the service's assertTransition would be the only layer.
+- **Control:** workspace command `0.7.0_PayrollRunTransitionGuard_1786723510000` (structure level 28, after level 27) puts
+  the same BEFORE UPDATE row trigger, calling the same core function, on every existing READY workspace's payroll_run
+  (created only when missing; nothing dropped, no grant / policy / table change); WorkspacePayrollRunTransitionGuard
+  1786723510000 re-creates core.provision_workspace over level 28 so new workspaces are built with it (it refuses unless the
+  core guard is exactly PayrollRunTransitionGuard1786723500000's state and the provision body is the level-27 predecessor;
+  down() refuses while any workspace carries the trigger). The code structure level becomes 28, so a READY workspace left
+  below it after a start is BLOCKED by the workspace runner (review P1): no HWS-on payroll_run copy is served unguarded once
+  this code's locked start has run. The HWS cutover (instance step) now refuses with PAYROLL_RUN_GUARD_MISSING, before writing
+  anything (no sentinel, no block), unless core.payroll_run's guard is installed and enabled AND core.provision_workspace
+  creates it in new workspaces.
+- **Not done as asked (flagged):** "HwsCutover refuses while any READY workspace is below level 28" would never clear: a
+  release's workspace commands run only AFTER its instance steps complete, and with HWS off the cutover refuses (and stops
+  the start) whenever anything is pending, so levels 23-28 are applied only after a successful cutover. The gate above
+  (core guard + provision body) plus the runner's P1 block is the satisfiable form; the window it leaves is the one every
+  0.7.0 level shares: between the cutover lifting a workspace's block and the workspace pass of the same start, a replica
+  serving concurrently would route a level-22 workspace (routing floor 20).
+- **Fingerprints:** the level-28 v2 values are placeholders until CI measures them (`[l28-fp]`), as levels 26 and 27 of
+  this chain still are; until then provisioning at level 28 fails closed (fingerprint mismatch).
+- **Tests:** `ws-payroll-run-transition-guard.integration.spec.ts` (fingerprint measurement; runner 27 → 28, idempotent,
+  verify clean, counts unchanged; both provisioners; against a provisioned workspace payroll_run: the payroll manager as the
+  runtime login cannot reopen or restamp a finalised run (23514), the superuser cannot reopen it (23514), prepared →
+  finalised works, a historical finalised INSERT works, updated_at touch works, no tenant context reads and updates nothing;
+  the migration's core-state, predecessor and down() guards, down/up), `structure-level-28.spec.ts` (statics),
+  `hws-cutover.spec.ts` + `hws-c3-cutover.integration.spec.ts` (the cutover gate: a disabled core guard refuses before any
+  write), `provisioning-drafts.integration.spec.ts` (the installed body is the level-28 body byte for byte), goldens.

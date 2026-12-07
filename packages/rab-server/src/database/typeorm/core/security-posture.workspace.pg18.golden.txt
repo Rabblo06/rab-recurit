@@ -396,6 +396,7 @@ ws|trigger|payroll_run_line|_payroll_run_line_grant_parity_update|enabled=O|core
 ws|trigger|payroll_run|_payroll_run_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|payroll_run|payroll_run_transition_guard|enabled=O|core.payroll_run_transition_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()

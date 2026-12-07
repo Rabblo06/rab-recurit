@@ -409,6 +409,20 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     expect(await verifiedRows(w1)).toBe(0);
   });
 
+  it('review C-1 (release gate): HWS on but the core.payroll_run guard disabled → refused (PAYROLL_RUN_GUARD_MISSING) before anything is written', async () => {
+    // Committed for the duration of this case only (the disposable test database; re-enabled in finally).
+    await admin.query('ALTER TABLE core.payroll_run DISABLE TRIGGER payroll_run_transition_guard');
+    try {
+      await expect(cutover(app, [w1.id], host())).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    } finally {
+      await admin.query('ALTER TABLE core.payroll_run ENABLE TRIGGER payroll_run_transition_guard');
+    }
+    expect(await activeNow()).toBe(false); // no sentinel (cutover() also removes it; the refusal comes before the INSERT)
+    expect(await migrationError(w1)).toBeNull(); // nothing blocked
+    expect(await wsTotal(w1)).toBe(0);
+    expect(await verifiedRows(w1)).toBe(0);
+  });
+
   it('no backup → refused (NO_BACKUP): the workspace is BLOCKED (503 "being upgraded"), nothing is copied', async () => {
     expect(await resolveAs(w1)).toBe(w1.schema);
     await expect(cutover(app, [w1.id], host({ backup: false }))).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'NO_BACKUP' });

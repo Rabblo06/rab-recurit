@@ -87,8 +87,14 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     }
   });
 
-  it('no workspace command is registered yet; the goldens pin the function body and the core trigger', () => {
-    for (const commands of Object.values(WORKSPACE_UPGRADE_COMMANDS)) for (const c of commands) expect(c.name).not.toMatch(/payroll_?run/i);
+  it('exactly one workspace command carries it (structure level 27, review C-1); the goldens pin the function body and the core trigger', () => {
+    const named = Object.entries(WORKSPACE_UPGRADE_COMMANDS).flatMap(([version, commands]) =>
+      commands.filter((c) => /payroll_?run/i.test(c.name)).map((c) => ({ version, c })),
+    );
+    expect(named.map(({ version, c }) => [version, c.name, c.timestamp, c.structure?.level])).toEqual([
+      ['0-7', 'PayrollRunTransitionGuard', 1786723510000, 27],
+    ]);
+    expect(named[0].c.sql?.(W)).toBe(payrollRunTransitionGuardSql(W));
     const body = md5(`${PAYROLL_RUN_GUARD_BODY}|`);
     // def= (posture #253): md5(tgtype | columns | WHEN | deferrable | initdeferred | args | transition tables); a BEFORE UPDATE
     // row trigger with no columns, WHEN or args: the same shape as payroll_record_guard, so the same hash.

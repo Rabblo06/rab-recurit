@@ -8,6 +8,7 @@ import {
   PAYROLL_RUN_GUARD_FUNCTION_STATE_SQL,
   payrollRunGuardProblems,
 } from '../../database/typeorm/workspace-schema/payroll-run-transition-guard-sql';
+import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -153,6 +154,9 @@ describeIfDb('payroll_run transitions are enforced by the database (integration,
     const triggers = async () => (await admin.query(CORE_PAYROLL_RUN_GUARD_STATE_SQL)).rows;
     await admin.query('BEGIN');
     try {
+      // Structure level 27 (WorkspacePayrollRunTransitionGuard1786723510000) builds workspace triggers on this function and a
+      // provision body that creates them: taken down first, as an owner-run rollback would (core down() otherwise refuses, 2BP01).
+      await takeAttendanceLevelsDownTo(admin, 26);
       await migration.down(runnerOf(admin));
       expect(await triggers()).toEqual([]);
       expect((await admin.query(PAYROLL_RUN_GUARD_FUNCTION_STATE_SQL)).rows).toEqual([]);

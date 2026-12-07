@@ -14,6 +14,13 @@
  * One run, on the locked migration session (each statement group in its own short transaction, role crewflow, tenant bound
  * to exactly one workspace, search_path pg_catalog). Per-workspace state lives in core.hws_cutover_state (started →
  * verified; crewflow-owned, no runtime DML — security review L-2), never in audit_log (written as a human-readable record):
+ *   0a. (review C-1, release gate) HWS on, but core.payroll_run's transition guard (PayrollRunTransitionGuard1786723500000)
+ *      is not installed and enabled, or core.provision_workspace does not build it into new workspaces (structure level 27,
+ *      WorkspacePayrollRunTransitionGuard1786723510000) → refuse (PAYROLL_RUN_GUARD_MISSING) before anything is written (no
+ *      sentinel, no block). Existing workspaces get the guard from the level-27 workspace command, which runs AFTER this
+ *      instance step; a READY workspace left below level 27 after the start is blocked by the workspace runner (review P1), so
+ *      no HWS-on payroll_run copy is served without the guard. (A per-workspace "below level 27" refusal HERE would never
+ *      clear: the levels are applied only after this step completes.)
  *   0. HWS runtime OFF and any workspace not yet verified → refuse (HWS_RUNTIME_OFF), nothing written: the core copies stay
  *      served; the first start with HWS on does the cutover. HWS OFF and nothing pending → DEFERRED (release 0.7.0): nothing
  *      written and the step NOT recorded, so it runs again at every start until one with HWS on. HWS ON → first of all the one-way "cutover active" sentinel
@@ -61,6 +68,27 @@ export const HWS_CUTOVER_DEFAULT_BATCH = 5000;
  */
 export const HWS_CUTOVER_TIME_BUDGET_MS = 5 * 60 * 1000;
 const SCHEMA_RE = /^workspace_[0-9a-f]{32}$/;
+
+/**
+ * Review C-1 (release gate): is the payroll_run state machine in place for HWS-on serving? Catalog only, any role.
+ * core_guard: core.payroll_run carries the enabled trigger calling core.payroll_run_transition_guard();
+ * provision_guard: core.provision_workspace's body creates that trigger in every new workspace (level 27 and later).
+ */
+export const HWS_CUTOVER_PAYROLL_GUARD_SQL = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+                  JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'core' AND c.relname = 'payroll_run' AND t.tgname = 'payroll_run_transition_guard' AND NOT t.tgisinternal
+                   AND t.tgenabled = 'O' AND t.tgfoid = pg_catalog.to_regprocedure('core.payroll_run_transition_guard()')) AS core_guard,
+       coalesce((SELECT pg_catalog.strpos(p.prosrc, 'CREATE TRIGGER payroll_run_transition_guard BEFORE UPDATE ON') > 0
+                   FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')), false) AS provision_guard`;
+
+/** Pure: what HWS_CUTOVER_PAYROLL_GUARD_SQL's row says is missing (empty = the gate passes). An unreadable row fails closed. */
+export function payrollGuardGateProblems(row: { core_guard?: boolean | null; provision_guard?: boolean | null } | undefined): string[] {
+  const problems: string[] = [];
+  if (row?.core_guard !== true) problems.push('core.payroll_run has no enabled payroll_run_transition_guard trigger (PayrollRunTransitionGuard1786723500000)');
+  if (row?.provision_guard !== true) problems.push('core.provision_workspace does not create the payroll_run guard in new workspaces (structure level 27)');
+  return problems;
+}
 
 export function hwsCutoverBlockMarker(errorClass: string): string {
   const cls = errorClass.replace(/[^A-Za-z0-9_]/g, '').slice(0, 60) || 'UNKNOWN';
@@ -423,6 +451,12 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
       'HWS_RUNTIME_OFF',
       `hws cutover refused: HWS runtime routing is OFF in this deployment (HWS_RUNTIME_ENABLED) and ${pending.length} workspace(s) are not cut over. A copy made now would be a snapshot that later writes to core make stale. Start this release with HWS on. Nothing was written.`,
     );
+  }
+  // 0a. Review C-1 (release gate): HWS-on payroll copies only with the payroll_run guard in place. Nothing written yet.
+  const [guard] = (await q(HWS_CUTOVER_PAYROLL_GUARD_SQL)) as Array<{ core_guard: boolean; provision_guard: boolean }>;
+  const guardProblems = payrollGuardGateProblems(guard);
+  if (guardProblems.length) {
+    throw new HwsCutoverRefused('PAYROLL_RUN_GUARD_MISSING', `hws cutover refused: ${guardProblems.join('; ')}. Nothing was written.`);
   }
   // HWS on: the cutover is active from now on (one-way). Role crewflow: the sentinel's only INSERT policy.
   await q('BEGIN');

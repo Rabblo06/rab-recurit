@@ -63,9 +63,10 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
       ['ShiftTeamSelectMultiRole', 1786721600000, 24, false, false],
       ['AttendanceStaffScope', 1786722120000, 25, false, false],
       ['AttendanceCorrectionInsertOnly', 1786722130000, 26, true, false],
+      ['PayrollRunTransitionGuard', 1786723510000, 27, false, false],
     ]);
     expect(lastInstanceStepOfVersion('0.7.0')).toBe('0.7.0_HwsCutover_1786721540100');
-    expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_AttendanceCorrectionInsertOnly_1786722130000');
+    expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
   it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
@@ -180,7 +181,7 @@ describe('Part D (review M3): the code structure level drives the gates', () => 
 
   it('20 with no structural command; 21, 22 with probes; a gap is refused', () => {
     expect(codeWorkspaceStructureLevel({})).toBe(20);
-    expect(codeWorkspaceStructureLevel()).toBe(26);
+    expect(codeWorkspaceStructureLevel()).toBe(27);
     const reg = { '0-7': [probe(21, { provisionFunctionLiteral: 'db:provision_workspace@Probe1799999999991' })], '0-8': [probe(22)] };
     expect(codeWorkspaceStructureLevel(reg)).toBe(22);
     expect(structuralCommandsThrough(21, reg).map((s) => s.structure.level)).toEqual([21]);
@@ -301,7 +302,11 @@ describe('Part D (review N4): a structural command cannot land unreviewed', () =
   // below the code level is BLOCKED by the runner (review P1). The pair is pinned explicitly, never derived.
   // 26 since AttendanceCorrectionInsertOnly (S11, DRAFT: a narrower grant, triggers and a RESTRICT key; below 26 a correction
   // stays updatable / cascade-deletable by the runtime in that workspace, as before; this code writes none of that).
-  const REVIEWED_STRUCTURE_LEVEL = 26;
+  // 27 since PayrollRunTransitionGuard (review C-1: one BEFORE UPDATE row trigger on payroll_run; below 27 the workspace copy
+  // accepts any status change the CHECK allows, the service's assertTransition is then the only layer; this code reads
+  // nothing it creates). The floor stays 20; once the HWS cutover is active the resolver refuses a workspace below 27
+  // ('upgrading', review C-1a). AttendanceBreaksReceipts is 0.8.0 content (lead decision (e)).
+  const REVIEWED_STRUCTURE_LEVEL = 27;
   const REVIEWED_ROUTING_FLOOR = 20;
   it('the code structure level and the routing floor equal their reviewed values', () => {
     expect(codeWorkspaceStructureLevel()).toBe(REVIEWED_STRUCTURE_LEVEL);
