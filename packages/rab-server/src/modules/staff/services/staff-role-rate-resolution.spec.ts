@@ -38,20 +38,32 @@ function fakeManager(opts: {
   const findOne = jest.fn(async (entity: unknown) => {
     if (entity === ShiftStaffRole)
       return opts.personRoleId
-        ? { shiftId: 'shift-1', staffProfileId: 'staff-1', jobRoleId: opts.personRoleId }
+        ? {
+            shiftId: 'shift-1',
+            staffProfileId: 'staff-1',
+            jobRoleId: opts.personRoleId,
+          }
         : null;
     if (entity === JobRole)
       return { id: opts.personRoleId, defaultRatePence: opts.roleDefault ?? 0 };
     return null;
   });
-  const venueWhere: Array<{ sql: string; params?: Record<string, unknown> }> = [];
+  const venueWhere: Array<{ sql: string; params?: Record<string, unknown> }> =
+    [];
   const createQueryBuilder = jest.fn((entity: unknown) => {
     expect(entity).toBe(VenueRoleRate);
     const qb = {
-      where: (sql: string, p?: Record<string, unknown>) => (venueWhere.push({ sql, params: p }), qb),
-      andWhere: (sql: string, p?: Record<string, unknown>) => (venueWhere.push({ sql, params: p }), qb),
+      where: (sql: string, p?: Record<string, unknown>) => (
+        venueWhere.push({ sql, params: p }),
+        qb
+      ),
+      andWhere: (sql: string, p?: Record<string, unknown>) => (
+        venueWhere.push({ sql, params: p }),
+        qb
+      ),
       orderBy: () => qb,
-      getOne: async () => (opts.venueRate == null ? null : { payRatePence: opts.venueRate }),
+      getOne: async () =>
+        opts.venueRate == null ? null : { payRatePence: opts.venueRate },
     };
     return qb;
   });
@@ -178,14 +190,27 @@ describe('resolveSeatPayRate', () => {
       });
       // Only the organisation-local date was queried: no resolved-rate marker, no core.staff_role_rate read.
       const sqls = fake.query.mock.calls.map(([sql]) => sql as string);
-      expect(sqls.some((sql) => sql.includes('core.staff_role_rate'))).toBe(false);
-      expect(sqls.some((sql) => sql.includes('core.shift_resolved_rate'))).toBe(false);
-      expect(fake.venueWhere.find((w) => w.sql.includes('job_role_id'))?.params).toEqual({ jobRoleId: 'role-2' });
+      expect(sqls.some((sql) => sql.includes('core.staff_role_rate'))).toBe(
+        false,
+      );
+      expect(sqls.some((sql) => sql.includes('core.shift_resolved_rate'))).toBe(
+        false,
+      );
+      expect(
+        fake.venueWhere.find((w) => w.sql.includes('job_role_id'))?.params,
+      ).toEqual({ jobRoleId: 'role-2' });
     });
 
     it('falls back to the role default when no venue rate is in force', async () => {
       await expect(
-        resolveSeatPayRate(fakeManager({ personRoleId: 'role-2', venueRate: null, roleDefault: 1650 }).manager, params),
+        resolveSeatPayRate(
+          fakeManager({
+            personRoleId: 'role-2',
+            venueRate: null,
+            roleDefault: 1650,
+          }).manager,
+          params,
+        ),
       ).resolves.toMatchObject({ payRatePence: 1650, source: 'request_role' });
     });
 
@@ -195,22 +220,41 @@ describe('resolveSeatPayRate', () => {
         { venueRate: null, roleDefault: 0 },
       ]) {
         await expect(
-          resolveSeatPayRate(fakeManager({ personRoleId: 'role-2', ...opts }).manager, params),
-        ).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+          resolveSeatPayRate(
+            fakeManager({ personRoleId: 'role-2', ...opts }).manager,
+            params,
+          ),
+        ).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }),
+        });
       }
     });
 
-    it('decision 40: the venue rate window is judged on the seat start\'s ORGANISATION-LOCAL date, both ends inclusive', async () => {
+    it("decision 40: the venue rate window is judged on the seat start's ORGANISATION-LOCAL date, both ends inclusive", async () => {
       // 23:30 UTC on 5 Dec is already 6 Dec in the organisation's zone: the window is compared with '2026-12-06'.
-      const fake = fakeManager({ personRoleId: 'role-2', venueRate: 1900, day: '2026-12-06' });
-      await resolveSeatPayRate(fake.manager, { ...params, startsAt: new Date('2026-12-05T23:30:00.000Z') });
+      const fake = fakeManager({
+        personRoleId: 'role-2',
+        venueRate: 1900,
+        day: '2026-12-06',
+      });
+      await resolveSeatPayRate(fake.manager, {
+        ...params,
+        startsAt: new Date('2026-12-05T23:30:00.000Z'),
+      });
       const [dateSql, dateBound] = fake.query.mock.calls[0]!;
       expect(dateSql).toContain('AT TIME ZONE o.timezone');
       expect(dateBound).toEqual(['2026-12-05T23:30:00.000Z']);
       expect(fake.venueWhere).toEqual(
         expect.arrayContaining([
-          { sql: 'r.effective_from <= CAST(:day AS date)', params: { day: '2026-12-06' } },
-          { sql: '(r.effective_to IS NULL OR r.effective_to >= CAST(:day AS date))', params: { day: '2026-12-06' } },
+          {
+            sql: 'r.effective_from <= CAST(:day AS date)',
+            params: { day: '2026-12-06' },
+          },
+          {
+            sql: '(r.effective_to IS NULL OR r.effective_to >= CAST(:day AS date))',
+            params: { day: '2026-12-06' },
+          },
         ]),
       );
     });
@@ -218,12 +262,17 @@ describe('resolveSeatPayRate', () => {
     it('fails closed without a visible organisation time zone (never a guessed day)', async () => {
       const fake = fakeManager({ personRoleId: 'role-2', venueRate: 1900 });
       fake.query.mockImplementation(async () => []);
-      await expect(resolveSeatPayRate(fake.manager, params)).rejects.toThrow('refusing to guess');
+      await expect(resolveSeatPayRate(fake.manager, params)).rejects.toThrow(
+        'refusing to guess',
+      );
     });
 
-    it('a per-person row naming the shift\'s own role is the shift path (no request-role pricing)', async () => {
+    it("a per-person row naming the shift's own role is the shift path (no request-role pricing)", async () => {
       await expect(
-        resolveSeatPayRate(fakeManager({ personRoleId: 'role-1' }).manager, params),
+        resolveSeatPayRate(
+          fakeManager({ personRoleId: 'role-1' }).manager,
+          params,
+        ),
       ).resolves.toEqual({ payRatePence: 1400, source: 'shift' });
     });
   });
