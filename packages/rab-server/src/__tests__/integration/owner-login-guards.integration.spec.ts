@@ -7,6 +7,9 @@ import { GRANT_PARITY_ORDER_SQL, GRANT_PARITY_TARGETS } from '../../database/typ
 import { PREAUTH_FORCE_TABLES } from '../../database/typeorm/core/preauth-force-sql';
 import { integrationTestDatabase } from '../../database/typeorm/core/integration-test-database-gate';
 
+/** Core parity triggers created by migrations after OwnerLoginGrantParityGuards1786721420000 (each by its own migration). */
+const LATER_PARITY_TRIGGERS = ['_report_export_grant_parity_delete', '_report_export_grant_parity_update'] as const;
+
 /**
  * Owner-login guards on REAL PostgreSQL (disposable PG16 / PG18 built with the owner-login bootstrap), as crewflow_owner:
  *   - the in-place guard rules hold on the healthy database and refuse planted backdoors (G-12 / G-04);
@@ -199,12 +202,14 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
 
     it('every reviewed parity trigger exists and is enabled (core; workspace copies are counted by module 20)', async () => {
       // Core only: every workspace schema adds its own module-20 copies (16 each), so a database-wide count depends on how
-      // many workspaces exist (67 core + 16 per workspace).
+      // many workspaces exist (67 core + 16 per workspace). Tables created after OwnerLoginGrantParityGuards1786721420000 carry
+      // their own parity triggers from their own migration (GRANT_PARITY_TARGETS stays frozen for that historical migration):
+      // ReportExport1786723200000 adds _report_export_grant_parity_update and _report_export_grant_parity_delete.
       const rows = await q(owner)(
         `SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
           WHERE c.relnamespace = 'core'::regnamespace AND t.tgname LIKE '\\_%\\_grant\\_parity\\_%' AND t.tgenabled = 'O'`,
       );
-      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0));
+      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + LATER_PARITY_TRIGGERS.length);
     });
 
     it('PAY-1b: an operation crewflow_app lacked entirely is refused per statement, even when RLS leaves no row', async () => {
