@@ -13,6 +13,7 @@ import 'package:rab_staff/core/auth/biometric_authenticator.dart';
 import 'package:rab_staff/core/storage/secure_storage_bootstrap.dart';
 import 'package:rab_staff/core/theme/shift_colour_store.dart';
 import 'package:rab_staff/core/theme/shift_visual_style.dart';
+import 'package:rab_staff/features/offers/schedule_offer_detail_screen.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/fake_crewflow_api.dart';
@@ -64,6 +65,20 @@ void main() {
     );
   }
 
+  /// Pumps frames until [finder] no longer matches, or fails after [timeout].
+  Future<void> pumpUntilGone(
+    WidgetTester tester,
+    Finder finder, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final end = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(end)) {
+      await tester.pump(const Duration(milliseconds: 100));
+      if (finder.evaluate().isEmpty) return;
+    }
+    fail('Timed out after $timeout waiting for $finder to go away.');
+  }
+
   testWidgets('a staff member signs in, sees today\'s shift and opens its details', (tester) async {
     expect(
       ApiClient().baseUrl,
@@ -82,11 +97,11 @@ void main() {
     final auth = AuthProvider(biometricAuthenticator: _NoBiometrics());
     await tester.pumpWidget(ChangeNotifierProvider.value(value: auth, child: const RabApp()));
 
-    // Welcome → Sign in.
-    await pumpUntilFound(tester, find.text('Get Started'));
-    await tester.tap(find.text('Get Started'));
+    // Cold start for a signed-out user: the CF opening (PremiumSplash) hands straight to the sign-in sheet. There is no
+    // Welcome / Get Started step since the owner's December flow (AuthFlowShell has no welcome step).
     await pumpUntilFound(tester, find.byType(TextField));
-    // Let the Welcome → Login transition finish before typing.
+    expect(find.text('Get Started'), findsNothing);
+    // Let the sign-in sheet's entrance finish before typing.
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
@@ -105,6 +120,9 @@ void main() {
     expect(find.text(FakeCrewflowApi.roleName), findsWidgets);
     expect(api.requests, containsAll(<String>['POST /rest/v1/auth/login', 'GET /rest/v1/auth/me', 'GET /rest/v1/offers/mine']));
 
+    // The login -> home curtain (RabApp, 2.4 s) builds the home screen underneath it but absorbs taps until it lifts.
+    await pumpUntilGone(tester, find.byKey(const ValueKey('login-home-curtain')));
+
     // Shift detail.
     // The "Today's Shift" panel (the first card on the home screen) opens the shift.
     final todaysShift = find.text(FakeCrewflowApi.venueName).first;
@@ -112,10 +130,18 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(todaysShift);
     await pumpUntilFound(tester, find.text('Job Details'));
-    expect(find.text(FakeCrewflowApi.roleName), findsWidgets);
-    expect(find.text(FakeCrewflowApi.venueAddress), findsOneWidget);
-    await tester.scrollUntilVisible(find.text(FakeCrewflowApi.shiftNotes), 200, scrollable: find.byType(Scrollable).last);
-    expect(find.text(FakeCrewflowApi.shiftNotes), findsOneWidget);
+    // The detail opens over the home card (a see-through shared-element route), so the home screen's copies of the
+    // same venue text stay on stage underneath: look only inside the detail screen.
+    Finder inDetail(Finder matching) =>
+        find.descendant(of: find.byType(ScheduleOfferDetailScreen), matching: matching);
+    expect(inDetail(find.text(FakeCrewflowApi.roleName)), findsWidgets);
+    expect(inDetail(find.text(FakeCrewflowApi.venueAddress)), findsOneWidget);
+    await tester.scrollUntilVisible(
+      inDetail(find.text(FakeCrewflowApi.shiftNotes)),
+      200,
+      scrollable: inDetail(find.byType(Scrollable)).first,
+    );
+    expect(inDetail(find.text(FakeCrewflowApi.shiftNotes)), findsOneWidget);
 
     // Every request carried the session the app signed in with (the fake answers 401 otherwise) and none hit a route
     // the fake does not serve.
