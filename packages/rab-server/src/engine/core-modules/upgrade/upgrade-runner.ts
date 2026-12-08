@@ -191,6 +191,11 @@ export class UpgradeRun {
   private lastDeferral: { name: string; reason: string } | null = null;
   /** Fresh-install replay rule (fresh-install-replay.ts): the earlier releases this fresh install replays (null: none). */
   private freshReplay: string[] | null = null;
+  /**
+   * FR-8: true only when beforeApply proved THIS start a fresh install left by a migrations-only step (deploy-prepare): the
+   * exact branch below that turns `fresh` on for a CURRENT chain. Read by migrationsOnlyFreshInstall (the D6 auto-bind).
+   */
+  private migrationsOnlyFresh = false;
 
   constructor(private readonly options: UpgradeRunOptions) {
     this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, commandBlockChanged: false, deferred: [], workspaces: null };
@@ -302,11 +307,13 @@ export class UpgradeRun {
     // no workspace schema): nothing was ever recorded or written, so nothing can be skipped or run twice. A populated database
     // or one with any logbook row keeps the ordinary decision (65 outside local / test).
     let fresh = input.fresh;
+    this.migrationsOnlyFresh = false;
     if (!fresh && input.chainCurrent === true && ledgerExists && !facts.instance) {
       const all = await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsSteps: [], lineVersions: [] }));
       const problems = all.instance + all.workspace === 0 ? freshEvidenceProblems(await this.freshEvidence(session, 'before'), 'after') : ['the logbook has rows'];
       if (!problems.length) {
         fresh = true;
+        this.migrationsOnlyFresh = true;
         log(`upgrade ${codeVersion}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`);
       }
     }
@@ -500,6 +507,24 @@ export class UpgradeRun {
         failed?.attempt ?? null,
       );
     }
+  }
+
+  /**
+   * D6 after deploy-prepare (the gap #353 flagged): whether this start is the FR-8 fresh install, so the migrate-on-start
+   * child may auto-bind the deployment identity marker exactly as on a normal fresh install. No new or looser condition: true
+   * ONLY when beforeApply took the FR-8 branch (state CURRENT, core.upgrade_migration present with no row of any kind, the
+   * fresh-install proof with every proof table present) AND the start's decision is 'fresh', AND that same proof still holds
+   * now, after the migrations (the replay rule's AFTER half, on the locked session). False otherwise, including when
+   * beforeApply never ran or threw. An unreadable evidence row throws (FreshInstallReplayPostCheckError, 68: fail closed).
+   */
+  async migrationsOnlyFreshInstall(session: UpgradeSession): Promise<boolean> {
+    if (!this.migrationsOnlyFresh || this.decision?.kind !== 'fresh') return false;
+    const problems = freshEvidenceProblems(await this.freshEvidence(session, 'after'), 'after');
+    if (problems.length) {
+      this.options.log(`upgrade ${this.options.codeVersion}: the migrations-only fresh-install proof no longer holds (${problems.join('; ')})`);
+      return false;
+    }
+    return true;
   }
 
   /**
