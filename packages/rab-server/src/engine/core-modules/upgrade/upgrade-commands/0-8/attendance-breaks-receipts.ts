@@ -588,12 +588,13 @@ export function workspaceAttendanceBreaksReceiptsSql(schema: string): string {
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-28 workspace per PostgreSQL major. Measured, never derived:
- * the owner-login fingerprints CI job on 4a0cfd287 (`v20 -> structure level 28 MISMATCH (measured …)`, pg16 / pg17 / pg18).
+ * the owner-login fingerprints CI job on 2e6830364 (`v20 -> structure level 28 MISMATCH (measured …)`, pg16 / pg17 / pg18;
+ * jobs 147411705825 / 147411705551 / 147411705664), after the index-hygiene indexes of 2b6348fd3.
  */
 export const ATTENDANCE_BREAKS_RECEIPTS_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: 'a107efeeca999f84e9a4ef920a4c9c2a9495782aedab7bc5a85c207028639a7f',
-  17: '61b8cff7f528cd20f0eb6507dd8e193a1a7f11f4ac398c4b1a2ee44c2c44bcd9',
-  18: 'd39a631a8a27de7e6777fa8976789bdee9f471f3b5754875ae127f01179ea3ed',
+  16: 'f9c054bbe6098069aaa945ed948efe94c52a67ff7159e40492ef385943ebf4b3',
+  17: '58dd53c455e8f077d64b61f0fdee3d2b95bdca14f4dd26d1c0c52c4485297744',
+  18: '4870ca56681b21cb1991c2a7298462ea0ff3e7a1a1c84a7522a175a8d38b92ba',
 });
 
 export const ATTENDANCE_BREAKS_RECEIPTS_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786723530000';
