@@ -11455,7 +11455,7 @@ SQL review.
   minutes flow into `payroll_record` at finalisation. Root cause: the "server timestamps only" rule lived in the service
   alone. Location: `core.attendance` (AttendanceSchema1786667000000 and later), `AttendanceService.clockIn` /
   `performClockOut`.
-- **Change.** Migration AttendanceStaffPunchGuard1786722160000: `core.attendance_staff_punch_guard()` (plpgsql, SECURITY
+- **Change.** Migration AttendanceStaffPunchGuard1786723220000: `core.attendance_staff_punch_guard()` (plpgsql, SECURITY
   INVOKER, search_path pinned, owner crewflow, no PUBLIC EXECUTE) and one ROW BEFORE INSERT OR UPDATE OR DELETE trigger on
   `core.attendance`. Owner roles (crewflow, rab_secure_owner), superusers, definers and foreign-key actions (they run as the
   table owner) pass. Everyone else is sorted by a positive test, never by "not the subject":
@@ -11522,9 +11522,11 @@ SQL review.
   must write a staff member's offline punches through a reviewed SECURITY DEFINER that applies the D2-D5 bounds
   (`boundOfflinePunchTime`), never by widening the ±120 s window in this guard. (2) #353 (staff breaks, now 0.8.0) moves a
   staff member's own row `clocked_in` <-> `on_break`; it must ship, in the same release, a guard-extension migration later
-  than 1786722160000 that admits exactly those transitions at server time, or its break start / end is refused by design.
+  than 1786723220000 that admits exactly those transitions at server time, or its break start / end is refused by design.
   (3) Release ordering: decision 100's release manifest is generated from main when the 0.7.0 chain merges, so this PR may
-  merge before that chain.
+  merge before that chain. The migration was renumbered from 1786722160000 to 1786723220000 (above main's latest and #340's
+  1786723200000 / 1786723210000) so it never lands BEHIND migrations a shared database may already have applied: the
+  owner-login release floor (attributeLedger) refuses a ledger that is not contiguous past the newest manifest.
 - **Not here.** Row scope in the RLS policy itself is #305's job (it narrows `attendance_tenant` to staff-own-or-manager);
   this guard now also refuses a colleague's write on its own. The workspace-schema copies (HWS on; production runs HWS
   off) need a structure level of their own after the levels the open 0.7.0 PRs hold (#177 / #243 / #300 / #310 / #353); the

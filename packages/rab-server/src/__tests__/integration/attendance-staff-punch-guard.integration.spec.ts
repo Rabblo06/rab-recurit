@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { Client } from 'pg';
 
-import { AttendanceStaffPunchGuard1786722160000 } from '../../database/typeorm/core/migrations/1786722160000-AttendanceStaffPunchGuard';
+import { AttendanceStaffPunchGuard1786723220000 } from '../../database/typeorm/core/migrations/1786723220000-AttendanceStaffPunchGuard';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import {
   CORE_STAFF_PUNCH_GUARD_FUNCTION_SQL,
@@ -12,7 +12,7 @@ import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * Finding ATT-GUARD (review of #353, with the #368 review follow-ups; DRAFT SQL, throwaway databases only):
- * AttendanceStaffPunchGuard1786722160000. As the RUNTIME login (crewflow_owner) with a tenant context bound — what a request's
+ * AttendanceStaffPunchGuard1786723220000. As the RUNTIME login (crewflow_owner) with a tenant context bound — what a request's
  * database session is:
  *  - the staff member the row is about can no longer rewrite their own clock or pay columns, insert a finished, early,
  *    back-dated or "verified" attendance, or delete their record: exactly their live clock-in (inside the booking's clock-in
@@ -551,7 +551,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
   });
 
   it('down() drops the trigger and the function, up() restores them (rolled back); a re-run of up() is a no-op', async () => {
-    const migration = new AttendanceStaffPunchGuard1786722160000();
+    const migration = new AttendanceStaffPunchGuard1786723220000();
     const state = async () => ({
       fns: (await admin.query(CORE_STAFF_PUNCH_GUARD_FUNCTION_SQL)).rows,
       triggers: (await admin.query(CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL)).rows,

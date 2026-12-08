@@ -30,8 +30,8 @@ import {
  * function) and the secure-owner invariants. No table, column, policy, grant or data change. Idempotent (a re-run creates
  * nothing). down(): drops the trigger and the function (the state before).
  */
-export class AttendanceStaffPunchGuard1786722160000 implements MigrationInterface {
-  name = 'AttendanceStaffPunchGuard1786722160000';
+export class AttendanceStaffPunchGuard1786723220000 implements MigrationInterface {
+  name = 'AttendanceStaffPunchGuard1786723220000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.preflight(queryRunner);

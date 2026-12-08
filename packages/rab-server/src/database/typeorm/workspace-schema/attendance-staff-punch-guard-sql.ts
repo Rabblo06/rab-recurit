@@ -9,7 +9,7 @@ import {
 } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
 
 /**
- * DRAFT — NEW SQL, owner SQL review FIRST (finding ATT-GUARD). Catalog checks of migration AttendanceStaffPunchGuard1786722160000
+ * DRAFT — NEW SQL, owner SQL review FIRST (finding ATT-GUARD). Catalog checks of migration AttendanceStaffPunchGuard1786723220000
  * (core.attendance). The statements themselves are upgrade-commands/0-7/attendance-staff-punch-guard.ts (one definition for
  * core and, later, every workspace schema).
  */

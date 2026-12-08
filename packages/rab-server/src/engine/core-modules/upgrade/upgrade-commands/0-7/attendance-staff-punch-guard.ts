@@ -3,7 +3,7 @@
  * follow-ups (2026-12-07). DRAFT — NEW SQL, owner SQL review FIRST; never edited after merge once approved.
  *
  * THE statements, in one place, for every copy of `attendance`:
- *   - `core.attendance` (HWS off: production today): migration AttendanceStaffPunchGuard1786722160000;
+ *   - `core.attendance` (HWS off: production today): migration AttendanceStaffPunchGuard1786723220000;
  *   - every `workspace_<hex>.attendance` (HWS on): a later workspace command (a structure level of its own, after the levels
  *     the open 0.7.0 PRs hold), importing this sibling file. No command object lives here yet (nothing registered). The
  *     function already resolves its lookups through TG_TABLE_SCHEMA, so that command only has to create the trigger.
