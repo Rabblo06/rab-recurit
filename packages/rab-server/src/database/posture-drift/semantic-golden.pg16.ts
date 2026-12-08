@@ -11,7 +11,7 @@ export const SEMANTIC_GOLDEN_PG16: readonly string[] = Object.freeze([
   "acl|upgrade_migration|rab_secure_owner:DELETE:false",
   "acl|upgrade_migration|rab_secure_owner:INSERT:false",
   "acl|upgrade_migration|rab_secure_owner:SELECT:false",
-  "function|admin_list_audit_events(p_actions text[], p_user uuid, p_before_created timestamp with time zone, p_before_id uuid, p_limit integer)|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=aa30a4c00b3816a38d9dc63059a49ea9",
+  "function|admin_list_audit_events(p_actions text[], p_user uuid, p_before_created timestamp with time zone, p_before_id uuid, p_limit integer)|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=dae5fd09e3bccf4a107a2e8cb42358a8",
   "function|admin_list_platform_admins()|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=s|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=e8fc2439f772b38d8eea309135c9f957",
   "function|admin_list_workspace_schemas(p_status text, p_organisation_id uuid, p_before_updated timestamp with time zone, p_before_id uuid, p_limit integer)|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=fcdbb907b7dc9eb535ac109e2b2c7f6e",
   "function|admin_member_directory(p_search text, p_page integer, p_limit integer)|owner=rab_secure_owner|definer=true|lang=plpgsql|vol=s|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=9284ab7022318dabd0bb228b01fcdebf",

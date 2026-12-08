@@ -20,6 +20,7 @@
  *   R276  main as it stands when the 0.7.0 chain merges (lead decision 100, fix (b) of review round 4 step 6). Built from
  *         main 7c50d0dcf's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
  *   R284  release 0.7.0 = R276 + RELEASE_0_7_0_NEW_MIGRATIONS (appended in that order).
+ *   The ids R276 / R284 are historical names, not counts: the sets now hold 281 / 289 migrations (see `count` below).
  *
  * MERGE CONDITION (tracked by the lead): R276 and R284 MUST be regenerated from CURRENT main immediately before the 0.7.0
  * chain merges (their ids, counts, last names and sha256 change with them). release-floor.spec.ts fails until they are:

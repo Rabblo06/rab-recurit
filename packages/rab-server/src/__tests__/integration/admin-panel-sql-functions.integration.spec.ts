@@ -6,11 +6,11 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { ADMIN_READ_FUNCTIONS_1786720100000 } from '../../database/typeorm/core/migrations/1786720100000-AdminPanelReadFunctions';
 import {
-  ADMIN_AUDIT_ACTIONS_1786720100000,
-  ADMIN_AUDIT_VIA_ACTIONS_1786720100000,
-  ADMIN_READ_FUNCTIONS_1786720100000,
-} from '../../database/typeorm/core/migrations/1786720100000-AdminPanelReadFunctions';
+  ADMIN_AUDIT_ACTIONS_1786723600000,
+  ADMIN_AUDIT_VIA_ACTIONS_1786723600000,
+} from '../../database/typeorm/core/migrations/1786723600000-AdminAuditSmtpActions';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -165,7 +165,7 @@ describeIfDb('admin panel SQL functions (integration, crewflow_app)', () => {
     const row = rows.find((r: { id: string }) => r.id === adminRow);
     expect(row).toMatchObject({ action: 'admin.sessions_revoked', reason: 'support ticket', detail: { count: 2 } });
     expect(JSON.stringify(rows)).not.toContain('tok_should_not_leak');
-    for (const r of rows) expect([...ADMIN_AUDIT_ACTIONS_1786720100000, ...ADMIN_AUDIT_VIA_ACTIONS_1786720100000]).toContain(r.action);
+    for (const r of rows) expect([...ADMIN_AUDIT_ACTIONS_1786723600000, ...ADMIN_AUDIT_VIA_ACTIONS_1786723600000]).toContain(r.action);
     await expect(as(admin.userId, admin.organisationId, (m) => m.query(`SELECT * FROM core.admin_list_audit_events(ARRAY['user.created'], NULL, NULL, NULL, 10)`))).rejects.toMatchObject({ code: '22023' });
     const page = await as(admin.userId, admin.organisationId, (m) => m.query('SELECT * FROM core.admin_list_audit_events(NULL, NULL, NULL, NULL, 5000)'));
     expect(page.length).toBeLessThanOrEqual(50);
@@ -180,6 +180,35 @@ describeIfDb('admin panel SQL functions (integration, crewflow_app)', () => {
     const ids = rows.map((r: { id: string }) => r.id);
     expect(ids).toContain(viaAdmin);
     expect(ids).not.toContain(tenant);
+  });
+
+  it('admin_list_audit_events (Decision 105 N2): the two SMTP actions from #373 are listed, with no host, route or changes in the output; other actions are still refused', async () => {
+    const tested = randomUUID();
+    const refused = randomUUID();
+    await owner.query(`INSERT INTO core.audit_log (id, organisation_id, actor_user_id, action, metadata) VALUES ($1, $2, $3, 'platform_config.smtp_tested', $4)`, [
+      tested,
+      otherOrgUser.organisationId,
+      admin.userId,
+      JSON.stringify({ host: 'smtp.n2-host-should-not-leak.example', port: 2525, encryption: 'starttls', testEmail: false }),
+    ]);
+    await owner.query(`INSERT INTO core.audit_log (id, organisation_id, actor_user_id, action, metadata) VALUES ($1, $2, $3, 'platform_config.smtp_stored_password_refused', $4)`, [
+      refused,
+      otherOrgUser.organisationId,
+      admin.userId,
+      JSON.stringify({ route: 'test', changes: ['password_required'], host: 'smtp.n2-host-should-not-leak.example', port: 2525, encryption: 'starttls' }),
+    ]);
+    const filtered = await as(admin.userId, admin.organisationId, (m) =>
+      m.query(`SELECT * FROM core.admin_list_audit_events(ARRAY['platform_config.smtp_tested', 'platform_config.smtp_stored_password_refused'], $1, NULL, NULL, 50)`, [admin.userId]),
+    );
+    expect(filtered.map((r: { id: string }) => r.id)).toEqual(expect.arrayContaining([tested, refused]));
+    const all = await as(admin.userId, admin.organisationId, (m) => m.query('SELECT * FROM core.admin_list_audit_events(NULL, $1, NULL, NULL, 50)', [admin.userId]));
+    expect(all.map((r: { id: string }) => r.id)).toEqual(expect.arrayContaining([tested, refused]));
+    const raw = JSON.stringify([...filtered, ...all]);
+    for (const leak of ['n2-host-should-not-leak', 'password_required', '"route"', '"changes"']) expect(raw).not.toContain(leak);
+    // A filter mixing an allowed SMTP action with a non-admin action is still refused as a whole.
+    await expect(
+      as(admin.userId, admin.organisationId, (m) => m.query(`SELECT * FROM core.admin_list_audit_events(ARRAY['platform_config.smtp_tested', 'user.created'], NULL, NULL, NULL, 10)`)),
+    ).rejects.toMatchObject({ code: '22023' });
   });
 
   it('admin_list_workspace_schemas: unknown status / half a cursor refused; ≤50; caller binding restored', async () => {

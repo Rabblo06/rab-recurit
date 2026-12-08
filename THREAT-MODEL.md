@@ -10716,6 +10716,22 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   and is cleared by the sweep after 24 h, the export staying failed); `report-exports.integration.spec.ts` (a person calling
   the sweep → 42501); adapter parity (the processor passes the hourly sweep switch).
 
+## Attendance list — exact total on page 1 only, "of many" afterwards (owner decision 60, branch perf/attendance-total-first-page, 2026-11-21; no SQL)
+- **Change:** `GET /attendance` (manager list, `AttendanceService.list`) runs its `count(*)` only when `page` is 1 (or
+  absent). Page 2+ answers `total: null`. Every page now carries `hasMore`, answered by fetching one row more than the
+  page size and dropping it. Counting every matching row was 9% of database time at the load-test spike.
+- **Controls unchanged:** the permission check (`attendance.view`, layer 2), the resource scope as the first WHERE
+  condition (owner's own staff / Venue Manager's venues), the field policy (no filtering or sorting on hidden money)
+  and RLS all run before either query; the count and the page use the same WHERE. The extra row is never returned
+  (the page is sliced back to `limit`), so a caller cannot read one row past the page.
+- **Disclosure:** `hasMore` reveals no more than `total` already did on page 1 (whether rows exist past this page,
+  inside the caller's own scope).
+- **Client:** `fetchAllPages` (rab-front, Dashboard) treats a non-number total as unknown and stops on a short page or
+  `hasMore: false`, so a later page's `null` never ends the walk early or loops. No console attendance table exists in
+  rab-front today, so no footer changes here (the shared `RecordFooter` is left to the offers lane).
+- **Tests:** `c1-keyset-paging.integration.spec.ts` (page 1 total, page 2/3 null, hasMore true/false, every row once,
+  filtered page 1 count; the shared offset-walk helper no longer relies on `total` after page 1);
+  `pagination.spec.ts` (null total on later pages walks to the end, stops on `hasMore: false`).
 
 
 ## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
@@ -12154,6 +12170,36 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
   job against a broken relay (accepted; see Worker retry behaviour).
 
+## Decision 105 follow-ups: SMTP audit actions on the Admin Audit tab (N2), PATCH response assertion (N-b); stored-password clear (N-c) NOT done (branch chore/d105-smtp-cleanup, 2026-12-08; NEW SQL AdminAuditSmtpActions1786723600000)
+- **N2 (new SQL).** `core.admin_list_audit_events` (SECURITY DEFINER, owner `rab_secure_owner`, gated by
+  `core.is_active_platform_admin`, 42501 otherwise) gets two names appended to its fixed allowlist:
+  `platform_config.smtp_tested` and `platform_config.smtp_stored_password_refused`. Nothing else in the body changes (the
+  migration freezes both bodies, checks the pre-change body hash, and after the change checks the new hash, the owner,
+  SECURITY DEFINER, the pinned `search_path` and an ACL identical to before; any difference rolls back). The `detail`
+  column still returns only its fixed numeric/boolean/label keys, so the rows' metadata (host, port, encryption, route,
+  changes) is never shown on the tab; the tab shows action, actor, organisation and time. A platform admin already sees
+  `platform_config.smtp_updated`; these two rows are the test and refusal events of the same route, so no new party learns
+  anything. Service list (`ADMIN_TIMELINE_ACTIONS`, which also bounds the `action` filter via `@IsIn`) and the front-end
+  labels follow; `admin-panel.spec.ts` asserts the service list equals the migration's and that 1786720100000's list is
+  only extended. Posture: the semantic-golden body hash of this function changes on PG16/17/18
+  (`aa30a4c00b3816a38d9dc63059a49ea9` → `dae5fd09e3bccf4a107a2e8cb42358a8`); `security-posture.golden.txt` (owners and
+  grants) is unchanged. `audit_log` is only read.
+- **N-b.** `lane-d-step-up-adoption.integration.spec.ts`: after step-up, a PATCH with a password, a keep-the-password PATCH
+  and `GET /admin/config` all answer `hasPassword: true`; the `smtp` object has exactly the seven documented keys; the
+  response text contains neither the plaintext nor the stored RAB2 envelope in hex or base64, nor the RAB2 magic in any
+  encoding, nor a serialised Buffer or any `password`/`passwordEncrypted` key.
+- **N-c: not done; the column is still read and written.** Reader audit of `smtp_password_encrypted` (server and Worker,
+  2026-12-08, main ba1a81af2): the Worker has no reference. In rab-server: `AdminPanelService.getConfig` derives `hasPassword`
+  from `smtp_password_encrypted IS NOT NULL`; `AdminPanelService.updateSmtpConfig` / `loadSmtpConfigForUpdate` load the
+  ciphertext `FOR UPDATE`, use its presence for the stored-target refusal, carry it forward, and write a fresh ciphertext
+  whenever a password is sent; `SecretRotationService` (`smtp_password` target) reads, decrypts, re-encrypts and writes it,
+  and classifies non-null rows. Nothing decrypts it in order to USE it (real sends use `EMAIL_SMTP_*`; the test never reads
+  it). Clearing the column now would only (a) turn `hasPassword` false for every organisation, and (b) last until the next
+  PATCH with a password writes a new ciphertext. The clear is therefore deferred to the owner's choice of the code change
+  that stops storing the password (see the Decision 105 report): drop `password` from `UpdateSmtpConfigDto` (400 under
+  `forbidNonWhitelisted`), remove the stored-target refusal and the `smtp_password` rotation target, remove or redefine
+  `hasPassword`, and only then clear the column (and drop it later).
+
 ## Venue Manager staffing requests — party name, per-person request roles, Venue Manager role creation (branch feat/request-party-roles, lane S2, 2026-12-06; DRAFT: new SQL, owner review first)
 
 Ports the owner's handoff of 2026-12-03 onto main's structure. Two new tenant tables, `core.shift_party` (a request's
@@ -12659,3 +12705,54 @@ SQL review.
     controls (the offer's pending / expiry / deadline compare-and-set in the service; #368's punch guard for the clock-in
     window), so F3 ties the seat and shift moves to them rather than adding an independent bound. The check-in time bound
     is ±120 s of the transaction's now(), which checkIn writes in the same statement; a long transaction does not move it.
+
+## 2026-12-08 — D6 identity auto-bind after a deploy-prepare fresh install (branch fix/d6-autobind-after-deploy-prepare; gap flagged and not fixed in #353; no SQL)
+
+- **Asset:** the deployment identity marker (`core.deployment_identity`, D6): it binds a database to one declared deployment
+  (environment, deployment id, database name, host set), so a process of another deployment (a test or staging process, a
+  clone or restore elsewhere) is refused by the target guard, and a non-production target is refused on a database bound to
+  production. The migrate-on-start child auto-binds it ONLY on a fresh install (owner rule "auto-bind only on an EMPTY or
+  fresh-install database"): on an existing database the first starter could otherwise claim live data under whatever
+  identity it declares.
+- **Problem:** a migrations-only deploy-prepare release step (the DigitalOcean stack's rab-migrate) applies the whole chain to
+  an empty database without the upgrade logbook and never binds. The first API start then classifies CURRENT (not EMPTY /
+  BOOTSTRAP-PARTIAL / proven CHAIN-PARTIAL), so the auto-bind logged "NOT auto-bound" although the install was fresh; the
+  replay rule (#353, FR-8) already treated that start as fresh.
+- **Control:** the auto-bind's fresh-install test is now the classification (unchanged) OR the upgrade runner's own FR-8
+  decision, `UpgradeRun.migrationsOnlyFreshInstall`: true ONLY when beforeApply took the FR-8 branch (state CURRENT,
+  core.upgrade_migration present with no row of any kind, zero pages in core.organisation, core.manager_workspace,
+  core.workspace_schema_registry, core."user" and core.platform_admin with all five present, no workspace_<32 hex> schema),
+  the start's decision is 'fresh', and the same proof still holds at bind time (re-read on the locked session). No new
+  condition. Consulted only when the marker is unbound and the classification says not fresh; every other D6 rule (declared
+  environment required, production bootstrap flag and declared id, the bind's own planBind checks) is unchanged.
+- **Equivalence with a normal fresh install:** the same bind call, inputs and target authority as when the child installs an
+  EMPTY database; the proof is at least as strong on data (five tables, not three, plus an empty logbook). The first-starter
+  race (another deployment's process reaching the empty database first) is the same kind as for a normal fresh install, but
+  its WINDOW is longer (review L1 of #379): it now runs from the end of deploy-prepare until the first API start, because
+  deploy-prepare applies the chain and does not bind (deliberately unchanged in this PR). Mitigation (operational, in
+  OWNER-LOGIN-DEPLOYMENT.md §3.6 (f)): start the API promptly after the release job and point no other deployment's
+  migrating process at the new database in between.
+- **Fail closed:** the flag is reset at every beforeApply and is false when beforeApply never ran or threw; only an explicit
+  `true` binds; an unreadable evidence row at bind time throws FreshInstallReplayPostCheckError (68, never served).
+- **Threat considered:** a populated database or one with any logbook row reaching the bind through this path. The FR-8
+  branch requires zero logbook rows and the physical proof; a restart after the first start (instance rows) is decision
+  'continue' and never consults it.
+- **Tests:** `owner-login.spec.ts` (autoBindFreshInstall: binds on the FR-8 decision, not on false / absent / non-boolean /
+  throwing; not consulted for a classified fresh install or a bound marker; BC-11 undeclared stays unbound),
+  `upgrade-fresh-install-replay.spec.ts` (migrationsOnlyFreshInstall true only on the FR-8 branch, false for an ordinary fresh
+  install, without chainCurrent, populated / workspace row / absent table / instance row, on restart; re-checked at bind time;
+  unreadable row throws), `fresh-install-replay.integration.spec.ts` FR-8 (marker bound to the declared test/<id> after
+  deploy-prepare plus the API start, kept on restart), FR-9 (populated: refused 65, unbound; logbook row: NOT auto-bound;
+  a workspace-only logbook row: refused-prior-upgrade-rows 65, unbound), FR-10 (production target via the in-process seam with
+  a declared production identity: binds; populated: refused 65, unbound) and FR-11 (afterApply fails after the bind: the
+  marker stays bound with exit 70, as on the EMPTY path).
+- **Residual:** the bootstrapRoles evidence of the CHAIN-PARTIAL proof is not part of FR-8 (by the lead ruling on #353);
+  with every identity and tenant table physically empty there is no data an early bind could claim.
+- **Residual (review L2 of #379):** the bind-time re-check and the bind are not atomic against NON-migrating writers of the
+  same fleet: the migration advisory lock excludes other migrating starts, not a Worker or another process that writes a
+  proof table between the re-read and the bind's commit. The same gap exists on the EMPTY path (classification before the
+  chain, bind after it). A row written in that gap is that deployment's own data, so the marker still names the right
+  deployment; it does not let another deployment claim data.
+- **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
+  fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
+  bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.

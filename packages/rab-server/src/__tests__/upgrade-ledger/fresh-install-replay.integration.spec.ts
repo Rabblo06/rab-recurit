@@ -23,14 +23,27 @@
  *   FR-8  lead ruling on #353 (deploy-prepare): on an empty database a migrations-only deploy-prepare run applies every
  *         migration with no logbook row (exit 0); the API's migrate-on-start that follows (HWS on, B1's child start path) is a
  *         fresh install: fresh-replay, 0.7.0's instance steps before 0.8.0's migrations step, exactly 1 activation, exit 0.
+ *         D6 (the gap #353 flagged): that start declares its deployment (test/<id>) and auto-binds the identity marker to it,
+ *         exactly as a normal fresh install does; the marker was unbound after deploy-prepare.
+ *   FR-9  D6 negatives: deploy-prepare's CURRENT chain, then the same declaring start, does NOT auto-bind when (a) a proof
+ *         table was written (a core.organisation row: refused-populated, 65) or (b) the logbook holds a row (an earlier
+ *         undeclared start recorded one; the start serves and logs "NOT auto-bound"), or (c) the logbook holds only a
+ *         WORKSPACE row (refused-prior-upgrade-rows, 65); the marker stays unbound in all three.
+ *   FR-10 review L3 of #379: the same on a PRODUCTION target (in process, the guard seamed to production at a network host,
+ *         a declared production identity): deploy-prepare then the start binds production/<id> (the one-time bootstrap);
+ *         a populated database is refused (65) and stays unbound.
+ *   FR-11 review L3 of #379: afterApply failing AFTER the bind (a replayed instance command fails: exit 70) leaves the marker
+ *         bound, on the FR-8 path exactly as on the EMPTY path.
  *
  * Gated like ledger-upgrade.integration.spec.ts (B1's modules and an owner-login disposable cluster).
  */
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { b1, EXIT, LedgerRow, loginOf, migrationsStep, urls } from './ledger-contract';
+import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
+import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { Cluster, RELEASE_081 } from './ledger-fixtures';
 
 jest.setTimeout(1_800_000);
@@ -49,6 +62,10 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
   const decisionLines = (lines: string[]) => lines.filter((l) => l.includes('upgrade fresh-install decision:'));
   const HWS_ON = { HWS_RUNTIME_ENABLED: 'true' };
   const HWS_OFF = { HWS_RUNTIME_ENABLED: 'false' };
+  /** D6: the deployment identity marker of `db` (null: unbound), read as the cluster superuser. */
+  const marker = async (db: string) =>
+    (await cl.admin<{ environment: string; deployment_id: string }>(db, 'SELECT environment, deployment_id::text AS deployment_id FROM core.deployment_identity'))[0] ?? null;
+  const NOT_AUTO_BOUND = 'deployment identity marker is unbound on an existing database: NOT auto-bound (fresh install only)';
   /** 0.7.0's instance steps (its migrations step, then HwsCutover), as the code registers them. */
   const steps070 = () => B1.stepsOf('0.7.0');
 
@@ -165,19 +182,131 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(await cl.ledgerExists(db)).toBe(true);
     expect(await cl.ledger(db)).toEqual([]);
     expect(await activations(db)).toBe(0);
-    const out = await B1.start(db, { env: HWS_ON });
+    // deploy-prepare never binds: the marker exists and is unbound.
+    expect(await marker(db)).toBeNull();
+    const deploymentId = randomUUID();
+    const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: deploymentId };
+    const out = await B1.start(db, { env: { ...HWS_ON, ...declared } });
     expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
     expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`))).toBe(true);
     expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
-    // A restart (and a second deploy-prepare run, nothing pending) records nothing new.
+    // D6: the first API start after deploy-prepare auto-binds the declared identity, as a normal fresh install does.
+    expect(out.lines.some((l) => l.includes(NOT_AUTO_BOUND))).toBe(false);
+    expect(out.lines.some((l) => l.includes('FR-8 proof holds): auto-binding as on any fresh install'))).toBe(true);
+    expect(await marker(db)).toEqual({ environment: 'test', deployment_id: deploymentId });
+    // A restart (and a second deploy-prepare run, nothing pending) records nothing new; the marker keeps its binding.
     expect((await cl.deployPrepare(db)).exitCode).toBe(0);
-    const again = await B1.start(db, { env: HWS_ON });
+    const again = await B1.start(db, { env: { ...HWS_ON, ...declared } });
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(await marker(db)).toEqual({ environment: 'test', deployment_id: deploymentId });
+  });
+
+  it('FR-9 D6 negatives: after deploy-prepare, a written proof table or any logbook row means the declaring start does NOT auto-bind', async () => {
+    const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: randomUUID() };
+    // (a) populated: one organisation row written after deploy-prepare (as the cluster superuser): the physical proof fails,
+    // so the start is not FR-8's fresh install (0.8.0 then refuses it, refused-populated, 65) and nothing is bound.
+    const populated = cl.dbName('fr9a');
+    await cl.createDatabase(populated);
+    expect((await cl.deployPrepare(populated)).exitCode).toBe(0);
+    await cl.admin(populated, "INSERT INTO core.organisation (name, slug) VALUES ('fr9 probe', 'fr9-probe')");
+    const a = await B1.start(populated, { env: { ...HWS_ON, ...declared } });
+    expect([a.exitCode, a.serve]).toEqual([EXIT.behind, false]);
+    expect(decisionLines(a.lines).some((l) => l.includes('upgrade fresh-install decision: refused-populated'))).toBe(true);
+    expect(a.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
+    expect(await marker(populated)).toBeNull();
+    expect(await cl.ledger(populated)).toEqual([]);
+    // (b) a logbook row: the HWS-off variant of FR-8 leaves 0.7.0's migrations step recorded; deleting nothing else, the
+    // next declaring start is the CURRENT chain WITH a logbook row (decision continue): never the FR-8 path, never bound.
+    const withRow = cl.dbName('fr9b');
+    await cl.createDatabase(withRow);
+    expect((await cl.deployPrepare(withRow)).exitCode).toBe(0);
+    const off = await B1.start(withRow, { env: HWS_OFF });
+    expect(off.exitCode).toBe(EXIT.ok);
+    expect(instance(await cl.ledger(withRow))).toEqual([`${migrationsStep('0.7.0')}:completed:1`]);
+    expect(await marker(withRow)).toBeNull();
+    const b = await B1.start(withRow, { env: { ...HWS_OFF, ...declared } });
+    expect(b.exitCode).toBe(EXIT.ok);
+    expect(b.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(false);
+    expect(b.lines.some((l) => l.includes(NOT_AUTO_BOUND))).toBe(true);
+    expect(await marker(withRow)).toBeNull();
+  });
+
+  it('FR-9c D6: after deploy-prepare, a logbook holding only a WORKSPACE row is refused (65) and the marker stays unbound', async () => {
+    const db = cl.dbName('fr9c');
+    await cl.createDatabase(db);
+    expect((await cl.deployPrepare(db)).exitCode).toBe(0);
+    // Fixture only: one workspace-scoped row, its FK to core.manager_workspace switched off for this one statement, so no proof
+    // table is written (the row alone is what is under test). session_replication_role is the cluster superuser's.
+    const step = lastStepOfVersion('0.6.0', undefined, WORKSPACE_UPGRADE_COMMANDS);
+    expect(step).toMatch(/^0\.6\.0_[A-Za-z0-9]+(_[0-9]{13})?$/);
+    await cl.adminScript(
+      db,
+      `BEGIN; SET LOCAL session_replication_role = replica; ` +
+        `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) ` +
+        `VALUES ('${step}', 'completed', 1, '0.6.0', true, '${randomUUID()}'::uuid, false); COMMIT;`,
+    );
+    expect((await cl.ledger(db)).map((r) => r.workspace_id === null)).toEqual([false]);
+    const out = await B1.start(db, { env: { ...HWS_ON, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: randomUUID() } });
+    expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
+    expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: refused-prior-upgrade-rows'))).toBe(true);
+    expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(false);
+    expect(await marker(db)).toBeNull();
+    expect((await cl.ledger(db)).length).toBe(1);
+  });
+
+  it('FR-10 D6 on a production target: deploy-prepare then the declaring start binds production/<id>; a populated database stays unbound (65)', async () => {
+    // A network host name: a production bind refuses loopback and single-label hosts (planBind F7).
+    const HOST = 'db.fr10.example.net';
+    const id = randomUUID();
+    const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: id };
+    const db = cl.dbName('fr10');
+    await cl.createDatabase(db);
+    expect((await cl.deployPrepare(db)).exitCode).toBe(0);
+    expect(await marker(db)).toBeNull();
+    const out = await cl.startProductionDeclared(db, HOST, { ...HWS_ON, ...declared });
+    expect([out.outcome, out.serve]).toEqual(['ok', true]);
+    expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(true);
+    expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
+    expect(out.lines.some((l) => l.includes('FR-8 proof holds): auto-binding as on any fresh install'))).toBe(true);
+    expect(out.lines.some((l) => l.includes('target=production'))).toBe(true);
+    expect(await marker(db)).toEqual({ environment: 'production', deployment_id: id });
+    const [hosts] = await cl.admin<{ bound_hosts: string[] }>(db, 'SELECT bound_hosts FROM core.deployment_identity');
+    expect(hosts?.bound_hosts).toEqual([HOST]);
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    // Populated after deploy-prepare: refused before anything is applied or recorded; never bound.
+    const populated = cl.dbName('fr10p');
+    await cl.createDatabase(populated);
+    expect((await cl.deployPrepare(populated)).exitCode).toBe(0);
+    await cl.admin(populated, "INSERT INTO core.organisation (name, slug) VALUES ('fr10 probe', 'fr10-probe')");
+    const refused = await cl.startProductionDeclared(populated, HOST, { ...HWS_ON, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: randomUUID() });
+    expect([refused.outcome, refused.serve]).toEqual(['behind', false]);
+    expect(refused.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
+    expect(await marker(populated)).toBeNull();
+    expect(await cl.ledger(populated)).toEqual([]);
+  });
+
+  it('FR-11 D6: afterApply failing after the bind (a replayed command fails, exit 70) leaves the marker bound, on the FR-8 path as on the EMPTY path', async () => {
+    const failCutover = B1.seams.failCommandEnv('HwsCutover');
+    const results: Array<{ path: string; exitCode: number | null; serve: boolean; bound: unknown }> = [];
+    for (const path of ['empty', 'deploy-prepare'] as const) {
+      const db = cl.dbName(path === 'empty' ? 'fr11e' : 'fr11d');
+      await cl.createDatabase(db);
+      if (path === 'deploy-prepare') expect((await cl.deployPrepare(db)).exitCode).toBe(0);
+      const id = randomUUID();
+      const out = await B1.start(db, { env: { ...HWS_ON, ...failCutover, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: id } });
+      expect(instance(await cl.ledger(db)).some((r) => /_HwsCutover_[0-9]{13}:failed:1$/.test(r))).toBe(true);
+      results.push({ path, exitCode: out.exitCode, serve: out.serve, bound: await marker(db) });
+      expect(await marker(db)).toEqual({ environment: 'test', deployment_id: id });
+    }
+    expect(results.map((r) => [r.exitCode, r.serve])).toEqual([
+      [EXIT.commandFailedServing, true],
+      [EXIT.commandFailedServing, true],
+    ]);
   });
 
   it('FR-4 refused-populated: a populated database whose whole logbook was deleted is refused (65), nothing applied or recorded', async () => {
