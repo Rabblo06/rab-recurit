@@ -216,8 +216,10 @@ BEGIN
     IF v_ok IS NOT TRUE THEN
       RAISE EXCEPTION '${P}a staff member may write only their own shift_assignment' USING ERRCODE = '42501';
     END IF;
-    -- ... only status and the check-in columns ...
-    FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
+    -- ... only status and the check-in columns (a STORED generated column reads NULL in NEW in a BEFORE trigger and is
+    --     derived from the columns checked here, so it is skipped) ...
+    FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k)
+             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = TG_RELID AND a.attname = j.k AND a.attgenerated <> '') LOOP
       IF NOT (c = ANY (ARRAY[${list(STAFF_WRITE_GUARD_ASSIGNMENT_COLUMNS)}]))
          AND (pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) -> c) THEN
         RAISE EXCEPTION '${P}column % of a shift_assignment is not writable by its staff member', c USING ERRCODE = '42501';
@@ -251,8 +253,10 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- shift: only status (and updated_at), along the clock-in and completion roll-ups.
-  FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
+  -- shift: only status (and updated_at), along the clock-in and completion roll-ups (generated columns such as
+  -- search_vector skipped, as above).
+  FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k)
+             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = TG_RELID AND a.attname = j.k AND a.attgenerated <> '') LOOP
     IF NOT (c = ANY (ARRAY[${list(STAFF_WRITE_GUARD_SHIFT_COLUMNS)}]))
        AND (pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) -> c) THEN
       RAISE EXCEPTION '${P}column % of a shift is not writable by a staff member', c USING ERRCODE = '42501';

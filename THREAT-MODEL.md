@@ -12582,6 +12582,8 @@ SQL review.
       in_progress → completed only by a caller holding a seat (any status) on that shift and when no seat is still open
       (openSeatSql's rule; review F4: every staff path to completeShiftIfSettled, the lazy offer expiry included, starts
       from the caller's own seat on that shift).
+  Both column checks skip STORED generated columns (`shift.search_vector`): in a BEFORE trigger NEW holds NULL for them, and
+  they are derived from the base columns the check does compare.
   Every message starts with `staff write guard: `. No table, column, policy, grant or data change; every tenant table keeps
   ENABLE + FORCE RLS. `core.verify_workspace_schema_v1` is unchanged (a trigger changes none of its counts). With the HWS
   cutover active the resolver serves a workspace only at the code's structure level (review C-1a), so a level-28 workspace is

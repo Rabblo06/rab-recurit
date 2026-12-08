@@ -96,6 +96,14 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
     // shift: status (and updated_at) only, along the clock-in and completion roll-ups.
     expect(STAFF_WRITE_GUARD_SHIFT_COLUMNS).toEqual(['status', 'updated_at']);
     expect(sql).toContain(`ARRAY['status', 'updated_at']`);
+    // Both column loops skip STORED generated columns (shift.search_vector reads NULL in NEW in a BEFORE trigger; it is
+    // derived from columns the loop does check). Without this every staff roll-up on shift was refused (phase-d CI, 862e4135d).
+    expect(
+      sql.match(
+        /FOR c IN SELECT k FROM pg_catalog\.jsonb_object_keys\(pg_catalog\.to_jsonb\(NEW\)\) AS j\(k\)\n\s+WHERE NOT EXISTS \(SELECT 1 FROM pg_catalog\.pg_attribute a WHERE a\.attrelid = TG_RELID AND a\.attname = j\.k AND a\.attgenerated <> ''\) LOOP/g,
+      ),
+    ).toHaveLength(2);
+    expect(sql.match(/jsonb_object_keys/g)).toHaveLength(2);
     expect(sql).toContain(`IF OLD.status IN ('partially_filled', 'fully_filled', 'confirmed') AND NEW.status = 'in_progress' THEN`);
     expect(sql).toContain(`ELSIF OLD.status = 'in_progress' AND NEW.status = 'completed' THEN`);
     expect(sql).toContain(`sa.status IN (''offered'', ''staff_accepted'', ''confirmed'')`);
