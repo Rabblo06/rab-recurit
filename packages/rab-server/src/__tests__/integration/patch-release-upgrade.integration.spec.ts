@@ -15,7 +15,7 @@ import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-sta
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * Patch releases (e.g. 0.6.1) through the upgrade runner on a real (disposable) database: UpgradeRun's beforeApply / afterApply
@@ -69,6 +69,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
   let admin: Client;
   let app: Client;
   let session: UpgradeSession;
+  let restoreInstanceRows: (() => Promise<void>) | undefined;
   const created: SeededWorkspace[] = [];
   const lines: string[] = [];
   const done: SeededWorkspace[] = [];
@@ -141,6 +142,9 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     await app.query('SELECT pg_advisory_lock($1::bigint)', [LOCK]);
     session = upgradeSessionOf(app);
+    // Every instance row this file deletes (to model an older database) is captured first and put back in afterAll, exactly
+    // (the CI database build's real 0.7.0 rows included: a later spec file must not see its HwsCutover row missing).
+    restoreInstanceRows = await captureInstanceRows(admin, ['0.6.1\\_%', '0.7.0\\_%']);
     await dropNewerInstanceRows();
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
@@ -157,6 +161,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
 
   afterAll(async () => {
     await dropNewerInstanceRows().catch(() => undefined);
+    await restoreInstanceRows?.();
     for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
     await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
     for (const ws of created) {

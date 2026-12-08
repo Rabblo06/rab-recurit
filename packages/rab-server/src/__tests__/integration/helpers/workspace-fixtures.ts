@@ -140,3 +140,24 @@ export async function dropWorkspaceSchema(admin: Client, schema: string): Promis
   if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('refusing to drop a non-workspace schema');
   await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
 }
+
+/**
+ * The instance (workspace_id IS NULL) logbook rows whose name matches one of `patterns` (LIKE), captured whole before a spec
+ * that must delete them (to model an older database) does so. The returned function puts exactly those rows back, ids and
+ * timestamps included; run it after the spec's own rows are gone. Without it a later spec file on the shared in-band
+ * database sees, for example, the real `0.7.0_HwsCutover` instance row of the CI database build missing and re-runs it.
+ */
+export async function captureInstanceRows(admin: Client, patterns: readonly string[]): Promise<() => Promise<void>> {
+  const { rows } = await admin.query(
+    `SELECT pg_catalog.to_jsonb(u) AS r FROM core.upgrade_migration u WHERE u.workspace_id IS NULL AND u.name LIKE ANY ($1::text[]) ORDER BY u.created_at, u.attempt`,
+    [patterns],
+  );
+  const saved = rows.map((x: { r: unknown }) => x.r);
+  return async () => {
+    if (!saved.length) return;
+    await admin.query(
+      `INSERT INTO core.upgrade_migration SELECT * FROM pg_catalog.jsonb_populate_recordset(NULL::core.upgrade_migration, $1::jsonb) ON CONFLICT DO NOTHING`,
+      [JSON.stringify(saved)],
+    );
+  };
+}

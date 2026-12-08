@@ -21,7 +21,7 @@ import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upg
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
 import { withCutoverInactive } from './helpers/hws-fixtures';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * Owner decisions 2026-11-18 (follow-up to #219) on a real, disposable database, through UpgradeRun's beforeApply / afterApply
@@ -84,6 +84,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   const created: SeededWorkspace[] = [];
   const seeded: string[] = [];
   let restoreCutover: (() => Promise<void>) | undefined;
+  let restoreInstanceRows: (() => Promise<void>) | undefined;
   const lines: string[] = [];
   let w: SeededWorkspace;
   let seq = 0;
@@ -205,6 +206,9 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     // on an activated in-band CI database (HWS-on job) the sentinel is lifted for this file and restored in afterAll (marked
     // disposable test database only). The core fence and the per-workspace verified states are untouched.
     restoreCutover = await withCutoverInactive({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
+    // Every instance row this file deletes (to model an older database) is captured first and put back in afterAll, exactly
+    // (the CI database build's real 0.7.0 rows included: a later spec file must not see its HwsCutover row missing).
+    restoreInstanceRows = await captureInstanceRows(admin, ['0.7.0\\_%', '0.7.1\\_%', '0.7.2\\_%']);
     await dropNewerInstanceRows();
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
@@ -222,18 +226,26 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   });
 
   afterAll(async () => {
-    await dropNewerInstanceRows().catch(() => undefined);
-    for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
-    await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
-    for (const ws of created) {
-      await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id = $1', [ws.id]).catch(() => undefined);
-      await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
-      await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL, module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
-      await admin.query('DELETE FROM core.manager_workspace WHERE id = $1', [ws.id]).catch(() => undefined);
+    try {
+      await dropNewerInstanceRows().catch(() => undefined);
+      await restoreInstanceRows?.();
+      for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
+      await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
+      for (const ws of created) {
+        await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id = $1', [ws.id]).catch(() => undefined);
+        await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
+        await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL, module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
+        await admin.query('DELETE FROM core.manager_workspace WHERE id = $1', [ws.id]).catch(() => undefined);
+      }
+    } finally {
+      // The activation sentinel comes back even when a test or a cleanup step above failed (a failure here fails the file).
+      try {
+        await restoreCutover?.();
+      } finally {
+        await app?.end();
+        await admin?.end();
+      }
     }
-    await restoreCutover?.().catch(() => undefined);
-    await app?.end();
-    await admin?.end();
   });
 
   it('precondition: the workspace finished 0.6.0 and is served; no 0.7.x instance row', async () => {
