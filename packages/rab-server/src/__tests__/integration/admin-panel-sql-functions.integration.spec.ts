@@ -103,7 +103,8 @@ describeIfDb('admin panel SQL functions (integration, crewflow_app)', () => {
               has_function_privilege('crewflow_app', p.oid, 'EXECUTE') AS app, has_function_privilege('crewflow', p.oid, 'EXECUTE') AS cf
          FROM pg_proc p WHERE p.pronamespace = 'core'::regnamespace AND p.proname LIKE 'admin\\_%' AND p.proname <> 'admin_workspace_in_org' ORDER BY 1`,
     );
-    expect(rows.map((r) => r.sig).sort()).toEqual([...ADMIN_READ_FUNCTIONS_1786720100000].sort());
+    // Plus core.admin_member_directory (AdminMemberDirectory1786723400000): returns jsonb; its keys are pinned in member-directory.integration.spec.ts.
+    expect(rows.map((r) => r.sig).sort()).toEqual([...ADMIN_READ_FUNCTIONS_1786720100000, 'admin_member_directory(text,integer,integer)'].sort());
     for (const r of rows) {
       expect({ sig: r.sig, owner: r.owner, definer: r.definer, pub: r.pub, app: r.app, cf: r.cf }).toEqual({ sig: r.sig, owner: 'rab_secure_owner', definer: true, pub: false, app: true, cf: false });
       expect(r.config).toContain('search_path=pg_catalog, pg_temp');
@@ -115,7 +116,7 @@ describeIfDb('admin panel SQL functions (integration, crewflow_app)', () => {
       `SELECT p.proname AS sig, array_to_string(p.proargnames[p.pronargs + 1:], ',') AS cols
          FROM pg_proc p WHERE p.pronamespace = 'core'::regnamespace AND p.proname LIKE 'admin\\_%' AND p.proname <> 'admin_workspace_in_org'`,
     );
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(6);
     for (const r of rows) for (const col of r.cols.split(',')) expect({ fn: r.sig, col, bad: FORBIDDEN_COLUMN.test(col) }).toEqual({ fn: r.sig, col, bad: false });
   });
 
