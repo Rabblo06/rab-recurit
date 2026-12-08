@@ -123,10 +123,14 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     await admin.connect();
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     const ref = await make('ref');
-    expect(await frozen(ref)).toBe('READY');
+    // Release 0.8.0 (#353 item 4b, the CI diagnostic on e7499185a: the probe failed FINGERPRINT_MISMATCH after a verified level
+    // 28): level P is measured on a level-L workspace the TypeScript provisioner built with THIS code's real commands, each
+    // structural step verified against its declared fingerprints, i.e. the structure the start gives a 0.6.0-complete
+    // workspace before the probe, plus the probe's column in a rolled-back transaction. (The level P measured by replaying the
+    // commands' SQL by hand on the frozen template, as the superuser, was not the one the runner-built workspaces reached.)
+    expect(await provisionTypeScript(adminUrl, ref, { workspaceRegistry: { '0-6': REAL_06, '0-7': REAL_07 } })).toBe('READY');
     const sql = (s: string) => `ALTER TABLE ${s}.venue ADD COLUMN IF NOT EXISTS d_start_probe text`;
     await admin.query('BEGIN');
-    for (const c of REAL_CMDS) if (c.sql) await admin.query(c.sql(ref.schema));
     await admin.query(sql(ref.schema));
     const levelP = await fingerprint(ref);
     await admin.query('ROLLBACK');

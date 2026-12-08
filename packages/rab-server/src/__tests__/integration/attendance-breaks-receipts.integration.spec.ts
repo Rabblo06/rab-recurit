@@ -73,12 +73,30 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
 
   registerBreakAbuseCases({ app: () => app, admin: () => admin, w: () => w, fx: () => fx });
 
-  it('with the cutover active, the core copies of breaks and receipts are read-only for the runtime login (the fence); the cases above ran on the workspace schema', async () => {
+  it('with the cutover active, the core copies of breaks and receipts are fenced (cutover-state row, enabled fence trigger on both tables) and a runtime core INSERT is denied 42501 by either the fence or the core insert guard; the cases above ran on the workspace schema', async () => {
     if (!activated) {
       expect(S).toBe('core');
       return;
     }
     expect(S).toBe(w.schema);
+    // The fence is in place for this workspace: its cutover state row exists, and both core tables carry the enabled
+    // hws_cutover_core_fence row trigger (BEFORE INSERT OR UPDATE OR DELETE).
+    expect((await admin.query('SELECT count(*)::int AS n FROM core.hws_cutover_state WHERE workspace_id = $1', [w.id])).rows).toEqual([{ n: 1 }]);
+    expect(
+      (
+        await admin.query(
+          `SELECT c.relname AS t, g.tgenabled AS e, p.proname AS f FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid = g.tgfoid
+            WHERE n.nspname = 'core' AND c.relname IN ('attendance_break', 'attendance_sync_receipt') AND g.tgname = 'hws_cutover_core_fence' ORDER BY 1`,
+        )
+      ).rows,
+    ).toEqual([
+      { t: 'attendance_break', e: 'O', f: 'hws_cutover_core_fence' },
+      { t: 'attendance_sync_receipt', e: 'O', f: 'hws_cutover_core_fence' },
+    ]);
+    // A runtime write to the core copy is denied (42501). BEFORE ROW triggers fire in name order, so the core insert guard
+    // (whose core attendance row does not exist: the fixture lives in the workspace schema) may refuse before the fence does;
+    // either refusal is a denial and nothing is written.
     await app.query('BEGIN');
     try {
       await app.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true)`, [w.org, w.id, fx.users.staffA]);
@@ -93,7 +111,7 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
           () => null,
           (e: { code?: string; message?: string }) => ({ code: e.code, message: e.message }),
         );
-      expect(refused).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
+      expect(refused).toEqual({ code: '42501', message: expect.stringMatching(/its core copy is read-only|the attendance is not visible to this writer/) });
     } finally {
       await app.query('ROLLBACK');
     }

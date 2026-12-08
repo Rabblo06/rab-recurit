@@ -19,6 +19,7 @@ import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
 import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-status.service';
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
+import { declaredProvisionLiterals } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
 import { withCutoverInactive } from './helpers/hws-fixtures';
 import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hideInstanceRowsNewerThan, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
@@ -74,6 +75,12 @@ const PATCH_MIGRATION = 'CrossUpgradePatchProbe1799999990001';
 const W06 = workspaceRegistryBefore('0.7.0');
 /** The 0.7 line's workspace registry (no 0-8 entries): every 0.7.x run of this file uses it. */
 const W07 = workspaceRegistryBefore('0.8.0');
+/** The newest provisioner literal a registry declares (its structure level's). */
+const newestProvisionLiteral = (registry: Record<string, readonly WorkspaceUpgradeCommand[]>): string =>
+  Object.entries(declaredProvisionLiterals(registry)).sort((a, b) => b[1] - a[1])[0][0];
+/** The literal this code's migrations installed (level 28) and the 0.7 line's newest (what a 0.7.x database carries). */
+const CODE_PROVISION_LITERAL = newestProvisionLiteral(WORKSPACE_UPGRADE_COMMANDS);
+const W07_PROVISION_LITERAL = newestProvisionLiteral(W07);
 /** Test-only diagnostic helper (see explainOutcome): no connection URL or password-like value is ever printed. */
 const redactDiagnostic = (l: string): string =>
   l
@@ -94,6 +101,8 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   let restoreInstanceRows: (() => Promise<void>) | undefined;
   /** Release 0.8.0: the instance rows executed by a version newer than 0.7.2 (this CI database's 0.8.0 start), hidden for this file. */
   let restoreNewerRows: (() => Promise<void>) | undefined;
+  /** The provisioner's real definition, relabelled to a 0.7 literal for this file (beforeAll) and restored in afterAll. */
+  let originalProvisionDef: string | null = null;
   const lines: string[] = [];
   let w: SeededWorkspace;
   let seq = 0;
@@ -222,6 +231,14 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     // Release 0.8.0 (lead ruling on #353, test restatement): this CI database was built by the 0.8.0 start, whose instance rows
     // (executed by 0.8.0) a 0.7.x run reads as a rollback (nothing run). Hidden for this file, put back exactly in afterAll.
     restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.7.2');
+    // Release 0.8.0 (#353 item 4b, the CI diagnostic on e7499185a): every 0.7.x start here runs its deploy post-checks with the
+    // 0.7 line's registry (W07), which does not know this code's level-28 provisioner literal, so on this database it failed
+    // provision-function-unknown (68). A real 0.7.x database carries a 0.7 provisioner: the throwaway database's function is
+    // relabelled to W07's newest literal for this file (the body is unchanged; nothing here provisions through it), restored in
+    // afterAll, as workspace-command-runner-start relabels it.
+    originalProvisionDef = (await admin.query(`SELECT pg_catalog.pg_get_functiondef('core.provision_workspace(uuid)'::regprocedure) AS d`)).rows[0].d as string;
+    expect(originalProvisionDef).toContain(CODE_PROVISION_LITERAL);
+    await admin.query(originalProvisionDef.split(CODE_PROVISION_LITERAL).join(W07_PROVISION_LITERAL));
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
       await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE name = '0.6.0_TypeOrmMigrations' AND workspace_id IS NULL ORDER BY attempt DESC LIMIT 1`)
@@ -255,8 +272,18 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       try {
         await restoreCutover?.();
       } finally {
-        await app?.end();
-        await admin?.end();
+        try {
+          // The relabelled provisioner (beforeAll) comes back too; a failure here fails the file.
+          if (originalProvisionDef) {
+            await admin.query(originalProvisionDef);
+            const restored = (await admin.query(`SELECT pg_catalog.pg_get_functiondef('core.provision_workspace(uuid)'::regprocedure) AS d`)).rows[0].d as string;
+            expect(restored).toBe(originalProvisionDef);
+            expect(restored).toContain(CODE_PROVISION_LITERAL);
+          }
+        } finally {
+          await app?.end();
+          await admin?.end();
+        }
       }
     }
   });
