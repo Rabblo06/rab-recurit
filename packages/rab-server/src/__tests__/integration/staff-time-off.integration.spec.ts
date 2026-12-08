@@ -576,35 +576,41 @@ describeIfDb(
       expect((await rowOf(approvedRow.id))!.status).toBe('approved');
     });
 
-    it('a staff member cannot insert approved rows or decide: RLS WITH CHECK refuses (42501) and the manager routes refuse', async () => {
+    it('a staff member cannot insert approved rows or decide: RLS WITH CHECK refuses (42501), a self-decision is refused first by the guard trigger (23514), and the manager routes refuse', async () => {
       const row = await request_(worker, day(65));
-      expect(
-        await sqlState(
+      const insertApproved = (decidedBy: string) =>
+        sqlState(
           as(worker, (m) =>
             m.query(
               `INSERT INTO core.staff_time_off (organisation_id, workspace_id, staff_profile_id, staff_user_id, starts_on, ends_on, status, requested_by, decided_by, decided_at)
-             VALUES ($1, $2, $3, $4, $5, $5, 'approved', $4, $4, now())`,
+             VALUES ($1, $2, $3, $4, $5, $5, 'approved', $4, $6, now())`,
               [
                 worker.organisationId,
                 worker.workspaceId,
                 worker.profileId,
                 worker.userId,
                 day(66),
+                decidedBy,
               ],
             ),
           ),
-        ),
-      ).toBe('42501');
-      expect(
-        await sqlState(
+        );
+      const decide = (decidedBy: string) =>
+        sqlState(
           as(worker, (m) =>
             m.query(
               `UPDATE core.staff_time_off SET status = 'approved', decided_by = $2, decided_at = now() WHERE id = $1`,
-              [row.id, worker.userId],
+              [row.id, decidedBy],
             ),
           ),
-        ),
-      ).toBe('42501');
+        );
+      // Naming a manager as the decider passes the guard trigger; RLS WITH CHECK (staff insert only `requested`, update only
+      // to `cancelled`) refuses.
+      expect(await insertApproved(a.userId)).toBe('42501');
+      expect(await decide(a.userId)).toBe('42501');
+      // Naming themselves: the BEFORE trigger (it runs before WITH CHECK) refuses a self-decision first.
+      expect(await insertApproved(worker.userId)).toBe('23514');
+      expect(await decide(worker.userId)).toBe('23514');
       for (const [method, path] of [
         ['post', `/rest/v1/time-off/${row.id}/approve`],
         ['post', `/rest/v1/time-off/${row.id}/decline`],
@@ -1398,7 +1404,7 @@ describeIfDb(
       expect((await rowOf(pending.id))!.status).toBe('requested');
     });
 
-    it('DECISION 101 PENDING (pinned, fail closed): a CEO whose manager_profile.workspace_id is NULL gets 409 STAFF_TIME_OFF_UNVERIFIABLE on every send and confirmation', async () => {
+    it('DECISION 101 PENDING (pinned, fail closed): a CEO whose manager_profile.workspace_id is NULL can neither send (404) nor confirm (409); the staff profile is invisible before the time-off check is reached', async () => {
       const ceo = await factory.createCeo({ id: a.organisationId } as never, {
         permissions: 'production',
       });
@@ -1455,17 +1461,23 @@ describeIfDb(
         });
       await setCeoWorkspace(null);
       try {
+        // staff_profile_select admits a manager only through manager_profile.workspace_id = the row's workspace, so the
+        // staff profile is invisible: the send refuses at the eligibility lookup (404) and the confirmation at its staff
+        // re-read (409), both BEFORE assertNoApprovedTimeOff (whose `reader` would refuse too: 409 STAFF_TIME_OFF_UNVERIFIABLE).
         await expect(
           offers.send(ctxCeo, second.id, {
             staffProfileId: ceoStaff.profileId!,
           } as never),
         ).rejects.toMatchObject({
-          response: { code: 'STAFF_TIME_OFF_UNVERIFIABLE' },
+          response: { statusCode: 404, message: 'Staff member not found.' },
         });
         await expect(
           offers.managerConfirm(ctxCeo, offer.id),
         ).rejects.toMatchObject({
-          response: { code: 'STAFF_TIME_OFF_UNVERIFIABLE' },
+          response: {
+            statusCode: 409,
+            message: 'This staff member can no longer be confirmed.',
+          },
         });
       } finally {
         await setCeoWorkspace(ceo.workspaceId);

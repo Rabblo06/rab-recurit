@@ -10762,9 +10762,12 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   exclusion treats as booked); a staff member may still REQUEST time off over a confirmed shift (requests block nothing);
   decision 101 (owner decision PENDING): a CEO whose `manager_profile.workspace_id` is NULL is not a time-off reader (the
   check's `reader` predicate needs a live non-venue manager profile OF the bound workspace, the same sessions RLS shows the
-  rows to), so every offer send and confirmation they make is refused 409 `STAFF_TIME_OFF_UNVERIFIABLE` (fail closed,
-  never a pass). The predicate is deliberately unchanged; the owner either accepts this, or CEO profiles get a workspace
-  stamped (a data/onboarding change, not a looser check). Pinned by an integration test.
+  rows to). In practice they never reach that check: `staff_profile_select` also admits a manager only through
+  `manager_profile.workspace_id`, so the staff profile is invisible and every offer send is refused 404 `Staff member not
+  found.` and every confirmation 409 `This staff member can no longer be confirmed.` (fail closed, never a pass; the time-off
+  check would answer 409 `STAFF_TIME_OFF_UNVERIFIABLE`). The predicate is deliberately unchanged; the owner either accepts
+  this, or CEO profiles get a workspace stamped (a data/onboarding change, not a looser check). Pinned by an integration
+  test.
 - **Tests:** `staff-time-off.integration.spec.ts` (zero rows without tenant context; request → approve → send refused
   409 and cancel lifts it; requested does not block; approval after send stops confirmation with the claim rolled back;
   23:30 UTC in a UTC+1 organisation; overnight, end-at-midnight and daylight-saving day computation on real PostgreSQL;
@@ -10778,7 +10781,9 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   backdated INSERT / decision / cancellation stamped `now()`; staff.edit without a live manager profile 404; the offer block
   for a CEO sender; two real connections interleaving an approval and a confirmation for the same staff and day in both
   orders, the second waiting on the advisory lock and then refused 409 `STAFF_TIME_OFF` / `STAFF_TIME_OFF_CONFIRMED_CLASH`;
-  decision 101 pinned: a CEO with a NULL profile workspace gets 409 `STAFF_TIME_OFF_UNVERIFIABLE` on send and confirm), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
+  decision 101 pinned: a CEO with a NULL profile workspace gets 404 on send and 409 on confirm, the same confirmation going
+  through once the profile is bound again; a staff member naming a manager as decider is refused by RLS 42501, naming
+  themselves by the guard trigger 23514), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
   CHECK), `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
   `staff-time-off-transitions.spec.ts`, `StaffTimeOffTab.spec.tsx` (console: named actions with an empty body, decline
   needs a reason, cancel confirms first, 403 shows no add form).
