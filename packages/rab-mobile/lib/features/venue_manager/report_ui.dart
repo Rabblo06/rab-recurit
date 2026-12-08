@@ -1,7 +1,7 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../core/motion/shift_motion.dart';
-
 
 /// Visual language of the Venue Manager Shift report / Review / Timesheet screens (owner reference designs
 /// 2026-10-17): light neutral page, white rounded cards, dark navy actions, amber notices, mint / pink / lavender badges.
@@ -48,19 +48,29 @@ extension on ReportBadgeTone {
 }
 
 class ReportBadge extends StatelessWidget {
-  const ReportBadge(this.label, this.tone, {super.key, this.icon});
+  const ReportBadge(
+    this.label,
+    this.tone, {
+    super.key,
+    this.icon,
+    this.compact = false,
+  });
   final String label;
   final ReportBadgeTone tone;
+  final bool compact;
   final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
     final (bg, fg) = tone.colors;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 7 : 12,
+        vertical: compact ? 3 : 5,
+      ),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(compact ? 5 : 999),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -72,10 +82,10 @@ class ReportBadge extends StatelessWidget {
           Flexible(
             child: Text(
               label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              maxLines: compact ? null : 1,
+              overflow: compact ? TextOverflow.visible : TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 12,
+                fontSize: compact ? 10 : 12,
                 fontWeight: FontWeight.w500,
                 color: fg,
               ),
@@ -89,9 +99,15 @@ class ReportBadge extends StatelessWidget {
 
 /// Amber notice: bold title + one supporting line.
 class ReportNotice extends StatelessWidget {
-  const ReportNotice({super.key, required this.title, this.message});
+  const ReportNotice({
+    super.key,
+    required this.title,
+    this.message,
+    this.compact = false,
+  });
   final String title;
   final String? message;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -101,7 +117,7 @@ class ReportNotice extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
         color: ReportTokens.amberBg,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(compact ? 22 : 16),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -109,8 +125,8 @@ class ReportNotice extends StatelessWidget {
         children: [
           Text(
             title,
-            style: const TextStyle(
-              fontSize: 15,
+            style: TextStyle(
+              fontSize: compact ? 13 : 15,
               fontWeight: FontWeight.w700,
               color: ReportTokens.amberInk,
             ),
@@ -119,8 +135,8 @@ class ReportNotice extends StatelessWidget {
             const SizedBox(height: 3),
             Text(
               message!,
-              style: const TextStyle(
-                fontSize: 13,
+              style: TextStyle(
+                fontSize: compact ? 12 : 13,
                 height: 1.35,
                 color: ReportTokens.amberInk,
               ),
@@ -137,9 +153,11 @@ class ReportCard extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.fromLTRB(18, 16, 18, 16),
+    this.compact = false,
   });
   final Widget child;
   final EdgeInsets padding;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -147,7 +165,7 @@ class ReportCard extends StatelessWidget {
     padding: padding,
     decoration: BoxDecoration(
       color: Colors.white,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(compact ? 22 : 20),
     ),
     child: child,
   );
@@ -155,29 +173,40 @@ class ReportCard extends StatelessWidget {
 
 /// "Label    value" row used on staff report cards.
 class ReportField extends StatelessWidget {
-  const ReportField(this.label, this.value, {super.key, this.valueColor});
+  const ReportField(
+    this.label,
+    this.value, {
+    super.key,
+    this.valueColor,
+    this.compact = false,
+  });
   final String label;
   final String value;
   final Color? valueColor;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: 6),
+    padding: EdgeInsets.only(bottom: compact ? 3 : 6),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          width: 96,
+          width: compact ? 100 : 96,
           child: Text(
             label,
-            style: const TextStyle(fontSize: 13, color: ReportTokens.muted),
+            style: TextStyle(
+              fontSize: compact ? 12 : 13,
+              color: ReportTokens.muted,
+            ),
           ),
         ),
         Expanded(
           child: Text(
             value,
+            textAlign: compact ? TextAlign.right : TextAlign.left,
             style: TextStyle(
-              fontSize: 14,
+              fontSize: compact ? 12 : 14,
               color: valueColor ?? ReportTokens.ink,
               fontWeight: valueColor == null
                   ? FontWeight.w400
@@ -235,7 +264,7 @@ class ReportButton extends StatelessWidget {
             ? SizedBox(
                 width: 20,
                 height: 20,
-                child: CircularProgressIndicator(
+                child: CrewSpinner(
                   strokeWidth: 2,
                   color: secondary ? ReportTokens.ink : Colors.white,
                 ),
@@ -418,10 +447,14 @@ class ReportPage extends StatelessWidget {
   );
 }
 
-String reportTimeRange(DateTime start, DateTime end) {
+String reportTimeRange(
+  DateTime start,
+  DateTime end, {
+  bool twelveHour = false,
+}) {
   final s = start.toLocal(), e = end.toLocal();
   final overnight = s.year != e.year || s.month != e.month || s.day != e.day;
-  return '${DateFormat('HH:mm').format(s)}–${DateFormat('HH:mm').format(e)}${overnight ? ' (+1)' : ''}';
+  return '${DateFormat(twelveHour ? 'h:mm a' : 'HH:mm').format(s)}–${DateFormat(twelveHour ? 'h:mm a' : 'HH:mm').format(e)}${overnight ? ' (+1)' : ''}';
 }
 
 String reportDate(DateTime d) => DateFormat('EEE d MMM').format(d.toLocal());

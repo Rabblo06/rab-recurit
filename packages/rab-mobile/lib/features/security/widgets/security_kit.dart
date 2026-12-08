@@ -1,6 +1,8 @@
+import '../../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
+import '../../../core/widgets/schedule_feedback.dart';
 import '../../../core/widgets/schedule_toast.dart';
 import '../security_tokens.dart';
 import 'security_icon.dart';
@@ -235,7 +237,7 @@ class SecurityButton extends StatelessWidget {
         if (busy)
           SizedBox.square(
             dimension: 16,
-            child: CircularProgressIndicator(strokeWidth: 2, color: ink),
+            child: CrewSpinner(strokeWidth: 2, color: ink),
           )
         else if (glyph != null)
           SecurityIcon(glyph!, color: ink),
@@ -720,5 +722,5 @@ class SecurityCaption extends StatelessWidget {
 
 /// One-line feedback after a server-confirmed change (never instead of it).
 void showSecuritySnack(BuildContext context, String message) {
-  ScheduleToast.show(context, message);
+  ScheduleToast.show(context, message, kind: ScheduleMessageKind.success);
 }

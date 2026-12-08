@@ -61,15 +61,6 @@ Future<void> _exit(WidgetTester tester) async {
   await tester.pump();
 }
 
-double _fill(WidgetTester tester) => tester
-    .widget<FractionallySizedBox>(
-      find.descendant(
-        of: _cards.first,
-        matching: find.byType(FractionallySizedBox),
-      ),
-    )
-    .widthFactor!;
-
 void main() {
   setUpAll(() async {
     final fonts =
@@ -135,12 +126,25 @@ void main() {
           expect(text.style!.color, const Color(0xFFE4E4E7));
           expect(textColor, isNotNull);
           expect(
-            tester
-                .widget<ColoredBox>(
-                  find.descendant(of: card, matching: find.byType(ColoredBox)),
-                )
-                .color,
-            fill,
+            find.descendant(
+              of: card,
+              matching: find.byWidgetPredicate(
+                (widget) =>
+                    widget is Container &&
+                    widget.decoration is BoxDecoration &&
+                    (widget.decoration as BoxDecoration).shape ==
+                        BoxShape.circle &&
+                    (widget.decoration as BoxDecoration).color == fill,
+              ),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: card,
+              matching: find.byType(FractionallySizedBox),
+            ),
+            findsNothing,
           );
           expect(tester.widget<Semantics>(card).properties.liveRegion, isTrue);
           final dismiss = find.byKey(const ValueKey('schedule-toast-dismiss'));
@@ -176,8 +180,10 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 4400));
     expect(find.text('Review saved.'), findsOneWidget);
-    // The fill drains with the remaining time.
-    expect(_fill(tester), lessThan(.1));
+    expect(
+      find.descendant(of: _cards, matching: find.byType(FractionallySizedBox)),
+      findsNothing,
+    );
     await tester.pump(const Duration(milliseconds: 101)); // 4.501s: done
     await _exit(tester); // now 4.677s
     expect(find.text('Review saved.'), findsNothing);
@@ -201,10 +207,8 @@ void main() {
     final gesture = await tester.startGesture(
       tester.getCenter(find.text('Offer accepted.')),
     );
-    final held = _fill(tester);
     await tester.pump(const Duration(seconds: 10));
     expect(find.text('Offer accepted.'), findsOneWidget);
-    expect(_fill(tester), closeTo(held, .001));
     await gesture.up();
     await tester.pumpAndSettle();
     expect(_cards, findsNothing);
@@ -240,6 +244,32 @@ void main() {
     expect(_cards, findsNWidgets(3));
     await tester.pumpAndSettle();
     expect(_cards, findsNothing);
+  });
+
+  testWidgets('dismissing one message keeps every other toast', (tester) async {
+    final context = await _mount(tester);
+    final overlay = ScheduleToast.overlayOf(context)!;
+    ScheduleToast.show(
+      context,
+      'Checking your credentials...',
+      title: 'Signing in',
+    );
+    ScheduleToast.show(
+      context,
+      'Connection lost.',
+      kind: ScheduleMessageKind.error,
+    );
+    await tester.pump();
+    expect(_cards, findsNWidgets(2));
+    ScheduleToast.dismissMessageOn(
+      overlay,
+      'Checking your credentials...',
+      title: 'Signing in',
+    );
+    await tester.pump();
+    expect(_cards, findsOneWidget);
+    expect(find.text('Connection lost.'), findsOneWidget);
+    await tester.pumpAndSettle();
   });
 
   testWidgets('an identical message and kind is not stacked twice', (
@@ -329,7 +359,7 @@ void main() {
         findsNothing,
       );
       await tester.pump(const Duration(seconds: 3));
-      expect(_fill(tester), 1);
+      expect(find.byType(FractionallySizedBox), findsNothing);
       // No animation is running, so nothing schedules frames while it waits.
       expect(tester.binding.hasScheduledFrame, isFalse);
       await tester.pump(const Duration(milliseconds: 1600));
@@ -416,11 +446,7 @@ void main() {
     Widget card(String message, ScheduleMessageKind kind, double remaining) =>
         Padding(
           padding: const EdgeInsets.only(bottom: 10),
-          child: ScheduleToastCard(
-            message: message,
-            kind: kind,
-            remaining: remaining,
-          ),
+          child: ScheduleToastCard(message: message, kind: kind),
         );
     await tester.pumpWidget(
       MaterialApp(
@@ -518,7 +544,6 @@ void main() {
                             'Choose where to save timesheet.pdf',
                         },
                         kind: kind,
-                        remaining: .6,
                       ),
                     ),
                   ),

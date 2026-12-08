@@ -43,6 +43,7 @@ import type { Query } from '../../upgrade-migration.service';
 import type { UpgradeCommand, UpgradeCommandContext } from '../upgrade-command';
 import { CutoverBackupMarker, verifyCutoverBackup } from './hws-cutover-backup';
 import { HWS_CUTOVER_COPY_ORDER, HWS_CUTOVER_KNOWN_NOT_VALID, HWS_CUTOVER_TABLE_LIST } from './hws-cutover-tables';
+import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../tenant/workspace-schema-name';
 
 export const HWS_CUTOVER_NAME = 'HwsCutover';
 export const HWS_CUTOVER_TIMESTAMP = 1786721540100;
@@ -149,7 +150,6 @@ interface TableVerification {
   problems: string[];
 }
 
-const derivedSchema = (workspaceId: string) => `workspace_${workspaceId.replace(/-/g, '')}`;
 const ours = (marker: string | null) => typeof marker === 'string' && marker.startsWith(HWS_CUTOVER_BLOCK_PREFIX);
 const blockedByOther = (marker: string | null) => typeof marker === 'string' && marker.startsWith(ANY_BLOCK_PREFIX) && !ours(marker);
 
@@ -183,7 +183,8 @@ async function enter(q: Query, organisationId: string, workspaceId: string): Pro
   }
   await q(`SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`);
   await q(`SELECT pg_catalog.set_config('rab.organisation_id', $1, true), pg_catalog.set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
-  await q('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))', [derivedSchema(workspaceId)]);
+  // Review A-2: one statement and one key derivation with the backfill's cutover-copy route (tenant/workspace-schema-name.ts).
+  await q(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(workspaceId)]);
 }
 
 async function inTenant<T>(q: Query, organisationId: string, workspaceId: string, fn: () => Promise<T>): Promise<T> {
@@ -222,7 +223,7 @@ export async function scanCutoverWorkspaces(q: Query, only?: readonly string[]):
       out.push({
         workspaceId: w.workspace_id,
         organisationId: w.organisation_id,
-        schemaName: derivedSchema(w.workspace_id),
+        schemaName: workspaceSchemaName(w.workspace_id),
         registryStatus: r?.status ?? null,
         registrySchema: r?.schema_name ?? null,
         migrationError: r?.migration_error ?? null,

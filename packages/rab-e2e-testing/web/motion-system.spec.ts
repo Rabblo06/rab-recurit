@@ -190,9 +190,9 @@ test('drawer: opens ~300ms, switching staff keeps it open and cross-fades the co
   expect(tab.distinct).toBeGreaterThan(4);
   expect(tab.duration).toBeLessThan(600);
 
-  // "+2 More" menu: fades in from its trigger.
+  // "+3 More" menu (staff: Notes, Staff reviews, Documents): fades in from its trigger.
   await freezeTime(page);
-  await page.getByRole('button', { name: /2 More/ }).click();
+  await page.getByRole('button', { name: /3 More/ }).click();
   await startSampling(page, '.detail-tab-more-menu', 'Number(getComputedStyle(el).opacity)', 400);
   await advance(page, 450);
   const menu = (await readSamples(page)).filter((x) => x[1] != null) as Array<[number, number]>;
@@ -230,11 +230,17 @@ test('pipeline: a real stage change moves the card (never two copies); header an
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   const headerBefore = await button.boundingBox();
   state.pipeline = board((i) => (i <= 2 ? 'CLOCKED IN' : 'CONFIRMED'));
-  // The poll moves the two cards out of Confirmed (and out of the Staffing tab) — they are not left behind. Phase C1:
+  // The poll moves the two cards out of Confirmed (and out of the Staffing section) — they are not left behind. Phase C1:
   // the board polls every 15 s ±20 % (at most 18 s).
   await expect(page.locator('.pipeline-column[data-stage="confirmed"] .pipeline-card')).toHaveCount(4, { timeout: 22_000 });
   await expect(page.locator('.pipeline-column[data-stage="confirmed"] h2 .pipeline-count')).toHaveText('4');
-  for (const id of ['offer-1', 'offer-2']) await expect(page.locator(`[data-offer-id="${id}"]`)).toHaveCount(0);
+  // One continuous board (owner-approved new UI): every lane is rendered, so a moved card leaves Confirmed and exists
+  // exactly once, in its new lane — never two copies.
+  for (const id of ['offer-1', 'offer-2']) {
+    await expect(page.locator(`.pipeline-column[data-stage="confirmed"] [data-offer-id="${id}"]`)).toHaveCount(0);
+    await expect(page.locator(`[data-offer-id="${id}"]`)).toHaveCount(1);
+    await expect(page.locator(`.pipeline-column[data-stage="clocked_in"] [data-offer-id="${id}"]`)).toHaveCount(1);
+  }
   await expect(tabs.getByRole('tab', { name: /^Attendance/ }).locator('.pipeline-count')).toHaveText('2');
   await tabs.getByRole('tab', { name: /^Attendance/ }).click();
   await expect(page.locator('.pipeline-column[data-stage="clocked_in"] .pipeline-card')).toHaveCount(2);
@@ -284,7 +290,7 @@ test.describe('reduced motion', () => {
     expect(new Set(widths.map(Math.round)).size).toBeLessThanOrEqual(2); // appears at full width, no slide
     await page.getByRole('tab', { name: /Timeline/ }).click();
     await expect(page.getByRole('tab', { name: /Timeline/ })).toHaveAttribute('aria-selected', 'true');
-    await page.getByRole('button', { name: /2 More/ }).click();
+    await page.getByRole('button', { name: /3 More/ }).click();
     await page.getByRole('menuitem', { name: /Staff reviews/ }).click();
     await expect(page.getByRole('tab', { name: /Staff reviews/ })).toHaveAttribute('aria-selected', 'true');
     // The tab's content really rendered (its loaded empty state), not just the tab button.
