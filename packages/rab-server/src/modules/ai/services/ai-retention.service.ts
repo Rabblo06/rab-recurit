@@ -25,6 +25,30 @@ export interface AiRetentionRunOptions {
   pauseMs?: number;
   /** Test seam for the pause. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Idle-quiet E review: multiplies the per-organisation batch cap (AI_RETENTION_MAX_BATCHES_PER_ORG). The daily job passes
+   * the number of former hourly runs one daily run replaces, so a day's capacity matches the old hourly × 24. Default 1.
+   */
+  batchScale?: number;
+  /** Time budget for the whole cycle (ms; absent = none): once spent, no further batch or organisation starts. */
+  budgetMs?: number;
+  /** Test seam for the budget clock. */
+  now?: () => number;
+}
+
+/** Idle-quiet E review: one organisation failing does not starve the others; the failures are counted and rethrown once. */
+export class AiRetentionOrganisationsFailedError extends Error {
+  constructor(readonly failedOrganisations: number) {
+    super(`ai retention: ${failedOrganisations} organisation(s) failed; the others were processed`);
+    this.name = 'AiRetentionOrganisationsFailedError';
+    this.stack = this.message;
+  }
+}
+
+interface RunState {
+  deadline: number;
+  now: () => number;
+  spent: boolean;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -52,19 +76,39 @@ export class AiRetentionService {
     const result: AiRetentionResult = { ran: false, mode, organisations: 0, conversations: 0, truncated: 0, usageRows: 0 };
     if (mode === 'off') return result;
     result.ran = true;
+    const now = options.now ?? Date.now;
+    const state: RunState = { now, deadline: options.budgetMs !== undefined && options.budgetMs > 0 ? now() + options.budgetMs : Number.POSITIVE_INFINITY, spent: false };
+    let failed = 0;
     for await (const organisationId of organisationIds(runtimeDataSource)) {
+      if (state.spent || now() >= state.deadline) {
+        // Budget spent: the remaining organisations go on the next run.
+        state.spent = true;
+        result.truncated += 1;
+        break;
+      }
       result.organisations += 1;
-      const outcome = await this.purgeOrganisation(organisationId, mode, options);
-      result.conversations += outcome.conversations;
-      if (outcome.truncated) result.truncated += 1;
-      // 7b (D7-10): the usage ledger's own, longer retention — purge mode only (the SQL function only deletes).
-      if (mode === 'purge') result.usageRows += await this.purgeUsage(organisationId);
+      try {
+        const outcome = await this.purgeOrganisation(organisationId, mode, options, state);
+        result.conversations += outcome.conversations;
+        if (outcome.truncated) result.truncated += 1;
+        // 7b (D7-10): the usage ledger's own, longer retention — purge mode only (the SQL function only deletes).
+        if (mode === 'purge') result.usageRows += await this.purgeUsage(organisationId);
+      } catch {
+        // Counted, never logged here (the error may carry row values); the next organisation still runs.
+        failed += 1;
+      }
     }
+    if (failed > 0) throw new AiRetentionOrganisationsFailedError(failed);
     return result;
   }
 
   /** One organisation, bound as the tenant context (system worker actor). Exported for tests. */
-  async purgeOrganisation(organisationId: string, mode: 'report' | 'purge', options: AiRetentionRunOptions = {}): Promise<{ conversations: number; truncated: boolean }> {
+  async purgeOrganisation(
+    organisationId: string,
+    mode: 'report' | 'purge',
+    options: AiRetentionRunOptions = {},
+    state?: RunState,
+  ): Promise<{ conversations: number; truncated: boolean }> {
     const ctx = { organisationId, workspaceId: null, userId: '', role: '', actorType: 'worker' as const };
     const days = this.config.retentionDays;
     if (mode === 'report') {
@@ -76,9 +120,14 @@ export class AiRetentionService {
     }
     let total = 0;
     const pauseMs = Math.max(0, Math.trunc(options.pauseMs ?? 0));
-    for (let batch = 0; batch < AI_RETENTION_MAX_BATCHES_PER_ORG; batch++) {
+    const maxBatches = AI_RETENTION_MAX_BATCHES_PER_ORG * Math.min(Math.max(Math.trunc(options.batchScale ?? 1), 1), 24);
+    for (let batch = 0; batch < maxBatches; batch++) {
       // Idle-quiet E: a short pause between two batches (each batch is its own transaction), never before the first.
       if (batch > 0 && pauseMs > 0) await (options.sleep ?? defaultSleep)(pauseMs);
+      if (state && state.now() >= state.deadline) {
+        state.spent = true;
+        return { conversations: total, truncated: true };
+      }
       const deleted = await this.tenantContext.runInTenantContext(ctx, async (m) => {
         const [row] = await m.query<Array<{ n: number }>>(`SELECT core.ai_purge_expired_conversations(make_interval(days => $1), $2, false) AS n`, [days, AI_RETENTION_BATCH_SIZE]);
         const n = Number(row?.n ?? 0);

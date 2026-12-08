@@ -72,7 +72,7 @@ const ENV: Record<string, unknown> = {
   OUTBOX_RETENTION_ENABLED: true, OUTBOX_RETENTION_MODE: 'report', OUTBOX_RETENTION_EMAIL_DAYS: 90, OUTBOX_RETENTION_PUSH_DAYS: 30,
   OUTBOX_RETENTION_REALTIME_DAYS: 7, OUTBOX_RETENTION_WORKER_EVENT_DAYS: 30, OUTBOX_RETENTION_BATCH_SIZE: 1000, OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: 20,
   // Idle-quiet E: the daily retention job's batch pause and the AI step's mode.
-  RETENTION_BATCH_PAUSE_MS: 0, AI_RETENTION_MODE: 'off',
+  RETENTION_BATCH_PAUSE_MS: 0, AI_RETENTION_MODE: 'off', WORKER_DAILY_RETENTION_INTERVAL_SECONDS: 86_400,
   // Phase A gating: the push/realtime adapters run their cycle only when their feature is on (see the gating test below).
   PUSH_ENABLED: true, REALTIME_ENABLED: true,
 };
@@ -234,11 +234,14 @@ describe('scan adapters call the existing cycles exactly as main.ts did', () => 
     expect((token.runTokenCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource, { batchSize: 1000, pauseMs: 0, sleep: undefined }]);
     expect((retention.runOutboxRetentionCycle as jest.Mock).mock.calls[0]).toEqual([
       d.runtimeDataSource, d.directDataSource, d.tenantContext,
-      { enabled: true, mode: 'report', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20, pauseMs: 0, sleep: undefined },
+      { enabled: true, mode: 'report', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000,
+        // Review: the former hourly cap × 24 (one daily run replaces 24 hourly ones), within the per-step time budget.
+        maxBatchesPerScope: 20 * 24, pauseMs: 0, sleep: undefined, budgetMs: 15 * 60_000 },
     ]);
     // AI_RETENTION_MODE=off: the AI step never calls the service.
     expect(retentionService.runCycle).not.toHaveBeenCalled();
     expect(ctx.setStat).toHaveBeenCalledWith('lastDailyRetentionRows', 14);
+    expect(ctx.setStat).toHaveBeenCalledWith('dailyRetentionCappedStreaks', '');
   });
 
   it('realtime publish: runtime connection, the dedicated publisher, NODE_ENV; consumers reuse the existing processor functions', async () => {

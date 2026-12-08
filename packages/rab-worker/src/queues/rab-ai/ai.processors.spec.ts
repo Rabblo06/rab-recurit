@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 
 import type { AiTurnJobData } from '@rab/server/engine/worker-shared/ai-queue.constants';
@@ -115,8 +116,37 @@ describe('rab-ai processors (unit)', () => {
     const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'report', organisations: 2, conversations: 3, truncated: 0, usageRows: 0 });
     const p = new AiMaintenanceProcessor(depsWith('report'), { runCycle } as never);
     await p.dailyRetention(ctx());
-    expect(runCycle).toHaveBeenCalledWith({}, 'report', { pauseMs: 0, sleep: undefined });
+    // Review: no interval in this env ⇒ the daily default scale (24 × the former hourly cap) and the per-step budget.
+    expect(runCycle).toHaveBeenCalledWith({}, 'report', { pauseMs: 0, sleep: undefined, batchScale: 24, budgetMs: 15 * 60_000 });
     const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
     expect(withAdvisoryLock.mock.calls.some((c) => c[1] === AI_RETENTION_LOCK)).toBe(true);
+  });
+
+  it('daily retention: a step capped on 3 consecutive runs (streak read from the stats hash) is warned about and the streak is stored', async () => {
+    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'purge', organisations: 1, conversations: 9000, truncated: 1, usageRows: 0 });
+    const deps = depsWith('purge');
+    const hget = jest.fn().mockResolvedValue('ai-conversations=2');
+    const moduleRef = { get: jest.fn(() => ({ client: { hget } })) };
+    const c = { setStat: jest.fn() };
+    await new AiMaintenanceProcessor(deps, { runCycle } as never, undefined, moduleRef as never).dailyRetention(c as never);
+    expect(hget).toHaveBeenCalledWith('rab:worker:stats', 'dailyRetentionCappedStreaks');
+    expect(c.setStat).toHaveBeenCalledWith('dailyRetentionCappedStreaks', 'ai-conversations=3');
+    const warn = (deps.get().logger.warn as jest.Mock).mock.calls.map((x) => String(x[0]));
+    expect(warn).toEqual(expect.arrayContaining([expect.stringMatching(/^daily retention: step ai-conversations stopped at its cap on 3 consecutive runs/)]));
+  });
+
+  it('boot: a retired retention interval setting is named in one warning (never its value)', () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const saved = process.env.AI_RETENTION_INTERVAL_MINUTES;
+    process.env.AI_RETENTION_INTERVAL_MINUTES = '4242';
+    try {
+      new AiMaintenanceProcessor(depsWith('off'), { runCycle: jest.fn() } as never).onModuleInit();
+      const lines = warn.mock.calls.map((x) => String(x[0]));
+      expect(lines.some((l) => l.includes('AI_RETENTION_INTERVAL_MINUTES') && !l.includes('4242'))).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.AI_RETENTION_INTERVAL_MINUTES;
+      else process.env.AI_RETENTION_INTERVAL_MINUTES = saved;
+      warn.mockRestore();
+    }
   });
 });

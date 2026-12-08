@@ -13,6 +13,17 @@ import { checkRecentStorageCleanup, runStorageCleanupCycle } from './storage-cle
 import { defaultProvisioningHealthSinks, runWorkspaceProvisioningHealthCycle } from './workspace-provisioning-health.job';
 
 /**
+ * One field of the cluster-wide Worker stats hash (`rab:worker:stats`), read through the bounded API Redis client; null
+ * without a ModuleRef (unit constructions). Shared with the daily retention job (its capped-streak stat), so that reader
+ * adds no rab-server import edge of its own.
+ */
+export async function readWorkerStat(moduleRef: ModuleRef | undefined, field: string): Promise<string | null> {
+  if (!moduleRef) return null;
+  const redis = moduleRef.get(ThrottlerRedisClientProvider, { strict: false }).client;
+  return redis.hget(WORKER_STATS_KEY, field);
+}
+
+/**
  * Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). The enable switch
  * LOGIN_HANDOFF_CLEANUP_ENABLED stays inside the cycle exactly as before: a disabled cycle does no work and returns
  * `false`, so it is never stamped as a successful run in either scheduler mode. Idle-quiet E: token cleanup and outbox
@@ -78,9 +89,8 @@ export class MaintenanceScanProcessor {
   /** The persisted cluster-wide success stamp (`lastStorageCleanupAt` in the Worker stats hash) via the bounded API Redis client. */
   private async readStorageCleanupStamp(): Promise<string | null> {
     const field = SCAN_JOBS.find((def) => def.jobName === 'storage-cleanup')?.statKeys.lastRunAt;
-    if (!field || !this.moduleRef) return null;
-    const redis = this.moduleRef.get(ThrottlerRedisClientProvider, { strict: false }).client;
-    return redis.hget(WORKER_STATS_KEY, field);
+    if (!field) return null;
+    return readWorkerStat(this.moduleRef, field);
   }
 
   // Phase B P8 (E6, owner decision C): read-only daily stuck-workspace alert. Counts only; Sentry warning (when SENTRY_DSN is

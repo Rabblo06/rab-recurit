@@ -49,6 +49,13 @@ export interface OutboxRetentionConfig {
   pauseMs?: number;
   /** Test seam for the pause. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Idle-quiet E review: a time budget for the whole purge (ms from the start of the cycle; absent = none). Once spent, no
+   * further batch starts; the cycle reports `truncated` and the rest drains on the next run.
+   */
+  budgetMs?: number;
+  /** Test seam for the budget clock. */
+  now?: () => number;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -161,8 +168,12 @@ export async function runOutboxRetentionCycle(
     const rows = emptyRows();
     let scopes = 0;
     let truncated = 0;
+    const now = config.now ?? Date.now;
+    const deadline = config.budgetMs !== undefined && config.budgetMs > 0 ? now() + config.budgetMs : Number.POSITIVE_INFINITY;
+    let budgetSpent = false;
     const retainScope = async (scope: { organisationId: string; workspaceId: string | null }): Promise<void> => {
       for (const spec of TABLES) {
+        if (budgetSpent) return;
         if (scope.workspaceId !== null && !spec.workspaceTagged) continue;
         const days = config.days[spec.table];
         if (config.mode === 'report') {
@@ -176,6 +187,11 @@ export async function runOutboxRetentionCycle(
         let batches = 0;
         for (;;) {
           if (batches > 0 && (config.pauseMs ?? 0) > 0) await (config.sleep ?? defaultSleep)(config.pauseMs!);
+          if (now() >= deadline) {
+            budgetSpent = true;
+            truncated += 1;
+            break;
+          }
           const deleted = await runScopedForOrg(tenantContext, scope.organisationId, scope.workspaceId, (manager) =>
             purgeOnce(manager, spec.purgeFn, days, config.batchSize),
           );
@@ -190,6 +206,7 @@ export async function runOutboxRetentionCycle(
       }
     };
     for await (const scope of storageScopes(runtimeDataSource)) {
+      if (budgetSpent) break;
       scopes += 1;
       try {
         await retainScope(scope);

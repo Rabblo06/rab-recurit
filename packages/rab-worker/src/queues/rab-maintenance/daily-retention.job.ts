@@ -33,8 +33,10 @@ import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from '.
  *
  * BATCHES: every delete is a bounded batch (tokens 1 000, outbox OUTBOX_RETENTION_BATCH_SIZE default 1 000, AI 500), each its
  * own transaction, with RETENTION_BATCH_PAUSE_MS (default 200 ms) between two batches of the same step. Each step is capped
- * (tokens 20 batches / 60 s; outbox OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE per scope; AI 20 per organisation); a backlog
- * drains over the following days.
+ * (tokens 20 batches / 60 s, as when it ran daily on its own; outbox OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE × capScale per
+ * scope and AI 20 × capScale per organisation, capScale = the former hourly runs one run replaces, 24 by default; outbox and
+ * AI also stop after DAILY_RETENTION_STEP_BUDGET_MS each). A capped step is logged every run, and a step capped on
+ * DAILY_RETENTION_CAPPED_WARN_RUNS consecutive runs gets its own warning (stat dailyRetentionCappedStreaks).
  *
  * ISOLATION: a failing step is recorded (SQLSTATE or error name only — never a message, row value, token or email) and
  * the next step still runs; after the last step the processor throws a fixed message so the existing failure counter /
@@ -118,13 +120,33 @@ export interface AiRetentionRunner {
   runCycle(
     runtimeDataSource: DataSource,
     mode: 'off' | 'report' | 'purge',
-    options?: { pauseMs?: number; sleep?: (ms: number) => Promise<void> },
+    options?: { pauseMs?: number; sleep?: (ms: number) => Promise<void>; batchScale?: number; budgetMs?: number },
   ): Promise<{ ran: boolean; mode: 'off' | 'report' | 'purge'; organisations: number; conversations: number; truncated: number; usageRows: number }>;
+}
+
+/**
+ * Idle-quiet E review (capacity): the outbox and AI steps used to run hourly when enabled, with a per-run cap. Run once a
+ * day with the same cap, a backlog that used to drain could grow for ever. Their caps are therefore multiplied by the
+ * number of former hourly runs one run of this job replaces (`capScale` = ceil(interval / 1 h), 1..24: 24 at the default
+ * daily interval), so a day's capacity is at least the old hourly × 24. The token step already ran daily (20 batches /
+ * 60 s): its capacity is unchanged. A per-step time budget bounds one run however large the backlog; whatever is left is
+ * reported `capped` and drains on the next run.
+ */
+export const DAILY_RETENTION_FORMER_INTERVAL_SECONDS = 3_600;
+export const DAILY_RETENTION_STEP_BUDGET_MS = 15 * 60_000;
+
+export function capScaleFor(intervalSeconds: number): number {
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) return 24;
+  return Math.min(Math.max(Math.ceil(intervalSeconds / DAILY_RETENTION_FORMER_INTERVAL_SECONDS), 1), 24);
 }
 
 export interface DailyRetentionConfig {
   /** RETENTION_BATCH_PAUSE_MS. */
   batchPauseMs: number;
+  /** Multiplier for the outbox and AI per-run caps (capScaleFor(WORKER_DAILY_RETENTION_INTERVAL_SECONDS)); absent = 1. */
+  capScale?: number;
+  /** Time budget per outbox / AI step (ms); absent = none. */
+  stepBudgetMs?: number;
   /** The outbox step's existing configuration (OUTBOX_RETENTION_*). */
   outbox: OutboxRetentionConfig;
   /** AI_RETENTION_MODE. */
@@ -138,6 +160,8 @@ export function resolveDailyRetentionConfig(env: { get(key: string): unknown }):
   const outboxMode = env.get('OUTBOX_RETENTION_MODE');
   return {
     batchPauseMs: n('RETENTION_BATCH_PAUSE_MS'),
+    capScale: capScaleFor(n('WORKER_DAILY_RETENTION_INTERVAL_SECONDS')),
+    stepBudgetMs: DAILY_RETENTION_STEP_BUDGET_MS,
     outbox: {
       // Strictly `true`: anything else (false, missing, malformed) leaves the step off — fail closed.
       enabled: env.get('OUTBOX_RETENTION_ENABLED') === true,
@@ -219,6 +243,8 @@ function tokenStepReports(result: TokenCleanupResult): DailyRetentionStepReport[
 /** One daily run: every step, in order, each isolated from the others. */
 export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: DailyRetentionConfig): Promise<DailyRetentionResult> {
   const pauseMs = Math.max(0, Math.trunc(config.batchPauseMs || 0));
+  const capScale = Math.min(Math.max(Math.trunc(config.capScale ?? 1), 1), 24);
+  const budget = config.stepBudgetMs !== undefined && config.stepBudgetMs > 0 ? { budgetMs: config.stepBudgetMs } : {};
   const steps: DailyRetentionStepReport[] = [];
 
   // 1 + 2. Tokens and OAuth sign-in state (one cycle, two internal steps that are already isolated from each other).
@@ -234,8 +260,10 @@ export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: D
   try {
     const outbox = await (deps.runOutboxRetention ?? runOutboxRetentionCycle)(deps.runtimeDataSource, deps.lockDataSource, deps.tenantContext as never, {
       ...config.outbox,
+      maxBatchesPerScope: config.outbox.maxBatchesPerScope * capScale,
       pauseMs,
       sleep: deps.sleep,
+      ...budget,
     });
     if (!outbox.ran) {
       steps.push({ step: 'outbox', status: 'skipped', skipped: outbox.skipped ?? 'disabled', rows: {} });
@@ -255,7 +283,9 @@ export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: D
     } else {
       const ai = deps.aiRetention;
       const mode = config.aiMode;
-      const locked = await withAdvisoryLock(deps.lockDataSource, AI_RETENTION_LOCK, () => ai.runCycle(deps.runtimeDataSource, mode, { pauseMs, sleep: deps.sleep }));
+      const locked = await withAdvisoryLock(deps.lockDataSource, AI_RETENTION_LOCK, () =>
+        ai.runCycle(deps.runtimeDataSource, mode, { pauseMs, sleep: deps.sleep, batchScale: capScale, ...budget }),
+      );
       if (!locked.acquired) {
         steps.push({ step: 'ai-conversations', status: 'skipped', skipped: 'locked', rows: {} });
       } else {
@@ -309,4 +339,70 @@ export function reportDailyRetentionResult(result: DailyRetentionResult, logger:
     throw error;
   }
   return total;
+}
+
+// ------------------------------------------------------------------------------------------- capped-streak visibility
+
+/** A step stopped at its cap on this many consecutive runs ⇒ a warning: its backlog is not draining. */
+export const DAILY_RETENTION_CAPPED_WARN_RUNS = 3;
+/** Worker stats-hash field holding the consecutive capped runs per step (`outbox=2,ai-conversations=1`; empty = none). */
+export const DAILY_RETENTION_CAPPED_STAT = 'dailyRetentionCappedStreaks';
+
+export type CappedStreaks = Partial<Record<DailyRetentionStepName, number>>;
+
+/** Parses the stat; anything malformed is ignored (fail safe: a lost streak only delays the warning). */
+export function parseCappedStreaks(raw: string | null | undefined): CappedStreaks {
+  const out: CappedStreaks = {};
+  for (const part of (raw ?? '').split(',')) {
+    const m = /^([a-z-]+)=(\d{1,6})$/.exec(part.trim());
+    if (m && (DAILY_RETENTION_STEPS as readonly string[]).includes(m[1]!)) out[m[1] as DailyRetentionStepName] = Number(m[2]);
+  }
+  return out;
+}
+
+/** capped ⇒ +1; ran without reaching the cap ⇒ reset; skipped or failed ⇒ unchanged (no evidence either way). */
+export function nextCappedStreaks(previous: CappedStreaks, result: DailyRetentionResult): CappedStreaks {
+  const next: CappedStreaks = { ...previous };
+  for (const s of result.steps) {
+    if (s.status !== 'ran') continue;
+    if (s.capped) next[s.step] = (previous[s.step] ?? 0) + 1;
+    else delete next[s.step];
+  }
+  return next;
+}
+
+export function formatCappedStreaks(streaks: CappedStreaks): string {
+  return DAILY_RETENTION_STEPS.filter((step) => (streaks[step] ?? 0) > 0)
+    .map((step) => `${step}=${streaks[step]}`)
+    .join(',');
+}
+
+/** One warning per step capped on DAILY_RETENTION_CAPPED_WARN_RUNS or more consecutive runs. Returns the steps warned about. */
+export function warnPersistentlyCapped(streaks: CappedStreaks, logger: Pick<DailyRetentionLogger, 'warn'>): DailyRetentionStepName[] {
+  const warned = DAILY_RETENTION_STEPS.filter((step) => (streaks[step] ?? 0) >= DAILY_RETENTION_CAPPED_WARN_RUNS);
+  for (const step of warned) {
+    logger.warn(`daily retention: step ${step} stopped at its cap on ${streaks[step]} consecutive runs; its backlog is not draining (raise its batch size or cap)`);
+  }
+  return warned;
+}
+
+// ------------------------------------------------------------------------------------------- retired settings
+
+/** Settings the folded scans used to read; set, they are ignored. Warned about once at Worker boot (name only). */
+export const RETIRED_RETENTION_ENV_VARS = Object.freeze(['WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS', 'OUTBOX_RETENTION_INTERVAL_MINUTES', 'AI_RETENTION_INTERVAL_MINUTES'] as const);
+
+/** The retired names that are set (non-empty) in `env`. Never returns or reads out a value. */
+export function retiredRetentionEnvVarsSet(env: Readonly<Record<string, string | undefined>>): string[] {
+  return RETIRED_RETENTION_ENV_VARS.filter((name) => (env[name] ?? '').trim() !== '');
+}
+
+/** One warning line naming the retired settings that are set (never their values); nothing when none is set. */
+export function warnRetiredRetentionEnvVars(env: Readonly<Record<string, string | undefined>>, logger: Pick<DailyRetentionLogger, 'warn'>): string[] {
+  const set = retiredRetentionEnvVarsSet(env);
+  if (set.length) {
+    logger.warn(
+      `daily retention: ${set.join(', ')} ${set.length === 1 ? 'is' : 'are'} set but no longer read (retention runs once a day: WORKER_DAILY_RETENTION_INTERVAL_SECONDS); remove ${set.length === 1 ? 'it' : 'them'}`,
+    );
+  }
+  return set;
 }

@@ -36,14 +36,15 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  */
 jest.setTimeout(120_000);
 
-const RUN = integrationTestDatabaseReady();
-const describeIfDb = RUN ? describe : describe.skip;
+// Review 3c: never skipped. The gate validates the TEST database pair and THROWS when it is missing or invalid (it never
+// returns false), so this file either runs against a real database or fails; there is no describe.skip path.
+integrationTestDatabaseReady();
 
 const DAY = 24 * 60 * 60 * 1000;
 const ago = (days: number) => new Date(Date.now() - days * DAY);
 const hashOf = (token: string) => createHash('sha256').update(token).digest('hex');
 
-describeIfDb('daily retention job (idle-quiet E)', () => {
+describe('daily retention job (idle-quiet E)', () => {
   let app: INestApplication;
   let dataSource: DataSource;
   let adminDataSource: DataSource;
@@ -199,6 +200,11 @@ describeIfDb('daily retention job (idle-quiet E)', () => {
     for (const t of DAILY_RETENTION_TARGETS) {
       const [{ def }] = await adminDataSource.query(`SELECT pg_get_functiondef($1::regprocedure) AS def`, [t.fn]);
       expect([t.fn, /\bTRUNCATE\b/i.test(def)]).toEqual([t.fn, false]);
+      // Review 3d: the body parse below only sees static statements, so dynamic SQL is refused outright, and an UPDATE may
+      // only touch an allow-listed table (today none of these functions updates anything).
+      expect([t.fn, /\bEXECUTE\b/i.test(def)]).toEqual([t.fn, false]);
+      const updated = [...String(def).matchAll(/\bUPDATE\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      for (const table of updated) expect([t.fn, table, t.tables.includes(table)]).toEqual([t.fn, table, true]);
       const deleted = [...String(def).matchAll(/\bDELETE\s+FROM\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       expect(deleted.length).toBeGreaterThan(0);
       for (const table of deleted) expect([t.fn, table, t.tables.includes(table)]).toEqual([t.fn, table, true]);
@@ -219,6 +225,16 @@ describeIfDb('daily retention job (idle-quiet E)', () => {
     );
     const closureTables = closure.map((r) => r.t);
     for (const t of closureTables) expect([t, targetTables.includes(t)]).toEqual([t, true]);
+
+    // Review 3b: pg_constraint is database-wide, so the closure above already includes workspace_<id> schemas; stated
+    // explicitly too: no foreign key from outside core (any ON DELETE action) references a target table.
+    const outside: Array<{ t: string }> = await adminDataSource.query(
+      `SELECT format('%s.%s', n.nspname, cl.relname) AS t
+         FROM pg_constraint c JOIN pg_class cl ON cl.oid = c.conrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
+        WHERE c.contype = 'f' AND n.nspname <> 'core' AND c.confrelid = ANY($1::text[]::regclass[])`,
+      [targetTables],
+    );
+    expect(outside).toEqual([]);
 
     const setNull: Array<{ t: string }> = await adminDataSource.query(
       `SELECT format('%s.%s', n.nspname, cl.relname) AS t

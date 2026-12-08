@@ -10,11 +10,12 @@ import { collectSizeReport, createSizeReportClient, formatSizeReport } from '../
  * (default_transaction_read_only=on). It is opened here with the SUPERUSER fixture URL on purpose: even an identity that
  * may write anything cannot write through this session, so the report is read-only by construction, not by grants.
  */
-const RUN = integrationTestDatabaseReady();
-const describeIfDb = RUN ? describe : describe.skip;
+// Review 3c: never skipped. The gate validates the TEST database pair and THROWS when it is missing or invalid (it never
+// returns false), so this file either runs against a real database or fails; there is no describe.skip path.
+integrationTestDatabaseReady();
 jest.setTimeout(60_000);
 
-describeIfDb('size report (read-only)', () => {
+describe('size report (read-only)', () => {
   let client: Client;
 
   beforeAll(async () => {

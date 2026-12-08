@@ -1,7 +1,16 @@
 import { DataSource } from 'typeorm';
 
 import {
+  capScaleFor,
+  DAILY_RETENTION_CAPPED_WARN_RUNS,
+  DAILY_RETENTION_STEP_BUDGET_MS,
   DailyRetentionConfig,
+  formatCappedStreaks,
+  nextCappedStreaks,
+  parseCappedStreaks,
+  retiredRetentionEnvVarsSet,
+  warnPersistentlyCapped,
+  warnRetiredRetentionEnvVars,
   DailyRetentionDeps,
   errorLabelOf,
   reportDailyRetentionResult,
@@ -73,8 +82,9 @@ describe('daily retention job (idle-quiet E)', () => {
     // Batches: 1 000 token rows per call; the outbox step keeps OUTBOX_RETENTION_BATCH_SIZE; every step gets the same pause.
     expect(runTokenCleanup).toHaveBeenCalledWith(deps.runtimeDataSource, { batchSize: TOKEN_CLEANUP_BATCH, pauseMs: 200, sleep });
     expect(TOKEN_CLEANUP_BATCH).toBe(1000);
+    // No capScale / budget in this config: the outbox and AI caps are the configured ones (scale 1), no time budget.
     expect(runOutboxRetention).toHaveBeenCalledWith(deps.runtimeDataSource, deps.lockDataSource, deps.tenantContext, { ...config().outbox, pauseMs: 200, sleep });
-    expect(aiRetention.runCycle).toHaveBeenCalledWith(deps.runtimeDataSource, 'purge', { pauseMs: 200, sleep });
+    expect(aiRetention.runCycle).toHaveBeenCalledWith(deps.runtimeDataSource, 'purge', { pauseMs: 200, sleep, batchScale: 1 });
 
     const log = logger();
     expect(reportDailyRetentionResult(result, log)).toBe(1200 + 5 + 7 + 10 + 0 + 2 + 3 + 4 + 1);
@@ -185,9 +195,12 @@ describe('daily retention job (idle-quiet E)', () => {
       OUTBOX_RETENTION_BATCH_SIZE: 1000,
       OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: 20,
       AI_RETENTION_MODE: 'report',
+      WORKER_DAILY_RETENTION_INTERVAL_SECONDS: 86_400,
     };
     expect(resolveDailyRetentionConfig({ get: (k) => env[k] })).toEqual({
       batchPauseMs: 250,
+      capScale: 24,
+      stepBudgetMs: DAILY_RETENTION_STEP_BUDGET_MS,
       outbox: { enabled: true, mode: 'purge', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20 },
       aiMode: 'report',
     });
@@ -231,5 +244,58 @@ describe('batch pause inside the existing cycles (idle-quiet E)', () => {
     const ds = { query: jest.fn(async () => [{ refresh_tokens_deleted: 0, password_reset_tokens_deleted: 0, rows_deleted: 0 }]) } as unknown as DataSource;
     await runTokenCleanupCycle(ds, { sleep });
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  // ----------------------------------------------------------------------------------------- review: capacity
+
+  it('capacity: at the daily interval the outbox and AI caps are 24 × the former hourly cap, with a per-step time budget', async () => {
+    expect(capScaleFor(86_400)).toBe(24);
+    expect(capScaleFor(3_600)).toBe(1);
+    expect(capScaleFor(5_400)).toBe(2);
+    expect(capScaleFor(Number.NaN)).toBe(24);
+    const { deps, runOutboxRetention, aiRetention, sleep } = depsWith();
+    await runDailyRetentionCycle(deps, config({ capScale: 24, stepBudgetMs: 900_000 }));
+    expect(runOutboxRetention.mock.calls[0][3]).toMatchObject({ maxBatchesPerScope: 20 * 24, budgetMs: 900_000, batchSize: 1000 });
+    expect(aiRetention.runCycle).toHaveBeenCalledWith(deps.runtimeDataSource, 'purge', { pauseMs: 200, sleep, batchScale: 24, budgetMs: 900_000 });
+    // Out-of-range scales are clamped to 1..24.
+    const again = depsWith();
+    await runDailyRetentionCycle(again.deps, config({ capScale: 500 }));
+    expect(again.runOutboxRetention.mock.calls[0][3].maxBatchesPerScope).toBe(20 * 24);
+  });
+
+  it('capped on N consecutive runs: the streak counts per step, resets when a run drains, is kept on skip/fail, and warns from N on', () => {
+    const capped = { steps: [
+      { step: 'auth-tokens' as const, status: 'ran' as const, rows: {}, capped: false },
+      { step: 'outbox' as const, status: 'ran' as const, rows: {}, capped: true },
+      { step: 'ai-conversations' as const, status: 'skipped' as const, skipped: 'disabled' as const, rows: {} },
+    ] };
+    let streaks = parseCappedStreaks(null);
+    const log = logger();
+    for (let run = 1; run < DAILY_RETENTION_CAPPED_WARN_RUNS; run++) {
+      streaks = parseCappedStreaks(formatCappedStreaks(nextCappedStreaks(streaks, capped))); // round-trips through the stat
+      expect(warnPersistentlyCapped(streaks, log)).toEqual([]);
+    }
+    streaks = nextCappedStreaks(streaks, capped);
+    expect(formatCappedStreaks(streaks)).toBe(`outbox=${DAILY_RETENTION_CAPPED_WARN_RUNS}`);
+    expect(warnPersistentlyCapped(streaks, log)).toEqual(['outbox']);
+    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/^daily retention: step outbox stopped at its cap on 3 consecutive runs/));
+    // A failed or skipped outbox run keeps the streak; a run that drains resets it.
+    expect(nextCappedStreaks(streaks, { steps: [{ step: 'outbox', status: 'failed', rows: {}, error: 'Error' }] }).outbox).toBe(3);
+    expect(nextCappedStreaks(streaks, { steps: [{ step: 'outbox', status: 'ran', rows: {}, capped: false }] }).outbox).toBeUndefined();
+    // A malformed or foreign stat is ignored.
+    expect(parseCappedStreaks('outbox=x,nope=4,ai-conversations=2, auth-tokens=1')).toEqual({ 'ai-conversations': 2, 'auth-tokens': 1 });
+  });
+
+  it('retired interval settings: one boot warning naming the ones that are set, never their values', () => {
+    expect(retiredRetentionEnvVarsSet({})).toEqual([]);
+    const log = logger();
+    expect(warnRetiredRetentionEnvVars({ AI_RETENTION_INTERVAL_MINUTES: '60', OUTBOX_RETENTION_INTERVAL_MINUTES: '' }, log)).toEqual(['AI_RETENTION_INTERVAL_MINUTES']);
+    const env = { WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: '7777', AI_RETENTION_INTERVAL_MINUTES: '4242', OUTBOX_RETENTION_INTERVAL_MINUTES: '5151' };
+    expect(warnRetiredRetentionEnvVars(env, log)).toEqual(['WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS', 'OUTBOX_RETENTION_INTERVAL_MINUTES', 'AI_RETENTION_INTERVAL_MINUTES']);
+    expect(log.warn).toHaveBeenCalledTimes(2);
+    const lines = log.warn.mock.calls.map((c) => String(c[0])).join(' | ');
+    expect(lines).toMatch(/WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS, OUTBOX_RETENTION_INTERVAL_MINUTES, AI_RETENTION_INTERVAL_MINUTES are set but no longer read/);
+    for (const value of ['60', '7777', '4242', '5151']) expect(lines).not.toContain(value);
+    expect(warnRetiredRetentionEnvVars({ UNRELATED: '1' }, logger())).toEqual([]);
   });
 });

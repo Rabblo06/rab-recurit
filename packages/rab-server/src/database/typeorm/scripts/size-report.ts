@@ -16,6 +16,15 @@
  * names are printed (workspace schemas are named `workspace_<id>`).
  *
  * Never point it at production without the owner's go-ahead: it is safe to run, but production access is the owner's call.
+ *
+ * LEAST PRIVILEGE (recommended): run it as a dedicated read-only login, not the owner or the runtime login: a role
+ * granted only `pg_monitor` (or `pg_read_all_stats`) and CONNECT on the database. The size functions and the statistics
+ * views need no table privilege, so such a role can neither read a row nor write one. The read-only session is a second
+ * line, not a substitute for the role.
+ *
+ * SIDE CHANNEL (operator only): the report names `workspace_<id>` schemas with their sizes and row estimates, i.e. how
+ * much data each tenant workspace holds. Only whoever runs it sees that (an operator who already has database access);
+ * do not paste the output anywhere tenants or third parties can read it.
  */
 import { Client } from 'pg';
 

@@ -12804,8 +12804,31 @@ SQL review.
   soft-deleted rows are tombstoned by design (no DELETE grant or policy; attendance evidence and payslips are stored files;
   users are referenced by payroll and audit). (4) `user_session` has no cleanup today (account-invite cleanup uses sessions
   as evidence). (5) There is no legal-hold mechanism; nothing the job deletes is payroll or attendance data, so no open
-  payroll period depends on it. (6) Outbox and AI steps that ran hourly when enabled now run daily with the same per-run
-  caps, so a large backlog drains more slowly. (7) WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS, OUTBOX_RETENTION_INTERVAL_MINUTES
-  and AI_RETENTION_INTERVAL_MINUTES are no longer read (a set value is ignored, not refused).
+  payroll period depends on it. (6) Outbox and AI steps that ran hourly when enabled now run daily; their per-run caps are
+  scaled by the former hourly runs one run replaces (×24 at the default interval) and bounded by a 15-minute budget per
+  step, so a day's capacity is at least the old hourly × 24 (review finding 1); the token step already ran daily and keeps
+  its cap. (7) WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS, OUTBOX_RETENTION_INTERVAL_MINUTES and AI_RETENTION_INTERVAL_MINUTES are
+  no longer read (a set value is ignored, not refused); the Worker names any that is set in one warning at boot (never
+  the value), and the production compose no longer sets them.
+- **Review follow-ups (#385):** a step that stops at its cap on 3 consecutive runs gets its own warning (streak in the
+  Worker stats hash, `dailyRetentionCappedStreaks`); one failing organisation in the AI step no longer starves the others
+  (counted, rethrown once at the end; the error carries a count only); the static scan now covers EVERY core function the
+  step code calls (allow-list or a named read-only helper) and the whole Worker source tree (every destructive core
+  function is reviewed; no DELETE / TRUNCATE on a protected table outside one listed exception, below); no workspace-schema
+  structure references a target table (static) and no foreign key outside `core` references one (live catalog); both new
+  integration specs can no longer skip (the database gate throws when the TEST database is missing).
+- **Limits of the function-body proof (stated):** the integration check parses `pg_get_functiondef` text for static
+  `DELETE FROM` / `UPDATE` targets. It cannot follow dynamic SQL, so any `EXECUTE` in an allow-listed body fails the check
+  outright, and an `UPDATE` must target an allow-listed table (today none updates anything). It does not follow a call to
+  another function from inside a body (none of today's bodies calls a writing function; `PERFORM pg_advisory_xact_lock`
+  and `set_config` only); DELETE triggers on the closure are checked separately.
+- **Finding for the owner (not changed here, out of scope):** the existing account-invite cleanup
+  (`account-invite-cleanup.job.ts`, owner-gated by WORKER_INVITE_AUTO_DELETE_ENABLED, default false) runs
+  `DELETE FROM core."user"` for a never-activated invited user. `user` matches the never-delete patterns because payroll and
+  audit reference users; an invited user who never signed in has no attendance or payroll rows, so this is listed as the
+  single reviewed exception (`KNOWN_PROTECTED_DELETE_SITES`) and any new site fails the static spec.
+- **Size report, least privilege and side channel:** recommended to run it as a dedicated login granted only `pg_monitor`
+  (or `pg_read_all_stats`) and CONNECT, which can read no row and write nothing. It prints `workspace_<id>` schema sizes,
+  a per-tenant size signal visible only to the operator running it; the output must not be shared with tenants.
 - **Residual:** the token step remains table-wide (system scope), as before; its window is fixed in SQL and it never touches
   a tenant-scoped table.

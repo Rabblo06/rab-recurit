@@ -1,4 +1,5 @@
-import { Optional } from '@nestjs/common';
+import { Logger, OnModuleInit, Optional } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { Job } from 'bullmq';
 
 import { AI_AGENT_RUN_JOB_NAME, AI_JOB_NAME_FOR_KIND, AI_TITLE_JOB_NAME, AiJobKind } from '@rab/server/engine/worker-shared/ai-jobs.contract';
@@ -12,7 +13,18 @@ import { CycleContext } from '../../core/runtime/worker-runtime';
 import { Process, Processor } from '../../core/scheduler/decorators';
 import { CONSUMER_QUEUES, SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
-import { reportDailyRetentionResult, resolveDailyRetentionConfig, runDailyRetentionCycle } from '../rab-maintenance/daily-retention.job';
+import {
+  DAILY_RETENTION_CAPPED_STAT,
+  formatCappedStreaks,
+  nextCappedStreaks,
+  parseCappedStreaks,
+  reportDailyRetentionResult,
+  resolveDailyRetentionConfig,
+  runDailyRetentionCycle,
+  warnPersistentlyCapped,
+  warnRetiredRetentionEnvVars,
+} from '../rab-maintenance/daily-retention.job';
+import { readWorkerStat } from '../rab-maintenance/maintenance.processors';
 
 /** The kind a job's data claims: a Phase 1 v1 payload is a `turn`; null = unknown / malformed. */
 export function aiJobKind(data: unknown): AiJobKind | null {
@@ -71,14 +83,21 @@ export class AiTurnConsumer {
  * rab-server import edge anywhere else).
  */
 @Processor(SCAN_QUEUES.maintenance)
-export class AiMaintenanceProcessor {
+export class AiMaintenanceProcessor implements OnModuleInit {
   constructor(
     private readonly deps: WorkerDependencies,
     private readonly retention: AiRetentionService,
     // Phase D-Q2. Always provided by AiWorkerCoreModule in the Worker graph; optional so existing unit constructions
     // keep compiling (absent ⇒ the sweep does nothing).
     @Optional() private readonly staleTurns?: AiStaleTurnSweepService,
+    // Idle-quiet E review: reads the daily retention job's capped-streak stat. Optional (unit constructions: no read).
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
+
+  /** Idle-quiet E review: at Worker boot, one warning naming any retired retention interval setting that is still set. */
+  onModuleInit(): void {
+    warnRetiredRetentionEnvVars(process.env, new Logger('DailyRetention'));
+  }
 
   /**
    * Phase D-Q2 (AI_STALE_TURN_SWEEP, default false ⇒ not scheduled; `false` here too as defence in depth): finalises AI
@@ -108,6 +127,12 @@ export class AiMaintenanceProcessor {
     const { runtimeDataSource, directDataSource, tenantContext, environmentService: env, logger } = this.deps.get();
     const config = resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) });
     const result = await runDailyRetentionCycle({ runtimeDataSource, lockDataSource: directDataSource, tenantContext, aiRetention: this.retention }, config);
+    // A step that stops at its cap run after run is not draining its backlog: count consecutive capped runs per step in the
+    // cluster-wide stats hash and warn from DAILY_RETENTION_CAPPED_WARN_RUNS on. Best effort: an unreadable stat restarts at 0.
+    const previous = parseCappedStreaks(await readWorkerStat(this.moduleRef, DAILY_RETENTION_CAPPED_STAT).catch(() => null));
+    const streaks = nextCappedStreaks(previous, result);
+    ctx.setStat(DAILY_RETENTION_CAPPED_STAT, formatCappedStreaks(streaks));
+    warnPersistentlyCapped(streaks, logger);
     const total = reportDailyRetentionResult(result, logger);
     ctx.setStat('lastDailyRetentionRows', total);
   }
