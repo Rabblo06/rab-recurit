@@ -125,6 +125,9 @@ execute|admin_list_platform_admins()|crewflow|false
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|PUBLIC|false
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|crewflow_app|true
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|crewflow|false
+execute|admin_member_directory(text,integer,integer)|PUBLIC|false
+execute|admin_member_directory(text,integer,integer)|crewflow_app|true
+execute|admin_member_directory(text,integer,integer)|crewflow|false
 execute|admin_platform_overview()|PUBLIC|false
 execute|admin_platform_overview()|crewflow_app|true
 execute|admin_platform_overview()|crewflow|false
@@ -468,6 +471,23 @@ execute|released_host_label_guard()|crewflow_app|false
 execute|released_host_label_guard()|crewflow|false
 execute|replay_failed_email(uuid,boolean)|crewflow_app|true
 execute|replay_failed_email(uuid,boolean)|crewflow|true
+execute|report_export_file_issue_link(uuid,text)|PUBLIC|false
+execute|report_export_file_issue_link(uuid,text)|crewflow_app|true
+execute|report_export_file_issue_link(uuid,text)|crewflow|false
+execute|report_export_file_purge(uuid)|PUBLIC|false
+execute|report_export_file_purge(uuid)|crewflow_app|true
+execute|report_export_file_purge(uuid)|crewflow|false
+execute|report_export_file_put(uuid,uuid,text)|PUBLIC|false
+execute|report_export_file_put(uuid,uuid,text)|crewflow_app|true
+execute|report_export_file_put(uuid,uuid,text)|crewflow|false
+execute|report_export_file_sweep_expired(integer)|PUBLIC|false
+execute|report_export_file_sweep_expired(integer)|crewflow_app|true
+execute|report_export_file_sweep_expired(integer)|crewflow|false
+execute|report_export_file_take(uuid,text)|PUBLIC|false
+execute|report_export_file_take(uuid,text)|crewflow_app|true
+execute|report_export_file_take(uuid,text)|crewflow|false
+execute|report_export_guard()|crewflow_app|false
+execute|report_export_guard()|crewflow|true
 execute|reset_attendance_post_shift()|crewflow_app|true
 execute|reset_attendance_post_shift()|crewflow|true
 execute|resolve_membership_for_session(uuid)|PUBLIC|false
@@ -490,6 +510,8 @@ execute|staff_document_offer_block(uuid,text[],date)|crewflow|true
 execute|staff_document_record_scan(uuid,text)|PUBLIC|false
 execute|staff_document_record_scan(uuid,text)|crewflow_app|true
 execute|staff_document_record_scan(uuid,text)|crewflow|true
+execute|staff_time_off_guard()|crewflow_app|false
+execute|staff_time_off_guard()|crewflow|true
 execute|suspend_workspace_membership(uuid)|PUBLIC|false
 execute|suspend_workspace_membership(uuid)|crewflow_app|true
 execute|suspend_workspace_membership(uuid)|crewflow|true
@@ -571,6 +593,9 @@ execute|worker_resolve_workspace_organisation(uuid)|crewflow|true
 execute|worker_workspace_provisioning_health()|PUBLIC|false
 execute|worker_workspace_provisioning_health()|crewflow_app|true
 execute|worker_workspace_provisioning_health()|crewflow|false
+execute|workspace_member_directory(text,integer,integer)|PUBLIC|false
+execute|workspace_member_directory(text,integer,integer)|crewflow_app|true
+execute|workspace_member_directory(text,integer,integer)|crewflow|false
 execute|workspace_metadata_state_guard()|crewflow_app|false
 execute|workspace_metadata_state_guard()|crewflow|true
 execute|workspace_schema_fingerprint(uuid)|crewflow_app|false
@@ -594,6 +619,7 @@ execute|workspace_subdomain_taken(citext,uuid)|crewflow|true
 owner|function|admin_list_audit_events(text[],uuid,timestamp with time zone,uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_list_platform_admins()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|admin_member_directory(text,integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_platform_overview()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_search_users(text,text,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_workspace_in_org(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -724,6 +750,12 @@ owner|function|register_workspace_schema(uuid)|rab_secure_owner|definer=true|sea
 owner|function|reinstate_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|released_host_label_guard()|rab_secure_owner|definer=false
 owner|function|replay_failed_email(uuid,boolean)|crewflow|definer=false
+owner|function|report_export_file_issue_link(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|report_export_file_purge(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|report_export_file_put(uuid,uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|report_export_file_sweep_expired(integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|report_export_file_take(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|report_export_guard()|crewflow|definer=false
 owner|function|reset_attendance_post_shift()|crewflow|definer=false
 owner|function|resolve_membership_for_session(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -732,6 +764,7 @@ owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=tr
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_time_off_guard()|crewflow|definer=false
 owner|function|suspend_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|unlink_provider_identities_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|user_owns_manager_workspace(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -760,6 +793,7 @@ owner|function|worker_release_dispatch_claim(text,uuid,uuid,integer)|rab_secure_
 owner|function|worker_reschedule_due_work(uuid,uuid,timestamp with time zone)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_resolve_workspace_organisation(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_workspace_provisioning_health()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|workspace_member_directory(text,integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|workspace_metadata_state_guard()|crewflow|definer=false
 owner|function|workspace_schema_fingerprint(uuid)|crewflow|definer=false
 owner|function|workspace_schema_fingerprint_lines(uuid)|crewflow|definer=false
@@ -841,6 +875,8 @@ owner|table|realtime_event|crewflow
 owner|table|refresh_token|rab_secure_owner
 owner|table|released_host_label|rab_secure_owner
 owner|table|replacement_request|crewflow
+owner|table|report_export_file|rab_secure_owner
+owner|table|report_export|crewflow
 owner|table|reserved_host_label|crewflow
 owner|table|role_field_permission|crewflow
 owner|table|role_object_permission|crewflow
@@ -858,6 +894,7 @@ owner|table|staff_document_requirement|crewflow
 owner|table|staff_document|crewflow
 owner|table|staff_profile|crewflow
 owner|table|staff_role_rate|crewflow
+owner|table|staff_time_off|crewflow
 owner|table|stored_file|crewflow
 owner|table|upgrade_migration|rab_secure_owner
 owner|table|user_auth_identity|rab_secure_owner
@@ -948,6 +985,8 @@ rls|realtime_event|enable=true|force=true
 rls|refresh_token|enable=true|force=true
 rls|released_host_label|enable=true|force=true
 rls|replacement_request|enable=true|force=true
+rls|report_export_file|enable=true|force=true
+rls|report_export|enable=true|force=true
 rls|reserved_host_label|enable=true|force=true
 rls|role_field_permission|enable=true|force=true
 rls|role_object_permission|enable=true|force=true
@@ -965,6 +1004,7 @@ rls|staff_document_requirement|enable=true|force=true
 rls|staff_document|enable=true|force=true
 rls|staff_profile|enable=true|force=true
 rls|staff_role_rate|enable=true|force=true
+rls|staff_time_off|enable=true|force=true
 rls|stored_file|enable=true|force=true
 rls|upgrade_migration|enable=true|force=true
 rls|user_auth_identity|enable=true|force=true
@@ -1133,6 +1173,10 @@ table|released_host_label|crewflow_app|
 table|released_host_label|crewflow|
 table|replacement_request|crewflow_app|S,I,U,D
 table|replacement_request|crewflow|S,I,U,D,T,R,G
+table|report_export_file|crewflow_app|
+table|report_export_file|crewflow|
+table|report_export|crewflow_app|S
+table|report_export|crewflow|S,I,U,D,T,R,G
 table|reserved_host_label|crewflow_app|
 table|reserved_host_label|crewflow|S,I,U,D,T,R,G
 table|role_field_permission|crewflow_app|S,I,U,D
@@ -1167,6 +1211,8 @@ table|staff_profile|crewflow_app|S,I,U,D
 table|staff_profile|crewflow|S,I,U,D,T,R,G
 table|staff_role_rate|crewflow_app|S,I,D
 table|staff_role_rate|crewflow|S,I,U,D,T,R,G
+table|staff_time_off|crewflow_app|S,I
+table|staff_time_off|crewflow|S,I,U,D,T,R,G
 table|stored_file|crewflow_app|S,I,U
 table|stored_file|crewflow|S,I,U,D,T,R,G
 table|upgrade_migration|crewflow_app|

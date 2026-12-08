@@ -10527,6 +10527,56 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
+## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
+- **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
+- **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
+  another venue; a staff member reaching any report; a leaked or replayed download link; a client widening its own scope
+  or adding pay columns through the request body; a CSV that runs a formula in Excel; an export kept forever; a flood of
+  exports; a person (not the Worker) writing a "ready" file; the Worker forging a link.
+- **Controls:**
+  - Layer 1/2: `PermissionGuard(report.view)` (list) / `PermissionGuard(report.export)` (request, link, download) on each
+    handler AND `ReportExportService` re-checks the same flags in the transaction. `@ManagerApplication()`: mobile
+    sessions refused. The existing flags `report.view` / `report.export` are reused (held by CEO, managers and Venue
+    Managers today; staff hold neither) — the decision text names "reports.view"; flagged for the owner.
+  - organisationId / workspaceId / requester / scope / pay and hours columns come only from the verified session and the
+    live field policy, never the body (`forbidNonWhitelisted`: `organisationId`, `includePay`, `status`, `scopeKind` → 400).
+  - Scope: a Venue Manager's export stores their venue ids (one venue if they chose one; 404 for any other venue), never
+    pay (CHECK) and never the payroll run summary (403). Everyone else is limited to the records of their resolved owner
+    (`created_by`, as the lists). Pay columns only with `payroll.view` AND the pay field visible; hours only while worked
+    time is visible. The decision is stored on the row and RE-CHECKED when a link is issued and at download: a lost
+    venue → 404, lost pay / hours access → 403 ("run the export again").
+  - Layer 3/4: every query pins organisation, workspace and requester; `core.report_export` has ENABLE + FORCE RLS in the
+    creating migration: the requester's own rows (select; insert only as a fresh pending row; update) and the Worker's
+    (`rab.actor_type = 'worker'`, organisation + workspace) select / update. No tenant context → zero rows; another user's
+    session → zero rows; another organisation / manager → 404 on list, link and download.
+  - Guard trigger `core.report_export_guard()`: identity, parameters and scope immutable; a person may only issue / burn
+    a link (only for a ready file; the database sets the 60-second lifetime and burns once, before expiry, counting one
+    download); only the Worker builds or deletes a file, with the transitions pending → ready | failed, ready → expired
+    (not before the 24 h are up), and never touches a link. No DELETE grant, owner-login parity triggers for UPDATE /
+    DELETE. A row (who exported what, when) is kept; the audit log keeps requested / ready / failed / link issued /
+    downloaded / file deleted (requested and downloaded are shipped off-host like the payroll CSV export).
+  - Link: 32 random bytes (base64url), returned once, stored only as SHA-256 (unique), sent back in a POST body (not the
+    URL, so not in access logs), single use, 60 s; an expired or used link → 404.
+  - File: built by the Worker in the export's own binding inside a savepoint (statement timeout 120 s, at most 10 MB,
+    otherwise `too_large`); kept in the row (no object-storage copy, no URL) and removed 24 h after it was ready.
+  - CSV: every cell through the payroll CSV's `csvCell` (leading `= + - @ tab CR` neutralised, quoting); money as integer
+    pence → decimal string (bigint arithmetic); hours from the stored worked minutes.
+  - Flood: 10 exports per user per rolling hour (transaction-scoped advisory lock + count, 429); the value is an assumption.
+- **Assumptions flagged (payroll / attendance figures):** report 1's gross pay is the clock-out earnings snapshot (before
+  approval / adjustments; report 5 is the approved run); "late" reuses LATE_CLOCK_IN_GRACE_MINUTES; "out of area" = a
+  clock-in fix outside the venue's geofence radius; the 48-hour column is per calendar week (WTR is a 17-week average),
+  a warning only; fill rate counts published shifts; dates are London work dates.
+- **Residual / follow-ups:** the import-boundary ratchet needs one owner-approved Worker edge
+  (`report-export.job.ts` → `modules/reports/services/report-builders.ts`); no API wake (an export waits for the next
+  15-second Worker scan); PDF later.
+- **Tests:** `report-builders.spec.ts` (formula neutralising, bigint pence, scope predicates in every query, Venue Manager
+  venue-only SQL, pay / hours columns only when stored, exceptions, 48 h edge, fill rate, unknown key builds nothing);
+  `report-exports.integration.spec.ts` (happy path; single use; expired link; mass assignment 400s; other organisation /
+  other manager / staff 404 / 403 with the link left unburnt; Venue Manager scope, 403 on the payroll summary and 404
+  after losing the venue; payroll.view lost → 403 at download; 429; zero rows without context; guard / grant / no-DELETE
+  refusals; database-fixed 60 s); `report-export.integration.spec.ts` (Worker: built once, scoped, notified, audited;
+  not_found fails at once; deleted after 24 h, no link afterwards); scheduler / registry specs.
+
 ## DigitalOcean deployment shape — Managed PostgreSQL verify-full, isolation enforce, Redis password, Cloudflare-only edge (branch feat/digitalocean-deploy-shape, 2026-11-21; owner decisions 24, 25, 26, 53; no SQL, no runtime code)
 - **Threats:** (1) the database admin URL or the crewflow_owner login reaching the runtime or a pooler (25061), or TLS
   without server verification (a network peer impersonates the cluster); (2) a host where the container hardening keys
@@ -10598,6 +10648,74 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   new cell in any locale. The reports exports (decision 29) use the same function.
 - **Tests:** `field-policy.service.spec.ts` (` =1+1`, fullwidth `＝1+1`, ` @x`, NBSP + zero-width, a control character,
   `a;=1+1`, `a,+1`, a line break, benign text quoted only); `payroll-runs.integration.spec.ts` header now quoted.
+
+## Reports export — fixes from the independent security review (branch feat/reports-async-export, 2026-11-22; CHANGED SQL, DRAFT)
+- **Medium — the one-time link was service-only:** the requester's RLS rows plus the table SELECT grant let a runtime
+  session read `csv_content` directly, and the link checks ignored `file_expires_at`. **Fix:** the CSV and its link moved
+  to `core.report_export_file`, owned by rab_secure_owner (NOLOGIN), ENABLE + FORCE RLS with only the owner-only definer
+  policy and a RESTRICTIVE deny for crewflow / crewflow_app, and no table privilege for any runtime login. Four SECURITY
+  DEFINER functions (pinned search_path, EXECUTE for crewflow_app only, each pinned to the bound organisation + workspace):
+  `report_export_file_put` and `_purge` (Worker only), `_issue_link` and `_take` (the requester only; `_take` burns the link
+  and returns the content in one UPDATE … RETURNING). Both refuse once the file has expired (`file_expires_at >
+  clock_timestamp()`), whatever the link says. None names a crewflow-owned table (R4 unchanged). `core.report_export`
+  keeps only metadata; a person can no longer UPDATE it at all (no policy; the guard refuses a non-Worker update).
+- **Medium — object flags:** besides report.view / report.export, each report needs its object flag (attendance.view for
+  hours-and-pay, exceptions and weekly hours; schedule.view for fill rate; payroll.view for the payroll run summary), checked
+  at request, at link issue and at download (403).
+- **Low — insert defaults:** a BEFORE INSERT branch of `core.report_export_guard()` sets created_at / updated_at to now(),
+  status pending, attempts 0 and clears every build column (an owner-login runtime is not bound by the INSERT column grant).
+- **Low — size budget:** enforced while building: every report query fetches at most 100,000 rows (+1 to detect more) and
+  the CSV is built line by line against the 10 MB budget, failing `too_large` before a partial file exists.
+- **Low — one export cannot block the queue (superseded by the re-review below: audit is no longer contained):** the notice and audit run in their own savepoint (a failure is logged by error
+  name and rolled back alone); an unexpected error on one export is logged and the cycle moves on (the row is retried next
+  cycle under the attempt limit).
+- **Residual (retention):** deleting the file after 24 h removes the row; the old row version stays in dead tuples until
+  vacuum, and in WAL and backups for their own retention (managed PostgreSQL: 7-day point-in-time restore). The 24-hour
+  promise is about what the application can serve, not about physical erasure.
+- **CSV cells:** the shared `csvCell` now reads values like a spreadsheet and quotes every cell (separate PR, merged in).
+- **Tests:** `report-exports.integration.spec.ts` (raw SELECT / UPDATE / DELETE of the file table refused for the runtime login
+  and the Worker; definer caller separation; link and take refused after file expiry; a backdated owner insert stored as a
+  fresh pending row; object flags 403 at request / link / download without burning the link); Worker spec (a failing notice
+  neither undoes the build nor blocks the next export; the file row gone after 24 h); `report-builders.spec.ts` (row cap,
+  byte budget while building, quoted cells).
+
+## Reports export and CSV cells — re-review follow-ups (branches feat/reports-async-export and fix/csv-cell-formula-hardening, 2026-11-22; CHANGED SQL, DRAFT)
+- **CSV cells:** a value (or split piece) that is entirely a plain decimal number (`^-?\d+(\.\d+)?$` after NFKC and the
+  leading-space strip, e.g. `-12.34`) is no longer prefixed, so a negative amount stays a number in Excel; `-1+2`, `-A1`,
+  `+12` and `-1e5` are still prefixed. Every cell stays quoted.
+- **File table tenant predicate:** the definer-only policy on `core.report_export_file` is now `CURRENT_USER =
+  rab_secure_owner AND organisation_id = core.current_org() AND workspace_id = core.current_workspace()` (USING and WITH
+  CHECK), so even a definer bound to another organisation sees nothing.
+- **File tied to its export:** a composite FK `(export_id, organisation_id, workspace_id, requested_by)` → `core.report_export
+  (id, organisation_id, workspace_id, requested_by)`; `report_export_file_put` with an unknown export or a different requester
+  fails (23503). Purging clears the content and keeps a tombstone (`purged_at`), so the PK allows one file per export, ever.
+  The "status pending" condition is not expressible as a constraint without a crewflow-owned lookup that R4/R6 forbid; it is
+  held by the Worker (row locked `FOR UPDATE SKIP LOCKED` while pending, put in the same transaction) plus put-once.
+- **Accurate claim (BC-01):** the runtime login holds no privilege on the file table, so normal code paths cannot read the
+  content or touch the link. The owner login `crewflow_owner` is a member of `rab_secure_owner` (INHERIT / SET): arbitrary
+  SQL in that session (injection) could `SET ROLE rab_secure_owner` or alter the policies. Same, owner-accepted posture as
+  every other rab_secure_owner table; it protects normal paths, not an attacker who already runs SQL.
+- **Audit is evidence (fail closed):** the `report_export.ready` / `.failed` / `.file_deleted` audit rows are written in the
+  export's own transaction; an audit failure rolls back that export's state change (it stays pending / ready) and the cycle
+  logs the error name and moves on. Only the in-app notice runs in a contained savepoint.
+- **Tests:** `field-policy.service.spec.ts` (`-12.34`, ` -12.34`, `-0.5` not prefixed; `-1+2`, `-A1`, `-12.34;=1+1`, `+12`,
+  `-1e5` prefixed); `report-exports.integration.spec.ts` (put with an unknown export or another requester → 23503, a second put
+  → 23505; take with another organisation bound → NULL and the link still usable); Worker spec (a failing audit write leaves
+  the export pending, logs `AuditDown` without the message, the next export still builds, and it builds next cycle; the
+  expired file leaves a content-less tombstone).
+
+## Reports export — expired-file sweep (final review, branch feat/reports-async-export, 2026-11-24; ADDED SQL, DRAFT)
+- **Finding (Low):** the Worker's purge was driven by the export's status (`ready` and past expiry), so a file stored for an
+  export that ended `failed` or `expired` (a Worker bug) would keep its content at rest forever.
+- **Control:** `core.report_export_file_sweep_expired(limit)` (SECURITY DEFINER, owner rab_secure_owner, pinned search_path,
+  EXECUTE for crewflow_app only, Worker only) clears the content and sets `purged_at` for every file of the bound workspace
+  whose own `file_expires_at` has passed, whatever the export's status (at most 1..1000 rows per call). The report-export
+  cycle runs it over every routable workspace at most once an hour per Worker process (a write transaction per workspace);
+  a failure is logged by error name and the cycle moves on.
+- **Tests:** Worker spec (a file stored for a failed export survives the status-based cycle, is left alone before expiry,
+  and is cleared by the sweep after 24 h, the export staying failed); `report-exports.integration.spec.ts` (a person calling
+  the sweep → 42501); adapter parity (the processor passes the hourly sweep switch).
+
 
 
 ## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
@@ -11357,6 +11475,33 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   view or definer, and under FORCE RLS a view's owner is itself subject to the table's policies, so it needs a dedicated
   NOLOGIN owner role plus a policy branch for it, or a SECURITY DEFINER read function owned by a role that is not
   `crewflow`. That is new role SQL of its own, so it is logged as a follow-up rather than added to this PR.
+- **Worker read branch (#340 follow-up, PayrollAdjustmentWorkerRead1786723420000, 2026-12-08; approved under the owner's
+  blanket SQL approval, logged for the owner, independent review follows):** the payroll run summary report (owner
+  decision 29) is built by the Worker as the worker actor (`rab.actor_type = 'worker'`, no user), so without a branch for
+  it the report read zero adjustment lines and its Corrections / Bonuses / Expenses / Total columns and adjustment-only
+  rows disagreed with the run view. `payroll_adjustment_select` USING now reads
+  `TENANT AND (workspace non-venue manager OR own approved line OR (rab.actor_type = 'worker' AND status = 'approved'))`:
+  the worker predicate of `payroll_record_holiday_pay_select`, narrowed (#340 review hardening) to APPROVED lines, the
+  only lines the run summary counts; a pending, rejected or voided line is never visible to the worker actor. SELECT
+  only: no write policy, grant or other object changes. The branch stays under the tenant predicate: no tenant bound =
+  zero rows, and the Worker only ever sees the organisation and workspace of the export it is building
+  (`runScopedForOrg`), not another workspace of the same organisation. The report and the run view share ONE implementation
+  (`loadPayrollRunView` + `loadRunAdjustmentLines`), so they cannot drift apart. The migration replaces only the exact
+  stored predicate (deparsed text, shape and the table's policy set checked before and after, in one transaction);
+  down() restores the exact old one and refuses any other state.
+  - *Residual (BC-01, the same as holiday pay):* `rab.actor_type` is a custom GUC that the runtime role can set, so the
+    branch holds only while TenantContextService is the only code that sets it. `worker-actor-type-trusted-only.spec.ts`
+    fences this statically (no raw `set_config` of the marker in rab-server / rab-worker; `actorType: 'worker'` only in
+    allow-listed files). An injected statement on the runtime login could set it and read the bound workspace's
+    APPROVED adjustment lines, reason text included (never a pending or rejected line, never another workspace or
+    organisation). That remaining exposure is the accepted G-02 / BC-01 class.
+  - *Tests:* `payroll-adjustments.integration.spec.ts`: the report built under the Worker binding is byte-identical to the
+    run's CSV export (adjustment columns, total, the two adjustment-only rows); the worker actor with no tenant bound gets
+    zero rows; bound to A's workspace it gets exactly A's approved lines (pending / rejected rows exist and are not
+    returned); bound to another organisation, or to a second workspace of the same organisation, it gets none of
+    workspace 1's; a staff member without an approved line of their own
+    and a Venue Manager still get zero. `payroll-adjustment-worker-read-sql.spec.ts` covers the statements, the semantic
+    golden hashes, and the refusal of any unexpected state.
 
 ## Rolled-up holiday pay: per-organisation setting and a frozen per-record line (Lane P2, M5, owner decision 4 / assumption A3, branch feat/payroll-holiday-pay, 2026-11-21; NEW SQL: PayrollHolidayPay1786723110000, DRAFT for owner review)
 - **Asset / actors:** the holiday pay added to every approved shift, and the rule that decides it. Attackers considered: a
@@ -11473,7 +11618,102 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
   registration are not built (server route missing).
 
-
+## Staff time off: requested by staff, approved by a manager, a hard block on new offers (branch feat/staff-time-off, 2026-11-24; owner decisions 42 and 48; DRAFT SQL StaffTimeOffSchema1786723230000)
+- **Surface:** a new core table `core.staff_time_off` (date ranges per staff member, organisation_id + workspace_id, FORCE
+  RLS) and nine routes: staff `GET/POST /rest/v1/me/time-off`, `POST /rest/v1/me/time-off/:id/cancel` (staff app only,
+  `offer.respond`); managers `GET /rest/v1/time-off?status=`, `GET/POST /rest/v1/staff/:staffProfileId/time-off`,
+  `POST /rest/v1/time-off/:id/approve|decline|cancel` (`staff.view` to read, `staff.edit` to decide or enter). It touches
+  another person's data (a staff member's absences) and which offers, and therefore which paid work, a person can get.
+- **Threats:** a staff member reading or cancelling a colleague's time off, or approving their own; a manager of another
+  workspace / organisation reading or deciding it; a Venue Manager seeing absences; a client naming `organisationId`,
+  `status`, `staffUserId` or `decidedBy`; a direct insert naming someone else; deleting the history; an offer slipping
+  through on a blocked day (time zone, overnight shift, daylight saving, time off approved after the offer was sent, or a
+  caller whose RLS view of the table is empty).
+- **Controls:** five layers. (1) PermissionGuard on every handler; (2) the same flag re-checked first in
+  `StaffTimeOffService` (403 before any read); (3) scope: a manager reaches only staff they created
+  (`StaffService.findOwnedProfileTx`) in the bound organisation and workspace, a staff member only rows with their own
+  profile AND user id — 404 otherwise; (4) RLS tenant predicate on every policy; (5) per-actor policies: managers =
+  non-venue, non-archived `core.manager_profile` of the bound workspace, never on their own row (no self-approval), INSERT
+  only approved rows they requested and decided, UPDATE only requested/approved rows into a decision or a cancellation;
+  staff = `staff_user_id = core.current_uid()`, INSERT only `requested` rows for themselves, UPDATE only their own
+  still-requested row to `cancelled`. Column UPDATE grants (decision / cancellation columns only), no DELETE grant (time off
+  is declined or cancelled, never deleted), grant-parity triggers hold the owner login to the same (UPDATE allow-list,
+  DELETE, TRUNCATE). Mutations are named actions checked by `assertTransition(STAFF_TIME_OFF_TRANSITIONS)` and written as a
+  compare-and-set on the previous status. Audit rows (`staff_time_off.*`, not shipped off-host) carry ids and dates only,
+  never the note or the decline reason. The offer block (`assertNoApprovedTimeOff`) runs in `assertStaffEligibleForOffer`
+  (every send path) and again in `applyOfferConfirmation`; it computes the organisation-local first day (start) and last
+  day (end − 1 µs) with `AT TIME ZONE core.organisation.timezone` in one statement and FAILS CLOSED (409
+  `STAFF_TIME_OFF_UNVERIFIABLE`) when no organisation is visible or the session is not one whose RLS shows that staff
+  member's time off — never a silent pass. Overlapping approved ranges are refused by an exclusion constraint (409).
+- **Transition guard (closes the earlier RLS gap):** RLS sees the old row (USING) and the new row (WITH CHECK) separately
+  and permissive policies are OR-ed, so the manager UPDATE policy alone cannot pair a specific old status with a specific
+  new one (it would allow approved → approved / declined). `core.staff_time_off_guard()` (BEFORE UPDATE, SECURITY INVOKER,
+  `search_path = pg_catalog, pg_temp`, owned by crewflow, no EXECUTE for PUBLIC) mirrors `STAFF_TIME_OFF_TRANSITIONS` at
+  the database layer (any other edge, including an UPDATE that keeps the status, is 23514), keeps `decided_by` /
+  `decided_at` unchanged on a cancellation, and refuses a decision whose decider is the staff member. The service still
+  refuses the same edges first (409); the guard is the backstop for any caller that skips the service. The same function
+  also fires BEFORE INSERT (`staff_time_off_insert_guard`): every timestamp is the database clock — on INSERT `created_at`,
+  `updated_at` and any `decided_at` / `cancelled_at` are set to `now()`; on UPDATE `updated_at` is set to `now()`, and so is
+  `decided_at` on a decision and `cancelled_at` on a cancellation — so no caller can backdate a request or a decision. The
+  approve and cancel routes bind an empty-body DTO, so a body field such as `decidedBy` or `status` is a 400, never
+  silently ignored. A caller with staff.edit but no live non-venue manager profile is refused by the INSERT policy (42501),
+  which the service answers as 404 (out of scope), never a 500.
+- **Confirmed work (decision 99, lead default a):** approving time off, and entering it (approved at once), is refused with
+  409 `STAFF_TIME_OFF_CONFIRMED_CLASH`, listing the clashing assignment ids, while the staff member holds a `confirmed` (or
+  `completed`) assignment touching any organisation-local day of the range — the same day rule as the offer block (start
+  and end − 1 µs `AT TIME ZONE core.organisation.timezone`, on the seat's own window). The check and the confirmation's
+  time-off check both take a per-staff transaction advisory lock first, so an approval and a confirmation for one person
+  serialise instead of both passing on stale reads. Paths that change a confirmed assignment's time: none widen it. The seat
+  window is written at send (checked by `assertStaffEligibleForOffer`) and re-checked at confirmation; the only later write
+  is the replacement/standby confirmation moving the window start up to `now()` (a subset, never a new day); shift time edits
+  are DRAFT-only and never touch a seat's window.
+- **SECURITY TRADE-OFF (owner may veto):** `staff_profile_id ↔ staff_user_id` consistency is enforced by the service (it
+  copies the user id from the profile it scoped), not by a constraint: a core table cannot name the workspace-schema
+  staff_profile. Only the owner connection could write an inconsistent row (profile X, user Y). Both readers key on both ids,
+  so such a row is inert for everyone else: the offer block matches BOTH ids (it blocks neither X's real user nor Y's own
+  profile), and the overlap exclusion is keyed on workspace + staff_profile_id + staff_user_id, so it never refuses X's
+  genuine approval. Neither list shows it either: both match the profile on both ids.
+- **Flagged assumptions:** requested (unapproved) time off does not block (reading of decision 42); a staff member cannot
+  withdraw APPROVED time off (they ask a manager); a manager cancels only approved time off and declines requests; time off
+  that already ended is refused (it blocks nothing); a manager never decides their own time off; the existing flags are
+  reused (staff.view / staff.edit / offer.respond), no permission migration; custom workspace members see no time off (the
+  RLS second predicate); no notifications yet (a new notification type needs a CHECK change = more owner SQL); decision 99
+  (lead default a): time off is never approved over confirmed work (409 with the assignment ids, a manager cancels or
+  reassigns the shift first), and a `completed` assignment counts as confirmed work (the statuses the no-double-booking
+  exclusion treats as booked); a staff member may still REQUEST time off over a confirmed shift (requests block nothing);
+  decision 101 (owner decision PENDING): a CEO whose `manager_profile.workspace_id` is NULL is not a time-off reader (the
+  check's `reader` predicate needs a live non-venue manager profile OF the bound workspace, the same sessions RLS shows the
+  rows to). In practice they never reach that check: `staff_profile_select` also admits a manager only through
+  `manager_profile.workspace_id`, so the staff profile is invisible and every offer send is refused 404 `Staff member not
+  found.` and every confirmation 409 `This staff member can no longer be confirmed.` (fail closed, never a pass; the time-off
+  check would answer 409 `STAFF_TIME_OFF_UNVERIFIABLE`). The predicate is deliberately unchanged; the owner either accepts
+  this, or CEO profiles get a workspace stamped (a data/onboarding change, not a looser check). Pinned by an integration
+  test.
+- **Tests:** `staff-time-off.integration.spec.ts` (zero rows without tenant context; request → approve → send refused
+  409 and cancel lifts it; requested does not block; approval after send stops confirmation with the claim rolled back;
+  23:30 UTC in a UTC+1 organisation; overnight, end-at-midnight and daylight-saving day computation on real PostgreSQL;
+  fail-closed without tenant context and for a Venue Manager session; staff cannot read / cancel a colleague's row (404),
+  insert approved rows or decide (42501, routes 401/403); raw inserts with someone else's staff_user_id 42501; Venue
+  Manager sees nothing; other workspace / organisation 404; revoked flag 403 with nothing written; forbidden body fields
+  400 (also on the empty-body approve / cancel routes); no DELETE privilege and immutable columns 42501; re-decision 409;
+  the database guard refusing a raw re-decision, re-stamp or decision-rewriting cancellation 23514; overlapping approval
+  409; audit without the note; approving or entering over a confirmed shift 409 `STAFF_TIME_OFF_CONFIRMED_CLASH` with the
+  ids, the next day approvable; an owner-written inconsistent approved row does not block the genuine approval; raw
+  backdated INSERT / decision / cancellation stamped `now()`; staff.edit without a live manager profile 404; the offer block
+  for a CEO sender; two real connections interleaving an approval and a confirmation for the same staff and day in both
+  orders, the second waiting on the advisory lock and then refused 409 `STAFF_TIME_OFF` / `STAFF_TIME_OFF_CONFIRMED_CLASH`;
+  decision 101 pinned: a CEO with a NULL profile workspace gets 404 on send and 409 on confirm, the same confirmation going
+  through once the profile is bound again; a staff member naming a manager as decider is refused by RLS 42501, naming
+  themselves by the guard trigger 23514), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
+  CHECK), `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
+  `staff-time-off-transitions.spec.ts`, `StaffTimeOffTab.spec.tsx` (console: named actions with an empty body, decline
+  needs a reason, cancel confirms first, 403 shows no add form).
+- **Console:** a "Time off" tab in the staff detail panel (`features/users/StaffTimeOffTab.tsx`) lists that staff member's
+  time off from `GET /staff/:id/time-off` and offers only the edges the server allows (approve / decline with a reason for
+  requests, cancel for approved, add approved time off); it never sends a status, an organisation or a person id in a body.
+- **Residual:** no staff app (iPhone / mobile) request screen yet, so staff requests arrive only through the API; no
+  workspace-wide pending list in the console (the route exists); the block is checked at send and at confirmation only,
+  not at staff accept (the confirmation re-check covers it).
 
 ## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
 - **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it
@@ -11689,6 +11929,67 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   below the level is dropped, ahead still served, inactive unchanged, called once inside resolve()),
   `placeholder-fingerprints.spec.ts` (C-1c and the merge gate), `provisioning-drafts.integration.spec.ts` (the installed
   body is the level-27 body byte for byte), goldens.
+
+## 2026-11-24 — Members directory and platform-admin member directory (DRAFT SQL AdminMemberDirectory1786723400000; rebuilt on main 2026-12-07, branch feat/member-directories)
+
+- **Asset:** names and email addresses of workspace members; across organisations, every user's name, email, status and
+  organisation name plus pending invitation emails.
+- **Threat:** a workspace member enumerates another workspace's or organisation's members; a non-admin reaches the
+  cross-organisation list; private profile fields, tokens or invitation secrets leak; the call works with no tenant context.
+- **Controls:** `GET /rest/v1/members/directory`: `JwtAuthGuard` + `@ManagerApplication()` + the class-level
+  `PermissionGuard(ROLE_VIEW)` like every other Members route; `MembersService.directory` re-checks role.view first (403
+  before any read: jobs and other services never pass the guard), then requires a bound workspace and an ACTIVE membership
+  row; the SECURITY DEFINER function re-checks the active membership from `core.current_uid/current_org/current_workspace`
+  (never a parameter) and the service projects only userId, firstName, lastName, email. A Venue Manager and a custom
+  workspace member (with or without staff.view) hold no role.view: 403 at the route and the service. **Owner decision 103
+  (option b, for now):** role.view is checked at the route (PermissionGuard) and in the service (MembersService.directory)
+  only, not inside the definer, and the frozen R4 list is unchanged. A check in the definer would mean a rab_secure_owner
+  definer reading `core.role_permission` and `core.permission`, two crewflow-owned tables that are not in R4
+  (`secure-owner-invariants.ts`, "may only shrink by an owner-reviewed change"); the migration self-check refuses that
+  (`r4-table-added`). **Residual:** an active member of the bound workspace without role.view who calls
+  `core.workspace_member_directory` directly as the runtime role gets the four fields (userId, firstName, lastName, email) of
+  their own workspace's active and suspended members — the data the route and the service refuse them with 403.
+  `GET /rest/v1/admin/users/directory`: `JwtAuthGuard` + `PlatformAdminGuard`, `assertActivePlatformAdmin` in the service,
+  `core.is_active_platform_admin(core.current_uid())` in the function; EVERY search shorter than 3 characters after
+  trimming, an empty or missing one included, is a 400 `SEARCH_TOO_SHORT` in the service and 22023 in the function, so
+  there is no "list everyone" call; audited as `admin.user_searched` with kind member_directory, page, result count, the
+  result ids, and an HMAC-SHA256 of the normalised search term (never the term itself) under a key derived from the
+  existing `APP_SECRET` with HKDF-SHA256 (info `crewflow-admin-member-directory-search-v1`, empty salt, 32 bytes;
+  `member-directory-search-hash.ts`). No new environment variable (a deploy cannot crash-loop on it); a missing secret
+  throws before any read (fail closed, never an unkeyed fallback). Both: `search_path = pg_catalog, pg_temp`, owner rab_secure_owner, EXECUTE revoked from PUBLIC and
+  crewflow, granted to crewflow_app only; page ≤ 1,000,000, limit ≤ 100, search ≤ 100 chars (DTO 400 and function 22023).
+  No token, hash or credential column is read.
+- **New policy:** `workspace_directory_definer_select` (SELECT, TO rab_secure_owner) on `core.workspace_membership`:
+  bound organisation + workspace AND the transaction-local setting `rab.member_directory = 'on'`. Only
+  `core.workspace_member_directory` sets it (`set_config(..., true)`, after its membership and paging checks) and clears it
+  before returning, so the four other rab_secure_owner definers that read workspace_membership
+  (`resolve_membership_for_user`, `resolve_membership_for_session`, `suspend_workspace_membership`,
+  `reinstate_workspace_membership`) see exactly what they saw before. The runtime login can set the same setting, but the
+  policy names rab_secure_owner only, so that grants crewflow_app nothing. workspace_membership is already in the frozen R4
+  list. The directory function is VOLATILE (it sets a setting); the admin function stays STABLE.
+- **Migration shape:** one transaction (refused otherwise), pre-flight (refuses if any of the three objects already
+  exists), a catalog post-condition before commit (each function's owner, SECURITY DEFINER, volatility, search_path and ACL;
+  the policy's command, roles and stored predicate), then `secureOwnerInvariantViolations()`; `down()` refuses a partial
+  state instead of `DROP ... IF EXISTS`. SQL kept as data in `core/admin-member-directory-sql.ts`.
+- **Tests:** `member-directory.integration.spec.ts` (401, foreign workspace and organisation absent, four fields only,
+  paging/organisationId 400, non-admin 403, 42501 with no context and with a foreign workspace bound; a Venue Manager and a
+  custom member with and without staff.view 403; the four other secure-owner definers return unchanged output with a second
+  member in the workspace, with the setting off and on; the admin search under 3 characters, empty and missing included,
+  400 at the route and the service and 22023 in the function; the audit row carrying
+  the result ids and the keyed search hash, which is neither the old unkeyed SHA-256 nor the hash under another key, not
+  the term); `admin-member-directory-sql.spec.ts`; `member-directory-search-hash.spec.ts` (not sha256(prefix + term), two
+  keys give two hashes, a missing secret throws);
+  `admin-panel-routes.integration.spec.ts` (401/403 lists and layer-2 refusal include the new route/service).
+- **Rebuild notes (2026-12-07):** first written in 84ef484aa and reverted from the UI clean-up (d92a934fd); re-applied on
+  current main with the same SQL and timestamp (1786723400000 collides with no migration on main or in an open PR). The
+  service now projects the workspace directory explicitly to the four fields, so a future column in the function cannot
+  leave through the route; the new policy has its reviewed line in `REVIEWED_MIGRATION_DRIFT` (migration-security-check).
+- **Residual:** the admin directory reads `core.organisation_invitation`, `core.member_invitation` and `core."user"` (all
+  three FORCE RLS) through their existing `*_secure_owner_definer` policies for rab_secure_owner; it is read-only and
+  audited, but it is a cross-organisation listing by design (platform admins only). The audited search hash is keyed
+  (HMAC under an APP_SECRET-derived key): a reader of the audit log alone cannot confirm a guessed term; someone who also
+  holds APP_SECRET can, which is how a review confirms what was searched for. Rotating APP_SECRET changes the key, so
+  hashes recorded before a rotation can no longer be matched (the result ids still say what was returned).
 
 ## SMTP-TLS-01: STARTTLS required for outbound SMTP and the admin SMTP probes; plain-text SMTP refused in production; admin SMTP test gated by step-up and never using the stored password (branch fix/smtp-require-tls, 2026-12-07, review fixes 2026-12-08; no SQL)
 - **Finding (security finding format, architecture §5.8).** Severity: **Medium** (confidentiality of credentials and of

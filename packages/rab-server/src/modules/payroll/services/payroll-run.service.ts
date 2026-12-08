@@ -29,7 +29,7 @@ import { NotificationService } from '../../notification/services/notification.se
 import { FieldPolicy, FieldPolicyService } from '../../identity/member-access/field-policy.service';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
 import { activePeriods, Allocation, allocateRecords, PeriodRef, periodsById } from './payroll-allocation';
-import { AdjustmentLine, AdjustmentTotals, adjustmentTotals, PayrollAdjustmentService } from './payroll-adjustment.service';
+import { AdjustmentLine, AdjustmentTotals, adjustmentTotals, loadRunAdjustmentLines, PayrollAdjustmentService } from './payroll-adjustment.service';
 import { HolidayPayService } from './holiday-pay.service';
 
 type Flag = typeof PermissionFlag.PAYROLL_VIEW | typeof PermissionFlag.PAYROLL_CALCULATE | typeof PermissionFlag.PAYROLL_APPROVE | typeof PermissionFlag.PAYROLL_MARK_PAID;
@@ -621,15 +621,28 @@ export class PayrollRunService {
   }
 
   private async view(m: EntityManager, ctx: AuthContext, runId: string): Promise<RunView> {
-    const t = businessTables(m);
-    const [run] = await m.query(
-      `SELECT r.id, r.status, r.period_id, r.prepared_at, r.finalised_at,
+    return loadPayrollRunView(m, ctx.organisationId!, ctx.workspaceId!, runId);
+  }
+}
+
+/**
+ * The run's per-staff view from the immutable line snapshot, with the run's approved adjustments (owner decision 3) and
+ * the lines' frozen holiday pay (owner decision 4). No permission check: every caller checks first (`PayrollRunService`
+ * per request; the reports Worker job re-reads the requester's checked, stored decision). The ONE implementation of the
+ * run view: the run detail, every action's response, the CSV export and the payroll run summary report (owner decision
+ * 29) all read it.
+ */
+export async function loadPayrollRunView(m: EntityManager, organisationId: string, workspaceId: string, runId: string): Promise<RunView> {
+  const t = businessTables(m);
+  const [run] = await m.query(
+    `SELECT r.id, r.status, r.period_id, r.prepared_at, r.finalised_at,
               (SELECT u.first_name || ' ' || u.last_name FROM core."user" u WHERE u.id = r.prepared_by) AS prepared_by_name,
               (SELECT u.first_name || ' ' || u.last_name FROM core."user" u WHERE u.id = r.finalised_by) AS finalised_by_name
-         FROM ${t.payroll_run} r WHERE r.id = $1 AND r.workspace_id = $2`, [runId, ctx.workspaceId]);
-    const period = (await periodsById(m, ctx.organisationId!, [run.period_id])).get(run.period_id) ?? null;
-    const staff: Array<Record<string, unknown>> = await m.query(
-      `SELECT l.staff_profile_id, u.first_name, u.last_name, sp.staff_ref, count(*)::int AS records, sum(l.worked_minutes)::int AS minutes,
+         FROM ${t.payroll_run} r WHERE r.id = $1 AND r.workspace_id = $2`, [runId, workspaceId]);
+  if (!run) throw new NotFoundException('Payroll run not found.');
+  const period = (await periodsById(m, organisationId, [run.period_id])).get(run.period_id) ?? null;
+  const staff: Array<Record<string, unknown>> = await m.query(
+    `SELECT l.staff_profile_id, u.first_name, u.last_name, sp.staff_ref, count(*)::int AS records, sum(l.worked_minutes)::int AS minutes,
               sum(l.amount_pence) AS gross, count(*) FILTER (WHERE l.late_approval)::int AS late,
               -- Review fix 2: a holiday line created after the run was finalised never counts (the DB also refuses it).
               COALESCE(sum(h.holiday_pay_pence) FILTER (WHERE r.finalised_at IS NULL OR h.created_at <= r.finalised_at), 0) AS holiday,
@@ -643,54 +656,53 @@ export class PayrollRunService {
         WHERE l.run_id = $1
         GROUP BY l.staff_profile_id, u.first_name, u.last_name, sp.staff_ref, ps.id, d.file_id, d.uploaded_at
         ORDER BY u.first_name, u.last_name`, [runId]);
-    const adjustmentLines = await this.adjustments.linesForRun(m, ctx, runId);
-    const adjByStaff = new Map<string, RunAdjustmentLine[]>();
-    for (const a of adjustmentLines) adjByStaff.set(a.staffProfileId, [...(adjByStaff.get(a.staffProfileId) ?? []), { id: a.id, kind: a.kind, amountPence: a.amountPence, correctsPayrollRecordId: a.correctsPayrollRecordId }]);
-    // Owner decision 3: a staff member whose only pay in this run is an adjustment still gets a row (and a payslip).
-    const lineStaff = new Set(staff.map((s) => s.staff_profile_id as string));
-    const adjustmentOnly = [...adjByStaff.keys()].filter((id) => !lineStaff.has(id));
-    if (adjustmentOnly.length) {
-      const extra: Array<Record<string, unknown>> = await m.query(
-        `SELECT sp.id AS staff_profile_id, u.first_name, u.last_name, sp.staff_ref, 0 AS records, 0 AS minutes, 0 AS gross, 0 AS late, 0 AS holiday,
+  const adjustmentLines = await loadRunAdjustmentLines(m, organisationId, workspaceId, runId);
+  const adjByStaff = new Map<string, RunAdjustmentLine[]>();
+  for (const a of adjustmentLines) adjByStaff.set(a.staffProfileId, [...(adjByStaff.get(a.staffProfileId) ?? []), { id: a.id, kind: a.kind, amountPence: a.amountPence, correctsPayrollRecordId: a.correctsPayrollRecordId }]);
+  // Owner decision 3: a staff member whose only pay in this run is an adjustment still gets a row (and a payslip).
+  const lineStaff = new Set(staff.map((s) => s.staff_profile_id as string));
+  const adjustmentOnly = [...adjByStaff.keys()].filter((id) => !lineStaff.has(id));
+  if (adjustmentOnly.length) {
+    const extra: Array<Record<string, unknown>> = await m.query(
+      `SELECT sp.id AS staff_profile_id, u.first_name, u.last_name, sp.staff_ref, 0 AS records, 0 AS minutes, 0 AS gross, 0 AS late, 0 AS holiday,
                 ps.id AS payslip_id, ps.version, ps.net_pence, ps.net_source, ps.paid_at, ps.payment_reference, d.file_id, d.uploaded_at,
                 (SELECT f.original_filename FROM core.stored_file f WHERE f.id = d.file_id) AS filename
            FROM ${t.staff_profile} sp JOIN core."user" u ON u.id = sp.user_id
            LEFT JOIN ${t.payslip} ps ON ps.run_id = $1 AND ps.staff_profile_id = sp.id
            LEFT JOIN ${t.payslip_document} d ON d.payslip_id = ps.id AND d.version = ps.version
-          WHERE sp.id = ANY($2::uuid[]) AND sp.workspace_id = $3`, [runId, adjustmentOnly, ctx.workspaceId]);
-      staff.push(...extra);
-      staff.sort((a, b) => `${a.first_name} ${a.last_name}`.localeCompare(`${b.first_name} ${b.last_name}`));
-    }
-    const rows: RunStaffRow[] = staff.map((s) => {
-      const document = s.file_id ? { fileId: s.file_id as string, filename: (s.filename as string) ?? null, version: Number(s.version), uploadedAt: iso(s.uploaded_at)! } : null;
-      const adjustments = adjByStaff.get(s.staff_profile_id as string) ?? [];
-      const adj = adjustmentTotals(adjustments);
-      const grossPence = assertSafePence(Number(s.gross), 'run staff gross');
-      const holidayPayPence = assertSafePence(Number(s.holiday), 'run staff holiday pay');
-      return {
-        staffProfileId: s.staff_profile_id as string, staffName: `${s.first_name} ${s.last_name}`, staffRef: (s.staff_ref as string) ?? null,
-        records: Number(s.records), minutes: Number(s.minutes), grossPence, lateCount: Number(s.late), holidayPayPence,
-        ...adj, totalPence: assertSafePence(grossPence + holidayPayPence + adj.adjustmentsPence, 'run staff total'), adjustments,
-        payslip: s.payslip_id ? {
-          id: s.payslip_id as string, status: s.paid_at ? 'paid' : document ? 'available' : 'processing', version: Number(s.version), document,
-          netPence: s.net_pence == null ? null : assertSafePence(Number(s.net_pence), 'payslip.net_pence'), netSource: (s.net_source as 'provider_document') ?? null,
-          paidAt: iso(s.paid_at), paymentReference: (s.payment_reference as string) ?? null,
-        } : null,
-      };
-    });
-    const sum = (pick: (r: RunStaffRow) => number, label: string) => assertSafePence(rows.reduce((n, r) => n + pick(r), 0), label);
-    return {
-      id: run.id, status: run.status, period, preparedAt: iso(run.prepared_at)!, preparedByName: run.prepared_by_name ?? null,
-      finalisedAt: iso(run.finalised_at), finalisedByName: run.finalised_by_name ?? null,
-      totals: {
-        records: rows.reduce((n, r) => n + r.records, 0), staff: rows.length, minutes: rows.reduce((n, r) => n + r.minutes, 0),
-        grossPence: sum((r) => r.grossPence, 'run gross total'), lateCount: rows.reduce((n, r) => n + r.lateCount, 0),
-        holidayPayPence: sum((r) => r.holidayPayPence, 'run holiday pay total'),
-        correctionsPence: sum((r) => r.correctionsPence, 'run corrections total'), bonusesPence: sum((r) => r.bonusesPence, 'run bonuses total'),
-        expensesPence: sum((r) => r.expensesPence, 'run expenses total'), adjustmentsPence: sum((r) => r.adjustmentsPence, 'run adjustments total'),
-        totalPence: sum((r) => r.totalPence, 'run total'),
-      },
-      staff: rows,
-    };
+          WHERE sp.id = ANY($2::uuid[]) AND sp.workspace_id = $3`, [runId, adjustmentOnly, workspaceId]);
+    staff.push(...extra);
+    staff.sort((a, b) => `${a.first_name} ${a.last_name}`.localeCompare(`${b.first_name} ${b.last_name}`));
   }
+  const rows: RunStaffRow[] = staff.map((s) => {
+    const document = s.file_id ? { fileId: s.file_id as string, filename: (s.filename as string) ?? null, version: Number(s.version), uploadedAt: iso(s.uploaded_at)! } : null;
+    const adjustments = adjByStaff.get(s.staff_profile_id as string) ?? [];
+    const adj = adjustmentTotals(adjustments);
+    const grossPence = assertSafePence(Number(s.gross), 'run staff gross');
+    const holidayPayPence = assertSafePence(Number(s.holiday), 'run staff holiday pay');
+    return {
+      staffProfileId: s.staff_profile_id as string, staffName: `${s.first_name} ${s.last_name}`, staffRef: (s.staff_ref as string) ?? null,
+      records: Number(s.records), minutes: Number(s.minutes), grossPence, lateCount: Number(s.late), holidayPayPence,
+      ...adj, totalPence: assertSafePence(grossPence + holidayPayPence + adj.adjustmentsPence, 'run staff total'), adjustments,
+      payslip: s.payslip_id ? {
+        id: s.payslip_id as string, status: s.paid_at ? 'paid' : document ? 'available' : 'processing', version: Number(s.version), document,
+        netPence: s.net_pence == null ? null : assertSafePence(Number(s.net_pence), 'payslip.net_pence'), netSource: (s.net_source as 'provider_document') ?? null,
+        paidAt: iso(s.paid_at), paymentReference: (s.payment_reference as string) ?? null,
+      } : null,
+    };
+  });
+  const sum = (pick: (r: RunStaffRow) => number, label: string) => assertSafePence(rows.reduce((n, r) => n + pick(r), 0), label);
+  return {
+    id: run.id, status: run.status, period, preparedAt: iso(run.prepared_at)!, preparedByName: run.prepared_by_name ?? null,
+    finalisedAt: iso(run.finalised_at), finalisedByName: run.finalised_by_name ?? null,
+    totals: {
+      records: rows.reduce((n, r) => n + r.records, 0), staff: rows.length, minutes: rows.reduce((n, r) => n + r.minutes, 0),
+      grossPence: sum((r) => r.grossPence, 'run gross total'), lateCount: rows.reduce((n, r) => n + r.lateCount, 0),
+      holidayPayPence: sum((r) => r.holidayPayPence, 'run holiday pay total'),
+      correctionsPence: sum((r) => r.correctionsPence, 'run corrections total'), bonusesPence: sum((r) => r.bonusesPence, 'run bonuses total'),
+      expensesPence: sum((r) => r.expensesPence, 'run expenses total'), adjustmentsPence: sum((r) => r.adjustmentsPence, 'run adjustments total'),
+      totalPence: sum((r) => r.totalPence, 'run total'),
+    },
+    staff: rows,
+  };
 }

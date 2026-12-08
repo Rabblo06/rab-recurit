@@ -18,7 +18,7 @@
  *   R256  0e0a6edd (Phase D, published sha256:d7750043…) = main at 3df7855c: R254 + OutboxClaimIndexes1786721440000 +
  *         RefreshTokenReplacedByIndex1786721450000.
  *   R276  main as it stands when the 0.7.0 chain merges (lead decision 100, fix (b) of review round 4 step 6). Built from
- *         main d8e76f9c9's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
+ *         main 7c50d0dcf's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
  *   R284  release 0.7.0 = R276 + RELEASE_0_7_0_NEW_MIGRATIONS (appended in that order).
  *
  * MERGE CONDITION (tracked by the lead): R276 and R284 MUST be regenerated from CURRENT main immediately before the 0.7.0
@@ -167,7 +167,7 @@ const R254_NAMES: readonly string[] = Object.freeze([
 const R256_NAMES: readonly string[] = Object.freeze([...R254_NAMES, 'OutboxClaimIndexes1786721440000', 'RefreshTokenReplacedByIndex1786721450000']);
 
 /**
- * R276: main d8e76f9c9's migration set (generated from its core/migrations directory). REGENERATE FROM CURRENT MAIN
+ * R276: main 7c50d0dcf's migration set (generated from its core/migrations directory). REGENERATE FROM CURRENT MAIN
  * IMMEDIATELY BEFORE THE 0.7.0 CHAIN MERGES (see the header).
  */
 const R276_NAMES: readonly string[] = Object.freeze([
@@ -178,6 +178,8 @@ const R276_NAMES: readonly string[] = Object.freeze([
   'AttendanceCorrectionInsertOnly1786722110000', 'AttendanceCorrectionEvidenceRestrict1786722115000', 'StaffRoleRateSchema1786722210000',
   'ShiftResolvedRate1786722220000', 'StaffDocumentSchema1786722300000', 'StaffDocumentPermissions1786722310000', 'ShiftPartyAndStaffRole1786722410000',
   'PayslipOwnPayRls1786723000000', 'PayrollMakerCheckerBackstop1786723020000', 'PayrollAdjustmentSchema1786723100000', 'PayrollHolidayPay1786723110000',
+  'AttendanceStaffPunchGuard1786723220000', 'StaffTimeOffSchema1786723230000', 'AdminMemberDirectory1786723400000', 'ReportExport1786723410000',
+  'PayrollAdjustmentWorkerRead1786723420000',
 ]);
 
 /**
@@ -219,18 +221,18 @@ export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
   },
   {
     id: 'R276',
-    refs: ['main d8e76f9c9 (REGENERATE from current main immediately before the 0.7.0 chain merges)'],
-    count: 276,
-    last: 'PayrollHolidayPay1786723110000',
-    sha256: 'cfee9c2766cfae4902bc1be1d707b3ab644fb5209d63509be1428e8a9ca81506',
+    refs: ['main 7c50d0dcf (REGENERATE from current main immediately before the 0.7.0 chain merges)'],
+    count: 281,
+    last: 'PayrollAdjustmentWorkerRead1786723420000',
+    sha256: 'fd67b13040d16551dd4f7b549bd2a5da97cd5a95a5e449d4ca3b67d7d3ca3a0e',
     names: R276_NAMES,
   },
   {
     id: 'R284',
-    refs: ['release 0.7.0 (#305 / #300 / #310 / #370 on main d8e76f9c9; REGENERATE with R276)'],
-    count: 284,
+    refs: ['release 0.7.0 (#305 / #300 / #310 / #370 on main 7c50d0dcf; REGENERATE with R276)'],
+    count: 289,
     last: 'WorkspacePayrollRunTransitionGuard1786723510000',
-    sha256: 'ca3338eaf0814ae3ee0f81bb08cf2f9f7a065d0eac601acc99e4491af9d74f2d',
+    sha256: '503bc454d4deaa6d412fccb81da2a53e7b27065af47f11ddaf58b60e33e52fb9',
     names: R284_NAMES,
   },
 ]);

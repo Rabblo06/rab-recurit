@@ -59,6 +59,8 @@ export const WORKER_SCAN_INTERVAL_SETTINGS = Object.freeze({
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: s('payroll-period-attention', 1_800, 300, 7_200),
   // Lane D: staff document expiry alerts (30 / 7 / 0 days; idempotent per document and threshold).
   WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: s('staff-document-expiry', 3_600, 300, 86_400),
+  // Owner decision 29: background report exports (build pending ones, delete files 24 h after they were ready).
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: s('report-export', 15, 5, 300),
   WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: s('realtime-outbox-publish', 2, 1, 60),
 } as const satisfies Record<string, WorkerScanIntervalSetting>);
 

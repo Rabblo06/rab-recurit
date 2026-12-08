@@ -78,6 +78,12 @@ function runService(policy: FieldPolicy) {
     if (/FROM core\.payroll_calendar_period p WHERE p\.organisation_id = \$1 AND p\.id = ANY/.test(sql)) return [periodRow];
     if (/FROM core\.payroll_run_line l JOIN/.test(sql)) return [staffRow(S1, 'Ava', '4800', true)];
     if (/WHERE sp\.id = ANY\(\$2::uuid\[\]\) AND sp\.workspace_id = \$3/.test(sql)) return [staffRow(S2, 'Ben', '0', false)];
+    // The run's approved adjustment lines (loadRunAdjustmentLines, read by the run view itself).
+    if (/FROM core\.payroll_adjustment WHERE run_id = \$1 AND organisation_id = \$2 AND workspace_id = \$3/.test(sql)) return [
+      { id: 'adj-1', staff_profile_id: S1, kind: 'bonus', amount_pence: '2500', corrects_payroll_record_id: null },
+      { id: 'adj-2', staff_profile_id: S1, kind: 'correction', amount_pence: '-150', corrects_payroll_record_id: 'rec-1' },
+      { id: 'adj-3', staff_profile_id: S2, kind: 'expense', amount_pence: '1234', corrects_payroll_record_id: null },
+    ];
     if (/GROUP BY r\.id/.test(sql)) return [{ id: RUN, period_id: PERIOD, status: 'finalised', records: 1, gross: '4800' }];
     if (/sum\(amount_pence\)::text AS total/.test(sql)) return [{ run_id: RUN, total: '2350' }];
     return undefined;
@@ -86,13 +92,6 @@ function runService(policy: FieldPolicy) {
   const svc = new PayrollRunService(a.tenantContext(m) as never, a.permissions as never, a.resourceScope as never, {} as never, {} as never, {} as never);
   Object.assign(svc, {
     fieldPolicy: fieldPolicy(policy),
-    adjustments: {
-      linesForRun: jest.fn(async () => [
-        { id: 'adj-1', staffProfileId: S1, kind: 'bonus', amountPence: 2500, correctsPayrollRecordId: null },
-        { id: 'adj-2', staffProfileId: S1, kind: 'correction', amountPence: -150, correctsPayrollRecordId: 'rec-1' },
-        { id: 'adj-3', staffProfileId: S2, kind: 'expense', amountPence: 1234, correctsPayrollRecordId: null },
-      ]),
-    },
   });
   return svc;
 }

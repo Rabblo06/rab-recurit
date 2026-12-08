@@ -57,6 +57,7 @@ import { coreMigrationDataSourceOptions, GuardedMigrationDataSource } from '../c
 import { MigrationIdentityError } from '../core/migration-identity';
 import { METADATA_TABLES } from '../core/metadata-tables-sql';
 import { CORE_PAYSLIP_OWN_PAY_REVIEWED_DRIFT } from '../workspace-schema/payslip-own-pay-rls-sql';
+import { PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT } from '../core/payroll-adjustment-worker-read-sql';
 import { postMigrationPrivilegeProblems, privilegeDrift, privilegeDriftSnapshot } from '../core/migration-privilege-drift';
 import {
   PHASE_0B_MIGRATION_TIMESTAMP,
@@ -327,6 +328,46 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     "+ policy|payroll_record_holiday_pay|payroll_record_holiday_pay_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))) AND (created_by = core.current_uid()))",
     "+ policy|payroll_record_holiday_pay|payroll_record_holiday_pay_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))) OR (staff_user_id = core.current_uid()) OR (current_setting('rab.actor_type'::text, true) = 'worker'::text)))|check=",
   ],
+  // Lane C staff time off, owner decisions 42 and 48 (DRAFT, owner SQL review pending; THREAT-MODEL "Staff time off"): the six
+  // policies of core.staff_time_off, added only (tenant + a non-venue, non-archived manager of the bound workspace who is not the
+  // staff member, or the staff member themselves, per command). Owner, FORCE RLS, grants (no DELETE) and the three grant-parity
+  // triggers are pinned by the golden posture snapshot and the migration's own post-condition; no runtime login gains a
+  // privilege it did not have. Whitespace collapsed.
+  '1786723230000-StaffTimeOffSchema': [
+    "+ policy|staff_time_off|staff_time_off_manager_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))) AND (staff_user_id <> core.current_uid()) AND (status = 'approved'::text) AND (requested_by = core.current_uid()) AND (decided_by = core.current_uid()))",
+    "+ policy|staff_time_off|staff_time_off_manager_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))))|check=",
+    "+ policy|staff_time_off|staff_time_off_manager_update|w|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))) AND (staff_user_id <> core.current_uid()) AND (status = ANY (ARRAY['requested'::text, 'approved'::text])))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text) AND (mp.archived_at IS NULL)))) AND (staff_user_id <> core.current_uid()) AND (((status = ANY (ARRAY['approved'::text, 'declined'::text])) AND (decided_by = core.current_uid())) OR ((status = 'cancelled'::text) AND (cancelled_by = core.current_uid()) AND (decided_by IS NOT NULL))))",
+    "+ policy|staff_time_off|staff_time_off_own_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()) AND (status = 'requested'::text) AND (requested_by = core.current_uid()))",
+    "+ policy|staff_time_off|staff_time_off_own_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()))|check=",
+    "+ policy|staff_time_off|staff_time_off_own_update|w|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()) AND (status = 'requested'::text))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()) AND (status = 'cancelled'::text) AND (cancelled_by = core.current_uid()) AND (decided_by IS NULL))",
+  ],
+  // Members directory (DRAFT, owner SQL review pending; THREAT-MODEL "Members directory and platform-admin member
+  // directory"): one SELECT policy on core.workspace_membership for rab_secure_owner only, bound organisation + workspace AND
+  // the transaction-local rab.member_directory = 'on' (set and cleared by core.workspace_member_directory() alone), so that
+  // definer can read the bound workspace's memberships (before: only the caller's own row through *_self_select) while the
+  // other rab_secure_owner definers reading workspace_membership gain nothing. Added only; no runtime login gains a table privilege. The two definer functions (owner
+  // rab_secure_owner, EXECUTE crewflow_app only) are pinned by the golden posture snapshot.
+  '1786723400000-AdminMemberDirectory': [
+    "+ policy|workspace_membership|workspace_directory_definer_select|r|permissive=true|roles=rab_secure_owner|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (current_setting('rab.member_directory'::text, true) = 'on'::text))|check=",
+  ],
+  // Owner decision 29, reports page v1 (DRAFT, owner SQL review pending; THREAT-MODEL "Reports page and async export"): the
+  // policies of the two NEW tables, added only. core.report_export: the requester's own rows (select / insert as a fresh
+  // pending row) and the Worker's (rab.actor_type = 'worker') select / update within the bound organisation and workspace.
+  // core.report_export_file (rab_secure_owner): the owner-only definer policy (plus the bound tenant) and the RESTRICTIVE deny for the runtime logins. Owner, FORCE RLS, grants and triggers are pinned by the golden posture snapshot and the migration's own
+  // post-condition; no runtime login gains a privilege on an existing object.
+  '1786723410000-ReportExport': [
+    "+ policy|report_export|report_export_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (requested_by = core.current_uid()) AND (status = 'pending'::text) AND (attempts = 0))",
+    "+ policy|report_export|report_export_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (requested_by = core.current_uid()))|check=",
+    "+ policy|report_export|report_export_worker_select|r|permissive=true|roles=public|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=",
+    "+ policy|report_export|report_export_worker_update|w|permissive=true|roles=public|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
+    '+ policy|report_export_file|report_export_file_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app|using=false|check=false',
+    "+ policy|report_export_file|report_export_file_secure_owner_definer|*|permissive=true|roles=rab_secure_owner|using=((CURRENT_USER = 'rab_secure_owner'::name) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((CURRENT_USER = 'rab_secure_owner'::name) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
+  ],
+  // #340 follow-up (approved under the owner's blanket SQL approval, 2026-12-08; THREAT-MODEL "Payroll adjustments"):
+  // core.payroll_adjustment's payroll_adjustment_select USING gains the worker-actor alternative (the same predicate as
+  // payroll_record_holiday_pay_select), still ANDed with the tenant predicate, so the payroll run summary report reads the
+  // run's adjustments. SELECT only; same name, command, PERMISSIVE, TO PUBLIC, no WITH CHECK; no grant or other policy.
+  '1786723420000-PayrollAdjustmentWorkerRead': PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT,
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
