@@ -23,6 +23,8 @@ import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { isLockUnavailable } from '../helpers/legacy-discovery-lock';
 import { resolveResponsibleManager } from '../../core/domain/resolve-responsible-manager';
 import { runLateClockInCycle } from '../../queues/rab-shifts/late-clock-in.job';
+import { nextDueInMs } from '../../core/scheduler/next-due-queries';
+import { PLANNED_SCAN_JOB_NAMES } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
@@ -725,6 +727,50 @@ describeIfDb('late clock-in correctness (integration)', () => {
         m.query<Array<{ count: string }>>(`SELECT count(*) FROM core.audit_log WHERE action = 'shift_assignment.late_clock_in_flagged' AND metadata->>'assignmentId' = $1`, [assignmentId]),
       );
       expect(Number(auditRows[0]!.count)).toBe(0);
+    });
+  });
+
+  // ===================================================================
+  // Idle-quiet B2: next-due planning reads the scan's own predicate on the real schema (RLS-bound worker context)
+  // ===================================================================
+  describe('idle-quiet B2: next-due planning', () => {
+    const settings = { lateClockInGraceMinutes: 10, clockInEarlyMinutes: 15, clockOutGraceMinutes: 30, reportAvailableBeforeMinutes: 60 };
+    const dueOf = (job: (typeof PLANNED_SCAN_JOB_NAMES)[number], organisationId: string) => nextDueInMs(adminDataSource, tenantContext, job, settings, organisationId);
+
+    it('every next-due query runs on a real workspace schema; with nothing seeded each is null (nothing planned)', async () => {
+      const fx = await seedOrgFixture('nextDueEmpty');
+      for (const job of PLANNED_SCAN_JOB_NAMES) expect(await dueOf(job, fx.organisationId)).toBeNull();
+    });
+
+    it('late clock-in is due at start + grace: the cycle flags nothing before it and flags it once that time has passed', async () => {
+      const fx = await seedOrgFixture('nextDueLate');
+      const startsAt = new Date(Date.now() + 20 * 60_000);
+      const endsAt = new Date(Date.now() + 8 * 3600 * 1000);
+      const { shiftId, assignmentId } = await seedConfirmedAssignment(fx, startsAt, endsAt);
+      const due = await dueOf('late-clock-in', fx.organisationId);
+      expect(due).not.toBeNull();
+      expect(due!).toBeGreaterThan(30 * 60_000 - 60_000);
+      expect(due!).toBeLessThanOrEqual(30 * 60_000);
+      // Passed, unclaimed reminder windows (24 h, 2 h, 30 min before a start 20 min away) and the report window are overdue:
+      // the planner retries those scans at their pre-B2 interval, exactly as the old tick would have run them.
+      expect(await dueOf('shift-monitor', fx.organisationId)).toBeLessThanOrEqual(0);
+      expect(await dueOf('shift-report-scheduler', fx.organisationId)).toBeLessThanOrEqual(0);
+      for (const job of ['offer-expiry', 'manager-confirmation-timeout', 'attendance-monitor'] as const) expect(await dueOf(job, fx.organisationId)).toBeNull();
+
+      await runLateClockInCycle(adminDataSource, tenantContext, notificationService, auditService, 10);
+      expect(await managerNotifications(fx, fx.assigningManagerUserId, assignmentId)).toHaveLength(0);
+
+      // The planned time arrives (moved, not waited for): start + grace is now in the past.
+      const lateStart = new Date(Date.now() - 10 * 60_000 - 5_000);
+      await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.assigningManagerUserId }, async (m) => {
+        await m.update(Shift, shiftId, { startsAt: lateStart });
+        await m.update(ShiftAssignment, assignmentId, { period: toTstzRange(lateStart, endsAt) });
+      });
+      expect(await dueOf('late-clock-in', fx.organisationId)).toBeLessThanOrEqual(0);
+      await runLateClockInCycle(adminDataSource, tenantContext, notificationService, auditService, 10);
+      expect(await managerNotifications(fx, fx.assigningManagerUserId, assignmentId)).toHaveLength(1);
+      // Handled: its completed worker_event takes it out of the next-due set (nothing left to plan for it).
+      expect(await dueOf('late-clock-in', fx.organisationId)).toBeNull();
     });
   });
 

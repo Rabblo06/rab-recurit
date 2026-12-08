@@ -296,6 +296,13 @@ x-crewflow-optional-env: &optional-env
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: ${WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS:-1800}
   WORKER_REPORT_EXPORT_INTERVAL_SECONDS: ${WORKER_REPORT_EXPORT_INTERVAL_SECONDS:-15}
   WORKER_SCHEDULER_RECONCILE_SECONDS: ${WORKER_SCHEDULER_RECONCILE_SECONDS:-60}
+  # Idle-quiet B2: the nine business timers (offer expiry, manager confirmation, replacement staff, shift monitor,
+  # attendance monitor, late clock-in, cancellation follow-up, shift report, final timesheet) run at their next due time
+  # (a delayed job), on a committed write that feeds them, and on an aligned fallback tick; their *_INTERVAL_SECONDS above
+  # stay the cadence while work is due. off = the pre-B2 fixed ticks. Fallback 900-3600 s. Must be identical on both
+  # services (this shared block): the API registers the fallback schedulers, the Worker plans the next runs.
+  WORKER_BUSINESS_SCAN_PLANNING: ${WORKER_BUSINESS_SCAN_PLANNING:-on}
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: ${WORKER_BUSINESS_SCAN_FALLBACK_SECONDS:-1800}
   # Unset = crewflow:production:bull. Must be identical on both services.
   BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
   # -- Retention and clean-up --

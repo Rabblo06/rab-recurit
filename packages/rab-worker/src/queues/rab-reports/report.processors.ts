@@ -1,4 +1,8 @@
+import { Inject, Optional } from '@nestjs/common';
 import { Job } from 'bullmq';
+
+import { BUSINESS_SCAN_PLANNER } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
+import { runPlannedScan, ScanPlanner } from '../../core/scheduler/business-scan-planning';
 
 import { ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { Process, Processor } from '../../core/scheduler/decorators';
@@ -19,21 +23,32 @@ import { processShiftStatementJob, runShiftStatementDispatchCycle } from './shif
 /** Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). */
 @Processor(SCAN_QUEUES.reports)
 export class ReportScanProcessor {
-  constructor(private readonly deps: WorkerDependencies) {}
+  constructor(
+    private readonly deps: WorkerDependencies,
+    // Idle-quiet B2: plans the next run of the shift report scheduler and the final timesheet (no planner: the body alone).
+    @Optional() @Inject(BUSINESS_SCAN_PLANNER) private readonly planner?: ScanPlanner,
+  ) {}
 
   @Process('shift-report-scheduler')
   async shiftReportScheduler(): Promise<void> {
-    const { directDataSource, tenantContext, attendanceQrService, qrImageService, emailOutboxService, fileService, environmentService, auditService, logger } =
-      this.deps.get();
-    const result = await runShiftReportSchedulerCycle(
-      directDataSource,
-      tenantContext,
-      attendanceQrService,
-      qrImageService,
-      emailOutboxService,
-      fileService,
-      environmentService.get('REPORT_AVAILABLE_BEFORE_MINUTES'),
-      { audit: auditService },
+    const deps = this.deps.get();
+    const { directDataSource, tenantContext, attendanceQrService, qrImageService, emailOutboxService, fileService, environmentService, auditService, logger } = deps;
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'shift-report-scheduler',
+      () =>
+        runShiftReportSchedulerCycle(
+          directDataSource,
+          tenantContext,
+          attendanceQrService,
+          qrImageService,
+          emailOutboxService,
+          fileService,
+          environmentService.get('REPORT_AVAILABLE_BEFORE_MINUTES'),
+          { audit: auditService },
+        ),
+      (r) => r.generated + r.failed + r.skippedLocked > 0,
     );
     if (result.generated || result.failed) {
       logger.log(`shift report scheduler: generated=${result.generated} failed=${result.failed} skippedLocked=${result.skippedLocked}`);
@@ -42,8 +57,15 @@ export class ReportScanProcessor {
 
   @Process('final-timesheet')
   async finalTimesheet(): Promise<void> {
-    const { directDataSource, tenantContext, emailOutboxService, fileService, auditService, logger } = this.deps.get();
-    const result = await runFinalTimesheetCycle(directDataSource, tenantContext, emailOutboxService, fileService, { audit: auditService });
+    const deps = this.deps.get();
+    const { directDataSource, tenantContext, emailOutboxService, fileService, auditService, logger } = deps;
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'final-timesheet',
+      () => runFinalTimesheetCycle(directDataSource, tenantContext, emailOutboxService, fileService, { audit: auditService }),
+      (r) => r.sent + r.failed + r.skippedLocked > 0,
+    );
     if (result.sent || result.failed) {
       logger.log(`final timesheet: sent=${result.sent} failed=${result.failed} skippedLocked=${result.skippedLocked}`);
     }

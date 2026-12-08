@@ -5,6 +5,7 @@ import { scanJobTemplate } from '@rab/server/engine/worker-shared/queue-enqueue'
 import { ProducerRedisConnection } from '@rab/server/engine/worker-shared/queue-producer-connection';
 import { JobNameOf, SCAN_JOB_DATA, ScanQueueName } from './queue-registry';
 import { crewflowSchedulerPrefixOf, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
+import { alignUp, plannedJobId, plannedScanJob } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 
 /**
  * Crewflow job-scheduler lifecycle for `WORKER_SCHEDULER=bullmq` (Lane A M4).
@@ -46,6 +47,8 @@ export interface ReconcileReport {
   disabled: string[];
   /** Phase A: `<id> <oldMs>→<newMs>` for every scheduler whose interval this pass changed (same id, updated in place). */
   intervalChanged: string[];
+  /** Idle-quiet B2: schedulers (re)timed to their epoch-aligned slot by this pass (`alignOf`). */
+  aligned: string[];
 }
 
 export interface SchedulerManagerOptions {
@@ -59,6 +62,14 @@ export interface SchedulerManagerOptions {
   logger: { log(message: string): void; warn(message: string): void };
   /** Test seam for `firstRunAfterInterval`'s start date. */
   now?: () => number;
+  /**
+   * Idle-quiet B2 (default: none aligned — the pre-B2 behaviour): a scheduler for which this returns true runs on the
+   * multiples of its interval on the epoch, so every aligned scan wakes the database at the same instant. A new
+   * scheduler, an interval change or an existing unaligned next run is (re)timed to the next aligned slot; a planned
+   * business scan (re)timed that way also gets ONE immediate run (`crewflow-boot.<jobName>.<slot>`) so its next-due
+   * planning starts now rather than at that slot.
+   */
+  alignOf?: (def: ScanJobDefinition) => boolean;
 }
 
 export class CrewflowSchedulerManager {
@@ -111,7 +122,7 @@ export class CrewflowSchedulerManager {
    * `startDate` it is handed is only consulted when the stored `every` differs), so a reconcile never re-triggers a scan.
    */
   private async reconcileOnce(): Promise<ReconcileReport> {
-    const report: ReconcileReport = { upserted: [], removedStale: [], foreignUntouched: [], removedDisabled: [], disabled: [], intervalChanged: [] };
+    const report: ReconcileReport = { upserted: [], removedStale: [], foreignUntouched: [], removedDisabled: [], disabled: [], intervalChanged: [], aligned: [] };
     const isEnabled = this.options.isEnabled ?? (() => true);
     const known = new Map(this.options.jobs.map((d) => [schedulerIdOf(d), d]));
     const desired = new Map<string, ScanJobDefinition>();
@@ -141,24 +152,47 @@ export class CrewflowSchedulerManager {
       }
     }
     const now = this.options.now ?? Date.now;
+    const alignOf = this.options.alignOf ?? (() => false);
     for (const [id, def] of desired) {
       const every = this.options.intervalOf(def);
       const previous = existingById.get(id);
       const repeat: { every: number; startDate?: number } = { every };
-      if (previous) {
-        // Inert while BullMQ sees the same `every` (it keeps the scheduler's own next run); used only when the stored
-        // `every` differs — including a change another replica made between this pass's listing and this upsert.
-        if (previous.next !== undefined) repeat.startDate = previous.next;
-        if (previous.every !== undefined && previous.every !== every) report.intervalChanged.push(`${id} ${previous.every}→${every}`);
-      } else if (def.firstRunAfterInterval) {
-        repeat.startDate = now() + every;
-      }
+      const changed = previous?.every !== undefined && previous.every !== every;
       // D-Q1: the template is built and checked by the registry (system scope, a registered scan job name, the
       // metadata-only payload, the scan job options) — same name, data and options as before.
       const template = scanJobTemplate(def.queue, def.jobName as JobNameOf<ScanQueueName>, { kind: 'system' }, { ...SCAN_JOB_DATA });
+      if (alignOf(def) && (!previous || changed || previous.next === undefined || previous.next % every !== 0)) {
+        // Idle-quiet B2: (re)time to the next aligned slot. BullMQ only honours startDate for a new scheduler or a changed
+        // `every`; an existing scheduler with the same `every` and an unaligned next run is removed first (the upsert below
+        // re-creates it under the same id; a replica racing this pass converges on the same aligned slot).
+        const slot = alignUp(now(), every);
+        if (previous && !changed) await this.queue(def.queue).removeJobScheduler(id);
+        repeat.startDate = slot;
+        await this.queue(def.queue).upsertJobScheduler(id, repeat, { name: template.name, data: template.data, opts: { ...template.opts } });
+        if (changed) report.intervalChanged.push(`${id} ${previous!.every}→${every}`);
+        report.aligned.push(id);
+        report.upserted.push(id);
+        const planned = plannedScanJob(def.jobName);
+        if (planned) {
+          // One immediate run (deterministic id per slot: replicas registering together add it once) starts next-due planning.
+          await this.queue(def.queue).add(template.name, template.data, { ...template.opts, jobId: plannedJobId('boot', planned.jobName, slot) });
+        }
+        continue;
+      }
+      if (previous) {
+        // Inert while BullMQ sees the same `every` (it keeps the scheduler's own next run); used only when the stored
+        // `every` differs — including a change another replica made between this pass's listing and this upsert.
+        // Idle-quiet B2: never later than one NEW interval from now, so shortening an interval (e.g. turning planning off
+        // again: 1800 s → 60 s) takes effect within that new interval instead of after the old, longer one.
+        if (previous.next !== undefined) repeat.startDate = Math.min(previous.next, now() + every);
+        if (changed) report.intervalChanged.push(`${id} ${previous.every}→${every}`);
+      } else if (def.firstRunAfterInterval) {
+        repeat.startDate = now() + every;
+      }
       await this.queue(def.queue).upsertJobScheduler(id, repeat, { name: template.name, data: template.data, opts: { ...template.opts } });
       report.upserted.push(id);
     }
+    if (report.aligned.length) this.options.logger.log(`scheduler reconcile aligned to their interval: ${report.aligned.join(', ')}`);
     if (report.removedStale.length) this.options.logger.warn(`scheduler reconcile removed stale Crewflow schedulers: ${report.removedStale.join(', ')}`);
     if (report.removedDisabled.length) this.options.logger.log(`scheduler reconcile removed disabled Crewflow schedulers: ${report.removedDisabled.join(', ')}`);
     if (report.intervalChanged.length) this.options.logger.log(`scheduler reconcile changed intervals (ms): ${report.intervalChanged.join(', ')}`);
