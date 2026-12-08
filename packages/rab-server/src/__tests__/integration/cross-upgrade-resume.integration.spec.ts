@@ -20,6 +20,7 @@ import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-sta
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
+import { withCutoverInactive } from './helpers/hws-fixtures';
 import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -69,6 +70,8 @@ const CUTOVER = `0.7.0_ProbeHwsCutover_${T0}`;
 const PREV_072 = [...PREV_071, '0.7.1'];
 /** The real patch-only migration of case 7 (newer than every migration of this code; removed from core.migrations afterwards). */
 const PATCH_MIGRATION = 'CrossUpgradePatchProbe1799999990001';
+/** 0.6.0's workspace registry (no 0-7 entries): a 0.6.0 runner's code structure level, not this code's (as patch-release-upgrade). */
+const W06: Record<string, readonly WorkspaceUpgradeCommand[]> = Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => key !== '0-7'));
 const MIGRATIONS_GLOB = join(__dirname, '..', '..', 'database', 'typeorm', 'core', 'migrations', '*.{ts,js}');
 /** What ran, in order, across the cutover probe and the patch migration (case 7). */
 const events: string[] = [];
@@ -80,6 +83,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   let session: UpgradeSession;
   const created: SeededWorkspace[] = [];
   const seeded: string[] = [];
+  let restoreCutover: (() => Promise<void>) | undefined;
   const lines: string[] = [];
   let w: SeededWorkspace;
   let seq = 0;
@@ -129,7 +133,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   };
   /** Adoption on 0.6.0 + this code's real 0.6.0 workspace commands: the workspace has finished 0.6.0. */
   const finish060 = (ids: string[]) =>
-    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceIds: ids }).run(session);
+    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceRegistry: W06, workspaceIds: ids }).run(session);
   const instanceRows = async (name: string) =>
     (
       await admin.query(`SELECT status, attempt, executed_by_version AS v, forced FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1 ORDER BY attempt`, [name])
@@ -197,6 +201,10 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     await app.query('SELECT pg_advisory_lock($1::bigint)', [LOCK]);
     session = upgradeSessionOf(app);
+    // This file models a database BEFORE its 0.7.0 cutover (its PROBE stands in for the real HwsCutover, which is what activates):
+    // on an activated in-band CI database (HWS-on job) the sentinel is lifted for this file and restored in afterAll (marked
+    // disposable test database only). The core fence and the per-workspace verified states are untouched.
+    restoreCutover = await withCutoverInactive({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
     await dropNewerInstanceRows();
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
@@ -223,6 +231,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL, module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
       await admin.query('DELETE FROM core.manager_workspace WHERE id = $1', [ws.id]).catch(() => undefined);
     }
+    await restoreCutover?.().catch(() => undefined);
     await app?.end();
     await admin?.end();
   });
