@@ -26,20 +26,34 @@ import {
  *     today's rule (the ±120 s server-time window, the live clock-in / clock-out windows), and no claimed time: the time source
  *     is NULL or 'server', the claimed time NULL, offline_recorded unchanged.
  *   - OFFLINE punch (an INSERT with offline_recorded true; an UPDATE whose clock_out_time_source is an offline source), owner
- *     decisions 47 and 58, design D2-D4 (docs/plans/m4-offline/DESIGN.md), Decision 106 rulings:
+ *     decisions 47 and 58, design D1-D4 and D12 (docs/plans/m4-offline/DESIGN.md), Decision 106 rulings and its review:
+ *       (0) D1 / D12: only at a venue with offline attendance enabled (venue.offline_attendance_enabled, as #353's break guard).
+ *           While the venue_offline_attendance_disabled CHECK holds, every offline staff punch is refused;
  *       (a) never in the future: the applied time at or before the server time + 120 s;
  *       (b) D3, the schedule clamp: clock-in at or after the booking's effective start (no early allowance), at or before its
  *           effective end; clock-out at or before the effective end (no grace), for every row with offline_recorded set
  *           (an offline clock-in closed by a live clock-out included);
- *       (c) D4 + decision 47: the clock-in time source is 'offline_anchored' (trusted) or 'offline_untrusted' (untrusted,
- *           bounded by (a) and (b): at or after the effective start, at or before the server time); an untrusted clock-out is
- *           never applied ('offline_untrusted' on a staff clock-out is refused); a claimed time (`C`) is required;
+ *       (c) the applied time is the one the design derives (D2-D4, decision 47); a claimed time (`C`) is required:
+ *           - trusted clock-in ('offline_anchored'): exactly greatest(claimed, effective start), the claim at or before the
+ *             server time + 120 s;
+ *           - untrusted clock-in ('offline_untrusted', D4: applied at sync arrival): within ±120 s of the server time and at
+ *             or after the effective start;
+ *           - clock-out: trusted only ('offline_untrusted' on a staff clock-out is refused, D4), exactly
+ *             least(claimed, effective end), the claim at or before the server time + 120 s;
  *       (d) the sync time (created_at for the clock-in, updated_at for the clock-out) within ±120 s of the server time;
  *       (e) the existing review gate, in the database: only on a seat not yet reviewed (shift_assignment.attendance_reviewed_at
  *           IS NULL) whose shift report is not finalised, read under the caller's own RLS. Every seat must be reviewed before
  *           finalise and payroll counts only approved attendance, so an offline row always passes a person first;
  *       (f) offline_recorded never goes from true to false; a live clock-in closed by an offline clock-out sets it true.
+ *     The review gate (e) is only as strong as ATT-REF-01: until it lands, a staff session can still rewrite
+ *     attendance_reviewed_at and shift_report's status (THREAT-MODEL).
  *     The ticket (decision 58), its validity and the sync delay limits (D5) stay service-enforced (THREAT-MODEL residual).
+ *   - BREAK toggle (design §6: break start / end move the attendance between clocked_in and on_break; #368's THREAT-MODEL
+ *     requires #353 to admit it): an open row (no clock-out) going clocked_in <-> on_break, nothing else changing but
+ *     updated_at, at server time ±120 s. Whether a break was written offline lives in attendance_break.start_source /
+ *     end_source, whose guard (core.attendance_break_write_guard) already requires the venue's offline flag for offline_sync.
+ *   - The clock-out booking lookup is the staff member's own confirmed booking (the service closes the attendance before it
+ *     completes the booking).
  *   - 'manager' is never the time source of a staff member's own write.
  * A refusal is 42501; a sync or server time outside ±120 s is 23514 with constraint attendance_staff_punch_window (as before).
  */
@@ -93,6 +107,7 @@ DECLARE
   v_break integer;
   v_reviewed boolean;
   v_finalised boolean;
+  v_offline boolean;
   c text;
 BEGIN
   IF current_user IN ('crewflow'::name, 'rab_secure_owner'::name)
@@ -158,9 +173,9 @@ BEGIN
       RAISE EXCEPTION '${P}the manager time source is never a staff member''s own punch' USING ERRCODE = '42501';
     END IF;
     -- Their own confirmed booking for this shift: its effective start and end (assignment period, else the shift), the venue's
-    -- geofence, whether the seat's attendance is already reviewed and whether the shift report is finalised.
-    EXECUTE pg_catalog.format('SELECT COALESCE(pg_catalog.lower(sa.period), s.starts_at), COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence, sa.attendance_reviewed_at IS NOT NULL, EXISTS (SELECT 1 FROM %I.shift_report r WHERE r.shift_id = s.id AND r.status = ''finalised'') FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.shift_id = $3 AND sa.status = ''confirmed''', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
-      INTO v_start, v_end, v_geofence, v_reviewed, v_finalised USING NEW.shift_assignment_id, NEW.staff_profile_id, NEW.shift_id;
+    -- geofence and offline flag, whether the seat's attendance is already reviewed and whether the shift report is finalised.
+    EXECUTE pg_catalog.format('SELECT COALESCE(pg_catalog.lower(sa.period), s.starts_at), COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence, v.offline_attendance_enabled, sa.attendance_reviewed_at IS NOT NULL, EXISTS (SELECT 1 FROM %I.shift_report r WHERE r.shift_id = s.id AND r.status = ''finalised'') FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.shift_id = $3 AND sa.status = ''confirmed''', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
+      INTO v_start, v_end, v_geofence, v_offline, v_reviewed, v_finalised USING NEW.shift_assignment_id, NEW.staff_profile_id, NEW.shift_id;
     IF NOT coalesce(v_start IS NOT NULL AND NEW.status = 'clocked_in' AND NEW.clock_in_method = 'staff'
        AND NEW.clock_in_at >= v_start - pg_catalog.make_interval(mins => ${E})
        AND (NOT NEW.location_verified OR (NEW.clock_in_lat IS NOT NULL AND NEW.clock_in_lng IS NOT NULL AND v_geofence)), false) THEN
@@ -179,13 +194,22 @@ BEGIN
       END IF;
       RETURN NEW;
     END IF;
-    -- Offline clock-in (Decision 106): a claimed time and an offline time source; the applied time inside the booking (D3:
-    -- never before its effective start, never after its effective end) and never in the future; an untrusted time therefore
-    -- never earlier than the start (decision 47) nor later than the server time (D4).
+    -- Offline clock-in (Decision 106): only where offline attendance is enabled (D1, D12) ...
+    IF NOT coalesce(v_offline, false) THEN
+      RAISE EXCEPTION '${P}offline attendance is not enabled at this venue' USING ERRCODE = '42501';
+    END IF;
+    -- ... with a claimed time and an offline time source; the applied time inside the booking (D3: never before its effective
+    -- start, never after its effective end) and never in the future, and exactly the time the design derives: trusted =
+    -- greatest(claim, start) with the claim not in the future (D2, D3); untrusted = the sync arrival, never before the start
+    -- (D4, decision 47).
     IF NOT coalesce(NEW.clock_in_claimed_at IS NOT NULL AND NEW.clock_in_time_source IN ('${TRUSTED}', '${UNTRUSTED}')
        AND NEW.clock_in_at >= v_start AND NEW.clock_in_at <= v_end
-       AND NEW.clock_in_at <= v_ts + pg_catalog.make_interval(secs => ${T}), false) THEN
-      RAISE EXCEPTION '${P}an offline clock-in needs a claimed time, an offline time source and a time inside the booking, never in the future'
+       AND NEW.clock_in_at <= v_ts + pg_catalog.make_interval(secs => ${T})
+       AND CASE WHEN NEW.clock_in_time_source = '${TRUSTED}'
+                THEN NEW.clock_in_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
+                     AND NEW.clock_in_at = GREATEST(NEW.clock_in_claimed_at, v_start)
+                ELSE pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - v_ts))) <= ${T} END, false) THEN
+      RAISE EXCEPTION '${P}an offline clock-in needs a claimed time, an offline time source and the time its source derives, inside the booking, never in the future'
         USING ERRCODE = '42501';
     END IF;
     IF NOT coalesce(NOT v_reviewed AND NOT v_finalised, false) THEN
@@ -199,7 +223,24 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- UPDATE: only the columns a clock-out writes may change ...
+  -- UPDATE, a break start / end (design §6): an open row moving clocked_in <-> on_break, only status and updated_at changing,
+  -- at server time.
+  IF OLD.clock_out_at IS NULL AND NEW.clock_out_at IS NULL
+     AND ((OLD.status = 'clocked_in' AND NEW.status = 'on_break') OR (OLD.status = 'on_break' AND NEW.status = 'clocked_in')) THEN
+    FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
+      IF NOT (c = ANY (ARRAY['status', 'updated_at']))
+         AND (pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) -> c) THEN
+        RAISE EXCEPTION '${P}column % is not writable by the staff member the row is about', c USING ERRCODE = '42501';
+      END IF;
+    END LOOP;
+    IF NOT coalesce(pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.updated_at - v_ts))) <= ${T}, false) THEN
+      RAISE EXCEPTION '${P}a staff break start or end must be within ${T} seconds of the server time'
+        USING ERRCODE = '23514', CONSTRAINT = '${ATTENDANCE_STAFF_PUNCH_WINDOW}';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE, a clock-out: only the columns a clock-out writes may change ...
   FOR c IN SELECT k FROM pg_catalog.jsonb_object_keys(pg_catalog.to_jsonb(NEW)) AS j(k) LOOP
     IF NOT (c = ANY (ARRAY[${list(ATTENDANCE_STAFF_CLOCK_OUT_COLUMNS_OFFLINE)}]))
        AND (pg_catalog.to_jsonb(NEW) -> c) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) -> c) THEN
@@ -218,9 +259,10 @@ BEGIN
   -- ... and only as that clock-out: an open row closed once, no later than the booking's effective end (assignment period,
   -- else the shift) plus the post-shift grace, with no more worked minutes than computeWorkedMinutes gives (gross rounded
   -- minutes minus the effective scheduled unpaid break, never below zero), and verified only at a venue that enforces its
-  -- geofence.
-  EXECUTE pg_catalog.format('SELECT COALESCE(sa.break_minutes, s.break_minutes), COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence, sa.attendance_reviewed_at IS NOT NULL, EXISTS (SELECT 1 FROM %I.shift_report r WHERE r.shift_id = s.id AND r.status = ''finalised'') FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
-    INTO v_break, v_end, v_geofence, v_reviewed, v_finalised USING OLD.shift_assignment_id;
+  -- geofence. The booking is the staff member's own confirmed one (the service closes the attendance before it completes the
+  -- booking).
+  EXECUTE pg_catalog.format('SELECT COALESCE(sa.break_minutes, s.break_minutes), COALESCE(pg_catalog.upper(sa.period), s.ends_at), v.enforce_geofence, v.offline_attendance_enabled, sa.attendance_reviewed_at IS NOT NULL, EXISTS (SELECT 1 FROM %I.shift_report r WHERE r.shift_id = s.id AND r.status = ''finalised'') FROM %I.shift_assignment sa JOIN %I.shift s ON s.id = sa.shift_id JOIN %I.venue v ON v.id = s.venue_id WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.status = ''confirmed''', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)
+    INTO v_break, v_end, v_geofence, v_offline, v_reviewed, v_finalised USING OLD.shift_assignment_id, OLD.staff_profile_id;
   IF NOT coalesce(OLD.status IN ('clocked_in', 'on_break') AND OLD.clock_out_at IS NULL
        AND NEW.status = 'clocked_out' AND NEW.clock_out_method IN ('manual', 'auto_geofence')
        AND NEW.clock_out_at >= NEW.clock_in_at
@@ -248,11 +290,17 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  -- Offline clock-out (Decision 106): trusted time only (D4), a claimed time, offline_recorded set, never in the future, on a
-  -- seat not yet reviewed before the report is finalised, synced at server time.
+  -- Offline clock-out (Decision 106): only where offline attendance is enabled (D1, D12); trusted time only (D4), a claimed
+  -- time not in the future, applied exactly as least(claim, effective end) (D3), offline_recorded set, on a seat not yet
+  -- reviewed before the report is finalised, synced at server time.
+  IF NOT coalesce(v_offline, false) THEN
+    RAISE EXCEPTION '${P}offline attendance is not enabled at this venue' USING ERRCODE = '42501';
+  END IF;
   IF NOT coalesce(NEW.clock_out_time_source = '${TRUSTED}' AND NEW.offline_recorded IS TRUE AND NEW.clock_out_claimed_at IS NOT NULL
+     AND NEW.clock_out_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
+     AND NEW.clock_out_at = LEAST(NEW.clock_out_claimed_at, v_end)
      AND NEW.clock_out_at <= v_ts + pg_catalog.make_interval(secs => ${T}), false) THEN
-    RAISE EXCEPTION '${P}an offline clock-out needs a trusted time, a claimed time and offline_recorded set, never in the future'
+    RAISE EXCEPTION '${P}an offline clock-out needs a trusted time, a claimed time not in the future, the time it derives and offline_recorded set'
       USING ERRCODE = '42501';
   END IF;
   IF NOT coalesce(NOT v_reviewed AND NOT v_finalised, false) THEN

@@ -11,22 +11,35 @@ import {
 import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
- * Decision 106 (DRAFT SQL, throwaway databases only): AttendanceStaffPunchGuardOffline1786723540000 replaces #368's
- * core.attendance_staff_punch_guard() for #353's offline provenance columns, and structure level 28 puts its trigger on every
- * workspace attendance. As the RUNTIME login with the staff member's tenant context bound:
+ * Decision 106 and its review (DRAFT SQL, throwaway databases only): AttendanceStaffPunchGuardOffline1786723540000 replaces
+ * #368's core.attendance_staff_punch_guard() for #353's offline provenance columns, and structure level 28 puts its trigger on
+ * every workspace attendance. As the RUNTIME login with the staff member's tenant context bound:
  *  - a live punch is today's rule (offline_recorded false, no claimed time, time source NULL / 'server');
- *  - an offline punch needs a claimed time and an offline source, lands inside the booking (D3: start..end, no allowance), never
- *    in the future, never as an untrusted clock-out (D4), only on a seat not yet reviewed before the shift report is
- *    finalised, and offline_recorded never goes back to false;
+ *  - an offline punch is refused while the venue's offline attendance is disabled (D1 / D12: the venue CHECK keeps it so);
+ *    with it enabled (the CHECK dropped inside a rolled-back transaction) it needs a claimed time and an offline source, the
+ *    applied time the design derives (trusted clock-in = greatest(claim, start), untrusted = sync arrival, clock-out =
+ *    least(claim, end)), inside the booking, never in the future, no untrusted clock-out, synced at server time, only on a
+ *    seat not yet reviewed before the report is finalised, and offline_recorded never goes back to false;
+ *  - a break start / end moves an open row between clocked_in and on_break and changes nothing else;
  *  - 'manager' is never a staff member's own time source.
  * Runs on core (HWS off) or, once the cutover is active, in the workspace's own schema (the level-28 trigger), so a refusal is
- * the guard's and never the core fence's.
+ * the guard's and never the core fence's. Every refusal is matched on its code AND its own message.
  */
 jest.setTimeout(300_000);
 
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
+
+type Who = 'a' | 'b' | 'c' | 'd' | 'e';
+/** A time: an interval from the statement's server time, or an exact timestamptz (text). */
+type At = { iv: string } | { ts: string };
+interface RunOptions {
+  /** Run with the venue's offline attendance enabled (the CHECK dropped and the flag set, all rolled back). */
+  offline?: boolean;
+  /** Bootstrap-identity statements run first, inside the same rolled-back transaction. */
+  setup?: Array<[string, unknown[]]>;
+}
 
 describeIfDb('Decision 106: staff punch guard, offline provenance (integration, throwaway database)', () => {
   const resolved = RUN ? integrationTestDatabase() : ({} as never);
@@ -36,12 +49,14 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
   /** Where this workspace's business rows live: core, or its own schema once the cutover is active (set in beforeAll). */
   let S = 'core';
   let activated = false;
+  let venue = '';
   const u = { manager: '', a: '', b: '', c: '', d: '', e: '' };
   const p = { a: '', b: '', c: '', d: '', e: '' };
-  /** a: no attendance yet; b: open live attendance; c: reviewed seat; d: shift whose report is finalised; e: shift ended 30 min ago. */
+  /** a: no attendance yet; b: open live attendance; c: reviewed seat; d: shift whose report is finalised; e: shift ended 30 min ago (open row). */
   const seat = { a: '', b: '', c: '', d: '', e: '' };
   const shift = { main: '', fin: '', late: '' };
-  const open = { b: '', e: '' };
+  /** Each seat's effective start and end, as exact timestamptz text. */
+  const bounds: Record<Who, { start: string; end: string }> = {} as never;
 
   beforeAll(async () => {
     admin = new Client({ connectionString: resolved.adminUrl });
@@ -72,17 +87,17 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
         u.manager,
       ]);
     }
-    const venue = await one(`INSERT INTO ${S}.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, w.id, `OffPunch ${SFX}`, u.manager]);
+    venue = await one(`INSERT INTO ${S}.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, w.id, `OffPunch ${SFX}`, u.manager]);
     const role = await one(`INSERT INTO ${S}.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, $3) RETURNING id`, [w.org, w.id, `OffPunch role ${SFX}`]);
-    const mkShift = (from: string, to: string, status: string) =>
+    const mkShift = (from: string, to: string) =>
       one(
         `INSERT INTO ${S}.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
-         VALUES ($1, $2, $3, $4, now() + $5::interval, now() + $6::interval, 4, 1200, $7, $8) RETURNING id`,
-        [w.org, w.id, venue, role, from, to, status, u.manager],
+         VALUES ($1, $2, $3, $4, now() + $5::interval, now() + $6::interval, 4, 1200, 'in_progress', $7) RETURNING id`,
+        [w.org, w.id, venue, role, from, to, u.manager],
       );
-    shift.main = await mkShift('-1 hour', '7 hours', 'in_progress');
-    shift.fin = await mkShift('-1 hour', '7 hours', 'in_progress');
-    shift.late = await mkShift('-7 hours', '-30 minutes', 'in_progress');
+    shift.main = await mkShift('-1 hour', '7 hours');
+    shift.fin = await mkShift('-1 hour', '7 hours');
+    shift.late = await mkShift('-7 hours', '-30 minutes');
     const book = (shiftId: string, staffId: string, from: string, to: string, reviewed = false) =>
       one(
         `INSERT INTO ${S}.shift_assignment (organisation_id, workspace_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, period,
@@ -96,20 +111,24 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
     seat.c = await book(shift.main, p.c, '-1 hour', '7 hours', true);
     seat.d = await book(shift.fin, p.d, '-1 hour', '7 hours');
     seat.e = await book(shift.late, p.e, '-7 hours', '-30 minutes');
+    for (const k of ['a', 'b', 'c', 'd', 'e'] as const) {
+      const [r] = (await admin.query(`SELECT lower(period)::text AS start, upper(period)::text AS "end" FROM ${S}.shift_assignment WHERE id = $1`, [seat[k]])).rows;
+      bounds[k] = { start: r.start, end: r.end };
+    }
     await admin.query(`INSERT INTO ${S}.shift_report (organisation_id, workspace_id, shift_id, status, finalised_at, finalised_by) VALUES ($1, $2, $3, 'finalised', now(), $4)`, [
       w.org,
       w.id,
       shift.fin,
       u.manager,
     ]);
-    const openRow = (seatId: string, shiftId: string, staffId: string, at: string) =>
-      one(
+    const openRow = (k: 'b' | 'e', shiftId: string, at: string) =>
+      admin.query(
         `INSERT INTO ${S}.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
-         VALUES ($1, $2, $3, $4, $5, now() + $6::interval, 'clocked_in', 'staff') RETURNING id`,
-        [w.org, w.id, seatId, shiftId, staffId, at],
+         VALUES ($1, $2, $3, $4, $5, now() + $6::interval, 'clocked_in', 'staff')`,
+        [w.org, w.id, seat[k], shiftId, p[k], at],
       );
-    open.b = await openRow(seat.b, shift.main, p.b, '-1 hour');
-    open.e = await openRow(seat.e, shift.late, p.e, '-7 hours');
+    await openRow('b', shift.main, '-1 hour');
+    await openRow('e', shift.late, '-7 hours');
   });
 
   afterAll(async () => {
@@ -125,42 +144,96 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
     await admin?.end();
   });
 
-  /** One statement as the runtime login bound to `user`, in a transaction that is always rolled back; returns the row. */
-  const as = async (user: string, sql: string, params: unknown[]): Promise<Record<string, unknown> | undefined> => {
-    await app.query('BEGIN');
+  const shiftOf = (who: Who) => (who === 'd' ? shift.fin : who === 'e' ? shift.late : shift.main);
+  const bind = (c: Client, user: string) =>
+    c.query(
+      `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.actor_type', '', true)`,
+      [w.org, w.id, user],
+    );
+  /**
+   * One statement as the runtime login bound to `user`, in a transaction that is always rolled back; returns the row. With
+   * `offline` / `setup` it runs on the bootstrap connection: the setup (and, for `offline`, dropping the venue CHECK and setting
+   * the flag) first, then SET LOCAL ROLE to the runtime login.
+   */
+  const run = async (user: string, sql: string, params: unknown[], opts: RunOptions = {}): Promise<Record<string, unknown> | undefined> => {
+    if (!opts.offline && !opts.setup) {
+      await app.query('BEGIN');
+      try {
+        await bind(app, user);
+        return (await app.query(sql, params)).rows[0];
+      } finally {
+        await app.query('ROLLBACK');
+      }
+    }
+    await admin.query('BEGIN');
     try {
-      await app.query(
-        `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.actor_type', '', true)`,
-        [w.org, w.id, user],
-      );
-      return (await app.query(sql, params)).rows[0];
+      if (opts.offline) {
+        await admin.query(`ALTER TABLE ${S}.venue DROP CONSTRAINT venue_offline_attendance_disabled`);
+        await admin.query(`UPDATE ${S}.venue SET offline_attendance_enabled = true WHERE id = $1`, [venue]);
+      }
+      for (const [q, ps] of opts.setup ?? []) await admin.query(q, ps);
+      await admin.query(`SET LOCAL ROLE "${resolved.app.login}"`);
+      await bind(admin, user);
+      return (await admin.query(sql, params)).rows[0];
     } finally {
-      await app.query('ROLLBACK');
+      await admin.query('ROLLBACK');
     }
   };
-  /** A staff member's own clock-in. `at` / `claimed` are intervals from now(); claimed NULL when undefined. */
-  const clockIn = (who: 'a' | 'c' | 'd', offline: boolean, source: string | null, at: string, claimed?: string) => {
-    const seatId = who === 'a' ? seat.a : who === 'c' ? seat.c : seat.d;
-    const shiftId = who === 'd' ? shift.fin : shift.main;
-    return as(
+  const ts = (at: At | undefined) => (at && 'ts' in at ? at.ts : null);
+  const iv = (at: At | undefined) => (at && 'iv' in at ? at.iv : null);
+  /** A time expression for parameters $n (timestamptz) and $n+1 (interval): NULL when both are NULL. */
+  const timeExpr = (n: number) => `COALESCE($${n}::timestamptz, statement_timestamp() + $${n + 1}::interval)`;
+
+  interface InOpts extends RunOptions {
+    source?: string | null;
+    claimed?: At;
+    createdAt?: string;
+  }
+  /** A staff member's own clock-in on their seat. */
+  const clockIn = (who: Who, offline: boolean, at: At, o: InOpts = {}) =>
+    run(
       u[who],
       `INSERT INTO ${S}.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method,
-                                    offline_recorded, clock_in_time_source, clock_in_claimed_at)
-       VALUES ($1, $2, $3, $4, $5, statement_timestamp() + $6::interval, 'clocked_in', 'staff', $7, $8, statement_timestamp() + $9::interval)
+                                    offline_recorded, clock_in_time_source, clock_in_claimed_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, ${timeExpr(6)}, 'clocked_in', 'staff', $8, $9, ${timeExpr(10)}, statement_timestamp() + COALESCE($12::interval, interval '0'))
        RETURNING offline_recorded, clock_in_time_source`,
-      [w.org, w.id, seatId, shiftId, p[who], at, offline, source, claimed ?? null],
+      [w.org, w.id, seat[who], shiftOf(who), p[who], ts(at), iv(at), offline, o.source ?? null, ts(o.claimed), iv(o.claimed), o.createdAt ?? null],
+      o,
     );
-  };
-  /** A staff member's own clock-out of their open row. `at` / `claimed` are intervals from now(). */
-  const clockOut = (who: 'b' | 'e', offline: boolean, source: string | null, at: string, claimed?: string) =>
-    as(
+  interface OutOpts extends RunOptions {
+    source?: string | null;
+    claimed?: At;
+    updatedAt?: string;
+    worked?: number;
+  }
+  /** A staff member's own clock-out of their open row (by seat). */
+  const clockOut = (who: Who, offline: boolean, at: At, o: OutOpts = {}) =>
+    run(
       u[who],
-      `UPDATE ${S}.attendance SET status = 'clocked_out', clock_out_at = statement_timestamp() + $2::interval, clock_out_method = 'manual', worked_minutes = 0,
-              earned_pence = 0, offline_recorded = $3, clock_out_time_source = $4, clock_out_claimed_at = statement_timestamp() + $5::interval, updated_at = statement_timestamp()
-        WHERE id = $1 RETURNING offline_recorded, clock_out_time_source`,
-      [who === 'b' ? open.b : open.e, at, offline, source, claimed ?? null],
+      `UPDATE ${S}.attendance SET status = 'clocked_out', clock_out_at = ${timeExpr(2)}, clock_out_method = 'manual', worked_minutes = $4, earned_pence = 0,
+              offline_recorded = $5, clock_out_time_source = $6, clock_out_claimed_at = ${timeExpr(7)},
+              updated_at = statement_timestamp() + COALESCE($9::interval, interval '0')
+        WHERE shift_assignment_id = $1 RETURNING offline_recorded, clock_out_time_source`,
+      [seat[who], ts(at), iv(at), o.worked ?? 0, offline, o.source ?? null, ts(o.claimed), iv(o.claimed), o.updatedAt ?? null],
+      o,
     );
   const refused = (fragment: string) => ({ code: '42501', message: expect.stringContaining(fragment) });
+  const window = (fragment: string) => ({ code: '23514', constraint: 'attendance_staff_punch_window', message: expect.stringContaining(fragment) });
+  const NOT_ENABLED = 'attendance: offline attendance is not enabled at this venue';
+  const NEEDS_IN = 'an offline clock-in needs';
+  const NEEDS_OUT = 'an offline clock-out needs';
+  const UNREVIEWED = 'a seat not yet reviewed';
+  const ON = { offline: true } as const;
+  /** Staff e's open row marked offline-recorded (an offline clock-in), inside the rolled-back transaction. */
+  const eOfflineRow: Array<[string, unknown[]]> = [];
+  const statusOf = async (who: Who) => (await admin.query(`SELECT status FROM ${S}.attendance WHERE shift_assignment_id = $1`, [seat[who]])).rows[0]?.status;
+
+  beforeAll(() => {
+    eOfflineRow.push([
+      `UPDATE ${S}.attendance SET offline_recorded = true, clock_in_time_source = 'offline_anchored', clock_in_claimed_at = clock_in_at WHERE shift_assignment_id = $1`,
+      [seat.e],
+    ]);
+  });
 
   it('runs as the runtime login; the replaced guard is in the catalog; the copy under test carries the trigger', async () => {
     const { rows } = await app.query(`SELECT current_user = $1 AS is_runtime, r.rolsuper AS su, r.rolbypassrls AS bypass FROM pg_roles r WHERE r.rolname = current_user`, [resolved.app.login]);
@@ -173,72 +246,162 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
       [`"${S}"`],
     );
     expect(t).toEqual([{ fn: 'core.attendance_staff_punch_guard()', tgtype: 31 }]);
+    expect((await admin.query(`SELECT offline_attendance_enabled FROM ${S}.venue WHERE id = $1`, [venue])).rows[0].offline_attendance_enabled).toBe(false);
   });
 
   it('a live clock-in still passes (offline_recorded false, no claimed time, server or no time source)', async () => {
-    await expect(clockIn('a', false, null, '0 seconds')).resolves.toEqual({ offline_recorded: false, clock_in_time_source: null });
-    await expect(clockIn('a', false, 'server', '0 seconds')).resolves.toEqual({ offline_recorded: false, clock_in_time_source: 'server' });
+    await expect(clockIn('a', false, { iv: '0 seconds' })).resolves.toEqual({ offline_recorded: false, clock_in_time_source: null });
+    await expect(clockIn('a', false, { iv: '0 seconds' }, { source: 'server' })).resolves.toEqual({ offline_recorded: false, clock_in_time_source: 'server' });
   });
 
-  it('a live punch with offline_recorded set but no claimed time, or with an offline source, is refused (42501)', async () => {
-    await expect(clockIn('a', true, 'offline_anchored', '-10 minutes')).rejects.toMatchObject(refused('an offline clock-in needs a claimed time'));
-    await expect(clockIn('a', false, 'offline_anchored', '0 seconds', '0 seconds')).rejects.toMatchObject(refused('a live staff clock-in carries no claimed time'));
-    await expect(clockIn('a', false, 'offline_anchored', '0 seconds')).rejects.toMatchObject(refused('a live staff clock-in carries no claimed time'));
+  it('F1: while the venue has offline attendance disabled (the CHECK), valid offline punches are refused with their own message; nothing changes', async () => {
+    await expect(clockIn('a', true, { iv: '-30 minutes' }, { source: 'offline_anchored', claimed: { iv: '-30 minutes' } })).rejects.toMatchObject({ code: '42501', message: NOT_ENABLED });
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { source: 'offline_anchored', claimed: { iv: '-2 minutes' } })).rejects.toMatchObject({ code: '42501', message: NOT_ENABLED });
+    expect(await statusOf('a')).toBeUndefined();
+    expect(await statusOf('b')).toBe('clocked_in');
   });
 
-  it("'manager' is never a staff member's own time source (clock-in and clock-out, 42501)", async () => {
-    await expect(clockIn('a', true, 'manager', '-10 minutes', '-10 minutes')).rejects.toMatchObject(refused('the manager time source'));
-    await expect(clockOut('b', true, 'manager', '-1 minute', '-1 minute')).rejects.toMatchObject(refused('the manager time source'));
+  it('a live punch with offline_recorded but no claimed time, with an offline source, or an offline punch with the server source is refused', async () => {
+    await expect(clockIn('a', true, { iv: '-10 minutes' }, { ...ON, source: 'offline_anchored' })).rejects.toMatchObject(refused(NEEDS_IN));
+    await expect(clockIn('a', false, { iv: '0 seconds' }, { source: 'offline_anchored', claimed: { iv: '0 seconds' } })).rejects.toMatchObject(refused('a live staff clock-in carries no claimed time'));
+    await expect(clockIn('a', false, { iv: '0 seconds' }, { source: 'offline_anchored' })).rejects.toMatchObject(refused('a live staff clock-in carries no claimed time'));
+    await expect(clockIn('a', true, { iv: '-10 minutes' }, { ...ON, source: 'server', claimed: { iv: '-10 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
   });
 
-  it('an offline clock-in in the future, before the start (D3, also before start - 15 min) or untrusted before the start is refused (42501)', async () => {
-    await expect(clockIn('a', true, 'offline_anchored', '10 minutes', '10 minutes')).rejects.toMatchObject(refused('an offline clock-in needs'));
-    await expect(clockIn('a', true, 'offline_anchored', '-65 minutes', '-65 minutes')).rejects.toMatchObject(refused('an offline clock-in needs'));
-    // Before start - 15 min the live clock-in window already refuses it.
-    await expect(clockIn('a', true, 'offline_anchored', '-80 minutes', '-80 minutes')).rejects.toMatchObject(refused('inside its clock-in window'));
-    await expect(clockIn('a', true, 'offline_untrusted', '-65 minutes', '-65 minutes')).rejects.toMatchObject(refused('an offline clock-in needs'));
+  it("'manager' is never a staff member's own time source (clock-in and clock-out)", async () => {
+    await expect(clockIn('a', true, { iv: '-10 minutes' }, { ...ON, source: 'manager', claimed: { iv: '-10 minutes' } })).rejects.toMatchObject(refused('the manager time source'));
+    await expect(clockOut('b', true, { iv: '-1 minute' }, { ...ON, source: 'manager', claimed: { iv: '-1 minute' } })).rejects.toMatchObject(refused('the manager time source'));
   });
 
-  it('an offline write on a reviewed seat, or after the shift report is finalised, is refused (42501)', async () => {
-    await expect(clockIn('c', true, 'offline_anchored', '-10 minutes', '-10 minutes')).rejects.toMatchObject(refused('a seat not yet reviewed'));
-    await expect(clockIn('d', true, 'offline_anchored', '-10 minutes', '-10 minutes')).rejects.toMatchObject(refused('a seat not yet reviewed'));
-    await admin.query(`UPDATE ${S}.shift_assignment SET attendance_reviewed_at = now(), attendance_reviewed_by = $2 WHERE id = $1`, [seat.b, u.manager]);
-    try {
-      await expect(clockOut('b', true, 'offline_anchored', '-1 minute', '-1 minute')).rejects.toMatchObject(refused('a seat not yet reviewed'));
-    } finally {
-      await admin.query(`UPDATE ${S}.shift_assignment SET attendance_reviewed_at = NULL, attendance_reviewed_by = NULL WHERE id = $1`, [seat.b]);
-    }
-  });
-
-  it('valid offline clock-ins (trusted and untrusted) pass and land offline-recorded on an unreviewed seat', async () => {
-    await expect(clockIn('a', true, 'offline_anchored', '-30 minutes', '-31 minutes')).resolves.toEqual({ offline_recorded: true, clock_in_time_source: 'offline_anchored' });
-    await expect(clockIn('a', true, 'offline_untrusted', '0 seconds', '-50 minutes')).resolves.toEqual({ offline_recorded: true, clock_in_time_source: 'offline_untrusted' });
+  it('valid offline clock-ins pass with offline attendance enabled: trusted (also clamped to the start), untrusted at sync arrival', async () => {
+    await expect(clockIn('a', true, { iv: '-30 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-30 minutes' } })).resolves.toEqual({
+      offline_recorded: true,
+      clock_in_time_source: 'offline_anchored',
+    });
+    // Claimed ten minutes before the start: applied at the start (D3).
+    const tenBefore = (await admin.query(`SELECT ($1::timestamptz - interval '10 minutes')::text AS t`, [bounds.a.start])).rows[0].t as string;
+    await expect(clockIn('a', true, { ts: bounds.a.start }, { ...ON, source: 'offline_anchored', claimed: { ts: tenBefore } })).resolves.toMatchObject({ offline_recorded: true });
+    await expect(clockIn('a', true, { iv: '0 seconds' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '-50 minutes' } })).resolves.toEqual({
+      offline_recorded: true,
+      clock_in_time_source: 'offline_untrusted',
+    });
     expect((await admin.query(`SELECT attendance_reviewed_at FROM ${S}.shift_assignment WHERE id = $1`, [seat.a])).rows[0].attendance_reviewed_at).toBeNull();
   });
 
-  it('a valid offline clock-out passes, sets offline_recorded and leaves the seat unreviewed; a live clock-out still passes', async () => {
-    await expect(clockOut('b', true, 'offline_anchored', '-1 minute', '-2 minutes')).resolves.toEqual({ offline_recorded: true, clock_out_time_source: 'offline_anchored' });
-    await expect(clockOut('b', false, null, '0 seconds')).resolves.toEqual({ offline_recorded: false, clock_out_time_source: null });
+  it('F3: an offline clock-in whose applied time is not the one its source derives is refused', async () => {
+    // Trusted: applied must equal greatest(claim, start).
+    await expect(clockIn('a', true, { iv: '-29 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-30 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+    const tenBefore = (await admin.query(`SELECT ($1::timestamptz - interval '10 minutes')::text AS t`, [bounds.a.start])).rows[0].t as string;
+    const fiveAfter = (await admin.query(`SELECT ($1::timestamptz + interval '5 minutes')::text AS t`, [bounds.a.start])).rows[0].t as string;
+    await expect(clockIn('a', true, { ts: fiveAfter }, { ...ON, source: 'offline_anchored', claimed: { ts: tenBefore } })).rejects.toMatchObject(refused(NEEDS_IN));
+    // Untrusted: applied at the sync arrival, not 30 minutes ago, nor in the future.
+    await expect(clockIn('a', true, { iv: '-30 minutes' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '-30 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+    await expect(clockIn('a', true, { iv: '10 minutes' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '10 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+  });
+
+  it('an offline clock-in in the future, before the start (D3), before start - 15 min, untrusted before the start, or after the end is refused', async () => {
+    await expect(clockIn('a', true, { iv: '10 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '10 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+    await expect(clockIn('a', true, { iv: '-65 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-65 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+    // Before start - 15 min the live clock-in window already refuses it.
+    await expect(clockIn('a', true, { iv: '-80 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-80 minutes' } })).rejects.toMatchObject(
+      refused('inside its clock-in window'),
+    );
+    await expect(clockIn('a', true, { iv: '-65 minutes' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '-65 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
+    // Staff e's booking ended 30 minutes ago: an offline clock-in 10 minutes ago is after its end (their open row removed first).
+    await expect(
+      clockIn('e', true, { iv: '-10 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-10 minutes' }, setup: [[`DELETE FROM ${S}.attendance WHERE shift_assignment_id = $1`, [seat.e]]] }),
+    ).rejects.toMatchObject(refused(NEEDS_IN));
+  });
+
+  it('F4: an offline clock-in synced a day ago (created_at) is outside the server-time window (23514)', async () => {
+    await expect(clockIn('a', true, { iv: '-30 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-30 minutes' }, createdAt: '-1 day' })).rejects.toMatchObject(
+      window('an offline clock-in must be synced'),
+    );
+  });
+
+  it('an offline write on a reviewed seat, or after the shift report is finalised, is refused (clock-in and clock-out)', async () => {
+    const valid = { ...ON, source: 'offline_anchored', claimed: { iv: '-10 minutes' } as At };
+    await expect(clockIn('c', true, { iv: '-10 minutes' }, valid)).rejects.toMatchObject(refused(UNREVIEWED));
+    await expect(clockIn('d', true, { iv: '-10 minutes' }, valid)).rejects.toMatchObject(refused(UNREVIEWED));
+    const reviewB: [string, unknown[]] = [`UPDATE ${S}.shift_assignment SET attendance_reviewed_at = now(), attendance_reviewed_by = $2 WHERE id = $1`, [seat.b, u.manager]];
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-2 minutes' }, setup: [reviewB] })).rejects.toMatchObject(refused(UNREVIEWED));
+    // An open row on the finalised shift, closed offline.
+    const openD: [string, unknown[]] = [
+      `INSERT INTO ${S}.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+       VALUES ($1, $2, $3, $4, $5, now() - interval '50 minutes', 'clocked_in', 'staff')`,
+      [w.org, w.id, seat.d, shift.fin, p.d],
+    ];
+    await expect(clockOut('d', true, { iv: '-2 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-2 minutes' }, setup: [openD] })).rejects.toMatchObject(refused(UNREVIEWED));
+  });
+
+  it('a valid offline clock-out passes (least(claim, end)), sets offline_recorded and leaves the seat unreviewed; a live clock-out still passes', async () => {
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-2 minutes' } })).resolves.toEqual({
+      offline_recorded: true,
+      clock_out_time_source: 'offline_anchored',
+    });
+    // Staff e's booking ended 30 minutes ago: a claim 10 minutes ago is applied at the end (D3).
+    await expect(clockOut('e', true, { ts: bounds.e.end }, { ...ON, source: 'offline_anchored', claimed: { iv: '-10 minutes' } })).resolves.toMatchObject({ offline_recorded: true });
+    await expect(clockOut('b', false, { iv: '0 seconds' })).resolves.toEqual({ offline_recorded: false, clock_out_time_source: null });
     expect((await admin.query(`SELECT attendance_reviewed_at FROM ${S}.shift_assignment WHERE id = $1`, [seat.b])).rows[0].attendance_reviewed_at).toBeNull();
   });
 
-  it('an offline clock-out that is untrusted, in the future, without offline_recorded or after the effective end is refused (42501)', async () => {
-    await expect(clockOut('b', true, 'offline_untrusted', '-1 minute', '-1 minute')).rejects.toMatchObject(refused('without a trusted time is never applied'));
-    await expect(clockOut('b', true, 'offline_anchored', '10 minutes', '10 minutes')).rejects.toMatchObject(refused('an offline clock-out needs'));
-    await expect(clockOut('b', false, 'offline_anchored', '-1 minute', '-1 minute')).rejects.toMatchObject(refused('an offline clock-out needs'));
-    // Shift e ended 30 minutes ago: a live clock-out now is inside the grace, an offline clock-out after the end is not (D3).
-    await expect(clockOut('e', true, 'offline_anchored', '-10 minutes', '-10 minutes')).rejects.toMatchObject(refused('never later than the booking'));
-    await expect(clockOut('e', false, null, '0 seconds')).resolves.toEqual({ offline_recorded: false, clock_out_time_source: null });
+  it('an offline clock-out that is untrusted, future, unflagged, without a claim, not least(claim, end), after the end or inflated is refused', async () => {
+    const ok = { ...ON, source: 'offline_anchored', claimed: { iv: '-2 minutes' } as At };
+    await expect(clockOut('b', true, { iv: '-1 minute' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '-1 minute' } })).rejects.toMatchObject(
+      refused('without a trusted time is never applied'),
+    );
+    await expect(clockOut('b', true, { iv: '10 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '10 minutes' } })).rejects.toMatchObject(refused(NEEDS_OUT));
+    await expect(clockOut('b', false, { iv: '-2 minutes' }, ok)).rejects.toMatchObject(refused(NEEDS_OUT));
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ON, source: 'offline_anchored' })).rejects.toMatchObject(refused(NEEDS_OUT));
+    await expect(clockOut('b', true, { iv: '-1 minute' }, ok)).rejects.toMatchObject(refused(NEEDS_OUT));
+    // After the end (D3): applied at the claim, ten minutes after the booking ended.
+    await expect(clockOut('e', true, { iv: '-10 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-10 minutes' } })).rejects.toMatchObject(
+      refused('never later than the booking'),
+    );
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ok, worked: 500 })).rejects.toMatchObject(refused('may only clock out their own open attendance'));
   });
 
-  it('offline_recorded never goes from true to false (42501)', async () => {
-    await admin.query(`UPDATE ${S}.attendance SET offline_recorded = true, clock_in_time_source = 'offline_anchored', clock_in_claimed_at = clock_in_at WHERE id = $1`, [open.b]);
-    try {
-      await expect(clockOut('b', false, null, '0 seconds')).rejects.toMatchObject(refused('stays offline-recorded'));
-      // An offline clock-in closed by a live clock-out keeps the flag.
-      await expect(clockOut('b', true, 'server', '0 seconds')).resolves.toEqual({ offline_recorded: true, clock_out_time_source: 'server' });
-    } finally {
-      await admin.query(`UPDATE ${S}.attendance SET offline_recorded = false, clock_in_time_source = NULL, clock_in_claimed_at = NULL WHERE id = $1`, [open.b]);
+  it('F4: an offline clock-out synced a day ago (updated_at) is outside the server-time window (23514)', async () => {
+    await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-2 minutes' }, updatedAt: '-1 day' })).rejects.toMatchObject(
+      window('an offline clock-out must be synced'),
+    );
+  });
+
+  it('a live clock-out of an offline-recorded row after the end is refused even inside the grace (D3); a plain row closes there', async () => {
+    await expect(clockOut('e', false, { iv: '0 seconds' }, { setup: eOfflineRow })).rejects.toMatchObject(refused('never later than the booking'));
+    await expect(clockOut('e', false, { iv: '0 seconds' })).resolves.toEqual({ offline_recorded: false, clock_out_time_source: null });
+  });
+
+  it('offline_recorded never goes from true to false; an offline clock-in closed by a live clock-out keeps it', async () => {
+    const offlineB: Array<[string, unknown[]]> = [
+      [`UPDATE ${S}.attendance SET offline_recorded = true, clock_in_time_source = 'offline_anchored', clock_in_claimed_at = clock_in_at WHERE shift_assignment_id = $1`, [seat.b]],
+    ];
+    await expect(clockOut('b', false, { iv: '0 seconds' }, { setup: offlineB })).rejects.toMatchObject(refused('stays offline-recorded'));
+    await expect(clockOut('b', true, { iv: '0 seconds' }, { source: 'server', setup: offlineB })).resolves.toEqual({ offline_recorded: true, clock_out_time_source: 'server' });
+  });
+
+  it('the clock-in columns are never writable by the staff member (clock_in_at, clock_in_time_source, clock_in_claimed_at)', async () => {
+    for (const set of [`clock_in_at = clock_in_at - interval '1 minute'`, `clock_in_time_source = 'server'`, `clock_in_claimed_at = clock_in_at`]) {
+      const column = set.split(' ')[0];
+      await expect(run(u.b, `UPDATE ${S}.attendance SET ${set} WHERE shift_assignment_id = $1 RETURNING id`, [seat.b])).rejects.toMatchObject(
+        refused(`column ${column} is not writable`),
+      );
     }
+  });
+
+  it('a break start / end moves an open row between clocked_in and on_break; any other column, or a stale time, is refused', async () => {
+    const toggle = (to: string, extra = '', updatedAt = '0 seconds', setup?: Array<[string, unknown[]]>) =>
+      run(
+        u.b,
+        `UPDATE ${S}.attendance SET status = $2, updated_at = statement_timestamp() + $3::interval${extra} WHERE shift_assignment_id = $1 RETURNING status`,
+        [seat.b, to, updatedAt],
+        setup ? { setup } : {},
+      );
+    await expect(toggle('on_break')).resolves.toEqual({ status: 'on_break' });
+    const onBreak: Array<[string, unknown[]]> = [[`UPDATE ${S}.attendance SET status = 'on_break' WHERE shift_assignment_id = $1`, [seat.b]]];
+    await expect(toggle('clocked_in', '', '0 seconds', onBreak)).resolves.toEqual({ status: 'clocked_in' });
+    await expect(toggle('on_break', ', break_minutes = 5')).rejects.toMatchObject(refused('column break_minutes is not writable'));
+    await expect(toggle('on_break', ', worked_minutes = 60')).rejects.toMatchObject(refused('column worked_minutes is not writable'));
+    await expect(toggle('on_break', '', '-1 day')).rejects.toMatchObject(window('a staff break start or end'));
   });
 });

@@ -31,6 +31,10 @@ import {
  * owner crewflow, the ACL and the core.attendance trigger), EXECUTE revoked from PUBLIC again, then the end state is checked
  * (owner, INVOKER, search_path, exact body, ACL; the trigger) and the secure-owner invariants. No table, column, policy, grant
  * or data change. Idempotent. down(): the #368 body back by REPLACE, checked the same way.
+ *
+ * ROLLBACK MUST BE PAIRED: this down() alone, while AttendanceBreaksReceipts1786723520000's offline columns still exist,
+ * refuses EVERY staff clock-in (the #368 allow-list sees offline_recorded = false as a non-NULL unknown column). That fails
+ * closed, never open; roll back 1786723520000 right after it (or not at all).
  */
 export class AttendanceStaffPunchGuardOffline1786723540000 implements MigrationInterface {
   name = 'AttendanceStaffPunchGuardOffline1786723540000';

@@ -12177,7 +12177,14 @@ SQL review.
 - **What a staff member's own write may be now.** Owner roles, the Worker, managers and Venue Managers are unchanged.
   - A **live punch** follows the #368 rule unchanged: offline_recorded false, no claimed time, time source NULL or 'server',
     at server time ±120 s.
-  - An **offline punch** must carry a claimed time and an offline source. Owner decisions 47 and 58, design D2-D4, Decision 106:
+  - An **offline punch** must carry a claimed time and an offline source. Owner decisions 47 and 58, design D1-D4 and D12,
+    Decision 106 and its review:
+    - Only at a venue with offline attendance enabled (`venue.offline_attendance_enabled`, as #353's break guard). While the
+      `venue_offline_attendance_disabled` CHECK holds, every offline staff punch is refused ("offline attendance is not
+      enabled at this venue").
+    - The applied time is the one the design derives: a trusted clock-in is exactly greatest(claim, effective start); an
+      untrusted clock-in is the sync arrival (±120 s of server time); a clock-out is exactly least(claim, effective end).
+      A trusted claim is never in the future.
     - The applied time stays inside the booking: clock-in at or after the effective start (D3, no early allowance) and at or
       before its end; the clock-out at or before the end (no grace) on every offline-recorded row.
     - It is never in the future (server time + 120 s).
@@ -12187,6 +12194,10 @@ SQL review.
       seat is reviewed before finalise, and payroll counts only approved attendance, so an offline row always passes a
       person first.
     - offline_recorded never goes back to false.
+  - A **break start or end** (design §6) may move an open row between clocked_in and on_break. Only status and updated_at
+    change, at server time ±120 s. Whether a break was written offline is recorded on attendance_break, whose guard already
+    requires the venue's offline flag.
+  - The clock-out lookup is the staff member's own confirmed booking.
   - 'manager' is never the time source of a staff write.
   - Refusals are 42501. A server- or sync-time miss is 23514 `attendance_staff_punch_window`.
 - **Tests:**
@@ -12199,7 +12210,9 @@ SQL review.
     - an offline write on a reviewed seat, or after the report is finalised;
     - valid trusted and untrusted clock-ins, and a valid offline clock-out, all landing on an unreviewed seat;
     - an untrusted, future, unflagged or after-end offline clock-out;
-    - offline_recorded true → false.
+    - offline_recorded true → false;
+    - the review's F1 to F4 cases: venue flag off, derived times, sync time −1 day, break toggles, columns that are not
+      writable, inflated worked minutes.
   - `attendance-staff-punch-guard-offline-sql.spec.ts` (pure).
   - `attendance-staff-punch-guard-sql.spec.ts` (the goldens pin the replaced body).
 - **Residuals:**
@@ -12207,10 +12220,17 @@ SQL review.
     (decision 58), its 16 h capture and 72 h sync limits (D5), and the device-key signature are enforced by the service only.
     A runtime-session bug could write an offline punch with a stale or absent ticket. It would still be clamped to the
     booking, flagged offline-recorded, and held for a person's review before payroll.
-  - The finalised check can fail open: it reads `shift_report` under the staff caller's RLS (`shift_report_tenant` admits
-    the workspace today). A report the caller cannot see reads as "not finalised". The effective control is the reviewed
-    check, because finalise refuses while any seat is unreviewed.
-  - The reviewed check relies on `shift_assignment.attendance_reviewed_at`, which a staff session can still rewrite
-    (ATT-REF-01). **Offline attendance must not be enabled before ATT-REF-01 lands.**
+  - **The review gate (e) is only as strong as ATT-REF-01.** Neither of its two checks holds on its own today:
+    - A staff session can rewrite `shift_assignment.attendance_reviewed_at`, for example setting it back to NULL.
+    - It can also read and UPDATE `core.shift_report`: the table is FOR ALL, its WITH CHECK covers organisation and
+      workspace only, and it has no write trigger. So a staff session can set a finalised report back to pending, punch,
+      and restore it.
+    - The finalised check reads `shift_report` under the staff caller's RLS, so a report the caller cannot see reads as
+      "not finalised".
+    - ATT-REF-01's scope therefore includes shift_report: its status and finalised_* columns must not be writable by staff.
+    - **Offline attendance must not be enabled before ATT-REF-01 lands.** Until then the venue flag above, held false by
+      `venue_offline_attendance_disabled`, is the control that refuses every offline staff punch.
+  - Rollback must be paired: 1786723540000's down() alone, while 1786723520000's columns exist, refuses every staff clock-in
+    (fails closed).
   - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
     `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.
