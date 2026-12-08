@@ -235,7 +235,7 @@ services:
     healthcheck:
       # Production's interval (10 s): the health ping is part of the idle SQL a window measures.
       test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:3000/healthz']
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 30
       # A fresh install applies the whole chain before main.js listens.

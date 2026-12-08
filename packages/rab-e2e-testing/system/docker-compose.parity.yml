@@ -54,8 +54,8 @@ services:
     environment:
       <<: *parity-env
     healthcheck:
-      # Production's interval (10 s): the health ping is part of the idle SQL a window measures.
-      interval: 10s
+      # Production's interval (30 s since idle-quiet; /healthz is process-alive only and runs no SQL).
+      interval: 30s
     ports: !override
       - '127.0.0.1:${E2E_API_PORT:-3400}:3000'
 
