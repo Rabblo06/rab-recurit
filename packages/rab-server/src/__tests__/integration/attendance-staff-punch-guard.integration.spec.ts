@@ -126,7 +126,8 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       );
     seat.a = await book(shift, p.a, 'confirmed', '-1 hour', '7 hours');
     seat.b = await book(shift, p.b, 'confirmed', '-1 hour', '7 hours');
-    seat.c = await book(shift, p.c, 'confirmed', '-1 hour', '7 hours');
+    // Staff C's seat on today's shift ends in four hours, so their booking on shift5 (in five hours) does not double-book them.
+    seat.c = await book(shift, p.c, 'confirmed', '-1 hour', '4 hours');
     seat.a0 = await book(shift0, p.a, 'completed', '-30 hours', '-26 hours');
     seat.c5 = await book(shift5, p.c, 'confirmed', '5 hours', '9 hours');
     seat.d = await book(shift, p.d, 'confirmed', '-1 hour', '7 hours');
