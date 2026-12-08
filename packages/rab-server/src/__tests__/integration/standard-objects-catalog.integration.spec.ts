@@ -142,7 +142,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
     }
   });
 
-  it('the metadata of EVERY workspace matches its 21 tables exactly (pg_catalog comparison)', async () => {
+  it('0.6.0 adoption sync on frozen-template workspaces (NOT createFor, which is 27 / 393): the metadata of EVERY workspace matches its 21 tables exactly (pg_catalog comparison), 25 objects / 344 fields', async () => {
     for (const ws of [a, b]) expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TEMPLATE_TABLES)).toEqual([]);
     const counts = (await admin.query(
       `SELECT workspace_id::text AS ws, (SELECT count(*) FROM core.object_metadata o WHERE o.workspace_id = w.workspace_id)::int AS objects,
