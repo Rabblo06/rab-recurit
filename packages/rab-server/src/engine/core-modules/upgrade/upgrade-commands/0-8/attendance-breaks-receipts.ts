@@ -576,14 +576,13 @@ export function workspaceAttendanceBreaksReceiptsSql(schema: string): string {
 }
 
 /**
- * Expected `core.workspace_schema_fingerprint_v2` of a level-28 workspace per PostgreSQL major. Measured, never derived
- * (ws-attendance-breaks-receipts.integration.spec.ts `[l28-fp]`; the fingerprints ci run prints `MISMATCH (measured …)`).
- * PLACEHOLDERS until CI measures them (fail closed).
+ * Expected `core.workspace_schema_fingerprint_v2` of a level-28 workspace per PostgreSQL major. Measured, never derived:
+ * the owner-login fingerprints CI job on 4a0cfd287 (`v20 -> structure level 28 MISMATCH (measured …)`, pg16 / pg17 / pg18).
  */
 export const ATTENDANCE_BREAKS_RECEIPTS_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '0000000000000000000000000000000000000000000000000000000000000036',
-  17: '0000000000000000000000000000000000000000000000000000000000000037',
-  18: '0000000000000000000000000000000000000000000000000000000000000038',
+  16: 'a107efeeca999f84e9a4ef920a4c9c2a9495782aedab7bc5a85c207028639a7f',
+  17: '61b8cff7f528cd20f0eb6507dd8e193a1a7f11f4ac398c4b1a2ee44c2c44bcd9',
+  18: 'd39a631a8a27de7e6777fa8976789bdee9f471f3b5754875ae127f01179ea3ed',
 });
 
 export const ATTENDANCE_BREAKS_RECEIPTS_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786723530000';

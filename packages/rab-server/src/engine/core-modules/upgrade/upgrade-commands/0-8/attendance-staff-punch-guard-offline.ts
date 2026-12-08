@@ -58,8 +58,8 @@ import {
  * A refusal is 42501; a sync or server time outside ±120 s is 23514 with constraint attendance_staff_punch_window (as before).
  */
 export const ATTENDANCE_TIME_SOURCE_LIVE = 'server';
-export const ATTENDANCE_TIME_SOURCE_TRUSTED = 'offline_anchored';
-export const ATTENDANCE_TIME_SOURCE_UNTRUSTED = 'offline_untrusted';
+export const ATTENDANCE_TIME_SOURCE_ANCHORED = 'offline_anchored';
+export const ATTENDANCE_TIME_SOURCE_UNANCHORED = 'offline_untrusted';
 export const ATTENDANCE_TIME_SOURCE_MANAGER = 'manager';
 
 /** The columns a staff member's own clock-in may set: the live clock-in columns plus #353's clock-in provenance. */
@@ -83,8 +83,8 @@ const E = ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES;
 const G = ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES;
 const P = ATTENDANCE_GUARD_MESSAGE_PREFIX;
 const LIVE = ATTENDANCE_TIME_SOURCE_LIVE;
-const TRUSTED = ATTENDANCE_TIME_SOURCE_TRUSTED;
-const UNTRUSTED = ATTENDANCE_TIME_SOURCE_UNTRUSTED;
+const ANCHORED = ATTENDANCE_TIME_SOURCE_ANCHORED;
+const UNANCHORED = ATTENDANCE_TIME_SOURCE_UNANCHORED;
 const MANAGER = ATTENDANCE_TIME_SOURCE_MANAGER;
 /** A Venue Manager of the given shift's venue (manager_venue of this workspace), read under the caller's RLS. $1 = shift id. */
 const VENUE_MANAGER_OF_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift s JOIN %I.manager_venue mv ON mv.venue_id = s.venue_id JOIN core.manager_profile mp ON mp.id = mv.manager_profile_id WHERE s.id = $1 AND mp.user_id = core.current_uid() AND mp.type = ''venue'' AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mv.organisation_id = core.current_org() AND mv.workspace_id = core.current_workspace())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
@@ -203,10 +203,10 @@ BEGIN
     -- greatest(claim, start) with the claim not in the future (D2, D3); untrusted = the sync arrival, never before the start
     -- (D4, decision 47). The start bound and the derived time compare at millisecond precision: the service writes JS Dates
     -- (milliseconds), so a clamp to a microsecond booking bound arrives truncated to the millisecond.
-    IF NOT coalesce(NEW.clock_in_claimed_at IS NOT NULL AND NEW.clock_in_time_source IN ('${TRUSTED}', '${UNTRUSTED}')
+    IF NOT coalesce(NEW.clock_in_claimed_at IS NOT NULL AND NEW.clock_in_time_source IN ('${ANCHORED}', '${UNANCHORED}')
        AND NEW.clock_in_at >= pg_catalog.date_trunc('milliseconds', v_start) AND NEW.clock_in_at <= v_end
        AND NEW.clock_in_at <= v_ts + pg_catalog.make_interval(secs => ${T})
-       AND CASE WHEN NEW.clock_in_time_source = '${TRUSTED}'
+       AND CASE WHEN NEW.clock_in_time_source = '${ANCHORED}'
                 THEN NEW.clock_in_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
                      AND pg_catalog.date_trunc('milliseconds', NEW.clock_in_at) = pg_catalog.date_trunc('milliseconds', GREATEST(NEW.clock_in_claimed_at, v_start))
                 ELSE pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - v_ts))) <= ${T} END, false) THEN
@@ -251,7 +251,7 @@ BEGIN
   IF NEW.clock_out_time_source = '${MANAGER}' THEN
     RAISE EXCEPTION '${P}the manager time source is never a staff member''s own punch' USING ERRCODE = '42501';
   END IF;
-  IF NEW.clock_out_time_source = '${UNTRUSTED}' THEN
+  IF NEW.clock_out_time_source = '${UNANCHORED}' THEN
     RAISE EXCEPTION '${P}an offline clock-out without a trusted time is never applied' USING ERRCODE = '42501';
   END IF;
   IF OLD.offline_recorded IS TRUE AND NEW.offline_recorded IS NOT TRUE THEN
@@ -297,7 +297,7 @@ BEGIN
   IF NOT coalesce(v_offline, false) THEN
     RAISE EXCEPTION '${P}offline attendance is not enabled at this venue' USING ERRCODE = '42501';
   END IF;
-  IF NOT coalesce(NEW.clock_out_time_source = '${TRUSTED}' AND NEW.offline_recorded IS TRUE AND NEW.clock_out_claimed_at IS NOT NULL
+  IF NOT coalesce(NEW.clock_out_time_source = '${ANCHORED}' AND NEW.offline_recorded IS TRUE AND NEW.clock_out_claimed_at IS NOT NULL
      AND NEW.clock_out_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
      AND pg_catalog.date_trunc('milliseconds', NEW.clock_out_at) = pg_catalog.date_trunc('milliseconds', LEAST(NEW.clock_out_claimed_at, v_end))
      AND NEW.clock_out_at <= v_ts + pg_catalog.make_interval(secs => ${T}), false) THEN
