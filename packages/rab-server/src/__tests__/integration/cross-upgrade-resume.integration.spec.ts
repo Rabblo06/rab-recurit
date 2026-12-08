@@ -21,7 +21,7 @@ import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upg
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
 import { withCutoverInactive } from './helpers/hws-fixtures';
-import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hideInstanceRowsNewerThan, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Owner decisions 2026-11-18 (follow-up to #219) on a real, disposable database, through UpgradeRun's beforeApply / afterApply
@@ -87,6 +87,8 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   const seeded: string[] = [];
   let restoreCutover: (() => Promise<void>) | undefined;
   let restoreInstanceRows: (() => Promise<void>) | undefined;
+  /** Release 0.8.0: the instance rows executed by a version newer than 0.7.2 (this CI database's 0.8.0 start), hidden for this file. */
+  let restoreNewerRows: (() => Promise<void>) | undefined;
   const lines: string[] = [];
   let w: SeededWorkspace;
   let seq = 0;
@@ -212,6 +214,9 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     // (the CI database build's real 0.7.0 rows included: a later spec file must not see its HwsCutover row missing).
     restoreInstanceRows = await captureInstanceRows(admin, ['0.7.0\\_%', '0.7.1\\_%', '0.7.2\\_%']);
     await dropNewerInstanceRows();
+    // Release 0.8.0 (lead ruling on #353, test restatement): this CI database was built by the 0.8.0 start, whose instance rows
+    // (executed by 0.8.0) a 0.7.x run reads as a rollback (nothing run). Hidden for this file, put back exactly in afterAll.
+    restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.7.2');
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
       await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE name = '0.6.0_TypeOrmMigrations' AND workspace_id IS NULL ORDER BY attempt DESC LIMIT 1`)
@@ -231,6 +236,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     try {
       await dropNewerInstanceRows().catch(() => undefined);
       await restoreInstanceRows?.();
+      await restoreNewerRows?.();
       for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
       await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
       for (const ws of created) {

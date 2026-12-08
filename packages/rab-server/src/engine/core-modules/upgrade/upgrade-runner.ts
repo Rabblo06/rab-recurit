@@ -61,6 +61,8 @@ import {
   hasInstanceRows,
   instanceVersions,
   isLastAttemptCompleted,
+  lastInstanceAttemptExecutedBy,
+  upgradeRowCounts,
   markAsInstanceInitial,
   recordUpgradeMigration,
   UpgradeSession,
@@ -80,6 +82,15 @@ import {
   sequenceForVersions,
 } from './upgrade-sequence';
 import { assertRegistryKeys } from './upgrade-registry-key';
+import {
+  decideFreshReplay,
+  FRESH_REPLAY_EVIDENCE_SQL,
+  freshEvidenceProblems,
+  FreshInstallReplayPostCheckError,
+  FreshInstallReplayRefusedError,
+  FreshReplayEvidence,
+  freshReplayVersions,
+} from './fresh-install-replay';
 import { decideUpgradeStart, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import {
   ADOPTION_RELEASE_VERSION,
@@ -175,6 +186,8 @@ export class UpgradeRun {
   private minorResumed: 'ok' | 'failed' | null = null;
   /** Release 0.7.0: the last instance command that returned `{ deferred }` this start, and its reason (log / marker text). */
   private lastDeferral: { name: string; reason: string } | null = null;
+  /** Fresh-install replay rule (fresh-install-replay.ts): the earlier releases this fresh install replays (null: none). */
+  private freshReplay: string[] | null = null;
 
   constructor(private readonly options: UpgradeRunOptions) {
     this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, commandBlockChanged: false, deferred: [], workspaces: null };
@@ -294,6 +307,34 @@ export class UpgradeRun {
     this.report.decision = decision.kind;
     if (decision.kind === 'adopt') this.report.adoptedFrom = decision.initialVersion;
     log(`upgrade check (${codeVersion}${force ? ', --force' : ''}): ${decision.kind}: ${decision.reason}`);
+    // FRESH-INSTALL REPLAY RULE (lead ruling on #353, 2026-12-08). A start with no instance row in core.upgrade_migration,
+    // whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
+    // order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
+    // when ALL of these hold:
+    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, or a CHAIN-PARTIAL with the fresh-install proof);
+    //   (2) the fresh-install proof holds BEFORE the migrations and again AFTER them: zero pages in core.organisation,
+    //       core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no
+    //       workspace_<32 hex> schema;
+    //   (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run;
+    //   (4) this start leaves no migration pending.
+    // Any other start with no instance row and such a code is REFUSED with a clear error and never replays. One log line names
+    // the decision: fresh-replay, refused-populated ((1) or (2) failed) or refused-prior-upgrade-rows ((3) failed).
+    // (2)'s AFTER half and (4) are checked in afterApply (fresh-install-replay.ts explains (4)).
+    const replay = freshReplayVersions(codeVersion, this.previousVersions, (v) => commandsForVersion(v, this.registry).length);
+    if (replay.length && !facts.instance && decision.kind !== 'rollback') {
+      const rows = ledgerExists ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q)) : { instance: 0, workspace: 0 };
+      const evidence = await this.freshEvidence(session);
+      const verdict = decideFreshReplay({ decisionKind: decision.kind, rows, evidence });
+      log(`upgrade fresh-install decision: ${verdict.decision}${verdict.reasons.length ? ` (${verdict.reasons.join('; ')})` : ''}; earlier release(s) with instance commands: ${replay.join(', ')}`);
+      if (verdict.decision !== 'fresh-replay') {
+        throw new FreshInstallReplayRefusedError(
+          verdict.decision,
+          `${verdict.decision}: refusing to start ${codeVersion} on a database with no instance row in core.upgrade_migration that is not a proven fresh install (${verdict.reasons.join('; ')}). ` +
+            `${codeVersion} would otherwise skip the instance command(s) of ${replay.join(', ')}. Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
+        );
+      }
+      this.freshReplay = replay;
+    }
     if (force) log('WARNING: upgrade --force: the previous-version check is skipped; every logbook row of this run is marked forced');
     if (minor !== null && ledgerExists && (decision.kind === 'continue' || decision.kind === 'forced')) await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
     return decision;
@@ -386,6 +427,34 @@ export class UpgradeRun {
     }
   }
 
+  /** The physical evidence of the fresh-install replay rule's condition (2), on the locked session (catalog reads only). */
+  private async freshEvidence(session: UpgradeSession): Promise<FreshReplayEvidence> {
+    const [row] = (await session.query(FRESH_REPLAY_EVIDENCE_SQL)) as FreshReplayEvidence[];
+    if (!row) throw new FreshInstallReplayPostCheckError('fresh-install replay: cannot read the fresh-install evidence (fail closed)');
+    return row;
+  }
+
+  /**
+   * Fresh-install replay rule, after a deferral (parity with a fresh 0.7.0 install, whose next start runs the deferred
+   * HwsCutover again): an earlier release that this code's fresh install replayed (its migrations step recorded by a LATER
+   * minor release than its own) but did not complete is run again first, on every start, until it completes.
+   */
+  private async pendingFreshReplay(session: UpgradeSession): Promise<string[]> {
+    const { codeVersion } = this.options;
+    const out: string[] = [];
+    for (const v of freshReplayVersions(codeVersion, this.previousVersions, (x) => commandsForVersion(x, this.registry).length)) {
+      const by = await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)));
+      if (by === null || !isVersionOf(by) || compareVersions(minorReleaseOf(by), minorReleaseOf(v)) <= 0) continue;
+      let complete = true;
+      for (const c of commandsForVersion(v, this.registry)) {
+        const name = commandStepName(v, c);
+        if (!(await withUpgradeScope(session, 'status', (q) => isLastAttemptCompleted(q, { name, workspaceId: null })))) complete = false;
+      }
+      if (!complete) out.push(v);
+    }
+    return out;
+  }
+
   /** Step 3, after the migrations applied and the post-checks passed. Never throws for a failed COMMAND (reported instead). */
   async afterApply(session: UpgradeSession): Promise<void> {
     const { codeVersion, log } = this.options;
@@ -402,6 +471,25 @@ export class UpgradeRun {
     // beforeApply, before the migrations, unless this is a fresh install or a --force start whose .0 migrations step was
     // incomplete; see the header), then its own migrations step. A failed command stops the start (warn and serve).
     if (this.minorResumed === 'failed') return;
+    let earlier: string[] = [];
+    if (this.freshReplay) {
+      // The fresh-install replay rule, (2)'s AFTER half: still provably empty after this start's migrations.
+      const after = freshEvidenceProblems(await this.freshEvidence(session));
+      if (after.length) {
+        log(`upgrade fresh-install decision: refused-populated (after the migrations: ${after.join('; ')})`);
+        throw new FreshInstallReplayPostCheckError(
+          `refused-populated: the fresh-install proof failed after this start's migrations (${after.join('; ')}); the instance command(s) of ${this.freshReplay.join(', ')} were NOT replayed and ${codeVersion} is not recorded. The migrations are applied; the start does not serve.`,
+        );
+      }
+      earlier = this.freshReplay;
+      log(`upgrade ${codeVersion}: fresh install: replaying the instance commands of ${earlier.join(', ')} first, each under its own step name`);
+    } else if (decision.kind === 'continue') {
+      earlier = await this.pendingFreshReplay(session);
+      if (earlier.length) log(`upgrade ${codeVersion}: re-running the incomplete fresh-install replay of ${earlier.join(', ')} first`);
+    }
+    for (const version of earlier) {
+      if (!(await this.runInstanceSteps(session, version))) return;
+    }
     for (const version of instanceVersionsOfStart(codeVersion)) {
       if (version !== codeVersion && this.minorResumed === 'ok') continue;
       if (!(await this.runInstanceSteps(session, version))) return;

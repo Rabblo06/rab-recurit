@@ -174,6 +174,30 @@ export async function captureInstanceRows(admin: Client, patterns: readonly stri
   };
 }
 
+/**
+ * Release 0.8.0 (lead ruling on #353, test restatement): the shared CI database is built by THIS code's start, so its
+ * logbook holds instance rows executed by 0.8.0 (its own migrations step, and the 0.7.0 steps its fresh install replayed).
+ * An UpgradeRun a spec pins to an older release reads them as newer versions: decision `rollback`, nothing run. Fixture only
+ * (the disposable cluster's superuser, a disposable database): removes exactly the instance rows executed by a version newer
+ * than `pinned`, and returns a function that puts back exactly those rows (any instance row the spec left under the same
+ * (name, attempt) is removed first, so the logbook ends as it was found for those keys).
+ */
+export async function hideInstanceRowsNewerThan(admin: Client, pinned: string): Promise<() => Promise<void>> {
+  const { rows } = await admin.query(
+    `SELECT u.id::text AS id, u.executed_by_version AS v, pg_catalog.to_jsonb(u) AS r FROM core.upgrade_migration u WHERE u.workspace_id IS NULL ORDER BY u.created_at, u.attempt`,
+  );
+  const newer = (rows as Array<{ id: string; v: string; r: { name: string; attempt: number } }>).filter((x) => compareVersions(x.v, pinned) > 0);
+  if (newer.length) await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND id::text = ANY ($1::text[])', [newer.map((x) => x.id)]);
+  return async () => {
+    if (!newer.length) return;
+    await admin.query(
+      `DELETE FROM core.upgrade_migration u USING pg_catalog.jsonb_to_recordset($1::jsonb) AS k(name text, attempt integer) WHERE u.workspace_id IS NULL AND u.name = k.name AND u.attempt = k.attempt`,
+      [JSON.stringify(newer.map((x) => ({ name: x.r.name, attempt: x.r.attempt })))],
+    );
+    await admin.query(`INSERT INTO core.upgrade_migration SELECT * FROM pg_catalog.jsonb_populate_recordset(NULL::core.upgrade_migration, $1::jsonb)`, [JSON.stringify(newer.map((x) => x.r))]);
+  };
+}
+
 /** A superuser query: a pg Client's (`{ rows }`) or a TypeORM DataSource's (rows array). */
 type FixtureQuery = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
 const rowsOf = (r: unknown): Array<Record<string, unknown>> => (Array.isArray(r) ? r : ((r as { rows?: Array<Record<string, unknown>> }).rows ?? []));

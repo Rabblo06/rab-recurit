@@ -188,9 +188,9 @@ export function outcomeOf(error: unknown): StartupOutcome {
     return 'identity';
   }
   if (name === 'MigrationSessionDatabaseError') return 'identity';
-  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError'].includes(name)) return 'behind';
+  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError', 'FreshInstallReplayRefusedError'].includes(name)) return 'behind';
   if (error instanceof Error && /needs the per-release approval|not a proven fresh install|APPROVAL_MODE=token needs/.test(error.message)) return 'behind';
-  if (['PostCheckFailure', 'MigrationsStillPendingError', 'WorkspaceBlockCacheError'].includes(name)) return 'postCheck';
+  if (['PostCheckFailure', 'MigrationsStillPendingError', 'WorkspaceBlockCacheError', 'FreshInstallReplayPostCheckError'].includes(name)) return 'postCheck';
   return 'migrationFailed';
 }
 

@@ -154,6 +154,24 @@ export async function hasInstanceRows(query: Query): Promise<boolean> {
   return rows.length > 0;
 }
 
+/** Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook. */
+export async function upgradeRowCounts(query: Query): Promise<{ instance: number; workspace: number }> {
+  const [row] = (await query(
+    `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace
+       FROM core.upgrade_migration m`,
+  )) as Array<{ instance: number | string; workspace: number | string }>;
+  return { instance: Number(row?.instance ?? 0), workspace: Number(row?.workspace ?? 0) };
+}
+
+/** The executed_by_version of an instance step's newest attempt (null: never recorded). */
+export async function lastInstanceAttemptExecutedBy(query: Query, name: string): Promise<string | null> {
+  const [row] = (await query(
+    `SELECT m.executed_by_version AS v FROM core.upgrade_migration m WHERE m.workspace_id IS NULL AND m.name = $1 ORDER BY m.attempt DESC LIMIT 1`,
+    [name],
+  )) as Array<{ v: string }>;
+  return row?.v ?? null;
+}
+
 /**
  * Whether an earlier UNFORCED start already passed the previous-version check for `version`: an instance step row (not
  * is_initial, not forced, completed or failed) that this version recorded. Twenty's gate asks whether the instance is AT

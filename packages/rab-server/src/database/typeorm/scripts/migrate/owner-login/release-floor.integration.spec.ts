@@ -4,16 +4,24 @@
  * (the floor, like N1 before it, applies to production targets only). Every case asserts the database afterwards (ledger,
  * tenant rows), not only the outcome.
  *
- *   Release 0.7.0 (strict upgrade from 0.6.0; only 0.6.0 adopted a history without logbook rows):
+ *   Release 0.8.0 (strict upgrade from 0.7.0; only 0.6.0 adopted a history without logbook rows). Lead ruling on #353, test
+ *   restatement: the code version here is 0.8.0 (package.json; this spec's start is the real one, not pinned). The 0.6.0-
+ *   complete cases of 0.7.0 are REWRITTEN against a 0.7.0-complete baseline (complete070: a 0.6.0-complete copy upgraded by
+ *   ONE real 0.7.0 start, in process, the code pinned to 0.7.0 by the testUpgrade seam); the 0.6.0-complete database
+ *   becomes a refusal case of its own (NEW).
  *   fresh             an EMPTY database                                   ok, the whole chain (floor not consulted)
  *   R254              a v0.4.0 / cd7c7e32 / 4c38aa1a ledger + tenant rows  65 behind: the floor passes, the previous-version
- *                                                                          check refuses (0.7.0 never adopts), nothing applied,
+ *                                                                          check refuses (never adopts), nothing applied,
  *                                                                          rows and Redis untouched
- *   0.6.0-complete    every 0.6.0 migration + 0.6.0's logbook row          ok, exactly the migrations after 0.6.0's, rows intact,
+ *   0.6.0-complete    every 0.6.0 migration + 0.6.0's logbook row          65 behind, serve=false (0.8.0 upgrades from 0.7.0
+ *                                                                          only), nothing applied (NEW)
+ *   0.7.0-complete    0.6.0-complete + one real 0.7.0 start                ok, exactly the migrations after 0.7.0's, rows intact,
  *                                                                          the entity-cache epoch bumped only when one applied
+ *                                                                          (REWRITTEN from 0.6.0-complete)
  *   CURRENT           the upgraded database again                          ok, nothing applied, no bump
  *   AHEAD             + a newer unknown name                               ok, nothing applied
- *   resume            0.6.0-complete minus 0.6.0's last migration          ok, exactly the rest
+ *   resume            0.7.0-complete + the first of 0.8.0's migrations     ok, exactly the rest (REWRITTEN from "0.6.0-complete
+ *                     (an interrupted 0.8.0 start)                        minus 0.6.0's last migration")
  *   older             R254 minus its last four ledger rows + tenant rows   65 behind (UnsupportedUpgradeStartError),
  *                                                                          serve=false, ledger and rows unchanged
  *   unknown (hole)    R254 + 1786721450000 recorded, 1786721440000 not     65 behind, nothing applied
@@ -30,6 +38,7 @@ import { join } from 'node:path';
 import Redis from 'ioredis';
 import { Client } from 'pg';
 
+import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../locked-migration-runner';
 import { codeMigrationNames, runMigrateOnStart } from './migrate-on-start';
 import { RELEASE_MANIFESTS } from './release-floor';
@@ -54,8 +63,12 @@ if (NEWER[0] !== 'OutboxClaimIndexes1786721440000' || NEWER[1] !== 'RefreshToken
 }
 /** Release 0.7.0: the last migration 0.6.0 ships (MetadataVersionState1786721560000, main 6564e74d; the C3 functions merged while the version was 0.6.0; 0.7.0 registers the step). */
 const V060_LAST = 1786721560000;
-/** The migrations after 0.6.0's (what a 0.7.0 start applies to a 0.6.0-complete database; possibly none). */
-const AFTER_060 = codeMigrationNames(MIGRATIONS_DIR).filter((n) => Number(n.slice(-13)) > V060_LAST);
+/** Release 0.8.0: the last migration 0.7.0 ships (WorkspacePayrollRunTransitionGuard1786723510000, #370). */
+const V070_LAST = 1786723510000;
+/** The migrations after 0.7.0's (what a 0.8.0 start applies to a 0.7.0-complete database). */
+const AFTER_070 = codeMigrationNames(MIGRATIONS_DIR).filter((n) => Number(n.slice(-13)) > V070_LAST);
+/** Release 0.7.0's registries (0.8.0's bundles are not 0.7.0's). */
+const throughMinor7 = <T,>(r: Readonly<Record<string, readonly T[]>>): Record<string, readonly T[]> => Object.fromEntries(Object.entries(r).filter(([k]) => /^0-[0-7]$/.test(k)));
 const filesThrough = (lastTimestamp: number) =>
   readdirSync(MIGRATIONS_DIR)
     .filter((f) => /^\d{13}-[^.]+\.(ts|js)$/.test(f) && Number(f.slice(0, 13)) <= lastTimestamp)
@@ -187,16 +200,49 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     await adminQuery(db, `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ('0.6.0_TypeOrmMigrations', 'completed', 1, '0.6.0', false, NULL, false)`);
   }
 
-  describe('an existing R254 database is refused by 0.7.0; a 0.6.0-complete one upgrades, then is CURRENT, then tolerates AHEAD', () => {
+  /**
+   * A 0.7.0-complete database: a 0.6.0-complete one upgraded by ONE real 0.7.0 start (runMigrateOnStart in process, the test
+   * seam, the migrations 0.7.0 ships, the code pinned to 0.7.0 by the testUpgrade seam; HWS on: the template has no
+   * workspace, so the HwsCutover has nothing to copy and completes, writing the activation sentinel).
+   */
+  async function complete070(db: string): Promise<void> {
+    await complete060(db);
+    const lines: string[] = [];
+    const result = await runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db), HWS_RUNTIME_ENABLED: 'true' } as NodeJS.ProcessEnv,
+        log: (line) => lines.push(line),
+        runner: (options) => runLockedMigrations({ ...options, assertTarget: testSeam(db), dotenvValues: {}, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(V070_LAST) } }),
+        testUpgrade: { codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], upgradeFrom: { '0.7.0': ['0.6.0'] }, registry: throughMinor7(UPGRADE_COMMANDS) },
+        testWorkspace: { registry: throughMinor7(WORKSPACE_UPGRADE_COMMANDS), workspaceIds: [] },
+      },
+    );
+    expect([result.outcome, result.serve, lines.filter((l) => /FAILED|ERROR/.test(l))]).toEqual(['ok', true, []]);
+    expect(await adminQuery(db, `SELECT count(*)::int AS n FROM core.upgrade_migration WHERE workspace_id IS NULL AND executed_by_version = '0.7.0' AND status = 'completed'`)).toEqual([{ n: 2 }]);
+  }
+
+  it('0.6.0-complete under 0.8.0: 65 behind, serve=false, nothing applied, the tenant rows and the logbook unchanged', async () => {
+    const db = dbName('behind060');
+    await complete060(db);
+    const before = { ledger: await ledger(db), rows: await tenantRows(db), logbook: await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id') };
+    const { result } = await migrateOnStart(db);
+    expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
+    expect(await ledger(db)).toEqual(before.ledger);
+    expect(await tenantRows(db)).toEqual(before.rows);
+    expect(await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id')).toEqual(before.logbook);
+  });
+
+  describe('an existing R254 database is refused by 0.8.0; a 0.7.0-complete one upgrades, then is CURRENT, then tolerates AHEAD', () => {
     const r254 = dbName('r254');
-    const db = dbName('v060');
+    const db = dbName('v070');
     const ns = `u1afloor${RUN_ID}`;
     let redis: Redis | null = null;
     const k = (rest: string) => `crewflow:${ns}:${rest}`;
 
     beforeAll(async () => {
       await createDatabase(r254, TPL);
-      await complete060(db);
+      await complete070(db);
       if (REDIS_URL) {
         redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
         await redis.connect();
@@ -215,7 +261,7 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       }
     });
 
-    it('R254 under 0.7.0: the floor passes, the previous-version check refuses (65 behind), nothing applied, rows and Redis untouched', async () => {
+    it('R254 under 0.8.0: the floor passes, the previous-version check refuses (65 behind), nothing applied, rows and Redis untouched', async () => {
       const before = { ledger: await ledger(r254), rows: await tenantRows(r254) };
       expect(before.rows.named).toBe(1);
       const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
@@ -231,19 +277,19 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       }
     });
 
-    it('0.6.0-complete: applies exactly the migrations after 0.6.0\'s, keeps the tenant rows, bumps the entity-cache epoch only when one applied', async () => {
+    it('0.7.0-complete: applies exactly the migrations after 0.7.0\'s, keeps the tenant rows, bumps the entity-cache epoch only when one applied', async () => {
       const before = await tenantRows(db);
       expect(before.named).toBe(1);
       const ledgerBefore = await ledger(db);
       const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
       const { result, lines } = await migrateOnStart(db, env);
-      expect(result).toMatchObject({ outcome: 'ok', serve: true, state: AFTER_060.length ? 'CHAIN-PARTIAL' : 'CURRENT' });
-      expect(result.applied).toEqual(AFTER_060);
-      expect(await ledger(db)).toEqual([...ledgerBefore, ...AFTER_060]);
+      expect(result).toMatchObject({ outcome: 'ok', serve: true, state: AFTER_070.length ? 'CHAIN-PARTIAL' : 'CURRENT' });
+      expect(result.applied).toEqual(AFTER_070);
+      expect(await ledger(db)).toEqual([...ledgerBefore, ...AFTER_070]);
       expect(await tenantRows(db)).toEqual(before);
       if (redis) {
-        if (AFTER_060.length) {
-          expect(lines.join('\n')).toContain(`entity-cache epoch bumped after ${AFTER_060.length} applied migration`);
+        if (AFTER_070.length) {
+          expect(lines.join('\n')).toContain(`entity-cache epoch bumped after ${AFTER_070.length} applied migration`);
           expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('4');
         } else {
           expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('3');
@@ -279,10 +325,24 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     });
   });
 
-  it('resume: a 0.6.0-complete database missing 0.6.0\'s last migration (a partial upgrade) applies exactly the rest', async () => {
+  it('resume: a 0.7.0-complete database a 0.8.0 start left with only the first of 0.8.0\'s migrations (a partial upgrade) applies exactly the rest', async () => {
     const db = dbName('resume');
-    await complete060(db, V060_LAST - 1);
+    await complete070(db);
+    // What an interrupted 0.8.0 start leaves: its first migration committed, nothing recorded in the logbook for 0.8.0.
+    expect(AFTER_070.length).toBeGreaterThanOrEqual(2);
+    await runLockedMigrations({
+      label: 'u1a-floor-080-partial',
+      env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db) },
+      dotenvValues: {},
+      mode: 'apply',
+      approvalMode: 'none',
+      requireOwnerLogin: true,
+      assertTarget: testSeam(db),
+      dataSourceOverrides: { migrations: filesThrough(Number(AFTER_070[0]!.slice(-13))) },
+      log: () => undefined,
+    });
     const before = await ledger(db);
+    expect(before).toContain(AFTER_070[0]);
     const rest = codeMigrationNames(MIGRATIONS_DIR).filter((n) => !before.includes(n));
     expect(rest.length).toBeGreaterThanOrEqual(1);
     const { result } = await migrateOnStart(db);

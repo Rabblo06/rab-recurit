@@ -13,6 +13,7 @@ import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/
 import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-status.service';
 import { upgradeSessionOf } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
+import { readAppVersion } from '../../engine/core-modules/upgrade/upgrade-version';
 import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 import { hwsRuntimeOn } from './helpers/hws-fixtures';
 
@@ -59,6 +60,8 @@ const R06 = { '0-6': REAL_06 };
 const CURSOR_060 = lastStepOfVersion('0.6.0', UPGRADE_COMMANDS, R06);
 const PROBE_LITERAL = 'db:provision_workspace@DrunnerProbeLevel1799999999991';
 const T0 = 1786900000000;
+/** The code version (0.8.0): this spec's start is the real one (not pinned); its refusal steps carry the code version's name. */
+const CODE = readAppVersion(process.env);
 
 describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
   const { adminUrl, appUrl } = RUN ? integrationTestDatabase() : ({} as never);
@@ -177,24 +180,24 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     }
   });
 
-  it('a workspace with no cursor (0.7.0 never adopts): refused and blocked, the start serves with exit 70, and the status says failed (L3)', async () => {
+  it('a workspace with no cursor (the code version never adopts): refused and blocked, the start serves with exit 70, and the status says failed (L3)', async () => {
     const [ok, orphan] = [await make('a-ok'), await make('a-nocursor')];
     await complete060(ok);
     expect(await frozen(orphan)).toBe('READY');
     const r = await start({ '0-6': REAL_06, '0-7': REAL_07 }, [ok.id, orphan.id]);
     expect({ outcome: r.outcome, exit: exitOf(r), serve: r.serve }).toEqual({ outcome: 'degradedContinue', exit: 70, serve: true });
-    expect(r.upgrade?.commandFailure).toMatchObject({ name: '0.7.0_WorkspaceCursor', workspaceId: orphan.id });
+    expect(r.upgrade?.commandFailure).toMatchObject({ name: `${CODE}_WorkspaceCursor`, workspaceId: orphan.id });
     expect(await rows(orphan)).toEqual([]);
     expect((await rows(ok)).length).toBe(1 + REAL.length);
     // Owner D3: the refused workspace is blocked (registry marker → 503); the 0.6.0-complete one is not.
-    expect((await registryOf(admin, orphan.id)).migration_error).toMatch(/^upgrade-blocked: 0\.7\.0_WorkspaceCursor \(/);
+    expect((await registryOf(admin, orphan.id)).migration_error).toBe(`upgrade-blocked: ${CODE}_WorkspaceCursor (NO_CURSOR)`);
     expect((await registryOf(admin, ok.id)).migration_error).toBeNull();
     expect(r.upgrade?.workspaces?.blocked).toEqual([orphan.id]);
 
     const c = new Client({ connectionString: appUrl });
     await c.connect();
     try {
-      expect((await readUpgradeStatus(upgradeSessionOf(c), '0.7.0')).state).toBe('failed');
+      expect((await readUpgradeStatus(upgradeSessionOf(c), CODE)).state).toBe('failed');
     } finally {
       await c.end();
     }
