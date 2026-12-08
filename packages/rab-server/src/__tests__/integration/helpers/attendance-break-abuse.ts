@@ -267,7 +267,10 @@ export function registerBreakAbuseCases(ctx: BreakAbuseContext): void {
     await seeded(async ({ breakA }) => {
       expect(await as({ user: fx.users.manager }, () => code(run(`DELETE FROM ${q()}.attendance_break WHERE id = $1`, [breakA])))).toBe('42501');
       expect(await as({ user: fx.users.manager }, () => code(run(`DELETE FROM ${q()}.attendance_break WHERE false`)))).toBe('42501');
-      expect(await as({ user: fx.users.manager }, () => code(run(`TRUNCATE ${q()}.attendance_break`)))).toBe('42501');
+      // TRUNCATE alone stops at attendance_sync_receipt's foreign key (0A000, checked before any TRUNCATE trigger); together
+      // with the referencing table it reaches the statement guards, which refuse (42501). Neither empties anything.
+      expect(await as({ user: fx.users.manager }, () => code(run(`TRUNCATE ${q()}.attendance_break`)))).toBe('0A000');
+      expect(await as({ user: fx.users.manager }, () => code(run(`TRUNCATE ${q()}.attendance_break, ${q()}.attendance_sync_receipt`)))).toBe('42501');
     });
   });
 

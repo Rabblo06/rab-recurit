@@ -7,7 +7,8 @@ import { integrationTestDatabase, integrationTestDatabaseReady } from '../../dat
 import { CORE_BREAKS_RECEIPTS_STATE_SQL, CoreStateRow, coreBreaksReceiptsProblems } from '../../database/typeorm/workspace-schema/attendance-breaks-receipts-sql';
 import { BreakFixture, seedBreakFixture } from './helpers/attendance-break-fixture';
 import { registerBreakAbuseCases } from './helpers/attendance-break-abuse';
-import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
+import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * M4 design §13 PR 2 (DRAFT SQL, throwaway databases only): AttendanceBreaksReceipts1786723520000, the core copies (HWS off).
@@ -16,6 +17,13 @@ import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
  * one open break and no overlap, the closing-column allow-list, ±2 minutes on staff times, insert-only receipts, the CHECKs,
  * RESTRICT, crewflow_app's exact grants, zero rows with no tenant context); core.attendance_device_key own-row only, its key
  * columns immutable, no TRUNCATE; the migration's exact end state; down() refused while evidence exists.
+ *
+ * Release 0.7.0 (lead ruling on the 4095edb9f reds, as #370's 01dba1706): on a database whose HWS cutover is active (the
+ * in-band CI database of an HWS-on job), a workspace created now is verified at insertion, so its core copy is read-only (the
+ * core fence) and its breaks and receipts are written to its own schema. The abuse cases then run against that schema (`S`,
+ * provisioned at the code's structure level, 28), so every refusal is proven on the copy that actually serves, and the core
+ * copy is proven read-only for the runtime login. With the cutover inactive (HWS off) `S` is core. core.attendance_device_key
+ * has no workspace copy and stays core in both modes.
  */
 jest.setTimeout(300_000);
 
@@ -29,6 +37,9 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
   let app: Client;
   let w: SeededWorkspace;
   let fx: BreakFixture;
+  /** Where this workspace's breaks and receipts live: core, or its own schema once the cutover is active (set in beforeAll). */
+  let S = 'core';
+  let activated = false;
   const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
   const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => e.code ?? 'error');
 
@@ -37,8 +48,14 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
     app = new Client({ connectionString: appUrl });
     await admin.connect();
     await app.connect();
+    await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     w = await seedWorkspace(admin, `brkcore-${SFX}`);
-    fx = await seedBreakFixture(admin, w, 'core', `core-${SFX}`);
+    activated = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_state WHERE workspace_id = $1) AS v`, [w.id])).rows[0].v === true;
+    if (activated) {
+      expect(await provisionServerPath(appUrl, w)).toBe('READY');
+      S = w.schema;
+    }
+    fx = await seedBreakFixture(admin, w, S, `core-${SFX}`);
   });
 
   afterAll(async () => {
@@ -46,11 +63,41 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
     for (const table of ['attendance_sync_receipt', 'attendance_break', 'attendance_device_key', 'attendance', 'shift_assignment', 'shift', 'manager_venue', 'venue', 'job_role', 'staff_profile', 'manager_profile']) {
       await admin?.query(`DELETE FROM core.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     }
+    if (activated && w) {
+      await dropWorkspaceSchema(admin, w.schema).catch(() => undefined);
+      await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [w.id]).catch(() => undefined);
+    }
     await app?.end();
     await admin?.end();
   });
 
   registerBreakAbuseCases({ app: () => app, admin: () => admin, w: () => w, fx: () => fx });
+
+  it('with the cutover active, the core copies of breaks and receipts are read-only for the runtime login (the fence); the cases above ran on the workspace schema', async () => {
+    if (!activated) {
+      expect(S).toBe('core');
+      return;
+    }
+    expect(S).toBe(w.schema);
+    await app.query('BEGIN');
+    try {
+      await app.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true)`, [w.org, w.id, fx.users.staffA]);
+      const refused = await app
+        .query(`INSERT INTO core.attendance_break (organisation_id, workspace_id, attendance_id, staff_profile_id, started_at, start_source) VALUES ($1, $2, $3, $4, now(), 'staff')`, [
+          w.org,
+          w.id,
+          fx.att.xA,
+          fx.profiles.a,
+        ])
+        .then(
+          () => null,
+          (e: { code?: string; message?: string }) => ({ code: e.code, message: e.message }),
+        );
+      expect(refused).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
+    } finally {
+      await app.query('ROLLBACK');
+    }
+  });
 
   it('the migration end state holds exactly (tables FORCE and owned by crewflow, policies, triggers, grants, the time-guard function)', async () => {
     const rows = (await admin.query(CORE_BREAKS_RECEIPTS_STATE_SQL)).rows as CoreStateRow[];
@@ -100,8 +147,12 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
     it('the key, thumbprint, owner and session family never change (42501); revocation is one-way; DELETE and TRUNCATE are refused', async () => {
       const out = await as(fx.users.staffA, async () => {
         const id = (await register(fx.users.staffA)).rows[0].id as string;
+        // Each refusal inside a savepoint: a refused statement aborts the transaction (25P02 for everything after it).
+        await app.query('SAVEPOINT k');
         const swap = await code(app.query(`UPDATE core.attendance_device_key SET public_key_spki = $2 WHERE id = $1`, [id, spki()]));
+        await app.query('ROLLBACK TO SAVEPOINT k');
         const family = await code(app.query(`UPDATE core.attendance_device_key SET session_family_id = $2 WHERE id = $1`, [id, randomUUID()]));
+        await app.query('ROLLBACK TO SAVEPOINT k');
         const revoke = (await app.query(`UPDATE core.attendance_device_key SET revoked_at = now(), revoked_reason = 'logout' WHERE id = $1`, [id])).rowCount;
         await app.query('SAVEPOINT k');
         const unrevoke = await code(app.query(`UPDATE core.attendance_device_key SET revoked_at = NULL, revoked_reason = NULL WHERE id = $1`, [id]));
@@ -121,11 +172,22 @@ describeIfDb('M4 §13 PR 2: core attendance breaks, sync receipts and device key
   it('down() is refused while any break, receipt or device key exists (nothing changed)', async () => {
     await admin.query('BEGIN');
     try {
-      await admin.query(
-        `INSERT INTO core.attendance_break (organisation_id, workspace_id, attendance_id, staff_profile_id, started_at, start_source) VALUES ($1, $2, $3, $4, now(), 'staff')`,
-        [w.org, w.id, fx.att.xA, fx.profiles.a],
+      if (S === 'core') {
+        await admin.query(
+          `INSERT INTO core.attendance_break (organisation_id, workspace_id, attendance_id, staff_profile_id, started_at, start_source) VALUES ($1, $2, $3, $4, now(), 'staff')`,
+          [w.org, w.id, fx.att.xA, fx.profiles.a],
+        );
+      } else {
+        // The cutover is active: this fixture's attendance lives in the workspace schema, so the core evidence is a device key.
+        await admin.query(
+          `INSERT INTO core.attendance_device_key (organisation_id, user_id, session_family_id, install_id, platform, public_key_spki, key_thumbprint)
+           VALUES ($1, $2, $3, $4, 'android', $5, $6)`,
+          [w.org, fx.users.staffA, randomUUID(), `install-${randomUUID()}`, randomBytes(91), randomBytes(32).toString('base64url')],
+        );
+      }
+      await expect(new AttendanceBreaksReceipts1786723520000().down(runnerOf(admin))).rejects.toThrow(
+        S === 'core' ? /down\(\) refused: pay evidence exists \(breaks=\d+/ : /down\(\) refused: pay evidence exists \(.*device_keys=\d+/,
       );
-      await expect(new AttendanceBreaksReceipts1786723520000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: pay evidence exists \(breaks=\d+/);
     } finally {
       await admin.query('ROLLBACK');
     }
