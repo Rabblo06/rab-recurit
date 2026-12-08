@@ -517,8 +517,9 @@ provider's uptime monitor (or any external HTTP checker) at the API through the 
   HWS off, the cutover defers exactly as on a fresh 0.7.0 install, and every later start runs it again until it completes.
   If a first start fails after the logbook exists (exit 66, `0.8.0_TypeOrmMigrations` failed), the next start still
   replays. A release job that runs `deploy-prepare` before the first API start applies every migration but writes no
-  logbook row; that first API start is still a fresh install (an empty logbook and the emptiness proof) and replays.
-  Refusals:
+  logbook row; the replay then happens on the first API start with `CREWFLOW_MIGRATE_ON_START=true` (the production
+  compose default), which is still a fresh install (an empty logbook and the emptiness proof). A read-only API (start.sh's
+  migrate-only layout) runs no instance commands at all; that is unchanged by this rule. Refusals:
   - **Exit 65 ("Nothing was applied"):** the database has no instance row in the logbook but is not provably empty
     (`refused-populated`), or it holds upgrade rows the rule cannot account for (`refused-prior-upgrade-rows`). Restore
     the logbook from the backup the database was upgraded with, or install onto an empty database.
