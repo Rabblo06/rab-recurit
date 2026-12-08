@@ -1,9 +1,10 @@
+import SwitchButton from '../shared/components/kokonut/SwitchButton';
+import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AnimatePresence, motion } from 'framer-motion';
 import {
-  IconMoon, IconSun, IconDeviceDesktop, IconUserPlus, IconUserStar, IconBuildingStore, IconMailPlus, IconSettings, IconLogout,
+  IconUserPlus, IconUserStar, IconBuildingStore, IconMailPlus, IconSettings, IconLogout,
 } from '@tabler/icons-react';
 import { cycleTheme, getTheme, type Theme } from '../shared/lib/theme';
 import { useQuery } from '@tanstack/react-query';
@@ -12,7 +13,6 @@ import Avatar from '../shared/components/Avatar';
 import { useCurrentProfile } from '../shared/hooks/useCurrentProfile';
 import { dropdown } from '../shared/motion';
 
-const THEME_ICON = { light: IconSun, dark: IconMoon, system: IconDeviceDesktop };
 const THEME_LABEL = { light: 'Light', dark: 'Dark', system: 'System' };
 
 /**
@@ -82,7 +82,6 @@ export default function AdminDropdown({ open, onClose, onLogout, triggerRef }: {
     };
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const ThemeIcon = THEME_ICON[theme];
   const run = (action: () => void) => () => { close(false); action(); };
   const openCreate = (detail: Record<string, string>) => document.dispatchEvent(new CustomEvent('open-create-user', { detail }));
 
@@ -129,9 +128,7 @@ export default function AdminDropdown({ open, onClose, onLogout, triggerRef }: {
             </button>
           )}
           {operational && <div className="dropdown-divider" />}
-          <button role="menuitem" className="dropdown-item" onClick={() => setTheme(cycleTheme())}>
-            <ThemeIcon size={17} stroke={1.6} />Theme<span className="dropdown-hint">{THEME_LABEL[theme]}</span>
-          </button>
+          <SwitchButton role="menuitem" className="dropdown-item" label={THEME_LABEL[theme]} onSwitch={() => setTheme(cycleTheme())} />
           <button role="menuitem" className="dropdown-item" onClick={run(() => nav('/settings'))}>
             <IconSettings size={17} stroke={1.6} />Settings
           </button>
