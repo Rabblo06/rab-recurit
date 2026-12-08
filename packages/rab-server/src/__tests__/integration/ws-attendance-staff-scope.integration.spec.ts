@@ -218,9 +218,11 @@ describeIfDb('M4 §11: attendance staff-own-or-manager RLS predicate, structure 
       const manager = (user: string, type: string, workspaceId: string) =>
         one(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, user, type, workspaceId]);
       await manager(users.manager, 'internal', w.id);
+      // name and subdomain are bound separately: their column types differ (text vs citext), so one shared $3 makes Postgres
+      // refuse the statement ("inconsistent types deduced for parameter $3").
       const sibling = await one(
-        `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $3, 'active', 'CREATING') RETURNING id`,
-        [w.org, users.otherManager, `wsl25-sibling-${where}-${SFX}`],
+        `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $4, 'active', 'CREATING') RETURNING id`,
+        [w.org, users.otherManager, `wsl25-sibling-${where}-${SFX}`, `wsl25-sibling-${where}-${SFX}`],
       );
       await manager(users.otherManager, 'internal', sibling);
       const vmX = await manager(users.vmX, 'venue', w.id);
