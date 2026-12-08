@@ -102,24 +102,25 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
       await admin.query(`INSERT INTO core.manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`, [w.org, vm, v, w.id]);
     }
     const role = await one(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, $3) RETURNING id`, [w.org, w.id, `AttScope role ${SFX}`]);
-    const shift = (v: string) =>
+    const shift = (v: string, startsAt = '2030-11-02T22:00:00Z', endsAt = '2030-11-03T07:00:00Z') =>
       one(
         `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by)
-         VALUES ($1, $2, $3, $4, '2030-11-02T22:00:00Z', '2030-11-03T07:00:00Z', 3, 1200, 'in_progress', $5) RETURNING id`,
-        [w.org, w.id, v, role, w.owner],
+         VALUES ($1, $2, $3, $4, $6, $7, 3, 1200, 'in_progress', $5) RETURNING id`,
+        [w.org, w.id, v, role, w.owner, startsAt, endsAt],
       );
     shiftX = await shift(venueX);
-    const shiftY = await shift(venueY);
+    // Shift Y does not overlap shift X: Staff B works both, and shift_assignment_no_double_booking refuses overlapping seats.
+    const shiftY = await shift(venueY, '2030-11-04T22:00:00Z', '2030-11-05T07:00:00Z');
     const seat = (s: string, p: string) =>
       one(
         `INSERT INTO core.shift_assignment (organisation_id, workspace_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, period)
-         VALUES ($1, $2, $3, $4, 'confirmed', 1200, $5, tstzrange('2030-11-02T22:00:00Z', '2030-11-03T07:00:00Z', '[)')) RETURNING id`,
+         VALUES ($1, $2, $3, $4, 'confirmed', 1200, $5, (SELECT tstzrange(sh.starts_at, sh.ends_at, '[)') FROM core.shift sh WHERE sh.id = $3)) RETURNING id`,
         [w.org, w.id, s, p, w.owner],
       );
     const attend = async (s: string, p: string) =>
       one(
         `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, clock_out_at, status)
-         VALUES ($1, $2, $3, $4, $5, '2030-11-02T22:00:00Z', '2030-11-03T07:00:00Z', 'clocked_out') RETURNING id`,
+         VALUES ($1, $2, $3, $4, $5, (SELECT sh.starts_at FROM core.shift sh WHERE sh.id = $4), (SELECT sh.ends_at FROM core.shift sh WHERE sh.id = $4), 'clocked_out') RETURNING id`,
         [w.org, w.id, await seat(s, p), s, p],
       );
     att.xA = await attend(shiftX, profileA);

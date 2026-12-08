@@ -56,7 +56,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { WorkspaceMembershipService } from '../../engine/core-modules/tenant/workspace-membership.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import { provisionTypeScript, seedWorkspace } from './helpers/workspace-fixtures';
+import { overrideCutoverState, provisionTypeScript, seedWorkspace } from './helpers/workspace-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { otherActiveClientBackends } from './helpers/concurrent-backend-guard';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -472,7 +472,8 @@ function userOf(url: string): string {
         `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Bartender', 1500, $2, $3) RETURNING id`,
         [ws.org, ws.owner, ws.id],
       );
-      await adminClient.query("INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')", [ws.id, ws.org]);
+      // overrideCutoverState: on an HWS-on CI database the workspace is already 'verified'; the row found is put back after.
+      const restoreState = await overrideCutoverState(adminClient, ws.id, ws.org, 'started');
       try {
         const reportFile = join(scratch, 'hws-report.json');
         await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
@@ -492,7 +493,7 @@ function userOf(url: string): string {
         expect(rows[0]!.metadata.databaseVerified.elevatedLogin).toBeUndefined(); // no narrowed session for this command
         expect(rows[0]!.metadata.hwsCutover).toBe(true);
       } finally {
-        await adminClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id]);
+        await restoreState();
       }
     });
 
@@ -504,10 +505,7 @@ function userOf(url: string): string {
         `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Verified', 1500, $2, $3)`,
         [ws.org, ws.owner, ws.id],
       );
-      await adminClient.query(
-        "INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at) VALUES ($1, $2, 'verified', pg_catalog.now())",
-        [ws.id, ws.org],
-      );
+      const restoreState = await overrideCutoverState(adminClient, ws.id, ws.org, 'verified');
       const refused = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       try {
         const reportFile = join(scratch, 'hws-verified-report.json');
@@ -521,7 +519,7 @@ function userOf(url: string): string {
         expect(rows[0].n).toBe(0);
       } finally {
         refused.mockRestore();
-        await adminClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id]);
+        await restoreState();
       }
     });
 
