@@ -150,9 +150,12 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
          FROM (SELECT unnest($1::uuid[]) AS workspace_id) w ORDER BY 1`,
       [[a.id, b.id]],
     )).rows as Array<{ objects: number; fields: number }>;
-    for (const c of counts) expect({ objects: c.objects, fields: c.fields }).toEqual({ objects: 27, fields: 393 });
+    // 0.6.0's SyncStandardObjects syncs its FROZEN definitions (item C, 7c39cc0dd): the 21 template tables + 4 core references
+    // = 25 objects, 344 fields. The current definitions (27 / 393, with level 28) are 0.8.0's sync and a new workspace's
+    // (standard-objects-new-workspace.integration.spec.ts).
+    for (const c of counts) expect({ objects: c.objects, fields: c.fields }).toEqual({ objects: 25, fields: 344 });
     // eslint-disable-next-line no-console
-    console.log(`[m1-sync-equivalence] ${created.length} workspaces x ${WORKSPACE_TEMPLATE_TABLES.length} tables: 0 differences; 27 objects, 393 fields each`);
+    console.log(`[m1-sync-equivalence] ${created.length} workspaces x ${WORKSPACE_TEMPLATE_TABLES.length} tables: 0 differences; 25 objects, 344 fields each`);
   });
 
   it('the §0.3 locks hold in the stored rows: seven system objects, no custom fields, every built-in field locked, read-only where required', async () => {
