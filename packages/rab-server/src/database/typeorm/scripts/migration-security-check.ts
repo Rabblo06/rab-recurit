@@ -55,6 +55,7 @@ import { coreMigrationDataSourceOptions, GuardedMigrationDataSource } from '../c
 import { MigrationIdentityError } from '../core/migration-identity';
 import { METADATA_TABLES } from '../core/metadata-tables-sql';
 import { CORE_PAYSLIP_OWN_PAY_REVIEWED_DRIFT } from '../workspace-schema/payslip-own-pay-rls-sql';
+import { PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT } from '../core/payroll-adjustment-worker-read-sql';
 import { postMigrationPrivilegeProblems, privilegeDrift, privilegeDriftSnapshot } from '../core/migration-privilege-drift';
 import {
   PHASE_0B_MIGRATION_TIMESTAMP,
@@ -334,6 +335,24 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   '1786723400000-AdminMemberDirectory': [
     "+ policy|workspace_membership|workspace_directory_definer_select|r|permissive=true|roles=rab_secure_owner|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (current_setting('rab.member_directory'::text, true) = 'on'::text))|check=",
   ],
+  // Owner decision 29, reports page v1 (DRAFT, owner SQL review pending; THREAT-MODEL "Reports page and async export"): the
+  // policies of the two NEW tables, added only. core.report_export: the requester's own rows (select / insert as a fresh
+  // pending row) and the Worker's (rab.actor_type = 'worker') select / update within the bound organisation and workspace.
+  // core.report_export_file (rab_secure_owner): the owner-only definer policy (plus the bound tenant) and the RESTRICTIVE deny for the runtime logins. Owner, FORCE RLS, grants and triggers are pinned by the golden posture snapshot and the migration's own
+  // post-condition; no runtime login gains a privilege on an existing object.
+  '1786723410000-ReportExport': [
+    "+ policy|report_export|report_export_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (requested_by = core.current_uid()) AND (status = 'pending'::text) AND (attempts = 0))",
+    "+ policy|report_export|report_export_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (requested_by = core.current_uid()))|check=",
+    "+ policy|report_export|report_export_worker_select|r|permissive=true|roles=public|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=",
+    "+ policy|report_export|report_export_worker_update|w|permissive=true|roles=public|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
+    '+ policy|report_export_file|report_export_file_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app|using=false|check=false',
+    "+ policy|report_export_file|report_export_file_secure_owner_definer|*|permissive=true|roles=rab_secure_owner|using=((CURRENT_USER = 'rab_secure_owner'::name) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((CURRENT_USER = 'rab_secure_owner'::name) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))",
+  ],
+  // #340 follow-up (approved under the owner's blanket SQL approval, 2026-12-08; THREAT-MODEL "Payroll adjustments"):
+  // core.payroll_adjustment's payroll_adjustment_select USING gains the worker-actor alternative (the same predicate as
+  // payroll_record_holiday_pay_select), still ANDed with the tenant predicate, so the payroll run summary report reads the
+  // run's adjustments. SELECT only; same name, command, PERMISSIVE, TO PUBLIC, no WITH CHECK; no grant or other policy.
+  '1786723420000-PayrollAdjustmentWorkerRead': PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT,
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

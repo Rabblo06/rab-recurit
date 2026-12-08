@@ -17,3 +17,4 @@ export * from './ai';
 export * from './ai-agent-storage';
 export * from './staff-time-off';
 export * from './staff-document';
+export * from './report-export';
