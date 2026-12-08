@@ -11,7 +11,7 @@ import { EXPECTED_WORKSPACE_FINGERPRINTS, selectWorkspaceFingerprintsForServer, 
 import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
 import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
-import { declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
+import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { countFailedWorkspaceCursors, upgradeSessionOf, UpgradeSession, withUpgradeScope } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { TARGET_EXTRA_STRUCTURE_SQL } from '../../engine/core-modules/upgrade/workspace-step-checks-sql';
 import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
@@ -623,6 +623,17 @@ describeIfDb('Part D workspace command runner (integration)', () => {
   });
 
   describe('owner D2/D3: a workspace whose step failed with a non-matching structure is BLOCKED until the step succeeds', () => {
+    /**
+     * Review C-1a: once the HWS cutover is active (the in-band CI database of an HWS-on job), a workspace below this code's
+     * structure level is never served ('upgrading', 503); these workspaces stop at the probe level P, below it. So an unblocked
+     * workspace reads 'resolved' only while the cutover is inactive; the block itself is still proven by the registry marker and
+     * the admin status below.
+     */
+    let served = 'resolved';
+    beforeAll(async () => {
+      const active = (await admin.query('SELECT EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS a')).rows[0].a === true;
+      served = active && P < codeWorkspaceStructureLevel() ? 'upgrading' : 'resolved';
+    });
     /** The real resolver, as an authenticated member of `org` (its organisation bound on the runtime login), no cache. */
     const resolveAs = async (org: string, workspaceId: string): Promise<string> => {
       const c = new Client({ connectionString: appUrl });
@@ -669,7 +680,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       expect(await marker(a)).toBe(`upgrade-blocked: 0.7.0_BlockProbe_${T0 + 100} (Error)`);
       expect(await marker(b)).toBeNull();
       expect(await resolveAs(a.org, a.id)).toBe('upgrading');
-      expect(await resolveAs(b.org, b.id)).toBe('resolved');
+      expect(await resolveAs(b.org, b.id)).toBe(served);
       // Another tenant's member never sees the 503 for a workspace it does not belong to: not found (404), as usual.
       expect(await resolveAs(b.org, a.id)).toBe('registry-missing');
       expect((await statusIssues()).find((w) => w.workspaceId === a.id)).toEqual({ workspaceId: a.id, step: `0.7.0_BlockProbe_${T0 + 100}`, errorClass: 'Error', blocked: true });
@@ -679,7 +690,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       expect(second.failures).toEqual([]);
       expect(second.blockChanged).toBe(true);
       expect(await marker(a)).toBeNull();
-      expect(await resolveAs(a.org, a.id)).toBe('resolved');
+      expect(await resolveAs(a.org, a.id)).toBe(served);
       expect((await rows(a)).slice(-1)[0]).toMatchObject({ name: `0.7.0_BlockProbe_${T0 + 100}`, status: 'completed', attempt: 2 });
       expect((await statusIssues()).find((w) => w.workspaceId === a.id)).toBeUndefined();
     });
@@ -701,7 +712,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       const first = await runner({ workspaceRegistry: reg, workspaceIds: [w.id] });
       expect(first.failures.map((f) => [f.errorClass, f.blocked])).toEqual([['Error', false]]);
       expect(await marker(w)).toBeNull();
-      expect(await resolveAs(w.org, w.id)).toBe('resolved');
+      expect(await resolveAs(w.org, w.id)).toBe(served);
       expect((await statusIssues()).find((x) => x.workspaceId === w.id)).toEqual({ workspaceId: w.id, step: `0.7.0_DataOnly_${T0 + 102}`, errorClass: 'Error', blocked: false });
       fail = false;
       await runner({ workspaceRegistry: reg, workspaceIds: [w.id] });
@@ -720,7 +731,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       expect((await registryOf(admin, w.id)).module_version).toBe(L);
       expect((await registryOf(admin, v.id)).module_version).toBe(P);
       expect(await resolveAs(w.org, w.id)).toBe('upgrading');
-      expect(await resolveAs(v.org, v.id)).toBe('resolved');
+      expect(await resolveAs(v.org, v.id)).toBe(served);
       // The data step fails again with a structure that matches level L: still blocked (the code needs P).
       const second = await runner({ workspaceRegistry: reg, workspaceIds: [w.id] });
       expect(second.failures.map((f) => f.blocked)).toEqual([true]);
@@ -729,7 +740,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       const third = await runner({ workspaceRegistry: reg, workspaceIds: [w.id] });
       expect(third.failures).toEqual([]);
       expect((await registryOf(admin, w.id)).module_version).toBe(P);
-      expect(await resolveAs(w.org, w.id)).toBe('resolved');
+      expect(await resolveAs(w.org, w.id)).toBe(served);
     });
 
     it('(3) a refused adoption (drifted, unadopted) is blocked; a migrator message without the prefix never blocks', async () => {
@@ -740,7 +751,7 @@ describeIfDb('Part D workspace command runner (integration)', () => {
       expect(await resolveAs(w.org, w.id)).toBe('upgrading');
       const ok = await make('d3-old-msg');
       await admin.query(`UPDATE core.workspace_schema_registry SET migration_error = 'module v1.020-grant-parity-guards failed (SQLSTATE_55P03)' WHERE workspace_id = $1`, [ok.id]);
-      expect(await resolveAs(ok.org, ok.id)).toBe('resolved');
+      expect(await resolveAs(ok.org, ok.id)).toBe(served);
     });
   });
 
