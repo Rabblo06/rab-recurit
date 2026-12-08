@@ -262,6 +262,8 @@ describeIfDb('constraint + state regression in core and every workspace schema (
       { name: 'STAFF_DOCUMENT_TRANSITIONS', table: 'staff_document', column: 'status', transitions: shared.STAFF_DOCUMENT_TRANSITIONS, coreOnly: true },
       // M5 payroll adjustments (owner decision 3): `payroll_adjustment_status_check`, mirrored by its guard trigger. Core-only table.
       { name: 'PAYROLL_ADJUSTMENT_TRANSITIONS', table: 'payroll_adjustment', column: 'status', transitions: shared.PAYROLL_ADJUSTMENT_TRANSITIONS, coreOnly: true },
+      // Review C-1: `payroll_run_status_check`, mirrored by core.payroll_run_transition_guard() on core and every workspace copy.
+      { name: 'PAYROLL_RUN_TRANSITIONS', table: 'payroll_run', column: 'status', transitions: shared.PAYROLL_RUN_TRANSITIONS },
     ];
     /** Exported transition tables with NO persisted column (documented gap, see WAVE2_LANE_S2_REPORT.md). */
     // ARCHIVE_TRANSITIONS (wave 5, DATA lane): the state is persisted as archived_at nullness, guarded by the
