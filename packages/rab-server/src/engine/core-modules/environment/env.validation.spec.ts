@@ -38,6 +38,21 @@ describe('validate', () => {
     expect(() => validate({ ...validEnv, PORT: '3000', NODE_ENV: 'production' })).toThrow(/for production/);
   });
 
+  // SMTP-TLS-01: plain-text SMTP never boots in production; tests and local Docker keep their plain-text SMTP sink.
+  it('refuses to boot production with EMAIL_SMTP_NO_TLS=true (SMTP-TLS-01)', () => {
+    const smtp = { EMAIL_DRIVER: 'SMTP', EMAIL_SMTP_HOST: 'smtp.example.com', EMAIL_SMTP_PORT: '2525' };
+    expect(() => validate({ ...validEnv, ...productionEnv, ...smtp, NODE_ENV: 'production', EMAIL_SMTP_NO_TLS: 'true' })).toThrow(
+      /for production:[\s\S]*EMAIL_SMTP_NO_TLS=true/,
+    );
+    expect(() => validate({ ...validEnv, ...productionEnv, ...smtp, NODE_ENV: 'production', EMAIL_SMTP_NO_TLS: 'false' })).not.toThrow();
+    expect(() => validate({ ...validEnv, ...productionEnv, ...smtp, NODE_ENV: 'production' })).not.toThrow();
+  });
+
+  it('keeps EMAIL_SMTP_NO_TLS=true outside production (local and test SMTP sinks)', () => {
+    expect(validate({ ...validEnv, NODE_ENV: 'test', EMAIL_SMTP_NO_TLS: 'true' }).EMAIL_SMTP_NO_TLS).toBe(true);
+    expect(validate({ ...validEnv, NODE_ENV: 'development', EMAIL_SMTP_NO_TLS: 'true' }).EMAIL_SMTP_NO_TLS).toBe(true);
+  });
+
   it('defaults PORT to 3000 and NODE_ENV to development', () => {
     const result = validate(validEnv);
     expect(result.PORT).toBe(3000);

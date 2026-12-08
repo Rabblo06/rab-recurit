@@ -10527,6 +10527,66 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
+## DigitalOcean deployment shape — Managed PostgreSQL verify-full, isolation enforce, Redis password, Cloudflare-only edge (branch feat/digitalocean-deploy-shape, 2026-11-21; owner decisions 24, 25, 26, 53; no SQL, no runtime code)
+- **Threats:** (1) the database admin URL or the crewflow_owner login reaching the runtime or a pooler (25061), or TLS
+  without server verification (a network peer impersonates the cluster); (2) a host where the container hardening keys
+  are silently dropped (OpenShip drops user / read_only / tmpfs / cap_drop / security_opt / pids_limit / env_file /
+  depends_on conditions); (3) an unauthenticated Redis reachable by any container, or a disabled `default` user that loses
+  BullMQ data on AOF replay (Redis 7.4, DOCKER_SECURITY_AND_CLEANUP_REPORT 2026-11-02 §3.5); (4) a forged client address:
+  anyone who reaches the origin directly sets `CF-Connecting-IP` and picks their own rate-limit bucket on sign-in (the
+  login limiter keys on it), including ANOTHER Cloudflare customer who points their own proxied zone at the droplet IP
+  (Host / SNI override) and so skips our zone's WAF, rate-limit and bot rules (security review of #332, MEDIUM); (5) a connection budget the managed plan cannot hold (the API pool fills and every tenant
+  times out).
+- **Controls:** `digitalocean/docker-compose.digitalocean.yml` overrides only two things (the bundled db pinned to 0
+  replicas; a fixed default subnet 172.16.30.0/24, gateway 172.16.30.1); every hardening key, `CREWFLOW_RUNTIME_ISOLATION=enforce`,
+  the env files and the dependency conditions come from docker-compose.image.yml unchanged, and the generic gates
+  (compose-owner-login.cjs combo `digitalocean`, compose-one-image.cjs) render this combination. `verify-digitalocean.cjs`
+  (ci-security, deployment-config) adds: PG_ADMIN_URL / the owner URL on `*.db.ondigitalocean.com`, port 25060 only
+  (25061 refused by number), `sslmode=verify-full` only, no query key given twice (`sslmode=verify-full&sslmode=disable`), the cluster CA mounted read-only and named in database.env;
+  every service non-root, read-only, cap_drop ALL with no cap_add, no-new-privileges, PID/memory/CPU limits, bounded logs,
+  nothing privileged or on the host network, only rab-api published and only on 127.0.0.1; the ACL file's `default` user
+  ON with its own SHA-256 password, both it and `crewflow` (own hash) limited to the reviewed set (`+@all` then
+  `-@admin -@dangerous -flushall -flushdb -keys -swapdb`, re-adding only `info` and five `client` subcommands, every
+  denial after the last `+@all`), no clear-text password, `nopass` only on the PING-only health-check user; `TRUSTED_PROXY_CIDRS` exactly 172.16.30.1/32 (the bridge
+  gateway the host's Caddy connection arrives from); the runtime.env connection budget at most 47 (2 GiB plan; the
+  template is 40) with one API and one Worker; AI off; `--environment` also lints database.env, runtime.env, the ACL and
+  (with `--caddyfile`) the Caddyfile. The edge (digitalocean/edge/Caddyfile.example): Cloudflare Origin CA certificate
+  (Full (strict)) and the ONE control that proves "our zone": PER-HOSTNAME Authenticated Origin Pulls with our own client
+  certificate (a leaf signed by our own CA, uploaded for the api hostname only; Caddy `require_and_verify` with
+  `trust_pool` = our CA alone; `strict_sni_host on`). The DigitalOcean Cloud Firewall (80/443 from Cloudflare's ranges,
+  SSH from the owner's address) and Caddy's `remote_ip` refusal are outer filters: they admit every Cloudflare customer.
+  The gate lints the Caddyfile (`strict_sni_host on`, `require_and_verify`, exactly one `trust_pool file`, refused when
+  named like or issued by Cloudflare or not a CA, loopback-only upstream, nothing proxied over plain HTTP, exactly one
+  `https://<host>` and at most one `http://<host>` site, `reverse_proxy` only inside the mTLS block); the ACL lint refuses
+  any enabled user other than default / crewflow / healthcheck / ops, and `ops` beyond `-@all +ping +info`. Docker Engine
+  28+ is required (older engines let a neighbour route to a 127.0.0.1-published port). The lints print names and reasons
+  only (a test proves the admin password and host never reach stdout).
+- **Not chosen:** an edge container in compose (the gates allow only rab-api to publish, and only on loopback);
+  zone-level / global Authenticated Origin Pulls with Cloudflare's provided certificate (shared by every Cloudflare
+  customer, so it proves "a Cloudflare edge", not "our zone"); `requirepass` (cannot be combined with an ACL file; the password lives in the ACL); disabling the `default` user
+  (decision 25.3 and the AOF-replay loss); `ALTER ROLE crewflow_owner SET jit = off` for the load-test JIT problem (the
+  semantic-posture boot gate refuses an unreviewed role setting; decision 49 a puts it in the tenant binder instead).
+- **Tests:** `digitalocean/verify-digitalocean.test.cjs`: 34 single-change weakenings of the rendered model (each OpenShip
+  key, isolation warn, cap_add, root, privileged, host network, Docker socket, open API bind, Redis published or without
+  its ACL, edge subnet removed or changed, admin URL on the runtime, CA unmounted, pool port, AI on, an extra service);
+  later overrides that weaken through Compose merging; compose.env, database.env, runtime.env and ACL refusals; the
+  budget constants read from connection-budget.ts; the CLI never prints a value; both ACL users at bare `+@all`, a
+  re-added `+flushall` / `+@admin` / `allcommands`, a denial before `+@all`; a duplicated sslmode; the Caddyfile without
+  `strict_sni_host`, with a weaker mode, a Cloudflare-named, Cloudflare-issued or non-CA trust pool (real certificates
+  made with openssl), a remote upstream; `--environment` failing on a bad TRUSTED_PROXY_CIDRS in runtime.env. Rehearsal
+  (runbook §4.10 step 7): a request through a SECOND Cloudflare zone with a Host override must fail the handshake.
+- **Residual / to confirm in the rehearsal:** that DigitalOcean's cluster certificate verifies for the PRIVATE (VPC)
+  host name (if not, db-setup refuses at verify-full: fail closed, then use the public host with trusted sources);
+  that rab-api sees 172.16.30.1 as the peer of Caddy's loopback connection (if not, every client shares one
+  rate-limit bucket until TRUSTED_PROXY_CIDRS is corrected: degraded, not open); Cloudflare's IP list changes are
+  manual (a missing new range refuses Cloudflare traffic, it never admits anyone else). The PING-only health-check
+  user needs no password (unchanged from the generic template). Any process on the droplet (or a host-network
+  container) that connects to 127.0.0.1:3000 also arrives as 172.16.30.1 and is trusted for CF-Connecting-IP: the
+  runbook says to run nothing else there that sends requests to rab-api. 172.16.30.0/24 is outside Docker's default
+  address pools. The AOP client CA key is the owner's to keep offline; whoever holds it can mint a client certificate
+  (still only usable through a Cloudflare zone the attacker controls AND with Cloudflare presenting it, i.e. after
+  uploading it to their own zone). Per-hostname AOP on the Free plan: to confirm.
+
 ## CSV export cells: formula neutralising reads values like a spreadsheet; every cell quoted (security review of decision 29, branch fix/csv-cell-formula-hardening, 2026-11-21; no SQL)
 - **Finding (Medium, existing):** `csvCell` (payroll run CSV export) tested only the first raw character for `= + - @ tab CR`.
   A staff name such as ` =1+1` (leading space), ` @x` (NBSP), `＝1+1` (fullwidth, NFKC `=`) or `a;=1+1` (a new cell in a
@@ -11691,6 +11751,108 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   `placeholder-fingerprints.spec.ts` (C-1c and the merge gate), `provisioning-drafts.integration.spec.ts` (the installed
   body is the level-27 body byte for byte), goldens.
 
+## SMTP-TLS-01: STARTTLS required for outbound SMTP and the admin SMTP probes; plain-text SMTP refused in production; admin SMTP test gated by step-up and never using the stored password (branch fix/smtp-require-tls, 2026-12-07, review fixes 2026-12-08; no SQL)
+- **Finding (security finding format, architecture §5.8).** Severity: **Medium** (confidentiality of credentials and of
+  account-takeover links; higher on hosts that block port 465, e.g. DigitalOcean droplets block 25 / 465 / 587, so the relay is
+  reached on another port with STARTTLS). Actor: anyone on the network path between rab-worker (or rab-api) and the SMTP relay.
+  Action: strips `STARTTLS` from the relay's EHLO answer (or the relay simply does not offer it). Consequence before: nodemailer's
+  default STARTTLS is opportunistic, so the Worker carried on in clear text: `AUTH` with the relay password, then every message
+  body, including password-reset, activation and invitation links (account takeover). Separately, `EMAIL_SMTP_NO_TLS=true` was
+  accepted in production. A second actor, a platform admin (or a stolen platform-admin session), could call
+  `POST /rest/v1/admin/config/smtp/test` with any public host, the saved username, no password and `encryption: 'none'`: the
+  service decrypted the stored SMTP password and sent it, in clear text, to the host the caller named (credential exfiltration),
+  with no step-up and no audit row. A re-review found the same secret could be moved through the settings themselves:
+  `updateSmtpConfig` kept the stored password whenever the request omitted one, whatever host, port, username or encryption it
+  set, so a stepped-up session could PATCH the host to its own relay and then run the test against the now "saved" target.
+  Rows written that way may already exist, so a stored password can be bound to a host it was never entered for: binding
+  the test to the saved target cannot be made safe for existing data.
+- **Where (before the fix):** `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts:37-38` (`secure` only for
+  port 465, `requireTLS` never set); the same options in the admin probes `platform-admin/admin-health.service.ts:244-245` and
+  `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:231-275` (stored password used for
+  any host, `encryption: 'starttls'` not enforced, no step-up, no audit, no timeouts); `updateSmtpConfig`
+  (`admin-panel.service.ts:156-159`, `passwordEncrypted = dto.password ? encrypt(dto.password) : existing?.smtpPasswordEncrypted`
+  for any new target, read without a row lock); `environment/env.validation.ts:318`
+  (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
+- **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false); a development-only switch with no
+  production refusal (fail-open configuration); a stored secret released to a caller-chosen destination. The stored SMTP
+  password has no legitimate consumer except that test: real sends use the `EMAIL_SMTP_*` environment variables.
+- **Fix:** one pure helper, `email/smtp-tls-options.ts` `smtpTlsOptions(port, noTls)`: implicit TLS (`secure: true`) **only on
+  port 465**; any other port = `requireTLS: true` (the send fails if the server does not upgrade; nodemailer docs: "If the server
+  does not support STARTTLS, sending fails with an error"); `EMAIL_SMTP_NO_TLS=true` = plain text, for a local test sink only.
+  Used by the send driver and both admin probes (so the health cards report what a real send would do; the email health probe
+  now closes its transport after `verify()`). `productionConfigurationProblems` refuses `EMAIL_SMTP_NO_TLS=true` whatever
+  `EMAIL_DRIVER` says, so rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when
+  `NODE_ENV=production`. Development, test and the two local compose harnesses that use a plain SMTP sink
+  (`NODE_ENV=development`) are unchanged. Admin SMTP test (`AdminPanelService.testSmtp`, the service layer, so any caller is
+  bound): (1) in a production runtime (the repo's `isProductionRuntime(process.env)`, `throttler/rate-limit-bypass.ts`: `NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET` = production), `encryption: 'none'` with a username or password is refused (400) before
+  anything else;
+  (2) `assertRecentStepUp(ctx, 'platform.smtp_config.test')` (new action in `STEP_UP_ACTIONS`, covered by
+  `lane-d-step-up-adoption.integration.spec.ts`) runs before anything is read; (3) **the test never reads or decrypts the
+  stored password** (owner decision on the re-review of ed15009f8): `password` is required in every request, and without it
+  the service returns 400 before any DNS lookup or socket, after writing `platform_config.smtp_stored_password_refused`
+  (route `test`). So the password a test sends is only ever the one the admin typed in that same request; (4) a new audit
+  action `platform_config.smtp_tested` (catalogue: `security_configuration`, `warning`) is written after the public-host check
+  and before any socket opens, with host, port, encryption and whether a test email was requested, never the password; if
+  the audit write fails, no connection is made; (5) `requireTLS` when the admin chose `starttls`, and 10 s connection,
+  greeting and socket timeouts; the transport is always closed. Saved settings (`AdminPanelService.updateSmtpConfig`, after
+  its own step-up, `platform.smtp_config.update`), kept consistent for any future consumer: it refuses with 400 "Re-enter the
+  SMTP password when changing the host, port, username or encryption" when the request omits the password, a password is
+  stored, and host, port, username or encryption differs from the saved values or the encryption is `none`
+  (`storedSmtpTargetChanges`); neither update nor insert runs, and the refusal writes
+  `platform_config.smtp_stored_password_refused` (route `update`). Both refusal rows (catalogue: `security_configuration`,
+  `critical`; metadata: route, the differing fields or `password_required`, host, port, encryption; never a secret) are
+  written in a SEPARATE tenant transaction, so the 400 does not roll them back. The row is read `FOR UPDATE`
+  (`setLock('pessimistic_write')`), so a concurrent `secret:rotate` either finishes first and its new ciphertext is what is
+  kept, or waits; it can no longer be undone by this rewrite. `platform_config.smtp_updated` now records `passwordChanged`.
+  `getConfig` (and so `setMaintenanceMode`, which returns it) computes `hasPassword` in SQL
+  (`smtp_password_encrypted IS NOT NULL`) and never loads the ciphertext; only `updateSmtpConfig` loads it, by its property
+  path. (The column-name `addSelect` used before was never hydrated, so `hasPassword` was always false; that bug is what
+  kept the stored-password path from working until now.) `host` is limited to 253 characters in both DTOs.
+- **Worker retry behaviour (unchanged, stated so nobody assumes otherwise):** a relay that does not upgrade fails the send with
+  nodemailer code `ETLS`. `ETLS` is **not** in the Worker's `PERMANENT_CODES`
+  (`packages/rab-worker/src/queues/rab-email/email-send.processor.ts:52`: `EMPTY_BODY`, `ECONFIG`, `ENOAUTH`, `EMAXRECIPIENTS`,
+  `EREQUIRETLS`, `EFILEACCESS`, `EURLACCESS`), so `classifyEmailSendError` falls through to the reply code: a TLS handshake or
+  certificate failure (no reply code) or a `4xx` answer to `STARTTLS` (e.g. `454`) is **retried** with the queue's normal
+  backoff; a `5xx` answer other than `503` (e.g. `502` from a relay that does not implement `STARTTLS`, as in the regression
+  test) carries `responseCode` and ends the job FAILED without retry. Either way no attempt authenticates without TLS, so no
+  retry leaks the password, and a misconfigured relay shows up as `ETLS` failures, not as silent clear-text delivery.
+- **Regression tests:** `email/drivers/smtp.driver.require-tls.spec.ts`: a local fake SMTP server that advertises AUTH but not
+  STARTTLS; the factory-built driver's send is rejected with code `ETLS`, the server sees `EHLO` and `STARTTLS` (refused) and
+  never `AUTH`, `MAIL` or `DATA`; a control proves the old options did authenticate in clear text against the same server.
+  `email/email-driver.factory.spec.ts`: the options passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require
+  STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit, plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper.
+  `platform-admin/admin-panel.smtp-test.spec.ts` (fake SMTP server, no STARTTLS): testSmtp without a password, against the
+  saved target or another host, or with no username → 400, nothing read, decrypt never called, no `smtp_tested` row, one
+  refusal row in its own transaction, no socket; a typed password never reads the stored one; no recent step-up → refused,
+  nothing read, audited or connected; production `none` with a username or with a password → 400 before step-up;
+  `starttls` against the no-STARTTLS server → `ok: false`, the server never sees `AUTH`, the audit row has no secret; audit
+  write failure → no socket. updateSmtpConfig: each changed field (host, port, username, username removed, encryption,
+  `none`) without a password → 400, no update, no insert, refusal audited; a stored `none` row with an identical target and
+  no password → 400 `['encryption_none']`; the same changes with a new password succeed (`passwordChanged: true`); an
+  unchanged target keeps the stored password (`passwordChanged: false`); the read takes `pessimistic_write` before
+  `getOne`; chained abuse (PATCH a new host without a password → 400, then a test against that host → 400, decrypt never
+  called); step-up first. getConfig: `hasPassword` from `IS NOT NULL`, the ciphertext never selected.
+  `lane-d-step-up-adoption.integration.spec.ts` (real database): after a step-up, a PATCH to a new host without a password
+  → 400 with the row unchanged; then the owner moves `smtp_host` to another host directly in the database and a test against
+  it without a password → 400, `SecretEncryptionService.decrypt` never called, no `smtp_tested` row, two refusal rows, no
+  secret in any SMTP audit metadata.
+  `environment/env.validation.production.spec.ts` (the refusal, also with `EMAIL_DRIVER=RESEND`) and
+  `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or unset boots; development and test
+  still accept true).
+- **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets
+  `rejectUnauthorized: false`), but the relay itself sees every message (provider trust, unchanged). Outside production an admin
+  may still run the test with `encryption: 'none'` and a typed password against a public host (development convenience).
+  In production, an admin who passes step-up can still send a password they type themselves to any public host
+  (`assertPublicHost`): that is their own knowledge, not a stored secret, and every attempt is audited. The stored password
+  is never sent anywhere by this code; existing rows whose ciphertext was kept for a different host stay as they are (no
+  consumer reads them; re-saving with the password re-binds them). **Follow-up needed (N2):** the new audit actions
+  (`platform_config.smtp_tested`, `platform_config.smtp_stored_password_refused`) reach the security audit sink
+  (catalogue) but not the admin panel's Audit tab, whose allowlist is fixed by a SQL function; adding them needs a separate
+  migration (not in this PR). No web UI calls the test endpoint today (the console's email settings are read-only), so there is no step-up prompt
+  to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
+  job against a broken relay (accepted; see Worker retry behaviour).
+
 ## Venue Manager staffing requests — party name, per-person request roles, Venue Manager role creation (branch feat/request-party-roles, lane S2, 2026-12-06; DRAFT: new SQL, owner review first)
 
 Ports the owner's handoff of 2026-12-03 onto main's structure. Two new tenant tables, `core.shift_party` (a request's
@@ -11877,3 +12039,129 @@ SQL review.
 - **Residual:** `--verify` still resolves like serving traffic, so it cannot check a workspace while its cutover is 'started'
   (the SQL cutover verifies its own copy before marking it verified).
 
+## attendance staff-punch guard, core copy (branch fix/attendance-clock-column-guard, 2026-12-07; finding ATT-GUARD from the review of #353; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8; architecture §5.7 layers 4 and 5).** Severity: LOW (defence in depth:
+  the API never does this). Actor: a staff member's own database session, that is the runtime login (crewflow_owner) with
+  their tenant context bound (`rab.user_id` = their user), reached through any application bug in a staff request path.
+  Action: `UPDATE core.attendance SET clock_in_at = ...` (or clock_out_at, worked_minutes, earned_pence, break_minutes,
+  status) on their own row; `INSERT` of a finished or back-dated attendance; `DELETE` of their record followed by a new
+  insert. Consequence before: allowed. `attendance_tenant` is FOR ALL and binds only organisation + workspace, the runtime
+  login inherits the table owner (column grants never bound it), and no trigger limited the columns. Inflated worked
+  minutes flow into `payroll_record` at finalisation. Root cause: the "server timestamps only" rule lived in the service
+  alone. Location: `core.attendance` (AttendanceSchema1786667000000 and later), `AttendanceService.clockIn` /
+  `performClockOut`.
+- **Change.** Migration AttendanceStaffPunchGuard1786723220000: `core.attendance_staff_punch_guard()` (plpgsql, SECURITY
+  INVOKER, search_path pinned, owner crewflow, no PUBLIC EXECUTE) and one ROW BEFORE INSERT OR UPDATE OR DELETE trigger on
+  `core.attendance`. Owner roles (crewflow, rab_secure_owner), superusers, definers and foreign-key actions (they run as the
+  table owner) pass. Everyone else is sorted by a positive test, never by "not the subject":
+  - **The row's staff member** (their `staff_profile`, before or after the change, read under their own RLS) may make only
+    the two punches the service performs. INSERT = their live clock-in: status `clocked_in`, method `staff`, their own
+    `confirmed` booking for that shift, `clock_in_at` no earlier than the booking's effective start (assignment period, else
+    the shift) minus 15 minutes (the `assertClockWindow` early bound), and an allow-list: only the sixteen columns the
+    clock-in writes may be non-NULL. UPDATE = their live clock-out of an OPEN row (`clocked_in` / `on_break` ->
+    `clocked_out`, method `manual` / `auto_geofence`), with only the ten columns that UPDATE writes allowed to change (a later
+    column is frozen for staff by default), `clock_out_at` no later than the booking's effective end (assignment period,
+    else the shift) plus 120 minutes (the `assertClockWindow` closing, #368 round 2; past it the clock-out is the manager's
+    recovery), `location_verified` turned on only with clock-out coordinates at a venue with `enforce_geofence` (as the
+    clock-in), and `worked_minutes` no more than `computeWorkedMinutes` gives: gross minutes
+    rounded (millisecond precision, as the JS Date) minus the effective scheduled unpaid break (`attendance.break_minutes`,
+    else the assignment's, else the shift's), never below zero. DELETE is always refused for them. The stamps
+    (`clock_in_at` and `created_at` on INSERT, `clock_out_at` on UPDATE) must be within ±120 s of
+    `pg_catalog.statement_timestamp()`; outside is 23514 `attendance_staff_punch_window`, everything else 42501.
+  - **Anyone else** passes only as the Worker (`rab.actor_type = 'worker'` with no user bound), a non-venue manager of the
+    bound workspace (`manager_profile.workspace_id = current_workspace()`, `type <> 'venue'`, the predicate #305 and
+    `payroll_record_select` use), or a Venue Manager of the row's shift's venue (`manager_venue`, checked on the old AND the
+    new shift, so a VM cannot move a row to another venue). Every other session, including another staff member, a Venue
+    Manager of a different venue and a manager whose profile has no workspace, is refused with 42501. The lookups resolve
+    through `TG_TABLE_SCHEMA` under the caller's RLS. Every decision is `coalesce(..., false)`: a NULL never admits a write.
+  - Paths checked against the positive clause: `persistManagerTimes` / correction, recorded attendance, on-behalf clock-in
+    / clock-out (managers of the workspace or VMs of the venue: the service's own seat checks already require that), shift
+    report finalisation (`attendance.status` -> `approved`, same managers), attendance-monitor MISSING_CLOCK_OUT, the
+    post-shift lifecycle and the timer handler (the Worker, no user bound), FK cascades (owner).
+- **Service layer (layer 2).** `mapAttendanceGuardError` (attendance-guard-errors.ts) turns the guard's 23514
+  `attendance_staff_punch_window` into 409 `ATTENDANCE_PUNCH_WINDOW` and its 42501 (message prefix `attendance: `) into
+  409 `ATTENDANCE_WRITE_REFUSED`, for every attendance write in `AttendanceService` and for `ShiftReportService.finalise`,
+  so a refusal never surfaces as a 500 and the database text is never echoed. Other 42501s (RLS) and 23514s pass through
+  unchanged. A manager who is also the staff member on a row gets a service 409 `OWN_ATTENDANCE_REVIEW` ("Another manager
+  must review your own attendance.") from correction, recorded attendance and both on-behalf punches, before any write.
+  **Finalisation choice: a second approver is required**, not "skip the own row": if the shift has any not-yet-approved
+  attendance of the finalising manager, finalise refuses with 409 before writing anything, because a skipped row would be
+  left unapprovable once the report is final (there is no reopen flow). Another manager finalises it.
+- **Worked-minutes choice (review item 3).** The guard bounds `worked_minutes` with exactly the `duration.ts` rule as
+  `performClockOut` calls it today (recorded breaks are not yet written by staff, `breaksPaidByDefault` is not passed, so
+  the scheduled break is always unpaid), so payroll does not need to recompute. When #353 adds recorded breaks or
+  `venue.break_paid` starts being used, the bound must change in the same migration that changes the calculation; until
+  then the guard fails closed (a legitimate clock-out with a paid break is refused, never an inflated one admitted).
+- **Assumptions flagged for the owner (not invented silently).** (1) The guard keys on "the caller is the row's staff
+  member", not on roles, so a user who is BOTH a manager and the staff member on a row cannot correct their own attendance in
+  the database (they can still punch in and out), and the service now says so with a 409. This mirrors the owner's
+  segregation rule on payroll (`payroll_record_update`). Reversal: add a manager exemption to the subject test. (2)
+  `CLOCK_IN_EARLY_MINUTES` is now capped at 15 at boot (env.validation refuses a larger value), because the guard's early
+  bound is a SQL constant; raising it means a new guard migration and the cap together. `QR_POST_SHIFT_GRACE_MINUTES` is
+  capped at 120 the same way (it was 0..1440), because the guard's clock-out closing is a SQL constant too. (3) Review item 5 asked for
+  `location_verified = false` on every staff insert; the live clock-in legitimately sets it true at a geofenced venue, so
+  the guard instead requires true to come with clock-in coordinates at a venue with `enforce_geofence`, and on clock-out
+  never turns it off and turns it on only with clock-out coordinates at such a venue. To match, the automatic
+  geofence-exit clock-out now marks the row verified only when the venue enforces its geofence (it passed `true` whenever
+  the venue had coordinates); `location_verified`'s documented meaning is "the venue enforced its geofence and the fix
+  passed it". (4) A manager whose `manager_profile.workspace_id` is NULL is refused, as #305 and payroll already treat
+  them. That includes CEO profiles (`type = 'ceo'`, no workspace): a CEO cannot write attendance in the database at all
+  (fail closed; the owner decides whether a CEO should, and how that is scoped).
+- **Service-only, not in the guard (#368 round 2).** The guard bounds who writes which columns and when; these rules stay
+  in `AttendanceService` alone: the shift's status (a cancelled or completed shift refuses clock-in / clock-out), the
+  booking's `check_in_required` flag (Check In before Clock In, the stricter location policy), the Shift QR (token,
+  expiry, seat binding: `AttendanceQrService.validateQr`), the location evidence itself (distance, accuracy, capture time)
+  and the review / finalisation state machine. A staff session reaching the table directly could skip those, within the
+  guard's bounds (their own confirmed booking, inside the clock window, server time, worked minutes bounded).
+- **Future work this guard binds (flags, no code here).** (1) The M4 offline sync route (`/attendance/me/sync`, not built)
+  must write a staff member's offline punches through a reviewed SECURITY DEFINER that applies the D2-D5 bounds
+  (`boundOfflinePunchTime`), never by widening the ±120 s window in this guard. (2) #353 (staff breaks, now 0.8.0) moves a
+  staff member's own row `clocked_in` <-> `on_break`; it must ship, in the same release, a guard-extension migration later
+  than 1786723220000 that admits exactly those transitions at server time, or its break start / end is refused by design.
+  (3) Release ordering: decision 100's release manifest is generated from main when the 0.7.0 chain merges, so this PR may
+  merge before that chain. The migration was renumbered from 1786722160000 to 1786723220000 (above main's latest and #340's
+  1786723200000 / 1786723210000) so it never lands BEHIND migrations a shared database may already have applied: the
+  owner-login release floor (attributeLedger) refuses a ledger that is not contiguous past the newest manifest.
+- **Not here.** Row scope in the RLS policy itself is #305's job (it narrows `attendance_tenant` to staff-own-or-manager);
+  this guard now also refuses a colleague's write on its own. The workspace-schema copies (HWS on; production runs HWS
+  off) need a structure level of their own after the levels the open 0.7.0 PRs hold (#177 / #243 / #300 / #310 / #353); the
+  function already resolves its lookups through `TG_TABLE_SCHEMA`, so that command only creates the trigger.
+  `attendance_correction` is already insert-only for the runtime (AttendanceCorrectionInsertOnly1786722110000) and
+  RESTRICTed (1786722115000). `reviewAttendance` (on `shift_assignment`) has no own-row check; not in this review's scope.
+- **Residual risk.** (1) earned_pence is not recomputed; payroll finalisation re-derives it from worked_minutes and the
+  booking's rate snapshot and refuses a mismatch, and `payroll_record_insert` requires the figures to mirror. (2) ±120 s of
+  skew in either stamp (a few minutes of pay at most). (3) Geofence evidence (lat / lng) comes from the device and cannot be
+  verified in SQL. (4) An injected statement can `SET ROLE crewflow`, disable the trigger, or set `rab.actor_type` /
+  `rab.user_id` (BC-01, owner-accepted); the semantic posture monitor pins the function body and the trigger (detection,
+  not prevention). (5) The subject test reads the caller's own `staff_profile` under their RLS (the same row the service
+  reads to clock in); if that row were hidden from them they would be treated as a non-subject and refused unless they
+  are also a manager. (6) The 15-minute early bound and the 120-minute closing duplicate `CLOCK_IN_EARLY_MINUTES` and
+  `QR_POST_SHIFT_GRACE_MINUTES`; the boot caps keep the service inside them.
+  (7) The guard's reference values come from rows a staff session with a tenant context can still rewrite: the
+  `core.shift_assignment` (`period`, `break_minutes`, `pay_rate_snapshot_pence`), `core.shift` and `core.venue`
+  (`enforce_geofence`) policies' WITH CHECK binds organisation and workspace only. So the clock-in early bound, the
+  clock-out closing bound, the break deduction and the geofence check are only as strong as those rows' integrity: a
+  staff session that first moves its booking's period, zeroes its break or turns enforcement on at its venue widens what
+  this guard admits. Follow-up finding **ATT-REF-01 (MEDIUM)**: a staff write guard on `shift_assignment`, `shift` and
+  `venue` (the same subject / positive-clause shape as this one), owner review first.
+- **Tests.** `attendance-staff-punch-guard.integration.spec.ts`, as the runtime login (asserted crewflow_owner, member of
+  crewflow, not superuser / BYPASSRLS): Staff A's own session is refused (42501) moving clock_in_at, zeroing the break,
+  inflating worked_minutes / earned_pence, claiming worked = elapsed on a 30-minute-break shift, moving clock_out_at of a
+  closed row, approving or re-opening it, faking on-behalf provenance, moving the punch to another booking or moving
+  `staff_profile_id` in either direction, clocking out as a manager correction, and deleting open or closed attendance
+  (row unchanged each time); performClockOut's exact UPDATE on an open row whose booking ended three hours ago is 42501
+  (row unchanged); a clock-out turning location_verified on at a venue without an enforced geofence is 42501 while the
+  same clock-out unverified passes, and turning it on without clock-out coordinates is 42501 even at an enforcing venue; a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
+  23514; a clock-in three hours back, on a shift starting in 5 hours, or verified without coordinates is 42501; Staff C
+  cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded clock-in or one with a
+  break, and Staff C's UPDATE / DELETE / INSERT on Staff A's rows is 42501 with the row (or count) unchanged; the worker
+  marker with a user bound, a Venue Manager of another venue, and a Venue Manager moving a row to another venue are
+  refused; a manager who is also Staff D cannot change D's row but can correct A's; the live clock-in and
+  performClockOut's exact UPDATE, a Manager's correction and recorded attendance, a Venue Manager approving and
+  correcting at their venue, the Worker's missing-clock-out flag and post-shift stamp, and a definer still pass; zero rows
+  and a zero-row UPDATE with no tenant context; down() / up() round trip (rolled back) and a re-run of up() is a no-op.
+  `attendance-staff-punch-guard-sql.spec.ts`: statement shape, fail-closed decisions, end-state check, goldens.
+  `attendance-guard-errors.spec.ts`: both 409 mappings, no DB text echoed, other errors pass through.
+  `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling; `env.validation.qr.spec.ts`: the 120-minute grace
+  ceiling. Own-attendance 409s:
+  `manual-attendance.integration.spec.ts`.

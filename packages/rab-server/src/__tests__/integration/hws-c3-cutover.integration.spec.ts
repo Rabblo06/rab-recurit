@@ -260,7 +260,9 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
   /** Release 0.7.0's real step is already completed on this CI database; the logbook case runs the command under its own step. */
   const LEDGER_CASE_TIMESTAMP = 1786721549999;
   /** Review C-1a: the failed-then-successful start runs the command under this step of its own (never the real 0.7.0 step). */
-  const C1A_CASE_TIMESTAMP = 1786721549998;
+  // Not 1786721549998: the no-op case below runs under that step, and this case leaves its step completed until afterAll,
+  // so the no-op start found it done and never ran (deferred []).
+  const C1A_CASE_TIMESTAMP = 1786721549996;
   /** Lead decision (e): the start from main's level 22 runs the command under this step of its own. */
   const L22_CASE_TIMESTAMP = 1786721549997;
   const activeNow = async () => Number((await admin.query('SELECT count(*)::int AS n FROM core.hws_cutover_activation')).rows[0].n) === 1;

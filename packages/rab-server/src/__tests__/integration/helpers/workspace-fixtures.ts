@@ -161,3 +161,41 @@ export async function captureInstanceRows(admin: Client, patterns: readonly stri
     );
   };
 }
+
+/** A superuser query: a pg Client's (`{ rows }`) or a TypeORM DataSource's (rows array). */
+type FixtureQuery = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
+const rowsOf = (r: unknown): Array<Record<string, unknown>> => (Array.isArray(r) ? r : ((r as { rows?: Array<Record<string, unknown>> }).rows ?? []));
+
+/**
+ * Fixture only (the disposable cluster's superuser: RLS and the core fence do not apply to it): sets one workspace's
+ * core.hws_cutover_state to `state` ('started', 'verified', or null = no row: a workspace not cut over yet), and returns a
+ * function that puts back exactly the row it found. On an HWS-on CI database the cutover is active, so every workspace
+ * created there is already 'verified' (core.hws_cutover_new_workspace_trg); a spec modelling another state must override it
+ * and restore it rather than INSERT (duplicate key) or DELETE (the workspace would no longer be served: fail closed).
+ */
+export async function overrideCutoverState(
+  admin: FixtureQuery,
+  workspaceId: string,
+  organisationId: string,
+  state: 'started' | 'verified' | null,
+): Promise<() => Promise<void>> {
+  const saved = rowsOf(
+    await admin.query(`SELECT pg_catalog.to_jsonb(s) AS r FROM core.hws_cutover_state s WHERE s.workspace_id = $1`, [workspaceId]),
+  ).map((x) => x.r);
+  if (state === null) await admin.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [workspaceId]);
+  else
+    await admin.query(
+      `INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at)
+       VALUES ($1, $2, $3, CASE WHEN $3 = 'verified' THEN pg_catalog.now() END)
+       ON CONFLICT (workspace_id) DO UPDATE SET state = EXCLUDED.state, verified_at = EXCLUDED.verified_at`,
+      [workspaceId, organisationId, state],
+    );
+  return async () => {
+    await admin.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [workspaceId]);
+    if (saved.length) {
+      await admin.query(`INSERT INTO core.hws_cutover_state SELECT * FROM pg_catalog.jsonb_populate_record(NULL::core.hws_cutover_state, $1::jsonb)`, [
+        JSON.stringify(saved[0]),
+      ]);
+    }
+  };
+}

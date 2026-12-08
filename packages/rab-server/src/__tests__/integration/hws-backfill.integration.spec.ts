@@ -38,6 +38,7 @@ import { Venue } from '../../modules/venue/entities/venue.entity';
 import { JobOffer } from '../../modules/offer/entities/job-offer.entity';
 import { Attendance } from '../../modules/attendance/entities/attendance.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { overrideCutoverState } from './helpers/workspace-fixtures';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -617,7 +618,8 @@ describeIfDb('hws:backfill (integration)', () => {
     await seedLegacyBusinessData(a);
     // The cutover is in progress ('started', committed), as HwsCutover leaves it before its copy. Fixture through the
     // disposable cluster's superuser (RLS and the core fence do not apply to it); removed in finally.
-    await ownerClient.query("INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')", [a.workspaceId, a.organisationId]);
+    // overrideCutoverState: on an HWS-on CI database the workspace is already 'verified'; the row found is put back in finally.
+    const restoreState = await overrideCutoverState(ownerClient, a.workspaceId, a.organisationId, 'started');
     // Session S plays HwsCutover's setState('verified'): it takes the workspace lock and flips the state, NOT committed yet.
     const s = new Client({ connectionString: resolveIntegrationTestDatabase(process.env).adminUrl });
     await s.connect();
@@ -665,7 +667,7 @@ describeIfDb('hws:backfill (integration)', () => {
       await s.query('ROLLBACK').catch(() => undefined);
       await s.end();
       await applying?.catch(() => undefined);
-      await ownerClient.query('DELETE FROM core.hws_cutover_state WHERE workspace_id = $1', [a.workspaceId]);
+      await restoreState();
     }
     // Nothing was written into the workspace's physical schema.
     for (const table of ['job_role', 'venue', 'staff_profile', 'shift', 'shift_assignment', 'job_offer', 'attendance', 'user_note']) {
