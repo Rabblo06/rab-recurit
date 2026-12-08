@@ -2,12 +2,15 @@ import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { STAFF_TIME_OFF_CONFLICT_CODE } from '@rab/shared';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 
 import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
 import { applyOfferConfirmation } from '../../offer/services/apply-offer-confirmation';
+import { StaffProfile } from '../../staff/entities/staff-profile.entity';
+import { STAFF_TIME_OFF_BLOCK_SQL } from '../../staff/services/staff-time-off-check';
 import { CreateShiftAndSendDto } from '../../offer/dto/create-shift-and-send.dto';
 import { SendBulkOfferDto } from '../../offer/dto/send-bulk-offer.dto';
 import { OfferService } from '../../offer/services/offer.service';
@@ -38,6 +41,7 @@ const venueId = randomUUID();
 const roleId = randomUUID();
 const otherRole = randomUUID();
 const staffId = randomUUID();
+const staffUserId = randomUUID();
 
 function fixture() {
   const duplicate = jest.fn().mockResolvedValue(null);
@@ -420,7 +424,7 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     for (const m of bound.splice(0)) unbindBusinessSchema(m as never);
   });
 
-  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number; localDay?: string } = {}) {
+  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number; localDay?: string; timeOffOn?: string } = {}) {
     const shift = { id: randomUUID(), venueId, jobRoleId: roleId, status: 'offered', startsAt: new Date('2027-01-04T18:00:00Z'), endsAt: new Date('2027-01-05T02:00:00Z') };
     // The seat's booked window (21:00Z -> 03:00Z) differs from the shift's: the rate window is judged on THIS start.
     const assignment = { id: randomUUID(), shiftId: shift.id, staffProfileId: staffId, workspaceId: ctx.workspaceId, status: 'staff_accepted', period: '["2027-01-04 21:00:00+00","2027-01-05 03:00:00+00")' } as any;
@@ -438,12 +442,18 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
         if (type === Shift) return shift;
         if (type === ShiftStaffRole) return personRole ? { shiftId: shift.id, staffProfileId: staffId, jobRoleId: personRole } : null;
         if (type === JobRole) return { id: personRole, defaultRatePence: opts.defaultRate ?? 1700 };
+        // The seat's staff member, read for the decision-42 time-off re-check at confirmation.
+        if (type === StaffProfile) return { id: staffId, userId: staffUserId };
         return null;
       }),
       createQueryBuilder: jest.fn().mockReturnValue(qb),
       update: jest.fn(),
       findOneByOrFail: jest.fn().mockResolvedValue(offer),
       query: jest.fn(async (sql: string, params?: unknown[]) => {
+        // Decision 42 at confirmation: the per-staff time-off lock (answered by the default [] below), then the block query,
+        // seen by a manager of the bound workspace. No approved time off unless the case sets `timeOffOn`. Matched before
+        // the AT TIME ZONE day query below, which this statement also contains.
+        if (sql === STAFF_TIME_OFF_BLOCK_SQL) return [{ first_day: '2027-01-04', last_day: '2027-01-05', reader: true, blocked_on: opts.timeOffOn ?? null }];
         if (sql.includes("SET status = 'manager_confirmed'")) return [[{ id: offer.id }], 1];
         if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'offered' }], 1];
         // Owner decision 40: the organisation-local calendar date of the seat's start (PostgreSQL computes it).
@@ -516,6 +526,7 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
       const days: string[] = [];
       const base = f.manager.query.getMockImplementation()!;
       f.manager.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql === STAFF_TIME_OFF_BLOCK_SQL) return base(sql, params);
         if (sql.includes('AT TIME ZONE')) return [{ day: parisDay(String(params![0])) }];
         // The database's view after the trim (were anything to re-read it): the seat now starts at the approval instant.
         if (sql.includes('SELECT lower(period)')) return [{ starts_at: '2027-01-04T23:30:00Z' }];
@@ -547,5 +558,21 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     expect(f.qb.andWhere).toHaveBeenCalledWith('r.effective_from <= CAST(:day AS date)', { day: '2027-01-05' });
     expect(f.qb.andWhere).toHaveBeenCalledWith('(r.effective_to IS NULL OR r.effective_to >= CAST(:day AS date))', { day: '2027-01-05' });
     expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1800 }));
+  });
+
+  it('decision 42: approved time off on the seat day stops a per-person-role confirmation (409 STAFF_TIME_OFF); nothing is confirmed', async () => {
+    const f = confirmFixture(otherRole, { timeOffOn: '2027-01-04' });
+    await expect(confirm(f)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: STAFF_TIME_OFF_CONFLICT_CODE }) });
+    const calls: [string, unknown[]?][] = f.manager.query.mock.calls;
+    const lock = calls.findIndex(([sql]) => sql.includes("'staff_time_off:'"));
+    const block = calls.findIndex(([sql]) => sql === STAFF_TIME_OFF_BLOCK_SQL);
+    // The per-staff lock is taken first, then the seat's own window is checked for this person (profile AND user).
+    expect(calls[lock][1]).toEqual([staffId]);
+    expect(lock).toBeLessThan(block);
+    expect(calls[block][1]).toEqual(['2027-01-04T21:00:00.000Z', '2027-01-05T03:00:00.000Z', staffId, staffUserId]);
+    // Refused before the offer claim: no offer, seat or shift write, and no rate snapshot.
+    expect(calls.some(([sql]) => sql.includes("SET status = 'manager_confirmed'"))).toBe(false);
+    expect(calls.some(([sql]) => sql.includes('SET filled_count'))).toBe(false);
+    expect(f.manager.update).not.toHaveBeenCalled();
   });
 });

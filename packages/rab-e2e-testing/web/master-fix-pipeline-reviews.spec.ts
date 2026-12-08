@@ -277,14 +277,16 @@ test.describe('Detail panels', () => {
     await page.screenshot({ path: path.join(SHOTS, 'vm-panel-assigned-staff.png') });
   });
 
-  test('Staff panel: "+3 More" → Notes, Staff reviews, Documents; overview, Venue Manager filter, shift review', async ({ page }) => {
+  test('Staff panel: "+4 More" → Notes, Staff reviews, Time off, Documents; overview, Venue Manager filter, shift review', async ({ page }) => {
     const state = await fixtures(page);
     await page.goto('/');
     await page.waitForLoadState('networkidle');
     await page.evaluate(() => document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: 'staff-15', type: 'staff' } })));
-    const more = page.getByRole('button', { name: /3 More/ });
+    const more = page.getByRole('button', { name: /4 More/ });
     await more.click();
     await expect(page.getByRole('menuitem', { name: /Notes/ })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /Time off/ })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /Documents/ })).toBeVisible();
     await settled(page);
     await page.screenshot({ path: path.join(SHOTS, 'staff-panel-more-menu.png') });
     await page.getByRole('menuitem', { name: /Staff reviews/ }).click();
