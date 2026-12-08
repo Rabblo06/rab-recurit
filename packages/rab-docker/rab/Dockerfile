@@ -14,7 +14,7 @@
 # nodejs 24.22.3-r0). The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
 # 3.5.9-r1 from v3.24/main (CVE-2026-88822, -88823, -95691, -95692, -107496). All three FROM lines (base, worker-modules,
 # rab) use the SAME digest: keep them in step.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
+FROM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS base
 ARG MIN_NODE_VERSION
 # The Node that compiles the native modules (argon2) in `deps` is held to the same floor as the runtime.
 RUN --mount=type=bind,source=packages/rab-docker/rab/security-floors.sh,target=/tmp/security-floors.sh \
@@ -121,7 +121,7 @@ RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tm
 # packages) reaches the final stage, on top of the API tree above. The Worker tree is pruned exactly like the API tree first
 # (node-gyp also reaches it through bullmq > msgpackr > msgpackr-extract), or the delta would carry node-gyp's tree back;
 # its roots are both processes this tree serves: @rab/worker and @rab/server.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS worker-modules
+FROM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS worker-modules
 WORKDIR /app
 COPY package.json yarn.lock .yarnrc.yml ./
 COPY .yarn ./.yarn
@@ -159,7 +159,7 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
 # Chromium's dependency tree (ffmpeg, libxml2, cups, pulse, …) or its unfixable advisories; it re-checks
 # apk-absent:chromium, a build-time guard refuses every OS package of the former browser stack by name, and the image gate
 # fails on any browser-stack package (policy.json forbidden_apk/_npm).
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS rab
+FROM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS rab
 ARG MIN_NODE_VERSION
 ARG MIN_LIBEXPAT_VERSION
 WORKDIR /app
