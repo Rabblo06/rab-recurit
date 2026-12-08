@@ -1,4 +1,11 @@
+import 'dart:async';
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
+import '../../core/motion/shift_motion.dart';
+import '../../core/widgets/history_period.dart';
+import 'shift_staff_screens.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
@@ -21,9 +28,8 @@ class VenueReportsScreen extends StatelessWidget {
     child: _guarded(
       const ReportBucketList(
         bucket: 'current',
-        heading: 'Event staffing summaries',
-        intro:
-            'Confirmed positions and remaining requirements.\nTap a shift to view attendance.',
+        heading: '',
+        intro: '',
         emptyTitle: 'No current reports.',
         emptyMessage: 'Sent reports move to History five hours after delivery.',
       ),
@@ -31,24 +37,13 @@ class VenueReportsScreen extends StatelessWidget {
   );
 }
 
-/// History (bottom tab and My Space row — the same screen): completed shifts, expired actions and sent timesheets.
-/// Nothing is deleted to keep Reports short; every record stays openable and downloadable here.
+/// Existing History route; Reports below keeps its original bucket presentation.
 class VenueHistoryScreen extends StatelessWidget {
   const VenueHistoryScreen({super.key});
-
   @override
-  Widget build(BuildContext context) => VmPage(
-    title: 'History',
-    child: _guarded(
-      const ReportBucketList(
-        bucket: 'history',
-        heading: 'Past shifts and timesheets',
-        intro: 'Completed shifts, expired actions and sent timesheets.',
-        emptyTitle: 'No historical activity yet.',
-        emptyMessage:
-            'Shifts appear here five hours after they end, or five hours after their timesheet is sent.',
-      ),
-    ),
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Theme.of(context).colorScheme.surface,
+    body: _guarded(const _HistoryContent()),
   );
 }
 
@@ -179,9 +174,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
       });
     }
     if (_loading && _rows.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(child: CrewSpinner());
     }
-    return RefreshIndicator(
+    return CrewRefreshIndicator(
       onRefresh: _reload,
       child: NotificationListener<ScrollNotification>(
         onNotification: (n) {
@@ -193,10 +188,14 @@ class _ReportBucketListState extends State<ReportBucketList> {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.all(ScheduleTokens.homeInset),
           children: [
-            Text(widget.heading, style: ScheduleTokens.heading),
-            const SizedBox(height: 8),
-            Text(widget.intro, style: ScheduleTokens.label),
-            const SizedBox(height: 20),
+            if (widget.heading.isNotEmpty) ...[
+              Text(widget.heading, style: ScheduleTokens.heading),
+              const SizedBox(height: 8),
+            ],
+            if (widget.intro.isNotEmpty) ...[
+              Text(widget.intro, style: ScheduleTokens.label),
+              const SizedBox(height: 20),
+            ],
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(bottom: 14),
@@ -211,14 +210,619 @@ class _ReportBucketListState extends State<ReportBucketList> {
                 message: widget.emptyMessage,
               ),
             for (final r in _rows)
-              ReportEventCard(report: r, onTap: () => _open(r)),
+              ReportEventCard(
+                report: r,
+                eventName: context
+                    .watch<VenueManagerProvider>()
+                    .partyNameForShift(r.shiftId),
+                onTap: () => _open(r),
+              ),
             if (_loadingMore)
               const Center(
                 child: Padding(
                   padding: EdgeInsets.all(12),
-                  child: CircularProgressIndicator(),
+                  child: CrewSpinner(),
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Read every authorized page from both server buckets: outstanding attendance
+/// can exist in both. Never publish a partial count when a page fails.
+Future<List<ReportSummary>> loadCompleteHistory(
+  Future<({List<ReportSummary> rows, int total})> Function(
+    String bucket,
+    int page,
+  )
+  fetch,
+) async {
+  final all = <String, ReportSummary>{};
+  for (final bucket in ['history', 'current']) {
+    final seen = <String>{};
+    var page = 1;
+    while (true) {
+      final result = await fetch(bucket, page++);
+      final before = seen.length;
+      for (final row in result.rows) {
+        seen.add(row.shiftId);
+        all[row.shiftId] = row;
+      }
+      if (seen.length >= result.total) break;
+      if (seen.length == before) {
+        throw StateError('History changed while loading. Please retry.');
+      }
+    }
+  }
+  return all.values.toList()..sort((a, b) => b.startsAt.compareTo(a.startsAt));
+}
+
+class _HistoryContent extends StatefulWidget {
+  const _HistoryContent();
+  @override
+  State<_HistoryContent> createState() => _HistoryContentState();
+}
+
+class _HistoryContentState extends State<_HistoryContent> {
+  List<ReportSummary> _rows = [];
+  final Set<String> _approved = {};
+  // Per shift: whether every staff row is reviewed, and the summary
+  // signature it was computed from. A detail is fetched again only when that
+  // shift's own summary changed (or after it was opened), never for every
+  // shift on every refresh.
+  final Map<String, ({String signature, bool approved})> _approval = {};
+  HistoryPeriod _period = HistoryPeriod.month(DateTime.now());
+  int _filter = 0, _generation = 0;
+  bool _loading = true;
+  String? _error;
+  DateTime? _seenRefresh;
+  Timer? _refreshDebounce;
+  static const _labels = ['Shifts given', 'Need review', 'Approved'];
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    _refreshDebounce?.cancel();
+    super.dispose();
+  }
+
+  static String _signature(ReportSummary r) => [
+    r.shiftStatus,
+    r.reportStatus,
+    r.filledCount,
+    r.staffCount,
+    r.clockedOut,
+    r.noShows,
+    r.lifecycle.displayStatus,
+    r.lifecycle.needsAttendanceReview,
+    r.lifecycle.deliveryState,
+  ].join('|');
+
+  Future<void> _reload({bool background = false}) async {
+    final generation = ++_generation;
+    final provider = context.read<VenueManagerProvider>();
+    // The current list stays on screen while it refreshes; only a first
+    // load (nothing to show yet) shows the spinner.
+    setState(() {
+      _loading = _rows.isEmpty;
+      _error = null;
+    });
+    try {
+      final rows = await loadCompleteHistory(
+        (bucket, page) => provider.loadReports(
+          bucket,
+          page: page,
+          limit: 100,
+          background: background,
+        ),
+      );
+      final stale = rows
+          .where(
+            (r) =>
+                _period.contains(r.startsAt) &&
+                _approval[r.shiftId]?.signature != _signature(r),
+          )
+          .toList();
+      // Bounded concurrency; existing scoped detail endpoint is the authority.
+      for (var i = 0; i < stale.length; i += 4) {
+        if (!mounted || generation != _generation) return;
+        final batch = stale.skip(i).take(4).toList();
+        final details = await Future.wait(
+          batch.map(
+            (r) => provider.loadReport(r.shiftId, background: background),
+          ),
+        );
+        for (var j = 0; j < batch.length; j++) {
+          final detail = details[j];
+          _approval[batch[j].shiftId] = (
+            signature: _signature(batch[j]),
+            approved:
+                detail.staff.isNotEmpty &&
+                detail.staff.every((s) => s.attendanceReviewed),
+          );
+        }
+      }
+      if (!mounted || generation != _generation) return;
+      final ids = rows.map((r) => r.shiftId).toSet();
+      _approval.removeWhere((id, _) => !ids.contains(id));
+      setState(() {
+        _rows = rows;
+        _approved
+          ..clear()
+          ..addAll([
+            for (final e in _approval.entries)
+              if (e.value.approved) e.key,
+          ]);
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || generation != _generation) return;
+      final message = userMessageFor(
+        e,
+        fallback: 'Could not load all history. Please retry.',
+      );
+      if (_rows.isNotEmpty) {
+        // Keep what is on screen; say the refresh failed.
+        setState(() => _loading = false);
+        ScheduleToast.show(context, message, kind: ScheduleMessageKind.error);
+        return;
+      }
+      setState(() {
+        _rows = [];
+        _approved.clear();
+        _loading = false;
+        _error = message;
+      });
+    }
+  }
+
+  Future<void> _open(ReportSummary report) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            report.lifecycle.needsAttendanceReview ||
+                _approved.contains(report.shiftId)
+            ? ShiftReportScreen(shiftId: report.shiftId)
+            : VenueSentShiftDetail(shiftId: report.shiftId),
+      ),
+    );
+    // Anything may have changed for this shift while it was open.
+    _approval.remove(report.shiftId);
+    if (mounted) await _reload();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final refresh = context.select<VenueManagerProvider, DateTime?>(
+      (p) => p.updatedAt,
+    );
+    if (refresh != _seenRefresh) {
+      final hadRefresh = _seenRefresh != null;
+      _seenRefresh = refresh;
+      if (hadRefresh) {
+        // Provider refreshes can arrive in bursts (realtime, resume, pull to
+        // refresh elsewhere): one quiet reload after they settle.
+        _refreshDebounce?.cancel();
+        _refreshDebounce = Timer(const Duration(milliseconds: 600), () {
+          if (mounted) _reload(background: true);
+        });
+      }
+    }
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final ink = dark ? const Color(0xFFEEEDF1) : ScheduleTokens.ink;
+    final muted = dark ? const Color(0xFFAAA7B2) : ScheduleTokens.muted;
+    final surface = dark ? const Color(0xFF242327) : Colors.white;
+    final visible = _rows
+        .where(
+          (r) =>
+              _period.contains(r.startsAt) &&
+              (_filter == 0 ||
+                  (_filter == 1
+                      ? r.lifecycle.needsAttendanceReview
+                      : _approved.contains(r.shiftId))),
+        )
+        .toList();
+    final motion = ShiftMotion.reduced(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: CrewRefreshIndicator(
+        onRefresh: _reload,
+        child: ListView(
+          key: const PageStorageKey('reports-history'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.zero,
+          children: [
+            Container(
+              decoration: const BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.vertical(
+                  bottom: Radius.circular(32),
+                ),
+              ),
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 28),
+              child: SafeArea(
+                bottom: false,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Row(
+                      children: [
+                        if (Navigator.of(context).canPop())
+                          BackButton(color: Colors.white),
+                        const Expanded(
+                          child: Text(
+                            'History',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 24),
+                    Text(
+                      [
+                        'Total shifts given',
+                        'Shifts needing review',
+                        'Approved shifts',
+                      ][_filter],
+                      style: const TextStyle(
+                        color: Color(0xFFB6B6BA),
+                        fontSize: 12,
+                      ),
+                    ),
+                    Semantics(
+                      label: _loading
+                          ? 'Loading history'
+                          : _error != null
+                          ? 'History unavailable'
+                          : '${visible.length} ${_labels[_filter]}',
+                      liveRegion: true,
+                      child: ExcludeSemantics(
+                        child: _loading || _error != null
+                            ? const Text(
+                                '\u2014',
+                                style: TextStyle(
+                                  fontSize: 42,
+                                  height: 1.2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : TweenAnimationBuilder<double>(
+                                tween: Tween(end: visible.length.toDouble()),
+                                duration: ShiftMotion.reduced(context)
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 720),
+                                curve: Curves.easeOutCubic,
+                                builder: (_, value, _) => Text(
+                                  '${value.round()}',
+                                  style: const TextStyle(
+                                    fontSize: 42,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Color(0xFF454548)),
+                        minimumSize: const Size(0, 48),
+                      ),
+                      onPressed: () async {
+                        final period = await pickHistoryPeriod(
+                          context,
+                          _period,
+                          staff: true,
+                        );
+                        if (period != null && mounted) {
+                          setState(() => _period = period);
+                          await _reload();
+                        }
+                      },
+                      icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                      label: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(child: Text(_period.label)),
+                          const SizedBox(width: 8),
+                          const Icon(Icons.keyboard_arrow_down, size: 16),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  LayoutBuilder(
+                    builder: (context, constraints) => Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: dark
+                            ? const Color(0xFF29282E)
+                            : const Color(0xFFEFEDF1),
+                        borderRadius: BorderRadius.circular(28),
+                      ),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: AnimatedAlign(
+                              alignment: Alignment(_filter - 1.0, 0),
+                              duration: motion,
+                              curve: const Cubic(.22, 1, .36, 1),
+                              child: FractionallySizedBox(
+                                widthFactor: 1 / 3,
+                                heightFactor: 1,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: dark ? Colors.white : Colors.black,
+                                    borderRadius: BorderRadius.circular(24),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Row(
+                            children: List.generate(
+                              3,
+                              (i) => Expanded(
+                                child: Semantics(
+                                  selected: _filter == i,
+                                  child: TextButton(
+                                    style: TextButton.styleFrom(
+                                      textStyle: Theme.of(context)
+                                          .textTheme
+                                          .labelMedium
+                                          ?.copyWith(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                      foregroundColor: _filter == i
+                                          ? (dark ? Colors.black : Colors.white)
+                                          : muted,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 4,
+                                        vertical: 12,
+                                      ),
+                                    ),
+                                    onPressed: () =>
+                                        setState(() => _filter = i),
+                                    child: Text(
+                                      _labels[i],
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  if (_loading)
+                    const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(32),
+                        child: CrewSpinner(),
+                      ),
+                    )
+                  else if (_error != null)
+                    ScheduleMessageCard(
+                      title: _error!,
+                      kind: ScheduleMessageKind.error,
+                      actionLabel: 'Retry',
+                      onAction: _reload,
+                    )
+                  else if (visible.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 40),
+                      child: Column(
+                        children: [
+                          Icon(
+                            _filter == 1
+                                ? Icons.check_circle_outline
+                                : Icons.history,
+                            size: 32,
+                            color: muted,
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            _filter == 1
+                                ? 'Nothing to review'
+                                : _filter == 2
+                                ? 'No approved shifts yet'
+                                : 'No shifts in this period',
+                            style: TextStyle(
+                              color: ink,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Choose another period to see more history.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: muted),
+                          ),
+                        ],
+                      ),
+                    )
+                  else ...[
+                    Text(
+                      'Shift history',
+                      style: TextStyle(
+                        color: ink,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 18,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    for (var i = 0; i < visible.length; i++) ...[
+                      if (i == 0 ||
+                          DateFormat(
+                                'yyyyMM',
+                              ).format(visible[i].startsAt.toLocal()) !=
+                              DateFormat(
+                                'yyyyMM',
+                              ).format(visible[i - 1].startsAt.toLocal()))
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8, bottom: 12),
+                          child: Text(
+                            DateFormat(
+                              'MMMM yyyy',
+                            ).format(visible[i].startsAt.toLocal()),
+                            style: TextStyle(color: muted, fontSize: 13),
+                          ),
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Material(
+                          key: ValueKey(
+                            'report-event-card-${visible[i].shiftId}',
+                          ),
+                          color: surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            side: BorderSide(
+                              color: dark
+                                  ? const Color(0xFF343238)
+                                  : const Color(0xFFEAE8EE),
+                            ),
+                          ),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(16),
+                            onTap: () => _open(visible[i]),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 16,
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 44,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: dark
+                                          ? const Color(0xFF35303F)
+                                          : const Color(0xFFEDE9F7),
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Column(
+                                      children: [
+                                        Text(
+                                          '${visible[i].startsAt.toLocal().day}',
+                                          style: TextStyle(
+                                            color: ink,
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        Text(
+                                          DateFormat('MMM').format(
+                                            visible[i].startsAt.toLocal(),
+                                          ),
+                                          style: TextStyle(
+                                            color: muted,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          visible[i].roleName,
+                                          style: TextStyle(
+                                            color: ink,
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          visible[i].venueName,
+                                          style: TextStyle(
+                                            color: muted,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          visible[i]
+                                                  .lifecycle
+                                                  .needsAttendanceReview
+                                              ? 'Need review'
+                                              : _approved.contains(
+                                                  visible[i].shiftId,
+                                                )
+                                              ? 'Approved'
+                                              : visible[i]
+                                                    .lifecycle
+                                                    .displayLabel,
+                                          style: TextStyle(
+                                            color:
+                                                visible[i]
+                                                    .lifecycle
+                                                    .needsAttendanceReview
+                                                ? (dark
+                                                      ? const Color(0xFFF4C891)
+                                                      : const Color(0xFF80551E))
+                                                : muted,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Icon(
+                                    Icons.chevron_right,
+                                    size: 18,
+                                    color: muted,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                  const SizedBox(height: 100),
+                ],
+              ),
+            ),
           ],
         ),
       ),

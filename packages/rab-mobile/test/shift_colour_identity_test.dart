@@ -8,13 +8,14 @@ void main() {
     'known IDs have fixed portable palette values; every colour is reachable',
     () {
       const expected = {
+        // Four-colour palette (the owner added yellow in December).
         'a': ShiftVisualStyle.peach,
         'b': ShiftVisualStyle.lavender,
-        'c': ShiftVisualStyle.mint,
-        'd': ShiftVisualStyle.peach,
-        'e': ShiftVisualStyle.lavender,
-        'abc123': ShiftVisualStyle.lavender,
-        'shift-1': ShiftVisualStyle.mint,
+        'c': ShiftVisualStyle.yellow,
+        'd': ShiftVisualStyle.mint,
+        'e': ShiftVisualStyle.peach,
+        'abc123': ShiftVisualStyle.peach,
+        'shift-1': ShiftVisualStyle.lavender,
       };
       for (final entry in expected.entries) {
         for (var repeat = 0; repeat < 100; repeat++) {
@@ -31,14 +32,17 @@ void main() {
     },
   );
 
-  // All these IDs collide under direct hash modulo three.
-  const colliding = ['a', 'd', 'g', 'j', 'm', 'p', 's'];
+  // All these IDs collide under direct hash modulo four (palette size).
+  const colliding = ['a', 'e', 'i', 'm', 'q', 'u', 'y'];
   test(
     'colliding IDs exhaust the palette before reuse and avoid neighbours',
     () {
       final registry = ShiftColourRegistry()..registerGroup(colliding);
       final colours = colliding.map(registry.resolve).toList();
-      expect(colours.take(3).toSet(), ShiftVisualStyle.palette.toSet());
+      expect(
+        colours.take(ShiftVisualStyle.palette.length).toSet(),
+        ShiftVisualStyle.palette.toSet(),
+      );
       for (var i = 1; i < colours.length; i++) {
         expect(colours[i], isNot(colours[i - 1]));
       }
