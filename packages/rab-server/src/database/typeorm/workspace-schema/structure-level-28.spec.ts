@@ -55,8 +55,11 @@ describe('M4 §13 PR 2: attendance breaks and sync receipts (structure level 28)
     expect(t28).not.toMatch(/\$(template|provision)\$/);
   });
 
-  it('release 0.8.0 registers it as level 28 (its 0-8 bucket, alone), additive, with its provision literal mapped to 28; 0.7.0 does not', () => {
-    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']).toEqual([ATTENDANCE_BREAKS_RECEIPTS]);
+  it('release 0.8.0 registers it as level 28 (the only structure command of its 0-8 bucket, first), additive, with its provision literal mapped to 28; 0.7.0 does not', () => {
+    // Item C (7c39cc0dd): 0.8.0's SyncStandardObjects (data, no structure) follows it in the same bucket.
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.map((c) => c.name)).toEqual(['AttendanceBreaksReceipts', 'SyncStandardObjects']);
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']![0]).toBe(ATTENDANCE_BREAKS_RECEIPTS);
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.filter((c) => c.structure)).toEqual([ATTENDANCE_BREAKS_RECEIPTS]);
     expect(WORKSPACE_UPGRADE_COMMANDS['0-7']).not.toContain(ATTENDANCE_BREAKS_RECEIPTS);
     expect(codeWorkspaceStructureLevel()).toBe(28);
     expect(declaredProvisionLiterals()['db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786723530000']).toBe(28);
