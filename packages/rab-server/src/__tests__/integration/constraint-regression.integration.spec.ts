@@ -258,6 +258,10 @@ describeIfDb('constraint + state regression in core and every workspace schema (
       { name: 'AI_PROPOSAL_TRANSITIONS', table: 'ai_action_proposal', column: 'status', transitions: shared.AI_PROPOSAL_TRANSITIONS, coreOnly: true },
       // Batch 3 S7: questions / forms (`ai_input_request_state_check`; mirrored by its guard trigger). Core-only table.
       { name: 'AI_INPUT_REQUEST_TRANSITIONS', table: 'ai_input_request', column: 'state', transitions: shared.AI_INPUT_REQUEST_TRANSITIONS, coreOnly: true },
+      // Lane D: staff document verification (`staff_document_status_check`; mirrored by core.staff_document_guard()). Core-only table.
+      { name: 'STAFF_DOCUMENT_TRANSITIONS', table: 'staff_document', column: 'status', transitions: shared.STAFF_DOCUMENT_TRANSITIONS, coreOnly: true },
+      // M5 payroll adjustments (owner decision 3): `payroll_adjustment_status_check`, mirrored by its guard trigger. Core-only table.
+      { name: 'PAYROLL_ADJUSTMENT_TRANSITIONS', table: 'payroll_adjustment', column: 'status', transitions: shared.PAYROLL_ADJUSTMENT_TRANSITIONS, coreOnly: true },
       // Owner decision 29: report exports (`report_export_status_check`; mirrored by core.report_export_guard()). Core-only table.
       { name: 'REPORT_EXPORT_TRANSITIONS', table: 'report_export', column: 'status', transitions: shared.REPORT_EXPORT_TRANSITIONS, coreOnly: true },
     ];
