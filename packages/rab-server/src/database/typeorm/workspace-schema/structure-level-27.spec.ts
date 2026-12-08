@@ -46,7 +46,7 @@ describe('payroll_run transition guard in workspace schemas (structure level 27)
   it('release 0.7.0 registers it as level 27, last, additive (no drop), with its provision literal mapped to 27 and a v2 fingerprint per major', () => {
     const list = WORKSPACE_UPGRADE_COMMANDS['0-7']!;
     expect(list[list.length - 1]).toBe(PAYROLL_RUN_TRANSITION_GUARD);
-    expect(codeWorkspaceStructureLevel()).toBe(27);
+    expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(27);
     expect(PAYROLL_RUN_TRANSITION_GUARD).toMatchObject({ kind: 'workspace', name: 'PayrollRunTransitionGuard', timestamp: 1786723510000 });
     expect(PAYROLL_RUN_TRANSITION_GUARD.structure).toMatchObject({ level: 27, provisionFunctionLiteral: 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000' });
     expect(PAYROLL_RUN_TRANSITION_GUARD.structure?.mayDrop).toBeUndefined();

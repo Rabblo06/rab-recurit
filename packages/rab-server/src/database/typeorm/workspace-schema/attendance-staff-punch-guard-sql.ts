@@ -7,6 +7,7 @@ import {
   ATTENDANCE_STAFF_PUNCH_GUARD_TRIGGER,
   attendanceStaffPunchGuardBody,
 } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
+import { attendanceStaffPunchGuardOfflineBody } from '../../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-staff-punch-guard-offline';
 
 /**
  * DRAFT — NEW SQL, owner SQL review FIRST (finding ATT-GUARD). Catalog checks of migration AttendanceStaffPunchGuard1786723220000
@@ -45,8 +46,15 @@ export interface StaffPunchGuardTriggerRow {
 /** md5 of the body this release ships (what pg_proc.prosrc must hash to). */
 export const ATTENDANCE_STAFF_PUNCH_GUARD_BODY_MD5 = createHash('md5').update(attendanceStaffPunchGuardBody()).digest('hex');
 
-/** Problems with the core state after up() (empty = as expected). Pure. */
-export function coreStaffPunchGuardProblems(fns: readonly StaffPunchGuardFunctionRow[], triggers: readonly StaffPunchGuardTriggerRow[]): string[] {
+/** md5 of the body Decision 106 ships (AttendanceStaffPunchGuardOffline1786723540000: the offline provenance columns). */
+export const ATTENDANCE_STAFF_PUNCH_GUARD_OFFLINE_BODY_MD5 = createHash('md5').update(attendanceStaffPunchGuardOfflineBody()).digest('hex');
+
+/** Problems with the core state after up() (empty = as expected). Pure. `bodyMd5`: the body the calling migration installs. */
+export function coreStaffPunchGuardProblems(
+  fns: readonly StaffPunchGuardFunctionRow[],
+  triggers: readonly StaffPunchGuardTriggerRow[],
+  bodyMd5: string = ATTENDANCE_STAFF_PUNCH_GUARD_BODY_MD5,
+): string[] {
   const p: string[] = [];
   const f = fns[0];
   if (!f) p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() missing`);
@@ -54,7 +62,7 @@ export function coreStaffPunchGuardProblems(fns: readonly StaffPunchGuardFunctio
     if (f.owner !== 'crewflow') p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() owner ${f.owner} (expected crewflow)`);
     if (f.definer) p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() is SECURITY DEFINER (expected INVOKER)`);
     if (f.config !== 'search_path=pg_catalog, pg_temp') p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() settings ${f.config} (expected search_path=pg_catalog, pg_temp)`);
-    if (f.body_md5 !== ATTENDANCE_STAFF_PUNCH_GUARD_BODY_MD5) p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() body differs from the reviewed text`);
+    if (f.body_md5 !== bodyMd5) p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() body differs from the reviewed text`);
     if (f.public_execute || f.app_execute) p.push(`${ATTENDANCE_STAFF_PUNCH_GUARD_FUNCTION}() EXECUTE: PUBLIC=${f.public_execute} crewflow_app=${f.app_execute} (expected none)`);
   }
   const t = triggers[0];

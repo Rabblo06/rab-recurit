@@ -10822,6 +10822,67 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786723520000 + structure level 28 WorkspaceAttendanceBreaksReceipts1786723530000, release 0.8.0 on top of 0.7.0's level 27 (lead decision (e), review E-2); DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #370)
+- **What:** M4 design §13 PR 2 (Appendix A with the owner's A.7 changes). Schema only: no route, service or job writes these
+  tables yet (PRs 3-6), and offline clock-in stays off until M5 adjustments and the /me/sync pen test (D12, HARD RULE).
+  `core` and every workspace schema get `attendance_break` and `attendance_sync_receipt`, plus attendance (+5 columns),
+  shift_assignment (+1) and venue (+1, default off); `core` alone gets `attendance_device_key`. WORKSPACE_TABLES 21 -> 23;
+  the C3 cutover copy list stays at the 21 template tables (decision 44).
+- **Threats and controls (runtime login crewflow_owner inherits the table owner, so grants never bind it; A.7):**
+  - Staff A reads or writes Staff B's breaks / receipts in the same workspace -> FORCE RLS, staff-own branch on every policy
+    (layer 5); SELECT also admits the workspace Manager, the shift's Venue Manager and the worker marker (read only).
+  - A break added to a closed / reviewed / approved attendance (payroll tampering) -> INSERT policy requires the staff
+    member's OWN attendance in `clocked_in` / `on_break`; UPDATE requires it open or `missing_clock_out`.
+  - A break moved or re-sized after the fact -> row-level allow-list guard (only `ended_at`, `end_source`, `updated_at`
+    may change: 42501 otherwise); a CLOSED break never changes again (`core.attendance_break_write_guard()`, 42501;
+    corrections go through attendance_correction); DELETE / TRUNCATE refused per statement (42501).
+  - A staff member back-dating or future-dating a break online -> the write guard: a `staff` start or end more than 120 s
+    from `now()` is 23514 with constraint `attendance_break_staff_window` (a CHECK cannot read now()).
+  - The same staff member dodging the window by naming another source (review of #353, item 2) -> each source names its
+    writer: `staff` / `offline_sync` only the break's own staff member, `offline_sync` only while the venue's offline flag is
+    on, `manager` only a workspace Manager or the shift's Venue Manager, `clock_out` only at the attendance's own
+    `clock_out_at` (23514, `attendance_break_clock_out_end`; the service writes clock_out_at, closes the break, then moves
+    the status). 42501 otherwise. A `clock_out` end not written by a manager is also held to the ±120 s window (re-review:
+    staff could otherwise move their own clock_out_at inside the transaction). A break starts only on an open attendance,
+    before its clock_out_at, with the attendance row read FOR SHARE (no interleaved clock-out). Pre-existing, logged by the
+    lead as a separate follow-up: staff can write their own attendance clock times at the database layer (tenant-wide
+    policy, no column guard).
+  - Offline attendance switched on before M5 (D12) -> `CHECK venue_offline_attendance_disabled (NOT
+    offline_attendance_enabled)` on every venue copy; only the owner-approved M5 migration may drop it (review item 5).
+  - Receipts (idempotency + offline evidence) edited or deleted -> no UPDATE / DELETE policy and statement-level guards
+    (42501 even on zero rows); INSERT only by the staff member's own session (`user_id = current_uid()` AND own profile),
+    and every reference (attendance, break, shift via an assignment) must belong to that staff member (review item 6).
+    Receipts are never pay input: pay reads attendance and breaks only; a receipt is evidence and an idempotency record.
+  - Pay evidence lost through a cascade -> every evidence key ON DELETE RESTRICT (attendance, staff profile, shift, break).
+  - A device key swapped to sign forged offline punches -> own-row policy; row allow-list guard (only last_used_at /
+    revoked_at / revoked_reason change); a revoked key never changes again (no un-revoke, review item 4); DELETE and
+    TRUNCATE refused for the runtime (the D15 purge goes through a crewflow definer, PR 10).
+  - A rollback that drops evidence (review item 1) -> AttendanceBreaksReceipts.down() counts with `row_security = off`:
+    an RLS-bound migrator gets an error and down() refuses; it never reads 0 under FORCE RLS and drops the tables.
+  - No tenant context -> zero rows on every new table (tested on each copy).
+- **SECURITY TRADE-OFFS / assumptions (flagged for veto):**
+  - The SELECT policies admit the worker marker (`rab.actor_type = 'worker'`, as attendance since #305) so post-shift and
+    payroll jobs can read breaks; it can never write them. Not in Appendix A.
+  - `request_sha256` is `text` (64 lower-case hex, CHECK) instead of `bytea` (the metadata catalogue has no bytea type).
+  - Organisation hard delete: core.organisation -> attendance CASCADE meets attendance <- break / receipt RESTRICT, so
+    deleting an organisation that has breaks or receipts is refused (same as corrections since #306). Tenant offboarding
+    (LC-2) must delete or anonymise evidence explicitly. Workspace schemas have no organisation key (level 22).
+  - Workspace copies have no key to core."user" for `attendance_sync_receipt.user_id` (level 22 rule); the frozen orphan
+    check does not list it yet.
+  - The metadata catalogue lists the two tables as ordinary locked standard objects without custom fields (decision 45;
+    `NO_CUSTOM_FIELD_TABLES`, decision 91 pending). Their inverse relation fields are not flagged sensitive (that rule keys
+    on system objects in engine/metadata, unchanged).
+- **UserDeletionService:** breaks and receipts count as history that blocks the never-activated-invite hard delete (soft
+  delete instead; A11 anonymise, retain); a READY workspace still below level 28 is treated as unverifiable (soft delete),
+  never a 500.
+- **Tests:** `attendance-breaks-receipts.integration.spec.ts` (core) and `ws-attendance-breaks-receipts.integration.spec.ts`
+  (level 28: fingerprint `[l28-fp]`, runner + both provisioners, verify counts, bound CHECKs, no core key, migration
+  guards) share `helpers/attendance-break-abuse.ts`: staff isolation both ways, the open-attendance insert rule, one open
+  break / no overlap, the allow-list, ±2 min, insert-only receipts, CHECKs, RESTRICT, exact crewflow_app grants, zero rows
+  without context, the runtime login is crewflow_owner. `structure-level-28.spec.ts` (static).
+- **Core copies after the cutover:** `core.attendance_break` / `core.attendance_sync_receipt` carry the C3 fence
+  (`core.hws_cutover_core_fence()`, as the 21 template copies): a cut-over workspace's core rows are read-only.
+- **Residual:** fingerprints for PostgreSQL 16/17/18 and the posture / semantic goldens are measured by CI on this DRAFT.
 ## Release 0.7.0 — the C3 cutover registered; HWS switched on in the deploy change (DRAFT release PR #175; needs the owner's deploy approval)
 
 The copy path itself is threat-modelled in the C3 entry added by **PR #178**. That entry covers:
@@ -11893,7 +11954,7 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   'started' workspace below the code level, and this branch one that the floor is called once, inside resolve().
 - **Release blocker found while testing C-1a, fixed by lead decision (e):** the cutover cannot verify a workspace whose
   core copies carry a column its schema lacks (`hws_cutover_verify_range` column_gap, every table, rows or not).
-  AttendanceBreaksReceipts (core 1786722140000 + workspace level 1786722150000) added such columns to core.attendance /
+  AttendanceBreaksReceipts (core 1786723520000 + workspace level 1786723530000) added such columns to core.attendance /
   shift_assignment / venue in 0.7.0's migrations, while the workspace pass that would add them runs only after a successful
   cutover: every workspace at main's level 22 would fail the copy forever, and with C-1a in place the fleet would answer 503
   without end. Decision (e): AttendanceBreaksReceipts leaves 0.7.0 for 0.8.0 (owner decision 44, "after 0.7.0 cutover");
@@ -12405,3 +12466,72 @@ SQL review.
   `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling; `env.validation.qr.spec.ts`: the 120-minute grace
   ceiling. Own-attendance 409s:
   `manual-attendance.integration.spec.ts`.
+
+## attendance staff-punch guard knows the offline provenance columns, and every workspace copy gets it (branch feat/m4-breaks-receipts-db, 2026-12-08; Decision 106; core migration AttendanceStaffPunchGuardOffline1786723540000 + the trigger at structure level 28; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8).** Severity: HIGH as a combination, not exploitable alone. Actor: any
+  staff member clocking in once both #368's core guard (AttendanceStaffPunchGuard1786723220000) and #353's offline columns
+  (AttendanceBreaksReceipts1786723520000) are applied. Action: an ordinary live clock-in. Consequence before: refused (42501).
+  `offline_recorded` is NOT NULL DEFAULT false, so the guard's clock-in allow-list ("every other column must be NULL") saw a
+  non-NULL column it did not know. Every staff clock-in on core would have failed. The workspace copies (HWS on) had no guard
+  at all. Root cause: two PRs each correct alone, never composed. Fix: core.attendance_staff_punch_guard() is replaced (same
+  owner, ACL and trigger), and level 28 creates its trigger on every workspace attendance, after the offline columns.
+- **What a staff member's own write may be now.** Owner roles, the Worker, managers and Venue Managers are unchanged.
+  - A **live punch** follows the #368 rule unchanged: offline_recorded false, no claimed time, time source NULL or 'server',
+    at server time ±120 s.
+  - An **offline punch** must carry a claimed time and an offline source. Owner decisions 47 and 58, design D1-D4 and D12,
+    Decision 106 and its review:
+    - Only at a venue with offline attendance enabled (`venue.offline_attendance_enabled`, as #353's break guard). While the
+      `venue_offline_attendance_disabled` CHECK holds, every offline staff punch is refused ("offline attendance is not
+      enabled at this venue").
+    - The applied time is the one the design derives: a trusted clock-in is exactly greatest(claim, effective start); an
+      untrusted clock-in is the sync arrival (±120 s of server time); a clock-out is exactly least(claim, effective end).
+      A trusted claim is never in the future.
+    - The applied time stays inside the booking: clock-in at or after the effective start (D3, no early allowance) and at or
+      before its end; the clock-out at or before the end (no grace) on every offline-recorded row.
+    - It is never in the future (server time + 120 s).
+    - An untrusted clock-out is never applied (D4).
+    - The sync time (created_at, or updated_at for the clock-out) is within ±120 s of server time.
+    - It lands only on a seat not yet reviewed (`attendance_reviewed_at IS NULL`) whose shift report is not finalised. Every
+      seat is reviewed before finalise, and payroll counts only approved attendance, so an offline row always passes a
+      person first.
+    - offline_recorded never goes back to false.
+  - A **break start or end** (design §6) may move an open row between clocked_in and on_break. Only status and updated_at
+    change, at server time ±120 s. Whether a break was written offline is recorded on attendance_break, whose guard already
+    requires the venue's offline flag.
+  - The clock-out lookup is the staff member's own confirmed booking.
+  - 'manager' is never the time source of a staff write.
+  - Refusals are 42501. A server- or sync-time miss is 23514 `attendance_staff_punch_window`.
+- **Tests:**
+  - `attendance-staff-punch-guard-offline.integration.spec.ts` runs as the runtime login, on core or in the workspace schema
+    once the cutover is active. It covers:
+    - the live clock-in;
+    - a live punch with offline_recorded and no claimed time, or with an offline source;
+    - 'manager' on clock-in and clock-out;
+    - offline clock-ins in the future, before the start, before start − 15 min, or untrusted before the start;
+    - an offline write on a reviewed seat, or after the report is finalised;
+    - valid trusted and untrusted clock-ins, and a valid offline clock-out, all landing on an unreviewed seat;
+    - an untrusted, future, unflagged or after-end offline clock-out;
+    - offline_recorded true → false;
+    - the review's F1 to F4 cases: venue flag off, derived times, sync time −1 day, break toggles, columns that are not
+      writable, inflated worked minutes.
+  - `attendance-staff-punch-guard-offline-sql.spec.ts` (pure).
+  - `attendance-staff-punch-guard-sql.spec.ts` (the goldens pin the replaced body).
+- **Residuals:**
+  - (g) The database does not bound the sync delay beyond the booking window and "not in the future". Ticket validity
+    (decision 58), its 16 h capture and 72 h sync limits (D5), and the device-key signature are enforced by the service only.
+    A runtime-session bug could write an offline punch with a stale or absent ticket. It would still be clamped to the
+    booking, flagged offline-recorded, and held for a person's review before payroll.
+  - **The review gate (e) is only as strong as ATT-REF-01.** Neither of its two checks holds on its own today:
+    - A staff session can rewrite `shift_assignment.attendance_reviewed_at`, for example setting it back to NULL.
+    - It can also read and UPDATE `core.shift_report`: the table is FOR ALL, its WITH CHECK covers organisation and
+      workspace only, and it has no write trigger. So a staff session can set a finalised report back to pending, punch,
+      and restore it.
+    - The finalised check reads `shift_report` under the staff caller's RLS, so a report the caller cannot see reads as
+      "not finalised".
+    - ATT-REF-01's scope therefore includes shift_report: its status and finalised_* columns must not be writable by staff.
+    - **Offline attendance must not be enabled before ATT-REF-01 lands.** Until then the venue flag above, held false by
+      `venue_offline_attendance_disabled`, is the control that refuses every offline staff punch.
+  - Rollback must be paired: 1786723540000's down() alone, while 1786723520000's columns exist, refuses every staff clock-in
+    (fails closed).
+  - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
+    `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.

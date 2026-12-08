@@ -30,8 +30,9 @@ export const VERSION_PATTERN = /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1
  * ascending, no duplicate (assertPreviousVersions; checked by every start decision). A backport patch on an OLDER line (say
  * 0.6.2 after 0.7.0) is never appended on main: it is built from that line's own branch, whose list ends at its own line.
  * 0.6.0 appended by the 0.7.0 release (C3 switched on): from 0.7.0 on the code upgrades strictly from 0.6.0 only.
+ * 0.7.0 appended by the 0.8.0 release (#353, DRAFT): 0.8.0 upgrades strictly from 0.7.0 only.
  */
-export const CREWFLOW_PREVIOUS_VERSIONS: readonly string[] = Object.freeze(['0.4.0', '0.5.0', '0.6.0']);
+export const CREWFLOW_PREVIOUS_VERSIONS: readonly string[] = Object.freeze(['0.4.0', '0.5.0', '0.6.0', '0.7.0']);
 
 /**
  * The versions each MINOR release (`M.m.0`) upgrades FROM: an explicit list, reviewed with that release (owner decision
@@ -52,6 +53,10 @@ export const CREWFLOW_UPGRADE_FROM_VERSIONS: Readonly<Record<string, readonly st
   // Release 0.7.0 (C3 switched on): every published 0.6.x (owner decision 2026-11-18). Only 0.6.0 was ever published (the
   // 0.6.0 rebuilds kept the version; there is no 0.6.1), so a 0.7.0 start accepts exactly a database that completed 0.6.0.
   '0.7.0': Object.freeze(['0.6.0']),
+  // Release 0.8.0 (DRAFT, #353: workspace structure level 28): every published 0.7.x. ASSUMPTION for the owner: 0.7.0 is the
+  // only 0.7.x published when 0.8.0 ships. A 0.8.0 start then accepts exactly a database that completed 0.7.0, so the HWS
+  // cutover is done before level 28 adds columns to the core copies (the cutover's column-gap check, lead decision (e)).
+  '0.8.0': Object.freeze(['0.7.0']),
 });
 
 export type UpgradeFromVersions = Readonly<Record<string, readonly string[]>>;

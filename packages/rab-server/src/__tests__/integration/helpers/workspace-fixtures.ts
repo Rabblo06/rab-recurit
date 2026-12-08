@@ -1,7 +1,11 @@
 import { Client } from 'pg';
 
-import { ProvisionOptions, provisionWorkspaceSchema, WORKSPACE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
+import { ProvisionOptions, provisionWorkspaceSchema, WORKSPACE_TEMPLATE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { modulesThrough } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
+import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade/upgrade-commands/registry';
+import type { WorkspaceUpgradeCommand } from '../../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
+import { registryKeyRelease } from '../../../engine/core-modules/upgrade/upgrade-registry-key';
+import { compareVersions } from '../../../engine/core-modules/upgrade/upgrade-version';
 
 /**
  * Wave 2 lane S2: shared fixtures for the workspace-schema migrator, namespace and constraint suites. Every helper takes
@@ -17,6 +21,14 @@ export interface SeededWorkspace {
 
 /** Part D: a workspace upgrade registry with no structural command: the provisioners build the frozen level-20 template. */
 export const FROZEN_TEMPLATE_REGISTRY: Readonly<Record<string, readonly never[]>> = Object.freeze({});
+
+/**
+ * The workspace registry an image released before `release` knows: this code's registry without that or any later minor
+ * release's commands (a 0.7.x image never knows 0.8.0's structural commands, so they never follow a 0.7 test registry).
+ */
+export function workspaceRegistryBefore(release: string): Record<string, readonly WorkspaceUpgradeCommand[]> {
+  return Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => compareVersions(registryKeyRelease(key), release) < 0));
+}
 
 /** Organisation + active owner user + a CREATING workspace whose subdomain (and org slug) is `label`. */
 export async function seedWorkspace(admin: Client, label: string, opts: { orgSlug?: string } = {}): Promise<SeededWorkspace> {
@@ -81,7 +93,7 @@ export async function provisionLegacyV14(adminUrl: string, ws: SeededWorkspace):
     await c.query('BEGIN');
     await c.query(`SELECT set_config('rab.organisation_id', $1, true)`, [ws.org]);
     for (const m of modulesThrough(14)) await c.query(m.sql(ws.schema));
-    for (const t of WORKSPACE_TABLES) {
+    for (const t of WORKSPACE_TEMPLATE_TABLES) {
       await c.query(
         `ALTER TABLE ${ws.schema}.${t} ADD CONSTRAINT ${t}_workspace_bound CHECK (workspace_id IS NOT NULL AND workspace_id = '${ws.id}'::uuid)`,
       );
@@ -159,6 +171,30 @@ export async function captureInstanceRows(admin: Client, patterns: readonly stri
       `INSERT INTO core.upgrade_migration SELECT * FROM pg_catalog.jsonb_populate_recordset(NULL::core.upgrade_migration, $1::jsonb) ON CONFLICT DO NOTHING`,
       [JSON.stringify(saved)],
     );
+  };
+}
+
+/**
+ * Release 0.8.0 (lead ruling on #353, test restatement): the shared CI database is built by THIS code's start, so its
+ * logbook holds instance rows executed by 0.8.0 (its own migrations step, and the 0.7.0 steps its fresh install replayed).
+ * An UpgradeRun a spec pins to an older release reads them as newer versions: decision `rollback`, nothing run. Fixture only
+ * (the disposable cluster's superuser, a disposable database): removes exactly the instance rows executed by a version newer
+ * than `pinned`, and returns a function that puts back exactly those rows (any instance row the spec left under the same
+ * (name, attempt) is removed first, so the logbook ends as it was found for those keys).
+ */
+export async function hideInstanceRowsNewerThan(admin: Client, pinned: string): Promise<() => Promise<void>> {
+  const { rows } = await admin.query(
+    `SELECT u.id::text AS id, u.executed_by_version AS v, pg_catalog.to_jsonb(u) AS r FROM core.upgrade_migration u WHERE u.workspace_id IS NULL ORDER BY u.created_at, u.attempt`,
+  );
+  const newer = (rows as Array<{ id: string; v: string; r: { name: string; attempt: number } }>).filter((x) => compareVersions(x.v, pinned) > 0);
+  if (newer.length) await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND id::text = ANY ($1::text[])', [newer.map((x) => x.id)]);
+  return async () => {
+    if (!newer.length) return;
+    await admin.query(
+      `DELETE FROM core.upgrade_migration u USING pg_catalog.jsonb_to_recordset($1::jsonb) AS k(name text, attempt integer) WHERE u.workspace_id IS NULL AND u.name = k.name AND u.attempt = k.attempt`,
+      [JSON.stringify(newer.map((x) => ({ name: x.r.name, attempt: x.r.attempt })))],
+    );
+    await admin.query(`INSERT INTO core.upgrade_migration SELECT * FROM pg_catalog.jsonb_populate_recordset(NULL::core.upgrade_migration, $1::jsonb)`, [JSON.stringify(newer.map((x) => x.r))]);
   };
 }
 

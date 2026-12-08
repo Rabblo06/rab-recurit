@@ -13,10 +13,14 @@ import { join } from 'node:path';
 
 import { Client } from 'pg';
 
+import { deployPrepare } from '../../database/typeorm/scripts/deploy-prepare';
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../../database/typeorm/scripts/migrate/locked-migration-runner';
+import { MigrateOnStartResult, runMigrateOnStart } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
-import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import type { UpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
 import { LEDGER_SELECT_SQL, LedgerRow, withDatabase } from './ledger-contract';
 
@@ -34,6 +38,48 @@ export const R256_LAST = 1786721450000;
  */
 export const V060_LAST = 1786721560000;
 export const V060 = '0.6.0';
+/**
+ * Release 0.8.0: the last migration 0.7.0 ships (WorkspacePayrollRunTransitionGuard1786723510000, #370). 0.8.0's own core
+ * migrations start at AttendanceBreaksReceipts1786723520000. A "0.7.0-complete" template holds every migration through it.
+ */
+export const V070_LAST = 1786723510000;
+export const V070 = '0.7.0';
+/**
+ * Release 0.7.0 as it was published: its version, the published list before it, its reviewed upgrade-from entry
+ * (upgrade-version.ts), and the instance and workspace registries up to 0-7 (0.8.0's bundles are not 0.7.0's).
+ */
+const throughMinor7 = <T>(r: Readonly<Record<string, readonly T[]>>): Record<string, readonly T[]> =>
+  Object.fromEntries(Object.entries(r).filter(([k]) => /^0-[0-7]$/.test(k)));
+export const RELEASE_070 = {
+  codeVersion: V070,
+  previousVersions: ['0.4.0', '0.5.0', '0.6.0'] as readonly string[],
+  upgradeFrom: { '0.7.0': ['0.6.0'] } as Readonly<Record<string, readonly string[]>>,
+  registry: throughMinor7(UPGRADE_COMMANDS),
+  workspaceRegistry: throughMinor7(WORKSPACE_UPGRADE_COMMANDS),
+};
+
+/** A release pinned for an in-process start (Cluster.startAs). */
+export interface PinnedRelease {
+  codeVersion: string;
+  previousVersions: readonly string[];
+  upgradeFrom: Readonly<Record<string, readonly string[]>>;
+  registry: Readonly<Record<string, readonly UpgradeCommand[]>>;
+  workspaceRegistry: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>;
+  /** The last migration timestamp the release ships; every code migration when omitted. */
+  lastMigration?: number;
+}
+
+/**
+ * Review R1 of c6b9e86cb: a hypothetical hotfix 0.8.1 of the code (the same instance and workspace registries and migrations
+ * as 0.8.0; 0.8.0 published before it), for the "failed fresh 0.8.0 install, then the documented hotfix start" case.
+ */
+export const RELEASE_081: PinnedRelease = {
+  codeVersion: '0.8.1',
+  previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0', '0.8.0'],
+  upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+  registry: UPGRADE_COMMANDS,
+  workspaceRegistry: WORKSPACE_UPGRADE_COMMANDS,
+};
 
 const DB_NAME_RE = /^b2_ledger_[0-9a-f]{8}_[a-z0-9]+$/;
 
@@ -166,6 +212,79 @@ export class Cluster {
     } finally {
       await c.end();
     }
+  }
+
+  /**
+   * Release 0.8.0 (lead ruling on #353: the 0.7.0 cases are pinned to 0.7.0 where the harness allows): ONE start of release
+   * 0.7.0 on `db`, IN PROCESS, through the REAL start path (runMigrateOnStart -> runLockedMigrations, the owner login, the
+   * migration lock, the 0.7.0 HwsCutover and workspace pass, the post-checks), with the code pinned to 0.7.0 by the
+   * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations 0.7.0 ships
+   * (through V070_LAST). The child-process start path cannot be pinned: CREWFLOW_APP_VERSION must equal package.json.
+   */
+  async start070(db: string, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    return this.startAs(db, { ...RELEASE_070, lastMigration: V070_LAST }, env);
+  }
+
+  /**
+   * ONE start of `release` on `db`, IN PROCESS, through the same real start path as start070, with the code pinned by the
+   * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations through
+   * `release.lastMigration` (every code migration when omitted). Review R1 of c6b9e86cb: also a hypothetical patch (0.8.1).
+   */
+  async startAs(db: string, release: PinnedRelease, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    const workspaceIds = (await this.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const last = release.lastMigration;
+    const result = await runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), ...env } as NodeJS.ProcessEnv,
+        log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+        runner: (options) =>
+          runLockedMigrations({
+            ...options,
+            assertTarget: seam,
+            dotenvValues: {},
+            ...(last === undefined ? {} : { dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(last) } }),
+          }),
+        testUpgrade: { codeVersion: release.codeVersion, previousVersions: release.previousVersions, upgradeFrom: release.upgradeFrom, registry: release.registry },
+        testWorkspace: { registry: release.workspaceRegistry, workspaceIds },
+      },
+    );
+    return { ...result, lines };
+  }
+
+  /**
+   * FR-8 (lead ruling on #353): ONE migrations-only release step on `db`, as a platform release job runs it before the API
+   * starts: deploy-prepare (deploy-prepare.ts) IN PROCESS, with the REAL locked runner and post-checks and WITHOUT the upgrade
+   * logbook hooks (deploy-prepare passes none), owner login, CREWFLOW_MIGRATION_APPROVAL_MODE=none, every code migration,
+   * and the target pinned to test as in startAs. Resolves to deploy-prepare's exit code and its log lines.
+   */
+  async deployPrepare(db: string): Promise<{ exitCode: number; lines: string[] }> {
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const exitCode = await deployPrepare({
+      env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), CREWFLOW_MIGRATION_APPROVAL_MODE: 'none' } as NodeJS.ProcessEnv,
+      argv: [],
+      log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+      runner: (options) => runLockedMigrations({ ...options, assertTarget: seam, dotenvValues: {} }),
+      deriveGuardEnv: async () => null,
+    });
+    return { exitCode, lines };
+  }
+
+  /**
+   * Release 0.8.0: a "0.7.0-complete" database, as one that 0.7.0 upgraded from 0.6.0 and served looks: a copy of a
+   * 0.6.0-complete template, then ONE real 0.7.0 start (start070) with HWS on and a verified backup marker: every 0.7.0
+   * migration, the HwsCutover (each seeded workspace verified, one hws_cutover_activation row), the 0.7.0 workspace pass
+   * (every workspace at level 27) and 0.7.0's logbook rows, all written by the code, none by a fixture.
+   */
+  async build070Complete(db: string, template060: string): Promise<void> {
+    await this.createDatabase(db, template060);
+    const out = await this.start070(db, { ...(await this.backupEnv(db)), HWS_RUNTIME_ENABLED: 'true' });
+    if (out.outcome !== 'ok' || !out.serve) throw new Error(`0.7.0 template: the 0.7.0 start ended ${out.outcome} (${out.reason}): ${out.lines.slice(-6).join(' | ')}`);
+    const [a] = await this.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
+    if (a?.n !== 1) throw new Error(`0.7.0 template: ${a?.n ?? 0} hws_cutover_activation row(s), expected 1`);
   }
 
   private readonly backupDirs: string[] = [];

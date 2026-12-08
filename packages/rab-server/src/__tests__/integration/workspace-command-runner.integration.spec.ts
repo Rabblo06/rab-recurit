@@ -19,7 +19,7 @@ import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-sta
 import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionLegacyV14, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hideInstanceRowsNewerThan, provisionLegacyV14, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * OWNER-DB-ULTIMATE Part D: the workspace command runner on a real (disposable) database, through the one runtime login
@@ -58,7 +58,7 @@ const L06 = Math.max(LATEST_WORKSPACE_MODULE_VERSION, ...(WORKSPACE_UPGRADE_COMM
  * The test's commands STAND IN for release 0.7.0's workspace commands (a real 0.7.0 workspace command, e.g. C3 Q3's level 23,
  * is proven by its own spec): the real releases up to 0.6.0 stay, the keys the test gives replace the real ones.
  */
-const withReal = (extra: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>): Record<string, readonly WorkspaceUpgradeCommand[]> => ({ ...WORKSPACE_UPGRADE_COMMANDS, ...extra });
+const withReal = (extra: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>): Record<string, readonly WorkspaceUpgradeCommand[]> => ({ ...workspaceRegistryBefore('0.8.0'), ...extra });
 
 describeIfDb('Part D workspace command runner (integration)', () => {
   const { adminUrl, appUrl } = RUN ? integrationTestDatabase() : ({} as never);
@@ -801,27 +801,37 @@ describeIfDb('Part D workspace command runner (integration)', () => {
   });
 
   it('previous-version check: 0.8.0 refuses (65) until every workspace completed 0.7.0\'s last workspace command; --force skips it', async () => {
-    const [a, b] = [await make('pv-a'), await make('pv-b')];
-    await adopt([a.id, b.id]);
-    let fail = true;
-    const registry = withReal({ '0-7': [probeColumn, cmd('Last07', 1, { run: async ({ workspaceId }) => { if (fail && workspaceId === b.id) throw new Error('b not yet'); } })] });
-    await runner({ workspaceRegistry: registry, workspaceIds: [a.id, b.id] });
-    // A 0.7.0-built database already holds these rows (release 0.7.0): kept as they are. On a database built with HWS off the
-    // cutover step is DEFERRED (not recorded), so its completion is seeded here: this case is about workspace steps.
-    await admin.query(`INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version) VALUES ('0.7.0_TypeOrmMigrations', 'completed', 1, '0.7.0') ON CONFLICT DO NOTHING`);
-    if (!(await admin.query(`SELECT 1 FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = '0.7.0_HwsCutover_1786721540100' AND status = 'completed'`)).rows.length) {
-      await admin.query(`INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version) VALUES ('0.7.0_HwsCutover_1786721540100', 'completed', 1, '0.7.0') ON CONFLICT DO NOTHING`);
+    // Release 0.8.0 (lead ruling on #353, test restatement): this CI database was built by the 0.8.0 start, so 0.8.0 is
+    // already complete in its logbook and the check would pass on that alone ("0.8.0 is already complete"). The instance
+    // rows executed by 0.8.0 are hidden for this case and put back exactly afterwards; the rows this case seeds go first.
+    const restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.7.0');
+    const seededHere: string[] = [];
+    try {
+      const [a, b] = [await make('pv-a'), await make('pv-b')];
+      await adopt([a.id, b.id]);
+      let fail = true;
+      const registry = withReal({ '0-7': [probeColumn, cmd('Last07', 1, { run: async ({ workspaceId }) => { if (fail && workspaceId === b.id) throw new Error('b not yet'); } })] });
+      await runner({ workspaceRegistry: registry, workspaceIds: [a.id, b.id] });
+      // 0.7.0's instance steps completed (seeded here: on this 0.8.0-built database its replayed rows are hidden above, and on a
+      // database built with HWS off the cutover step is DEFERRED, not recorded): this case is about workspace steps.
+      for (const r of (await admin.query(`INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version) VALUES ('0.7.0_TypeOrmMigrations', 'completed', 1, '0.7.0') ON CONFLICT DO NOTHING RETURNING id::text AS id`)).rows) seededHere.push(r.id);
+      if (!(await admin.query(`SELECT 1 FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = '0.7.0_HwsCutover_1786721540100' AND status = 'completed'`)).rows.length) {
+        for (const r of (await admin.query(`INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version) VALUES ('0.7.0_HwsCutover_1786721540100', 'completed', 1, '0.7.0') ON CONFLICT DO NOTHING RETURNING id::text AS id`)).rows) seededHere.push(r.id);
+      }
+      const at = (force: boolean) =>
+        new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.6.0', '0.7.0'], upgradeFrom: { '0.8.0': ['0.7.0'] }, force, log: (l) => lines.push(l), workspaceRegistry: registry, workspaceRunner: { workspaceIds: [a.id, b.id] } }).beforeApply(session, {
+          fresh: false,
+          attribution: null,
+          unrestrictedTarget: true,
+        });
+      await expect(at(false)).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
+      expect((await at(true)).kind).toBe('forced');
+      fail = false;
+      await runner({ workspaceRegistry: registry, workspaceIds: [a.id, b.id] });
+      expect(await at(false)).toMatchObject({ kind: 'continue', from: '0.7.0' });
+    } finally {
+      if (seededHere.length) await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND id::text = ANY ($1::text[])', [seededHere]);
+      await restoreNewerRows();
     }
-    const at = (force: boolean) =>
-      new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.6.0', '0.7.0'], upgradeFrom: { '0.8.0': ['0.7.0'] }, force, log: (l) => lines.push(l), workspaceRegistry: registry, workspaceRunner: { workspaceIds: [a.id, b.id] } }).beforeApply(session, {
-        fresh: false,
-        attribution: null,
-        unrestrictedTarget: true,
-      });
-    await expect(at(false)).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
-    expect((await at(true)).kind).toBe('forced');
-    fail = false;
-    await runner({ workspaceRegistry: registry, workspaceIds: [a.id, b.id] });
-    expect(await at(false)).toMatchObject({ kind: 'continue', from: '0.7.0' });
   });
 });

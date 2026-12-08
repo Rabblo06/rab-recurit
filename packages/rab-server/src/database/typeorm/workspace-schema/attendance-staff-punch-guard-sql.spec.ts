@@ -18,6 +18,7 @@ import {
   attendanceStaffPunchGuardTriggerDownSql,
   attendanceStaffPunchGuardTriggerSql,
 } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
+import { attendanceStaffPunchGuardOfflineBody } from '../../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-staff-punch-guard-offline';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { SEMANTIC_GOLDEN_PG16 } from '../../posture-drift/semantic-golden.pg16';
 import { SEMANTIC_GOLDEN_PG17 } from '../../posture-drift/semantic-golden.pg17';
@@ -91,12 +92,13 @@ describe('ATT-GUARD: core.attendance_staff_punch_guard()', () => {
     for (const r of raises) expect(r.startsWith(ATTENDANCE_GUARD_MESSAGE_PREFIX)).toBe(true);
   });
 
-  it('the stored body (prosrc) is the text between the $guard$ markers; its md5 is pinned by the semantic goldens', () => {
+  it('the stored body (prosrc) is the text between the $guard$ markers; the semantic goldens pin the Decision 106 body that replaces it', () => {
     const body = attendanceStaffPunchGuardBody();
     expect(body.startsWith('\nDECLARE\n')).toBe(true);
     expect(body.endsWith('\nEND\n')).toBe(true);
     expect(ATTENDANCE_STAFF_PUNCH_GUARD_BODY_MD5).toBe(createHash('md5').update(body).digest('hex'));
-    const semantic = createHash('md5').update(`${body}|`).digest('hex'); // semantic-posture.ts: md5(prosrc || '|' || sqlbody)
+    // The goldens hold the body the chain ends with: Decision 106's replacement (AttendanceStaffPunchGuardOffline1786723540000).
+    const semantic = createHash('md5').update(`${attendanceStaffPunchGuardOfflineBody()}|`).digest('hex'); // semantic-posture.ts: md5(prosrc || '|' || sqlbody)
     for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
       expect(g.filter((l) => l.startsWith('function|attendance_staff_punch_guard('))).toEqual([
         `function|attendance_staff_punch_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=${semantic}`,

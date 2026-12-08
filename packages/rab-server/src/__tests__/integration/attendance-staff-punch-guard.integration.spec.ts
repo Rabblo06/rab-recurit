@@ -3,8 +3,10 @@ import { Client } from 'pg';
 
 import { AttendanceStaffScopeRls1786722100000 } from '../../database/typeorm/core/migrations/1786722100000-AttendanceStaffScopeRls';
 import { AttendanceStaffPunchGuard1786723220000 } from '../../database/typeorm/core/migrations/1786723220000-AttendanceStaffPunchGuard';
+import { AttendanceStaffPunchGuardOffline1786723540000 } from '../../database/typeorm/core/migrations/1786723540000-AttendanceStaffPunchGuardOffline';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import {
+  ATTENDANCE_STAFF_PUNCH_GUARD_OFFLINE_BODY_MD5,
   CORE_STAFF_PUNCH_GUARD_FUNCTION_SQL,
   CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL,
   coreStaffPunchGuardProblems,
@@ -268,7 +270,9 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     expect(rows[0]).toMatchObject({ who: 'crewflow_owner', owner_member: true, su: false, bypass: false });
     const fns = (await admin.query(CORE_STAFF_PUNCH_GUARD_FUNCTION_SQL)).rows;
     const triggers = (await admin.query(CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL)).rows;
-    expect(coreStaffPunchGuardProblems(fns, triggers)).toEqual([]);
+    // In the 0.8.0 chain the function carries Decision 106's body (AttendanceStaffPunchGuardOffline1786723540000); the rules
+    // this spec exercises are unchanged by it.
+    expect(coreStaffPunchGuardProblems(fns, triggers, ATTENDANCE_STAFF_PUNCH_GUARD_OFFLINE_BODY_MD5)).toEqual([]);
   });
 
   describe('abuse cases: Staff A on their OWN attendance, as their own database session', () => {
@@ -626,6 +630,8 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(await state()).toEqual({ fns: [], triggers: [] });
       await migration.up(runnerOf(admin));
       await migration.up(runnerOf(admin));
+      // up() restores #368's body; the 0.8.0 chain then replaces it with Decision 106's, as its migration does.
+      await new AttendanceStaffPunchGuardOffline1786723540000().up(runnerOf(admin));
       expect(await state()).toEqual(before);
     } finally {
       await admin.query('ROLLBACK');

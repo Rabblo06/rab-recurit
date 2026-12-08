@@ -4,13 +4,24 @@
  * disposable databases of the test cluster, as crewflow_owner. Every case asserts the database afterwards (core.migrations,
  * core.upgrade_migration, the seeded tenant data), never only the exit code.
  *
- *   Release 0.7.0 (C3 switched on; strict upgrade from 0.6.0): the cases start from a "0.6.0-COMPLETE" template
- *   (Cluster.build060Complete: every 0.6.0 migration, the seed, every workspace provisioned as 0.6.0 does, 0.6.0's logbook)
- *   and every start carries a backup marker the cutover's REAL checks accept (Cluster.backupEnv). No seam skips the cutover.
+ *   Release 0.8.0 (strict upgrade from 0.7.0; lead ruling on #353, test restatement): the code version is 0.8.0, and the
+ *   child-process start path cannot be pinned to an older one (CREWFLOW_APP_VERSION must equal package.json). So:
+ *   - PINNED to 0.7.0: LU-2a, the 0.7.0 upgrade itself (0.6.0-complete -> 0.7.0, HwsCutover with and without the backup),
+ *     through the REAL start path IN PROCESS with the code pinned by the testUpgrade seam (Cluster.start070);
+ *   - REWRITTEN against a "0.7.0-COMPLETE" baseline (Cluster.build070Complete: a 0.6.0-complete copy that ONE real 0.7.0
+ *     start upgraded with HWS on and a verified backup: cutover done, one activation row, every workspace at level 27,
+ *     0.7.0's logbook): LU-2b, LU-4, LU-5, LU-6, LU-7, LU-8, LU-9, LU-10, LU-11, LU-12 (the --force cases), LU-13, LU-14;
+ *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database is refused with 65 (behind, serve=false), and LU-16 a database that
+ *     is not 0.7.0-complete (0.7.0's cutover refused, HWS off) is refused with 65;
+ *   - UNCHANGED (no version-specific baseline): LU-1, LU-3, LU-12 (superuser, BYPASSRLS).
+ *   Every start carries a backup marker the cutover's REAL checks accept (Cluster.backupEnv). No seam skips the cutover.
  *   The 0.6.0 adoption rules themselves are pinned by the pure decision specs (ledger-decision.spec, upgrade-version-check.spec).
- *   LU-1   0.7.0 never adopts: an R254 / R256 history (no logbook) on a production target is refused with 65, nothing applied.
- *   LU-2   from a 0.6.0-complete database: without the backup the cutover step fails (70, serves, nothing copied); with it
- *          one start applies 0.7.0, every step recorded once, seeded core facts identical, a restart adds NO row.
+ *   LU-1   the code version never adopts: an R254 / R256 history (no logbook) on a production target is refused with 65.
+ *   LU-2a  (pinned 0.7.0) from a 0.6.0-complete database: without the backup the cutover step fails (70, serves, nothing
+ *          copied); with it one start applies 0.7.0, every step recorded once, every workspace verified at level 27 (lead
+ *          decision (e) on a real 0.7.0 schema), seeded core facts identical, a restart adds NO row.
+ *   LU-2b  from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0, its one instance step recorded once, every
+ *          workspace at the code level, seeded core facts identical, a restart adds NO row.
  *   LU-3   an older history (R254 minus its last four) and a holed one -> 65, nothing applied, no logbook row.
  *   LU-4   a failed upgrade COMMAND -> `failed` attempt 1, the next start attempt 2, fixed -> completed 3; never `started`.
  *   LU-5   a crash inside the migrations step (SIGKILL on the ledger migration's start event) -> no row; the next start
@@ -24,6 +35,9 @@
  *          loosened known object (NO FORCE) -> refused at the API boot gate (`force-rls`).
  *   LU-12  security refusals stay fatal, also under --force: the superuser login, BYPASSRLS, RLS disabled (post-check 68),
  *          NO FORCE (the API boot gate; the migrate child checks ENABLE only).
+ *   LU-15  a 0.6.0-complete database under 0.8.0: 65 (behind, serve=false), nothing applied, nothing recorded.
+ *   LU-16  a database whose 0.7.0 did not complete (its cutover refused with HWS off: 70, workspaces pending): 0.8.0
+ *          refuses with 65.
  *          (PG < 16: the container suite, L10, with a real PostgreSQL 15 image.)
  *
  * Gated on b1() (B1's modules on the branch) and an owner-login disposable cluster (crewflow.disposable_cluster=on).
@@ -34,8 +48,9 @@ import { Client } from 'pg';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { apiBootGateRefusal, b1, EXIT, LedgerRow, loginOf, migrationsStep, Query, urls, withDatabase } from './ledger-contract';
-import { attemptProblems, Cluster, factDifferences, R254_LAST, R256_LAST, V060_LAST } from './ledger-fixtures';
+import { attemptProblems, Cluster, factDifferences, R254_LAST, R256_LAST, V070 } from './ledger-fixtures';
 
 jest.setTimeout(1_800_000);
 
@@ -63,14 +78,14 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   const cl = new Cluster(env.appUrl, env.adminUrl, randomBytes(4).toString('hex'));
   const TPL254 = cl.dbName('tpl254');
   const TPL256 = cl.dbName('tpl256');
-  /** 0.6.0-complete (every 0.6.0 migration), and the same one migration short (one pending for the 0.7.0 migrations step). */
+  /** 0.6.0-complete (every 0.6.0 migration, 0.6.0's logbook), and 0.7.0-complete (that, upgraded by ONE real 0.7.0 start). */
   const TPL060 = cl.dbName('tpl060');
-  const TPL060P = cl.dbName('tpl060p');
+  const TPL070 = cl.dbName('tpl070');
   const V = B1.currentVersion;
   const commands = B1.upgradeCommands();
   /**
-   * The command cases use B1's test probes (interface §4): two no-op commands appended to the code version (after 0.7.0's
-   * real HwsCutover); the LAST one is the one made to fail.
+   * The command cases use B1's test probes (interface §4): two no-op commands appended to the code version (0.8.0 has no
+   * instance command of its own); the LAST one is the one made to fail.
    */
   const PROBES = ['B2ProbeAlpha', 'B2ProbeOmega'] as const;
   const probeEnv = B1.seams.probeEnv(PROBES);
@@ -104,9 +119,12 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     await cl.seed(TPL256);
     // R254 / R256 carry no logbook: adoption reads that as "no record" (Twenty skips the check when nothing is recorded).
     expect([await cl.ledgerExists(TPL254), await cl.ledgerExists(TPL256)]).toEqual([false, false]);
+    expect(V).toBe('0.8.0');
     await cl.build060Complete(TPL060);
-    await cl.build060Complete(TPL060P, V060_LAST - 1);
-    expect((await cl.migrationNames(TPL060P)).length).toBe((await cl.migrationNames(TPL060)).length - 1);
+    await cl.build070Complete(TPL070, TPL060);
+    // The 0.8.0 start of a 0.7.0-complete copy has migrations to apply (0.8.0's own), for the migrations-step cases.
+    const names070 = await cl.migrationNames(TPL070);
+    expect(codeMigrationNames().filter((n) => !names070.includes(n)).length).toBeGreaterThan(0);
   });
 
   afterAll(async () => {
@@ -117,22 +135,22 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   /** Per database: the backup marker env (made once, the first time a start needs it). */
   const backups = new Map<string, Record<string, string>>();
   const backupOf = async (db: string) => {
-    // Release 0.7.0 runs with HWS on (production compose): explicit, so an in-process run (upgrade --force) in an HWS-off CI job
-    // does not defer the cutover.
+    // Releases 0.7.0 / 0.8.0 run with HWS on (production compose): explicit, so an in-process run (upgrade --force, the pinned
+    // 0.7.0 start) in an HWS-off CI job does not defer the cutover.
     if (!backups.has(db)) backups.set(db, { ...(await cl.backupEnv(db)), HWS_RUNTIME_ENABLED: 'true' });
     return backups.get(db)!;
   };
-  /** The start path with this database's verified backup marker (the 0.7.0 cutover refuses to copy without one). */
+  /** The start path with this database's verified backup marker (the HwsCutover refuses to copy without one). */
   const start = async (db: string, opts: Parameters<typeof B1.start>[1] = {}) => B1.start(db, { ...opts, env: { ...(await backupOf(db)), ...(opts?.env ?? {}) } });
-  /** A per-case copy of a 0.6.0-complete template. */
-  async function from060(kind: string, template: string = TPL060): Promise<string> {
+  /** A per-case copy of a template (default: 0.7.0-complete, what 0.8.0 upgrades from). */
+  async function from070(kind: string, template: string = TPL070): Promise<string> {
     const db = cl.dbName(kind);
     await cl.createDatabase(db, template);
     return db;
   }
-  /** A 0.6.0-complete database upgraded to the code version by one start (exit 0). */
+  /** A 0.7.0-complete database upgraded to the code version by one start (exit 0). */
   async function upgradedFrom(template: string, kind: string): Promise<string> {
-    const db = await from060(kind, template);
+    const db = await from070(kind, template);
     const out = await start(db);
     expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
     return db;
@@ -143,7 +161,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     ['R254', () => TPL254],
     ['R256', () => TPL256],
   ] as const) {
-    it(`LU-1 0.7.0 never adopts: an ${release} history (no logbook) on a production target is refused with 65, nothing applied`, async () => {
+    it(`LU-1 the code version never adopts: an ${release} history (no logbook) on a production target is refused with 65, nothing applied`, async () => {
       const db = cl.dbName(`noadopt${release.toLowerCase()}`);
       await cl.createDatabase(db, template());
       const before = { names: await cl.migrationNames(db), facts: await cl.facts(db) };
@@ -155,26 +173,34 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     });
   }
 
-  it('LU-2 from a 0.6.0-complete database: no backup -> the cutover step fails (70, serves); with it one start applies 0.7.0, every step once, core facts identical, a restart adds nothing', async () => {
-    const db = await from060('from060');
+  it('LU-2a (pinned to 0.7.0) from a 0.6.0-complete database: no backup -> the cutover step fails (70, serves); with it one 0.7.0 start applies 0.7.0, every step once, every workspace verified at level 27, core facts identical, a restart adds nothing', async () => {
+    const db = await from070('from060', TPL060);
     const before = { facts: await cl.facts(db), ids: ids(await cl.ledger(db)) };
-    const cutoverStep = B1.stepsOf(V).find((n) => /_HwsCutover_/.test(n))!;
+    const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
     expect(cutoverStep).toBeTruthy();
+    const workspaces = (await cl.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
+    expect(workspaces.length).toBeGreaterThan(0);
     // Without the backup marker: the cutover refuses to copy (owner rule), the step fails, the API serves (70).
-    const refused = await B1.start(db);
-    expect([refused.exitCode, refused.serve, refused.upgradeStatus]).toEqual([EXIT.commandFailedServing, true, 'failed']);
+    const refused = await cl.start070(db, { HWS_RUNTIME_ENABLED: 'true' });
+    expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
     expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
     expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
     // With the verified backup: the release completes in one start.
-    const first = await start(db);
-    expect([first.exitCode, first.serve, first.upgradeStatus]).toEqual([EXIT.ok, true, 'ok']);
-    expect(first.upgrade).toMatchObject({ codeVersion: V, adoptedFrom: null, forced: false });
+    const first = await cl.start070(db, await backupOf(db));
+    expect([first.outcome, first.serve]).toEqual(['ok', true]);
+    expect(first.upgrade).toMatchObject({ codeVersion: V070, adoptedFrom: null, forced: false });
     const rows = await cl.ledger(db);
     expect(instanceInitial(rows)).toEqual([]);
-    expect(of(rows, migrationsStep(V))).toEqual([['completed', 1]]);
+    expect(of(rows, migrationsStep(V070))).toEqual([['completed', 1]]);
     expect(of(rows, cutoverStep)).toEqual([['failed', 1], ['completed', 2]]);
     expect(attemptProblems(rows)).toEqual([]);
-    expect(await complete(db)).toBe(true);
+    expect(await complete(db, V070)).toBe(true);
+    // Lead decision (e), on a real 0.7.0 schema: the level-22 workspaces 0.6.0 provisioned are verified (no column gap
+    // below 0.7.0's core columns) and the workspace pass brings each to 0.7.0's level 27.
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
+    expect(
+      await cl.admin(db, `SELECT r.module_version, r.status, s.state FROM core.workspace_schema_registry r LEFT JOIN core.hws_cutover_state s USING (workspace_id) WHERE r.workspace_id = ANY ($1::uuid[]) ORDER BY r.workspace_id`, [workspaces]),
+    ).toEqual(workspaces.map(() => ({ module_version: 27, status: 'READY', state: 'verified' })));
     // The core copies are never written by the cutover: every seeded fact is identical, except the ONE insert-only audit
     // record per verified workspace the cutover writes by design (C3: workspace.hws_cutover_verified; one per seeded org).
     const diff = factDifferences(before.facts, await cl.facts(db));
@@ -183,9 +209,88 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       diff.filter((d) => d.startsWith('rows|audit_log|')).map((d) => `${d.split(':')[0]} +1`),
     );
     expect(before.ids.every((id) => ids(rows).includes(id))).toBe(true);
+    const again = await cl.start070(db, await backupOf(db));
+    expect([again.outcome, again.serve]).toEqual(['ok', true]);
+    expect(ids(await cl.ledger(db))).toEqual(ids(rows));
+  });
+
+  it('LU-2b from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0, its instance step once, every workspace at the code level, core facts identical, a restart adds nothing', async () => {
+    const db = await from070('from070');
+    const before = { facts: await cl.facts(db), ids: ids(await cl.ledger(db)), names: await cl.migrationNames(db) };
+    expect(await complete(db, V070)).toBe(true);
+    expect(await complete(db)).toBe(false);
+    const first = await start(db);
+    expect([first.exitCode, first.serve, first.upgradeStatus]).toEqual([EXIT.ok, true, 'ok']);
+    expect(first.upgrade).toMatchObject({ codeVersion: V, adoptedFrom: null, forced: false });
+    const pending = codeMigrationNames().filter((n) => !before.names.includes(n));
+    expect(pending.length).toBeGreaterThan(0);
+    expect(await cl.migrationNames(db)).toEqual([...before.names, ...pending]);
+    const rows = await cl.ledger(db);
+    expect(instanceInitial(rows)).toEqual([]);
+    // 0.8.0 has no instance command: its migrations step is its only instance step; 0.7.0's rows are untouched.
+    expect(B1.stepsOf(V)).toEqual([migrationsStep(V)]);
+    expect(of(rows, migrationsStep(V))).toEqual([['completed', 1]]);
+    expect(rows.filter((r) => r.workspace_id === null && !before.ids.includes(r.id)).map((r) => r.name)).toEqual([migrationsStep(V)]);
+    expect(attemptProblems(rows)).toEqual([]);
+    expect(await complete(db)).toBe(true);
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
+    const levels = await cl.admin<{ module_version: number; status: string }>(db, 'SELECT module_version, status FROM core.workspace_schema_registry ORDER BY workspace_id');
+    expect(levels.length).toBeGreaterThan(0);
+    expect(levels.filter((l) => l.status !== 'READY' || l.module_version !== codeWorkspaceStructureLevel())).toEqual([]);
+    // Lead ruling on the 4095edb9f reds (item 3): the ONE allowed difference is the metadata 0.8.0_SyncStandardObjects writes
+    // (item C), exactly the current definitions per seeded organisation: 27 objects, 393 fields, 122 options. The fixture's
+    // workspaces have none before: build060Complete provisions them directly and records 0.6.0's last step as their initial
+    // cursor, so 0.6.0's SyncStandardObjects (and createFor's sync) never ran for them. Every other fact: no difference.
+    const META = /^rows\|(object_metadata|field_metadata|field_metadata_option)\|(dot-seed-[a-z0-9-]+): 0:- -> (\d+):[0-9a-f]{32}$/;
+    const diffs = factDifferences(before.facts, await cl.facts(db));
+    expect(diffs.filter((d) => !META.test(d))).toEqual([]);
+    const seededOrgs = [...before.facts.keys()].filter((k) => k.startsWith('rows|object_metadata|')).map((k) => k.split('|')[2]!).sort();
+    expect(seededOrgs.length).toBeGreaterThan(0);
+    const expectedCounts: Record<string, number> = { object_metadata: 27, field_metadata: 393, field_metadata_option: 122 };
+    expect(diffs.filter((d) => META.test(d)).map((d) => d.replace(META, '$1|$2|$3')).sort()).toEqual(
+      seededOrgs.flatMap((o) => Object.entries(expectedCounts).map(([t, n]) => `${t}|${o}|${n}`)).sort(),
+    );
+    // ... and 0.8.0_SyncStandardObjects is what wrote them: one completed attempt per workspace.
+    const syncStep = rows.filter((r) => r.workspace_id !== null && /^0\.8\.0_SyncStandardObjects_\d{13}$/.test(r.name));
+    expect(syncStep.map((r) => `${r.status}:${r.attempt}`)).toEqual(levels.map(() => 'completed:1'));
+    expect(before.ids.every((id) => ids(rows).includes(id))).toBe(true);
     const again = await start(db);
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(ids(await cl.ledger(db))).toEqual(ids(rows));
+  });
+
+  // ---------------------------------------------------------------------------------------------------- LU-15 / LU-16
+  it('LU-15 a 0.6.0-complete database under 0.8.0 is refused with 65 (behind, serve=false): nothing applied, nothing recorded', async () => {
+    const db = await from070('behind060', TPL060);
+    const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)), facts: await cl.facts(db) };
+    const out = await start(db);
+    expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
+    expect(await cl.migrationNames(db)).toEqual(before.names);
+    expect(ids(await cl.ledger(db))).toEqual(before.ledger);
+    expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+  });
+
+  it('LU-16 a database whose 0.7.0 did not complete (its HwsCutover refused with HWS off) is refused by 0.8.0 with 65, nothing applied', async () => {
+    const db = await from070('not070', TPL060);
+    const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
+    expect(cutoverStep).toBeTruthy();
+    expect((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.manager_workspace'))[0].n).toBeGreaterThan(0);
+    // The real 0.7.0 start with HWS off on this POPULATED database: the cutover refuses (HWS_RUNTIME_OFF, hws-cutover.ts step
+    // 0, since 0.7.0: it defers only when no workspace is pending), the step is recorded failed, the API serves (70), nothing
+    // is written (no sentinel); so 0.7.0 is not complete.
+    const refused = await cl.start070(db, { ...(await backupOf(db)), HWS_RUNTIME_ENABLED: 'false' });
+    expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
+    expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep });
+    expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    expect(await complete(db, V070)).toBe(false);
+    const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)) };
+    const out = await start(db);
+    expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
+    expect(await cl.migrationNames(db)).toEqual(before.names);
+    expect(ids(await cl.ledger(db))).toEqual(before.ledger);
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
   });
 
   // ------------------------------------------------------------------------------------------------------------ LU-3
@@ -217,7 +322,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ------------------------------------------------------------------------------------------------------ LU-10 (66)
   it('LU-10 a failing MIGRATION is refused with 66 (never serves) and retried on the next start', async () => {
-    const db = await from060('migfail', TPL060P);
+    const db = await from070('migfail');
     const before = await cl.migrationNames(db);
     const pending = codeMigrationNames().find((n) => !before.includes(n))!;
     const first = await start(db, { env: B1.seams.failMigrationEnv(pending) });
@@ -225,7 +330,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     // Everything before the failing migration applied and stays; the failing one and everything after it did not.
     expect(await cl.migrationNames(db)).toEqual(appliedBefore(before, pending));
     expect(await cl.migrationNames(db)).not.toContain(pending);
-    // The failed migrations step is recorded failed (the logbook exists on a 0.6.0-complete database), never completed.
+    // The failed migrations step is recorded failed (the logbook exists on a 0.7.0-complete database), never completed.
     expect(of(await cl.ledger(db), migrationsStep(V))).toEqual([['failed', 1]]);
     const retry = await start(db);
     expect([retry.exitCode, retry.serve]).toEqual([EXIT.ok, true]);
@@ -235,7 +340,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   // ------------------------------------------------------------------------------------------------ LU-4 / LU-10 (70)
   it('LU-4/LU-10 a failing upgrade COMMAND: 70 and serves with status failed; attempt 1, then 2; fixed -> completed 3', async () => {
     const command = lastCommand();
-    const db = await from060('cmdfail');
+    const db = await from070('cmdfail');
     const first = await start(db, { env: failEnv });
     expect([first.exitCode, first.serve, first.upgradeStatus]).toEqual([EXIT.commandFailedServing, true, 'failed']);
     expect(of(await cl.ledger(db), command)).toEqual([['failed', 1]]);
@@ -257,10 +362,10 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ----------------------------------------------------------------------------------------------------------- LU-13
   it('LU-13 (CI POST-1) a version an unforced start already moved on to is retried after a post-check failure, never refused 65', async () => {
-    const db = await upgradedFrom(TPL060, 'postfail');
-    // The logbook a FRESH install of the code version leaves: its own steps only, no previous-version row (superuser
-    // fixture: the 0.6.0 instance row removed). Nothing previous is complete, so the gate could only pass on this version.
-    await cl.admin(db, `DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND executed_by_version = '0.6.0'`);
+    const db = await upgradedFrom(TPL070, 'postfail');
+    // The code version's own steps only, no previous-version row (superuser fixture: the 0.6.0 and 0.7.0 instance rows
+    // removed). Nothing previous is complete, so the gate could only pass on this version.
+    await cl.admin(db, `DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND executed_by_version IN ('0.6.0', '0.7.0')`);
     expect(of(await cl.ledger(db), migrationsStep(V))).toEqual([['completed', 1]]);
     await cl.admin(db, 'ALTER TABLE core.audit_log DISABLE ROW LEVEL SECURITY');
     let refused: Awaited<ReturnType<typeof B1.start>>;
@@ -281,7 +386,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ------------------------------------------------------------------------------------------------------------ LU-5
   it('LU-5 a crash inside the migrations step leaves no row; the next start re-runs it as attempt 1', async () => {
-    const db = await from060('crash', TPL060P);
+    const db = await from070('crash');
     const before = await cl.migrationNames(db);
     const ledgerBefore = ids(await cl.ledger(db));
     const pending = codeMigrationNames().find((n) => !before.includes(n))!;
@@ -300,7 +405,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ------------------------------------------------------------------------------------------------------------ LU-6
   it('LU-6 two starts at once never duplicate an attempt (the count is taken under the migration lock)', async () => {
-    const db = await from060('race');
+    const db = await from070('race');
     const env = await backupOf(db);
     const [a, b] = await Promise.all([B1.start(db, { env }), B1.start(db, { env })]);
     expect([a.serve, b.serve]).toEqual([true, true]);
@@ -312,7 +417,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   it('LU-6 two FAILING starts at once: attempts 1 and 2, never two attempt-1 rows', async () => {
     const command = lastCommand();
-    const db = await from060('racefail');
+    const db = await from070('racefail');
     const env = { ...(await backupOf(db)), ...failEnv };
     await Promise.all([B1.start(db, { env }), B1.start(db, { env })]);
     expect(of(await cl.ledger(db), command).map((x) => x[1]).sort()).toEqual([1, 2]);
@@ -321,8 +426,10 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ------------------------------------------------------------------------------------------------------------ LU-7
   it('LU-7 every upgrade command run twice is idempotent; a whole upgrade run twice records nothing new', async () => {
-    const db = await upgradedFrom(TPL060, 'idem');
-    // The real commands of this release, each run alone twice (0.7.0: HwsCutover, already completed by the start above).
+    const db = await upgradedFrom(TPL070, 'idem');
+    // The real instance commands of this release, each run alone twice. 0.8.0 has none (its bundle is workspace commands);
+    // 0.7.0's HwsCutover run twice is pinned in hws-c3-cutover.integration.spec.ts ('idempotent: a second run ...').
+    expect(commands.map((c) => c.name)).toEqual([]);
     for (const cmd of commands) {
       await B1.runCommand(db, cmd.name);
       const once = await cl.facts(db);
@@ -348,7 +455,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
      * accepted previous version complete.
      */
     async function skippedRelease(kind: string): Promise<string> {
-      const db = await upgradedFrom(TPL060, kind);
+      const db = await upgradedFrom(TPL070, kind);
       await cl.admin(db, 'DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL');
       await cl.admin(db, "INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ('0.3.0_TypeOrmMigrations', 'completed', 1, '0.3.0', false, NULL, false)");
       return db;
@@ -445,7 +552,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   // ----------------------------------------------------------------------------------------------------------- LU-11
   it('LU-11 rollback: a newer version completed in the ledger serves with a WARNING; a loosened known security object blocks', async () => {
-    const db = await upgradedFrom(TPL060, 'rollback');
+    const db = await upgradedFrom(TPL070, 'rollback');
     await cl.admin(db, "INSERT INTO core.migrations (timestamp, name) VALUES (1799999999999, 'FutureRelease1799999999999')");
     await cl.admin(db, "INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ('9.9.0_TypeOrmMigrations', 'completed', 1, '9.9.0', false, NULL, false)");
     const before = ids(await cl.ledger(db));

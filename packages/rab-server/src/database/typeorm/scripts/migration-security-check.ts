@@ -45,6 +45,7 @@
  */
 import { CORE_SHIFT_TEAM_REVIEWED_DRIFT } from '../workspace-schema/structure-level-24';
 import { CORE_ATTENDANCE_REVIEWED_DRIFT } from '../workspace-schema/attendance-staff-scope-sql';
+import { CORE_BREAKS_RECEIPTS_REVIEWED_DRIFT } from '../workspace-schema/attendance-breaks-receipts-sql';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readdirSync, writeFileSync } from 'node:fs';
@@ -368,6 +369,11 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   // payroll_record_holiday_pay_select), still ANDed with the tenant predicate, so the payroll run summary report reads the
   // run's adjustments. SELECT only; same name, command, PERMISSIVE, TO PUBLIC, no WITH CHECK; no grant or other policy.
   '1786723420000-PayrollAdjustmentWorkerRead': PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT,
+  // #353 (0.8.0, DRAFT for owner review; THREAT-MODEL "attendance breaks, sync receipts and device keys"): the six core RLS
+  // policies of core.attendance_break (insert / select / update), core.attendance_sync_receipt (insert / select) and
+  // core.attendance_device_key (own), added only. Owner (crewflow), FORCE RLS, grants and the guard triggers are pinned by
+  // the golden posture and the migration's own end-state check.
+  '1786723520000-AttendanceBreaksReceipts': CORE_BREAKS_RECEIPTS_REVIEWED_DRIFT,
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

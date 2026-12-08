@@ -4,8 +4,9 @@ import { Client } from 'pg';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
 import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS } from '../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions';
+import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6 } from '../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions-0-6';
 import { EXPECTED_WORKSPACE_FINGERPRINTS, selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
-import { WORKSPACE_TABLES } from '../../database/typeorm/workspace-schema/workspace-tables';
+import { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES } from '../../database/typeorm/workspace-schema/workspace-tables';
 import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
@@ -14,7 +15,7 @@ import { declaredFingerprint } from '../../engine/core-modules/upgrade/workspace
 import { PAYROLL_ATTENDANCE_SYSTEM_TABLES, StandardObjectSyncError } from '../../engine/metadata/standard-objects/standard-object-plan';
 import { syncStandardObjects } from '../../engine/metadata/standard-objects/standard-object-sync';
 import { metadataCatalogDifferences } from './helpers/standard-metadata-equivalence';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Metadata engine M1 / E2 (OWNER-METADATA-ENGINE.md §1 E2, §0.3; M1 exit "metadata for every workspace matches the 21
@@ -66,7 +67,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       log: (l) => lines.push(l),
       expectedFingerprint: (level, major) => (level > 20 ? declaredFingerprint(level, major) : EXPECTED_WORKSPACE_FINGERPRINTS[level]),
       ...o,
-      workspaceRegistry: o.workspaceRegistry ? { ...WORKSPACE_UPGRADE_COMMANDS, ...o.workspaceRegistry } : undefined,
+      workspaceRegistry: o.workspaceRegistry ? { ...workspaceRegistryBefore('0.8.0'), ...o.workspaceRegistry } : undefined,
     }).run(session);
   // The 0.6.0 adoption run with 0.6.0's own workspace commands: release 0.7.0's (C3 Q3's level 23 in the Q3 branch) were not
   // part of 0.6.0, so they are emptied here (a 0.6.0 run that knew them would refuse its workspaces as STRUCTURE_BEHIND).
@@ -141,17 +142,20 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
     }
   });
 
-  it('the metadata of EVERY workspace matches its 21 tables exactly (pg_catalog comparison)', async () => {
-    for (const ws of [a, b]) expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TABLES)).toEqual([]);
+  it('0.6.0 adoption sync on frozen-template workspaces (NOT createFor, which is 27 / 393): the metadata of EVERY workspace matches its 21 tables exactly (pg_catalog comparison), 25 objects / 344 fields', async () => {
+    for (const ws of [a, b]) expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TEMPLATE_TABLES)).toEqual([]);
     const counts = (await admin.query(
       `SELECT workspace_id::text AS ws, (SELECT count(*) FROM core.object_metadata o WHERE o.workspace_id = w.workspace_id)::int AS objects,
               (SELECT count(*) FROM core.field_metadata f WHERE f.workspace_id = w.workspace_id)::int AS fields
          FROM (SELECT unnest($1::uuid[]) AS workspace_id) w ORDER BY 1`,
       [[a.id, b.id]],
     )).rows as Array<{ objects: number; fields: number }>;
+    // 0.6.0's SyncStandardObjects syncs its FROZEN definitions (item C, 7c39cc0dd): the 21 template tables + 4 core references
+    // = 25 objects, 344 fields. The current definitions (27 / 393, with level 28) are 0.8.0's sync and a new workspace's
+    // (standard-objects-new-workspace.integration.spec.ts).
     for (const c of counts) expect({ objects: c.objects, fields: c.fields }).toEqual({ objects: 25, fields: 344 });
     // eslint-disable-next-line no-console
-    console.log(`[m1-sync-equivalence] ${created.length} workspaces x ${WORKSPACE_TABLES.length} tables: 0 differences; 25 objects, 344 fields each`);
+    console.log(`[m1-sync-equivalence] ${created.length} workspaces x ${WORKSPACE_TEMPLATE_TABLES.length} tables: 0 differences; 25 objects, 344 fields each`);
   });
 
   it('the §0.3 locks hold in the stored rows: seven system objects, no custom fields, every built-in field locked, read-only where required', async () => {
@@ -174,7 +178,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
 
   it('a re-run changes nothing: a direct sync plans nothing; a runner retry after a lost logbook row completes with the same rows', async () => {
     const before = await snapshot(a);
-    const report = await asCrewflow(a, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: a.id, organisationId: a.org, schemaName: a.schema }));
+    const report = await asCrewflow(a, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, { workspaceId: a.id, organisationId: a.org, schemaName: a.schema }));
     expect(report).toEqual({ objectsInserted: 0, objectsUpdated: 0, fieldsInserted: 0, fieldsUpdated: 0, optionsInserted: 0, optionsUpdated: 0 });
     expect(await snapshot(a)).toEqual(before);
 
@@ -193,7 +197,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       await admin.query(`ALTER TABLE ${b.schema}.venue ADD COLUMN surprise_col text`);
       await admin.query('SET LOCAL ROLE crewflow');
       await admin.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [b.org, b.id]);
-      const err = await syncStandardObjects(async (sql, p) => (await admin.query(sql, p as unknown[])).rows, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, {
+      const err = await syncStandardObjects(async (sql, p) => (await admin.query(sql, p as unknown[])).rows, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, {
         workspaceId: b.id,
         organisationId: b.org,
         schemaName: b.schema,
@@ -212,10 +216,50 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
     try {
       await admin.query('SET LOCAL ROLE crewflow');
       await admin.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [b.org, b.id]);
-      const err = await syncStandardObjects(async (sql, p) => (await admin.query(sql, p as unknown[])).rows, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: a.id, organisationId: a.org }).catch((e: unknown) => e);
+      const err = await syncStandardObjects(async (sql, p) => (await admin.query(sql, p as unknown[])).rows, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, { workspaceId: a.id, organisationId: a.org }).catch((e: unknown) => e);
       expect((err as StandardObjectSyncError).code).toBe('NO_TENANT');
     } finally {
       await admin.query('ROLLBACK');
+    }
+  });
+
+  // Lead ruling on #353 item C, option (a), condition 3: a workspace 0.6.0 left at structure level 22 (synced, or stopped
+  // before its SyncStandardObjects step) is upgraded by this code: the 0.6.0 step passes on the FROZEN 21-table definitions,
+  // level 28 is applied, and the 0.8.0 SyncStandardObjects brings the metadata to the current 23 tables. Test registry: the
+  // 0.8.0 commands run under the 0.7.0 bucket (as in ws-attendance-breaks-receipts), so one 0.7.0 runner pass reaches 28.
+  it('a 0.6.0 / level-22 workspace upgraded by this code passes the 0.6.0 step, reaches level 28, and its catalog is in sync', async () => {
+    const synced = await make('l22s');
+    const unsynced = await make('l22u');
+    expect((await adopt([synced.id])).failures).toEqual([]);
+    const withoutSync = (WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? []).filter((c) => c.name !== 'SyncStandardObjects');
+    expect(withoutSync).toHaveLength((WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? []).length - 1);
+    expect((await runner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], adopt: true, workspaceIds: [unsynced.id], workspaceRegistry: { '0-6': withoutSync, '0-7': [] } })).failures).toEqual([]);
+    expect((await logbook(unsynced)).map((r) => r.name)).not.toContain(SYNC_STEP);
+    for (const ws of [synced, unsynced]) {
+      const reg = (await admin.query(`SELECT module_version FROM core.workspace_schema_registry WHERE workspace_id = $1`, [ws.id])).rows[0];
+      expect(Number(reg.module_version)).toBe(22);
+    }
+
+    const later = [...(WORKSPACE_UPGRADE_COMMANDS['0-7'] ?? []), ...(WORKSPACE_UPGRADE_COMMANDS['0-8'] ?? [])];
+    const sync08 = (WORKSPACE_UPGRADE_COMMANDS['0-8'] ?? []).find((c) => c.name === 'SyncStandardObjects');
+    expect(sync08).toBeDefined();
+    const sync08Step = `0.7.0_${sync08!.name}_${sync08!.timestamp}`;
+    const out = await runner({ workspaceIds: [synced.id, unsynced.id], workspaceRegistry: { '0-7': later } });
+    expect(out.failures).toEqual([]);
+    for (const ws of [synced, unsynced]) {
+      const rows = await logbook(ws);
+      expect(rows.filter((r) => r.name === SYNC_STEP)).toEqual([{ name: SYNC_STEP, status: 'completed', attempt: 1 }]);
+      expect(rows.filter((r) => r.name === sync08Step)).toEqual([{ name: sync08Step, status: 'completed', attempt: 1 }]);
+      expect(rows.findIndex((r) => r.name === SYNC_STEP)).toBeLessThan(rows.findIndex((r) => r.name === sync08Step));
+      const reg = (await admin.query(`SELECT module_version, status FROM core.workspace_schema_registry WHERE workspace_id = $1`, [ws.id])).rows[0];
+      expect({ level: Number(reg.module_version), status: reg.status }).toEqual({ level: 28, status: 'READY' });
+      expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TABLES)).toEqual([]);
+      const again = await asCrewflow(ws, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: ws.id, organisationId: ws.org, schemaName: ws.schema }));
+      expect(again).toEqual({ objectsInserted: 0, objectsUpdated: 0, fieldsInserted: 0, fieldsUpdated: 0, optionsInserted: 0, optionsUpdated: 0 });
+      // The frozen 0.6.0 definitions now refuse this workspace (it has tables they do not describe): 0.6.0's step can never run
+      // on a level-28 workspace and silently describe less than it has.
+      const frozen = await asCrewflow(ws, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, { workspaceId: ws.id, organisationId: ws.org, schemaName: ws.schema }), false).catch((e: unknown) => e);
+      expect((frozen as StandardObjectSyncError).code).toBe('CATALOG_MISMATCH');
     }
   });
 
@@ -294,7 +338,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       });
       expect(await run(c, b)).toEqual([]);
       expect(await labelOf(b, 'venue')).toBe('Sites');
-      const report = await asCrewflow(b, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: b.id, organisationId: b.org, schemaName: b.schema }));
+      const report = await asCrewflow(b, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, { workspaceId: b.id, organisationId: b.org, schemaName: b.schema }));
       expect(report).toMatchObject({ objectsUpdated: 1, objectsInserted: 0, fieldsInserted: 0, fieldsUpdated: 0 });
       expect(await labelOf(b, 'venue')).toBe('Venues');
     });
