@@ -309,7 +309,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     await expect(insert(a.userId, { created_by: c.userId })).rejects.toMatchObject({ code: '42501' }); // names another author
     await expect(insert(a.userId, { status: 'approved' })).rejects.toMatchObject({ code: '42501' }); // born approved
     // Staff cannot write: refused by RLS (42501), or by the insert guard first (23514) if their own profile is not visible to it.
-    expect(['42501', '23514']).toContain((await insert(staff[0]!.userId).catch((e: { code: string }) => e)).code);
+    expect(['42501', '23514']).toContain(((await insert(staff[0]!.userId).catch((e: unknown) => e)) as { code?: string }).code);
     await expect(insert(a.userId, { staff_user_id: a.userId })).rejects.toMatchObject({ code: '23514' }); // own pay
     await expect(insert(a.userId, { kind: 'deduction' })).rejects.toMatchObject({ code: '23514' });
     await expect(insert(a.userId, { amount_pence: -100 })).rejects.toMatchObject({ code: '23514' }); // only a correction may be negative
@@ -398,7 +398,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
       `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
       [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
     try {
-      await expect(adminInsert(staff[0]!.profileId, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
+      await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
     } finally {
       await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
     }
@@ -420,7 +420,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     // (c) While the cutover is 'started' every insert is refused (42501, "being upgraded"), a plain bonus included.
     await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')`, [a.workspaceId, orgId]);
     try {
-      await expect(adminInsert(staff[0]!.profileId, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('this workspace is being upgraded') });
+      await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('this workspace is being upgraded') });
     } finally {
       await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
     }
@@ -435,9 +435,9 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     for (const id of [ids.bonus, ids.expense, ids.minus]) expect((await row(id)).run_id).toBe(runId);
     expect((await row(ids.rejected)).run_id).toBeNull();
     const byStaff = (sp: string) => prepared.body.staff.find((s: { staffProfileId: string }) => s.staffProfileId === sp);
-    expect(byStaff(staff[0]!.profileId)).toMatchObject({ records: 0, grossPence: 0, bonusesPence: 2500, adjustmentsPence: 2500, totalPence: 2500 });
-    expect(byStaff(staff[2]!.profileId)).toMatchObject({ records: 0, expensesPence: 1234, totalPence: 1234 }); // adjustment-only staff still get a row
-    expect(byStaff(staff[1]!.profileId)).toMatchObject({ records: 1, grossPence: s1Record.amountPence, correctionsPence: -150, totalPence: s1Record.amountPence - 150 });
+    expect(byStaff(staff[0]!.profileId!)).toMatchObject({ records: 0, grossPence: 0, bonusesPence: 2500, adjustmentsPence: 2500, totalPence: 2500 });
+    expect(byStaff(staff[2]!.profileId!)).toMatchObject({ records: 0, expensesPence: 1234, totalPence: 1234 }); // adjustment-only staff still get a row
+    expect(byStaff(staff[1]!.profileId!)).toMatchObject({ records: 1, grossPence: s1Record.amountPence, correctionsPence: -150, totalPence: s1Record.amountPence - 150 });
     expect(prepared.body.totals).toMatchObject({ adjustmentsPence: 2500 + 1234 - 150, totalPence: prepared.body.totals.grossPence + 2500 + 1234 - 150 });
     const included = await adminDataSource.query(`SELECT metadata FROM core.audit_log WHERE action = 'payroll_run.adjustments_included' AND entity_id = $1`, [runId]);
     expect(included[0].metadata).toMatchObject({ adjustments: 3, carriedForward: 0 });
