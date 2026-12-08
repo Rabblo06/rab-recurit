@@ -345,4 +345,40 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     expect(JSON.stringify(await owner.query(`SELECT metadata FROM core.audit_log WHERE actor_user_id = $1 AND action LIKE 'platform_config.smtp%'`, [admin.userId]))).not.toContain('saved-relay-password');
     await owner.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org.id]);
   });
+
+  it('Decision 105 N-b: PATCH of the SMTP config answers hasPassword true and never returns the password or any form of its ciphertext', async () => {
+    const token = await staleToken(admin);
+    expect((await stepUpWith(token, { currentPassword: admin.password })).status).toBe(200);
+    const plaintext = 'nb-relay-password-d105';
+    const body = { host: 'smtp.nb.example.com', port: 2525, encryption: 'starttls', username: 'nb-relay-user', fromEmail: 'noreply@example.com' };
+    try {
+      const saved = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...body, password: plaintext });
+      expect(saved.status).toBe(200);
+      expect(saved.body.smtp.hasPassword).toBe(true);
+      // The row really holds a RAB2 envelope, so the checks below compare against what is actually stored.
+      const [stored] = await owner.query(`SELECT smtp_password_encrypted AS pw FROM core.platform_config WHERE organisation_id = $1`, [org.id]);
+      const ciphertext = stored.pw as Buffer;
+      expect(ciphertext.subarray(0, 4).toString('latin1')).toBe('RAB2');
+      // Exactly the documented, non-secret fields: no password and no ciphertext under any key name.
+      expect(Object.keys(saved.body.smtp).sort()).toEqual(['encryption', 'fromEmail', 'fromName', 'hasPassword', 'host', 'port', 'username']);
+      // A keep-the-password PATCH (same target, no password) and the plain read answer the same way.
+      const kept = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send(body);
+      expect(kept.status).toBe(200);
+      expect(kept.body.smtp.hasPassword).toBe(true);
+      const read = await http().get('/rest/v1/admin/config').set(bearer(token));
+      expect(read.status).toBe(200);
+      expect(read.body.smtp.hasPassword).toBe(true);
+      for (const res of [saved, kept, read]) {
+        const raw = res.text;
+        expect(raw).not.toContain(plaintext);
+        expect(raw).not.toContain(ciphertext.toString('hex'));
+        expect(raw).not.toContain(ciphertext.toString('base64'));
+        // The RAB2 magic in base64, hex, bytea-escape or serialised-Buffer form.
+        expect(raw).not.toMatch(/UkFCM|52414232|\\x5241|"type":"Buffer"/);
+        expect(raw).not.toMatch(/passwordEncrypted|password_encrypted|"password"/i);
+      }
+    } finally {
+      await owner.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org.id]);
+    }
+  });
 });
