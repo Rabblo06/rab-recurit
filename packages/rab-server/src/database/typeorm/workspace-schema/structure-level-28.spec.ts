@@ -82,7 +82,7 @@ describe('M4 §13 PR 2: attendance breaks and sync receipts (structure level 28)
       expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain(kept);
     }
     expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain('WHEN v_l28 THEN ARRAY[62] WHEN coalesce(v_mv, 0) = 0 THEN ARRAY[128, 56] WHEN v_mv >= 22 THEN ARRAY[56] ELSE ARRAY[128] END');
-    expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain("IF v_idx <> 112 THEN RETURN 'index count'; END IF;");
+    expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain("IF v_idx <> 114 THEN RETURN 'index count'; END IF;");
     expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain("IF v_pol <> 47 THEN RETURN 'policy count'; END IF;");
     expect(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL).toContain('v_l28 := coalesce(v_mv, 0) >= 28 OR (coalesce(v_mv, 0) = 0 AND v_n = 23);');
   });

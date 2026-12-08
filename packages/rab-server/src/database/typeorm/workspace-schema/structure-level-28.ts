@@ -13,7 +13,7 @@ import { workspaceAttendanceBreaksReceiptsSql } from '../../../engine/core-modul
  *    `_workspace_bound` loop still runs over the frozen 21 template tables; the level-28 statements add the bound CHECK of the
  *    two new tables themselves (derived from the schema name).
  *  - `core.verify_workspace_schema_v1(uuid)`: the level-22 body (structure-level-22.ts) with the level-28 counts:
- *      tables / FORCE / owner / bound CHECKs 23 (was 21), indexes 112 (was 100: +5 attendance_break, +6 receipt,
+ *      tables / FORCE / owner / bound CHECKs 23 (was 21), indexes 114 (was 100: +6 attendance_break, +7 receipt,
  *      +1 attendance_offline_idx), policies 47 (was 42: +3 break, +2 receipt), foreign keys 62 (was 56: +2 break, +4 receipt;
  *      no key to core in a workspace schema since level 22).
  *    A level-28 schema is recognised by its recorded module_version >= 28, or, with no visible registry version (the
@@ -25,7 +25,7 @@ export function composeServerPathTemplateLevel28(): string {
 }
 
 /** The level-28 structure counts (see above). Exported for the TypeScript checks and the specs. */
-export const LEVEL_28_COUNTS = Object.freeze({ tables: 23, indexes: 112, policies: 47, foreignKeys: 62 });
+export const LEVEL_28_COUNTS = Object.freeze({ tables: 23, indexes: 114, policies: 47, foreignKeys: 62 });
 
 export const VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL = `
 CREATE OR REPLACE FUNCTION core.verify_workspace_schema_v1(p_workspace_id uuid)
@@ -60,7 +60,7 @@ AS $verify$
       IF v_n <> v_tables THEN RETURN 'table count'; END IF;
       IF v_forced <> v_tables THEN RETURN 'FORCE RLS'; END IF;
       IF v_owned <> v_tables THEN RETURN 'table owner'; END IF;
-      -- Index count (90 for v1..15, 94 at v16, 100 at v17..27, 112 at 28+) and policy count (39 for v1..17, 41 at v18..20, 42 at
+      -- Index count (90 for v1..15, 94 at v16, 100 at v17..27, 114 at 28+) and policy count (39 for v1..17, 41 at v18..20, 42 at
       -- 21..27, 47 at 28+) depend on the workspace's recorded module version. With no visible registry version a level-28
       -- schema must match the level-28 counts exactly and any other schema any known pre-28 count; the exact structure is then
       -- proven by the per-version fingerprint, which every caller also checks.

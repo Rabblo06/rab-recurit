@@ -35,8 +35,9 @@ export const ATTENDANCE_DEVICE_KEY_SQL: readonly string[] = Object.freeze([
   CONSTRAINT attendance_device_key_revoked_reason    CHECK (revoked_reason IS NULL OR revoked_reason IN
                                                             ('logout', 'session_revoked', 'rotated', 'admin', 'user_deleted'))
 )`,
-  `CREATE UNIQUE INDEX attendance_device_key_active_install ON core.attendance_device_key USING btree (user_id, install_id) WHERE revoked_at IS NULL`,
-  `CREATE UNIQUE INDEX attendance_device_key_org_thumbprint ON core.attendance_device_key USING btree (organisation_id, key_thumbprint)`,
+  `CREATE UNIQUE INDEX attendance_device_key_active_install_uidx ON core.attendance_device_key USING btree (user_id, install_id) WHERE revoked_at IS NULL`,
+  `CREATE UNIQUE INDEX attendance_device_key_org_thumbprint_uidx ON core.attendance_device_key USING btree (organisation_id, key_thumbprint)`,
+  `CREATE INDEX attendance_device_key_user_id_idx ON core.attendance_device_key USING btree (user_id)`,
   `CREATE INDEX attendance_device_key_revoked_idx ON core.attendance_device_key USING btree (revoked_at) WHERE revoked_at IS NOT NULL`,
   `ALTER TABLE core.attendance_device_key ENABLE ROW LEVEL SECURITY`,
   `ALTER TABLE core.attendance_device_key FORCE ROW LEVEL SECURITY`,

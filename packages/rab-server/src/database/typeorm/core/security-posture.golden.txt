@@ -1413,9 +1413,10 @@ ws|fk|venue_role_rate|venue_role_rate_venue_id_fkey|FOREIGN KEY (venue_id) REFER
 ws|fk|venue_role_rate|venue_role_rate_venue_workspace_fkey|FOREIGN KEY (venue_id, workspace_id) REFERENCES workspace_*.venue(id, workspace_id)
 ws|fk|venue|venue_photo_file_id_fkey|FOREIGN KEY (photo_file_id) REFERENCES core.stored_file(id) ON DELETE SET NULL
 ws|owner|i|attendance_break_attendance_idx|crewflow
-ws|owner|i|attendance_break_no_overlap|crewflow
-ws|owner|i|attendance_break_one_open|crewflow
+ws|owner|i|attendance_break_no_overlap_excl|crewflow
+ws|owner|i|attendance_break_one_open_uidx|crewflow
 ws|owner|i|attendance_break_pkey|crewflow
+ws|owner|i|attendance_break_staff_workspace_idx|crewflow
 ws|owner|i|attendance_break_workspace_id_idx|crewflow
 ws|owner|i|attendance_correction_attendance_idx|crewflow
 ws|owner|i|attendance_correction_pkey|crewflow
@@ -1427,6 +1428,7 @@ ws|owner|i|attendance_shift_assignment_id_key|crewflow
 ws|owner|i|attendance_shift_idx|crewflow
 ws|owner|i|attendance_staff_history_idx|crewflow
 ws|owner|i|attendance_sync_receipt_attendance_idx|crewflow
+ws|owner|i|attendance_sync_receipt_break_idx|crewflow
 ws|owner|i|attendance_sync_receipt_key|crewflow
 ws|owner|i|attendance_sync_receipt_pkey|crewflow
 ws|owner|i|attendance_sync_receipt_shift_idx|crewflow

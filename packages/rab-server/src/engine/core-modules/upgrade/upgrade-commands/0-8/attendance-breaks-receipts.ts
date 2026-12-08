@@ -301,7 +301,10 @@ function breakTableSql(s: string): string {
   CONSTRAINT attendance_break_organisation_id_fkey FOREIGN KEY (organisation_id) REFERENCES core.organisation(id) ON DELETE CASCADE,
   CONSTRAINT attendance_break_workspace_id_fkey    FOREIGN KEY (workspace_id) REFERENCES core.manager_workspace(id)`
     : '';
-  // sql-injection-reviewed: s is validated; the value lists and coreKeys are constants of this file.
+  // The core keys' own indexes (index hygiene: every foreign key leads an index); a workspace copy has no key to core.
+  const coreIndexes = core ? `;
+CREATE INDEX IF NOT EXISTS attendance_break_organisation_id_idx ON core.attendance_break USING btree (organisation_id)` : '';
+  // sql-injection-reviewed: s is validated; the value lists, coreKeys and coreIndexes are constants of this file.
   return `CREATE TABLE IF NOT EXISTS "${s}".attendance_break (
   id               uuid        NOT NULL DEFAULT gen_random_uuid(),
   organisation_id  uuid        NOT NULL,
@@ -320,15 +323,16 @@ function breakTableSql(s: string): string {
   CONSTRAINT attendance_break_end_pair     CHECK ((ended_at IS NULL) = (end_source IS NULL)),
   CONSTRAINT attendance_break_start_source CHECK (start_source IN (${list(ATTENDANCE_BREAK_START_SOURCES)})),
   CONSTRAINT attendance_break_end_source   CHECK (end_source IS NULL OR end_source IN (${list(ATTENDANCE_BREAK_END_SOURCES)})),
-  CONSTRAINT attendance_break_no_overlap EXCLUDE USING gist (
+  CONSTRAINT attendance_break_no_overlap_excl EXCLUDE USING gist (
     attendance_id WITH =, tstzrange(started_at, COALESCE(ended_at, 'infinity'::timestamptz), '[)') WITH &&),
   CONSTRAINT attendance_break_attendance_id_fkey   FOREIGN KEY (attendance_id) REFERENCES "${s}".attendance(id) ON DELETE RESTRICT,
   CONSTRAINT attendance_break_staff_workspace_fkey FOREIGN KEY (staff_profile_id, workspace_id)
     REFERENCES "${s}".staff_profile(id, workspace_id)${coreKeys}
 );
-CREATE UNIQUE INDEX IF NOT EXISTS attendance_break_one_open ON "${s}".attendance_break USING btree (attendance_id) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS attendance_break_one_open_uidx ON "${s}".attendance_break USING btree (attendance_id) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS attendance_break_attendance_idx ON "${s}".attendance_break USING btree (attendance_id, started_at);
-CREATE INDEX IF NOT EXISTS attendance_break_workspace_id_idx ON "${s}".attendance_break USING btree (workspace_id)`;
+CREATE INDEX IF NOT EXISTS attendance_break_staff_workspace_idx ON "${s}".attendance_break USING btree (staff_profile_id, workspace_id);
+CREATE INDEX IF NOT EXISTS attendance_break_workspace_id_idx ON "${s}".attendance_break USING btree (workspace_id)${coreIndexes}`;
 }
 
 /** A.4 table + indexes for one schema; the core copy keeps its core keys. */
@@ -340,7 +344,13 @@ function receiptTableSql(s: string): string {
   CONSTRAINT attendance_sync_receipt_workspace_id_fkey    FOREIGN KEY (workspace_id) REFERENCES core.manager_workspace(id),
   CONSTRAINT attendance_sync_receipt_user_id_fkey         FOREIGN KEY (user_id) REFERENCES core."user"(id)`
     : '';
-  // sql-injection-reviewed: s is validated; the value lists and coreKeys are constants of this file.
+  // The core keys' own indexes (index hygiene: every foreign key leads an index); a workspace copy has no key to core.
+  const coreIndexes = core
+    ? `;
+CREATE INDEX IF NOT EXISTS attendance_sync_receipt_organisation_id_idx ON core.attendance_sync_receipt USING btree (organisation_id);
+CREATE INDEX IF NOT EXISTS attendance_sync_receipt_user_id_idx ON core.attendance_sync_receipt USING btree (user_id)`
+    : '';
+  // sql-injection-reviewed: s is validated; the value lists, coreKeys and coreIndexes are constants of this file.
   return `CREATE TABLE IF NOT EXISTS "${s}".attendance_sync_receipt (
   id                    uuid        NOT NULL DEFAULT gen_random_uuid(),
   organisation_id       uuid        NOT NULL,
@@ -394,9 +404,10 @@ function receiptTableSql(s: string): string {
   CONSTRAINT attendance_sync_receipt_break_id_fkey        FOREIGN KEY (break_id) REFERENCES "${s}".attendance_break(id) ON DELETE RESTRICT${coreKeys}
 );
 CREATE INDEX IF NOT EXISTS attendance_sync_receipt_attendance_idx ON "${s}".attendance_sync_receipt USING btree (attendance_id) WHERE attendance_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS attendance_sync_receipt_break_idx ON "${s}".attendance_sync_receipt USING btree (break_id) WHERE break_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS attendance_sync_receipt_shift_idx ON "${s}".attendance_sync_receipt USING btree (shift_id, outcome, received_at DESC);
 CREATE INDEX IF NOT EXISTS attendance_sync_receipt_staff_idx ON "${s}".attendance_sync_receipt USING btree (staff_profile_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS attendance_sync_receipt_workspace_id_idx ON "${s}".attendance_sync_receipt USING btree (workspace_id)`;
+CREATE INDEX IF NOT EXISTS attendance_sync_receipt_workspace_id_idx ON "${s}".attendance_sync_receipt USING btree (workspace_id)${coreIndexes}`;
 }
 
 /** The policy statements for one schema, keyed by policy name (each created only when missing). */
