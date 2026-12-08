@@ -45,7 +45,7 @@ describe('Decision 106: the staff punch guard knows the offline provenance colum
   });
 
   it('D3, (a), (d), (e), (f): the schedule clamp, never in the future, sync at server time, the review gate, no way back', () => {
-    expect(body).toContain('AND NEW.clock_in_at >= v_start AND NEW.clock_in_at <= v_end');
+    expect(body).toContain("AND NEW.clock_in_at >= pg_catalog.date_trunc('milliseconds', v_start) AND NEW.clock_in_at <= v_end");
     expect(body).toContain('IF NEW.offline_recorded IS TRUE AND NOT coalesce(NEW.clock_out_at <= v_end, false) THEN');
     expect(body.match(/<= v_ts \+ pg_catalog\.make_interval\(secs => 120\)/g)).toHaveLength(4);
     expect(body).toContain('pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.created_at - v_ts))) <= 120, false) THEN');
@@ -58,9 +58,10 @@ describe('Decision 106: the staff punch guard knows the offline provenance colum
   it('review F1 / F3 / narrowing / breaks: the venue offline flag, the derived times, the own confirmed booking, the break toggle', () => {
     expect(body.match(/v\.offline_attendance_enabled/g)).toHaveLength(2);
     expect(body.match(/IF NOT coalesce\(v_offline, false\) THEN\n\s+RAISE EXCEPTION 'attendance: offline attendance is not enabled at this venue' USING ERRCODE = '42501';/g)).toHaveLength(2);
-    expect(body).toContain('AND NEW.clock_in_at = GREATEST(NEW.clock_in_claimed_at, v_start)');
+    expect(body).toContain("AND pg_catalog.date_trunc('milliseconds', NEW.clock_in_at) = pg_catalog.date_trunc('milliseconds', GREATEST(NEW.clock_in_claimed_at, v_start))");
+    expect(body).toContain("AND NEW.clock_in_at >= pg_catalog.date_trunc('milliseconds', v_start) AND NEW.clock_in_at <= v_end");
     expect(body).toContain('ELSE pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - v_ts))) <= 120 END');
-    expect(body).toContain('AND NEW.clock_out_at = LEAST(NEW.clock_out_claimed_at, v_end)');
+    expect(body).toContain("AND pg_catalog.date_trunc('milliseconds', NEW.clock_out_at) = pg_catalog.date_trunc('milliseconds', LEAST(NEW.clock_out_claimed_at, v_end))");
     expect(body).toContain("WHERE sa.id = $1 AND sa.staff_profile_id = $2 AND sa.status = ''confirmed''', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA)\n    INTO v_break, v_end, v_geofence, v_offline, v_reviewed, v_finalised USING OLD.shift_assignment_id, OLD.staff_profile_id;");
     expect(body).toContain("AND ((OLD.status = 'clocked_in' AND NEW.status = 'on_break') OR (OLD.status = 'on_break' AND NEW.status = 'clocked_in')) THEN");
     expect(body).toContain("IF NOT (c = ANY (ARRAY['status', 'updated_at']))");

@@ -153,13 +153,14 @@ BEGIN
   v_end := NEW.ended_at IS NOT NULL
            AND (TG_OP = 'INSERT' OR NEW.ended_at IS DISTINCT FROM OLD.ended_at OR NEW.end_source IS DISTINCT FROM OLD.end_source);
   IF v_end THEN
-    IF CASE NEW.end_source
-         WHEN 'staff' THEN v.own
-         WHEN 'offline_sync' THEN v.own AND v.offline
-         WHEN 'manager' THEN v.manager
-         WHEN 'clock_out' THEN v.own OR v.manager
-         ELSE false
-       END IS NOT TRUE THEN
+    -- Parenthesised: PL/pgSQL ends an IF condition at its first top-level THEN, so a bare CASE would be cut at 'WHEN ... THEN'.
+    IF (CASE NEW.end_source
+          WHEN 'staff' THEN v.own
+          WHEN 'offline_sync' THEN v.own AND v.offline
+          WHEN 'manager' THEN v.manager
+          WHEN 'clock_out' THEN v.own OR v.manager
+          ELSE false
+        END) IS NOT TRUE THEN
       RAISE EXCEPTION 'attendance_break: % end not permitted for this writer', NEW.end_source USING ERRCODE = '42501';
     END IF;
     -- A staff end, and a clock_out end not written by a manager (re-review item 2: staff could move their own clock_out_at

@@ -299,6 +299,25 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
     await expect(clockIn('a', true, { iv: '10 minutes' }, { ...ON, source: 'offline_untrusted', claimed: { iv: '10 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
   });
 
+  it('L1: the derived time compares at millisecond precision: a trusted clamp to a microsecond start, written truncated to the millisecond, passes; a claim 1 ms after the start applied at the start is refused', async () => {
+    // Staff a's booking starts at a microsecond instant (456 µs past a millisecond); the service writes JS Dates (milliseconds).
+    const { us, ms, tenBefore, oneMsAfter } = (
+      await admin.query(
+        `SELECT (date_trunc('milliseconds', $1::timestamptz) + interval '456 microseconds')::text AS us, date_trunc('milliseconds', $1::timestamptz)::text AS ms,
+                (date_trunc('milliseconds', $1::timestamptz) + interval '456 microseconds' - interval '10 minutes')::text AS "tenBefore",
+                (date_trunc('milliseconds', $1::timestamptz) + interval '456 microseconds' + interval '1 millisecond')::text AS "oneMsAfter"`,
+        [bounds.a.start],
+      )
+    ).rows[0] as { us: string; ms: string; tenBefore: string; oneMsAfter: string };
+    const usStart: Array<[string, unknown[]]> = [[`UPDATE ${S}.shift_assignment SET period = tstzrange($2::timestamptz, upper(period), '[)') WHERE id = $1`, [seat.a, us]]];
+    await expect(clockIn('a', true, { ts: ms }, { ...ON, source: 'offline_anchored', claimed: { ts: tenBefore }, setup: usStart })).resolves.toEqual({
+      offline_recorded: true,
+      clock_in_time_source: 'offline_anchored',
+    });
+    // greatest(claim, start) is the claim here, 1 ms after the start: applying the start is not the derived time.
+    await expect(clockIn('a', true, { ts: ms }, { ...ON, source: 'offline_anchored', claimed: { ts: oneMsAfter }, setup: usStart })).rejects.toMatchObject(refused(NEEDS_IN));
+  });
+
   it('an offline clock-in in the future, before the start (D3), before start - 15 min, untrusted before the start, or after the end is refused', async () => {
     await expect(clockIn('a', true, { iv: '10 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '10 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
     await expect(clockIn('a', true, { iv: '-65 minutes' }, { ...ON, source: 'offline_anchored', claimed: { iv: '-65 minutes' } })).rejects.toMatchObject(refused(NEEDS_IN));
@@ -359,6 +378,30 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
       refused('never later than the booking'),
     );
     await expect(clockOut('b', true, { iv: '-2 minutes' }, { ...ok, worked: 500 })).rejects.toMatchObject(refused('may only clock out their own open attendance'));
+  });
+
+  it("L2: a clock-out of an open row whose booking is already 'completed' is refused (the lookup is the own CONFIRMED booking)", async () => {
+    const completeB: Array<[string, unknown[]]> = [[`UPDATE ${S}.shift_assignment SET status = 'completed' WHERE id = $1`, [seat.b]]];
+    await expect(clockOut('b', false, { iv: '0 seconds' }, { setup: completeB })).rejects.toMatchObject(refused('may only clock out their own open attendance'));
+    expect(await statusOf('b')).toBe('clocked_in');
+  });
+
+  it("L2: performClockOut's order passes: the attendance clock-out, then the booking to completed, in one transaction", async () => {
+    await app.query('BEGIN');
+    try {
+      await bind(app, u.b);
+      const closed = await app.query(
+        `UPDATE ${S}.attendance SET status = 'clocked_out', clock_out_at = statement_timestamp(), clock_out_method = 'manual', worked_minutes = 0, earned_pence = 0,
+                updated_at = now()
+          WHERE shift_assignment_id = $1 AND status = 'clocked_in' RETURNING status`,
+        [seat.b],
+      );
+      const completed = await app.query(`UPDATE ${S}.shift_assignment SET status = 'completed' WHERE id = $1 RETURNING status`, [seat.b]);
+      expect({ attendance: closed.rows, booking: completed.rows }).toEqual({ attendance: [{ status: 'clocked_out' }], booking: [{ status: 'completed' }] });
+    } finally {
+      await app.query('ROLLBACK');
+    }
+    expect(await statusOf('b')).toBe('clocked_in');
   });
 
   it('F4: an offline clock-out synced a day ago (updated_at) is outside the server-time window (23514)', async () => {

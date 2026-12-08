@@ -201,13 +201,14 @@ BEGIN
     -- ... with a claimed time and an offline time source; the applied time inside the booking (D3: never before its effective
     -- start, never after its effective end) and never in the future, and exactly the time the design derives: trusted =
     -- greatest(claim, start) with the claim not in the future (D2, D3); untrusted = the sync arrival, never before the start
-    -- (D4, decision 47).
+    -- (D4, decision 47). The start bound and the derived time compare at millisecond precision: the service writes JS Dates
+    -- (milliseconds), so a clamp to a microsecond booking bound arrives truncated to the millisecond.
     IF NOT coalesce(NEW.clock_in_claimed_at IS NOT NULL AND NEW.clock_in_time_source IN ('${TRUSTED}', '${UNTRUSTED}')
-       AND NEW.clock_in_at >= v_start AND NEW.clock_in_at <= v_end
+       AND NEW.clock_in_at >= pg_catalog.date_trunc('milliseconds', v_start) AND NEW.clock_in_at <= v_end
        AND NEW.clock_in_at <= v_ts + pg_catalog.make_interval(secs => ${T})
        AND CASE WHEN NEW.clock_in_time_source = '${TRUSTED}'
                 THEN NEW.clock_in_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
-                     AND NEW.clock_in_at = GREATEST(NEW.clock_in_claimed_at, v_start)
+                     AND pg_catalog.date_trunc('milliseconds', NEW.clock_in_at) = pg_catalog.date_trunc('milliseconds', GREATEST(NEW.clock_in_claimed_at, v_start))
                 ELSE pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.clock_in_at - v_ts))) <= ${T} END, false) THEN
       RAISE EXCEPTION '${P}an offline clock-in needs a claimed time, an offline time source and the time its source derives, inside the booking, never in the future'
         USING ERRCODE = '42501';
@@ -291,14 +292,14 @@ BEGIN
     RETURN NEW;
   END IF;
   -- Offline clock-out (Decision 106): only where offline attendance is enabled (D1, D12); trusted time only (D4), a claimed
-  -- time not in the future, applied exactly as least(claim, effective end) (D3), offline_recorded set, on a seat not yet
-  -- reviewed before the report is finalised, synced at server time.
+  -- time not in the future, applied exactly as least(claim, effective end) (D3; compared at millisecond precision, as the
+  -- clock-in), offline_recorded set, on a seat not yet reviewed before the report is finalised, synced at server time.
   IF NOT coalesce(v_offline, false) THEN
     RAISE EXCEPTION '${P}offline attendance is not enabled at this venue' USING ERRCODE = '42501';
   END IF;
   IF NOT coalesce(NEW.clock_out_time_source = '${TRUSTED}' AND NEW.offline_recorded IS TRUE AND NEW.clock_out_claimed_at IS NOT NULL
      AND NEW.clock_out_claimed_at <= v_ts + pg_catalog.make_interval(secs => ${T})
-     AND NEW.clock_out_at = LEAST(NEW.clock_out_claimed_at, v_end)
+     AND pg_catalog.date_trunc('milliseconds', NEW.clock_out_at) = pg_catalog.date_trunc('milliseconds', LEAST(NEW.clock_out_claimed_at, v_end))
      AND NEW.clock_out_at <= v_ts + pg_catalog.make_interval(secs => ${T}), false) THEN
     RAISE EXCEPTION '${P}an offline clock-out needs a trusted time, a claimed time not in the future, the time it derives and offline_recorded set'
       USING ERRCODE = '42501';
