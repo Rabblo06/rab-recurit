@@ -11,9 +11,11 @@ import {
  * FROZEN with migration WorkspacePayrollRunTransitionGuard1786723510000 once approved. Structure level 27:
  *  - `core.provision_workspace(uuid)`: the guarded v3 body over template(20) + levels 21-26 (structure-level-26.ts) with the
  *    level-27 statement appended (the payroll_run guard trigger, calling the core function of
- *    PayrollRunTransitionGuard1786723500000), recording module_version 27 and checking the declared level-27 v2 fingerprint.
+ *    PayrollRunTransitionGuard1786723500000) and the release-gate own-pay WITH CHECK of payslip_update / payslip_document_insert
+ *    (owner decision 51, the core copies' PayslipOwnPayRls1786723000000), recording module_version 27 and checking the
+ *    declared level-27 v2 fingerprint.
  *  - `core.verify_workspace_schema_v1(uuid)`: UNCHANGED (the level-26 body: it counts tables, indexes, policies, foreign keys
- *    and bound CHECKs; a trigger is none of these).
+ *    and bound CHECKs; a trigger is none of these, and ALTER POLICY changes no count).
  */
 export function composeServerPathTemplateLevel27(): string {
   return [composeServerPathTemplateLevel26(), workspacePayrollRunTransitionGuardSql(SERVER_PATH_SENTINEL_SCHEMA)].join(';\n');

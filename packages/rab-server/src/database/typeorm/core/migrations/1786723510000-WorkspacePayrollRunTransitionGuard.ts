@@ -31,7 +31,9 @@ const LEVEL = 27;
  * Read-only first: the core guard must already be PayrollRunTransitionGuard1786723500000's exact end state (the workspace
  * triggers call its core.payroll_run_transition_guard(): owner crewflow, INVOKER, the reviewed body, no PUBLIC / crewflow_app
  * EXECUTE, one BEFORE UPDATE row trigger on core.payroll_run). Then, in ONE transaction:
- *  1. core.provision_workspace re-created (guarded v3 body) over template(20) + levels 21-26 + the level-27 statement,
+ *  1. core.provision_workspace re-created (guarded v3 body) over template(20) + levels 21-26 + the level-27 statements (the
+ *     payroll_run guard trigger, and the release-gate own-pay WITH CHECK of payslip_update / payslip_document_insert that the
+ *     core copies got from PayslipOwnPayRls1786723000000: upgrade-commands/0-7/payroll-run-transition-guard.ts),
  *     recording module_version 27 and checking the declared level-27 v2 fingerprint of this server's major;
  *  2. privilege shape, body literal and the secure-owner invariants re-verified.
  * core.verify_workspace_schema_v1 is not touched (the level-26 body; a trigger changes none of its counts). No grant, table,

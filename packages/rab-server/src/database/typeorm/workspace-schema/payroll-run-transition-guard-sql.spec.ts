@@ -9,6 +9,7 @@ import {
   PAYROLL_RUN_GUARD_FUNCTION_SQL,
   payrollRunTransitionGuardDownSql,
   payrollRunTransitionGuardSql,
+  workspacePayrollRunTransitionGuardSql,
 } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { SEMANTIC_GOLDEN_PG16 } from '../../posture-drift/semantic-golden.pg16';
@@ -94,7 +95,9 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     expect(named.map(({ version, c }) => [version, c.name, c.timestamp, c.structure?.level])).toEqual([
       ['0-7', 'PayrollRunTransitionGuard', 1786723510000, 27],
     ]);
-    expect(named[0].c.sql?.(W)).toBe(payrollRunTransitionGuardSql(W));
+    // The level-27 statement is the trigger, then (decision 51, release gate) the payslip own-pay WITH CHECK on the copy.
+    expect(named[0].c.sql?.(W)).toBe(workspacePayrollRunTransitionGuardSql(W));
+    expect(workspacePayrollRunTransitionGuardSql(W).startsWith(`${payrollRunTransitionGuardSql(W)};\n`)).toBe(true);
     const body = md5(`${PAYROLL_RUN_GUARD_BODY}|`);
     // def= (posture #253): md5(tgtype | columns | WHEN | deferrable | initdeferred | args | transition tables); a BEFORE UPDATE
     // row trigger with no columns, WHEN or args: the same shape as payroll_record_guard, so the same hash.

@@ -1,3 +1,4 @@
+import { payslipOwnPayAlterSql } from '../../../../../database/typeorm/workspace-schema/payslip-own-pay-rls-sql';
 import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
 
 /**
@@ -90,27 +91,39 @@ export function payrollRunTransitionGuardDownSql(schema: string): string {
 // payroll_run unguarded). NEW SQL, owner SQL review FIRST. The core copy got the function and its trigger
 // (PayrollRunTransitionGuard1786723500000). This command applies to every existing READY workspace schema exactly the trigger
 // statement the core copy got (payrollRunTransitionGuardSql, created only when missing), calling the SAME core function (it
-// names no schema). Nothing is dropped (no mayDrop), no grant changes, no table / index / policy / key / CHECK changes, so
-// core.verify_workspace_schema_v1 is unchanged. WorkspacePayrollRunTransitionGuard1786723510000 folds the same statement into
-// core.provision_workspace so new workspaces are built at level 27.
+// names no schema).
+// Release gate (the 0.7.0 release-gate audit of main's newer core-only controls; owner decision 51): the SAME level also gives
+// every workspace copy the own-pay refusal the core copies got from PayslipOwnPayRls1786723000000 — payslipOwnPayAlterSql(schema,
+// true): ALTER POLICY payslip_update / payslip_document_insert WITH CHECK only (USING untouched), each the reviewed expression
+// plus ONE "not the caller's own payslip" conjunct (payslip-own-pay-rls-sql.ts). Without it, once the cutover is active (the
+// core copies fenced read-only), a manager who is also a staff member could write their own payslip in the workspace copy.
+// ALTER POLICY re-sets the same expression on a re-run (idempotent). Nothing is dropped (no mayDrop), no grant changes, no
+// table / index / key / CHECK change and the policy count is unchanged, so core.verify_workspace_schema_v1 is unchanged.
+// WorkspacePayrollRunTransitionGuard1786723510000 folds the same statements into core.provision_workspace so new workspaces
+// are built at level 27.
 
 export const PAYROLL_RUN_TRANSITION_GUARD_TIMESTAMP = 1786723510000;
 
 /** The level-27 statements for one workspace schema (a validated `workspace_<32 hex>` name; 'core' is refused here). */
 export function workspacePayrollRunTransitionGuardSql(schema: string): string {
   if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('Invalid workspace schema');
-  return payrollRunTransitionGuardSql(schema);
+  // The two ALTER POLICY statements without their trailing semicolons: every level's statements are joined with ';\n'.
+  const ownPay = payslipOwnPayAlterSql(schema, true)
+    .split(';\n')
+    .map((statement) => statement.replace(/;\s*$/, ''));
+  return [payrollRunTransitionGuardSql(schema), ...ownPay].join(';\n');
 }
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
- * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). Measured by the fingerprints ci job (owner-login
- * (16|17|18, fingerprints), run 47925237427 on 6821d9d7f, "v20 -> structure level 27").
+ * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`; the fingerprints ci job prints `MISMATCH (measured …)`).
+ * PLACEHOLDERS: level 27 now also carries the payslip own-pay predicates, so the values measured in run 47925237427 no longer
+ * apply; re-measured by the fingerprints ci job before merge (review C-1c refuses placeholders on any non-disposable database).
  */
 export const PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '423f9cee7e0c1230b52f9e810513db51999ad4d7608b747ed731bfaa89f8a921',
-  17: '5c9cbe431fc9fd02e1736841332916c1edd9d2bfcb4b6bd9e40bb3cdf6a87b9f',
-  18: '3ff8b44d4624d141d3f9193ea171936294f12177b6f8d89b0b90a767bbbbaca9',
+  16: '0000000000000000000000000000000000000000000000000000000000000046',
+  17: '0000000000000000000000000000000000000000000000000000000000000047',
+  18: '0000000000000000000000000000000000000000000000000000000000000048',
 });
 
 export const PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000';
