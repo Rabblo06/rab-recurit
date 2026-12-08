@@ -107,6 +107,8 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const routes: Array<{ token: string; actor: TestIdentity; method: 'post' | 'put' | 'patch' | 'delete'; path: string; body?: object; action: string }> = [
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
       { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/smtp', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', fromEmail: 'noreply@example.com' }, action: 'platform.smtp_config.update' },
+      // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
+      { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/config/smtp/test', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', username: 'relay-user' }, action: 'platform.smtp_config.test' },
       { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/maintenance-mode', body: { enabled: true, reason: 'stale probe' }, action: 'platform.maintenance_mode.update' },
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/inspect/${staff.userId}`, action: 'platform.admin_inspect.start' },
       { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },

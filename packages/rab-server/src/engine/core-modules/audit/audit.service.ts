@@ -48,6 +48,8 @@ export const AuditAction = {
   MEMBER_SUSPENDED: 'member.suspended',
   MEMBER_REINSTATED: 'member.reinstated',
   PLATFORM_CONFIG_SMTP_UPDATED: 'platform_config.smtp_updated',
+  /** SMTP-TLS-01 follow-up: an admin SMTP connection test (metadata: host, port, encryption, usedStoredPassword, testEmail; never a secret or address). */
+  PLATFORM_CONFIG_SMTP_TESTED: 'platform_config.smtp_tested',
   PLATFORM_CONFIG_MAINTENANCE_MODE_CHANGED: 'platform_config.maintenance_mode_changed',
   MANAGER_VENUE_ASSIGNED: 'manager.venue_assigned',
   MANAGER_VENUE_UNASSIGNED: 'manager.venue_unassigned',

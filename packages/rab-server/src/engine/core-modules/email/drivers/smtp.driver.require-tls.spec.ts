@@ -81,8 +81,11 @@ describe('SMTP-TLS-01: STARTTLS is required on a non-465 port', () => {
     const env = { get: jest.fn((key: string) => vars[key]) } as unknown as EnvironmentService;
     const driver = new EmailDriverFactory(env).getDriver();
 
-    await expect(driver.send(message)).rejects.toThrow();
+    // Proves WHY it failed, not just that it did: nodemailer insisted on STARTTLS (the fake answers 502) and refused with
+    // code ETLS instead of continuing in clear text.
+    await expect(driver.send(message)).rejects.toMatchObject({ code: 'ETLS' });
     expect(fake.verbs).toContain('EHLO');
+    expect(fake.verbs).toContain('STARTTLS');
     expect(fake.verbs).not.toContain('AUTH');
     expect(fake.verbs).not.toContain('MAIL');
     expect(fake.verbs).not.toContain('DATA');

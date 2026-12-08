@@ -153,6 +153,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'organisation.auth_providers_updated': c('security_configuration', 'critical'),
   'organisation.password_sessions_revoked': c('security_configuration', 'warning'),
   'platform_config.smtp_updated': c('security_configuration', 'critical'),
+  'platform_config.smtp_tested': c('security_configuration', 'warning'),
   'platform_config.maintenance_mode_changed': c('security_configuration', 'warning'),
   'workspace.subdomain_changed': c('security_configuration', 'warning'),
   'manager_workspace.subdomain_changed': c('security_configuration', 'warning'),

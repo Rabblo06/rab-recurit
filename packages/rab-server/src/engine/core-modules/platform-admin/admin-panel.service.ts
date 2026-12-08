@@ -1,5 +1,5 @@
 import { HealthStatus, HealthStatusType } from '@rab/shared';
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { TypeOrmHealthIndicator } from '@nestjs/terminus';
 import nodemailer from 'nodemailer';
 
@@ -20,6 +20,9 @@ import { TestSmtpDto } from './dto/test-smtp.dto';
 import { UpdateSmtpConfigDto } from './dto/update-smtp-config.dto';
 import { assertPublicHost } from './utils/assert-public-host.util';
 import { requireReason } from './admin-actor';
+
+/** The admin SMTP test's connection, greeting and inactivity bound. */
+const SMTP_TEST_TIMEOUT_MS = 10_000;
 
 export interface RecentUserItem {
   id: string;
@@ -208,18 +211,30 @@ export class AdminPanelService {
   }
 
   /**
-   * Tested against unsaved/candidate values — `password` omitted means
-   * "use whatever is already stored" so re-testing an unchanged credential
-   * doesn't require re-entering it. Never reflects the raw connection
-   * error to the caller (rab-workforce-architecture.md-style SSRF
-   * mitigation — this opens a real socket to an admin-supplied host:port).
+   * Tested against unsaved/candidate values. Never reflects the raw connection error to the caller
+   * (rab-workforce-architecture.md-style SSRF mitigation — this opens a real socket to an admin-supplied host:port).
    *
-   * `assertPublicHost` resolves `dto.host` and rejects loopback/private/
-   * link-local/metadata addresses before nodemailer ever opens a socket —
-   * see its own doc comment for the residual DNS-rebinding risk this
-   * doesn't close.
+   * `assertPublicHost` resolves `dto.host` and rejects loopback/private/link-local/metadata addresses before nodemailer
+   * ever opens a socket — see its own doc comment for the residual DNS-rebinding risk this doesn't close.
+   *
+   * SMTP-TLS-01 follow-up (security review of #373, F1): the STORED SMTP password is a secret this endpoint must never
+   * hand to an arbitrary host. So, in this order:
+   *   1. production refuses `encryption: 'none'` together with credentials (400, before anything else);
+   *   2. a recent step-up is required (`platform.smtp_config.test`, as for updating the settings) before any read or
+   *      decrypt, so a hijacked session alone cannot run it;
+   *   3. the stored password is used ONLY when `password` is omitted AND host, port and username equal the stored ones
+   *      AND the encryption is not 'none'; anything else needs the password typed in (400 otherwise);
+   *   4. the test is audited (host, port, encryption, whether the stored password was used; never a secret or address)
+   *      BEFORE any socket is opened: an audit that cannot be written means no test (fail closed);
+   *   5. 'starttls' REQUIRES STARTTLS (never a clear-text fallback), 'tls' is implicit TLS.
    */
   async testSmtp(ctx: AuthContext, dto: TestSmtpDto): Promise<{ ok: boolean; message: string }> {
+    const hasCredentials = Boolean(dto.username || dto.password);
+    if (dto.encryption === 'none' && hasCredentials && this.env.get('NODE_ENV') === 'production') {
+      throw new BadRequestException('An SMTP test with a username or password needs encryption (STARTTLS or TLS) in production.');
+    }
+    await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.test');
+
     try {
       await assertPublicHost(dto.host);
     } catch {
@@ -227,28 +242,45 @@ export class AdminPanelService {
     }
 
     let password = dto.password;
-    if (!password) {
-      const stored = await this.tenantContext.runInTenantContext(ctx, (manager) =>
-        manager
+    let usedStoredPassword = false;
+    await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      if (!password && dto.username) {
+        const stored = await manager
           .createQueryBuilder(PlatformConfig, 'pc')
           .addSelect('pc.smtp_password_encrypted')
           .where('pc.organisation_id = :id', { id: ctx.organisationId })
-          .getOne(),
-      );
-      if (stored?.smtpPasswordEncrypted) {
-        password = this.secretEncryption.decrypt(stored.smtpPasswordEncrypted);
+          .getOne();
+        const sameTarget =
+          !!stored?.smtpPasswordEncrypted &&
+          dto.encryption !== 'none' &&
+          stored.smtpHost === dto.host &&
+          stored.smtpPort === dto.port &&
+          stored.smtpUsername === dto.username;
+        if (!sameTarget) {
+          throw new BadRequestException('Enter the SMTP password: the saved password is only used for the saved host, port and username, with encryption.');
+        }
+        password = this.secretEncryption.decrypt(stored!.smtpPasswordEncrypted!);
+        usedStoredPassword = true;
       }
-    }
+      // Never the password or the recipient address, not even hashed — see AuditService.record's own doc comment.
+      await this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_TESTED, {
+        metadata: { host: dto.host, port: dto.port, encryption: dto.encryption, usedStoredPassword, testEmail: Boolean(dto.sendTo) },
+      });
+    });
 
     const transport = nodemailer.createTransport({
       host: dto.host,
       port: dto.port,
       secure: dto.encryption === 'tls',
-      // SMTP-TLS-01: "starttls" means STARTTLS is required, never a silent clear-text fallback that would send the stored
+      // SMTP-TLS-01: "starttls" means STARTTLS is required, never a silent clear-text fallback that would send the
       // password unencrypted.
       requireTLS: dto.encryption === 'starttls',
       ignoreTLS: dto.encryption === 'none',
       auth: dto.username && password ? { user: dto.username, pass: password } : undefined,
+      // Bounded like the health probes: an admin request never hangs on nodemailer's two-minute defaults.
+      connectionTimeout: SMTP_TEST_TIMEOUT_MS,
+      greetingTimeout: SMTP_TEST_TIMEOUT_MS,
+      socketTimeout: SMTP_TEST_TIMEOUT_MS,
     });
 
     try {
@@ -265,6 +297,8 @@ export class AdminPanelService {
     } catch (error) {
       this.logger.warn(`SMTP test failed for host ${dto.host}: ${(error as Error).message}`);
       return { ok: false, message: 'Could not connect. Check the host, port and credentials.' };
+    } finally {
+      transport.close();
     }
   }
 
@@ -307,7 +341,11 @@ export class AdminPanelService {
         // SMTP-TLS-01: the same TLS options as the real sends, so the probe reports what a send would do.
         ...smtpTlsOptions(this.env.get('EMAIL_SMTP_PORT'), this.env.get('EMAIL_SMTP_NO_TLS')),
       });
-      await transport.verify();
+      try {
+        await transport.verify();
+      } finally {
+        transport.close();
+      }
       return { name: 'Email / SMTP', status: HealthStatus.OPERATIONAL };
     } catch {
       return { name: 'Email / SMTP', status: HealthStatus.DOWN };

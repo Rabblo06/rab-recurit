@@ -10748,35 +10748,68 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
 
-## SMTP-TLS-01: STARTTLS required for outbound SMTP; plain-text SMTP refused in production (branch fix/smtp-require-tls, 2026-12-07; no SQL)
+## SMTP-TLS-01: STARTTLS required for outbound SMTP and the admin SMTP probes; plain-text SMTP refused in production; admin SMTP test gated by step-up and bound to the saved target (branch fix/smtp-require-tls, 2026-12-07, review fixes 2026-12-08; no SQL)
 - **Finding (security finding format, architecture §5.8).** Severity: **Medium** (confidentiality of credentials and of
   account-takeover links; higher on hosts that block port 465, e.g. DigitalOcean droplets block 25 / 465 / 587, so the relay is
   reached on another port with STARTTLS). Actor: anyone on the network path between rab-worker (or rab-api) and the SMTP relay.
   Action: strips `STARTTLS` from the relay's EHLO answer (or the relay simply does not offer it). Consequence before: nodemailer's
   default STARTTLS is opportunistic, so the Worker carried on in clear text: `AUTH` with the relay password, then every message
   body, including password-reset, activation and invitation links (account takeover). Separately, `EMAIL_SMTP_NO_TLS=true` was
-  accepted in production, and an admin's "STARTTLS" SMTP test could fall back to clear text with the stored SMTP password.
+  accepted in production. A second actor, a platform admin (or a stolen platform-admin session), could call
+  `POST /rest/v1/admin/config/smtp/test` with any public host, the saved username, no password and `encryption: 'none'`: the
+  service decrypted the stored SMTP password and sent it, in clear text, to the host the caller named (credential exfiltration),
+  with no step-up and no audit row.
 - **Where (before the fix):** `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts:37-38` (`secure` only for
   port 465, `requireTLS` never set); the same options in the admin probes `platform-admin/admin-health.service.ts:244-245` and
-  `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:245-246` (`encryption: 'starttls'`
-  not enforced); `environment/env.validation.ts:318` (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
-- **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false), and a development-only switch with no
-  production refusal (fail-open configuration).
-- **Fix:** one pure helper, `email/smtp-tls-options.ts` `smtpTlsOptions(port, noTls)`: port 465 = implicit TLS; any other port =
-  `requireTLS: true` (the send fails if the server does not upgrade; nodemailer docs: "If the server does not support STARTTLS,
-  sending fails with an error"); `EMAIL_SMTP_NO_TLS=true` = plain text, for a local test sink only. Used by the send driver and
-  both admin probes (so the health cards report what a real send would do). The admin SMTP test sets `requireTLS` when the admin
-  chose `starttls`. `productionConfigurationProblems` refuses `EMAIL_SMTP_NO_TLS=true` whatever `EMAIL_DRIVER` says, so
-  rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when `NODE_ENV=production`.
-  Development, test and the two local compose harnesses that use a plain SMTP sink (`NODE_ENV=development`) are unchanged.
+  `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:231-275` (stored password used for
+  any host, `encryption: 'starttls'` not enforced, no step-up, no audit, no timeouts); `environment/env.validation.ts:318`
+  (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
+- **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false); a development-only switch with no
+  production refusal (fail-open configuration); a stored secret released to a caller-chosen destination without binding it to
+  the destination it was saved for.
+- **Fix:** one pure helper, `email/smtp-tls-options.ts` `smtpTlsOptions(port, noTls)`: implicit TLS (`secure: true`) **only on
+  port 465**; any other port = `requireTLS: true` (the send fails if the server does not upgrade; nodemailer docs: "If the server
+  does not support STARTTLS, sending fails with an error"); `EMAIL_SMTP_NO_TLS=true` = plain text, for a local test sink only.
+  Used by the send driver and both admin probes (so the health cards report what a real send would do; the email health probe
+  now closes its transport after `verify()`). `productionConfigurationProblems` refuses `EMAIL_SMTP_NO_TLS=true` whatever
+  `EMAIL_DRIVER` says, so rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when
+  `NODE_ENV=production`. Development, test and the two local compose harnesses that use a plain SMTP sink
+  (`NODE_ENV=development`) are unchanged. Admin SMTP test (`AdminPanelService.testSmtp`, the service layer, so any caller is
+  bound): (1) with `NODE_ENV=production`, `encryption: 'none'` with a username or password is refused (400) before anything else;
+  (2) `assertRecentStepUp(ctx, 'platform.smtp_config.test')` (new action in `STEP_UP_ACTIONS`, covered by
+  `lane-d-step-up-adoption.integration.spec.ts`) runs before any read or decrypt of the stored password; (3) the stored password
+  is used only when the request omits the password and `host`, `port` and `username` all equal the saved values and `encryption`
+  is not `none`; otherwise the request must carry the password (400, nothing decrypted); (4) a new audit action
+  `platform_config.smtp_tested` (catalogue: `security_configuration`, `warning`) is written in the same tenant transaction before
+  any socket opens, with host, port, encryption, whether the stored password was used and whether a test email was requested,
+  never the password; if the audit write fails, no connection is made; (5) `requireTLS` when the admin chose `starttls`, and
+  10 s connection, greeting and socket timeouts; the transport is always closed.
+- **Worker retry behaviour (unchanged, stated so nobody assumes otherwise):** a relay that does not upgrade fails the send with
+  nodemailer code `ETLS`. `ETLS` is **not** in the Worker's `PERMANENT_CODES`
+  (`packages/rab-worker/src/queues/rab-email/email-send.processor.ts:52`: `EMPTY_BODY`, `ECONFIG`, `ENOAUTH`, `EMAXRECIPIENTS`,
+  `EREQUIRETLS`, `EFILEACCESS`, `EURLACCESS`), so `classifyEmailSendError` falls through to the reply code: a TLS handshake or
+  certificate failure (no reply code) or a `4xx` answer to `STARTTLS` (e.g. `454`) is **retried** with the queue's normal
+  backoff; a `5xx` answer other than `503` (e.g. `502` from a relay that does not implement `STARTTLS`, as in the regression
+  test) carries `responseCode` and ends the job FAILED without retry. Either way no attempt authenticates without TLS, so no
+  retry leaks the password, and a misconfigured relay shows up as `ETLS` failures, not as silent clear-text delivery.
 - **Regression tests:** `email/drivers/smtp.driver.require-tls.spec.ts`: a local fake SMTP server that advertises AUTH but not
-  STARTTLS; the factory-built driver's send is rejected and the server never receives `AUTH`, `MAIL` or `DATA`; a control proves
-  the old options did authenticate in clear text against the same server. `email/email-driver.factory.spec.ts`: the options
-  passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit,
-  plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper. `environment/env.validation.production.spec.ts` (the refusal,
-  also with `EMAIL_DRIVER=RESEND`) and `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or
-  unset boots; development and test still accept true).
-- **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets `rejectUnauthorized:
-  false`), but the relay itself sees every message (provider trust, unchanged). An admin may still choose `none` for the
-  SMTP test against a public host (an explicit choice in the admin panel, reached only after `assertPublicHost`); the stored
-  SMTP settings are used only by that test, not for sends.
+  STARTTLS; the factory-built driver's send is rejected with code `ETLS`, the server sees `EHLO` and `STARTTLS` (refused) and
+  never `AUTH`, `MAIL` or `DATA`; a control proves the old options did authenticate in clear text against the same server.
+  `email/email-driver.factory.spec.ts`: the options passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require
+  STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit, plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper.
+  `platform-admin/admin-panel.smtp-test.spec.ts` (fake SMTP server, no STARTTLS): password omitted with a different host, port,
+  username or `encryption: 'none'` → 400, the stored password is never decrypted, no audit row, no socket; no recent step-up →
+  refused, nothing read, decrypted, audited or connected; production `none` with a username or with a password → 400 before
+  step-up; `starttls` against the no-STARTTLS server → `ok: false`, the server never sees `AUTH`, the audit row has no secret;
+  same saved target → decrypted once, `usedStoredPassword: true`, still no clear-text `AUTH`; audit write failure → no socket.
+  `environment/env.validation.production.spec.ts` (the refusal, also with `EMAIL_DRIVER=RESEND`) and
+  `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or unset boots; development and test
+  still accept true).
+- **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets
+  `rejectUnauthorized: false`), but the relay itself sees every message (provider trust, unchanged). Outside production an admin
+  may still run the test with `encryption: 'none'` and a typed password against a public host (development convenience; the
+  stored password is never released for `none`). In production, an admin who passes step-up can still send a password they type
+  themselves to any public host (`assertPublicHost`): that is their own knowledge, not a stored secret, and every attempt is
+  audited. No web UI calls the test endpoint today (the console's email settings are read-only), so there is no step-up prompt
+  to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
+  job against a broken relay (accepted; see Worker retry behaviour).
