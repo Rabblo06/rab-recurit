@@ -9,6 +9,8 @@ export interface SmtpDriverOptions {
   host: string;
   port: number;
   secure?: boolean;
+  /** STARTTLS required (smtp-tls-options.ts): the send fails rather than continue in clear text. */
+  requireTLS?: boolean;
   ignoreTLS?: boolean;
   auth?: { user: string; pass: string };
 }
