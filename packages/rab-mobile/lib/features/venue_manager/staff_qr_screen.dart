@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -13,7 +14,15 @@ import 'shift_report.dart';
 import 'venue_manager_provider.dart';
 
 /// What the Staff Qr-Code frame can truthfully show.
-enum StaffQrState { loading, available, notYet, preparing, closed, unavailable, error }
+enum StaffQrState {
+  loading,
+  available,
+  notYet,
+  preparing,
+  closed,
+  unavailable,
+  error,
+}
 
 /// Venue Manager "Staff Qr-Code": the shift's real signed QR for staff to
 /// scan at Clock In / Clock Out. There is no QR-token or QR-image endpoint
@@ -99,47 +108,51 @@ class _VenueStaffQrScreenState extends State<VenueStaffQrScreen> {
     }
   }
 
-  Widget _message(IconData icon, String title, String body, {bool retry = false}) =>
-      Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 44, color: Colors.white),
-              const SizedBox(height: 12),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: ScheduleType.bodyStrong.copyWith(color: Colors.white),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                body,
-                textAlign: TextAlign.center,
-                style: ScheduleType.secondary.copyWith(color: Colors.white70),
-              ),
-              if (retry) ...[
-                const SizedBox(height: 12),
-                TextButton(
-                  style: TextButton.styleFrom(
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(0, 48),
-                  ),
-                  onPressed: _load,
-                  child: const Text('Retry'),
-                ),
-              ],
-            ],
+  Widget _message(
+    IconData icon,
+    String title,
+    String body, {
+    bool retry = false,
+  }) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 44, color: Colors.white),
+          const SizedBox(height: 12),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: ScheduleType.bodyStrong.copyWith(color: Colors.white),
           ),
-        ),
-      );
+          const SizedBox(height: 6),
+          Text(
+            body,
+            textAlign: TextAlign.center,
+            style: ScheduleType.secondary.copyWith(color: Colors.white70),
+          ),
+          if (retry) ...[
+            const SizedBox(height: 12),
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 48),
+              ),
+              onPressed: _load,
+              child: const Text('Retry'),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
 
   Widget _frameContent() {
     final actions = _report?.actions;
     return switch (_state) {
       StaffQrState.loading => const Center(
-        child: CircularProgressIndicator(color: Colors.white),
+        child: CrewSpinner(color: Colors.white),
       ),
       StaffQrState.available => ColoredBox(
         key: const ValueKey('staff-qr-sheet'),

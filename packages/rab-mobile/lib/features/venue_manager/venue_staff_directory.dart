@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import '../../core/api/api_client.dart';
 import '../../core/motion/shift_motion.dart';
 import '../../core/widgets/schedule_feedback.dart';
@@ -8,7 +9,8 @@ import 'package:provider/provider.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/widgets/schedule_nav_header.dart';
 import 'send_shift_screen.dart';
-import 'shift_staff_screens.dart' show VmStaffRow;
+import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'venue_manager_provider.dart';
 import 'venue_manager_screens.dart';
 import 'venue_staff_profile.dart';
@@ -32,15 +34,15 @@ class _AvailabilityBadge extends StatelessWidget {
   final bool available;
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
     decoration: BoxDecoration(
       color: available ? const Color(0xFFE7F6EC) : const Color(0xFFFDECEC),
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(6),
     ),
     child: Text(
       available ? 'Available' : 'Not Available',
       style: TextStyle(
-        fontSize: 11,
+        fontSize: 9,
         fontWeight: FontWeight.w600,
         color: available ? const Color(0xFF1F8A4C) : const Color(0xFFC0392B),
       ),
@@ -57,10 +59,12 @@ class VenueSelectStaffScreen extends StatelessWidget {
     this.startAt,
     this.endAt,
     this.excludeShiftId,
+    this.staffWindows = const {},
   });
   final Map<String, DirectoryUser> initialSelection;
   final DateTime? startAt, endAt;
   final String? excludeShiftId;
+  final Map<String, ({DateTime start, DateTime end})> staffWindows;
   @override
   Widget build(BuildContext context) => VenueUsersScreen(
     picker: true,
@@ -68,10 +72,11 @@ class VenueSelectStaffScreen extends StatelessWidget {
     startAt: startAt,
     endAt: endAt,
     excludeShiftId: excludeShiftId,
+    staffWindows: staffWindows,
   );
 }
 
-enum _QuickAction { favourite, emergency, sendOffer, select, viewProfile }
+enum _QuickAction { favourite, emergency, sendOffer, viewProfile }
 
 /// The ONE Users page in the Venue Manager app: only Staff the Initial
 /// Manager assigned to this VM (`GET /staff/venue-directory`). There is no
@@ -84,6 +89,7 @@ class VenueUsersScreen extends StatefulWidget {
     this.startAt,
     this.endAt,
     this.excludeShiftId,
+    this.staffWindows = const {},
   });
 
   /// Opened from Send Shift: always selecting; the selection is returned.
@@ -95,6 +101,7 @@ class VenueUsersScreen extends StatefulWidget {
   /// (a minimal now→now+1min window) instead.
   final DateTime? startAt, endAt;
   final String? excludeShiftId;
+  final Map<String, ({DateTime start, DateTime end})> staffWindows;
   @override
   State<VenueUsersScreen> createState() => _VenueUsersScreenState();
 }
@@ -144,9 +151,10 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
       }
     });
     final now = DateTime.now();
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final result = await context.read<VenueManagerProvider>().searchUsers(
-        search.text,
+      final result = await provider.searchUsers(
+        search.text.trim(),
         more ? page + 1 : 1,
         status: status,
         tag: tag,
@@ -156,9 +164,41 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
             : now.add(const Duration(minutes: 1)),
         excludeShiftId: widget.excludeShiftId,
       );
+      // Existing selections may have individual or overnight hours in the draft.
+      // Evaluate their actual window instead of replacing it with the group default.
+      if (widget.picker) {
+        for (var i = 0; i < result.users.length; i++) {
+          final window = widget.staffWindows[result.users[i].id];
+          if (window == null) continue;
+          var lookupPage = 1;
+          while (true) {
+            final scoped = await provider.searchUsers(
+              result.users[i].name,
+              lookupPage,
+              startAt: window.start,
+              endAt: window.end,
+              excludeShiftId: widget.excludeShiftId,
+            );
+            final match = scoped.users
+                .where((u) => u.id == result.users[i].id)
+                .firstOrNull;
+            if (match != null) {
+              result.users[i] = match;
+              break;
+            }
+            if (scoped.users.isEmpty || lookupPage * 30 >= scoped.total) break;
+            lookupPage++;
+          }
+        }
+      }
       if (!mounted || stamp != generation) return;
       setState(() {
         users = [if (more) ...users, ...result.users];
+        if (widget.picker) {
+          for (final user in result.users) {
+            if (selected.containsKey(user.id)) selected[user.id] = user;
+          }
+        }
         total = result.total;
         if (more) page++;
         loading = false;
@@ -236,7 +276,12 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
 
   void _toggle(DirectoryUser user) {
     // A client-side UX guard only — never the authorization boundary.
-    // Availability is advisory: final submission revalidates server-side.
+    // Server-evaluated booking conflicts cannot be selected.
+    if (widget.picker &&
+        user.available == false &&
+        !selected.containsKey(user.id)) {
+      return;
+    }
     setState(() {
       if (selected.containsKey(user.id)) {
         selected.remove(user.id);
@@ -319,68 +364,52 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
         _setTags(user, emergency: !user.isEmergency);
       case _QuickAction.sendOffer:
         _sendOffer({user.id: user});
-      case _QuickAction.select:
-        _toggle(user);
       case _QuickAction.viewProfile:
         _openProfile(user);
     }
   }
 
-  Future<void> _quickActions(DirectoryUser user) async {
-    if (quickOpen) return;
+  Future<void> _quickActions(DirectoryUser user, Rect anchor) async {
+    if (quickOpen || selecting) return;
     quickOpen = true;
-    var gone = false;
-    final future = context
-        .read<VenueManagerProvider>()
-        .fetchStaffProfile(user.id)
-        .catchError((Object e) {
-          gone = isNotAssigned(e);
-          throw e;
-        });
+    final focus = FocusManager.instance.primaryFocus;
     final action = await showGeneralDialog<_QuickAction>(
       context: context,
       barrierDismissible: true,
-      barrierLabel: 'Dismiss quick actions',
-      barrierColor: Colors.black.withValues(alpha: .45),
-      transitionDuration: const Duration(milliseconds: 180),
-      pageBuilder: (dialog, _, _) => _QuickActionsOverlay(
+      barrierLabel: 'Dismiss staff actions',
+      barrierColor: const Color(0x55171922),
+      transitionDuration: ShiftMotion.reduced(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      pageBuilder: (dialog, animation, _) => _QuickActionsOverlay(
         user: user,
-        profile: future,
+        anchor: anchor,
         actions: _actionsFor(user),
+        animation: animation,
       ),
+      transitionBuilder: (_, animation, secondary, child) => child,
     );
     quickOpen = false;
     if (!mounted) return;
-    if (gone) {
-      _gone(user.id);
-      return;
-    }
+    if (focus?.context != null) focus!.requestFocus();
     if (action != null) {
-      final current = users.where((u) => u.id == user.id).firstOrNull ?? user;
-      _run(action, current);
+      _run(action, users.where((u) => u.id == user.id).firstOrNull ?? user);
     }
   }
 
   List<(_QuickAction, String, IconData)> _actionsFor(DirectoryUser u) => [
+    (_QuickAction.viewProfile, 'View profile', Icons.person_outline),
+    if (_canSend) (_QuickAction.sendOffer, 'Send offer', Icons.send_outlined),
     (
       _QuickAction.favourite,
       u.isFavourite ? 'Remove from favourite' : 'Add to favourite',
-      u.isFavourite ? Icons.favorite : Icons.favorite_border,
+      Icons.favorite_border,
     ),
     (
       _QuickAction.emergency,
       u.isEmergency ? 'Remove from emergency' : 'Add to emergency',
       Icons.warning_amber_rounded,
     ),
-    if (widget.picker)
-      (
-        _QuickAction.select,
-        selected.containsKey(u.id) ? 'Remove from selection' : 'Select staff',
-        Icons.check_box_outlined,
-      )
-    else if (_canSend)
-      (_QuickAction.sendOffer, 'Send offer', Icons.send_rounded),
-    (_QuickAction.viewProfile, 'View profile', Icons.person_outline),
   ];
 
   @override
@@ -388,7 +417,9 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
     final p = context.watch<VenueManagerProvider>();
     final canSend = p.allows('staffing_request.create');
     return Scaffold(
-      backgroundColor: ScheduleTokens.homeBackground,
+      backgroundColor: Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF1B1C21)
+          : const Color(0xFFF6F6FA),
       body: SafeArea(
         bottom: false,
         child: Column(
@@ -398,8 +429,16 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
               padding: const EdgeInsets.fromLTRB(8, 4, 16, 0),
               child: ScheduleNavHeader(
                 title: 'Users',
+                backgroundColor: Colors.transparent,
+                foreground: Theme.of(context).colorScheme.onSurface,
+                titleStyle: Theme.of(context).textTheme.titleLarge?.copyWith(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w700,
+                ),
                 centerTitle: false,
-                trailing: selecting
+                trailing: widget.picker
+                    ? null
+                    : selecting
                     ? _PillButton(
                         key: const ValueKey('vm-users-done'),
                         label: 'Done',
@@ -439,16 +478,20 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
                 children: [
                   Expanded(
                     child: Container(
-                      height: 44,
+                      constraints: const BoxConstraints(minHeight: 44),
                       decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: _rowBorder),
+                        color: Theme.of(context).brightness == Brightness.dark
+                            ? const Color(0xFF30323A)
+                            : const Color(0xFFE7E7ED),
+                        borderRadius: BorderRadius.circular(12),
                       ),
                       child: TextField(
                         key: const ValueKey('vm-users-search'),
                         controller: search,
-                        style: ScheduleTokens.body.copyWith(fontSize: 15),
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Theme.of(context).colorScheme.onSurface,
+                        ),
                         textInputAction: TextInputAction.search,
                         decoration: const InputDecoration(
                           hintText: 'Search staff…',
@@ -487,28 +530,101 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
+              child: Column(
                 children: [
-                  for (final (key, label) in const [
-                    (null, 'All'),
-                    ('favourite', 'Favourite'),
-                    ('emergency', 'Emergency'),
-                  ])
-                    _TagChip(
-                      key: ValueKey('vm-users-chip-${key ?? 'all'}'),
-                      label: label,
-                      selected: tag == key,
-                      onTap: () => _setTag(key),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF30323A)
+                          : const Color(0xFFE7E7EC),
+                      borderRadius: BorderRadius.circular(10),
                     ),
+                    padding: const EdgeInsets.all(4),
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: AnimatedAlign(
+                            duration: ShiftMotion.reduced(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 200),
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment(
+                              tag == null
+                                  ? -1
+                                  : tag == 'favourite'
+                                  ? 0
+                                  : 1,
+                              0,
+                            ),
+                            child: FractionallySizedBox(
+                              widthFactor: 1 / 3,
+                              heightFactor: 1,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color:
+                                      Theme.of(context).brightness ==
+                                          Brightness.dark
+                                      ? const Color(0xFF555963)
+                                      : Colors.white,
+                                  borderRadius: BorderRadius.circular(7),
+                                  boxShadow: const [
+                                    BoxShadow(
+                                      color: Color(0x10000000),
+                                      blurRadius: 3,
+                                      offset: Offset(0, 1),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Row(
+                          children: [
+                            for (final (value, label) in const [
+                              (null, 'All'),
+                              ('favourite', 'Favourite'),
+                              ('emergency', 'Emergency'),
+                            ])
+                              Expanded(
+                                child: Semantics(
+                                  selected: tag == value,
+                                  child: TextButton(
+                                    key: ValueKey(
+                                      'vm-users-chip-${value ?? 'all'}',
+                                    ),
+                                    onPressed: () => _setTag(value),
+                                    style: TextButton.styleFrom(
+                                      minimumSize: const Size(44, 44),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 2,
+                                        vertical: 8,
+                                      ),
+                                      foregroundColor: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurface,
+                                      textStyle: Theme.of(context)
+                                          .textTheme
+                                          .labelLarge
+                                          ?.copyWith(fontSize: 12),
+                                    ),
+                                    child: Text(
+                                      label,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
                   if (status != null)
-                    _TagChip(
-                      key: const ValueKey('vm-users-chip-status'),
-                      label: employmentFilters[status] ?? status!,
-                      selected: false,
-                      onTap: () => _setStatus(null),
-                      removable: true,
+                    TextButton.icon(
+                      onPressed: () => _setStatus(null),
+                      icon: const Icon(Icons.close, size: 14),
+                      label: Text(employmentFilters[status] ?? status!),
                     ),
                 ],
               ),
@@ -517,8 +633,8 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
             Expanded(child: _body(p)),
             if (selecting)
               DecoratedBox(
-                decoration: const BoxDecoration(
-                  color: ScheduleTokens.homeBackground,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).scaffoldBackgroundColor,
                 ),
                 child: SafeArea(
                   top: false,
@@ -541,13 +657,22 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
                           ),
                         ),
                         onPressed:
-                            selected.isEmpty || (!widget.picker && !canSend)
+                            selected.isEmpty ||
+                                (widget.picker &&
+                                    selected.values.any(
+                                      (u) => u.available == false,
+                                    )) ||
+                                (!widget.picker && !canSend)
                             ? null
                             : () => _sendOffer(
                                 Map<String, DirectoryUser>.of(selected),
                               ),
                         icon: const Icon(Icons.send_rounded, size: 18),
-                        label: const Text('Send Offer'),
+                        label: Text(
+                          widget.picker
+                              ? 'Confirm (${selected.length})'
+                              : 'Send Offer',
+                        ),
                       ),
                     ),
                   ),
@@ -592,7 +717,7 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
     }
     if (loading && users.isEmpty || p.loading) return const _UsersSkeleton();
     final filtered = search.text.trim().isNotEmpty || status != null;
-    return RefreshIndicator(
+    return CrewRefreshIndicator(
       onRefresh: load,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -606,10 +731,10 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
                   child: Semantics(
                     header: true,
                     child: Text(
-                      'Staff',
+                      'STAFF',
                       style: ScheduleType.cardTitle.copyWith(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ),
@@ -652,22 +777,48 @@ class _VenueUsersScreenState extends State<VenueUsersScreen> {
                 ],
               ),
             ),
-          for (final u in users)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: _StaffRow(
-                key: ValueKey('vm-users-row-${u.id}'),
-                user: u,
-                selecting: selecting,
-                selected: selected.containsKey(u.id),
-                onTap: () => selecting ? _toggle(u) : _openProfile(u),
-                onLongPress: () => _quickActions(u),
-                semanticActions: {
-                  for (final (action, label, _) in _actionsFor(u))
-                    CustomSemanticsAction(label: label): () => _run(action, u),
-                },
-              ),
+          Material(
+            color: Theme.of(context).brightness == Brightness.dark
+                ? const Color(0xFF292C34)
+                : Colors.white,
+            borderRadius: BorderRadius.circular(17),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (var i = 0; i < users.length; i++) ...[
+                  if (i > 0)
+                    Divider(
+                      height: 1,
+                      indent: selecting ? 88 : 58,
+                      endIndent: 12,
+                      color: Theme.of(
+                        context,
+                      ).dividerColor.withValues(alpha: .15),
+                    ),
+                  Opacity(
+                    opacity: widget.picker && users[i].available == false
+                        ? .45
+                        : 1,
+                    child: _StaffRow(
+                      key: ValueKey('vm-users-row-${users[i].id}'),
+                      user: users[i],
+                      selecting: selecting,
+                      selected: selected.containsKey(users[i].id),
+                      onTap: () => selecting
+                          ? _toggle(users[i])
+                          : _openProfile(users[i]),
+                      onLongPress: (anchor) => _quickActions(users[i], anchor),
+                      semanticActions: {
+                        for (final (action, label, _) in _actionsFor(users[i]))
+                          CustomSemanticsAction(label: label): () =>
+                              _run(action, users[i]),
+                      },
+                    ),
+                  ),
+                ],
+              ],
             ),
+          ),
           if (users.length < total)
             TextButton(
               onPressed: loading ? null : () => load(more: true),
@@ -686,48 +837,97 @@ class _StaffRow extends StatelessWidget {
     required this.selecting,
     required this.selected,
     required this.onTap,
-    required this.onLongPress,
-    required this.semanticActions,
+    this.onLongPress,
+    this.semanticActions = const {},
   });
   final DirectoryUser user;
   final bool selecting, selected;
-  final VoidCallback onTap, onLongPress;
+  final VoidCallback onTap;
+  final ValueChanged<Rect>? onLongPress;
   final Map<CustomSemanticsAction, VoidCallback> semanticActions;
   @override
-  Widget build(BuildContext context) => Semantics(
-    container: true,
-    customSemanticsActions: semanticActions,
-    selected: selecting ? selected : null,
-    child: VmStaffRow(
-      name: user.name,
-      role: user.jobRoleName,
-      onTap: onTap,
-      onLongPress: onLongPress,
-      leading: selecting ? _SquareCheck(checked: selected) : null,
-      nameSuffix: [
-        if (user.isFavourite) ...[
-          const SizedBox(width: 6),
-          const Icon(
-            Icons.favorite,
-            size: 15,
-            color: Color(0xFFE11D48),
-            semanticLabel: 'Favourite',
+  Widget build(BuildContext context) => Builder(
+    builder: (rowContext) => Semantics(
+      container: true,
+      customSemanticsActions: selecting ? const {} : semanticActions,
+      selected: selecting ? selected : null,
+      child: RawGestureDetector(
+        gestures: {
+          if (!selecting && onLongPress != null)
+            LongPressGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  LongPressGestureRecognizer
+                >(
+                  () => LongPressGestureRecognizer(
+                    duration: const Duration(milliseconds: 450),
+                  ),
+                  (instance) => instance
+                    ..gestureSettings = const DeviceGestureSettings(
+                      touchSlop: 9,
+                    )
+                    ..onLongPress = () {
+                      final box = rowContext.findRenderObject()! as RenderBox;
+                      onLongPress!(box.localToGlobal(Offset.zero) & box.size);
+                    },
+                ),
+        },
+        child: InkWell(
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 72),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  if (selecting) ...[
+                    _SquareCheck(checked: selected),
+                    const SizedBox(width: 10),
+                  ],
+                  StaffInitialsSquare(name: user.name, size: 36, radius: 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          user.name,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            height: 1.38,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (user.jobRoleName != null)
+                          Text(
+                            user.jobRoleName!,
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.36,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (user.available != null) ...[
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        heightFactor: 1,
+                        child: _AvailabilityBadge(available: user.available!),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
-        ],
-        if (user.isEmergency) ...[
-          const SizedBox(width: 4),
-          const Icon(
-            Icons.warning_amber_rounded,
-            size: 15,
-            color: Color(0xFFB45309),
-            semanticLabel: 'Emergency cover',
-          ),
-        ],
-      ],
-      // Only a server-evaluated window yields a badge; unknown shows none.
-      trailing: user.available == null
-          ? null
-          : _AvailabilityBadge(available: user.available!),
+        ),
+      ),
     ),
   );
 }
@@ -777,15 +977,21 @@ class _RoundButton extends StatelessWidget {
     child: Tooltip(
       message: tooltip,
       child: Material(
-        color: Colors.white,
-        shape: const CircleBorder(side: BorderSide(color: _rowBorder)),
+        color: Theme.of(context).brightness == Brightness.dark
+            ? const Color(0xFF30323A)
+            : const Color(0xFFEBEBF0),
+        shape: const CircleBorder(),
         child: InkWell(
           customBorder: const CircleBorder(),
           onTap: onPressed,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              Icon(icon, size: 22, color: staffNavy),
+              Icon(
+                icon,
+                size: 22,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
               if (dot)
                 const Positioned(
                   top: 11,
@@ -806,90 +1012,21 @@ class _PillButton extends StatelessWidget {
   final VoidCallback onPressed;
   @override
   Widget build(BuildContext context) => Material(
-    color: Colors.white,
-    shape: const StadiumBorder(side: BorderSide(color: _rowBorder)),
+    color: Colors.transparent,
+    shape: const StadiumBorder(),
     child: InkWell(
       customBorder: const StadiumBorder(),
       onTap: onPressed,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 38, minWidth: 64),
+        constraints: const BoxConstraints(minHeight: 44, minWidth: 64),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Center(
             widthFactor: 1,
             child: Text(
               label,
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: staffNavy,
-              ),
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
             ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class _TagChip extends StatelessWidget {
-  const _TagChip({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-    this.removable = false,
-  });
-  final String label;
-  final bool selected, removable;
-  final VoidCallback onTap;
-  @override
-  Widget build(BuildContext context) => Semantics(
-    button: true,
-    selected: selected,
-    child: Material(
-      color: selected ? Colors.black : Colors.white,
-      shape: StadiumBorder(
-        side: BorderSide(color: selected ? Colors.black : _rowBorder),
-      ),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AnimatedSize(
-                duration: ShiftMotion.reduced(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 200),
-                curve: Curves.easeOutCubic,
-                child: selected && !removable
-                    ? const Padding(
-                        padding: EdgeInsets.only(right: 5),
-                        child: Icon(Icons.check, size: 14, color: Colors.white),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: selected ? Colors.white : staffNavy,
-                ),
-              ),
-              if (removable) ...[
-                const SizedBox(width: 4),
-                const Icon(
-                  Icons.close,
-                  size: 14,
-                  color: staffNavy,
-                  semanticLabel: 'Clear filter',
-                ),
-              ],
-            ],
           ),
         ),
       ),
@@ -954,203 +1091,139 @@ class _UsersSkeleton extends StatelessWidget {
   );
 }
 
-/// Long-press preview + action menu. Loads the profile on open for the
-/// WORK PROFILE preview; never offers removal from the team.
 class _QuickActionsOverlay extends StatelessWidget {
   const _QuickActionsOverlay({
     required this.user,
-    required this.profile,
+    required this.anchor,
     required this.actions,
+    required this.animation,
   });
   final DirectoryUser user;
-  final Future<VenueStaffProfile> profile;
+  final Rect anchor;
+  final Animation<double> animation;
   final List<(_QuickAction, String, IconData)> actions;
   @override
-  Widget build(BuildContext context) => SafeArea(
-    child: GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onTap: () => Navigator.pop(context),
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 32, 24, 24),
-          child: GestureDetector(
-            // Taps inside the cards must not dismiss.
-            onTap: () {},
-            child: Material(
-              key: const ValueKey('vm-quick-actions'),
-              type: MaterialType.transparency,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(18),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(24),
-                      ),
-                      child: FutureBuilder<VenueStaffProfile>(
-                        future: profile,
-                        builder: (context, snapshot) => Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Center(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 6,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFE5E4E0),
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  user.name.toUpperCase(),
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: .4,
-                                    color: staffNavy,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      if ((snapshot.data?.jobRoleName ??
-                                              user.jobRoleName) !=
-                                          null)
-                                        Text(
-                                          (snapshot.data?.jobRoleName ??
-                                              user.jobRoleName)!,
-                                          style: const TextStyle(
-                                            fontSize: 14,
-                                            color: staffMuted,
-                                          ),
-                                        ),
-                                      if (snapshot.hasData)
-                                        StaffWorkProfile(
-                                          profile: snapshot.data!,
-                                        )
-                                      else if (snapshot.hasError)
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            top: 14,
-                                          ),
-                                          child: Text(
-                                            staffErrorMessage(
-                                              snapshot.error!,
-                                              action: 'view',
-                                            ),
-                                            style: const TextStyle(
-                                              color: ScheduleTokens.errorText,
-                                            ),
-                                          ),
-                                        )
-                                      else
-                                        const Padding(
-                                          padding: EdgeInsets.only(top: 18),
-                                          child: LinearProgressIndicator(
-                                            minHeight: 3,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                StaffInitialsSquare(name: user.name, size: 112),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    FutureBuilder<VenueStaffProfile>(
-                      future: profile,
-                      builder: (context, snapshot) {
-                        final gone =
-                            snapshot.hasError && isNotAssigned(snapshot.error!);
-                        return Align(
-                          alignment: Alignment.centerLeft,
-                          child: FractionallySizedBox(
-                            widthFactor: 0.7,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(vertical: 6),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  for (final action in actions)
-                                    InkWell(
-                                      key: ValueKey(
-                                        'vm-quick-action-${action.$1.name}',
-                                      ),
-                                      onTap: gone
-                                          ? null
-                                          : () => Navigator.pop(
-                                              context,
-                                              action.$1,
-                                            ),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 16,
-                                          vertical: 9,
-                                        ),
-                                        child: Row(
-                                          children: [
-                                            Icon(
-                                              action.$3,
-                                              size: 21,
-                                              color: gone
-                                                  ? staffMuted
-                                                  : staffNavy,
-                                            ),
-                                            const SizedBox(width: 12),
-                                            Flexible(
-                                              child: Text(
-                                                action.$2,
-                                                style: TextStyle(
-                                                  fontSize: 16,
-                                                  fontWeight: FontWeight.w500,
-                                                  color: gone
-                                                      ? staffMuted
-                                                      : staffNavy,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ],
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final surface = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF292C34)
+        : Colors.white;
+    final top = media.padding.top + 12.0;
+    final bottom = media.size.height - media.padding.bottom - 12.0;
+    final width = math.min(260.0, media.size.width - 36);
+    final menuHeight = math
+        .min(
+          actions.length * math.max(48.0, 40.0 * media.textScaler.scale(1)),
+          bottom - top,
+        )
+        .toDouble();
+    final rowTop = anchor.top
+        .clamp(top, math.max(top, bottom - anchor.height))
+        .toDouble();
+    final above = rowTop + anchor.height + 10 + menuHeight > bottom;
+    final menuTop =
+        (above ? rowTop - 10 - menuHeight : rowTop + anchor.height + 10)
+            .clamp(top, math.max(top, bottom - menuHeight))
+            .toDouble();
+    final curve = animation.drive(CurveTween(curve: Curves.easeOutCubic));
+    return Stack(
+      children: [
+        Positioned(
+          left: anchor.left,
+          top: rowTop,
+          width: anchor.width,
+          child: ExcludeSemantics(
+            child: IgnorePointer(
+              child: ScaleTransition(
+                scale: Tween(
+                  begin: 1.0,
+                  end: ShiftMotion.reduced(context) ? 1.0 : 1.012,
+                ).animate(curve),
+                child: Material(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(15),
+                  elevation: 5,
+                  child: _StaffRow(
+                    user: user,
+                    selecting: false,
+                    selected: false,
+                    onTap: () {},
+                  ),
                 ),
               ),
             ),
           ),
         ),
-      ),
-    ),
-  );
+        Positioned(
+          left: (anchor.right - width).clamp(
+            18.0,
+            media.size.width - width - 18,
+          ),
+          top: menuTop,
+          width: width,
+          child: FadeTransition(
+            opacity: curve,
+            child: ScaleTransition(
+              alignment: above ? Alignment.bottomRight : Alignment.topRight,
+              scale: Tween(begin: .96, end: 1.0).animate(curve),
+              child: Material(
+                key: const ValueKey('vm-quick-actions'),
+                color: surface,
+                elevation: 8,
+                borderRadius: BorderRadius.circular(14),
+                clipBehavior: Clip.antiAlias,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: menuHeight),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < actions.length; i++) ...[
+                          if (i > 0)
+                            Divider(
+                              height: 1,
+                              color: Theme.of(
+                                context,
+                              ).dividerColor.withValues(alpha: .15),
+                            ),
+                          InkWell(
+                            key: ValueKey(
+                              'vm-quick-action-${actions[i].$1.name}',
+                            ),
+                            autofocus: i == 0,
+                            onTap: () => Navigator.pop(context, actions[i].$1),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 48),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 15,
+                                  vertical: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        actions[i].$2,
+                                        style: const TextStyle(fontSize: 14),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Icon(actions[i].$3, size: 20),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
