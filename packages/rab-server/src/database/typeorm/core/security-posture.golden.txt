@@ -167,6 +167,8 @@ execute|ai_skill_limit_guard()|crewflow|true
 execute|ai_usage_purge_expired(interval)|PUBLIC|false
 execute|ai_usage_purge_expired(interval)|crewflow_app|true
 execute|ai_usage_purge_expired(interval)|crewflow|true
+execute|attendance_staff_punch_guard()|crewflow_app|false
+execute|attendance_staff_punch_guard()|crewflow|true
 execute|audit_existing_user_ids(uuid[])|PUBLIC|false
 execute|audit_existing_user_ids(uuid[])|crewflow_app|true
 execute|audit_existing_user_ids(uuid[])|crewflow|true
@@ -609,6 +611,7 @@ owner|function|ai_purge_expired_conversations(interval,integer,boolean)|crewflow
 owner|function|ai_settings_writer()|crewflow|definer=false
 owner|function|ai_skill_limit_guard()|crewflow|definer=false
 owner|function|ai_usage_purge_expired(interval)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|attendance_staff_punch_guard()|crewflow|definer=false
 owner|function|audit_existing_user_ids(uuid[])|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|audit_identity_violations(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|audit_identity_violations_in(uuid,uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
