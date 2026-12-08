@@ -175,8 +175,12 @@ test.describe('Venue Offers pipeline', () => {
       for (const [label, lanes] of Object.entries(TAB_LANES)) {
         await tabs.getByRole('tab', { name: new RegExp(`^${label}`) }).click();
         await expect(tabs.getByRole('tab', { name: new RegExp(`^${label}`) })).toHaveAttribute('aria-selected', 'true');
-        await expect(page.locator('.pipeline-column')).toHaveCount(lanes.length);
-        expect(await page.locator('.pipeline-column').evaluateAll((els) => els.map((el) => el.getAttribute('data-stage')))).toEqual(lanes);
+        // One continuous board (owner-approved new UI): every lane is rendered, grouped into one tab panel per tab, and
+        // a tab scrolls the board to its panel. The tab's lanes are the ones inside its panel, in order.
+        const section = page.locator(`[data-pipeline-section="${label.toLowerCase()}"]`);
+        await expect(section).toHaveAttribute('role', 'tabpanel');
+        await expect(section.locator('.pipeline-column')).toHaveCount(lanes.length);
+        expect(await section.locator('.pipeline-column').evaluateAll((els) => els.map((el) => el.getAttribute('data-stage')))).toEqual(lanes);
         let inTab = 0;
         for (const lane of lanes) {
           const cards = await page.locator(`.pipeline-column[data-stage="${lane}"] .pipeline-card`).count();
@@ -241,7 +245,8 @@ test.describe('Venue Offers pipeline', () => {
       await expect(tabs.getByRole('tab', { name: /^Closed/ })).toBeFocused();
       await expect(tabs.getByRole('tab', { name: /^Closed/ })).toHaveAttribute('aria-selected', 'true');
       await expect(page).toHaveURL(/[?&]tab=closed/);
-      expect(await page.locator('.pipeline-column').evaluateAll((els) => els.map((el) => el.getAttribute('data-stage')))).toEqual(TAB_LANES.Closed);
+      expect(await page.locator('[data-pipeline-section="closed"] .pipeline-column').evaluateAll((els) => els.map((el) => el.getAttribute('data-stage')))).toEqual(TAB_LANES.Closed);
+      expect(await page.locator('.pipeline-column').evaluateAll((els) => els.map((el) => el.getAttribute('data-stage')))).toEqual(Object.values(TAB_LANES).flat());
       expect(await button.boundingBox()).toEqual(before);
     });
   }
@@ -272,12 +277,12 @@ test.describe('Detail panels', () => {
     await page.screenshot({ path: path.join(SHOTS, 'vm-panel-assigned-staff.png') });
   });
 
-  test('Staff panel: "+2 More" → Notes, Staff reviews; overview, Venue Manager filter, shift review', async ({ page }) => {
+  test('Staff panel: "+3 More" → Notes, Staff reviews, Documents; overview, Venue Manager filter, shift review', async ({ page }) => {
     const state = await fixtures(page);
     await page.goto('/');
     await page.waitForLoadState('networkidle');
     await page.evaluate(() => document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: 'staff-15', type: 'staff' } })));
-    const more = page.getByRole('button', { name: /2 More/ });
+    const more = page.getByRole('button', { name: /3 More/ });
     await more.click();
     await expect(page.getByRole('menuitem', { name: /Notes/ })).toBeVisible();
     await settled(page);

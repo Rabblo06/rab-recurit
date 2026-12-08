@@ -18,7 +18,14 @@ String _two(int value) => value.toString().padLeft(2, '0');
 /// Label rule (owner): before the start "Your shift starts in" on a red tint;
 /// once started an elapsed label ("Shift in progress", "Time on shift") on
 /// mint — never "started in" for a time still in the future.
-enum ShiftCountdownPhase { beforeStart, inProgress, onShift, worked, ended }
+enum ShiftCountdownPhase {
+  beforeStart,
+  overdue,
+  inProgress,
+  onShift,
+  worked,
+  ended,
+}
 
 /// Presentational HOURS / MINUTES / SECONDS panel. [seconds] is computed by
 /// the caller from a server-anchored clock; null renders "—" (no device-clock
@@ -41,12 +48,15 @@ class ShiftCountdownPanel extends StatelessWidget {
     heading: switch (phase) {
       ShiftCountdownPhase.beforeStart => 'Your shift starts in',
       ShiftCountdownPhase.inProgress => 'Shift in progress',
+      ShiftCountdownPhase.overdue => 'Clock-in overdue',
       ShiftCountdownPhase.onShift => 'Time on shift',
       ShiftCountdownPhase.worked => 'Time worked',
       ShiftCountdownPhase.ended => 'Shift ended',
     },
     seconds: phase == ShiftCountdownPhase.ended ? null : seconds,
-    warning: phase == ShiftCountdownPhase.beforeStart,
+    warning:
+        phase == ShiftCountdownPhase.beforeStart ||
+        phase == ShiftCountdownPhase.overdue,
   );
 
   final String heading;

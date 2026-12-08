@@ -1,5 +1,6 @@
 import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignment-time';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { STAFF_ROLE_ALIAS, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { isReportFinalisable, isReportReady } from './report-readiness';
 import { ReportActions, reportActions } from './report-actions';
 import { DeliveryCounts, REPORT_IN_HISTORY_SQL, REPORT_NEEDS_ATTENTION_SQL, ReportLifecycle, reportLifecycle } from './report-lifecycle';
@@ -299,12 +300,14 @@ export class ShiftReportService {
       sa.check_in_location_verified AS "checkInLocationVerified", a.clock_in_method AS "clockInMethod",
       a.clock_in_reason AS "clockInReason", a.clock_out_reason AS "clockOutReason",
       (SELECT cu.first_name || ' ' || cu.last_name FROM core."user" cu WHERE cu.id = a.clock_in_by) AS "clockInByName",
-      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName"
+      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName",
+      prj.name AS "personRoleName"
       FROM ${t.shift_assignment} sa JOIN ${t.shift} s ON s.id=sa.shift_id JOIN ${t.staff_profile} sp ON sp.id=sa.staff_profile_id JOIN core."user" u ON u.id=sp.user_id
       LEFT JOIN ${t.attendance} a ON a.shift_assignment_id=sa.id
+      ${staffRoleJoinSql('sa')} LEFT JOIN ${t.job_role} prj ON prj.id = ${STAFF_ROLE_ALIAS}.job_role_id
       WHERE sa.shift_id=$1 AND sa.status IN ('confirmed','completed','no_show') ORDER BY u.first_name,u.last_name,sa.id`, [shiftId]);
     const seatFields = await this.fieldPolicy.resolveTx(manager, ctx, 'attendance');
-    const staff: ShiftReportStaffRow[] = rows.map((r: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
+    const staff: ShiftReportStaffRow[] = rows.map(({ personRoleName, ...r }: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: personRoleName ?? summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
       clockInAt: r.clockInAt ? new Date(r.clockInAt).toISOString() : null, clockOutAt: r.clockOutAt ? new Date(r.clockOutAt).toISOString() : null,
       earnedPence: r.earnedPence == null ? null : assertSafePence(Number(r.earnedPence), 'attendance.earned_pence'), locationVerified: !!r.locationVerified, performanceReviewed: !!r.performanceReviewed,
       attendanceReviewed: !!r.attendanceReviewedAt, attendanceReviewedAt: r.attendanceReviewedAt ? new Date(r.attendanceReviewedAt).toISOString() : null,

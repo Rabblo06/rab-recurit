@@ -1,4 +1,4 @@
-import '../../core/theme/display_labels.dart';
+import '../../core/widgets/crew_spinner.dart';
 import '../../core/widgets/schedule_feedback.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -26,6 +26,13 @@ class VenueSentShiftsScreen extends StatefulWidget {
 
 class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
   String query = '';
+  final search = TextEditingController();
+
+  void clearFilters() {
+    search.clear();
+    query = '';
+    _select('all');
+  }
 
   /// Server view (`/shifts/sent?view=`): All never contains expired requests; Expired holds only those.
   String get view => context.read<VenueManagerProvider>().sentView;
@@ -87,39 +94,62 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
   void dispose() {
     _realtime?.removeListener(_realtimeChanged);
     _poll.dispose();
+    search.dispose();
     super.dispose();
   }
 
   Future<void> create() async {
-    await Navigator.of(
+    final created = await Navigator.of(
       context,
     ).push<String>(MaterialPageRoute(builder: (_) => const SendShiftScreen()));
-    if (mounted) context.read<VenueManagerProvider>().refresh();
+    if (mounted) {
+      if (created != null) clearFilters();
+      context.read<VenueManagerProvider>().refresh();
+    }
   }
 
   Future<void> filters() async {
-    await showScheduleSheet<void>(
+    var pending = view;
+    final result = await showScheduleSheet<String>(
       context: context,
-      builder: (sheet) => Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final entry in views.entries)
-            ListTile(
-              title: Text(entry.key == 'all' ? 'All shifts' : entry.value),
-              trailing: view == entry.key ? const Icon(Icons.check) : null,
-              onTap: () {
-                Navigator.pop(sheet);
-                _select(entry.key);
-              },
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, update) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final entry in views.entries)
+              ListTile(
+                title: Text(entry.key == 'all' ? 'All shifts' : entry.value),
+                trailing: Icon(
+                  pending == entry.key
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                ),
+                onTap: () => update(() => pending = entry.key),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(sheet, pending),
+              child: const Text('Show shifts'),
             ),
-        ],
+            TextButton(
+              onPressed: () => Navigator.pop(sheet),
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
       ),
     );
+    if (mounted && result != null) _select(result);
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: ScheduleTokens.homeBackground,
+    backgroundColor: Theme.of(context).brightness == Brightness.dark
+        ? Theme.of(context).colorScheme.surface
+        : ScheduleTokens.homeBackground,
     body: SafeArea(
       bottom: false,
       child: Column(
@@ -140,7 +170,7 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                 ),
                 _CircleButton(
                   diameter: 44,
-                  background: ScheduleTokens.accent,
+                  background: Colors.black,
                   tooltip: 'Send Shift',
                   onPressed: create,
                   icon: Icons.add,
@@ -149,8 +179,8 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
               ],
             ),
           ),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 18),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -159,7 +189,7 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                   style: TextStyle(
                     fontSize: 23,
                     fontWeight: FontWeight.w700,
-                    color: Color(0xFF0F172A),
+                    color: Theme.of(context).colorScheme.onSurface,
                   ),
                 ),
                 SizedBox(height: 3),
@@ -190,12 +220,13 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                           final source = rows ?? const <SentShift>[];
                           final groups = source
                               .where(
-                                (shift) => '${shift.venue} ${shift.role}'
-                                    .toLowerCase()
-                                    .contains(query.toLowerCase()),
+                                (shift) =>
+                                    '${shift.venue} ${shift.role} ${shift.partyName ?? ''}'
+                                        .toLowerCase()
+                                        .contains(query.trim().toLowerCase()),
                               )
                               .toList();
-                          return RefreshIndicator(
+                          return CrewRefreshIndicator(
                             onRefresh: p.refresh,
                             child: ListView(
                               padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
@@ -262,8 +293,26 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                                           boxShadow: ScheduleTokens.homeShadows,
                                         ),
                                         child: TextField(
-                                          style: const TextStyle(fontSize: 14),
-                                          decoration: const InputDecoration(
+                                          controller: search,
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            color: ScheduleTokens.ink,
+                                          ),
+                                          decoration: InputDecoration(
+                                            suffixIcon: query.isEmpty
+                                                ? null
+                                                : IconButton(
+                                                    tooltip: 'Clear search',
+                                                    icon: const Icon(
+                                                      Icons.close,
+                                                    ),
+                                                    onPressed: () {
+                                                      search.clear();
+                                                      setState(
+                                                        () => query = '',
+                                                      );
+                                                    },
+                                                  ),
                                             isDense: true,
                                             hintText: 'Search shifts…',
                                             hintStyle: TextStyle(
@@ -307,7 +356,7 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                                 ),
                                 const SizedBox(height: 12),
                                 SizedBox(
-                                  height: 30,
+                                  height: 48,
                                   child: ListView(
                                     scrollDirection: Axis.horizontal,
                                     children: [
@@ -354,12 +403,25 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                                   ),
                                 ),
                                 const SizedBox(height: 16),
+                                Row(
+                                  children: [
+                                    const Expanded(
+                                      child: Text(
+                                        'Your shifts',
+                                        style: TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    Text('${groups.length} shifts'),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
                                 if (loadingView)
                                   const Padding(
                                     padding: EdgeInsets.all(24),
-                                    child: Center(
-                                      child: CircularProgressIndicator(),
-                                    ),
+                                    child: Center(child: CrewSpinner()),
                                   )
                                 else if (viewError != null)
                                   const ScheduleMessageCard(
@@ -382,6 +444,11 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
                                               : 'No sent shifts match this view.',
                                           style: ScheduleTokens.body,
                                         ),
+                                        if (query.isNotEmpty || view != 'all')
+                                          TextButton(
+                                            onPressed: clearFilters,
+                                            child: const Text('Clear filters'),
+                                          ),
                                         if ((p.sentSubmitted ?? 0) == 0) ...[
                                           const SizedBox(height: 8),
                                           const Text(
@@ -535,7 +602,7 @@ class SentShiftCard extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
         decoration: BoxDecoration(
-          color: look.card,
+          color: const Color(0xFFFDEEE6),
           borderRadius: BorderRadius.circular(20),
         ),
         child: Column(
@@ -562,15 +629,6 @@ class SentShiftCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 12),
-                if (submitted != null)
-                  Expanded(
-                    child: Text(
-                      sentAgo(submitted, now ?? DateTime.now()),
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.right,
-                      style: const TextStyle(fontSize: 12.5, color: _grey),
-                    ),
-                  ),
               ],
             ),
             const SizedBox(height: 10),
@@ -582,7 +640,7 @@ class SentShiftCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        shift.venue,
+                        shift.title,
                         style: const TextStyle(
                           fontSize: 20,
                           height: 1.15,
@@ -590,9 +648,14 @@ class SentShiftCard extends StatelessWidget {
                           color: _ink,
                         ),
                       ),
+                      if (shift.title != shift.role)
+                        Text(
+                          shift.role,
+                          style: const TextStyle(fontSize: 12, color: _grey),
+                        ),
                       const SizedBox(height: 4),
                       Text(
-                        displayRoleName(shift.role),
+                        shift.venue,
                         style: const TextStyle(fontSize: 14, color: _grey),
                       ),
                     ],
@@ -601,7 +664,7 @@ class SentShiftCard extends StatelessWidget {
                 if (openable) ...[
                   const SizedBox(width: 12),
                   _CircleButton(
-                    diameter: 40,
+                    diameter: 44,
                     background: Colors.white,
                     tooltip: 'View sent shift',
                     onPressed: () => vmPush(
@@ -649,6 +712,15 @@ class SentShiftCard extends StatelessWidget {
                     style: const TextStyle(fontSize: 13, color: _grey),
                   ),
                 ),
+                if (submitted != null)
+                  Expanded(
+                    child: Text(
+                      sentAgo(submitted, now ?? DateTime.now()),
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(fontSize: 12.5, color: _grey),
+                    ),
+                  ),
               ],
             ),
           ],
@@ -662,7 +734,9 @@ class SentShiftCard extends StatelessWidget {
     children: [
       Icon(icon, size: 15, color: _grey),
       const SizedBox(width: 6),
-      Text(text, style: const TextStyle(fontSize: 13, color: _ink)),
+      Flexible(
+        child: Text(text, style: const TextStyle(fontSize: 13, color: _ink)),
+      ),
     ],
   );
 }
