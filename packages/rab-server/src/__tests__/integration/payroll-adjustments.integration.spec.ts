@@ -396,17 +396,27 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
 
     // (a) Before the cutover both copies are read: staff 0's profile in its home copy names staff 0, a second copy of the
     // same profile id in the other schema names someone else (C) → refused (23514). The same insert without the planted
-    // copy is accepted above (the guard-test line). On an HWS-on CI database the workspace is already 'verified': its state
-    // row is lifted for this case (a workspace not cut over yet) and put back in finally.
+    // copy is accepted above (the guard-test line). On an HWS-on CI database the cutover is ACTIVE, so "not cut over yet"
+    // cannot exist there: a workspace without a 'verified' state is refused outright ("being upgraded", 42501), which is
+    // what this case proves instead (the state row lifted, then put back in finally).
+    const [{ active }] = await adminDataSource.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS active`);
     const restorePre = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, null);
-    await adminDataSource.query(
-      `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
-    try {
-      await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
-    } finally {
-      await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
-      await restorePre();
+    if (active) {
+      try {
+        await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: 'this workspace is being upgraded' });
+      } finally {
+        await restorePre();
+      }
+    } else {
+      await adminDataSource.query(
+        `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
+      try {
+        await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
+      } finally {
+        await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
+        await restorePre();
+      }
     }
 
     // (b) After 'verified' only the workspace schema counts: a profile that exists only in the stale core copy (naming the

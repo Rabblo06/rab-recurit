@@ -12,7 +12,7 @@ import {
   CORE_CORRECTION_POLICY_SQL,
   CORE_CORRECTION_SCOPE_HASH,
 } from '../../database/typeorm/workspace-schema/attendance-staff-scope-sql';
-import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { overrideCutoverState, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * M4 design §11 LOW finding (DRAFT SQL, throwaway databases only): AttendanceStaffScopeRls1786722100000, the fifth enforcement
@@ -50,6 +50,10 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
   let profileB = '';
   let freeSeat = '';
   let freeProfileId = '';
+  /** The free staff member's seat on a shift that started an hour ago (its clock-in window is open now: the punch guard admits a live clock-in). */
+  let liveSeat = '';
+  let shiftNow = '';
+  let restoreCutover: (() => Promise<void>) | undefined;
   const corrections = { a: '', b: '' };
   let shiftX = '';
   const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
@@ -61,6 +65,10 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
     await app.connect();
     w = await seedWorkspace(admin, `attscope-${SFX}`);
     other = await seedWorkspace(admin, `attscope-other-${SFX}`);
+    // core.attendance is the copy requests use while HWS is off. On an HWS-on CI database the throwaway workspace is cut over,
+    // and the core fence (42501) would refuse every runtime write before the policy under test (a refusal for the wrong
+    // reason). The workspace is taken out of the cutover for this spec and its state is put back in afterAll.
+    restoreCutover = await overrideCutoverState(admin, w.id, w.org, null);
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     for (const k of Object.keys(users) as Array<keyof typeof users>) {
       users[k] = await one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'AttScope', $3, 'active') RETURNING id`, [
@@ -128,6 +136,9 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
     att.yB = await attend(shiftY, profileB);
     freeSeat = await seat(shiftX, freeProfile);
     freeProfileId = freeProfile;
+    const { s: nowStart, e: nowEnd } = (await admin.query(`SELECT now() - interval '1 hour' AS s, now() + interval '7 hours' AS e`)).rows[0] as { s: Date; e: Date };
+    shiftNow = await shift(venueX, nowStart.toISOString(), nowEnd.toISOString());
+    liveSeat = await seat(shiftNow, freeProfile);
     for (const [a, label] of [[att.xA, 'a'], [att.xB, 'b']] as const) {
       corrections[label] = await one(
         `INSERT INTO core.attendance_correction (organisation_id, workspace_id, attendance_id, field, old_value, new_value, reason, corrected_by)
@@ -142,6 +153,7 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
     for (const table of ['attendance_correction', 'attendance', 'shift_assignment', 'shift', 'manager_venue', 'venue', 'job_role', 'staff_profile', 'manager_profile']) {
       await admin?.query(`DELETE FROM core.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     }
+    await restoreCutover?.().catch(() => undefined);
     await app?.end();
     await admin?.end();
   });
@@ -241,19 +253,25 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
   });
 
   it('positive paths still work as the runtime login: own clock-in INSERT, own clock-out UPDATE, on-behalf punches by a Manager and the venue Venue Manager', async () => {
-    const inserted = await as({ user: users.stranger }, async () =>
-      (
-        await app.query(
-          `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status)
-           VALUES ($1, $2, $3, $4, $5, now(), 'clocked_in') RETURNING id`,
-          [w.org, w.id, freeSeat, shiftX, freeProfileId],
-        )
-      ).rowCount,
-    );
-    expect(inserted).toBe(1);
+    // The staff member's own punches are the live ones the punch guard (AttendanceStaffPunchGuard1786723220000) admits: a
+    // clock-in at server time inside the booking's clock-in window, then the clock-out of that open row at server time.
+    const own = await as({ user: users.stranger }, async () => {
+      const inserted = await app.query(
+        `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, status, clock_in_method)
+         VALUES ($1, $2, $3, $4, $5, clock_timestamp(), 'clocked_in', 'staff') RETURNING id`,
+        [w.org, w.id, liveSeat, shiftNow, freeProfileId],
+      );
+      const clockedOut = await app.query(
+        `UPDATE core.attendance SET clock_out_at = clock_timestamp(), status = 'clocked_out', worked_minutes = 0, earned_pence = 0, clock_out_method = 'manual',
+                updated_at = now()
+          WHERE id = $1 AND status = 'clocked_in'`,
+        [inserted.rows[0].id],
+      );
+      return { inserted: inserted.rowCount, clockedOut: clockedOut.rowCount };
+    });
+    expect(own).toEqual({ inserted: 1, clockedOut: 1 });
     const bump = (who: string, id: string) =>
       as({ user: who }, async () => (await app.query(`UPDATE core.attendance SET clock_out_at = clock_out_at + interval '1 minute' WHERE id = $1`, [id])).rowCount);
-    expect(await bump(users.staffA, att.xA)).toBe(1);
     expect(await bump(users.manager, att.xB)).toBe(1);
     expect(await bump(users.vmX, att.xB)).toBe(1);
     expect(await bump(users.vmY, att.xB)).toBe(0);
