@@ -85,8 +85,10 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
     await manager(users.manager, 'internal', w.id);
     // A second workspace of the SAME organisation (manager_profile's (workspace_id, organisation_id) key), owned by otherManager.
     const sibling = await one(
-      `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $3, 'active', 'CREATING') RETURNING id`,
-      [w.org, users.otherManager, `attscope-sibling-${SFX}`],
+      // name and subdomain are bound separately: their column types differ, so one shared $3 makes Postgres refuse the statement
+      // ("inconsistent types deduced for parameter $3").
+      `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $4, 'active', 'CREATING') RETURNING id`,
+      [w.org, users.otherManager, `attscope-sibling-${SFX}`, `attscope-sibling-${SFX}`],
     );
     await manager(users.otherManager, 'internal', sibling);
     const vmX = await manager(users.vmX, 'venue', w.id);
