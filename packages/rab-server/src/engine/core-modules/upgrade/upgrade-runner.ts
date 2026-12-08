@@ -252,6 +252,11 @@ export class UpgradeRun {
       fresh: boolean;
       attribution: LedgerAttribution | null;
       unrestrictedTarget: boolean;
+      /**
+       * FR-8 (lead ruling on #353): the classification is CURRENT, so a migrations-only release step (deploy-prepare, which
+       * runs the chain without these hooks and writes no logbook row) may have applied the whole chain of an empty database.
+       */
+      chainCurrent?: boolean;
       /** The migrations this start will apply (the locked runner's pendingBefore). Default none. */
       pendingMigrations?: readonly string[];
     },
@@ -291,12 +296,26 @@ export class UpgradeRun {
         minorReleaseResumable = workspaces.every((w) => cursors.has(w.workspaceId));
       }
     }
+    // FR-8 (lead ruling on #353): deploy-prepare applies the chain WITHOUT the logbook hooks, so the API start after a
+    // deploy-prepare run on an empty database sees CURRENT and an empty logbook. That start is a fresh install when the
+    // logbook has no row of any kind and condition (2)'s proof holds now, with every proof table present (zero pages in each,
+    // no workspace schema): nothing was ever recorded or written, so nothing can be skipped or run twice. A populated database
+    // or one with any logbook row keeps the ordinary decision (65 outside local / test).
+    let fresh = input.fresh;
+    if (!fresh && input.chainCurrent === true && ledgerExists && !facts.instance) {
+      const all = await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsSteps: [], lineVersions: [] }));
+      const problems = all.instance + all.workspace === 0 ? freshEvidenceProblems(await this.freshEvidence(session, 'before'), 'after') : ['the logbook has rows'];
+      if (!problems.length) {
+        fresh = true;
+        log(`upgrade ${codeVersion}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`);
+      }
+    }
     const decision = decideUpgradeStart({
       previousVersions: this.previousVersions,
       upgradeFrom: this.upgradeFrom,
       minorReleaseResumable,
       codeVersion,
-      fresh: input.fresh,
+      fresh,
       force,
       ledgerExists,
       hasInstanceRows: facts.instance,
@@ -314,7 +333,8 @@ export class UpgradeRun {
     // whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
     // order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
     // when ALL of these hold:
-    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, or a CHAIN-PARTIAL with the fresh-install proof), or
+    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, a CHAIN-PARTIAL with the fresh-install proof, or a
+    //       CURRENT chain with no logbook row whose proof holds, as a migrations-only deploy-prepare run leaves it), or
     //       'continue' when (3)'s exception applies;
     //   (2) the fresh-install proof holds BEFORE the migrations and again AFTER them: zero pages in core.organisation,
     //       core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no

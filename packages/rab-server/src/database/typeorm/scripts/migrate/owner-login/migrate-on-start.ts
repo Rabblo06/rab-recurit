@@ -501,6 +501,8 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
           fresh,
           attribution: fresh ? null : attributeLedger(c.applied, code),
           unrestrictedTarget: guarded.target === 'local' || guarded.target === 'test',
+          // FR-8: deploy-prepare may have applied the whole chain without the logbook (upgrade-runner.ts decides).
+          chainCurrent: c.state === 'CURRENT',
           // A patch start resumes its .0's failed commands BEFORE these apply (upgrade-runner.ts, order invariant).
           pendingMigrations: pendingBefore,
         });

@@ -11,7 +11,8 @@
  *   whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
  *   order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
  *   when ALL of these hold:
- *     (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, or a CHAIN-PARTIAL with the fresh-install proof), or
+ *     (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, a CHAIN-PARTIAL with the fresh-install proof, or a
+ *         CURRENT chain with no logbook row whose proof holds, as a migrations-only deploy-prepare run leaves it), or
  *         'continue' when (3)'s exception applies;
  *     (2) the fresh-install proof holds BEFORE the migrations and again AFTER them: zero pages in core.organisation,
  *         core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no

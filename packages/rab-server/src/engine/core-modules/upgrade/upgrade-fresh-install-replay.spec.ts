@@ -447,4 +447,76 @@ describe('fresh-install replay rule: through the runner', () => {
     const error = await run('0.8.0', [], PREVIOUS_080, true).beforeApply(session, { fresh: true, attribution: null, unrestrictedTarget: false }).then(() => null, (e: unknown) => e);
     expect(error).toMatchObject({ name: 'FreshInstallReplayRefusedError', decision: 'refused-prior-upgrade-rows' });
   });
+
+  describe('FR-8 (lead ruling on #353): the API start after a migrations-only deploy-prepare run on an empty database', () => {
+    const MIGRATIONS_ONLY = 'upgrade 0.8.0: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install';
+    /** deploy-prepare applied every migration (core.upgrade_migration exists) and wrote no logbook row; nothing is pending. */
+    const chainOnly = () => {
+      mockState.ledgerExists = true;
+    };
+    const startCurrent = async (r: UpgradeRun, unrestrictedTarget: boolean) => {
+      await r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget, chainCurrent: true });
+      await r.afterApply(session);
+    };
+    const refusal = (r: UpgradeRun, unrestrictedTarget: boolean, chainCurrent: boolean) =>
+      r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget, chainCurrent }).then(() => null, (e: unknown) => e);
+
+    it('is a fresh install on a production and on a test target: fresh-replay, 0.7.0 steps before the 0.8.0 migrations step', async () => {
+      for (const unrestrictedTarget of [false, true]) {
+        mockLedger.length = 0;
+        chainOnly();
+        const lines: string[] = [];
+        const r = run('0.8.0', lines);
+        await startCurrent(r, unrestrictedTarget);
+        expect(r.report.decision).toBe('fresh');
+        expect(lines.filter((l) => /fresh install|fresh-install/.test(l))).toEqual([
+          MIGRATIONS_ONLY,
+          'upgrade check (0.8.0): fresh: fresh install: no previous-version check',
+          'upgrade fresh-install decision: fresh-replay; earlier release(s) with instance commands: 0.7.0',
+          'upgrade 0.8.0: fresh install: replaying the instance commands of 0.7.0 first, each under its own step name',
+        ]);
+        expect(names()).toEqual([`${migrationsStepName('0.7.0')}:completed:0.8.0`, `${CUTOVER}:completed:0.8.0`, `${migrationsStepName('0.8.0')}:completed:0.8.0`]);
+      }
+    });
+
+    it('without chainCurrent the same database is refused, 65 on production and refused-populated on a test target (the blocker it fixes)', async () => {
+      chainOnly();
+      expect(await refusal(run('0.8.0', []), false, false)).toMatchObject({ name: 'UpgradeVersionTooOldError' });
+      expect(await refusal(run('0.8.0', []), true, false)).toMatchObject({ name: 'FreshInstallReplayRefusedError', decision: 'refused-populated' });
+    });
+
+    it('is NOT fresh when the database is populated, when the logbook has a workspace row, or when a proof table is absent', async () => {
+      const cases: Array<() => void> = [
+        () => (before = { ...EMPTY, userBytes: 8192 }),
+        () => (before = { ...EMPTY, workspaceSchemas: 1 }),
+        () => (mockState.workspaceRows = 1),
+        () => (before = { ...EMPTY, platformAdminPresent: false }),
+      ];
+      for (const arrange of cases) {
+        before = EMPTY;
+        mockState.workspaceRows = 0;
+        chainOnly();
+        arrange();
+        const lines: string[] = [];
+        expect(await refusal(run('0.8.0', lines), false, true)).toMatchObject({ name: 'UpgradeVersionTooOldError' });
+        expect(lines).not.toContain(MIGRATIONS_ONLY);
+        const test: string[] = [];
+        expect(await refusal(run('0.8.0', test), true, true)).toMatchObject({ name: 'FreshInstallReplayRefusedError' });
+        expect(test).not.toContain(MIGRATIONS_ONLY);
+        expect(mockLedger).toEqual([]);
+      }
+    });
+
+    it('is NOT fresh once any instance row exists (a restart after the replay continues; nothing is replayed twice)', async () => {
+      chainOnly();
+      await startCurrent(run('0.8.0', []), false);
+      const rows = names();
+      const lines: string[] = [];
+      const r = run('0.8.0', lines);
+      await startCurrent(r, false);
+      expect(r.report.decision).toBe('continue');
+      expect(lines).not.toContain(MIGRATIONS_ONLY);
+      expect(names()).toEqual(rows);
+    });
+  });
 });

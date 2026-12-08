@@ -20,6 +20,9 @@
  *   FR-7  review R1 of c6b9e86cb: the same failed first 0.8.0 start, then the documented hotfix start as 0.8.1 (in process,
  *         the testUpgrade seam, 0.8.0 published before it): fresh-replay, 0.7.0's steps before the 0.8.0 and 0.8.1 migrations
  *         steps, exactly 1 activation row.
+ *   FR-8  lead ruling on #353 (deploy-prepare): on an empty database a migrations-only deploy-prepare run applies every
+ *         migration with no logbook row (exit 0); the API's migrate-on-start that follows (HWS on, B1's child start path) is a
+ *         fresh install: fresh-replay, 0.7.0's instance steps before 0.8.0's migrations step, exactly 1 activation, exit 0.
  *
  * Gated like ledger-upgrade.integration.spec.ts (B1's modules and an owner-login disposable cluster).
  */
@@ -150,6 +153,31 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
       `${migrationsStep(V)}:completed:2`,
       `${migrationsStep('0.8.1')}:completed:1`,
     ]);
+  });
+
+  it('FR-8 deploy-prepare on an empty database, then the API start with HWS on: fresh-replay, 0.7.0 then 0.8.0, exactly 1 activation, exit 0', async () => {
+    const db = cl.dbName('fr8');
+    await cl.createDatabase(db);
+    const chain = codeMigrationNames();
+    const prepared = await cl.deployPrepare(db);
+    expect(prepared.exitCode).toBe(0);
+    expect((await cl.migrationNames(db)).length).toBe(chain.length);
+    expect(await cl.ledgerExists(db)).toBe(true);
+    expect(await cl.ledger(db)).toEqual([]);
+    expect(await activations(db)).toBe(0);
+    const out = await B1.start(db, { env: HWS_ON });
+    expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
+    expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`))).toBe(true);
+    expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
+    expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
+    expect(await activations(db)).toBe(1);
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    // A restart (and a second deploy-prepare run, nothing pending) records nothing new.
+    expect((await cl.deployPrepare(db)).exitCode).toBe(0);
+    const again = await B1.start(db, { env: HWS_ON });
+    expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
+    expect(await activations(db)).toBe(1);
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
   });
 
   it('FR-4 refused-populated: a populated database whose whole logbook was deleted is refused (65), nothing applied or recorded', async () => {

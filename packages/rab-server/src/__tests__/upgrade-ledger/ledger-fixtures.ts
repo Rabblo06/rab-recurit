@@ -13,6 +13,7 @@ import { join } from 'node:path';
 
 import { Client } from 'pg';
 
+import { deployPrepare } from '../../database/typeorm/scripts/deploy-prepare';
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../../database/typeorm/scripts/migrate/locked-migration-runner';
 import { MigrateOnStartResult, runMigrateOnStart } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
@@ -251,6 +252,25 @@ export class Cluster {
       },
     );
     return { ...result, lines };
+  }
+
+  /**
+   * FR-8 (lead ruling on #353): ONE migrations-only release step on `db`, as a platform release job runs it before the API
+   * starts: deploy-prepare (deploy-prepare.ts) IN PROCESS, with the REAL locked runner and post-checks and WITHOUT the upgrade
+   * logbook hooks (deploy-prepare passes none), owner login, CREWFLOW_MIGRATION_APPROVAL_MODE=none, every code migration,
+   * and the target pinned to test as in startAs. Resolves to deploy-prepare's exit code and its log lines.
+   */
+  async deployPrepare(db: string): Promise<{ exitCode: number; lines: string[] }> {
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const exitCode = await deployPrepare({
+      env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), CREWFLOW_MIGRATION_APPROVAL_MODE: 'none' } as NodeJS.ProcessEnv,
+      argv: [],
+      log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+      runner: (options) => runLockedMigrations({ ...options, assertTarget: seam, dotenvValues: {} }),
+      deriveGuardEnv: async () => null,
+    });
+    return { exitCode, lines };
   }
 
   /**
