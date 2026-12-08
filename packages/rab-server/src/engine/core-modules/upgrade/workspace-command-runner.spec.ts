@@ -69,12 +69,13 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
-  it('0.8.0 has one workspace command (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts) and no instance command', () => {
-    expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck)])).toEqual([
-      ['AttendanceBreaksReceipts', 1786723530000, 28, false, false],
+  it('0.8.0 has two workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only) and no instance command', () => {
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck), c.writesWorkspaceMetadata])).toEqual([
+      ['AttendanceBreaksReceipts', 1786723530000, 28, false, false, undefined],
+      ['SyncStandardObjects', 1786723550000, undefined, false, false, true],
     ]);
     expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_TypeOrmMigrations');
-    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_AttendanceBreaksReceipts_1786723530000');
+    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_SyncStandardObjects_1786723550000');
   });
 
   it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
@@ -228,6 +229,8 @@ const APPROVED_COMMAND_MODULES = [
   'engine/metadata/standard-objects/standard-universal-identifier.ts',
   'engine/metadata/standard-objects/standard-object-definition.ts',
   'database/typeorm/workspace-schema/standard-objects/standard-object-definitions.ts',
+  // Lead ruling on #353 item C (a): 0.6.0's frozen definitions (type imports and workspace-tables only).
+  'database/typeorm/workspace-schema/standard-objects/standard-object-definitions-0-6.ts',
   'database/typeorm/workspace-schema/workspace-tables.ts',
   // Review A-2: the canonical workspace schema name and the cutover lock statement (import-free).
   'engine/core-modules/tenant/workspace-schema-name.ts',
@@ -378,9 +381,9 @@ describe('Part D (review M1): write counters are compared as a delta', () => {
 });
 
 describe('#166 F2: only data steps may write metadata', () => {
-  it('the flagged commands across every release are exactly [SyncStandardObjects]', () => {
-    const flagged = Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata).map((c) => c.name);
-    expect(flagged).toEqual(['SyncStandardObjects']);
+  it('the flagged commands across every release are exactly the SyncStandardObjects of 0.6.0 and 0.8.0', () => {
+    const flagged = Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata).map((c) => `${c.name}_${c.timestamp}`);
+    expect(flagged).toEqual(['SyncStandardObjects_1786721900000', 'SyncStandardObjects_1786723550000']);
     expect(Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata && c.structure)).toEqual([]);
   });
   it('a command declaring both a structure level and writesWorkspaceMetadata is refused before any statement', async () => {

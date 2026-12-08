@@ -24,5 +24,5 @@ export const PUBLISHED_VERSION_STEPS: Readonly<Record<string, readonly string[]>
     '0.7.0_PayrollRunTransitionGuard_1786723510000',
   ]),
   // Release 0.8.0 (being prepared; may gain steps until it is published).
-  '0.8.0': Object.freeze(['0.8.0_TypeOrmMigrations', '0.8.0_AttendanceBreaksReceipts_1786723530000']),
+  '0.8.0': Object.freeze(['0.8.0_TypeOrmMigrations', '0.8.0_AttendanceBreaksReceipts_1786723530000', '0.8.0_SyncStandardObjects_1786723550000']),
 });
