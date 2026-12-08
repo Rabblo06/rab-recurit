@@ -255,6 +255,34 @@ export class Cluster {
   }
 
   /**
+   * Review L3 of #379 (D6 on a production target): ONE start of the current code on `db`, IN PROCESS, through the real start
+   * path, with the target guard seamed to PRODUCTION at a network host name (a production bind refuses a loopback or
+   * single-label host, planBind F7) and `env` carrying the declared production identity. The child's own production logic
+   * runs unchanged (synthesiseGuardEnv: DB_TARGET=production, the one-time bootstrap flag, PG_EXPECTED_DATABASE_NAME; the
+   * D6 bind with production authority). Only the CONNECTION is resolved as the test cluster's (DB_TARGET / production
+   * authority removed from the environment the locked runner resolves its URL from), because the disposable cluster has
+   * no verified TLS, which a production URL requires. No testUpgrade / testWorkspace seam (they refuse production).
+   */
+  async startProductionDeclared(db: string, host: string, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'production', app: { database: db, host } });
+    const result = await runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), ...env } as NodeJS.ProcessEnv,
+        log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+        runner: (options) => {
+          const connectionEnv: Record<string, string | undefined> = { ...options.env };
+          delete connectionEnv.DB_TARGET;
+          delete connectionEnv.ALLOW_PRODUCTION_DB_COMMANDS;
+          return runLockedMigrations({ ...options, env: connectionEnv as NodeJS.ProcessEnv, assertTarget: seam, dotenvValues: {} });
+        },
+      },
+    );
+    return { ...result, lines };
+  }
+
+  /**
    * FR-8 (lead ruling on #353): ONE migrations-only release step on `db`, as a platform release job runs it before the API
    * starts: deploy-prepare (deploy-prepare.ts) IN PROCESS, with the REAL locked runner and post-checks and WITHOUT the upgrade
    * logbook hooks (deploy-prepare passes none), owner login, CREWFLOW_MIGRATION_APPROVAL_MODE=none, every code migration,

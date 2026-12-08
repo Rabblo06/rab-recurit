@@ -519,7 +519,14 @@ provider's uptime monitor (or any external HTTP checker) at the API through the 
   replays. A release job that runs `deploy-prepare` before the first API start applies every migration but writes no
   logbook row; the replay then happens on the first API start with `CREWFLOW_MIGRATE_ON_START=true` (the production
   compose default), which is still a fresh install (an empty logbook and the emptiness proof). A read-only API (start.sh's
-  migrate-only layout) runs no instance commands at all; that is unchanged by this rule. Refusals:
+  migrate-only layout) runs no instance commands at all; that is unchanged by this rule. **Deployment identity (D6):**
+  that same first API start also auto-binds the deployment identity marker to the declared
+  `CREWFLOW_DEPLOYMENT_ENVIRONMENT` / `CREWFLOW_DEPLOYMENT_ID`, exactly as a normal fresh install does (deploy-prepare
+  itself never binds). The first-declared-starter window therefore runs from the end of the release job until that first
+  API start: whichever migrating process declaring an identity reaches the empty database first binds it. **Start the API
+  promptly after the release job**, and do not point any other deployment's migrating process at the new database in
+  between. A database that is not provably empty (a written proof table, or any logbook row) is never auto-bound; bind it
+  with `db:bind-identity`. Refusals:
   - **Exit 65 ("Nothing was applied"):** the database has no instance row in the logbook but is not provably empty
     (`refused-populated`), or it holds upgrade rows the rule cannot account for (`refused-prior-upgrade-rows`). Restore
     the logbook from the backup the database was upgraded with, or install onto an empty database.

@@ -12557,7 +12557,11 @@ SQL review.
   environment required, production bootstrap flag and declared id, the bind's own planBind checks) is unchanged.
 - **Equivalence with a normal fresh install:** the same bind call, inputs and target authority as when the child installs an
   EMPTY database; the proof is at least as strong on data (five tables, not three, plus an empty logbook). The first-starter
-  race (another deployment's process reaching the empty database first) is the same as for a normal fresh install.
+  race (another deployment's process reaching the empty database first) is the same kind as for a normal fresh install, but
+  its WINDOW is longer (review L1 of #379): it now runs from the end of deploy-prepare until the first API start, because
+  deploy-prepare applies the chain and does not bind (deliberately unchanged in this PR). Mitigation (operational, in
+  OWNER-LOGIN-DEPLOYMENT.md §3.6 (f)): start the API promptly after the release job and point no other deployment's
+  migrating process at the new database in between.
 - **Fail closed:** the flag is reset at every beforeApply and is false when beforeApply never ran or threw; only an explicit
   `true` binds; an unreadable evidence row at bind time throws FreshInstallReplayPostCheckError (68, never served).
 - **Threat considered:** a populated database or one with any logbook row reaching the bind through this path. The FR-8
@@ -12568,6 +12572,17 @@ SQL review.
   `upgrade-fresh-install-replay.spec.ts` (migrationsOnlyFreshInstall true only on the FR-8 branch, false for an ordinary fresh
   install, without chainCurrent, populated / workspace row / absent table / instance row, on restart; re-checked at bind time;
   unreadable row throws), `fresh-install-replay.integration.spec.ts` FR-8 (marker bound to the declared test/<id> after
-  deploy-prepare plus the API start, kept on restart) and FR-9 (populated: refused 65, unbound; logbook row: NOT auto-bound).
+  deploy-prepare plus the API start, kept on restart), FR-9 (populated: refused 65, unbound; logbook row: NOT auto-bound;
+  a workspace-only logbook row: refused-prior-upgrade-rows 65, unbound), FR-10 (production target via the in-process seam with
+  a declared production identity: binds; populated: refused 65, unbound) and FR-11 (afterApply fails after the bind: the
+  marker stays bound with exit 70, as on the EMPTY path).
 - **Residual:** the bootstrapRoles evidence of the CHAIN-PARTIAL proof is not part of FR-8 (by the lead ruling on #353);
   with every identity and tenant table physically empty there is no data an early bind could claim.
+- **Residual (review L2 of #379):** the bind-time re-check and the bind are not atomic against NON-migrating writers of the
+  same fleet: the migration advisory lock excludes other migrating starts, not a Worker or another process that writes a
+  proof table between the re-read and the bind's commit. The same gap exists on the EMPTY path (classification before the
+  chain, bind after it). A row written in that gap is that deployment's own data, so the marker still names the right
+  deployment; it does not let another deployment claim data.
+- **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
+  fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
+  bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.
