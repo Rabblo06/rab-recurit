@@ -1,10 +1,11 @@
 import { expect, test } from '@playwright/test';
+import { addFilter } from './support/filter-menu';
 
 // Live job: playwright.live.config.ts / live/run-live.sh (seeded console organisation). Origins and identity overridable for local runs.
 const BASE_URL = process.env.E2E_WEB_ORIGIN ?? 'http://127.0.0.1:5173';
 // The toolbar's Filter toggle ("Filter" / "Filter 2"), never the open popover's "Remove Status filter" buttons.
 const FILTER_BUTTON = /^Filter(\s*\d+)?$/;
-// Filter values are picked from the popover's <select> (role combobox): the Options popover's column checkboxes carry the
+// Filters are added through support/filter-menu.ts (Arc's field/value menu, keyed by API values). The Options popover's column checkboxes carry the
 // same names ("Status", "Type", ...) and can still be in the DOM while it closes.
 const SEED_EMAIL = process.env.E2E_SEED_EMAIL ?? 'admin@acme.test';
 const SEED_PASSWORD = process.env.E2E_SEED_PASSWORD ?? 'ChangeMe123!';
@@ -22,12 +23,13 @@ test('visual QA: venue Note/Break/Pay, venue-manager select, shift approval work
     await expect(page).toHaveURL(`${BASE_URL}/`);
   });
 
-  await test.step('Venue: Note/Break Settings/Pay Details', async () => {
+  await test.step('Venue: Note/Break Settings (Pay Details after save)', async () => {
     await page.getByRole('link', { name: 'Venues', exact: true }).click();
     await page.getByRole('button', { name: 'New venue' }).click();
     await expect(page.getByText('Note', { exact: true })).toBeVisible();
     await expect(page.getByText('Break Settings')).toBeVisible();
-    await expect(page.getByText('Pay Details')).toBeVisible();
+    // Pay Details attaches rates to a saved venue, so the new UI shows it only after the venue is created.
+    await expect(page.getByText('Pay Details')).toHaveCount(0);
     await expect(page.getByText('Default break minutes')).toBeVisible();
     await page.waitForTimeout(400); // let the drawer's slide-in transition finish before capturing
     await page.screenshot({ path: 'web/.qa-shots/01-venue-drawer.png', fullPage: true });
@@ -43,7 +45,8 @@ test('visual QA: venue Note/Break/Pay, venue-manager select, shift approval work
     // "+ New Manager" became an icon + "New manager" (2b683f6e, 2026-10-20); the type select is labelled "Manager type".
     await page.getByRole('button', { name: 'New manager', exact: true }).click();
     await page.getByLabel('Manager type').selectOption('venue');
-    await expect(page.getByText('Select Venue')).toBeVisible();
+    // The venue field is a required StaffSelect picker now: its label reads 'Select Venue *' and names the trigger button.
+    await expect(page.getByRole('button', { name: /^Select Venue/ })).toBeVisible();
     await page.waitForTimeout(400); // let the drawer's slide-in transition finish before capturing
     await page.screenshot({ path: 'web/.qa-shots/02-create-manager-venue.png', fullPage: true });
     await page.keyboard.press('Escape');
@@ -53,9 +56,9 @@ test('visual QA: venue Note/Break/Pay, venue-manager select, shift approval work
     await page.getByRole('link', { name: 'Shifts', exact: true }).click();
     await expect(page.locator('.page-header-title')).toContainText('Shifts');
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('status');
-    await page.getByRole('combobox', { name: 'Status', exact: true }).selectOption('pending_manager_approval');
-    await page.waitForResponse((r) => r.url().includes('/rest/v1/shifts') && r.url().includes('status=pending_manager_approval'));
+    const pendingLoaded = page.waitForResponse((r) => r.url().includes('/rest/v1/shifts') && r.url().includes('status=pending_manager_approval')); // listen before the action that triggers it
+    await addFilter(page, 'status', 'pending_manager_approval');
+    await pendingLoaded;
     await page.keyboard.press('Escape');
     await page.screenshot({ path: 'web/.qa-shots/03-shifts-pending.png', fullPage: true });
 
