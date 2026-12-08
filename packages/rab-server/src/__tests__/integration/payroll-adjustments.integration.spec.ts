@@ -23,6 +23,7 @@ import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
 import { businessSchema, businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { overrideCutoverState } from './helpers/workspace-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -349,12 +350,14 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     const [p3] = await adminDataSource.query(`SELECT id FROM core.payroll_calendar_period WHERE organisation_id = $1 AND period_start = $2::date`, [orgId, periods[3]!.start]);
     const [fake] = await adminDataSource.query(
       `INSERT INTO core.payroll_run (organisation_id, workspace_id, period_id, status, prepared_by) VALUES ($1, $2, $3, 'prepared', $4) RETURNING id`, [orgId, a.workspaceId, p3.id, a.userId]);
-    await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at) VALUES ($1, $2, 'verified', now())`, [a.workspaceId, orgId]);
+    // overrideCutoverState (not INSERT / DELETE): on an HWS-on CI database the workspace is already 'verified', and deleting
+    // its row would stop it being served for the HTTP calls below; the row found is put back exactly.
+    const restoreVerified = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, 'verified');
     try {
       await expect(asUser(a.userId, `INSERT INTO core.payroll_run_event (organisation_id, workspace_id, run_id, event, created_by) VALUES ($1, $2, $3, 'opened', $4)`,
         [orgId, a.workspaceId, fake.id, a.userId])).rejects.toMatchObject({ code: '42501' });
     } finally {
-      await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
+      await restoreVerified();
       await adminDataSource.query(`DELETE FROM core.payroll_run WHERE id = $1`, [fake.id]);
     }
     // Fourth review (a): the cutover state the guards route on cannot be written by the bare runtime login (42501), so a
@@ -398,14 +401,27 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
 
     // (a) Before the cutover both copies are read: staff 0's profile in its home copy names staff 0, a second copy of the
     // same profile id in the other schema names someone else (C) → refused (23514). The same insert without the planted
-    // copy is accepted above (the guard-test line).
-    await adminDataSource.query(
-      `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
-    try {
-      await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
-    } finally {
-      await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
+    // copy is accepted above (the guard-test line). On an HWS-on CI database the cutover is ACTIVE, so "not cut over yet"
+    // cannot exist there: a workspace without a 'verified' state is refused outright ("being upgraded", 42501), which is
+    // what this case proves instead (the state row lifted, then put back in finally).
+    const [{ active }] = await adminDataSource.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS active`);
+    const restorePre = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, null);
+    if (active) {
+      try {
+        await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: 'this workspace is being upgraded' });
+      } finally {
+        await restorePre();
+      }
+    } else {
+      await adminDataSource.query(
+        `INSERT INTO "${other}".staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [staff[0]!.profileId, orgId, a.workspaceId, c.userId, `ADJ-A-${randomUUID().slice(0, 8)}`, a.userId]);
+      try {
+        await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
+      } finally {
+        await adminDataSource.query(`DELETE FROM "${other}".staff_profile WHERE id = $1 AND user_id = $2`, [staff[0]!.profileId, c.userId]);
+        await restorePre();
+      }
     }
 
     // (b) After 'verified' only the workspace schema counts: a profile that exists only in the stale core copy (naming the
@@ -414,20 +430,20 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     await adminDataSource.query(
       `INSERT INTO core.staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
       [staleId, orgId, a.workspaceId, c.userId, `ADJ-B-${randomUUID().slice(0, 8)}`, a.userId]);
-    await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state, verified_at) VALUES ($1, $2, 'verified', now())`, [a.workspaceId, orgId]);
+    const restoreB = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, 'verified');
     try {
       await expect(adminInsert(staleId, c.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
     } finally {
-      await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
+      await restoreB();
       await adminDataSource.query(`DELETE FROM core.staff_profile WHERE id = $1`, [staleId]);
     }
 
     // (c) While the cutover is 'started' every insert is refused (42501, "being upgraded"), a plain bonus included.
-    await adminDataSource.query(`INSERT INTO core.hws_cutover_state (workspace_id, organisation_id, state) VALUES ($1, $2, 'started')`, [a.workspaceId, orgId]);
+    const restoreC = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, 'started');
     try {
       await expect(adminInsert(staff[0]!.profileId!, staff[0]!.userId)).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('this workspace is being upgraded') });
     } finally {
-      await adminDataSource.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [a.workspaceId]);
+      await restoreC();
     }
   });
 

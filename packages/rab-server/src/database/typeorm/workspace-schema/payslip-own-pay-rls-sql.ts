@@ -2,8 +2,8 @@
 /**
  * DRAFT — NEW SQL, owner SQL review FIRST (owner decision 51, 2026-11-21). The database half of "nobody administers their own
  * pay record": the caller may never write the payslip whose staff member they are, nor add a document to it. Used by
- * migration PayslipOwnPayRls1786723000000 (core copies, the ones every request uses while HWS is off) and, later, by a 0.7.0
- * workspace command for the `workspace_*` copies (that half needs a structure level and waits for the 0.7.0 chain).
+ * migration PayslipOwnPayRls1786723000000 (core copies, the ones every request uses while HWS is off) and, for the `workspace_*`
+ * copies, by the 0.7.0 structure level 27 command (upgrade-commands/0-7/payroll-run-transition-guard.ts, release gate).
  *
  * Only WITH CHECK changes (never USING): a refused row must raise 42501, not silently update nothing. Each new expression is
  * the reviewed old one with ONE extra conjunct appended, so it can only narrow.

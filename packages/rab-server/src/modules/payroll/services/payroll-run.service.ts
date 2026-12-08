@@ -1,4 +1,15 @@
-import { assertSafePence, assertTransition, NotificationType, PAYROLL_RECORD_TRANSITIONS, PayrollRecordStatus, penceToDecimalString, PermissionFlag } from '@rab/shared';
+import {
+  assertSafePence,
+  assertTransition,
+  NotificationType,
+  PAYROLL_RECORD_TRANSITIONS,
+  PAYROLL_RUN_TRANSITIONS,
+  PayrollRecordStatus,
+  PayrollRunStatus,
+  PayrollRunStatusType,
+  penceToDecimalString,
+  PermissionFlag,
+} from '@rab/shared';
 import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { EntityManager } from 'typeorm';
@@ -317,6 +328,8 @@ export class PayrollRunService {
       const t = businessTables(m);
       const run = await this.lockRun(m, ctx, runId);
       if (run.status === 'finalised') throw new ConflictException('This payroll run is already finalised.');
+      // The run's own state machine (409 on anything not listed); core.payroll_run_transition_guard() is the database backstop.
+      assertTransition(PAYROLL_RUN_TRANSITIONS, run.status as PayrollRunStatusType, PayrollRunStatus.FINALISED);
       if (await this.preparedByCaller(m, ctx, runId)) throw new ForbiddenException(RUN_PREPARED_BY_YOU_MESSAGE);
       const lines: Array<{ payroll_record_id: string; staff_profile_id: string; status: string }> = await m.query(
         `SELECT l.payroll_record_id, l.staff_profile_id, pr.status FROM ${t.payroll_run_line} l JOIN ${t.payroll_record} pr ON pr.id = l.payroll_record_id

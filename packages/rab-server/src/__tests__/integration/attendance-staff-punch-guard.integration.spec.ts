@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { Client } from 'pg';
 
+import { AttendanceStaffScopeRls1786722100000 } from '../../database/typeorm/core/migrations/1786722100000-AttendanceStaffScopeRls';
 import { AttendanceStaffPunchGuard1786723220000 } from '../../database/typeorm/core/migrations/1786723220000-AttendanceStaffPunchGuard';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import {
@@ -8,7 +9,7 @@ import {
   CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL,
   coreStaffPunchGuardProblems,
 } from '../../database/typeorm/workspace-schema/attendance-staff-punch-guard-sql';
-import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { overrideCutoverState, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * Finding ATT-GUARD (review of #353, with the #368 review follow-ups; DRAFT SQL, throwaway databases only):
@@ -22,6 +23,10 @@ import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
  *    shift's venue: Staff C can no longer write Staff A's row.
  * Managers' corrections and recorded attendance, Venue Managers of the venue, the Worker's status writes, definers and
  * foreign-key actions are unchanged. Enforced by the database, not by the service.
+ *
+ * In the 0.7.0 chain core.attendance also carries the staff-scope RLS predicate (AttendanceStaffScopeRls1786722100000): a write
+ * on a row the caller may not see touches nothing (0 rows, the 404 layer) before the guard is reached. Those cases assert both
+ * layers: 0 rows as the runtime login, and the guard's own 42501 with the policy put back to tenant-only (`guardAlone`).
  */
 jest.setTimeout(300_000);
 
@@ -49,6 +54,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
   /** Staff B's and Staff D's OPEN attendance on the same shift (D is also a manager of the workspace). */
   let openB = '';
   let openD = '';
+  let restoreCutover: (() => Promise<void>) | undefined;
   const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
 
   beforeAll(async () => {
@@ -57,6 +63,10 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     await admin.connect();
     await app.connect();
     w = await seedWorkspace(admin, `punch-${SFX}`);
+    // The guard under test is on core.attendance, the copy requests use while HWS is off. On an HWS-on CI database the throwaway
+    // workspace is cut over, and the core fence (42501) would refuse every runtime write before the guard (refusals for the
+    // wrong reason, admitted paths refused). The workspace is taken out of the cutover for this spec; afterAll puts it back.
+    restoreCutover = await overrideCutoverState(admin, w.id, w.org, null);
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     const user = (label: string) =>
       one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'Punch', $3, 'active') RETURNING id`, [
@@ -158,6 +168,7 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
     for (const table of ['attendance', 'shift_assignment', 'shift', 'manager_venue', 'venue', 'job_role', 'staff_profile', 'manager_profile']) {
       await admin?.query(`DELETE FROM core.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     }
+    await restoreCutover?.().catch(() => undefined);
     await app?.end();
     await admin?.end();
   });
@@ -217,6 +228,28 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       return (e as { code?: string }).code ?? 'error';
     }
   };
+  /**
+   * The guard on its own, for a row the staff-scope RLS hides from `who`: in one rolled-back transaction on the superuser
+   * connection the attendance policy is put back to tenant-only (AttendanceStaffScopeRls1786722100000.down()), then `sql` runs
+   * as the runtime login with `who`'s context. Returns its error code ('ok' if none).
+   */
+  const guardAlone = async (who: { user?: string; worker?: boolean }, sql: string, params: unknown[]): Promise<string> => {
+    await admin.query('BEGIN');
+    try {
+      await new AttendanceStaffScopeRls1786722100000().down(runnerOf(admin));
+      await admin.query('SET LOCAL ROLE crewflow_owner');
+      await admin.query(
+        `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true),
+                set_config('rab.actor_type', $4, true)`,
+        [w.org, w.id, who.user ?? '', who.worker ? 'worker' : ''],
+      );
+      return await savepointCode(sql, params);
+    } finally {
+      await admin.query('ROLLBACK');
+    }
+  };
+  /** The row exists, counted by the superuser (the owner side): a 0-row result below is the policy hiding it, not a missing row. */
+  const ownerCount = async (id: string) => Number((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE id = $1`, [id])).rows[0].n);
   const code = (q: Promise<unknown>) => q.then(() => 'ok', (e: { code?: string }) => e.code ?? 'error');
   const rowCount = async (sql: string, params: unknown[]) => (await app.query(sql, params)).rowCount;
   const stored = async (id: string) =>
@@ -432,11 +465,14 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(result.after).toEqual(result.before);
     });
 
-    it('staff_profile_id cannot move: Staff A cannot hand their row to Staff B, nor pull Staff B\'s row onto themselves (42501)', async () => {
+    it('staff_profile_id cannot move: Staff A cannot hand their row to Staff B (42501), nor pull Staff B\'s row onto themselves (hidden: 0 rows; the guard alone: 42501)', async () => {
       const beforeA = await stored(openA);
       const beforeB = await stored(openB);
-      expect(await asStaffA(() => code(app.query(`UPDATE core.attendance SET staff_profile_id = $2 WHERE id = $1`, [openA, p.b])))).toBe('42501');
-      expect(await asStaffA(() => code(app.query(`UPDATE core.attendance SET staff_profile_id = $2 WHERE id = $1`, [openB, p.a])))).toBe('42501');
+      const move = `UPDATE core.attendance SET staff_profile_id = $2 WHERE id = $1`;
+      expect(await asStaffA(() => code(app.query(move, [openA, p.b])))).toBe('42501');
+      expect(await ownerCount(openB)).toBe(1);
+      expect(await asStaffA(() => rowCount(move, [openB, p.a]))).toBe(0);
+      expect(await guardAlone({ user: u.staffA }, move, [openB, p.a])).toBe('42501');
       expect(await stored(openA)).toEqual(beforeA);
       expect(await stored(openB)).toEqual(beforeB);
     });
@@ -447,10 +483,12 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       ['UPDATE (moves A\'s clock-in)', 'open', `UPDATE core.attendance SET clock_in_at = clock_in_at - interval '2 hours' WHERE id = $1`],
       ['UPDATE (approves A\'s closed row)', 'closed', `UPDATE core.attendance SET status = 'approved' WHERE id = $1`],
       ['DELETE', 'closed', `DELETE FROM core.attendance WHERE id = $1`],
-    ])('%s is refused (42501) and the row is unchanged', async (_label, which, sql) => {
+    ])('%s touches nothing (the staff-scope RLS hides the row: 0 rows), the guard alone refuses it (42501), and the row is unchanged', async (_label, which, sql) => {
       const id = which === 'open' ? openA : closedA;
       const before = await stored(id);
-      expect(await as({ user: u.staffC }, () => code(app.query(sql, [id])))).toBe('42501');
+      expect(await ownerCount(id)).toBe(1);
+      expect(await as({ user: u.staffC }, () => rowCount(sql, [id]))).toBe(0);
+      expect(await guardAlone({ user: u.staffC }, sql, [id])).toBe('42501');
       expect(await stored(id)).toEqual(before);
     });
 
@@ -470,12 +508,18 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(Number((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE shift_assignment_id = $1`, [seat.a])).rows[0].n)).toBe(n);
     });
 
-    it('a worker marker with a USER bound is not the Worker (42501)', async () => {
+    it('a worker marker with a USER bound is not the Worker (42501, the row is unchanged)', async () => {
+      // The staff-scope RLS shows the row to the worker marker, so here the guard itself refuses.
+      const before = await stored(openA);
       expect(await as({ user: u.staffC, worker: true }, () => code(app.query(`UPDATE core.attendance SET status = 'missing_clock_out' WHERE id = $1`, [openA])))).toBe('42501');
+      expect(await stored(openA)).toEqual(before);
     });
 
-    it("a Venue Manager of ANOTHER venue cannot write it; the shift venue's own Venue Manager cannot move it to a venue they do not manage (42501)", async () => {
-      expect(await as({ user: u.vm2 }, () => code(app.query(`UPDATE core.attendance SET status = 'approved' WHERE id = $1`, [closedA])))).toBe('42501');
+    it("a Venue Manager of ANOTHER venue cannot write it (hidden: 0 rows; the guard alone: 42501); the shift venue's own Venue Manager cannot move it to a venue they do not manage (42501)", async () => {
+      const approve = `UPDATE core.attendance SET status = 'approved' WHERE id = $1`;
+      expect(await ownerCount(closedA)).toBe(1);
+      expect(await as({ user: u.vm2 }, () => rowCount(approve, [closedA]))).toBe(0);
+      expect(await guardAlone({ user: u.vm2 }, approve, [closedA])).toBe('42501');
       expect(await as({ user: u.vm1 }, () => code(app.query(`UPDATE core.attendance SET shift_id = $2 WHERE id = $1`, [openA, shift5])))).toBe('42501');
     });
   });

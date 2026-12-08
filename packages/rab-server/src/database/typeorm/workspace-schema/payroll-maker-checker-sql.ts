@@ -15,7 +15,8 @@
  *    the leading columns of audit_log_timeline_idx;
  *  - outside that move, `approved_by` never changes (42501).
  * Rows approved before this rule are never re-checked (only the move to approved is). The rest of the body is byte-for-byte
- * the 1786719200000 body. The payroll_run finaliser rule (core + workspace copies) ships with the 0.7.0 chain.
+ * the 1786719200000 body. The payroll_run rule (the creator never finalises, core + workspace copies) is in
+ * core.payroll_run_transition_guard() (0.7.0 chain: PayrollRunTransitionGuard1786723500000 + structure level 27).
  */
 
 /** The 1786719200000 body of core.payroll_record_guard() (prosrc, exact). */
