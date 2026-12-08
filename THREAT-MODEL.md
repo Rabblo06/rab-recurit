@@ -53,6 +53,10 @@ Heading levels: every feature entry is `##`, and its sub-threats are `###`. The 
 
 ## Health check (`GET /healthz`)
 
+> Since 2026-12-08 (idle-quiet, branch perf/idle-health-readyz; entry at the end of this file): `/healthz` is
+> process-alive only (no database, no Redis, no state). The database, fresh-login, Redis, posture-drift and
+> `upgradeFailed` signals are on `GET /readyz`. Earlier entries that say `/healthz` for those signals now mean `/readyz`.
+
 Who can call this? — Anyone; unauthenticated, unauthenticated by design
 (Railway's healthcheck has no session). Whose data is involved? — None; it
 reports DB connectivity only. What if it's malicious? — Read-only,
@@ -12756,3 +12760,86 @@ SQL review.
 - **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
   fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
   bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.
+
+## 2026-12-08 — idle-quiet A: `/healthz` process-alive only, `/readyz` cached, posture and upgrade state in memory (branch perf/idle-health-readyz; no new SQL)
+
+- **Why:** a managed Postgres that scales to zero (Neon) never slept: the container health check hit `/healthz` every
+  10 s and each call ran a pooled `SELECT 1`, a fresh-login `SELECT 1` (5 s cache) and the upgrade-status read (30 s
+  cache); the posture monitor re-read the full semantic posture every 5 min; the optional replica probe queried both
+  databases every 250 ms-5 s. Each kept the database awake with no user traffic.
+- **What changed (WHEN and HOW OFTEN only; WHAT each check protects is unchanged):**
+  - `GET /healthz`: `health.check([])` like Twenty: 200 `{"status":"ok","info":{},"error":{},"details":{}}` whenever the
+    HTTP server answers (503 `shutting_down` while stopping). No I/O, no state, no version. `@SkipThrottle()` (see trade-off
+    T1). The container health check uses it, every 30 s (was 10 s) in docker-compose.production.yml and
+    docker-compose.image.yml (the DigitalOcean overlay inherits it). The HTTP server still listens only after main.ts's
+    boot gates (runtime identity, FORCE RLS, semantic posture golden, pending migrations), so a healthy container still
+    means "booted past the gates", and the Worker's `depends_on: rab-api: service_healthy` keeps its meaning.
+  - `GET /readyz` (new, public, throttled like any route): the pooled ping, the fresh-login probe (owner decision
+    2026-11-13, unchanged code) and a Redis PING, probed together, single flight, the result reused for
+    `HEALTH_READYZ_CACHE_SECONDS` (15-30 s, default 20; out of range refuses to start); plus `security` (the posture
+    monitor's in-memory flag) and `upgrade` (`upgradeFailed`, from the held upgrade status). 503 when any is down. Fixed
+    texts only (`redis unavailable`, the existing `database login failed`), never a driver message, address, login,
+    SQLSTATE, version or step.
+  - Upgrade status: read once at boot (ReadinessService.onApplicationBootstrap, bounded 10 s wait), then held; re-read at
+    most once every 5 min and only when something asks (in the background for `/readyz`; awaited by the admin Health
+    card). Never on a timer, never per request. Upgrades only run in another process before this one starts
+    (api-prestart.sh / the `upgrade` command), so the boot read is the "after an upgrade" read for every deploy.
+  - Posture monitor: the boot check is unchanged (refuses to start on any difference from the golden). The running check
+    is the same full comparison (objects, workspaces, roles, owner-login role rules), now every 30 min by default,
+    `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (1-1440 accepted; anything below 15 runs at 15; junk refuses to start). On
+    drift: readiness false, one SECURITY ALERT line, one `security.posture.drift` audit-sink event, unready until restart
+    (unchanged). It is never run per request or per health check.
+  - Read replica (opt-in; refused under the owner-login architecture today): the probe timer only probes while reads are
+    asking for the replica (a routeRead() in the last 60 s). Freshness only comes from a probe sample and expires after
+    maxLag, so the first replica-eligible read after a pause runs on the primary (`stale`) and wakes the probe; a
+    validation older than 60 s is redone before the replica is used again. No read can reach an unvalidated or stale
+    replica because of the pause.
+- **Fail closed:** `/readyz` is 503 (`ready: starting`) until the boot upgrade-status read has finished, whatever its
+  result; a probe that throws is a fixed-text `down`; a throwing security provider is not ready (unchanged); invalid
+  `HEALTH_READYZ_CACHE_SECONDS` / `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` refuse to start (env validation and the
+  parsers). The `upgradeFailed` boolean keeps the owner's 2026-11-14 semantics exactly: informational, always `up`, so a
+  start that served after a failed upgrade COMMAND (exit 70) stays 200 on `/readyz` (a failed MIGRATION still never
+  serves at all). FLAG for the owner: the idle-quiet brief asked for "503 when the upgrade is blocked"; no existing
+  health signal returned 503 for an upgrade state, so none was invented. Making `upgradeFailed: true` a 503 would stop a
+  traffic gate routing to the degraded-but-serving API, which contradicts decision C3; it needs an owner decision.
+- **What used to depend on `/healthz` and where it points now:** the compose `rab-api` health checks (stay on
+  `/healthz`, now liveness; nothing in compose gates traffic on API health: Caddy / the OpenShip proxy route to the
+  container, and Compose never restarts an unhealthy container); the Worker's `depends_on: service_healthy` (unchanged
+  meaning, see above); the external uptime monitor (runbook 3.5a, DIGITALOCEAN.md §4.10b) → `/readyz`, including its
+  `"upgradeFailed":true` rule; the deploy-order / upgrade-with-data / upgrade-ledger harnesses that read `upgradeFailed`
+  → `/readyz`; the integration specs that asserted the database / login / upgrade entries (healthz-database-login,
+  ledger-http LH-1/LH-2, rate-limiting, client-ip-trust, attendance-storage-outage) → `/readyz`. No OpenShip routing
+  health path exists in the repo (OPENSHIP-COMPATIBILITY.md: only the compose `healthcheck` is honoured).
+- **Security trade-off T1 (veto point):** `/healthz` skips the global throttler. Chosen: the throttler's counter lives in
+  Redis, so a throttled `/healthz` is one Redis round-trip per probe (the brief: zero Redis calls). Stricter alternative:
+  keep it throttled. Risk accepted: an unthrottled endpoint that does no I/O and returns a constant body; a flood costs
+  only CPU, which the throttler (it still answers 429 after its own Redis call) did not prevent either. `/readyz` stays
+  throttled.
+- **Security trade-off T2 (veto point):** posture drift is detected up to 30 min after the change (was 5 min), and the
+  container no longer turns unhealthy on drift (only `/readyz` does). Chosen: idle-quiet; the boot check, RLS, FORCE RLS,
+  the payroll lock and every per-request control are untouched (the monitor detects, it never enforces). Stricter
+  alternative: keep 5 min (the database never sleeps). Mitigation: `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES=15`; alert
+  on `/readyz`, not on container health.
+- **Security trade-off T3 (veto point):** a revoked or changed runtime login, a database outage or a Redis outage shows on
+  `/readyz` up to 15-30 s later (was 5 s for the login probe), and the upgrade status can be up to 5 min old after an
+  out-of-process `upgrade` command while the API keeps running (every deploy restarts the API and reads it at boot).
+  Requests themselves fail at once in all of these cases; only the report is delayed.
+- **Residual:** an uptime monitor polling `/readyz` wakes the database at its own interval (at most once per 15-30 s per
+  API process); the runbooks say so. Idle pool connections are still held for `PG_POOL_IDLE_TIMEOUT_MS` (default
+  10 min) after the last request (TCP keepalive sends no SQL); that is pool configuration, not a timer query, and is left
+  to the measurement work. An open realtime SSE connection re-checks its session every `REALTIME_HEARTBEAT_INTERVAL_MS`
+  and an AI turn ticks every 2 s: both run only while a client holds a request open.
+- **SQL:** no new or changed SQL statement. `/readyz` runs the same statements `/healthz` ran (TypeORM's `SELECT 1` and the
+  fresh-login probe's `SELECT 1`), the same upgrade-status reads, the same posture reads, the same replica probe reads;
+  only their timing changed. No migration, no RLS change.
+- **Tests:** `health/readiness.spec.ts` (`/healthz`: zero database, login and Redis calls across 25 requests and every
+  cache window, a constant body, 200 with Redis down and drift; `@SkipThrottle` only on `/healthz`; `/readyz`: two calls
+  inside the window = one `SELECT 1` / one login / one PING, a fresh set after it, 20 concurrent = one set; Redis down =
+  503 with fixed text; drift = 503 and stays 503 from memory; `upgradeFailed:true` reported, still 200, no detail, never
+  the awaiting read; 503 `starting` until the boot read finished, past the 10 s bounded wait too; upgrade status: one boot
+  read, none for 30 requests over 150 s, one background re-read after 5 min; the cache setting's range),
+  `security-readiness.spec.ts` (drift → `/readyz` 503 through the real controller),
+  `semantic-posture-monitor.spec.ts` (default 30 min, every value below 15 min raised to 15, one unref-ed timer at the
+  clamped interval, the env setting's range and junk refusal), `pg-replica.idle-pause.spec.ts` (no tick probes without a
+  recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
+  unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).

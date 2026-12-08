@@ -274,7 +274,7 @@ under the owner login (see `docs/phase-d-deployment-runbook.md` §4.1).
 
 **Failure semantics:**
 - **First install:** non-zero exit; the API never becomes healthy. Docker restarts it with capped backoff. Each start re-classifies: EMPTY or BOOTSTRAP-PARTIAL bootstraps, CHAIN-PARTIAL resumes, FOREIGN refuses.
-- **Upgrade (OWNER-DB-ULTIMATE Part B, like Twenty):** a failed migration never serves: the migration child exits 66 and the next start retries it. Only a failed upgrade COMMAND, with every migration applied, serves (exit 70): the API logs a loud WARNING, `/healthz` reports `upgradeFailed: true` and nothing else (the step, versions and attempt are on the platform-admin health report), and the Worker starts. Fix forward with a corrected image, or restore (3.6). `CREWFLOW_UPGRADE_FAILURE` and `CREWFLOW_UPGRADE_FAILURE_POLICY` were removed and are refused.
+- **Upgrade (OWNER-DB-ULTIMATE Part B, like Twenty):** a failed migration never serves: the migration child exits 66 and the next start retries it. Only a failed upgrade COMMAND, with every migration applied, serves (exit 70): the API logs a loud WARNING, `/readyz` reports `upgradeFailed: true` and nothing else (the step, versions and attempt are on the platform-admin health report), and the Worker starts. Fix forward with a corrected image, or restore (3.6). `CREWFLOW_UPGRADE_FAILURE` and `CREWFLOW_UPGRADE_FAILURE_POLICY` were removed and are refused.
 - **Database setup refused (bootstrap child exit 64):** `db-setup` exits 64 and logs one fixed `[owner-bootstrap]` line naming the missing right or the privileged `crewflow_owner` attribute (never a value); `up` reports that db-setup did not complete and the API is not started. Fix the role or the admin login, then `$P up -d` again. Exit 70 is unexpected (details not printed). **A server that refuses pre-hashed passwords: the first deploy still finishes in one run** (owner decision 2026-11-20, like Twenty's Helm `ensure-database-exists` job). db-setup always sends the SCRAM verifier first. When the server refuses it twice in a row, the same way (the same SQLSTATE at the same stage, e.g. XX000 at COMMIT; one retry in a fresh transaction, so a passing error never leads to plain text), db-setup sets the SAME password itself, in plain text, in a new transaction, but ONLY when its admin connection is TLS with a verified certificate (`sslmode=require`, `verify-ca` or `verify-full`, each verified fully: the certificate chain and the host name; `no-verify`, `PG_SSL_ALLOW_SELF_SIGNED` or no TLS never qualify). The value travels as a bind parameter (never in a statement text), the server is told to store SCRAM (`SET LOCAL password_encryption = 'scram-sha-256'`), and the role statement runs inside a DO block that strips any error context; then the same login check and wrong-password check as always. The log says which method was used and why, for example `crewflow_owner's password was set in plain text over verified TLS: the server refused a pre-hashed password (SQLSTATE XX000 at COMMIT).`, and one more line that **your database provider received the password itself and may log or store it** (some providers can show stored role passwords to their users): turn off provider-side password storage where it is offered, use a different password in every environment, and see "Rotate the crewflow_owner password" in section 7. Before the plain transaction db-setup also sets `client_connection_check_interval = 0` (and `transaction_timeout = 0` on PostgreSQL 17+) for its session, and refuses the plain form (last resort) when the server's `deadlock_timeout` is below 2 ms. Right before it sends the password, db-setup reads the server's logging settings and, when they prove the value will be logged or stored (for example `log_statement = all`, `log_min_duration_statement`, `pg_stat_statements.track = all`, `auto_explain`, `pgaudit.log_parameter`), prints one warning that names those settings (never their values); it sends the password anyway (owner decision 2026-11-20, F1 a), so rotate it afterwards if those logs are readable by others. If the database reports a non-TLS session although the connection was verified, one line says that TLS ends at a proxy in front of it, and setup continues. **Last resort** (owner decision 2026-11-19, option 1 "Create login, you set password", unchanged), only when the server refuses the plain form too, or the admin connection is not verified TLS (one fixed line says which): db-setup creates `crewflow_owner` WITHOUT a password and NOLOGIN, marked as waiting for its password for 24 hours (an existing role's password is left alone), adds its grant and exits 64 with the SQL to run once, connected to this database as your admin login, printed between `----- BEGIN SQL ... -----` and `----- END SQL -----` (copy only those lines and remove any log prefix such as `[owner-bootstrap]` or `db-setup-1 |`): `ROLLBACK;`, `BEGIN;`, `SELECT pg_catalog.set_config('crewflow.pw', '<PG_DATABASE_APP_PASSWORD>', true) IS NOT NULL AS value_set;` (replace the placeholder with exactly that value: 32+ characters of A-Z a-z 0-9 _ -, never a console password reset), a DO block that reads the value from that setting and sets the password, and `COMMIT;`. **Run all the lines together in one go, in a fresh session** (they are one transaction, and the first line, `ROLLBACK;`, would discard anything uncommitted in a session already in use); if your SQL editor runs lines one at a time, use psql. If it fails, run `ROLLBACK;` (or open a new session) before trying again, with a NEW value (a failed run's value can be in the server log), and update `PG_DATABASE_APP_PASSWORD`. Then redeploy. **Where the typed value can stay:** only the set_config line holds it. It is in the server log at `log_statement = all`, `log_min_duration_statement` or `auto_explain`, and on any error if your editor sends all lines as one message; in `pg_stat_activity` while it runs; and in your provider's own logs and SQL-editor history. `pg_stat_statements` keeps that line with the value replaced, but with `pg_stat_statements.track = all` it also records the ALTER ROLE run inside the DO block with the value; run `SELECT pg_stat_statements_reset();` afterwards where permitted, otherwise treat the value as visible to anyone who can read query statistics. db-setup refuses a server that lets `crewflow_owner` log in with a wrong password (pg_hba trust / peer / cert). It checks this with one deliberately wrong login right after each successful login, so a lockout that counts consecutive failures never triggers; one that counts total failures over a time window can, after many deploys in that window. The next run logs in and continues. **Refused (64), nothing written:** a NOLOGIN `crewflow_owner` whose 24-hour mark has expired (db-setup never re-enables a login an admin may have disabled: run the step yourself, or drop the role); and a `crewflow_owner` that another role is a member of (anyone holding that membership could reset or use the app login: `REVOKE crewflow_owner FROM <that role>`, or drop the role; it may be your admin login's own SET/INHERIT self-grant: `REVOKE crewflow_owner FROM <your admin login>`). The `crewflow_owner` password must be 32+ characters of `A-Z a-z 0-9 _ -` (`openssl rand -hex 32`) whenever db-setup creates or sets it, also inside an explicit `PG_DATABASE_URL`; anything else is refused (64) before connecting. If the server also refuses a login role without a password, db-setup creates nothing and prints the SQL (between the same markers) to run once, all lines together in one go, in a fresh session (psql if your SQL editor runs lines separately): `ROLLBACK;`, `BEGIN;`, `SET LOCAL createrole_self_grant = '';`, `SELECT pg_catalog.set_config('crewflow.pw', '<PG_DATABASE_APP_PASSWORD>', true) IS NOT NULL AS value_set;` (the only line holding your value), a DO block that reads the value from that setting and runs `CREATE ROLE crewflow_owner LOGIN NOSUPERUSER NOBYPASSRLS NOREPLICATION NOCREATEDB CREATEROLE INHERIT PASSWORD %L` through format(), a DO block with the database `GRANT`, and `COMMIT;`. A pooled `PG_ADMIN_URL` is refused by what it does (session settings refused at connect, or not session-stable), never by its address; keep it and set `PG_ADMIN_DIRECT_URL` (the direct address of the same login and database), or put the direct address in `PG_ADMIN_URL`.
 - **`The crewflow_owner password file is missing, so its password must be reset, but the PG_ADMIN_URL login has no ADMIN OPTION on crewflow_owner ...`** (or `... cannot change another role's password ...`; exit 64): the file was lost and the admin login cannot reset the role. Run, as a superuser (or the login that created it), exactly `GRANT crewflow_owner TO <admin> WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;` with `<admin>` replaced by your admin login (on PostgreSQL 16 a plain `WITH ADMIN OPTION` also grants INHERIT and SET, and db-setup then refuses the admin as another member of crewflow_owner); or put the `crewflow_owner` URL in `PG_DATABASE_URL` and remove `PG_ADMIN_URL`. The same hint is printed by the CREATEROLE step when the admin lacks the rights. When db-setup changes the crewflow_owner password it logs one line saying so (`db-setup CHANGED the crewflow_owner password ...`, no value). **An existing `crewflow_owner` whose password does not log in is never changed by itself** (owner decision 2026-11-20, like Twenty and ZITADEL): db-setup exits 64 with `PG_DATABASE_URL password doesn't match crewflow_owner` and one sentence on the opt-in; see "Rotate the crewflow_owner password" in section 7. The one exception: a `crewflow_owner` that db-setup itself created without a password (NOLOGIN, with its unexpired 24-hour "waiting for its password" mark) is a first deploy in progress, and db-setup sets its password on the next run.
 - **`PG_DATABASE_URL is the app login and must log in as crewflow_owner. It is never an admin URL: the admin URL was renamed to PG_ADMIN_URL ...`** (exit 64, db-setup; the lint and the preflight say the same before deploying): `compose.env` still has an admin URL under the old name. Rename the line to `PG_ADMIN_URL` (section 3.2, step 0b). `PG_DATABASE_ADMIN_URL ... was renamed to PG_ADMIN_URL`: the same, for the even older name.
@@ -421,7 +421,7 @@ Add `--wait --wait-timeout 1200` to the `up` to make the command itself return n
 healthy; otherwise check with 3.5. Never `up -d rab-api` (or `--no-deps rab-api`) on its own: that would update the API
 alone while an older Worker keeps running.
 - Failure semantics (OWNER-DB-ULTIMATE Part B): a failed migration never serves (exit 66, the restart retries it). Only a
-  failed upgrade COMMAND, with every migration applied, serves (exit 70), and public `/healthz` then says
+  failed upgrade COMMAND, with every migration applied, serves (exit 70), and public `/readyz` then says
   `upgradeFailed: true` and nothing else; the step, versions and attempt are on the platform-admin health report only.
   `CREWFLOW_UPGRADE_FAILURE` / `_POLICY` were removed and are refused.
 - **Never** `up --scale rab-api=2`. **Never** start a second stack against the same database. Two versions race for the migration lock, a waiter can block for up to 600 s, and old processes would see intermediate schemas (M0-F S2).
@@ -429,27 +429,32 @@ alone while an older Worker keeps running.
 **3.5 Verify.**
 - `$P ps`: rab-api and rab-worker are healthy.
 - **Audit sink (BC-07):** the off-host shipper receives the new containers' stdout. Check that the release's first security events (for example a sign-in) arrive in the append-only store, and that the store refuses edits and deletes. The application cannot verify this for you: an API that starts with `CREWFLOW_AUDIT_SINK=stdout` and no shipper looks healthy.
-- `/healthz` through the edge returns 200 with `upgradeFailed: false`.
+- `/readyz` through the edge returns 200 with `upgradeFailed: false`.
 - The API log shows the job schedulers registered.
 - The Worker log shows `bullmq scheduler (consume only, DISABLE_CRON_JOBS_REGISTRATION=true): all <n> enabled Crewflow schedulers present`. A MISSING scheduler is an ERROR: restart the API, which registers them again.
 
-**3.5a Uptime monitor on `/healthz` (X2.4).** Crewflow sends no alerts of its own (as in Twenty). Point the
-provider's uptime monitor (or any external HTTP checker) at the API through the edge:
+**3.5a Uptime monitor on `/readyz` (X2.4; idle-quiet moved it off `/healthz`).** Crewflow sends no alerts of its own
+(as in Twenty). Point the provider's uptime monitor (or any external HTTP checker) at the API through the edge:
 
-- URL: `https://<api host>/healthz`, method `GET`, no credentials, no token, no cookie. Never put a secret in the
+- URL: `https://<api host>/readyz`, method `GET`, no credentials, no token, no cookie. Never put a secret in the
   monitor's URL or headers.
 - Interval 1 to 5 minutes; timeout 10 s; alert after 2 consecutive failures.
 - Alert on anything but HTTP 200 (a 503, a timeout or a connection error).
-  - 200 means the API answered, PostgreSQL answered a ping within 5 s, and the database's security objects have not
-    changed since boot.
-  - 503 means the database is unreachable, or the security posture drifted. Posture drift stays 503 until a restart
-    passes the boot check again.
+  - 200 means the API answered, PostgreSQL answered a ping within 5 s, a NEW database login succeeded, Redis answered a
+    PING, and the database's security objects had not changed at the last running posture check. The three dependency
+    probes are reused for 15-30 s per API process (`HEALTH_READYZ_CACHE_SECONDS`, default 20); the running posture check
+    runs every 30 minutes (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, never more often than every 15).
+  - 503 means the database or Redis is unreachable, the runtime login is refused, or the security posture drifted.
+    Posture drift stays 503 until a restart passes the boot check again.
+  - Every probe set can wake a scale-to-zero database: a monitor polling every N minutes keeps it awake about that
+    often. `/healthz` is process-alive only (no database, no Redis, no state): it is the container health check, and
+    it never shows drift or `upgradeFailed`, so do not alert on it alone.
 - Optional second rule: alert when the 200 body contains `"upgradeFailed":true`. That is a failed upgrade served
   degraded (C3, section 2), or a patch start's `.0` command deferred under `upgrade --force` (3.6 (e): expected until a
   start completes that command). The body never names the migration or step; the name is in the API's start-up log.
-- `/healthz` does NOT cover the Worker, Redis memory or the BullMQ schedulers. Check those in the Admin Panel → Health
+- `/readyz` does NOT cover the Worker, Redis memory or the BullMQ schedulers. Check those in the Admin Panel → Health
   tab (API, Database, Redis, Worker and BullMQ schedulers indicators, platform admins only). A Worker that is down, or
-  schedulers lost from Redis, shows there and in the Worker's own container health, not in `/healthz`.
+  schedulers lost from Redis, shows there and in the Worker's own container health, not in `/readyz`.
 - Do not point a monitor at `/rest/v1/admin/health/report`: it needs a platform-admin session, and every manual
   refresh writes an audit row.
 
@@ -497,7 +502,7 @@ provider's uptime monitor (or any external HTTP checker) at the API through the 
     What the operator sees:
     - the log line `WARNING: upgrade --force: <step> was deferred again; recorded as a forced marker (attempt N,
       DeferredUnderForce)`;
-    - **public `/healthz` reports `upgradeFailed: true`**, and an uptime monitor's `"upgradeFailed":true` rule (3.5a)
+    - **public `/readyz` reports `upgradeFailed: true`**, and an uptime monitor's `"upgradeFailed":true` rule (3.5a)
       alerts;
     - the platform-admin health report shows the step's latest attempt as failed with `DeferredUnderForce: deferred under
       --force: ...`.
@@ -508,8 +513,8 @@ provider's uptime monitor (or any external HTTP checker) at the API through the 
     again with a plain `$P up -d`. For the HWS cutover, the cause is HWS being off: switch HWS on in the deploy change of
     MIGRATION-AND-ROLLBACK-PLAN.md §4.7, with its verified backup. That start runs the command (WARNING `... runs on a
     schema that an earlier --force start moved past 0.7.0`, recorded forced), then records the patch's migrations step and
-    runs the workspace pass. After that, `/healthz` reports `upgradeFailed: false`.
-  - **Plain start, nothing pending:** a deferral records nothing and the start serves (exit 0). `/healthz` stays
+    runs the workspace pass. After that, `/readyz` reports `upgradeFailed: false`.
+  - **Plain start, nothing pending:** a deferral records nothing and the start serves (exit 0). `/readyz` stays
     `upgradeFailed: false`; the WARNING `upgrade command <step> DEFERRED, not recorded` in the log is the only sign. The
     `.0` stays incomplete, so the next minor release refuses (65) until a start completes the command.
 - **(f) A fresh install of 0.8.0 or later replays the instance commands of earlier releases (lead ruling on #353).**
@@ -726,7 +731,7 @@ user never has CREATEROLE).
    - the rab-api log shows the migrate result (`TWENTY_MIGRATE_RESULT`) with `"serve":true`;
    - a restart reports state `CURRENT`.
 
-   `/healthz` 200 alone is a loose signal: do not rely on it. Then, as the same admin:
+   `/readyz` 200 alone is a loose signal (and `/healthz` 200 says only that the process answers): do not rely on it. Then, as the same admin:
 
    ```sql
    ALTER ROLE crewflow_owner NOCREATEROLE;
@@ -914,7 +919,7 @@ The file's own verification queries must pass before anything else happens. **Af
 **5.7 Start (the API migrates on start, O3):** `$P up -d --wait --wait-timeout 1200`. A failed transition migration leaves the API serving with `upgradeFailed: true` (C3): treat it as 5.9b unless the owner approves a fix-forward.
 
 **5.8 Verify (owner-login stack):**
-- `/healthz`;
+- `/readyz`;
 - the boot gates and posture check (in the API and Worker logs);
 - the Worker heartbeat;
 - a functional smoke: sign-in with MFA, one shift read, one payroll read, a workspace provision;
@@ -972,7 +977,7 @@ ACCEPTED by the owner.** The risks below are what the owner accepted; the contro
 > - one API deployed stop-then-start;
 > - the MANDATORY pre-upgrade backup.
 >
-> A mistaken upgrade is recovered by restore only. A failed migration never serves (exit 66; the next start retries it). Only a failed upgrade command, with every migration applied, serves degraded (exit 70), and the Worker then runs on that schema. `/healthz` shows only `upgradeFailed: true|false`, never the migration's name. The gate fails CI if the production compose stops migrating on start, pins the approval mode to a literal instead of `${CREWFLOW_MIGRATION_APPROVAL_MODE:-none}`, renders anything but `none` or `token`, brings back a `rab-migrate`, or allows more than one API.
+> A mistaken upgrade is recovered by restore only. A failed migration never serves (exit 66; the next start retries it). Only a failed upgrade command, with every migration applied, serves degraded (exit 70), and the Worker then runs on that schema. `/readyz` shows only `upgradeFailed: true|false`, never the migration's name. The gate fails CI if the production compose stops migrating on start, pins the approval mode to a literal instead of `${CREWFLOW_MIGRATION_APPROVAL_MODE:-none}`, renders anything but `none` or `token`, brings back a `rab-migrate`, or allows more than one API.
 
 **OpenShip is unsupported for the owner-login deployment (M0 D11).** OpenShip drops these keys: `user`, `read_only`, `tmpfs`, `cap_drop`, `security_opt`, `pids_limit`, `env_file` and the `depends_on` conditions. Since O1 the image's default user is the non-root `node`, but the other dropped keys still make it unsupported, and without `depends_on` conditions the Worker could start before the API has migrated.
 - **`docker-compose.production.yml` is OpenShip's file, and a push to `main` may redeploy it.** Since DB-SETUP it adds the bundled `db`, which needs `PG_DATABASE_PASSWORD` while it runs (since 2026-11-17 checked at start, not by the render: an OpenShip deploy without it renders, and then `db` and `db-setup` refuse); its pinned release digest must be a DB-SETUP image (with `worker-start.sh`) before anything deploys from it.

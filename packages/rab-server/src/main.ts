@@ -43,7 +43,7 @@ async function bootstrap(): Promise<void> {
   await assertRuntimeDbRole(app.get(DataSource), 'API server');
   // Owner-login architecture (Agent 3's controls): RESET ROLE on every checkout of the request pool (idempotent; the
   // tenant context installs it too), then the external security audit sink and the semantic posture monitor, whose drift
-  // turns /healthz unready (security-readiness.ts). An invalid audit-sink configuration refuses to start.
+  // turns /readyz unready (security-readiness.ts; /healthz is process-alive only). An invalid audit-sink configuration refuses to start.
   installSessionRoleResetOnDataSource(app.get(DataSource));
   try {
     startSecurityPostureMonitoring({ dataSource: app.get(DataSource), baseline: gateReport.semanticBaseline, processLabel: 'api process' });

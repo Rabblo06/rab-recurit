@@ -1,13 +1,16 @@
-import { HealthCheckError } from '@nestjs/terminus';
+import { ServiceUnavailableException } from '@nestjs/common';
+import { HealthCheckService } from '@nestjs/terminus';
+import { HealthCheckExecutor } from '@nestjs/terminus/dist/health-check/health-check-executor.service';
 
-import { HealthController } from './health.controller';
+import { ReadinessController } from './readiness.controller';
+import { ReadinessService } from './readiness.service';
 import { registerSecurityReadiness, resetSecurityReadinessForTests, securityReady, startSecurityPostureMonitoring } from './security-readiness';
 
 /**
  * Owner-login architecture: Agent 3's semantic posture monitor and audit sink, wired by the API and the Worker. Drift turns
- * the existing /healthz unready; an invalid sink configuration refuses to start; no baseline = no monitor (said once).
+ * /readyz unready (/healthz is process-alive only); an invalid sink configuration refuses to start; no baseline = no monitor (said once).
  */
-describe('security readiness (posture monitor → /healthz)', () => {
+describe('security readiness (posture monitor → /readyz)', () => {
   afterEach(() => resetSecurityReadinessForTests());
 
   it('ready until a provider says otherwise; a throwing provider is not ready (fail closed)', () => {
@@ -24,25 +27,26 @@ describe('security readiness (posture monitor → /healthz)', () => {
     expect(securityReady()).toBe(false);
   });
 
-  it('/healthz: the database ping AND the security condition; drift makes it fail with reason security-posture-drift', async () => {
-    const checks: Array<() => unknown> = [];
-    const health = {
-      check: async (fns: Array<() => unknown>) => {
-        checks.push(...fns);
-        return Promise.all(fns.map((f) => f()));
+  it('/readyz: the dependencies AND the security condition; drift makes it 503 with reason security-posture-drift (memory, no query)', async () => {
+    const db = { pingCheck: jest.fn(async () => ({ database: { status: 'up' } })) };
+    const databaseLogin = { isHealthy: jest.fn(async () => ({ databaseLogin: { status: 'up' } })) };
+    const readiness = new ReadinessService(db as never, databaseLogin as never, async () => 'PONG', { probeCacheMs: 20_000 });
+    await readiness.onApplicationBootstrap();
+    const controller = new ReadinessController(
+      new HealthCheckService(new HealthCheckExecutor(), { getErrorMessage: () => '' } as never, { error: () => undefined, setContext: () => undefined } as never),
+      readiness,
+    );
+    // The informational upgrade entry (a boolean; this graph has no status service) and `databaseLogin` (2026-11-13).
+    await expect(controller.check()).resolves.toMatchObject({
+      status: 'ok',
+      details: {
+        database: { status: 'up' },
+        databaseLogin: { status: 'up' },
+        redis: { status: 'up' },
+        security: { status: 'up' },
+        upgrade: { status: 'up', upgradeFailed: false },
       },
-    };
-    const db = { pingCheck: async () => ({ database: { status: 'up' } }) };
-    const databaseLogin = { isHealthy: async () => ({ databaseLogin: { status: 'up' } }) };
-    const controller = new HealthController(health as never, db as never, databaseLogin as never);
-    // O3 C3: plus the informational upgrade entry (a boolean; this process did not start after a failed upgrade).
-    // 2026-11-13: plus `databaseLogin` (a NEW connection can be opened; database-login.health.ts).
-    await expect(controller.check()).resolves.toEqual([
-      { database: { status: 'up' } },
-      { databaseLogin: { status: 'up' } },
-      { security: { status: 'up' } },
-      { upgrade: { status: 'up', upgradeFailed: false } },
-    ]);
+    });
     registerSecurityReadiness(() => false);
     let thrown: unknown;
     try {
@@ -50,8 +54,9 @@ describe('security readiness (posture monitor → /healthz)', () => {
     } catch (error) {
       thrown = error;
     }
-    expect(thrown).toBeInstanceOf(HealthCheckError);
-    expect((thrown as HealthCheckError).causes).toEqual({ security: { status: 'down', reason: 'security-posture-drift' } });
+    expect(thrown).toBeInstanceOf(ServiceUnavailableException);
+    expect((thrown as ServiceUnavailableException).getResponse()).toMatchObject({ error: { security: { status: 'down', reason: 'security-posture-drift' } } });
+    expect(db.pingCheck).toHaveBeenCalledTimes(1); // the drift was read from memory; the cached probe was reused
   });
 
   it('startSecurityPostureMonitoring: an invalid audit-sink configuration throws (the caller refuses to start); no baseline → no monitor', () => {

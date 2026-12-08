@@ -493,7 +493,17 @@ Source: `packages/rab-server/src/engine/core-modules/health/health.controller.ts
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
-| GET | `/healthz` | — | — | `check` |
+| GET | `/healthz` | — | Not throttled (process-alive only) | `check` |
+
+</Accordion>
+
+<Accordion title="readiness.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/health/readiness.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/readyz` | — | — | `check` |
 
 </Accordion>
 

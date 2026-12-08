@@ -22,8 +22,10 @@ import { OWNER_LOGIN_CREATEROLE_MARK_SQL, ownerLoginCreateRoleExpiryProblems, ow
  *   - no golden for this major: refused in production (fail closed, D4: unsupported major), a WARNING elsewhere;
  *   - returns the snapshot, the baseline for the monitor.
  * Monitor (`SemanticPostureMonitor`, started by the API / Worker after boot):
- *   - every `intervalMs` (default 5 min, minimum 30 s): the full posture (objects, workspaces, roles) is compared with the
- *     boot baseline, and the owner-login role rules (backdoor logins, reachability, inventory) are re-run;
+ *   - every `intervalMs` (default 30 min, never more often than every 15 min: SEMANTIC_MONITOR_*_INTERVAL_MS; idle-quiet,
+ *     perf/idle-health-readyz — it was 5 min / 30 s, which kept a scale-to-zero database awake): the full posture (objects,
+ *     workspaces, roles) is compared with the boot baseline, and the owner-login role rules (backdoor logins, reachability,
+ *     inventory) are re-run. Never per request and never per health check: /readyz reads only `ready()` (memory);
  *   - on drift: `ready()` turns false (the readiness endpoint reports unready, so an orchestrator stops routing / restarts
  *     into the boot refusal), one sanitised alert line is logged and a `security.posture.drift` event goes to the external
  *     audit sink. It stays unready until the process restarts and passes the boot check again (no auto-clear).
@@ -70,6 +72,17 @@ export async function assertSemanticPostureAtBoot(
   return { posture, warnings };
 }
 
+/** Default time between two running checks (the boot check is separate and unchanged). */
+export const SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS = 30 * 60_000;
+/** The floor: a configured or passed interval below this is raised to it (idle-quiet: never more often than every 15 min). */
+export const SEMANTIC_MONITOR_MIN_INTERVAL_MS = 15 * 60_000;
+
+/** The interval the monitor actually uses: the default when none is given, never below the 15-minute floor. */
+export function semanticMonitorIntervalMs(intervalMs?: number): number {
+  const wanted = intervalMs === undefined || !Number.isFinite(intervalMs) ? SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS : intervalMs;
+  return Math.max(SEMANTIC_MONITOR_MIN_INTERVAL_MS, wanted);
+}
+
 export interface SemanticMonitorOptions {
   /** Opens a session for one check (the process's own login) and returns it with its release function. */
   session: () => Promise<{ query: SemanticQuery; release: () => Promise<void> }>;
@@ -112,7 +125,7 @@ export class SemanticPostureMonitor {
 
   start(): void {
     if (this.timer) return;
-    const interval = Math.max(30_000, this.options.intervalMs ?? 300_000);
+    const interval = semanticMonitorIntervalMs(this.options.intervalMs);
     this.timer = setInterval(() => void this.checkOnce(), interval);
     this.timer.unref();
   }

@@ -19,19 +19,23 @@ import {
   DATABASE_LOGIN_PROBE_CLIENT,
   DatabaseLoginHealthIndicator,
 } from '../../engine/core-modules/health/database-login.health';
-import { HealthController } from '../../engine/core-modules/health/health.controller';
+import { ReadinessController } from '../../engine/core-modules/health/readiness.controller';
+import { READINESS_OPTIONS, READINESS_REDIS_PING, ReadinessService } from '../../engine/core-modules/health/readiness.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
  * Owner decision 2026-11-13, the incident reproduced on a real PostgreSQL: the API's login has its password changed (or
  * its LOGIN revoked) in the database while the API keeps running with a warm pool.
- *   - before the fix: the pooled `database` ping keeps answering on the connection opened before the change, so /healthz
- *     stays 200 and the container stays green (asserted below: `database` is STILL up while the login is broken);
- *   - now: `databaseLogin` opens a NEW connection, sees 28P01 / 28000, and /healthz answers 503 with fixed text only;
- *   - restored: the next probe after the 5 s cache logs in again and /healthz is 200.
- * A throw-away login (`cf_hz_<hex>`) is created for this file and dropped afterwards; no shared login is ever changed.
- * The real /healthz controller is used; only its two connections point at the throw-away login.
+ *   - before the fix: the pooled `database` ping keeps answering on the connection opened before the change, so the health
+ *     check stays 200 (asserted below: `database` is STILL up while the login is broken);
+ *   - now: `databaseLogin` opens a NEW connection, sees 28P01 / 28000, and the readiness check answers 503, fixed text only;
+ *   - restored: the next probe after the 5 s cache logs in again and it is 200.
+ * Idle-quiet (perf/idle-health-readyz): this check moved from /healthz (now process-alive only) to /readyz. The real /readyz
+ * controller and ReadinessService are used, with the readiness cache at 0 here so only the indicator's own 5 s cache and
+ * single flight bound the logins (production reuses a probe set for 15-30 s on top; readiness.spec.ts). Redis is not under
+ * test (a constant PONG). A throw-away login (`cf_hz_<hex>`) is created for this file and dropped afterwards; no shared login
+ * is ever changed. Only the two database connections point at the throw-away login.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -39,7 +43,7 @@ jest.setTimeout(60_000);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-describeIfDb('/healthz goes down when the API can no longer open a NEW database connection', () => {
+describeIfDb('/readyz goes down when the API can no longer open a NEW database connection', () => {
   const role = `cf_hz_${randomBytes(4).toString('hex')}`;
   const passwordA = randomBytes(18).toString('base64url');
   const passwordB = randomBytes(18).toString('base64url');
@@ -68,8 +72,11 @@ describeIfDb('/healthz goes down when the API can no longer open a NEW database 
         // The API's warm pool, on the throw-away login: kept open across the password change (idle connections never expire).
         TypeOrmModule.forRoot({ type: 'postgres', url: loginUrl, entities: [], synchronize: false, extra: { max: 2, idleTimeoutMillis: 0 } }),
       ],
-      controllers: [HealthController],
+      controllers: [ReadinessController],
       providers: [
+        ReadinessService,
+        { provide: READINESS_OPTIONS, useValue: { probeCacheMs: 0 } },
+        { provide: READINESS_REDIS_PING, useValue: async () => 'PONG' },
         DatabaseLoginHealthIndicator,
         // Same factory path as production (createPgClient: explicit target, TLS, startup options), on the throw-away login.
         {
@@ -98,34 +105,34 @@ describeIfDb('/healthz goes down when the API can no longer open a NEW database 
     }
   });
 
-  const healthz = () => request(app.getHttpServer()).get('/healthz');
+  const readyz = () => request(app.getHttpServer()).get('/readyz');
   const expectNoDetail = (text: string) => {
     for (const leak of [role, passwordA, passwordB, '28P01', '28000', 'password', 'authentication', 'postgres://', database]) expect(text).not.toContain(leak);
   };
 
   it('up while the login works; the pool is warm', async () => {
     await pool.query('SELECT 1');
-    const res = await healthz();
+    const res = await readyz();
     expect(res.status).toBe(200);
     expect(res.body.info).toMatchObject({ database: { status: 'up' }, databaseLogin: { status: 'up' } });
   });
 
-  it('password changed under a running API: the pooled ping stays up (the incident) but /healthz is 503 on databaseLogin, fixed text only', async () => {
+  it('password changed under a running API: the pooled ping stays up (the incident) but /readyz is 503 on databaseLogin, fixed text only', async () => {
     await admin.query(`ALTER ROLE ${role} PASSWORD '${passwordB}'`);
     await sleep(DATABASE_LOGIN_PROBE_CACHE_MS + 100); // past the cached "up"
     // The incident: the warm pool still answers on its pre-change connection.
     await expect(pool.query('SELECT 1 AS ok')).resolves.toEqual([{ ok: 1 }]);
-    const res = await healthz();
+    const res = await readyz();
     expect(res.status).toBe(503);
     expect(res.body.error).toEqual({ databaseLogin: { status: 'down', message: DATABASE_LOGIN_DOWN_MESSAGE } });
     expect(res.body.details.database).toEqual({ status: 'up' });
     expectNoDetail(res.text);
   });
 
-  it('restored: the next probe after the cache logs in again and /healthz is 200', async () => {
+  it('restored: the next probe after the cache logs in again and /readyz is 200', async () => {
     await admin.query(`ALTER ROLE ${role} PASSWORD '${passwordA}'`);
     await sleep(DATABASE_LOGIN_PROBE_CACHE_MS + 100);
-    const res = await healthz();
+    const res = await readyz();
     expect(res.status).toBe(200);
     expect(res.body.info.databaseLogin).toEqual({ status: 'up' });
   });
@@ -133,21 +140,21 @@ describeIfDb('/healthz goes down when the API can no longer open a NEW database 
   it('LOGIN revoked (NOLOGIN): down again; granted back: up', async () => {
     await admin.query(`ALTER ROLE ${role} NOLOGIN`);
     await sleep(DATABASE_LOGIN_PROBE_CACHE_MS + 100);
-    const down = await healthz();
+    const down = await readyz();
     expect(down.status).toBe(503);
     expect(down.body.error).toEqual({ databaseLogin: { status: 'down', message: DATABASE_LOGIN_DOWN_MESSAGE } });
     expectNoDetail(down.text);
     await admin.query(`ALTER ROLE ${role} LOGIN`);
     await sleep(DATABASE_LOGIN_PROBE_CACHE_MS + 100);
-    const up = await healthz();
+    const up = await readyz();
     expect({ status: up.status, body: up.body }).toMatchObject({ status: 200 });
   });
 
-  it('bounded: a burst of 50 /healthz requests opens exactly one new connection', async () => {
+  it('bounded: a burst of 50 /readyz requests opens exactly one new connection', async () => {
     await sleep(DATABASE_LOGIN_PROBE_CACHE_MS + 100);
     const before = probesOpened;
     // 50 requests in flight at once over ONE keep-alive agent with 5 sockets: they queue on the agent instead of opening
-    // 50 sockets (which reset under CI load: read ECONNRESET), and all of them still reach /healthz inside one probe.
+    // 50 sockets (which reset under CI load: read ECONNRESET), and all of them still reach /readyz inside one probe.
     const { port } = app.getHttpServer().address() as AddressInfo;
     const agent = new Agent({ keepAlive: true, maxSockets: 5 });
     try {
@@ -156,7 +163,7 @@ describeIfDb('/healthz goes down when the API can no longer open a NEW database 
           { length: 50 },
           () =>
             new Promise<number>((resolve, reject) => {
-              httpGet({ host: '127.0.0.1', port, path: '/healthz', agent }, (res) => {
+              httpGet({ host: '127.0.0.1', port, path: '/readyz', agent }, (res) => {
                 res.resume();
                 res.on('end', () => resolve(res.statusCode ?? 0));
               }).on('error', reject);

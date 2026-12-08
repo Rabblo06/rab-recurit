@@ -4,7 +4,8 @@ import { HealthIndicatorResult, HealthIndicatorService } from '@nestjs/terminus'
 import { createPgClient, resolvePgEnvironmentCached } from '../../../database/postgres';
 
 /**
- * /healthz `databaseLogin` (owner decision 2026-11-13, "fix 'API health check stays green when the DB login fails'").
+ * /readyz `databaseLogin` (owner decision 2026-11-13, "fix 'API health check stays green when the DB login fails'"; on /healthz
+ * until idle-quiet, perf/idle-health-readyz, made /healthz process-alive only).
  *
  * Observed live: the runtime login's password changed in the database while rab-api kept running. Every NEW connection
  * then failed with 28P01, but the `database` ping (TypeORM `SELECT 1`) kept succeeding on connections the pool had opened
@@ -13,14 +14,14 @@ import { createPgClient, resolvePgEnvironmentCached } from '../../../database/po
  * with the runtime pool's own target, login, TLS and startup options (the connection factory, purpose `health`, read-only
  * session), `SELECT 1`, closed at once.
  *
- * Bounded so a public, unauthenticated /healthz can never be used to make the API churn logins:
+ * Bounded so a public, unauthenticated /readyz can never be used to make the API churn logins (it also sits behind the
+ * readiness cache, readiness.service.ts, 15-30 s, so in practice one login per readiness window):
  *  - single flight: concurrent requests share the one probe in progress;
  *  - cached: a result (up OR down) is reused for DATABASE_LOGIN_PROBE_CACHE_MS, so at most one login every 5 s whatever
  *    the request rate. The cache age is measured on the MONOTONIC clock (performance.now), never the wall clock: a wall
- *    clock stepped back (NTP, a VM resume) must not keep an old reading alive. A container check whose interval is at
- *    least 5 s (10 s in docker-compose.image/production/local-build, 5 s in docker-compose.yml/qa.yml) normally gets a
- *    fresh reading; one that lands inside the 5 s window gets the previous reading, at most 5 s old;
- *  - deadline: connect 2.5 s, query 1.5 s and the whole probe 3 s (inside the container check's 5 s timeout); a probe
+ *    clock stepped back (NTP, a VM resume) must not keep an old reading alive. The readiness cache in front of it is
+ *    longer (15-30 s), so each /readyz probe set normally gets a fresh login; the container check no longer calls it;
+ *  - deadline: connect 2.5 s, query 1.5 s and the whole probe 3 s (inside a 5 s probe timeout); a probe
  *    still running at the deadline is reported down and its client is closed.
  * Never exposes details: the response carries only `status` and the fixed text below — no URL, host, user, SQLSTATE or
  * driver message. The server log gets one line per CHANGE of state with the SQLSTATE class only (e.g. 28P01), never the
@@ -110,8 +111,8 @@ export class DatabaseLoginHealthIndicator {
     }
     const previous = this.last?.ok;
     this.last = { ok, at: performance.now() }; // monotonic: never the wall clock
-    if (!ok && previous !== false) this.logger.error(`a new database connection could not be opened (${code}); /healthz reports databaseLogin down`);
-    if (ok && previous === false) this.logger.log('a new database connection opened again; /healthz reports databaseLogin up');
+    if (!ok && previous !== false) this.logger.error(`a new database connection could not be opened (${code}); /readyz reports databaseLogin down`);
+    if (ok && previous === false) this.logger.log('a new database connection opened again; /readyz reports databaseLogin up');
     return ok;
   }
 

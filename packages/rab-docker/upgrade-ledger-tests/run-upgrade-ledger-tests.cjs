@@ -28,16 +28,16 @@
  *       lock free; `up -d` resumes: `0.6.0_TypeOrmMigrations` completed attempt 1.
  *   L5  a failed migration (probe image, same version): 66, never serves, the Worker not started; each restart adds the next
  *       attempt (contiguous, all `failed`, error_message set); back to NEW: completed attempt n+1, serves.
- *   /healthz (owner decision 2026-11-14): the public upgrade entry is exactly { status: "up", upgradeFailed: <bool> } in
+ *   /readyz (owner decision 2026-11-14): the public upgrade entry is exactly { status: "up", upgradeFailed: <bool> } in
  *       every case (no version, step, state word or message); the state is on the admin health report only.
- *   L6  only an upgrade COMMAND fails: 70, serves, /healthz upgradeFailed = true, the Worker starts. NOT RUNNABLE on
+ *   L6  only an upgrade COMMAND fails: 70, serves, /readyz upgradeFailed = true, the Worker starts. NOT RUNNABLE on
  *       0.6.0 (UPGRADE_COMMANDS['0-6'] is empty and the command-failure seam needs NODE_ENV=test): reported, not faked.
  *   L7  rollback to R256 after NEW: R256 does NOT serve. Its own semantic-posture boot gate reads the 0.6.0 logbook's
  *       objects as drift and refuses (finding L7, PG16/PG18 2026-11-14). Owner decision 2026-11-14: going back from 0.6.0
  *       to R256 is only possible by restoring the pre-0.6.0 backup (runbook 3.3 / 3.6). The case asserts that refusal and
  *       that R256 wrote nothing to the logbook.
  *   L7b rollback within the ledger lineage: NEW on a database a newer release upgraded (a future migration + a 9.9.0
- *       completed row): serves with a WARNING, /healthz upgradeFailed false (boolean only), nothing written; NO FORCE then
+ *       completed row): serves with a WARNING, /readyz upgradeFailed false (boolean only), nothing written; NO FORCE then
  *       refuses.
  *   L8  a skipped release (the logbook says only 0.3.0): NEW refuses 65 and applies nothing; every candidate "force"
  *       variable in runtime.env changes nothing; the documented manual command
@@ -48,7 +48,7 @@
  *       ULT_PG15_IMAGE: PostgreSQL 15 refused].
  *   L11 deleting a seeded workspace (superuser) removes its logbook rows (FK cascade) and nothing else.
  *
- * Not covered here, by design: a PATCH release start (the images are minor releases). Its one exit-0 state with /healthz
+ * Not covered here, by design: a PATCH release start (the images are minor releases). Its one exit-0 state with /readyz
  * upgradeFailed = true (a .0 command deferred under --force: a forced marker row, OWNER-LOGIN-DEPLOYMENT.md 3.6 (e)) can
  * therefore never occur in these cases; a future patch case must expect it, not treat it as a regression.
  *
@@ -278,12 +278,12 @@ function deployRefused(p, check, digest, label, pgImage) {
 }
 
 /**
- * Public /healthz (owner decision 2026-11-14): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }. No
+ * Public /readyz (owner decision 2026-11-14): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }. No
  * version, step name, state word or message in the body; the state is on the platform-admin health report only.
  */
 // ("ok" is not listed: Terminus's own top-level status is "ok"; the exact-keys check covers the upgrade entry.)
-const HEALTHZ_FORBIDDEN = /TypeOrmMigrations|"(failed|behind|ahead|none|unknown)"|\d+\.\d+\.\d+|error_message|executedByVersion|appVersion/;
-function checkHealthzUpgrade(check, hz, expectedFailed) {
+const READYZ_FORBIDDEN = /TypeOrmMigrations|"(failed|behind|ahead|none|unknown)"|\d+\.\d+\.\d+|error_message|executedByVersion|appVersion/;
+function checkReadyzUpgrade(check, hz, expectedFailed) {
   let body = {};
   try {
     body = JSON.parse(hz.body);
@@ -293,9 +293,9 @@ function checkHealthzUpgrade(check, hz, expectedFailed) {
   const up = (body.info || body.details || {}).upgrade;
   check(
     !!up && JSON.stringify(Object.keys(up).sort()) === '["status","upgradeFailed"]' && up.status === 'up' && up.upgradeFailed === expectedFailed,
-    `/healthz upgrade is exactly { status: up, upgradeFailed: ${expectedFailed} }: ${JSON.stringify(up)}`,
+    `/readyz upgrade is exactly { status: up, upgradeFailed: ${expectedFailed} }: ${JSON.stringify(up)}`,
   );
-  check(!HEALTHZ_FORBIDDEN.test(String(hz.body)), '/healthz carries no version, step, state word or message');
+  check(!READYZ_FORBIDDEN.test(String(hz.body)), '/readyz carries no version, step, state word or message');
 }
 
 // --------------------------------------------------------------------------------------------------------------- main
@@ -329,7 +329,7 @@ async function main() {
       check(r.code === 0, `restart (up -d --force-recreate rab-api): exit ${r.code}`);
       await p.waitHealthy('rab-api', 300_000);
       check(ledgerIds(p) === ids, 'the restart added no logbook row (no second is_initial, no step re-recorded)');
-      checkHealthzUpgrade(check, p.healthz(), false);
+      checkReadyzUpgrade(check, p.readyz(), false);
     }, p);
   }
 
@@ -393,7 +393,7 @@ async function main() {
     compareFacts(check, before, facts(l5), 'after the failed migration', n);
   }, l5);
 
-  await step('L6', 'only an upgrade command fails: 70, serves, healthz upgradeFailed true, Worker starts', async (check, n) => {
+  await step('L6', 'only an upgrade command fails: 70, serves, readyz upgradeFailed true, Worker starts', async (check, n) => {
     n('NOT RUNNABLE on 0.6.0: UPGRADE_COMMANDS[0-6] is empty (UPGRADE-LEDGER-INTERFACE.md §2) and the probe seams CREWFLOW_TEST_UPGRADE_COMMANDS / CREWFLOW_TEST_UPGRADE_FAIL_COMMAND (§4) are refused (64) unless NODE_ENV=test on a disposable test database, which a production image never runs. Proven at server level with those seams (ledger-upgrade LU-4/LU-10, ledger-http LH-2).');
     return 'NOT RUNNABLE';
   });
@@ -427,7 +427,7 @@ async function main() {
     evidence('L7b-api.log', al);
     check(/WARN/i.test(al) && /AHEAD|rollback|newer/i.test(al), 'NEW logs a rollback (AHEAD) warning and serves');
     check(ledgerIds(l7b) === ids, 'NEW wrote nothing to the logbook');
-    checkHealthzUpgrade(check, l7b.healthz(), false);
+    checkReadyzUpgrade(check, l7b.readyz(), false);
     l7b.psql('ALTER TABLE core.payroll_record NO FORCE ROW LEVEL SECURITY');
     const { log } = deployRefused(l7b, check, IMG.next, 'ahead-loosened');
     check(/boot gate "(force-rls|semantic-posture)" refused/.test(log), 'with FORCE RLS removed from a known table NEW refuses at its boot gate');

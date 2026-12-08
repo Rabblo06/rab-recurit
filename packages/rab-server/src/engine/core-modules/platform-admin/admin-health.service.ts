@@ -78,7 +78,7 @@ const SLOW_MS = 500;
  * (`HealthRedisReader`). The report is cached for 10 s in process memory, never in Redis (Twenty keeps its last known
  * state in memory too: `health-state-manager.util.ts`), so 15-second polling by several admins does not multiply probes.
  * The cache is per API process (not shared across replicas). There is no external alerting here (as in Twenty); an
- * uptime monitor on `/healthz` covers "the API is down".
+ * uptime monitor on `/readyz` covers "the API is down".
  *
  * ADDING AN INDICATOR is one more entry: a key in `AdminHealthCard['key']`, a probe line in `report()` (usually a function
  * in `./indicators/`), and a label in the front's `CARD_LABEL`. Nothing else registers it.

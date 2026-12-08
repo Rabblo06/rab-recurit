@@ -288,8 +288,9 @@ class Project {
       timeout: 60_000,
     });
   }
-  healthz() {
-    const r = run('docker', ['exec', this.container('rab-api'), 'wget', '-qO-', 'http://localhost:3000/healthz'], { timeout: 120_000 });
+  /** GET /readyz (idle-quiet: the upgradeFailed boolean and every dependency check moved off /readyz, now process-alive only). */
+  readyz() {
+    const r = run('docker', ['exec', this.container('rab-api'), 'wget', '-qO-', 'http://localhost:3000/readyz'], { timeout: 120_000 });
     return { code: r.code, body: r.stdout.trim() };
   }
   logs(service) {

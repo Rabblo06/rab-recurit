@@ -40,7 +40,8 @@ import { RATE_LIMIT_REQUIRED } from '../../engine/core-modules/throttler/rab-thr
  */
 const PRE_AUTH = 'pre-auth; per-IP throttled with @RateLimitRequired (Redis down = 503)';
 const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
-  'GET /healthz': 'liveness/readiness probe for the orchestrator and uptime monitors; returns no tenant data',
+  'GET /healthz': 'liveness probe for the container health check: process-alive only, no I/O, a constant body',
+  'GET /readyz': 'readiness probe for traffic gating and uptime monitors (cached dependency probes, in-memory posture/upgrade state); returns no tenant data',
   'GET /rest/v1/auth/config': 'sign-in page bootstrap (enabled providers, base domain); an unknown org slug answers like no slug',
   'GET /rest/v1/public/workspace-host': 'resolves which workspace a host name belongs to before sign-in; throttled, no tenant data',
   'POST /rest/v1/auth/login': `password sign-in (${PRE_AUTH}; trusted Origin via CredentialRequestProvenanceGuard)`,
@@ -71,6 +72,7 @@ const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
 /** Public routes deliberately NOT behind @RateLimitRequired (read-only, no credential checked): the global throttler only. */
 const PUBLIC_WITHOUT_RATE_LIMIT_REQUIRED: ReadonlySet<string> = new Set([
   'GET /healthz',
+  'GET /readyz',
   'GET /rest/v1/auth/config',
   'GET /rest/v1/public/workspace-host',
 ]);

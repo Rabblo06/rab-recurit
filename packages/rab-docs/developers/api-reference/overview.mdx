@@ -12,7 +12,7 @@ Crewflow exposes a REST API used by its own web console and mobile app. It is no
 
 ## Base path
 
-Every route is under `/rest/v1`, declared in each controller. The health check is `GET /healthz`.
+Every route is under `/rest/v1`, declared in each controller. The health checks are `GET /healthz` (process-alive only: no database, no Redis; the container health check) and `GET /readyz` (database, a fresh database login and Redis, cached 15-30 s per process, plus the in-memory posture-drift and `upgradeFailed` state; what an uptime monitor or a traffic gate should use).
 
 ## Authentication
 
