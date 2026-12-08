@@ -836,7 +836,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     await partial(tpl, STOP_BEFORE, r);
   });
 
-  await step('BEHIND-1', 'pending on a NON-fresh database in token mode: 65 without/with a wrong token; deploy-prepare check prints the token (exit 3); the right token applies to head', async (r) => {
+  await step('BEHIND-1', 'pending on a NON-fresh database in token mode: 65 without/with a wrong token; deploy-prepare check prints the token (exit 3); the right token passes the approval and the 0.8.0 start is refused (65, refused-populated, nothing applied)', async (r) => {
     const db = dbName('behind');
     r.database = db;
     // Past the ROW_COPY trio, then tenant data: NOT a proven fresh install (a proven fresh install may apply the whole chain
@@ -862,12 +862,16 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
       r.failures.push('FAIL: deploy-prepare.js not built');
     }
     if (token) {
+      // Lead ruling on #353, option (3): the fresh-install replay rule (engine/core-modules/upgrade/fresh-install-replay.ts)
+      // refuses a 0.8.0 start on this populated database with no logbook row (a pre-logbook database upgraded in one hop).
+      // The right token passes the approval gate; the start is then refused before any migration (the no-token and
+      // wrong-token runs above are refused earlier, by the approval gate itself).
       const ok = await child(db, { CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: token });
-      expect(r, ok.exitCode === EXIT.ok && ok.result?.state === 'CHAIN-PARTIAL', `token mode, the right token: exit 0 from CHAIN-PARTIAL (${summary(ok)})`);
+      expect(r, ok.exitCode === EXIT.behind && ok.result?.serve === false, `token mode, the right token: exit 65, serve=false (${summary(ok)})`);
+      expect(r, ok.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'token mode, the right token: the refused-populated decision line');
+      expect(r, (ok.result?.applied?.length ?? 0) === 0 && !ok.events.some((e) => e.event === 'start'), 'token mode, the right token: no migration started');
+      expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(before.ledger), 'token mode, the right token: nothing applied');
       neverLoadedGated(r, ok);
-      await assertHeadState(ctx, db, r);
-      const check2 = await runChild(DEPLOY_PREPARE, childEnvironment(ownerUrl(ctx, db), { CREWFLOW_MIGRATE_ON_START: undefined, CREWFLOW_MIGRATION_APPROVAL_MODE: 'token' }));
-      expect(r, check2.exitCode === 0, `deploy-prepare check run on head: exit 0 (${check2.exitCode}; ${check2.lines.slice(-1).join('').slice(0, 160)})`);
     }
   });
 
@@ -916,7 +920,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     }
   });
 
-  await step('UPF-1', `failed UPGRADE of a database holding tenant data (FAIL_AT=${FAIL_AT}): 66 with an ERROR naming it, never serving (Part B3); then recovery`, async (r) => {
+  await step('UPF-1', `an UPGRADE of a database holding tenant data with FAIL_AT=${FAIL_AT} is refused BEFORE the injected failure (65, refused-populated, nothing applied, never serving)`, async (r) => {
     const db = dbName('upf');
     r.database = db;
     await partial(db, STOP_BEFORE, r);
@@ -925,17 +929,15 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     const preLedger = (await readState(ctx, db)).ledger;
     expect(r, (pre.exitCode === EXIT.ok || pre.exitCode === EXIT.postCheck) && preLedger.length === chainMigrationNames().filter((n) => Number(n.slice(-13)) < Number(FAIL_AT.slice(-13))).length, `advanced to just before ${FAIL_AT} (${summary(pre)})`);
     await withClient(withDb(ctx.admin, db), (c) => c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 upf tenant', $2)`, [randomUUID(), `twa-t5-upf-${RUN_ID}`]));
+    // Lead ruling on #353, option (3): the fresh-install replay rule refuses this 0.8.0 start (a populated database with no
+    // logbook row) before any migration, so the injected failure is never reached. The first-install 66 is UPF-0 / UPF-2.
     const refuse = await child(db, { CREWFLOW_MIGRATION_TEST_FAIL_AT: FAIL_AT });
-    expect(r, refuse.exitCode === EXIT.failed && refuse.result?.serve === false, `exit 66, serve=false (${summary(refuse)})`);
-    expect(r, refuse.lines.some((l) => /ERROR/.test(l) && l.includes(FAIL_AT)), `an ERROR names ${FAIL_AT}`);
-    expect(r, refuse.result?.failedMigration === FAIL_AT, `failedMigration names ${FAIL_AT} (got ${refuse.result?.failedMigration})`);
+    expect(r, refuse.exitCode === EXIT.behind && refuse.result?.serve === false, `exit 65, serve=false (${summary(refuse)})`);
+    expect(r, refuse.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'the refused-populated decision line');
+    expect(r, !refuse.result?.failedMigration && !refuse.events.some((e) => e.event === 'start'), `refused before the injected failure: no migration started (failedMigration ${refuse.result?.failedMigration ?? null})`);
     const s1 = await readState(ctx, db);
-    const ts = Number(FAIL_AT.slice(-13));
-    expect(r, !s1.ledger.includes(FAIL_AT) && s1.ledger.some((n) => Number(n.slice(-13)) >= Number(STOP_BEFORE) && Number(n.slice(-13)) < ts), 'the migrations before it committed; the failed one is not recorded');
+    expect(r, JSON.stringify(s1.ledger) === JSON.stringify(preLedger), 'nothing applied');
     expect(r, s1.lockHolders === 0, 'lock released');
-    const rec = await child(db, {});
-    expect(r, rec.exitCode === EXIT.ok && rec.result?.state === 'CHAIN-PARTIAL', `recovery without the seam: exit 0 (${summary(rec)})`);
-    await assertHeadState(ctx, db, r);
   });
 
   await step('UPF-2', `failed FIRST install (FAIL_AT=${FRESH_FAIL_AT}) never serves; a restart resumes`, async (r) => {
@@ -1093,8 +1095,12 @@ async function ciDatabase(ctx: Ctx, major: number): Promise<number> {
   r.database = db;
   await createEmptyDatabase(ctx, db);
   await providerStep(ctx, db, r);
-  const c = await runChild(entry, childEnvironment(ownerUrl(ctx, db)));
-  r.evidence.push(`child (${entry === SOURCE_ENTRYPOINT ? 'source via ts-node' : 'dist'}): ${summary(c)}`);
+  // Release 0.7.0: the CI database is built in the HWS mode of the job that will use it (the job's HWS_RUNTIME_ENABLED, when
+  // set). The first start with HWS on activates the cutover (one-way sentinel; an HWS-off process then refuses to boot and the
+  // core copies are read-only), so an HWS-OFF job must get a database whose cutover stayed deferred, as production's would.
+  const hws = process.env.HWS_RUNTIME_ENABLED;
+  const c = await runChild(entry, childEnvironment(ownerUrl(ctx, db), hws === undefined ? {} : { HWS_RUNTIME_ENABLED: hws }));
+  r.evidence.push(`child (${entry === SOURCE_ENTRYPOINT ? 'source via ts-node' : 'dist'}, HWS_RUNTIME_ENABLED=${hws ?? 'unset'}): ${summary(c)}`);
   expect(r, c.exitCode === EXIT.ok && c.result?.state === 'EMPTY' && c.result?.serve === true, 'fresh install: exit 0, EMPTY, serve=true');
   neverLoadedGated(r, c);
   if (c.exitCode === EXIT.ok) await assertHeadState(ctx, db, r);

@@ -6,12 +6,22 @@
  * Every database this module creates matches DB_NAME_RE and is dropped by dropAll(). The admin URL is the disposable
  * cluster's superuser (fixtures only); the owner URL is crewflow_owner (what the start path connects as). No URL is logged.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Client } from 'pg';
 
+import { deployPrepare } from '../../database/typeorm/scripts/deploy-prepare';
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../../database/typeorm/scripts/migrate/locked-migration-runner';
+import { MigrateOnStartResult, runMigrateOnStart } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
+import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
+import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
+import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import type { UpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
+import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
 import { LEDGER_SELECT_SQL, LedgerRow, withDatabase } from './ledger-contract';
 
 export const REPO_ROOT = join(__dirname, '..', '..', '..', '..', '..');
@@ -21,6 +31,55 @@ const DEPLOY_ORDER_TESTS = join(REPO_ROOT, 'packages', 'rab-docker', 'deploy-ord
 /** The last migration of each release (release-floor.ts RELEASE_MANIFESTS). */
 export const R254_LAST = 1786721430000;
 export const R256_LAST = 1786721450000;
+/**
+ * Release 0.7.0: the last migration 0.6.0 ships (MetadataVersionState1786721560000, main 6564e74d; the C3 functions,
+ * HwsCutoverCopyFunctions1786721540000, merged while the version was still 0.6.0; the step is registered by 0.7.0). A
+ * "0.6.0-complete" template holds every migration through it.
+ */
+export const V060_LAST = 1786721560000;
+export const V060 = '0.6.0';
+/**
+ * Release 0.8.0: the last migration 0.7.0 ships (WorkspacePayrollRunTransitionGuard1786723510000, #370). 0.8.0's own core
+ * migrations start at AttendanceBreaksReceipts1786723520000. A "0.7.0-complete" template holds every migration through it.
+ */
+export const V070_LAST = 1786723510000;
+export const V070 = '0.7.0';
+/**
+ * Release 0.7.0 as it was published: its version, the published list before it, its reviewed upgrade-from entry
+ * (upgrade-version.ts), and the instance and workspace registries up to 0-7 (0.8.0's bundles are not 0.7.0's).
+ */
+const throughMinor7 = <T>(r: Readonly<Record<string, readonly T[]>>): Record<string, readonly T[]> =>
+  Object.fromEntries(Object.entries(r).filter(([k]) => /^0-[0-7]$/.test(k)));
+export const RELEASE_070 = {
+  codeVersion: V070,
+  previousVersions: ['0.4.0', '0.5.0', '0.6.0'] as readonly string[],
+  upgradeFrom: { '0.7.0': ['0.6.0'] } as Readonly<Record<string, readonly string[]>>,
+  registry: throughMinor7(UPGRADE_COMMANDS),
+  workspaceRegistry: throughMinor7(WORKSPACE_UPGRADE_COMMANDS),
+};
+
+/** A release pinned for an in-process start (Cluster.startAs). */
+export interface PinnedRelease {
+  codeVersion: string;
+  previousVersions: readonly string[];
+  upgradeFrom: Readonly<Record<string, readonly string[]>>;
+  registry: Readonly<Record<string, readonly UpgradeCommand[]>>;
+  workspaceRegistry: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>;
+  /** The last migration timestamp the release ships; every code migration when omitted. */
+  lastMigration?: number;
+}
+
+/**
+ * Review R1 of c6b9e86cb: a hypothetical hotfix 0.8.1 of the code (the same instance and workspace registries and migrations
+ * as 0.8.0; 0.8.0 published before it), for the "failed fresh 0.8.0 install, then the documented hotfix start" case.
+ */
+export const RELEASE_081: PinnedRelease = {
+  codeVersion: '0.8.1',
+  previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0', '0.8.0'],
+  upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+  registry: UPGRADE_COMMANDS,
+  workspaceRegistry: WORKSPACE_UPGRADE_COMMANDS,
+};
 
 const DB_NAME_RE = /^b2_ledger_[0-9a-f]{8}_[a-z0-9]+$/;
 
@@ -120,6 +179,154 @@ export class Cluster {
       log: () => undefined,
     });
     return built.applied.length;
+  }
+
+  /**
+   * Release 0.7.0: a "0.6.0-complete" template, as a database that 0.6.0 installed and served looks:
+   *   - the migrations through `last` (V060_LAST; one earlier to leave exactly one migration pending for the 0.7.0 start);
+   *   - the deploy-order seed, every seeded workspace provisioned as 0.6.0 provisions it (the 0.6.0 workspace commands);
+   *   - the logbook 0.6.0 leaves (superuser fixture on a disposable database): `0.6.0_TypeOrmMigrations` completed, and each
+   *     workspace's creation cursor at 0.6.0's last step.
+   * No activation sentinel (0.6.0 never runs the cutover).
+   */
+  async build060Complete(db: string, last: number = V060_LAST): Promise<void> {
+    await this.buildRelease(db, last);
+    await this.seed(db);
+    const registry = { '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [])] };
+    const c = new Client({ connectionString: withDatabase(this.adminUrl, db), application_name: 'b2-ledger-060' });
+    await c.connect();
+    try {
+      await selectWorkspaceFingerprintsForServer(async (sql) => (await c.query(sql)).rows);
+      const ids = (await c.query('SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).rows.map((r) => String(r.id));
+      await c.query('SET ROLE crewflow');
+      for (const id of ids) {
+        const out = await provisionWorkspaceSchema(c, id, { workspaceRegistry: registry });
+        if (out.outcome !== 'READY') throw new Error(`0.6.0 template: workspace provisioning returned ${out.outcome}`);
+      }
+      await c.query('RESET ROLE');
+      await c.query("INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ('0.6.0_TypeOrmMigrations', 'completed', 1, $1, false, NULL, false)", [V060]);
+      const cursor = lastStepOfVersion(V060, undefined, registry);
+      for (const id of ids) {
+        await c.query("INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ($1, 'completed', 1, $2, true, $3::uuid, false)", [cursor, V060, id]);
+      }
+    } finally {
+      await c.end();
+    }
+  }
+
+  /**
+   * Release 0.8.0 (lead ruling on #353: the 0.7.0 cases are pinned to 0.7.0 where the harness allows): ONE start of release
+   * 0.7.0 on `db`, IN PROCESS, through the REAL start path (runMigrateOnStart -> runLockedMigrations, the owner login, the
+   * migration lock, the 0.7.0 HwsCutover and workspace pass, the post-checks), with the code pinned to 0.7.0 by the
+   * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations 0.7.0 ships
+   * (through V070_LAST). The child-process start path cannot be pinned: CREWFLOW_APP_VERSION must equal package.json.
+   */
+  async start070(db: string, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    return this.startAs(db, { ...RELEASE_070, lastMigration: V070_LAST }, env);
+  }
+
+  /**
+   * ONE start of `release` on `db`, IN PROCESS, through the same real start path as start070, with the code pinned by the
+   * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations through
+   * `release.lastMigration` (every code migration when omitted). Review R1 of c6b9e86cb: also a hypothetical patch (0.8.1).
+   */
+  async startAs(db: string, release: PinnedRelease, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    const workspaceIds = (await this.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const last = release.lastMigration;
+    const result = await runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), ...env } as NodeJS.ProcessEnv,
+        log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+        runner: (options) =>
+          runLockedMigrations({
+            ...options,
+            assertTarget: seam,
+            dotenvValues: {},
+            ...(last === undefined ? {} : { dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(last) } }),
+          }),
+        testUpgrade: { codeVersion: release.codeVersion, previousVersions: release.previousVersions, upgradeFrom: release.upgradeFrom, registry: release.registry },
+        testWorkspace: { registry: release.workspaceRegistry, workspaceIds },
+      },
+    );
+    return { ...result, lines };
+  }
+
+  /**
+   * FR-8 (lead ruling on #353): ONE migrations-only release step on `db`, as a platform release job runs it before the API
+   * starts: deploy-prepare (deploy-prepare.ts) IN PROCESS, with the REAL locked runner and post-checks and WITHOUT the upgrade
+   * logbook hooks (deploy-prepare passes none), owner login, CREWFLOW_MIGRATION_APPROVAL_MODE=none, every code migration,
+   * and the target pinned to test as in startAs. Resolves to deploy-prepare's exit code and its log lines.
+   */
+  async deployPrepare(db: string): Promise<{ exitCode: number; lines: string[] }> {
+    const lines: string[] = [];
+    const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const exitCode = await deployPrepare({
+      env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), CREWFLOW_MIGRATION_APPROVAL_MODE: 'none' } as NodeJS.ProcessEnv,
+      argv: [],
+      log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
+      runner: (options) => runLockedMigrations({ ...options, assertTarget: seam, dotenvValues: {} }),
+      deriveGuardEnv: async () => null,
+    });
+    return { exitCode, lines };
+  }
+
+  /**
+   * Release 0.8.0: a "0.7.0-complete" database, as one that 0.7.0 upgraded from 0.6.0 and served looks: a copy of a
+   * 0.6.0-complete template, then ONE real 0.7.0 start (start070) with HWS on and a verified backup marker: every 0.7.0
+   * migration, the HwsCutover (each seeded workspace verified, one hws_cutover_activation row), the 0.7.0 workspace pass
+   * (every workspace at level 27) and 0.7.0's logbook rows, all written by the code, none by a fixture.
+   */
+  async build070Complete(db: string, template060: string): Promise<void> {
+    await this.createDatabase(db, template060);
+    const out = await this.start070(db, { ...(await this.backupEnv(db)), HWS_RUNTIME_ENABLED: 'true' });
+    if (out.outcome !== 'ok' || !out.serve) throw new Error(`0.7.0 template: the 0.7.0 start ended ${out.outcome} (${out.reason}): ${out.lines.slice(-6).join(' | ')}`);
+    const [a] = await this.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
+    if (a?.n !== 1) throw new Error(`0.7.0 template: ${a?.n ?? 0} hws_cutover_activation row(s), expected 1`);
+  }
+
+  private readonly backupDirs: string[] = [];
+
+  /**
+   * Release 0.7.0: a backup marker the HWS cutover's REAL checks accept for `db` (owner rule: no cutover without a verified
+   * backup): this database's name, the cluster's system_identifier as the runtime login reads it (null when it may not),
+   * takenAt now, a pg_dump custom-format header, and the exact size and sha256 of the file (the cutover re-hashes it). The
+   * file is not a restorable dump: the cutover cannot verify content beyond that, and the operator's restore test is
+   * attested by the marker (as in hws-c3-cutover.integration.spec.ts). Returns the env the start needs.
+   */
+  async backupEnv(db: string): Promise<Record<string, string>> {
+    const dir = mkdtempSync(join(tmpdir(), 'b2-backup-'));
+    this.backupDirs.push(dir);
+    const dump = Buffer.concat([Buffer.from('PGDMP', 'latin1'), randomBytes(4096)]);
+    writeFileSync(join(dir, 'pre-cutover.dump'), dump, { mode: 0o600 });
+    const c = new Client({ connectionString: withDatabase(this.ownerUrl, db), application_name: 'b2-ledger-backup' });
+    await c.connect();
+    let systemIdentifier: string | null;
+    try {
+      systemIdentifier = await c.query('SELECT system_identifier::text AS s FROM pg_control_system()').then((r) => String(r.rows[0].s), () => null);
+    } finally {
+      await c.end();
+    }
+    const marker = {
+      kind: 'crewflow-hws-cutover-backup',
+      version: 1,
+      database: db,
+      systemIdentifier,
+      takenAt: new Date().toISOString(),
+      format: 'pg_dump-custom',
+      dumpFile: 'pre-cutover.dump',
+      sha256: createHash('sha256').update(dump).digest('hex'),
+      sizeBytes: dump.length,
+      restoreVerified: true,
+    };
+    writeFileSync(join(dir, 'marker.json'), JSON.stringify(marker), { mode: 0o600 });
+    return { CREWFLOW_HWS_CUTOVER_BACKUP_MARKER: join(dir, 'marker.json') };
+  }
+
+  removeBackups(): void {
+    for (const dir of this.backupDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   }
 
   /** The deploy-order seed: two synthetic organisations with staff, shifts, attendance and payroll (superuser). */

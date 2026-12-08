@@ -15,9 +15,16 @@ import { createUpgradeCommandHost } from '../../engine/core-modules/upgrade/upgr
 import { CUTOVER_BACKUP_MARKER_ENV } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover-backup';
 import { createHwsCutoverCommand, HWS_CUTOVER_VERIFIED_ACTION, HwsCutoverOptions, HwsCutoverRefused, runHwsCutover } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover';
 import type { UpgradeCommandHost } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { upgradeSessionOf } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
-import { dropWorkspaceSchema, provisionTypeScript, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
+import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
+import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
+import { PAYROLL_RUN_TRANSITION_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
+import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
+import { dropWorkspaceSchema, hideInstanceRowsNewerThan, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
+import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
 
 /**
  * OWNER-DB-ULTIMATE Part C3 (option A′, PENDING OWNER CHOICE AND SQL REVIEW): the HWS cutover copy path on a real, disposable
@@ -33,6 +40,14 @@ import { dropWorkspaceSchema, provisionTypeScript, SeededWorkspace, seedWorkspac
  *  - a checksum mismatch → the workspace stays blocked, no verified row, the step fails;
  *  - zero rows with no tenant context, and with another organisation bound, in core and in the workspace schema;
  *  - through UpgradeRun (Part B logbook): failed (attempt 1) → completed (attempt 2).
+ *
+ * Release 0.8.0 (lead ruling on #353, test restatement): the UpgradeRun cases stay PINNED to codeVersion 0.7.0. This shared
+ * CI database was built by the 0.8.0 start, so its logbook holds instance rows executed by 0.8.0, which a 0.7.0 run reads as
+ * a rollback (nothing run): beforeAll hides exactly those rows (hideInstanceRowsNewerThan) and afterAll puts them back. Its
+ * SCHEMA is 0.8.0's and cannot be pinned: AttendanceBreaksReceipts1786723520000 adds core columns that a workspace table below
+ * the code level (28) lacks, so the cutover's column-gap check refuses any copy below 28. Decision (e) and review C-1a are
+ * therefore RESTATED for 0.8.0 (see each case); their 0.7.0 behaviour on a real 0.7.0 schema is pinned in
+ * upgrade-ledger/ledger-upgrade.integration.spec.ts LU-2a (level-22 workspaces verified, the pass brings them to 27).
  */
 jest.setTimeout(600_000);
 
@@ -162,6 +177,17 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     for (const t of HWS_CUTOVER_TABLES) n += await countIn(ws.schema, t, ws);
     return n;
   };
+  /** The level-27 payroll_run guard on one schema's payroll_run (0 or 1). */
+  const triggerCount = async (schema: string) =>
+    Number(
+      (
+        await admin.query(
+          `SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = 'payroll_run' AND t.tgname = 'payroll_run_transition_guard' AND NOT t.tgisinternal`,
+          [schema],
+        )
+      ).rows[0].n,
+    );
   const migrationError = async (ws: SeededWorkspace) => (await admin.query('SELECT migration_error FROM core.workspace_schema_registry WHERE workspace_id = $1', [ws.id])).rows[0].migration_error as string | null;
   const stateOf = async (ws: SeededWorkspace) =>
     ((await admin.query('SELECT state FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id])).rows[0]?.state as string | undefined) ?? null;
@@ -229,7 +255,22 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
    * other spec of the in-band run, so the cluster superuser removes it after each run (it would turn fail-closed routing on
    * for every later fixture workspace).
    */
-  const deactivate = () => admin.query('DELETE FROM core.hws_cutover_activation');
+  // Through the same guard as withCutoverInactive: only the marked disposable TEST database (name, cluster, marker).
+  const deactivate = async () => {
+    await assertCutoverFixtureDatabase({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
+    return admin.query('DELETE FROM core.hws_cutover_activation');
+  };
+  let sentinelAtStart = false;
+  /** Puts back the instance rows executed by versions newer than 0.7.0 that beforeAll hid (release 0.8.0, see the header). */
+  let restoreNewerRows: (() => Promise<void>) | null = null;
+  /** Release 0.7.0's real step is already completed on this CI database; the logbook case runs the command under its own step. */
+  const LEDGER_CASE_TIMESTAMP = 1786721549999;
+  /** Review C-1a: the failed-then-successful start runs the command under this step of its own (never the real 0.7.0 step). */
+  // Not 1786721549998: the no-op case below runs under that step, and this case leaves its step completed until afterAll,
+  // so the no-op start found it done and never ran (deferred []).
+  const C1A_CASE_TIMESTAMP = 1786721549996;
+  /** Lead decision (e): the start from main's level 22 runs the command under this step of its own. */
+  const L22_CASE_TIMESTAMP = 1786721549997;
   const activeNow = async () => Number((await admin.query('SELECT count(*)::int AS n FROM core.hws_cutover_activation')).rows[0].n) === 1;
   const startedAny = async () => (await app.query('SELECT core.hws_cutover_started_any() AS s')).rows[0].s as boolean;
   const cutover = async (q: Client, ids: string[], h: UpgradeCommandHost, extra: HwsCutoverOptions = {}, ctx: { flushBlockCache?: () => Promise<void>; markBlockChanged?: () => void } = {}) => {
@@ -250,6 +291,12 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     // The command reads it as the runtime login; null when this login may not call pg_control_system() (same rule).
     clusterId = await app.query('SELECT system_identifier::text AS s FROM pg_control_system()').then((r) => r.rows[0].s as string, () => null);
     backupDir = mkdtempSync(join(tmpdir(), 'c3-backup-'));
+    // Release 0.7.0 registers the cutover: this CI database was built by a 0.7.0 start with HWS on, which already wrote the
+    // sentinel (fail-closed routing on, new workspaces verified at insertion). These cases start from "not activated" and the
+    // production state is put back afterwards (the next spec of the in-band run sees what the build left).
+    sentinelAtStart = await activeNow();
+    await deactivate();
+    restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.7.0');
   });
 
   afterAll(async () => {
@@ -260,8 +307,13 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
       await admin.query(`DELETE FROM core.worker_dispatch_pointer WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
       await admin.query(`DELETE FROM core.hws_cutover_state WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
     }
-    await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name LIKE '0.7.0_%' AND executed_by_version = '0.7.0'`).catch(() => undefined);
+    await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${LEDGER_CASE_TIMESTAMP}`]).catch(() => undefined);
+    for (const ts of [C1A_CASE_TIMESTAMP, L22_CASE_TIMESTAMP]) {
+      await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${ts}`]).catch(() => undefined);
+    }
+    await restoreNewerRows?.().catch(() => undefined);
     await admin.query('DELETE FROM core.hws_cutover_activation').catch(() => undefined);
+    if (sentinelAtStart) await admin.query('INSERT INTO core.hws_cutover_activation DEFAULT VALUES ON CONFLICT DO NOTHING').catch(() => undefined);
     if (backupDir) rmSync(backupDir, { recursive: true, force: true });
     await app?.end();
     await admin?.end();
@@ -339,7 +391,11 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
 
   it('re-check N-1: crewflow_app and crewflow_worker cannot forge a verified state (no app-callable marker; the trigger is INSERT-only)', async () => {
     const victim = await seedBusiness(await make('n1-victim'));
-    expect(await startedAny()).toBe(false);
+    // Release 0.7.0: on the shared CI database (built by a 0.7.0 start, sentinel written) other specs' workspaces were
+    // verified at insertion, so started_any() can already be true here. What matters: the forgery never changes it, and
+    // the victim never gets a state row (asserted below).
+    const startedBefore = await startedAny();
+    expect(await stateOf(victim)).toBeNull();
     // The 3-step forgery's first step (fake a new workspace's columns); errors swallowed so the attempt goes on either way.
     const forge = [
       `DO $f$ BEGIN UPDATE core.manager_workspace SET created_at = now(), schema_status = 'CREATING' WHERE id = '${victim.id}'; EXCEPTION WHEN OTHERS THEN NULL; END $f$`,
@@ -374,7 +430,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
       await deactivate();
     }
     expect(await stateOf(victim)).toBeNull();
-    expect(await startedAny()).toBe(false);
+    expect(await startedAny()).toBe(startedBefore);
   });
 
   let w1: Seeded;
@@ -386,6 +442,20 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     writeBackup();
     await expect(cutover(app, [w1.id], host({ hws: false }))).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'HWS_RUNTIME_OFF' });
     expect(await migrationError(w1)).toBeNull();
+    expect(await wsTotal(w1)).toBe(0);
+    expect(await verifiedRows(w1)).toBe(0);
+  });
+
+  it('review C-1 (release gate): HWS on but the core.payroll_run guard disabled → refused (PAYROLL_RUN_GUARD_MISSING) before anything is written', async () => {
+    // Committed for the duration of this case only (the disposable test database; re-enabled in finally).
+    await admin.query('ALTER TABLE core.payroll_run DISABLE TRIGGER payroll_run_transition_guard');
+    try {
+      await expect(cutover(app, [w1.id], host())).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    } finally {
+      await admin.query('ALTER TABLE core.payroll_run ENABLE TRIGGER payroll_run_transition_guard');
+    }
+    expect(await activeNow()).toBe(false); // no sentinel (cutover() also removes it; the refusal comes before the INSERT)
+    expect(await migrationError(w1)).toBeNull(); // nothing blocked
     expect(await wsTotal(w1)).toBe(0);
     expect(await verifiedRows(w1)).toBe(0);
   });
@@ -479,8 +549,12 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     const meta = (await admin.query(`SELECT metadata FROM core.audit_log WHERE entity_id = $1 AND action = $2`, [w1.id, HWS_CUTOVER_VERIFIED_ACTION])).rows[0].metadata;
     expect(meta).toMatchObject({ step: 'HwsCutover', outcome: 'copied-and-verified', tables: { payroll_record: { rows: 2 } } });
     // Review Info-4: no per-workspace money in the audit record or the log.
-    expect(JSON.stringify(meta)).not.toMatch(/pence|22501|11250/);
-    expect(lines.some((l) => /22501|11250/.test(l))).toBe(false);
+    // Whole tokens only: a money figure is never part of a longer hex / digit run, so an md5 checksum that happens to contain
+    // the digits (e.g. "...12d11250ff...") is not a leak (it made this assertion flaky).
+    const MONEY = /(^|[^0-9a-f])(22501|11250)(?![0-9a-f])/i;
+    expect(JSON.stringify(meta)).not.toMatch(/pence/);
+    expect(JSON.stringify(meta)).not.toMatch(MONEY);
+    expect(lines.some((l) => MONEY.test(l))).toBe(false);
     expect(await stateOf(w1)).toBe('verified');
     // Statement pointers (Q13): exactly the core twins' pointers now exist for the workspace copy; none for the record whose
     // twin had none; every core-source pointer of the workspace is purged.
@@ -543,6 +617,123 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     expect(await forceOffAnywhere([w2.schema])).toEqual([]);
   });
 
+  /** A READY workspace built at the structure level `registry` reaches (TypeScript provisioner), 0.6.0 cursor recorded, core data seeded. */
+  const atLevel = async (n: string, registry: Record<string, readonly WorkspaceUpgradeCommand[]>): Promise<Seeded> => {
+    seq += 1;
+    const ws = await seedWorkspace(admin, `c3-${n}-${SFX}-${seq.toString(36)}`);
+    created.push(ws);
+    expect(await provisionTypeScript(adminUrl, ws, { workspaceRegistry: registry })).toBe('READY');
+    await admin.query(
+      `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id) VALUES ($1, 'completed', 1, '0.6.0', true, $2)`,
+      [`0.6.0_${WORKSPACE_CORE_FK_REMOVAL.name}_${WORKSPACE_CORE_FK_REMOVAL.timestamp}`, ws.id],
+    );
+    return seedBusiness(ws);
+  };
+  const L22_REGISTRY = { '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [])] };
+  /**
+   * One locked HWS-on 0.7.0 start, as migrate-on-start runs it: this command (under its own step) as the release's only
+   * instance step, then, only if it succeeded, the REAL workspace pass (WORKSPACE_UPGRADE_COMMANDS) over `ids` (`pass`
+   * false: no workspace pass, for workspaces already at the code level).
+   */
+  const startOf = async (ids: string[], timestamp: number, options: HwsCutoverOptions = {}, pass = true) => {
+    const command = { ...createHwsCutoverCommand({ workspaceIds: ids, ...options }), timestamp };
+    const run = new UpgradeRun({
+      codeVersion: '0.7.0',
+      previousVersions: ['0.4.0', '0.5.0', '0.6.0'],
+      upgradeFrom: { '0.7.0': ['0.6.0'] },
+      force: true,
+      log,
+      registry: { '0-7': [command] },
+      workspaceRegistry: pass ? WORKSPACE_UPGRADE_COMMANDS : {},
+      workspaceRunner: { workspaceIds: pass ? ids : [] },
+      host: host(),
+    });
+    await run.beforeApply(upgradeSessionOf(app), { fresh: false, attribution: null, unrestrictedTarget: true });
+    try {
+      await run.afterApply(upgradeSessionOf(app));
+    } finally {
+      await deactivate();
+    }
+    return run.report;
+  };
+
+  it("lead decision (e), restated for 0.8.0: two READY workspaces at main's level 22 with core data → the HWS-on start's cutover REFUSES both copies (0.8.0's core columns are missing in a level-22 workspace table: the column gap); neither is verified or served, no workspace pass runs", async () => {
+    // 0.8.0's AttendanceBreaksReceipts (level 28) adds core columns: a workspace table below 28 cannot hold their data, so
+    // the verification reports the gap and the copy is never accepted (fail closed). On 0.7.0's schema the same start
+    // verifies both (LU-2a, the 0.7.0 baseline of the ledger suite).
+    expect(codeWorkspaceStructureLevel()).toBe(28);
+    expect(PAYROLL_RUN_TRANSITION_GUARD.structure?.level).toBe(27);
+    const w1 = await atLevel('l22-w1', L22_REGISTRY);
+    const w2 = await atLevel('l22-w2', L22_REGISTRY);
+    for (const w of [w1, w2]) expect((await registryOf(admin, w.id)).module_version).toBe(22);
+    expect(await resolveAs(w1, true)).toBe('refused:upgrading'); // active, nothing verified yet
+    writeBackup();
+    const from = lines.length;
+    const report = await startOf([w1.id, w2.id], L22_CASE_TIMESTAMP);
+    expect(report.commandFailure).toMatchObject({ name: `0.7.0_HwsCutover_${L22_CASE_TIMESTAMP}`, errorName: 'HwsCutoverRefused' });
+    expect(report.workspaces).toBeNull(); // the workspace pass did not run (the instance pass failed)
+    for (const w of [w1, w2]) {
+      expect(await stateOf(w)).not.toBe('verified');
+      expect(await verifiedRows(w)).toBe(0);
+      expect(await migrationError(w)).toBe('upgrade-blocked: HwsCutover (HWS_CUTOVER_MISMATCH)');
+      expect((await registryOf(admin, w.id)).module_version).toBe(22);
+      expect(await resolveAs(w, true)).toBe('refused:upgrading');
+      expect(lines.slice(from).some((l) => l.includes(w.id) && l.includes('core column(s) missing in the workspace table'))).toBe(true);
+    }
+    expect(await forceOffAnywhere([w1.schema, w2.schema])).toEqual([]);
+    expect((await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [`0.7.0_HwsCutover_${L22_CASE_TIMESTAMP}`])).rows).toEqual([
+      { status: 'failed', attempt: 1 },
+    ]);
+  });
+
+  it('review C-1a, restated for 0.8.0: a start whose HwsCutover FAILS lifts W1 verified at the code level (below it a 0.8.0 copy is refused, decision (e)), so W1 is served while W2 stays blocked until a successful start', async () => {
+    // Two READY workspaces at the code level (28, the TypeScript provisioner's default registry). On 0.8.0 no workspace can be
+    // verified below the code level (the column gap, decision (e)), so the resolver floor's below-level branch is not reachable
+    // through the cutover here; it stays covered by the resolver's unit tests.
+    const w1 = await seedBusiness(await make('c1a-w1'));
+    const w2 = await seedBusiness(await make('c1a-w2'));
+    for (const w of [w1, w2]) expect((await registryOf(admin, w.id)).module_version).toBe(codeWorkspaceStructureLevel());
+    writeBackup();
+    const step = `0.7.0_HwsCutover_${C1A_CASE_TIMESTAMP}`;
+
+    // Start 1: W2's copy is planted with a difference before its verification, so HwsCutover ends FAILED.
+    const first = await startOf(
+      [w1.id, w2.id],
+      C1A_CASE_TIMESTAMP,
+      {
+        beforeVerify: async (workspaceId) => {
+          if (workspaceId === w2.id) await admin.query(`UPDATE ${w2.schema}.venue SET name = name || ' (changed)' WHERE id = $1`, [w2.venueId]);
+        },
+      },
+      false,
+    );
+    expect(first.commandFailure).toMatchObject({ name: step, errorName: 'HwsCutoverRefused' });
+    expect(first.workspaces).toBeNull(); // the workspace pass did not run (the instance pass failed)
+    // W1: verified and its block lifted (review M-2), at the code level: served.
+    expect(await stateOf(w1)).toBe('verified');
+    expect(await migrationError(w1)).toBeNull();
+    expect((await registryOf(admin, w1.id)).module_version).toBe(codeWorkspaceStructureLevel());
+    expect(await resolveAs(w1, true)).toBe(w1.schema);
+    // W2: blocked by the mismatch, not served.
+    expect(await resolveAs(w2, true)).toBe('refused:upgrading');
+    expect(await migrationError(w2)).toBe('upgrade-blocked: HwsCutover (HWS_CUTOVER_MISMATCH)');
+
+    // Start 2: the difference is gone; HwsCutover completes (W2 re-verified); both served.
+    await admin.query(`UPDATE ${w2.schema}.venue SET name = 'C3 Hall' WHERE id = $1`, [w2.venueId]);
+    const second = await startOf([w1.id, w2.id], C1A_CASE_TIMESTAMP, {}, false);
+    expect(second.commandFailure).toBeNull();
+    for (const w of [w1, w2]) {
+      expect(await stateOf(w)).toBe('verified');
+      expect(await registryOf(admin, w.id)).toMatchObject({ status: 'READY', module_version: codeWorkspaceStructureLevel(), migration_error: null });
+      expect(await triggerCount(w.schema)).toBe(1);
+      expect(await resolveAs(w, true)).toBe(w.schema);
+    }
+    expect((await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1 ORDER BY attempt`, [step])).rows).toEqual([
+      { status: 'failed', attempt: 1 },
+      { status: 'completed', attempt: 2 },
+    ]);
+  });
+
   it('rows already in the schema of a workspace never cut over → refused (BOTH_POPULATED), blocked, nothing merged', async () => {
     const w4 = await seedBusiness(await make('both'));
     writeBackup();
@@ -563,8 +754,8 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
 
   it('through the Part B logbook (UpgradeRun): failed attempt 1 (no backup, blocks reported) → completed attempt 2', async () => {
     const w3 = await seedBusiness(await make('ledger'));
-    const command = createHwsCutoverCommand({ workspaceIds: [w3.id] });
-    const step = '0.7.0_HwsCutover_1786721540100';
+    const command = { ...createHwsCutoverCommand({ workspaceIds: [w3.id] }), timestamp: LEDGER_CASE_TIMESTAMP };
+    const step = `0.7.0_HwsCutover_${LEDGER_CASE_TIMESTAMP}`;
     const session = upgradeSessionOf(app);
     const runOnce = async (h: UpgradeCommandHost) => {
       const run = new UpgradeRun({
@@ -602,6 +793,98 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     ]);
     expect(await migrationError(w3)).toBeNull();
     expect(await verifiedRows(w3)).toBe(1);
+  });
+
+  it('release 0.7.0 no-op fix: HWS off with nothing pending is DEFERRED (no logbook row, no sentinel), never completed; the first start with HWS on completes and writes the sentinel', async () => {
+    const NOOP_TIMESTAMP = 1786721549998;
+    const step = `0.7.0_HwsCutover_${NOOP_TIMESTAMP}`;
+    const session = upgradeSessionOf(app);
+    const ledgerRows = async () => (await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1 ORDER BY attempt`, [step])).rows;
+    /** One locked start's afterApply with only this command (its own step), returning the report and whether the sentinel was written. */
+    const start = async (ids: string[], h: UpgradeCommandHost) => {
+      const run = new UpgradeRun({
+        codeVersion: '0.7.0',
+        previousVersions: ['0.4.0', '0.5.0', '0.6.0'],
+        force: true,
+        log,
+        registry: { '0-7': [{ ...createHwsCutoverCommand({ workspaceIds: ids }), timestamp: NOOP_TIMESTAMP }] },
+        workspaceRegistry: {},
+        workspaceRunner: { workspaceIds: [] },
+        host: h,
+      });
+      await run.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true });
+      try {
+        await run.afterApply(session);
+        return { report: run.report, activated: await activeNow() };
+      } finally {
+        await deactivate();
+      }
+    };
+    try {
+      // (a) HWS off, zero workspaces in scope: deferred, nothing recorded, no sentinel.
+      const a = await start([], host({ hws: false }));
+      expect(a.report.deferred).toEqual([step]);
+      expect(a.report.commandFailure).toBeNull();
+      expect(a.activated).toBe(false);
+      expect(await ledgerRows()).toEqual([]);
+      // (b) HWS off, every workspace in scope already verified (created while the cutover was active): deferred the same way.
+      await admin.query('INSERT INTO core.hws_cutover_activation DEFAULT VALUES ON CONFLICT DO NOTHING');
+      const v = await make('noop-verified');
+      await deactivate();
+      expect(await stateOf(v)).toBe('verified');
+      const b = await start([v.id], host({ hws: false }));
+      expect(b.report.deferred).toEqual([step]);
+      expect(b.activated).toBe(false);
+      expect(await ledgerRows()).toEqual([]);
+      // (c) The next start with HWS ON, still nothing pending: completed (attempt 1) AND the one-way sentinel written.
+      const c = await start([v.id], host({ hws: true, backup: false }));
+      expect(c.report.deferred).toEqual([]);
+      expect(c.report.commandFailure).toBeNull();
+      expect(c.activated).toBe(true);
+      expect(await ledgerRows()).toEqual([{ status: 'completed', attempt: 1 }]);
+      // Completed now: a later HWS-off start does not run it again (and an HWS-off API refuses to boot once activated).
+      const d = await start([v.id], host({ hws: false }));
+      expect(d.report.deferred).toEqual([]);
+      expect(await ledgerRows()).toEqual([{ status: 'completed', attempt: 1 }]);
+    } finally {
+      await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [step]);
+    }
+  });
+
+  it('security review L1: a deferral STOPS the release (no later step runs), so the next release refuses (65) without --force; also with the real HwsCutover deferred', async () => {
+    const session = upgradeSessionOf(app);
+    const T_DEFER = 1786721549990;
+    const T_LATER = 1786721549991;
+    const deferring = { name: 'L1Deferring', timestamp: T_DEFER, run: async () => ({ deferred: 'test: not applicable in this configuration' }) };
+    let laterRan = false;
+    const laterNoop = { name: 'L1LaterNoop', timestamp: T_LATER, run: async () => void (laterRan = true) };
+    const realDeferred = { ...createHwsCutoverCommand({ workspaceIds: [] }), timestamp: T_DEFER - 5 }; // before laterNoop (steps run by timestamp)
+    const names = [`0.7.0_L1Deferring_${T_DEFER}`, `0.7.0_L1LaterNoop_${T_LATER}`, `0.7.0_HwsCutover_${T_DEFER - 5}`];
+    const rowsOf = async (name: string) => (await admin.query(`SELECT status FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [name])).rows;
+    try {
+      for (const [label, registry] of [
+        ['a deferring test command before a no-op one', { '0-7': [deferring, laterNoop] }],
+        ['the real HwsCutover deferred (HWS off, nothing pending)', { '0-7': [realDeferred, laterNoop] }],
+      ] as const) {
+        laterRan = false;
+        const run = new UpgradeRun({ codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], force: true, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host({ hws: false }) });
+        await run.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true });
+        try {
+          await run.afterApply(session);
+        } finally {
+          await deactivate();
+        }
+        expect([label, run.report.deferred.length, laterRan, run.report.workspaces]).toEqual([label, 1, false, null]);
+        expect([label, await rowsOf(names[1]!)]).toEqual([label, []]);
+        // The next release, without --force: 0.7.0 is not complete, so its previous-version check refuses (65).
+        // A 0.8.0 release upgrades from 0.7.0: its CREWFLOW_UPGRADE_FROM_VERSIONS entry ships in the 0.8.0 release PR, so this
+        // test supplies it (without it the start refuses earlier, AppVersionError 64, before the previous-version check).
+        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host({ hws: true }) });
+        await expect(next.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true })).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
+      }
+    } finally {
+      await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = ANY($1::text[])`, [names]);
+    }
   });
 
   /** SQLSTATE + message of a statement inside a throwaway transaction (always rolled back). */

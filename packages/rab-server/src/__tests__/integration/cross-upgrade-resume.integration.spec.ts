@@ -19,8 +19,10 @@ import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
 import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-status.service';
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
+import { declaredProvisionLiterals } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { withCutoverInactive } from './helpers/hws-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hideInstanceRowsNewerThan, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Owner decisions 2026-11-18 (follow-up to #219) on a real, disposable database, through UpgradeRun's beforeApply / afterApply
@@ -47,7 +49,11 @@ import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, reg
  *      0.7.1 migration applies; if it fails again the start refuses (66, the log names the command, not a migration) and the
  *      migration is NOT applied, unless --force (review B: the migration applies, 70, rows forced, still blocked); when
  *      0.7.0's migrations step is not completed the start refuses (65) and nothing is applied;
- *   8. review O3: after a FRESH 0.7.1 whose 0.7.0 retry failed (rows executed by 0.7.1 only), 0.7.2 resumes 0.7.0 (not 65).
+ *   8. review O3: after a FRESH 0.7.1 whose 0.7.0 retry failed (rows executed by 0.7.1 only), 0.7.2 resumes 0.7.0 (not 65);
+ *   9. release 0.7.0 (#175 refresh review): a .0 step that DEFERS (returns `{ deferred }`, like the C3 cutover with HWS off
+ *      and nothing pending) on the patch's retry, with the patch migration pending: unforced -> 66 flagged deferred, nothing
+ *      applied, nothing recorded; --force -> the migration applies, ONE forced marker row (failed, DeferredUnderForce), no
+ *      0.7.1 migrations step, no workspace pass, exit 0; the later unforced retry (nothing pending) is recorded forced.
  * Self-sufficient on the shared database: beforeAll seeds a completed `0.6.0_TypeOrmMigrations` row when needed; afterAll
  * removes every row and workspace written here (the 0.7.0 / 0.7.1 instance rows included).
  */
@@ -65,6 +71,21 @@ const CUTOVER = `0.7.0_ProbeHwsCutover_${T0}`;
 const PREV_072 = [...PREV_071, '0.7.1'];
 /** The real patch-only migration of case 7 (newer than every migration of this code; removed from core.migrations afterwards). */
 const PATCH_MIGRATION = 'CrossUpgradePatchProbe1799999990001';
+/** 0.6.0's workspace registry (no 0-7 entries): a 0.6.0 runner's code structure level, not this code's (as patch-release-upgrade). */
+const W06 = workspaceRegistryBefore('0.7.0');
+/** The 0.7 line's workspace registry (no 0-8 entries): every 0.7.x run of this file uses it. */
+const W07 = workspaceRegistryBefore('0.8.0');
+/** The newest provisioner literal a registry declares (its structure level's). */
+const newestProvisionLiteral = (registry: Record<string, readonly WorkspaceUpgradeCommand[]>): string =>
+  Object.entries(declaredProvisionLiterals(registry)).sort((a, b) => b[1] - a[1])[0][0];
+/** The literal this code's migrations installed (level 28) and the 0.7 line's newest (what a 0.7.x database carries). */
+const CODE_PROVISION_LITERAL = newestProvisionLiteral(WORKSPACE_UPGRADE_COMMANDS);
+const W07_PROVISION_LITERAL = newestProvisionLiteral(W07);
+/** Test-only diagnostic helper (see explainOutcome): no connection URL or password-like value is ever printed. */
+const redactDiagnostic = (l: string): string =>
+  l
+    .replace(/([a-z][a-z0-9+.-]*):\/\/[^\s'"`]+/gi, '$1://<redacted>')
+    .replace(/(password|passwd|pwd|secret|token|api[_-]?key)(\s*[=:]\s*)[^\s,;'"`]+/gi, '$1$2<redacted>');
 const MIGRATIONS_GLOB = join(__dirname, '..', '..', 'database', 'typeorm', 'core', 'migrations', '*.{ts,js}');
 /** What ran, in order, across the cutover probe and the patch migration (case 7). */
 const events: string[] = [];
@@ -76,6 +97,12 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   let session: UpgradeSession;
   const created: SeededWorkspace[] = [];
   const seeded: string[] = [];
+  let restoreCutover: (() => Promise<void>) | undefined;
+  let restoreInstanceRows: (() => Promise<void>) | undefined;
+  /** Release 0.8.0: the instance rows executed by a version newer than 0.7.2 (this CI database's 0.8.0 start), hidden for this file. */
+  let restoreNewerRows: (() => Promise<void>) | undefined;
+  /** The provisioner's real definition, relabelled to a 0.7 literal for this file (beforeAll) and restored in afterAll. */
+  let originalProvisionDef: string | null = null;
   const lines: string[] = [];
   let w: SeededWorkspace;
   let seq = 0;
@@ -125,7 +152,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   };
   /** Adoption on 0.6.0 + this code's real 0.6.0 workspace commands: the workspace has finished 0.6.0. */
   const finish060 = (ids: string[]) =>
-    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceIds: ids }).run(session);
+    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceRegistry: W06, workspaceIds: ids }).run(session);
   const instanceRows = async (name: string) =>
     (
       await admin.query(`SELECT status, attempt, executed_by_version AS v, forced FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1 ORDER BY attempt`, [name])
@@ -142,7 +169,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       force: false,
       log: (l) => lines.push(l),
       registry: REGISTRY(),
-      workspaceRegistry: extra.workspaceRegistry ?? WORKSPACE_UPGRADE_COMMANDS,
+      workspaceRegistry: extra.workspaceRegistry ?? W07,
       workspaceRunner: { workspaceIds: ids },
     });
   const start = async (r: UpgradeRun, fresh = false) => {
@@ -193,7 +220,25 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     await app.query('SELECT pg_advisory_lock($1::bigint)', [LOCK]);
     session = upgradeSessionOf(app);
+    // This file models a database BEFORE its 0.7.0 cutover (its PROBE stands in for the real HwsCutover, which is what activates):
+    // on an activated in-band CI database (HWS-on job) the sentinel is lifted for this file and restored in afterAll (marked
+    // disposable test database only). The core fence and the per-workspace verified states are untouched.
+    restoreCutover = await withCutoverInactive({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
+    // Every instance row this file deletes (to model an older database) is captured first and put back in afterAll, exactly
+    // (the CI database build's real 0.7.0 rows included: a later spec file must not see its HwsCutover row missing).
+    restoreInstanceRows = await captureInstanceRows(admin, ['0.7.0\\_%', '0.7.1\\_%', '0.7.2\\_%']);
     await dropNewerInstanceRows();
+    // Release 0.8.0 (lead ruling on #353, test restatement): this CI database was built by the 0.8.0 start, whose instance rows
+    // (executed by 0.8.0) a 0.7.x run reads as a rollback (nothing run). Hidden for this file, put back exactly in afterAll.
+    restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.7.2');
+    // Release 0.8.0 (#353 item 4b, the CI diagnostic on e7499185a): every 0.7.x start here runs its deploy post-checks with the
+    // 0.7 line's registry (W07), which does not know this code's level-28 provisioner literal, so on this database it failed
+    // provision-function-unknown (68). A real 0.7.x database carries a 0.7 provisioner: the throwaway database's function is
+    // relabelled to W07's newest literal for this file (the body is unchanged; nothing here provisions through it), restored in
+    // afterAll, as workspace-command-runner-start relabels it.
+    originalProvisionDef = (await admin.query(`SELECT pg_catalog.pg_get_functiondef('core.provision_workspace(uuid)'::regprocedure) AS d`)).rows[0].d as string;
+    expect(originalProvisionDef).toContain(CODE_PROVISION_LITERAL);
+    await admin.query(originalProvisionDef.split(CODE_PROVISION_LITERAL).join(W07_PROVISION_LITERAL));
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
       await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE name = '0.6.0_TypeOrmMigrations' AND workspace_id IS NULL ORDER BY attempt DESC LIMIT 1`)
@@ -210,17 +255,37 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
   });
 
   afterAll(async () => {
-    await dropNewerInstanceRows().catch(() => undefined);
-    for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
-    await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
-    for (const ws of created) {
-      await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id = $1', [ws.id]).catch(() => undefined);
-      await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
-      await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL, module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
-      await admin.query('DELETE FROM core.manager_workspace WHERE id = $1', [ws.id]).catch(() => undefined);
+    try {
+      await dropNewerInstanceRows().catch(() => undefined);
+      await restoreInstanceRows?.();
+      await restoreNewerRows?.();
+      for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
+      await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
+      for (const ws of created) {
+        await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id = $1', [ws.id]).catch(() => undefined);
+        await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
+        await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL, module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
+        await admin.query('DELETE FROM core.manager_workspace WHERE id = $1', [ws.id]).catch(() => undefined);
+      }
+    } finally {
+      // The activation sentinel comes back even when a test or a cleanup step above failed (a failure here fails the file).
+      try {
+        await restoreCutover?.();
+      } finally {
+        try {
+          // The relabelled provisioner (beforeAll) comes back too; a failure here fails the file.
+          if (originalProvisionDef) {
+            await admin.query(originalProvisionDef);
+            const restored = (await admin.query(`SELECT pg_catalog.pg_get_functiondef('core.provision_workspace(uuid)'::regprocedure) AS d`)).rows[0].d as string;
+            expect(restored).toBe(originalProvisionDef);
+            expect(restored).toContain(CODE_PROVISION_LITERAL);
+          }
+        } finally {
+          await app?.end();
+          await admin?.end();
+        }
+      }
     }
-    await app?.end();
-    await admin?.end();
   });
 
   it('precondition: the workspace finished 0.6.0 and is served; no 0.7.x instance row', async () => {
@@ -339,7 +404,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       },
     };
     const step = `0.7.0_ProbeCutoverFollowUp_${T0 + 1}`;
-    const workspaceRegistry = { ...WORKSPACE_UPGRADE_COMMANDS, '0-7': [followUp] };
+    const workspaceRegistry = { ...W07, '0-7': [followUp] };
     const target = w;
     w = v; // the probe cutover works on this workspace now
     try {
@@ -365,41 +430,52 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     }
   });
 
-  describe('7. the order invariant through the real locked start, with a real patch-only migration (review R1)', () => {
-    class PatchProbeMigration implements MigrationInterface {
-      name = PATCH_MIGRATION;
-      async up(queryRunner: QueryRunner): Promise<void> {
-        events.push('patch migration');
-        await queryRunner.query('SELECT 1');
-      }
-      async down(): Promise<void> {
-        // nothing to undo
-      }
+  class PatchProbeMigration implements MigrationInterface {
+    name = PATCH_MIGRATION;
+    async up(queryRunner: QueryRunner): Promise<void> {
+      events.push('patch migration');
+      await queryRunner.query('SELECT 1');
     }
-    /**
-     * The real migrate-on-start child (its own UpgradeRun and hooks, deploy post-checks included) as a 0.7.1 image: the
-     * testUpgrade seam sets the version, the published list and the registry with the cutover probe; the runner seam only adds
-     * the patch migration to this code's chain.
-     */
-    const startPatch = async (force = false) => {
-      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: appUrl, CREWFLOW_MIGRATE_ON_START: 'true' };
-      if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
-      return runMigrateOnStart(
-        { migrationApprovalMode: 'none' },
-        {
-          env,
-          log: (l) => lines.push(l),
-          cacheFlush: async () => undefined,
-          ...(force ? { upgradeForce: true as const } : {}),
-          testUpgrade: { codeVersion: '0.7.1', previousVersions: PREV_071, upgradeFrom: UF, registry: REGISTRY() },
-          testWorkspace: { registry: WORKSPACE_UPGRADE_COMMANDS, workspaceIds: [w.id] },
-          runner: (options) =>
-            runLockedMigrations({ ...options, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: [MIGRATIONS_GLOB, PatchProbeMigration] } }),
-        },
-      );
-    };
-    const patchApplied = async () => Number((await admin.query('SELECT count(*)::int AS n FROM core.migrations WHERE name = $1', [PATCH_MIGRATION])).rows[0].n) === 1;
+    async down(): Promise<void> {
+      // nothing to undo
+    }
+  }
+  /**
+   * The real migrate-on-start child (its own UpgradeRun and hooks, deploy post-checks included) as a 0.7.1 image: the
+   * testUpgrade seam sets the version, the published list and the registry with the cutover probe; the runner seam only adds
+   * the patch migration to this code's chain.
+   */
+  let startFrom = 0;
+  /**
+   * Test-only diagnostic (lead ruling on #353, item 4b): on an unexpected outcome, print the start's reason and the log lines of
+   * that start, with any connection URL and password-like value redacted. Prints nothing when the outcome is the expected one.
+   */
+  const explainOutcome = (result: { outcome: string; reason: string }, expected: string) => {
+    if (result.outcome === expected) return;
+    // eslint-disable-next-line no-console
+    console.log([`[diagnostic] outcome ${result.outcome} (expected ${expected}): ${redactDiagnostic(result.reason)}`, ...lines.slice(startFrom).map(redactDiagnostic)].join('\n'));
+  };
+  const startPatch = async (force = false, registry: Record<string, readonly UpgradeCommand[]> = REGISTRY()) => {
+    startFrom = lines.length;
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: appUrl, CREWFLOW_MIGRATE_ON_START: 'true' };
+    if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    return runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env,
+        log: (l) => lines.push(l),
+        cacheFlush: async () => undefined,
+        ...(force ? { upgradeForce: true as const } : {}),
+        testUpgrade: { codeVersion: '0.7.1', previousVersions: PREV_071, upgradeFrom: UF, registry },
+        testWorkspace: { registry: W07, workspaceIds: [w.id] },
+        runner: (options) =>
+          runLockedMigrations({ ...options, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: [MIGRATIONS_GLOB, PatchProbeMigration] } }),
+      },
+    );
+  };
+  const patchApplied = async () => Number((await admin.query('SELECT count(*)::int AS n FROM core.migrations WHERE name = $1', [PATCH_MIGRATION])).rows[0].n) === 1;
 
+  describe('7. the order invariant through the real locked start, with a real patch-only migration (review R1)', () => {
     beforeAll(async () => {
       await dropNewerInstanceRows();
       backup = false;
@@ -424,6 +500,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
         const count = await allRowCount();
         const runs = cutoverRuns;
         const result = await startPatch();
+        explainOutcome(result, 'behind');
         expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['behind', 65]);
         expect(lines.some((l) => /FAILED \(behind\): UpgradeVersionTooOldError: .*0\.7\.0_TypeOrmMigrations is not completed/.test(l))).toBe(true);
         expect(await patchApplied()).toBe(false);
@@ -438,6 +515,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch();
+      explainOutcome(result, 'migrationFailed');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['migrationFailed', 66]);
       expect(lines.slice(from).some((l) => /FAILED \(migrationFailed\): MinorReleaseResumeFailedError: /.test(l))).toBe(true);
       // Review A: the 66 names the .0 command and its attempt, never a migration that did not run.
@@ -454,6 +532,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     it('7b2. review B: under --force the failed retry goes on: the patch migration applies, the start serves degraded (70), rows forced, still blocked', async () => {
       events.length = 0;
       const result = await startPatch(true);
+      explainOutcome(result, 'degradedContinue');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['degradedContinue', 70]);
       expect(events).toEqual(['cutover(patch migration applied=false)', 'patch migration']);
       expect(await patchApplied()).toBe(true);
@@ -470,6 +549,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch();
+      explainOutcome(result, 'ok');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
       // Nothing pending: 7b2's --force start already applied the patch migration, so the retry runs on that schema.
       expect(events).toEqual(['cutover(patch migration applied=true)']);
@@ -515,5 +595,127 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     } finally {
       await dropNewerInstanceRows();
     }
+  });
+
+  describe('9. release 0.7.0: a .0 step that DEFERS on the patch retry, with the patch migration pending (#175 refresh review)', () => {
+    const DT = T0 + 1;
+    const DEFER_STEP = `0.7.0_ProbeDeferCutover_${DT}`;
+    /** On: the probe defers (as the C3 cutover with HWS off and nothing pending); off: it completes. Writes nothing either way. */
+    let deferNow = true;
+    const deferProbe: UpgradeCommand = {
+      name: 'ProbeDeferCutover',
+      timestamp: DT,
+      run: async (ctx) => {
+        const [m] = (await ctx.query('SELECT EXISTS (SELECT 1 FROM core.migrations WHERE name = $1) AS applied', [PATCH_MIGRATION])) as Array<{ applied: boolean }>;
+        events.push(`defer(patch migration applied=${m?.applied === true})`);
+        return deferNow ? { deferred: 'probe: HWS runtime routing is OFF and nothing is pending' } : undefined;
+      },
+    };
+    const R9 = (): Record<string, readonly UpgradeCommand[]> => ({ ...UPGRADE_COMMANDS, '0-7': [deferProbe] });
+    const status9 = async () => {
+      const c = new Client({ connectionString: appUrl });
+      await c.connect();
+      try {
+        return await readUpgradeStatus(upgradeSessionOf(c), '0.7.1', R9());
+      } finally {
+        await c.end();
+      }
+    };
+
+    beforeAll(async () => {
+      await dropNewerInstanceRows();
+      await admin.query(`UPDATE core.workspace_schema_registry SET migration_error = NULL WHERE workspace_id = $1`, [w.id]);
+      await admin.query('DELETE FROM core.migrations WHERE name = $1', [PATCH_MIGRATION]);
+      deferNow = true;
+      // 0.7.0 (plain session, lock held): its migrations step completes, the probe defers: no row, no workspace pass.
+      const at070 = new UpgradeRun({
+        codeVersion: '0.7.0',
+        previousVersions: PREV_070,
+        upgradeFrom: UF,
+        force: false,
+        log: (l) => lines.push(l),
+        registry: R9(),
+        workspaceRegistry: W07,
+        workspaceRunner: { workspaceIds: [w.id] },
+      });
+      expect(await start(at070)).toMatchObject({ kind: 'continue', from: '0.6.0' });
+      expect(at070.report.deferred).toEqual([DEFER_STEP]);
+      expect(at070.report.workspaces).toBeNull();
+      expect(await instanceRows('0.7.0_TypeOrmMigrations')).toEqual([{ status: 'completed', attempt: 1, v: '0.7.0', forced: false }]);
+      expect(await instanceRows(DEFER_STEP)).toEqual([]);
+      // The real locked start takes the migration lock itself.
+      await app.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
+    });
+    afterAll(async () => {
+      await admin.query('DELETE FROM core.migrations WHERE name = $1', [PATCH_MIGRATION]).catch(() => undefined);
+      await app.query('SELECT pg_advisory_lock($1::bigint)', [LOCK]);
+      await dropNewerInstanceRows();
+    });
+
+    it('9a. unforced: the retry defers BEFORE the patch migration -> 66 flagged deferred; nothing applied, nothing recorded', async () => {
+      events.length = 0;
+      const from = lines.length;
+      const count = await allRowCount();
+      const result = await startPatch(false, R9());
+      explainOutcome(result, 'migrationFailed');
+      expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['migrationFailed', 66]);
+      expect(lines.slice(from).some((l) => /FAILED \(migrationFailed\): MinorReleaseResumeFailedError: .*was deferred \(not recorded\)/.test(l))).toBe(true);
+      expect(lines.slice(from).some((l) => l.includes(`ERROR: the upgrade command ${DEFER_STEP} was DEFERRED again (not recorded) before any migration of this start`))).toBe(true);
+      expect(lines.slice(from).some((l) => l.includes('failed again'))).toBe(false);
+      expect(result.failedMigration ?? null).toBeNull();
+      expect(events).toEqual(['defer(patch migration applied=false)']);
+      expect(result.upgrade?.deferred).toEqual([DEFER_STEP]);
+      expect(result.upgrade?.recorded).toEqual([]);
+      expect(await patchApplied()).toBe(false);
+      expect(await allRowCount()).toBe(count);
+      expect(await instanceRows(DEFER_STEP)).toEqual([]);
+      expect(await instanceRows('0.7.1_TypeOrmMigrations')).toEqual([]);
+    });
+
+    it('9b. --force: the migration applies, ONE forced marker row (DeferredUnderForce), no 0.7.1 migrations step, no workspace pass, exit 0', async () => {
+      events.length = 0;
+      const from = lines.length;
+      const result = await startPatch(true, R9());
+      explainOutcome(result, 'ok');
+      expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
+      expect(events).toEqual(['defer(patch migration applied=false)', 'patch migration']);
+      expect(await patchApplied()).toBe(true);
+      expect(result.upgrade?.commandFailure ?? null).toBeNull();
+      expect(result.upgrade?.deferred).toEqual([DEFER_STEP]);
+      expect(result.upgrade?.recorded).toEqual([{ name: DEFER_STEP, status: 'failed', attempt: 1 }]);
+      expect(result.upgrade?.workspaces ?? null).toBeNull();
+      expect(lines.slice(from).some((l) => l.includes(`WARNING: upgrade --force: ${DEFER_STEP} was deferred again; recorded as a forced marker (attempt 1, DeferredUnderForce)`))).toBe(true);
+      expect(await instanceRows(DEFER_STEP)).toEqual([{ status: 'failed', attempt: 1, v: '0.7.1', forced: true }]);
+      const [marker] = (await admin.query(`SELECT error_message FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [DEFER_STEP])).rows as Array<{ error_message: string }>;
+      expect(marker?.error_message).toMatch(/^DeferredUnderForce: deferred under --force: probe: HWS runtime routing is OFF/);
+      expect(await instanceRows('0.7.1_TypeOrmMigrations')).toEqual([]);
+      // /healthz: the .0 step's latest attempt is the forced marker, so 'failed' until a start completes it.
+      expect((await status9()).state).toBe('failed');
+    });
+
+    it('9c. the cause resolved, unforced (nothing pending): the retry is recorded FORCED (the marker keeps the trace), then 0.7.1_TypeOrmMigrations', async () => {
+      deferNow = false;
+      events.length = 0;
+      const from = lines.length;
+      const result = await startPatch(false, R9());
+      explainOutcome(result, 'ok');
+      expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
+      expect(events).toEqual(['defer(patch migration applied=true)']);
+      expect(lines.slice(from).some((l) => l.includes(`WARNING: ${DEFER_STEP} runs on a schema that an earlier --force start moved past 0.7.0`))).toBe(true);
+      expect(result.upgrade?.recorded).toEqual([
+        { name: DEFER_STEP, status: 'completed', attempt: 2 },
+        { name: '0.7.1_TypeOrmMigrations', status: 'completed', attempt: 1 },
+      ]);
+      expect(await instanceRows(DEFER_STEP)).toEqual([
+        { status: 'failed', attempt: 1, v: '0.7.1', forced: true },
+        { status: 'completed', attempt: 2, v: '0.7.1', forced: true },
+      ]);
+      expect(await instanceRows('0.7.1_TypeOrmMigrations')).toEqual([{ status: 'completed', attempt: 1, v: '0.7.1', forced: false }]);
+      // /healthz ok again (another spec file's workspace issue on the shared database would read 'failed'; ignored here, as in 5).
+      const s9 = await status9();
+      const foreign = (s9.workspaces ?? []).filter((x) => !created.some((c) => c.id === x.workspaceId));
+      expect((s9.workspaces ?? []).filter((x) => x.workspaceId === w.id)).toEqual([]);
+      expect(s9.state).toBe(foreign.length ? 'failed' : 'ok');
+    });
   });
 });

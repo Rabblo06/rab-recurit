@@ -363,6 +363,9 @@ describe('migrate-on-start child: guard environment, post-check tolerance, outco
     expect(outcomeOf(named('MigrationLockError'))).toBe('lockTimeout');
     for (const n of ['OwnerLoginIdentityError', 'DatabaseStateError', 'BootstrapRefusal', 'DeploymentIdentityError', 'DbTargetError']) expect(outcomeOf(named(n))).toBe('identity');
     expect(outcomeOf(named('UnapprovedProductionMigrationError'))).toBe('behind');
+    // Fresh-install replay rule (lead ruling on #353): refused before the migrations = behind (65); after them = postCheck (68).
+    expect(outcomeOf(named('FreshInstallReplayRefusedError'))).toBe('behind');
+    expect(outcomeOf(named('FreshInstallReplayPostCheckError'))).toBe('postCheck');
     expect(outcomeOf(named('PostCheckFailure'))).toBe('postCheck');
     expect(outcomeOf(named('QueryFailedError'))).toBe('migrationFailed');
     expect(outcomeOf(named('RowCopyShimRefusal'))).toBe('migrationFailed');

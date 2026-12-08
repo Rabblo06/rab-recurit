@@ -33,7 +33,14 @@
  * runs. If a .0 command fails again with migrations pending: an unforced start is refused (MinorReleaseResumeFailedError,
  * exit 66, fail closed: this code cannot serve with its migrations unapplied); a --force start goes on (review B of #240:
  * the migrations apply and it serves degraded, exit 70, every row forced; the blocked workspace stays 503). With nothing
- * pending it serves degraded (exit 70). A degraded start does not record the patch's own step. A .0 command left with its
+ * pending it serves degraded (exit 70). A degraded start does not record the patch's own step. Release 0.7.0: a .0 command
+ * that DEFERS on that retry (returns `{ deferred }`, e.g. the HWS cutover with HWS off and nothing pending) is not complete
+ * either, but it is no failure: with migrations pending an unforced start is refused the same way (66; the error carries
+ * `deferred: true`; nothing applied, nothing recorded); a --force start records ONE forced marker for the step (a 'failed'
+ * attempt, error `DeferredUnderForce: ...`; it keeps #240's forced trace, so the later retry on the schema this start moves
+ * past the .0 is recorded forced too, and /healthz reads 'failed' meanwhile), applies the migrations and ends there: no patch
+ * migrations step, no workspace pass, outcome ok (exit 0, "schema current"; no command FAILED). With nothing pending a
+ * deferral records nothing and stops the start the same way (exit 0). A .0 command left with its
  * migrations step incomplete refuses 65 ("Nothing was applied") unless --force: the hotfix case (a .0 migration failed and
  * the patch ships the fix) therefore needs --force when the .0 has instance commands, because the .0's commands must not
  * run on a schema whose .0 migrations are not all applied, and the patch can only apply them together with its own. Two documented exceptions run the .0's
@@ -44,7 +51,7 @@
  * workspace-upgrade-command.ts).
  */
 import type { LedgerAttribution } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
-import { UpgradeCommand, UpgradeCommandHost } from './upgrade-commands/upgrade-command';
+import { UpgradeCommand, UpgradeCommandHost, UpgradeCommandResult } from './upgrade-commands/upgrade-command';
 import { createUpgradeCommandHost } from './upgrade-command-host';
 import type { WorkspaceUpgradeCommand } from './upgrade-commands/workspace-upgrade-command';
 import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from './upgrade-commands/registry';
@@ -54,6 +61,8 @@ import {
   hasInstanceRows,
   instanceVersions,
   isLastAttemptCompleted,
+  lastInstanceAttemptExecutedBy,
+  upgradeRowCounts,
   markAsInstanceInitial,
   recordUpgradeMigration,
   UpgradeSession,
@@ -73,6 +82,18 @@ import {
   sequenceForVersions,
 } from './upgrade-sequence';
 import { assertRegistryKeys } from './upgrade-registry-key';
+import {
+  decideFreshReplay,
+  FRESH_REPLAY_EVIDENCE_SQL,
+  freshEvidenceProblems,
+  FreshInstallReplayPostCheckError,
+  FreshInstallReplayRefusedError,
+  FreshReplayEvidence,
+  freshReplayVersions,
+  onlyOwnFailedMigrationRows,
+  unprovenOwedReplay,
+  UpgradeRowCounts,
+} from './fresh-install-replay';
 import { decideUpgradeStart, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import {
   ADOPTION_RELEASE_VERSION,
@@ -97,6 +118,8 @@ export class MinorReleaseResumeFailedError extends Error {
     /** The .0 step that failed again (a step name, never a message) and the attempt recorded for it. */
     readonly step: string,
     readonly attempt: number | null,
+    /** Release 0.7.0: the .0 step DEFERRED (returned `{ deferred }`, not recorded) rather than failed. */
+    readonly deferred: boolean = false,
   ) {
     super(message);
     this.name = 'MinorReleaseResumeFailedError';
@@ -119,6 +142,11 @@ export interface UpgradeRunReport {
   commandFailure: { name: string; errorName: string; workspaceId?: string } | null;
   /** Part C3: an instance command wrote, kept or lifted a workspace block marker (the resolver cache epoch must be bumped). */
   commandBlockChanged: boolean;
+  /**
+   * Release 0.7.0: instance commands that returned `{ deferred }` this start (step names only). Not recorded in the logbook:
+   * the step stays incomplete and runs again at the next start (upgrade-command.ts UpgradeCommandResult).
+   */
+  deferred: string[];
   /** Part D: the workspace pass (null when it did not run). Workspace ids and step names only, never a message. */
   workspaces: {
     total: number;
@@ -159,9 +187,13 @@ export class UpgradeRun {
   private decision: UpgradeStartDecision | null = null;
   /** A patch start already resumed its minor .0's instance commands in beforeApply: 'ok' or 'failed' (null: not done there). */
   private minorResumed: 'ok' | 'failed' | null = null;
+  /** Release 0.7.0: the last instance command that returned `{ deferred }` this start, and its reason (log / marker text). */
+  private lastDeferral: { name: string; reason: string } | null = null;
+  /** Fresh-install replay rule (fresh-install-replay.ts): the earlier releases this fresh install replays (null: none). */
+  private freshReplay: string[] | null = null;
 
   constructor(private readonly options: UpgradeRunOptions) {
-    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, commandBlockChanged: false, workspaces: null };
+    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, commandBlockChanged: false, deferred: [], workspaces: null };
   }
 
   private get registry() {
@@ -220,6 +252,11 @@ export class UpgradeRun {
       fresh: boolean;
       attribution: LedgerAttribution | null;
       unrestrictedTarget: boolean;
+      /**
+       * FR-8 (lead ruling on #353): the classification is CURRENT, so a migrations-only release step (deploy-prepare, which
+       * runs the chain without these hooks and writes no logbook row) may have applied the whole chain of an empty database.
+       */
+      chainCurrent?: boolean;
       /** The migrations this start will apply (the locked runner's pendingBefore). Default none. */
       pendingMigrations?: readonly string[];
     },
@@ -259,12 +296,26 @@ export class UpgradeRun {
         minorReleaseResumable = workspaces.every((w) => cursors.has(w.workspaceId));
       }
     }
+    // FR-8 (lead ruling on #353): deploy-prepare applies the chain WITHOUT the logbook hooks, so the API start after a
+    // deploy-prepare run on an empty database sees CURRENT and an empty logbook. That start is a fresh install when the
+    // logbook has no row of any kind and condition (2)'s proof holds now, with every proof table present (zero pages in each,
+    // no workspace schema): nothing was ever recorded or written, so nothing can be skipped or run twice. A populated database
+    // or one with any logbook row keeps the ordinary decision (65 outside local / test).
+    let fresh = input.fresh;
+    if (!fresh && input.chainCurrent === true && ledgerExists && !facts.instance) {
+      const all = await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsSteps: [], lineVersions: [] }));
+      const problems = all.instance + all.workspace === 0 ? freshEvidenceProblems(await this.freshEvidence(session, 'before'), 'after') : ['the logbook has rows'];
+      if (!problems.length) {
+        fresh = true;
+        log(`upgrade ${codeVersion}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`);
+      }
+    }
     const decision = decideUpgradeStart({
       previousVersions: this.previousVersions,
       upgradeFrom: this.upgradeFrom,
       minorReleaseResumable,
       codeVersion,
-      fresh: input.fresh,
+      fresh,
       force,
       ledgerExists,
       hasInstanceRows: facts.instance,
@@ -278,8 +329,89 @@ export class UpgradeRun {
     this.report.decision = decision.kind;
     if (decision.kind === 'adopt') this.report.adoptedFrom = decision.initialVersion;
     log(`upgrade check (${codeVersion}${force ? ', --force' : ''}): ${decision.kind}: ${decision.reason}`);
+    // FRESH-INSTALL REPLAY RULE (lead ruling on #353, 2026-12-08). A start with no instance row in core.upgrade_migration,
+    // whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
+    // order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
+    // when ALL of these hold:
+    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, a CHAIN-PARTIAL with the fresh-install proof, or a
+    //       CURRENT chain with no logbook row whose proof holds, as a migrations-only deploy-prepare run leaves it), or
+    //       'continue' when (3)'s exception applies;
+    //   (2) the fresh-install proof holds BEFORE the migrations and again AFTER them: zero pages in core.organisation,
+    //       core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no
+    //       workspace_<32 hex> schema;
+    //   (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run, EXCEPT non-forced
+    //       failed attempts of the migrations step of a version of the code's minor line (its .0 up to the code version) that a
+    //       version of that line recorded (an earlier start of this same fresh install failed after core.upgrade_migration was
+    //       created, possibly under the .0 before a patch);
+    //   (4) this start leaves no migration pending.
+    // Any other start with no instance row (or only (3)'s exception) and such a code is REFUSED with a clear error and never
+    // replays. A start with other instance rows is REFUSED too when an earlier release it replays has no row of its migrations
+    // step, the minor line's migrations steps have rows but none completed, and (2)'s proof holds before the migrations (an
+    // interrupted fresh install this rule cannot prove). Any other start with such a missing earlier release proceeds (an
+    // operator's --force history) and logs one WARNING naming every missing step, on every start. One log line names the
+    // decision: fresh-replay, refused-populated ((1) or (2) failed) or refused-prior-upgrade-rows ((3) failed, or the
+    // interrupted install it cannot prove).
+    // (2)'s AFTER half and (4) are checked in afterApply (fresh-install-replay.ts explains (4)).
+    const replay = freshReplayVersions(codeVersion, this.previousVersions, (v) => commandsForVersion(v, this.registry).length);
+    const noRows: UpgradeRowCounts = { instance: 0, workspace: 0, ownFailedMigrations: 0, ownMigrations: 0, ownCompletedMigrations: 0 };
+    // Review R1 of c6b9e86cb: "own" is the code's MINOR LINE (the .0 and every patch up to the code), so a hotfix 0.8.1 started
+    // after a failed fresh 0.8.0 start still sees 0.8.0's failed migrations attempts as (3)'s exception.
+    const lineVersions = [...new Set([...this.previousVersions, codeVersion])].filter(
+      (v) => isVersionOf(v) && minorReleaseOf(v) === minorReleaseOf(codeVersion) && compareVersions(v, codeVersion) <= 0,
+    );
+    const rows =
+      replay.length && decision.kind !== 'rollback' && ledgerExists
+        ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsSteps: lineVersions.map(migrationsStepName), lineVersions }))
+        : noRows;
+    if (replay.length && decision.kind !== 'rollback' && !onlyOwnFailedMigrationRows(rows)) {
+      // Review F1 of ff7342076: other instance rows exist. An earlier release with no row of its migrations step while this
+      // code's own migrations step was attempted but never completed is an interrupted fresh install this rule cannot prove.
+      const withoutRow: string[] = [];
+      for (const v of replay) {
+        if ((await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)))) === null) withoutRow.push(v);
+      }
+      // Review R3 (lead ruling): refused only where proof (2) holds BEFORE the migrations (a genuinely fresh or interrupted
+      // install). A populated database proceeds exactly as after a forced success, with the WARNING below.
+      let unproven = unprovenOwedReplay(rows, withoutRow, codeVersion);
+      if (unproven && freshEvidenceProblems(await this.freshEvidence(session, 'before')).length) unproven = null;
+      if (unproven) {
+        log(`upgrade fresh-install decision: refused-prior-upgrade-rows (${unproven}); earlier release(s) with instance commands: ${replay.join(', ')}`);
+        throw new FreshInstallReplayRefusedError(
+          'refused-prior-upgrade-rows',
+          `refused-prior-upgrade-rows: refusing to start ${codeVersion}: ${unproven}. ${codeVersion} would otherwise skip the instance command(s) of ${withoutRow.join(', ')} for good. ` +
+            `Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
+        );
+      }
+      if (withoutRow.length) {
+        // Lead ruling on review F1: not reopened (an operator --force history), but never silent: one loud line naming every
+        // missing earlier-release step.
+        const missing = withoutRow.map((v) => {
+          const commands = commandsForVersion(v, this.registry);
+          const steps = [migrationsStepName(v), ...commands.map((c) => commandStepName(v, c))];
+          return `${v} instance steps absent (${steps.join(', ')}), a --force history; ${commands.map((c) => c.name).join(', ')} was not run`;
+        });
+        log(`WARNING: fresh-install replay: ${missing.join('; ')}`);
+      }
+    }
+    if (replay.length && decision.kind !== 'rollback' && onlyOwnFailedMigrationRows(rows)) {
+      const evidence = await this.freshEvidence(session, 'before');
+      const verdict = decideFreshReplay({ decisionKind: decision.kind, rows, evidence });
+      log(`upgrade fresh-install decision: ${verdict.decision}${verdict.reasons.length ? ` (${verdict.reasons.join('; ')})` : ''}; earlier release(s) with instance commands: ${replay.join(', ')}`);
+      if (verdict.decision !== 'fresh-replay') {
+        throw new FreshInstallReplayRefusedError(
+          verdict.decision,
+          `${verdict.decision}: refusing to start ${codeVersion} on a database with no instance row in core.upgrade_migration${rows.ownFailedMigrations ? ` (other than ${rows.ownFailedMigrations} failed attempt(s) of its own migrations step)` : ''} that is not a proven fresh install (${verdict.reasons.join('; ')}). ` +
+            `${codeVersion} would otherwise skip the instance command(s) of ${replay.join(', ')}. Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
+        );
+      }
+      this.freshReplay = replay;
+    }
     if (force) log('WARNING: upgrade --force: the previous-version check is skipped; every logbook row of this run is marked forced');
-    if (minor !== null && ledgerExists && (decision.kind === 'continue' || decision.kind === 'forced')) await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
+    // Re-review L2 of 7ba029728: a fresh replay runs the .0's instance commands in afterApply (after every migration) anyway,
+    // so the patch's "resume the .0 first" gate does not apply to it (it would refuse 65: the .0's migrations step never completed).
+    if (minor !== null && ledgerExists && !this.freshReplay && (decision.kind === 'continue' || decision.kind === 'forced')) {
+      await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
+    }
     return decision;
   }
 
@@ -289,6 +421,11 @@ export class UpgradeRun {
    * UpgradeVersionTooOldError (65) when the .0's migrations step is not completed (unless --force: then they run in
    * afterApply, after every migration, with a WARNING); MinorReleaseResumeFailedError (66) when a command fails again while
    * migrations are pending, unless --force (review B: then the migrations apply and the start serves degraded, 70).
+   * Release 0.7.0, a .0 command that DEFERS here (see the header): with migrations pending, unforced → the same 66 with
+   * `deferred: true` (nothing applied, nothing recorded); --force → one forced 'failed' marker row for the step (error
+   * `DeferredUnderForce: ...`, so anyForcedInstanceAttempt finds it on the later retry), the migrations apply, and afterApply
+   * stops (no patch migrations step, no workspace pass; exit 0 "schema current"). Nothing pending: nothing recorded, afterApply
+   * stops the same way.
    */
   private async resumeMinorBeforeMigrations(session: UpgradeSession, minor: string, pendingMigrations: readonly string[]): Promise<void> {
     const { codeVersion, force, log } = this.options;
@@ -327,6 +464,30 @@ export class UpgradeRun {
     if (!ok && pendingMigrations.length) {
       const failed = this.report.recorded.filter((r) => r.status === 'failed').slice(-1)[0];
       const step = this.report.commandFailure?.name ?? failed?.name ?? minor;
+      // Release 0.7.0: a .0 command that DEFERRED (not recorded, see runInstanceSteps) is not complete either: the same
+      // refusal (66, flagged deferred) as a failure; under --force a forced marker row keeps the forced trace (see the header).
+      const deferral = !this.report.commandFailure && this.lastDeferral ? this.lastDeferral : null;
+      if (deferral) {
+        if (force) {
+          // Review of the #175 refresh: without a row, anyForcedInstanceAttempt would find nothing at the later retry, and the
+          // step would be recorded forced = false on a schema this --force start moved past the .0 (#240's invariant).
+          const marker = Object.assign(new Error(`deferred under --force: ${deferral.reason}`), { name: 'DeferredUnderForce' });
+          const attempt = await withUpgradeScope(session, 'upgrade', (q) =>
+            recordUpgradeMigration(q, { name: deferral.name, status: 'failed', executedByVersion: codeVersion, forced: true, error: marker }),
+          );
+          this.report.recorded.push({ name: deferral.name, status: 'failed', attempt });
+          log(
+            `WARNING: upgrade --force: ${deferral.name} was deferred again; recorded as a forced marker (attempt ${attempt}, DeferredUnderForce) and applying ${codeVersion}'s ${pendingMigrations.length} pending migration(s) anyway. ${minor} stays incomplete: no ${codeVersion} migrations step and no workspace pass until a start runs ${deferral.name}.`,
+          );
+          return;
+        }
+        throw new MinorReleaseResumeFailedError(
+          `${deferral.name} was deferred (not recorded) before any migration of this start; ${codeVersion}'s ${pendingMigrations.length} pending migration(s) were NOT applied, because ${minor} is incomplete until that step completes. Resolve the deferral's cause (${deferral.reason}) and start again, or run the manual command \`upgrade --force\`.`,
+          deferral.name,
+          null,
+          true,
+        );
+      }
       if (force) {
         log(
           `WARNING: upgrade --force: ${step} failed again (attempt ${failed?.attempt ?? '?'}); applying ${codeVersion}'s ${pendingMigrations.length} pending migration(s) anyway. The start serves degraded (exit 70), every row is marked forced, and the workspaces that step blocked stay blocked (503).`,
@@ -339,6 +500,41 @@ export class UpgradeRun {
         failed?.attempt ?? null,
       );
     }
+  }
+
+  /**
+   * The physical evidence of the fresh-install replay rule's condition (2), on the locked session (catalog reads only). An
+   * unreadable row fails closed: before the migrations a refusal (65, nothing applied; review F5), after them a post-check (68).
+   */
+  private async freshEvidence(session: UpgradeSession, phase: 'before' | 'after'): Promise<FreshReplayEvidence> {
+    const [row] = (await session.query(FRESH_REPLAY_EVIDENCE_SQL)) as FreshReplayEvidence[];
+    if (!row) {
+      const message = `fresh-install replay: cannot read the fresh-install evidence ${phase} the migrations (fail closed)`;
+      if (phase === 'before') throw new FreshInstallReplayRefusedError('refused-populated', `refused-populated: ${message}. Nothing was applied.`);
+      throw new FreshInstallReplayPostCheckError(message);
+    }
+    return row;
+  }
+
+  /**
+   * Fresh-install replay rule, after a deferral (parity with a fresh 0.7.0 install, whose next start runs the deferred
+   * HwsCutover again): an earlier release that this code's fresh install replayed (its migrations step recorded by a LATER
+   * minor release than its own) but did not complete is run again first, on every start, until it completes.
+   */
+  private async pendingFreshReplay(session: UpgradeSession): Promise<string[]> {
+    const { codeVersion } = this.options;
+    const out: string[] = [];
+    for (const v of freshReplayVersions(codeVersion, this.previousVersions, (x) => commandsForVersion(x, this.registry).length)) {
+      const by = await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)));
+      if (by === null || !isVersionOf(by) || compareVersions(minorReleaseOf(by), minorReleaseOf(v)) <= 0) continue;
+      let complete = true;
+      for (const c of commandsForVersion(v, this.registry)) {
+        const name = commandStepName(v, c);
+        if (!(await withUpgradeScope(session, 'status', (q) => isLastAttemptCompleted(q, { name, workspaceId: null })))) complete = false;
+      }
+      if (!complete) out.push(v);
+    }
+    return out;
   }
 
   /** Step 3, after the migrations applied and the post-checks passed. Never throws for a failed COMMAND (reported instead). */
@@ -357,12 +553,33 @@ export class UpgradeRun {
     // beforeApply, before the migrations, unless this is a fresh install or a --force start whose .0 migrations step was
     // incomplete; see the header), then its own migrations step. A failed command stops the start (warn and serve).
     if (this.minorResumed === 'failed') return;
+    let earlier: string[] = [];
+    if (this.freshReplay) {
+      // The fresh-install replay rule, (2)'s AFTER half: still provably empty after this start's migrations.
+      const after = freshEvidenceProblems(await this.freshEvidence(session, 'after'), 'after');
+      if (after.length) {
+        log(`upgrade fresh-install decision: refused-populated (after the migrations: ${after.join('; ')})`);
+        throw new FreshInstallReplayPostCheckError(
+          `refused-populated: the fresh-install proof failed after this start's migrations (${after.join('; ')}); the instance command(s) of ${this.freshReplay.join(', ')} were NOT replayed and ${codeVersion} is not recorded. The migrations are applied; the start does not serve.`,
+        );
+      }
+      earlier = this.freshReplay;
+      log(`upgrade ${codeVersion}: fresh install: replaying the instance commands of ${earlier.join(', ')} first, each under its own step name`);
+    } else {
+      // Review F2 of ff7342076: every decision but rollback (which returned above), so a --force start ('forced') after a
+      // forced fresh install whose replayed command deferred or failed runs it first too, never completing the code without it.
+      earlier = await this.pendingFreshReplay(session);
+      if (earlier.length) log(`upgrade ${codeVersion}: re-running the incomplete fresh-install replay of ${earlier.join(', ')} first`);
+    }
+    for (const version of earlier) {
+      if (!(await this.runInstanceSteps(session, version))) return;
+    }
     for (const version of instanceVersionsOfStart(codeVersion)) {
       if (version !== codeVersion && this.minorResumed === 'ok') continue;
       if (!(await this.runInstanceSteps(session, version))) return;
     }
     await this.runWorkspacePass(session);
-    if (!this.report.commandFailure) log(`upgrade logbook: ${codeVersion} complete`);
+    if (!this.report.commandFailure && !this.report.deferred.length) log(`upgrade logbook: ${codeVersion} complete`);
   }
 
   /**
@@ -379,10 +596,11 @@ export class UpgradeRun {
       const done = await withUpgradeScope(session, 'upgrade', (q) => isLastAttemptCompleted(q, { name, workspaceId: null }));
       if (done) continue;
       if (version !== codeVersion) log(`upgrade ${codeVersion}: re-running ${name} (an incomplete step of ${version}) under its own name`);
+      let result: void | UpgradeCommandResult;
       try {
         if (this.options.testFailCommand && this.options.testFailCommand === command.name) throw Object.assign(new Error('test seam: forced command failure'), { name: 'TestCommandFailure' });
         log(`upgrade command ${name}: running`);
-        await command.run({
+        result = await command.run({
           query: session.query,
           log,
           host: this.options.host ?? createUpgradeCommandHost(),
@@ -398,6 +616,17 @@ export class UpgradeRun {
         this.report.recorded.push({ name, status: 'failed', attempt });
         this.report.commandFailure = { name, errorName: error instanceof Error ? error.name : 'Error' };
         log(`ERROR: upgrade command ${name} FAILED (attempt ${attempt}); the schema matches this code, so the API serves with upgradeFailed:true (exit 70). The next start retries it.`);
+        return false;
+      }
+      if (result && typeof result.deferred === 'string') {
+        // Release 0.7.0 (C3 no-op fix; security review L1): NOT recorded, and the release STOPS here: no later instance
+        // command and no workspace pass run, so no later step can be recorded completed and make the version look complete.
+        // The next start runs this step again; the next release's strict previous-version check refuses (65) until it has.
+        // Returned as "not ok" (like a failed command, but nothing is recorded): afterApply stops before the workspace pass,
+        // and a patch start's resume of its .0 refuses before its migrations (resumeMinorBeforeMigrations).
+        this.report.deferred.push(name);
+        this.lastDeferral = { name, reason: result.deferred.slice(0, 300) };
+        log(`WARNING: upgrade command ${name} DEFERRED, not recorded: ${result.deferred.slice(0, 300)}. ${codeVersion} stops here and stays incomplete (no later step runs); the next start runs it again.`);
         return false;
       }
       const attempt = await withUpgradeScope(session, 'upgrade', (q) =>

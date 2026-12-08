@@ -358,12 +358,18 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
       expect(await postCheck()).toEqual(before);
     });
 
-    it('(c1b) a READY workspace at LATEST-1 but at/above the compatibility floor stays routable; the post-check still reports it behind', async () => {
+    it('(c1b) a READY workspace at LATEST-1 but at/above the compatibility floor stays routable until the HWS cutover is active (then 503, review C-1a); the post-check still reports it behind', async () => {
       if (MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION >= CODE_LEVEL) return; // floor = LATEST: (c1) covers LATEST-1
+      // Review C-1a: once core.hws_cutover_activation holds its row (HWS on), a workspace below the code structure level is
+      // refused as 'upgrading' (503, never cached); before activation (HWS off) it is routed exactly as before.
+      const [{ active }] = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS active`)).rows as Array<{ active: boolean }>;
       const before = await postCheck();
       await setModule(behind, CODE_LEVEL - 1);
       try {
-        await expect(resolveAsApp(behind)).resolves.toBe(behind.schema);
+        if (active) await expect(resolveAsApp(behind)).rejects.toMatchObject({ code: 'upgrading' });
+        else await expect(resolveAsApp(behind)).resolves.toBe(behind.schema);
+        // The positive case: a workspace AT the code level is routed in both modes.
+        await expect(resolveAsApp(current)).resolves.toBe(current.schema);
         const behindNow = finding(await postCheck(), 'workspace-behind');
         expect(behindNow.count).toBe(finding(before, 'workspace-behind').count + 1);
         expectListed(behindNow, `${behind.id}@${CODE_LEVEL - 1}`);
