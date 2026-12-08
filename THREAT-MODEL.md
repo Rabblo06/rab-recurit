@@ -12170,6 +12170,36 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
   job against a broken relay (accepted; see Worker retry behaviour).
 
+## Decision 105 follow-ups: SMTP audit actions on the Admin Audit tab (N2), PATCH response assertion (N-b); stored-password clear (N-c) NOT done (branch chore/d105-smtp-cleanup, 2026-12-08; NEW SQL AdminAuditSmtpActions1786723600000)
+- **N2 (new SQL).** `core.admin_list_audit_events` (SECURITY DEFINER, owner `rab_secure_owner`, gated by
+  `core.is_active_platform_admin`, 42501 otherwise) gets two names appended to its fixed allowlist:
+  `platform_config.smtp_tested` and `platform_config.smtp_stored_password_refused`. Nothing else in the body changes (the
+  migration freezes both bodies, checks the pre-change body hash, and after the change checks the new hash, the owner,
+  SECURITY DEFINER, the pinned `search_path` and an ACL identical to before; any difference rolls back). The `detail`
+  column still returns only its fixed numeric/boolean/label keys, so the rows' metadata (host, port, encryption, route,
+  changes) is never shown on the tab; the tab shows action, actor, organisation and time. A platform admin already sees
+  `platform_config.smtp_updated`; these two rows are the test and refusal events of the same route, so no new party learns
+  anything. Service list (`ADMIN_TIMELINE_ACTIONS`, which also bounds the `action` filter via `@IsIn`) and the front-end
+  labels follow; `admin-panel.spec.ts` asserts the service list equals the migration's and that 1786720100000's list is
+  only extended. Posture: the semantic-golden body hash of this function changes on PG16/17/18
+  (`aa30a4c00b3816a38d9dc63059a49ea9` → `dae5fd09e3bccf4a107a2e8cb42358a8`); `security-posture.golden.txt` (owners and
+  grants) is unchanged. `audit_log` is only read.
+- **N-b.** `lane-d-step-up-adoption.integration.spec.ts`: after step-up, a PATCH with a password, a keep-the-password PATCH
+  and `GET /admin/config` all answer `hasPassword: true`; the `smtp` object has exactly the seven documented keys; the
+  response text contains neither the plaintext nor the stored RAB2 envelope in hex or base64, nor the RAB2 magic in any
+  encoding, nor a serialised Buffer or any `password`/`passwordEncrypted` key.
+- **N-c: not done; the column is still read and written.** Reader audit of `smtp_password_encrypted` (server and Worker,
+  2026-12-08, main ba1a81af2): the Worker has no reference. In rab-server: `AdminPanelService.getConfig` derives `hasPassword`
+  from `smtp_password_encrypted IS NOT NULL`; `AdminPanelService.updateSmtpConfig` / `loadSmtpConfigForUpdate` load the
+  ciphertext `FOR UPDATE`, use its presence for the stored-target refusal, carry it forward, and write a fresh ciphertext
+  whenever a password is sent; `SecretRotationService` (`smtp_password` target) reads, decrypts, re-encrypts and writes it,
+  and classifies non-null rows. Nothing decrypts it in order to USE it (real sends use `EMAIL_SMTP_*`; the test never reads
+  it). Clearing the column now would only (a) turn `hasPassword` false for every organisation, and (b) last until the next
+  PATCH with a password writes a new ciphertext. The clear is therefore deferred to the owner's choice of the code change
+  that stops storing the password (see the Decision 105 report): drop `password` from `UpdateSmtpConfigDto` (400 under
+  `forbidNonWhitelisted`), remove the stored-target refusal and the `smtp_password` rotation target, remove or redefine
+  `hasPassword`, and only then clear the column (and drop it later).
+
 ## Venue Manager staffing requests — party name, per-person request roles, Venue Manager role creation (branch feat/request-party-roles, lane S2, 2026-12-06; DRAFT: new SQL, owner review first)
 
 Ports the owner's handoff of 2026-12-03 onto main's structure. Two new tenant tables, `core.shift_party` (a request's
