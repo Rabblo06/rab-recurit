@@ -516,6 +516,8 @@ execute|staff_document_record_scan(uuid,text)|crewflow_app|true
 execute|staff_document_record_scan(uuid,text)|crewflow|true
 execute|staff_time_off_guard()|crewflow_app|false
 execute|staff_time_off_guard()|crewflow|true
+execute|staff_write_guard()|crewflow_app|false
+execute|staff_write_guard()|crewflow|true
 execute|suspend_workspace_membership(uuid)|PUBLIC|false
 execute|suspend_workspace_membership(uuid)|crewflow_app|true
 execute|suspend_workspace_membership(uuid)|crewflow|true
@@ -771,6 +773,7 @@ owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_time_off_guard()|crewflow|definer=false
+owner|function|staff_write_guard()|crewflow|definer=false
 owner|function|suspend_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|unlink_provider_identities_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|user_owns_manager_workspace(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -1750,4 +1753,8 @@ ws|trigger|payslip_document|_payslip_document_grant_parity_update|enabled=O|core
 ws|trigger|payslip|_payslip_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip|_payslip_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip|_payslip_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|shift_assignment|staff_write_guard|enabled=O|core.staff_write_guard()
+ws|trigger|shift_report|staff_write_guard|enabled=O|core.staff_write_guard()
 ws|trigger|shift_staff_review|_shift_staff_review_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|shift|staff_write_guard|enabled=O|core.staff_write_guard()
+ws|trigger|venue|staff_write_guard|enabled=O|core.staff_write_guard()

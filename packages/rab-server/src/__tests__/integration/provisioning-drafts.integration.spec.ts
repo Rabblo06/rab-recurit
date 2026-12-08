@@ -41,6 +41,8 @@ import { composeServerPathTemplateLevel27 } from '../../database/typeorm/workspa
 import { PAYROLL_RUN_TRANSITION_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
 import { composeServerPathTemplateLevel28 } from '../../database/typeorm/workspace-schema/structure-level-28';
 import { ATTENDANCE_BREAKS_RECEIPTS } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
+import { composeServerPathTemplateLevel29 } from '../../database/typeorm/workspace-schema/structure-level-29';
+import { STAFF_WRITE_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/staff-write-guard';
 import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
 import { ATTENDANCE_STAFF_SCOPE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
 import { EXPECTED_WORKSPACE_FINGERPRINTS, selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
@@ -73,7 +75,17 @@ const { appUrl } = resolveIntegrationTestDatabase(process.env);
  *   v20: WorkspaceGrantParityGuards1786721430000 (owner-login PAY-1, re-frozen in place 2026-11-04 for PAY-1b): the v19
  *        body plus exactly the module-20 grant-parity statements (and its own literal, checksum and fingerprint).
  */
-function approvedProvisionBody(through: 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28): string {
+function approvedProvisionBody(through: 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29): string {
+  // ATT-REF-01, structure level 29, release 0.8.0 (WorkspaceStaffWriteGuard1786723620000; NEW SQL, owner review first): the
+  // same guarded v3 body over template(28) + the four staff_write_guard triggers, derived exactly as that migration derives it.
+  if (through === 29) {
+    const structure = STAFF_WRITE_GUARD.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-29 fingerprint for this PostgreSQL major');
+    const sql29 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel29(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 29, fp, structure.provisionFunctionLiteral!);
+    const open29 = 'AS $provision$';
+    return sql29.slice(sql29.indexOf(open29) + open29.length, sql29.lastIndexOf('$provision$'));
+  }
   // M4 §13 PR 2, structure level 28, release 0.8.0 (WorkspaceAttendanceBreaksReceipts1786723530000; DRAFT SQL, owner review
   // first): the same guarded v3 body over template(27) + the level-28 statements, derived exactly as that migration derives it.
   if (through === 28) {
@@ -266,7 +278,8 @@ describe('Phase B P8 provisioning guards + counts-only health (migrations 178672
       const l26 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceAttendanceCorrectionInsertOnly1786722130000'`);
       const l27 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspacePayrollRunTransitionGuard1786723510000'`);
       const l28 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceAttendanceBreaksReceipts1786723530000'`);
-      expect(prosrc).toBe(approvedProvisionBody(l28.length === 1 ? 28 : l27.length === 1 ? 27 : l26.length === 1 ? 26 : l25.length === 1 ? 25 : l24.length === 1 ? 24 : l23.length === 1 ? 23 : l22.length === 1 ? 22 : l21.length === 1 ? 21 : v20.length === 1 ? 20 : 19));
+      const l29 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceStaffWriteGuard1786723620000'`);
+      expect(prosrc).toBe(approvedProvisionBody(l29.length === 1 ? 29 : l28.length === 1 ? 28 : l27.length === 1 ? 27 : l26.length === 1 ? 26 : l25.length === 1 ? 25 : l24.length === 1 ? 24 : l23.length === 1 ? 23 : l22.length === 1 ? 22 : l21.length === 1 ? 21 : v20.length === 1 ? 20 : 19));
     }
     expect(await admin.query(PROVISIONING_HEALTH_STATE_SQL)).toEqual([...PROVISIONING_HEALTH_EXPECTED_STATE]);
     const [{ n }] = await admin.query(`SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'core'::regnamespace AND proname = 'worker_record_workspace_schema_drift'`);
