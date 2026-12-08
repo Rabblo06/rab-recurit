@@ -1,6 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 import { withCrewflowCoreCreate } from '../core-schema-create-scope';
+import { NOTIFICATION_TYPES_AFTER_1786722300000 } from '../staff-document-sql';
 
 /**
  * Owner decision 29 (21 Nov 2026), reports page v1: background CSV exports. DRAFT: owner SQL review first.
@@ -42,9 +43,12 @@ import { withCrewflowCoreCreate } from '../core-schema-create-scope';
  *        whose own file_expires_at has passed (at most `limit`, 1..1000 rows per call), whatever its export's status —
  *        so a file stored for a failed or expired export (a Worker bug) never keeps its content at rest.
  *    None names a crewflow-owned table (secure-owner invariant R4 unchanged).
- * 3. `core.notification_preference.notification_type` CHECK += 'report_export_ready'.
+ * 3. `core.notification_preference.notification_type` CHECK += 'report_export_ready'. The BEFORE list is main's list as
+ *    StaffDocumentSchema1786722300000 left it (imported, never copied, so 'staff_document_expiring' cannot be dropped);
+ *    up() refuses unless the live CHECK allows exactly BEFORE, and records only if it then allows exactly AFTER.
  *
- * down(): refuses while any export or file row exists; then restores the CHECK and drops the functions and tables.
+ * down(): refuses while any export or file row exists or the live CHECK is not exactly AFTER; then restores exactly BEFORE
+ * (keeping 'staff_document_expiring') and drops the functions and tables.
  */
 const TABLE = 'core.report_export';
 const FILE = 'core.report_export_file';
@@ -80,14 +84,31 @@ export const REPORT_EXPORT_FILE_FUNCTIONS_1786723200000 = [
 /** Frozen copy of @rab/shared REPORT_KEYS at this migration. */
 export const REPORT_KEYS_1786723200000 = ['hours_and_pay_by_venue', 'attendance_exceptions', 'weekly_hours_per_staff', 'fill_rate_by_venue', 'payroll_run_summary'] as const;
 
-const NOTIFICATION_TYPES_BEFORE = [
-  'offer_sent', 'offer_expired', 'offer_accepted', 'offer_declined', 'offer_confirmed', 'offer_rejected',
-  'shift_reminder_24h', 'shift_reminder_2h', 'shift_reminder_30m', 'shift_assignment_no_show', 'attendance_missing_clock_out',
-  'shift_request_submitted', 'shift_request_approved', 'shift_request_declined', 'shift_request_staff_removed',
-  'late_clock_in', 'shift_cancelled', 'replacement_required', 'manager_confirmation_timeout', 'clock_in_window_open',
-  'shift_statement_ready', 'payslip_available', 'payroll_period_attention',
-];
-const NOTIFICATION_TYPES_AFTER = [...NOTIFICATION_TYPES_BEFORE, 'report_export_ready'];
+/** The preference CHECK as main left it (StaffDocumentSchema1786722300000). Imported, never copied. */
+export const NOTIFICATION_TYPES_BEFORE_1786723200000: readonly string[] = NOTIFICATION_TYPES_AFTER_1786722300000;
+export const NOTIFICATION_TYPES_AFTER_1786723200000: readonly string[] = Object.freeze([...NOTIFICATION_TYPES_BEFORE_1786723200000, 'report_export_ready']);
+export const NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723200000 = `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'core.notification_preference'::regclass AND conname = 'notification_preference_notification_type_check'`;
+/**
+ * The values a deparsed `notification_type IN (...)` CHECK allows, in order, or null when the definition has any other
+ * shape (a different column, operator, cast or an extra condition) — a shape this migration does not recognise is drift.
+ */
+export function notificationTypeCheckValues(def: unknown): string[] | null {
+  if (typeof def !== 'string') return null;
+  const m = /^CHECK \(\(notification_type = ANY \(ARRAY\[(.*)\]\)\)\)$/.exec(def);
+  if (!m) return null;
+  const values: string[] = [];
+  for (const part of m[1]!.split(', ')) {
+    const v = /^'([a-z0-9_]+)'::text$/.exec(part);
+    if (!v) return null;
+    values.push(v[1]!);
+  }
+  return values;
+}
+/** True only when the CHECK allows exactly `expected`, in order: no value missing, none extra. */
+export function notificationTypeCheckIs(def: unknown, expected: readonly string[]): boolean {
+  const values = notificationTypeCheckValues(def);
+  return values !== null && values.length === expected.length && values.every((v, i) => v === expected[i]);
+}
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ');
 
 export const REPORT_EXPORT_TABLE_SQL_1786723200000 = `
@@ -347,6 +368,7 @@ export class ReportExport1786723200000 implements MigrationInterface {
   name = 'ReportExport1786723200000';
 
   async up(runner: QueryRunner): Promise<void> {
+    await this.assertNotificationTypeCheck(runner, NOTIFICATION_TYPES_BEFORE_1786723200000, 'pre-check');
     // ── 1. core.report_export (crewflow) ───────────────────────────────────────────────────────────────────────────────
     await runner.query(REPORT_EXPORT_TABLE_SQL_1786723200000);
     await runner.query(`CREATE INDEX report_export_requester_idx ON ${TABLE} (organisation_id, workspace_id, requested_by, created_at DESC)`);
@@ -403,12 +425,20 @@ export class ReportExport1786723200000 implements MigrationInterface {
     }
 
     // ── 3. notification preference type ────────────────────────────────────────────────────────────────────────────────
-    await runner.query(`ALTER TABLE core.notification_preference DROP CONSTRAINT IF EXISTS notification_preference_notification_type_check`);
+    await runner.query(`ALTER TABLE core.notification_preference DROP CONSTRAINT notification_preference_notification_type_check`);
     await runner.query(
-      `ALTER TABLE core.notification_preference ADD CONSTRAINT notification_preference_notification_type_check CHECK (notification_type IN (${list(NOTIFICATION_TYPES_AFTER)}))`,
+      `ALTER TABLE core.notification_preference ADD CONSTRAINT notification_preference_notification_type_check CHECK (notification_type IN (${list(NOTIFICATION_TYPES_AFTER_1786723200000)}))`,
     );
 
     await this.verify(runner);
+  }
+
+  /** Refuse unless the live preference CHECK allows exactly `expected` (in order). */
+  private async assertNotificationTypeCheck(runner: QueryRunner, expected: readonly string[], stage: string): Promise<void> {
+    const rows = (await runner.query(NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723200000)) as Array<{ def: string }>;
+    if (rows.length !== 1 || !notificationTypeCheckIs(rows[0]!.def, expected)) {
+      throw new Error(`${this.name}: notification_preference_notification_type_check ${stage} failed: expected exactly [${expected.join(', ')}], found ${JSON.stringify(rows)}`);
+    }
   }
 
   /** Refuse to record the migration on drift. */
@@ -456,8 +486,7 @@ export class ReportExport1786723200000 implements MigrationInterface {
       check.guard_ok !== true ||
       check.definers_ok !== true ||
       check.app_execute_guard !== false ||
-      typeof check.type_check !== 'string' ||
-      !NOTIFICATION_TYPES_AFTER.every((s) => (check.type_check as string).includes(`'${s}'`)) ||
+      !notificationTypeCheckIs(check.type_check, NOTIFICATION_TYPES_AFTER_1786723200000) ||
       check.app_bypass !== false
     ) {
       throw new Error(`${this.name}: post-condition failed ${JSON.stringify(check)}`);
@@ -469,10 +498,12 @@ export class ReportExport1786723200000 implements MigrationInterface {
     const [{ n }] = (await runner.query(`SELECT ((SELECT count(*) FROM ${TABLE}) + (SELECT count(*) FROM ${FILE}))::int AS n`)) as Array<{ n: number }>;
     await runner.query(`SET LOCAL row_security = on`);
     if (n > 0) throw new Error(`${this.name}: ${n} report export / file row(s) exist; down() refuses to drop them`);
-    await runner.query(`ALTER TABLE core.notification_preference DROP CONSTRAINT IF EXISTS notification_preference_notification_type_check`);
+    await this.assertNotificationTypeCheck(runner, NOTIFICATION_TYPES_AFTER_1786723200000, 'down() pre-check');
+    await runner.query(`ALTER TABLE core.notification_preference DROP CONSTRAINT notification_preference_notification_type_check`);
     await runner.query(
-      `ALTER TABLE core.notification_preference ADD CONSTRAINT notification_preference_notification_type_check CHECK (notification_type IN (${list(NOTIFICATION_TYPES_BEFORE)}))`,
+      `ALTER TABLE core.notification_preference ADD CONSTRAINT notification_preference_notification_type_check CHECK (notification_type IN (${list(NOTIFICATION_TYPES_BEFORE_1786723200000)}))`,
     );
+    await this.assertNotificationTypeCheck(runner, NOTIFICATION_TYPES_BEFORE_1786723200000, 'down() post-condition');
     for (const fn of REPORT_EXPORT_FILE_FUNCTIONS_1786723200000) await runner.query(`DROP FUNCTION ${fn}`);
     await runner.query(`DROP TABLE ${FILE}`);
     await runner.query(`DROP TABLE ${TABLE}`);

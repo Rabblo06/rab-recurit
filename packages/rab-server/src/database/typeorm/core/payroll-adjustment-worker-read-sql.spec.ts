@@ -12,6 +12,7 @@ import {
   PayrollAdjustmentSelectState,
   payrollAdjustmentSelectProblems,
   WORKER_ACTOR_PREDICATE,
+  WORKER_APPROVED_ALTERNATIVE,
 } from './payroll-adjustment-worker-read-sql';
 import { PayrollAdjustmentWorkerRead1786723210000 } from './migrations/1786723210000-PayrollAdjustmentWorkerRead';
 
@@ -22,8 +23,12 @@ const state = (using: string, over: Partial<PayrollAdjustmentSelectState> = {}):
 });
 
 describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
-  it('the new USING is the old one with exactly ONE more OR alternative: the worker predicate', () => {
-    expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER).toBe(`${PAYROLL_ADJUSTMENT_SELECT_USING_BEFORE.slice(0, -2)} OR ${WORKER_ACTOR_PREDICATE}))`);
+  it('the new USING is the old one with exactly ONE more OR alternative: the worker predicate AND an approved line', () => {
+    expect(WORKER_APPROVED_ALTERNATIVE).toBe(`(${WORKER_ACTOR_PREDICATE} AND (status = 'approved'::text))`);
+    expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER).toBe(`${PAYROLL_ADJUSTMENT_SELECT_USING_BEFORE.slice(0, -2)} OR ${WORKER_APPROVED_ALTERNATIVE}))`);
+    // The worker never matches without the approved-status conjunct: every occurrence of the worker predicate is inside it.
+    expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER.split(WORKER_ACTOR_PREDICATE)).toHaveLength(2);
+    expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER).toContain(`(${WORKER_ACTOR_PREDICATE} AND (status = 'approved'::text))`);
     // Still under the tenant predicate: the expression opens with organisation AND workspace, ANDed with the alternatives.
     expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER.startsWith('((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((EXISTS (')).toBe(true);
   });
@@ -39,7 +44,7 @@ describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
     expect(created).toContain(`(staff_user_id = core.current_uid()) AND (status = 'approved'::text)`);
     expect(created).not.toContain('rab.actor_type');
     expect(md5(PAYROLL_ADJUSTMENT_SELECT_USING_BEFORE)).toBe('5dcb679b4f681e8dcf371111f4da2b04');
-    expect(md5(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER)).toBe('613f73e1213b40ce6af79a80d6286bd9');
+    expect(md5(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER)).toBe('b19d46fba4156d794b8a4a3946fce4b9');
   });
 
   it('up / down restate the full predicate of the SELECT policy only (no other policy, grant or object)', () => {

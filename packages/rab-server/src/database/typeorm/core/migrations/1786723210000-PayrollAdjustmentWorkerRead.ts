@@ -14,9 +14,10 @@ import { secureOwnerInvariantViolations } from '../secure-owner-invariants';
 /**
  * Owner decision 29 follow-up (#340; approved under the owner's blanket SQL approval, coordinator ruling 2026-12-08, logged
  * for the owner, independent review follows): the Worker that builds the payroll run summary report may READ the
- * export's own run adjustments. `core.payroll_adjustment`'s `payroll_adjustment_select` USING gains the worker-actor
- * alternative `payroll_record_holiday_pay_select` already has, still ANDed with the tenant predicate:
- *   TENANT AND (workspace non-venue manager OR own approved line OR rab.actor_type = 'worker')
+ * export's own APPROVED run adjustments. `core.payroll_adjustment`'s `payroll_adjustment_select` USING gains the
+ * worker-actor predicate `payroll_record_holiday_pay_select` already has, ANDed with status = 'approved' (#340 review
+ * hardening) and still ANDed with the tenant predicate:
+ *   TENANT AND (workspace non-venue manager OR own approved line OR (rab.actor_type = 'worker' AND status = 'approved'))
  * SELECT only. No table, grant, trigger, function or other policy changes; the policy keeps its name, PERMISSIVE,
  * FOR SELECT, TO PUBLIC and no WITH CHECK. Exact SQL and reasoning: ../payroll-adjustment-worker-read-sql.ts.
  *

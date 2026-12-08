@@ -496,9 +496,11 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(slips.map((s: { staff_profile_id: string }) => s.staff_profile_id).sort()).toEqual(staff.slice(0, 3).map((s) => s.profileId).sort());
   });
 
-  it('worker read branch (1786723210000): only the bound organisation and workspace, never without a tenant; people without payroll rights still see nothing', async () => {
-    const total = (await adminDataSource.query(`SELECT count(*)::int AS n FROM core.payroll_adjustment WHERE organisation_id = $1`, [orgId]))[0].n as number;
-    expect(total).toBeGreaterThan(0); // the rows exist (superuser count)
+  it('worker read branch (1786723210000): approved lines of the bound organisation and workspace only, never without a tenant; people without payroll rights still see nothing', async () => {
+    const counts = (await adminDataSource.query(
+      `SELECT count(*)::int AS total, (count(*) FILTER (WHERE status = 'approved'))::int AS approved FROM core.payroll_adjustment WHERE organisation_id = $1`, [orgId]))[0] as { total: number; approved: number };
+    expect(counts.approved).toBeGreaterThan(0); // approved rows exist (superuser count)...
+    expect(counts.total).toBeGreaterThan(counts.approved); // ...and so do pending / rejected ones the worker must not see
     // (ii) The worker actor with NO tenant context bound: zero rows (the tenant predicate still gates the branch).
     const unbound = await dataSource.transaction(async (m) => {
       await m.query(`SELECT set_config('rab.actor_type', 'worker', true)`);
@@ -507,9 +509,15 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(unbound).toEqual([{ n: 0 }]);
     // The worker bound to ANOTHER organisation's workspace sees none of A's rows; bound to A's, it sees A's (and only A's).
     expect(await asWorker(otherManager.organisationId, otherManager.workspaceId!, (m) => m.query(`SELECT id FROM core.payroll_adjustment`))).toEqual([]);
-    const bound = await asWorker<Array<{ organisation_id: string; workspace_id: string }>>(orgId, a.workspaceId!, (m) => m.query(`SELECT organisation_id, workspace_id FROM core.payroll_adjustment`));
-    expect(bound).toHaveLength(total);
-    expect(bound.every((r) => r.organisation_id === orgId && r.workspace_id === a.workspaceId)).toBe(true);
+    const bound = await asWorker<Array<{ organisation_id: string; workspace_id: string; status: string }>>(orgId, a.workspaceId!, (m) =>
+      m.query(`SELECT organisation_id, workspace_id, status FROM core.payroll_adjustment`));
+    expect(bound).toHaveLength(counts.approved); // approved lines only: never a pending or rejected one
+    expect(bound.every((r) => r.organisation_id === orgId && r.workspace_id === a.workspaceId && r.status === 'approved')).toBe(true);
+    // The worker bound to a SECOND workspace of the SAME organisation sees none of workspace 1's rows.
+    const secondWorkspace = await factory.createInternalManager({ id: orgId }, { label: 'adj-ws2' });
+    expect(secondWorkspace.workspaceId).toBeTruthy();
+    expect(secondWorkspace.workspaceId).not.toBe(a.workspaceId);
+    expect(await asWorker(orgId, secondWorkspace.workspaceId!, (m) => m.query(`SELECT id FROM core.payroll_adjustment`))).toEqual([]);
     // (iii) A person session without payroll rights is unchanged by the branch: a staff member with no approved line of
     // their own and a Venue Manager of the workspace see zero rows.
     expect(await asUser(staff[3]!.userId, `SELECT id FROM core.payroll_adjustment`)).toEqual([]);

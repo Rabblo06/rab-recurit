@@ -11152,10 +11152,12 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   decision 29) is built by the Worker as the worker actor (`rab.actor_type = 'worker'`, no user), so without a branch for
   it the report read zero adjustment lines and its Corrections / Bonuses / Expenses / Total columns and adjustment-only
   rows disagreed with the run view. `payroll_adjustment_select` USING now reads
-  `TENANT AND (workspace non-venue manager OR own approved line OR rab.actor_type = 'worker')`, the same worker predicate
-  as `payroll_record_holiday_pay_select`. SELECT only: no write policy, grant or other object changes. The branch stays
-  under the tenant predicate: no tenant bound = zero rows, and the Worker only ever sees the organisation and workspace
-  of the export it is building (`runScopedForOrg`). The report and the run view share ONE implementation
+  `TENANT AND (workspace non-venue manager OR own approved line OR (rab.actor_type = 'worker' AND status = 'approved'))`:
+  the worker predicate of `payroll_record_holiday_pay_select`, narrowed (#340 review hardening) to APPROVED lines, the
+  only lines the run summary counts; a pending, rejected or voided line is never visible to the worker actor. SELECT
+  only: no write policy, grant or other object changes. The branch stays under the tenant predicate: no tenant bound =
+  zero rows, and the Worker only ever sees the organisation and workspace of the export it is building
+  (`runScopedForOrg`), not another workspace of the same organisation. The report and the run view share ONE implementation
   (`loadPayrollRunView` + `loadRunAdjustmentLines`), so they cannot drift apart. The migration replaces only the exact
   stored predicate (deparsed text, shape and the table's policy set checked before and after, in one transaction);
   down() restores the exact old one and refuses any other state.
@@ -11163,10 +11165,13 @@ workspace-table shape (structure level 27) is the reviewed alternative.
     branch holds only while TenantContextService is the only code that sets it. `worker-actor-type-trusted-only.spec.ts`
     fences this statically (no raw `set_config` of the marker in rab-server / rab-worker; `actorType: 'worker'` only in
     allow-listed files). An injected statement on the runtime login could set it and read the bound workspace's
-    adjustment lines (reason text included). That is the accepted G-02 / BC-01 class.
+    APPROVED adjustment lines, reason text included (never a pending or rejected line, never another workspace or
+    organisation). That remaining exposure is the accepted G-02 / BC-01 class.
   - *Tests:* `payroll-adjustments.integration.spec.ts`: the report built under the Worker binding is byte-identical to the
     run's CSV export (adjustment columns, total, the two adjustment-only rows); the worker actor with no tenant bound gets
-    zero rows; bound to another organisation it gets none of A's; a staff member without an approved line of their own
+    zero rows; bound to A's workspace it gets exactly A's approved lines (pending / rejected rows exist and are not
+    returned); bound to another organisation, or to a second workspace of the same organisation, it gets none of
+    workspace 1's; a staff member without an approved line of their own
     and a Venue Manager still get zero. `payroll-adjustment-worker-read-sql.spec.ts` covers the statements, the semantic
     golden hashes, and the refusal of any unexpected state.
 
