@@ -53,6 +53,17 @@ export class AttendanceBreaksReceipts1786723520000 implements MigrationInterface
         await queryRunner.query('REVOKE ALL ON FUNCTION core.attendance_device_key_revoked_guard() FROM PUBLIC');
         await queryRunner.query(attendanceBreaksReceiptsSql('core'));
         for (const sql of ATTENDANCE_DEVICE_KEY_SQL) await queryRunner.query(sql);
+        // Business tables and their guard functions are owned by crewflow (1786717700000), never by whichever bootstrap
+        // identity ran this migration (crewflow_owner on an owner-login database).
+        for (const sql of [
+          'ALTER FUNCTION core.attendance_break_write_guard() OWNER TO crewflow',
+          'ALTER FUNCTION core.attendance_device_key_revoked_guard() OWNER TO crewflow',
+          'ALTER TABLE core.attendance_break OWNER TO crewflow',
+          'ALTER TABLE core.attendance_sync_receipt OWNER TO crewflow',
+          'ALTER TABLE core.attendance_device_key OWNER TO crewflow',
+        ]) {
+          await queryRunner.query(sql);
+        }
       });
       for (const sql of CORE_BREAKS_RECEIPTS_FENCE_SQL) await queryRunner.query(sql);
       const rows = (await queryRunner.query(CORE_BREAKS_RECEIPTS_STATE_SQL)) as CoreStateRow[];
