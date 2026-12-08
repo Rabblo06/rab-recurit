@@ -72,6 +72,8 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
   Widget build(BuildContext context) {
     final provider = context.watch<OffersProvider>();
     final p = widget.offer.presentation;
+    // "Complete" only for a worked shift (StaffShiftPresentation.workedAndClosed).
+    final workedAndClosed = p?.workedAndClosed == true;
     // An acceptance still waiting for a manager reads as exactly that (the
     // projection's generic 'pending' covers open offers too).
     var label = widget.offer.isAwaitingManagerConfirmation
@@ -91,7 +93,9 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
       'live' || 'pending' => Icons.schedule,
       'clockedOut' => Icons.logout,
       'complete' => Icons.check_circle_outline,
-      'expired' || 'ended' => Icons.history,
+      'expired' when workedAndClosed => Icons.check_circle_outline,
+      'expired' => Icons.history,
+      'ended' => Icons.history,
       _ => Icons.work_outline,
     };
     return Semantics(

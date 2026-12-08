@@ -10,6 +10,7 @@ import '../core/theme/schedule_tokens.dart';
 import '../core/theme/tokens.dart';
 import '../core/motion/shift_motion.dart';
 import 'moving_tab_bar.dart';
+import '../core/theme/calendar_tokens.dart';
 import '../features/calendar/calendar_screen.dart';
 import '../features/history/history_screen.dart';
 import '../features/home/schedule_home_screen.dart';
@@ -118,7 +119,16 @@ class AppShellState extends State<AppShell>
     );
 
     return Scaffold(
-      backgroundColor: ScheduleTokens.homeBackground,
+      // Scaffold reserves the bar extent on scrolling tabs; do not also add
+      // that extent inside Calendar's list. Home alone extends underneath it.
+      backgroundColor:
+          Theme.of(context).platform == TargetPlatform.android && _index == 1
+          ? (HomeAppearance.dark(context)
+                ? const Color(0xFF202023)
+                : CalendarTokens.background)
+          : _index == 0
+          ? HomeAppearance.base(context)
+          : ScheduleTokens.homeBackground,
       extendBody: _index == 0,
       // A short crossfade + small directional shift (§46) applied on top of
       // the same persistent `IndexedStack` — deliberately NOT an
@@ -155,7 +165,11 @@ class AppShellState extends State<AppShell>
           ),
         ),
       ),
-      bottomNavigationBar: MovingTabBar(index: _index, onSelected: goToTab),
+      bottomNavigationBar: MovingTabBar(
+        index: _index,
+        onSelected: goToTab,
+        homeTreatment: _index == 0,
+      ),
     );
   }
 }
