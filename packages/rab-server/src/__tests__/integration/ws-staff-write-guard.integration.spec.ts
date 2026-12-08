@@ -43,6 +43,11 @@ const LOCK = MIGRATION_LOCK_KEY.toString();
 const STEP = `0.7.0_${STAFF_WRITE_GUARD.name}_${STAFF_WRITE_GUARD.timestamp}`;
 const L22_STEP = `0.6.0_${WORKSPACE_CORE_FK_REMOVAL.name}_${WORKSPACE_CORE_FK_REMOVAL.timestamp}`;
 const L22 = { '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [])] };
+// 0.6.0's SyncStandardObjects: a workspace that reached level 28 ran it long before (its FROZEN 21-table definitions refuse a
+// level-28 schema, CATALOG_MISMATCH: standard-objects-catalog.integration.spec.ts), so a seeded level-28 workspace records it
+// as completed, as it records the level-22 step.
+const SYNC_06 = L22['0-6'].find((c) => c.name === 'SyncStandardObjects');
+const SYNC_06_STEP = SYNC_06 ? `0.6.0_${SYNC_06.name}_${SYNC_06.timestamp}` : null;
 const L27 = { ...L22, '0-7': [STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE, STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE, ATTENDANCE_STAFF_SCOPE, ATTENDANCE_CORRECTION_INSERT_ONLY, PAYROLL_RUN_TRANSITION_GUARD] };
 // Test registry: levels 28 and 29 are 0.8.0 commands; the runner below runs them under the 0.7.0 bucket so one runner pass (code
 // version 0.7.0, no 0.7.0 completion needed) moves a level-28 workspace to 29. Structure levels only need to be contiguous;
@@ -68,6 +73,12 @@ describeIfDb('ATT-REF-01: the staff write guard in workspace schemas, structure 
         `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id) VALUES ($1, 'completed', 1, '0.6.0', true, $2)`,
         [L22_STEP, ws.id],
       );
+      if (SYNC_06_STEP) {
+        await admin.query(
+          `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id) VALUES ($1, 'completed', 1, '0.6.0', true, $2)`,
+          [SYNC_06_STEP, ws.id],
+        );
+      }
     }
     if (how === 'level29') expect(await provisionTypeScript(adminUrl, ws, { workspaceRegistry: L29 })).toBe('READY');
     if (how === 'sql') expect(await provisionServerPath(appUrl, ws)).toBe('READY');

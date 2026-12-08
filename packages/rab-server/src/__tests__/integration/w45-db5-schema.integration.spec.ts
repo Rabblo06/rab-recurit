@@ -543,6 +543,10 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       ws = await readyWorkspace('a');
       venue = (await admin.query(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Hall', $3) RETURNING id`, [ws.org, ws.id, ws.owner])).rows[0].id;
       role = (await admin.query(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender') RETURNING id`, [ws.org, ws.id])).rows[0].id;
+      // The venue writes below run as the workspace's manager, as VenueService.archive / restore do (a user with venue.edit,
+      // never a session with no user): the ATT-REF-01 staff write guard refuses a venue write from a session with no user
+      // that is not the Worker.
+      await admin.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [ws.org, ws.owner, ws.id]);
     });
     const shift = async (status: string) =>
       (await admin.query(
@@ -554,14 +558,14 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     it('archive is a named pair: both columns or neither (23514), in core and in every workspace schema', async () => {
       expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_at = now() WHERE id = $1', [venue]))).toBe('23514');
       expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_by = $2 WHERE id = $1', [venue, ws.owner]))).toBe('23514');
-      const n = await asApp({ org: ws.org, ws: ws.id }, async (c) =>
+      const n = await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) =>
         (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, ws.owner])).rowCount);
       expect(n).toBe(1);
       // Another tenant cannot archive it (zero rows, not an error).
       const other = await newOrgUser('arch-b');
       expect(await asApp({ org: other.org }, async (c) => (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, other.user])).rowCount)).toBe(0);
       // Restore.
-      expect(await asApp({ org: ws.org, ws: ws.id }, async (c) => (await c.query('UPDATE core.venue SET archived_at = NULL, archived_by = NULL WHERE id = $1', [venue])).rowCount)).toBe(1);
+      expect(await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) => (await c.query('UPDATE core.venue SET archived_at = NULL, archived_by = NULL WHERE id = $1', [venue])).rowCount)).toBe(1);
       const wsChecks = (await admin.query(
         `SELECT conrelid::regclass::text AS t, conname FROM pg_constraint WHERE connamespace = $1::regnamespace AND conname LIKE '%archived%' ORDER BY 1, 2`,
         [ws.schema],

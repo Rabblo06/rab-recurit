@@ -207,6 +207,16 @@ export function registerStaffWriteGuardCases(ctx: GuardCaseContext): void {
   };
   /** OfferService.staffAccept's and decline's offer update, staged before the seat update (as the service orders them). */
   const OFFER_ACCEPTED = (): string => `UPDATE ${q()}.job_offer SET status = 'staff_accepted', responded_at = now(), staff_accepted_at = now() WHERE shift_assignment_id = $1 AND status = 'pending'`;
+  /**
+   * AttendanceService.checkIn's exact compare-and-set: all six check-in columns together (shift_assignment_check_in_check
+   * requires source and verified flag with the time). $1 seat, $2 source, $3 verified, $4 distance, $5 accuracy, $6 captured.
+   */
+  const CHECK_IN_SQL = (at = 'now()'): string =>
+    `UPDATE ${q()}.shift_assignment
+        SET checked_in_at = ${at}, check_in_source = $2, check_in_location_verified = $3,
+            check_in_distance_m = $4, check_in_accuracy_m = $5, check_in_captured_at = $6
+      WHERE id = $1 AND status = 'confirmed' AND checked_in_at IS NULL`;
+  const checkInParams = (seat: string, source: string | null = 'qr'): unknown[] => [seat, source, true, 12, 8, new Date()];
   const OFFER_DECLINED = (): string => `UPDATE ${q()}.job_offer SET status = 'declined', responded_at = now(), decline_reason = 'swg' WHERE shift_assignment_id = $1 AND status = 'pending'`;
   const A = (): Who => ({ user: ctx.fx().users.staffA });
   const B = (): Who => ({ user: ctx.fx().users.staffB });
@@ -253,7 +263,7 @@ export function registerStaffWriteGuardCases(ctx: GuardCaseContext): void {
       await app.query('BEGIN');
       try {
         await bind(app, A());
-        await app.query(`UPDATE ${q()}.shift_assignment SET checked_in_at = now(), check_in_source = 'qr' WHERE id = $1 AND status = 'confirmed' AND checked_in_at IS NULL`, [seats.runA]);
+        expect((await app.query(CHECK_IN_SQL(), checkInParams(seats.runA))).rowCount).toBe(1);
         await expect(app.query(`UPDATE ${q()}.shift_assignment SET checked_in_at = now() - interval '2 hours' WHERE id = $1`, [seats.runA])).rejects.toMatchObject({ code: '42501' });
       } finally {
         await app.query('ROLLBACK');
@@ -310,7 +320,7 @@ export function registerStaffWriteGuardCases(ctx: GuardCaseContext): void {
     it('F3a: a check-in stamped away from now() or with a source checkIn never writes', async () => {
       const { seats } = ctx.fx();
       const checkIn = (at: string, source: string | null) =>
-        refused(A(), 'shift_assignment', seats.runA, `UPDATE ${q()}.shift_assignment SET checked_in_at = ${at}, check_in_source = $2 WHERE id = $1 AND status = 'confirmed' AND checked_in_at IS NULL`, [seats.runA, source]);
+        refused(A(), 'shift_assignment', seats.runA, CHECK_IN_SQL(at), checkInParams(seats.runA, source));
       await checkIn(`now() - interval '3 hours'`, 'staff');
       await checkIn(`now() + interval '1 hour'`, 'qr');
       await checkIn('now()', null);
@@ -466,7 +476,7 @@ export function registerStaffWriteGuardCases(ctx: GuardCaseContext): void {
           [`UPDATE ${q()}.shift_assignment SET swg_drift = 1 WHERE id = $1`, [seats.runA]],
           [`UPDATE ${q()}.shift SET swg_drift = 1 WHERE id = $1`, [shifts.run]],
           // The same session's allowed write still passes with the new column present (the check is per changed column).
-          [`UPDATE ${q()}.shift_assignment SET checked_in_at = now(), check_in_source = 'staff' WHERE id = $1 AND status = 'confirmed' AND checked_in_at IS NULL`, [seats.runA]],
+          [CHECK_IN_SQL(), checkInParams(seats.runA, 'staff')],
         ],
       );
       expect(codes).toEqual(['42501', '42501', 'ok:1']);
