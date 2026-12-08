@@ -183,3 +183,17 @@ describe('review C-1: the HWS cutover refuses without the payroll_run guard (rel
     expect(workspacePayrollRunTransitionGuardSql('workspace_0123456789abcdef0123456789abcdef')).toContain(probe);
   });
 });
+
+/** #356 review A-2: HwsCutover and the backfill's cutover-copy route take ONE lock statement with ONE key derivation. */
+describe('C3 HWS cutover: the per-workspace lock key cannot drift (review A-2)', () => {
+  it('hws-cutover.ts builds no schema name and no advisory lock of its own: both come from tenant/workspace-schema-name.ts', () => {
+    const src = readFileSync(join(__dirname, 'upgrade-commands/0-7/hws-cutover.ts'), 'utf8');
+    expect(src).toContain("import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../tenant/workspace-schema-name';");
+    expect(src).toContain('await q(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(workspaceId)]);');
+    expect(src).not.toMatch(/pg_advisory/);
+    expect(src).not.toMatch(/`workspace_\$\{|'workspace_' \+|derivedSchema/);
+    const backfill = readFileSync(join(__dirname, '../../../database/typeorm/workspace-schema/backfill/hws-backfill.service.ts'), 'utf8');
+    expect(backfill).toContain("import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../../engine/core-modules/tenant/workspace-schema-name';");
+    expect(backfill).not.toMatch(/['`"]SELECT pg_catalog\.pg_advisory/); // comments may name it; no statement of its own
+  });
+});

@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -11,6 +12,7 @@ import 'shift_report.dart';
 import 'report_document_screen.dart';
 import 'sign_off_sheet.dart';
 import 'venue_manager_provider.dart';
+import 'venue_manager_screens.dart' show initials;
 
 /// Staff badge for one report row, from real persisted server state only. "Reviewed" (green) means the explicit
 /// attendance review was saved (`attendanceReviewed`) — never a saved correction, an opened screen or a performance
@@ -227,7 +229,7 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
       return ReportPage(
         title: 'Shift report',
         body: _loading
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(child: CrewSpinner())
             : Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
@@ -249,53 +251,75 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
     final canExport = context.select<VenueManagerProvider, bool>(
       (p) => p.allows('report.export'),
     );
-    final ended = reportEnded(report);
+    final eventName = context.watch<VenueManagerProvider>().partyNameForShift(
+      report.shiftId,
+    );
     final notice = reportNotice(report);
     return ReportPage(
       title: 'Shift report',
-      body: RefreshIndicator(
+      body: CrewRefreshIndicator(
         onRefresh: _load,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Expanded(
-                  child: Text(
-                    report.venueName,
-                    style: const TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.w700,
-                      color: ReportTokens.ink,
-                    ),
-                  ),
-                ),
-                Text(
-                  reportDate(report.startsAt),
-                  style: const TextStyle(
-                    fontSize: 15,
-                    color: ReportTokens.muted,
-                  ),
-                ),
-              ],
+            Text(
+              report.venueName,
+              style: TextStyle(
+                fontSize: 24,
+                height: 1.2,
+                fontWeight: FontWeight.w700,
+                color: ReportTokens.ink,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              [
+                ?eventName,
+                reportDate(report.startsAt),
+              ].join(' \u00b7 '),
+              style: TextStyle(fontSize: 12, color: ReportTokens.muted),
             ),
             const SizedBox(height: 16),
             ReportCard(
+              compact: true,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
+                    flex: 3,
                     child: _summary(
-                      reportTimeRange(report.startsAt, report.endsAt),
+                      reportTimeRange(
+                        report.startsAt,
+                        report.endsAt,
+                        twelveHour: true,
+                      ),
                       'Scheduled shift',
                     ),
                   ),
+                  const SizedBox(width: 12),
                   Expanded(
-                    child: _summary(
-                      '${report.staff.length} staff',
-                      report.isFinalised ? 'Finalised' : 'To review',
+                    flex: 2,
+                    child: Container(
+                      padding: const EdgeInsets.only(left: 14),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(
+                            color: Theme.of(
+                              context,
+                            ).dividerColor.withValues(alpha: .15),
+                          ),
+                        ),
+                      ),
+                      child: _summary(
+                        '${report.staff.length - report.reviewedCount > 0
+                                    ? report.staff.length - report.reviewedCount
+                                    : report.reviewedCount} staff',
+                        report.staff.length - report.reviewedCount > 0
+                            ? 'To review'
+                            : 'Reviewed',
+                      ),
                     ),
                   ),
                 ],
@@ -303,12 +327,12 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
             ),
             if (notice != null) ...[
               const SizedBox(height: 14),
-              ReportNotice(title: notice.$1, message: notice.$2),
+              ReportNotice(title: notice.$1, message: notice.$2, compact: true),
             ],
             const SizedBox(height: 22),
             Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Text(
                     'Staff reports',
                     style: TextStyle(
@@ -318,11 +342,15 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
                     ),
                   ),
                 ),
-                Text(
-                  '${report.reviewedCount} of ${report.staff.length} reviewed',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: ReportTokens.muted,
+                const SizedBox(width: 12),
+                Flexible(
+                  child: Text(
+                    '${report.reviewedCount} of ${report.staff.length} reviewed',
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: ReportTokens.muted,
+                    ),
                   ),
                 ),
               ],
@@ -332,21 +360,38 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
               const ScheduleMessageCard(
                 title: 'No confirmed staff for this shift.',
               ),
-            for (final row in report.staff)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 14),
-                child: _StaffCard(
-                  row: row,
-                  ended: ended,
-                  finalised: report.isFinalised,
-                  onReview: () =>
-                      _push(ReviewStaffReportScreen(report: report, row: row)),
+            if (report.staff.isNotEmpty)
+              ReportCard(
+                compact: true,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Column(
+                  children: [
+                    for (var i = 0; i < report.staff.length; i++) ...[
+                      if (i > 0)
+                        Divider(
+                          height: 1,
+                          indent: 46,
+                          color: Theme.of(
+                            context,
+                          ).dividerColor.withValues(alpha: .15),
+                        ),
+                      _StaffCard(
+                        row: report.staff[i],
+                        onReview: () => _push(
+                          ReviewStaffReportScreen(
+                            report: report,
+                            row: report.staff[i],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
             if (report.signOff != null)
               Text(
                 'Signed off as "${report.signOff!.name}"${report.signOff!.signedAt == null ? '' : ' on ${DateFormat('d MMM, HH:mm').format(report.signOff!.signedAt!.toLocal())}'}',
-                style: const TextStyle(fontSize: 13, color: ReportTokens.muted),
+                style: TextStyle(fontSize: 11, color: ReportTokens.muted),
               ),
           ],
         ),
@@ -367,8 +412,8 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
     children: [
       Text(
         value,
-        style: const TextStyle(
-          fontSize: 17,
+        style: TextStyle(
+          fontSize: 13,
           fontWeight: FontWeight.w700,
           color: ReportTokens.ink,
         ),
@@ -383,104 +428,84 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
 }
 
 class _StaffCard extends StatelessWidget {
-  const _StaffCard({
-    required this.row,
-    required this.ended,
-    required this.finalised,
-    required this.onReview,
-  });
+  const _StaffCard({required this.row, required this.onReview});
   final ShiftReportStaffRow row;
-  final bool ended;
-  final bool finalised;
   final VoidCallback onReview;
-
   @override
-  Widget build(BuildContext context) {
-    final (label, tone) = staffReportBadge(
-      row,
-      ended: ended,
-      finalised: finalised,
-    );
-    final missingOut =
-        ended &&
-        row.clockInAt != null &&
-        row.clockOutAt == null &&
-        row.assignmentStatus != 'no_show';
-    final scheduled = row.scheduledStart != null && row.scheduledEnd != null
-        ? reportTimeRange(row.scheduledStart!, row.scheduledEnd!)
-        : '—';
-    return ReportCard(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+  Widget build(BuildContext context) => Material(
+    color: Colors.transparent,
+    child: InkWell(
+      key: Key('review-hours-${row.staffProfileId}'),
+      onTap: onReview,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 72),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Row(
             children: [
-              Expanded(
+              CircleAvatar(
+                radius: 17,
+                backgroundColor: const Color(0xFFEDEEF3),
                 child: Text(
-                  row.staffName,
-                  style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: ReportTokens.ink,
+                  initials(row.staffName),
+                  style: TextStyle(fontSize: 11, color: ReportTokens.muted),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      row.staffName,
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.38,
+                        fontWeight: FontWeight.w600,
+                        color: ReportTokens.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      row.roleName,
+                      style: TextStyle(fontSize: 12, color: ReportTokens.muted),
+                    ),
+                    // Kept from main: a manager-confirmed unusual clock-in
+                    // stays visible on the compact row, not only in review.
+                    if (row.unusualClockInConfirmed) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        'Unusual time confirmed',
+                        key: Key('unusual-time-confirmed-${row.staffProfileId}'),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: ReportTokens.muted,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  heightFactor: 1,
+                  child: ReportBadge(
+                    row.attendanceReviewed ? 'Reviewed' : 'Not Reviewed',
+                    row.attendanceReviewed
+                        ? ReportBadgeTone.reviewed
+                        : ReportBadgeTone.needsReview,
+                    compact: true,
                   ),
                 ),
               ),
-              ReportBadge(label, tone),
             ],
           ),
-          const SizedBox(height: 12),
-          ReportField('Scheduled', scheduled),
-          ReportField(
-            'Clock in',
-            row.clockInAt == null
-                ? '—'
-                : DateFormat('HH:mm').format(row.clockInAt!.toLocal()),
-          ),
-          ReportField(
-            'Clock out',
-            row.clockOutAt != null
-                ? DateFormat('HH:mm').format(row.clockOutAt!.toLocal())
-                : (missingOut ? 'Missing' : '—'),
-            valueColor: missingOut ? ReportTokens.missing : null,
-          ),
-          ReportField(
-            'Break',
-            '${row.breakMinutes ?? row.scheduledBreakMinutes} min${row.breakMinutes == null ? ' (scheduled)' : ''}',
-          ),
-          ReportField('Worked', workedLabel(row)),
-          if (row.corrected)
-            const ReportField('', 'Corrected', valueColor: ReportTokens.muted),
-          if (row.unusualClockInConfirmed)
-            ReportField(
-              '',
-              'Unusual time confirmed',
-              key: Key('unusual-time-confirmed-${row.staffProfileId}'),
-              valueColor: ReportTokens.muted,
-            ),
-          if (row.attendanceReviewed)
-            ReportField(
-              'Reviewed by',
-              [
-                row.attendanceReviewedByName ?? 'Manager',
-                if (row.attendanceReviewedAt != null)
-                  DateFormat(
-                    'd MMM, HH:mm',
-                  ).format(row.attendanceReviewedAt!.toLocal()),
-              ].join(' · '),
-            ),
-          const SizedBox(height: 8),
-          ReportButton(
-            key: Key('review-hours-${row.staffProfileId}'),
-            label: row.attendanceReviewed || finalised
-                ? 'View hours'
-                : 'Review hours',
-            onPressed: onReview,
-          ),
-        ],
+        ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 /// The ONE footer of the Shift report, rendered from the server's `actions` (`report-actions.ts`); no time windows are

@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -125,7 +126,7 @@ class _PayrollDocumentScreenState extends State<PayrollDocumentScreen> {
                       ),
                     )
                   : file == null
-                  ? const Center(child: CircularProgressIndicator())
+                  ? const Center(child: CrewSpinner())
                   : widget.viewer(file.bytes),
             ),
             if (file != null)

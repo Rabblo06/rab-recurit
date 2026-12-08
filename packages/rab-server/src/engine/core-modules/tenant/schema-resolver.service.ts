@@ -3,37 +3,13 @@ import { EntityManager } from 'typeorm';
 
 import { MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
 import { codeWorkspaceStructureLevel } from '../upgrade/workspace-structure-level';
-import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
+import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverCopyRefused, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
 import { isUpgradeBlocked } from '../upgrade/workspace-upgrade-block';
 import { CachedResolvedSchema, WorkspaceMetadataCacheService } from '../entity-cache/workspace-metadata-cache.service';
+import { workspaceSchemaName } from './workspace-schema-name';
 
-/**
- * The ONE canonical builder of a workspace schema name (Hyper Workspace Phase 3, steps 2 and 8).
- * Nothing else may build `workspace_…` identifiers.
- *
- * - Input must be a UUID in any letter case, with or without hyphens. Anything else throws.
- * - Output is `workspace_` + the 32 lowercase hex digits (42 characters, under PostgreSQL's 63-byte limit).
- * - The database enforces the same derivation: core.workspace_schema_registry CHECK
- *   (schema_name = 'workspace_' || replace(workspace_id::text,'-','')). A test asserts both agree.
- *
- * Inputs are server-derived workspace ids only. Never a request field, route parameter, header, JWT claim or DTO.
- */
-export const WORKSPACE_SCHEMA_PREFIX = 'workspace_';
-
-const UUID_PATTERN = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
-const SCHEMA_NAME_PATTERN = /^workspace_[0-9a-f]{32}$/;
-
-export function workspaceSchemaName(workspaceId: unknown): string {
-  if (typeof workspaceId !== 'string' || !UUID_PATTERN.test(workspaceId)) {
-    throw new Error('Workspace id must be a UUID.');
-  }
-  const name = WORKSPACE_SCHEMA_PREFIX + workspaceId.replace(/-/g, '').toLowerCase();
-  if (!SCHEMA_NAME_PATTERN.test(name)) {
-    // Unreachable when the input passed UUID_PATTERN; kept as a fail-closed backstop.
-    throw new Error('Derived workspace schema name failed canonical check.');
-  }
-  return name;
-}
+// The canonical builder lives in a pure module (review A-2) so the HwsCutover command can import it too; re-exported here.
+export { WORKSPACE_SCHEMA_PREFIX, workspaceSchemaName } from './workspace-schema-name';
 
 /** Schema versions this runtime knows how to route to. Raise deliberately when a new template version ships. */
 export const SUPPORTED_WORKSPACE_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1]);
@@ -77,6 +53,16 @@ export function assertHwsServingLevel(moduleVersion: number, cutoverActive: bool
   if (!Number.isInteger(moduleVersion) || moduleVersion < minimum) throw new WorkspaceRoutingError('upgrading');
 }
 
+interface RoutingRow {
+  schema_name: string;
+  status: string;
+  schema_version: number;
+  module_version: number;
+  migration_error: string | null;
+  cutover_state: string | null;
+  cutover_active: boolean;
+}
+
 @Injectable()
 export class SchemaResolverService {
   private readonly logger = new Logger(SchemaResolverService.name);
@@ -84,6 +70,41 @@ export class SchemaResolverService {
   private readonly warnedAhead = new Set<string>();
 
   constructor(private readonly workspaceMetadataCache: WorkspaceMetadataCacheService) {}
+
+  /**
+   * #356, the OWNER-LOGIN CUTOVER COPY ONLY (`hws:backfill --apply --hws-cutover`, via HwsBackfillService's 'cutover-copy'
+   * route); never serving traffic. The copy runs in exactly the window serving routing refuses: block → cutover state
+   * 'started' → copy → verify → 'verified'. Same validated Postgres read and the same checks as resolve() (registry row
+   * visible to the bound organisation, derived name, READY, supported schema version, module-version floor), except the
+   * cutover rule: cutoverCopyRefused() admits ONLY state 'started' with no block marker or the cutover's own marker, and
+   * refuses everything resolve() would serve ('verified', no row). The workspace metadata cache is neither read nor written:
+   * a 'started' resolution must never be cached where serving routing could pick it up.
+   */
+  async resolveForCutoverCopy(manager: EntityManager, workspaceId: string | null | undefined): Promise<string> {
+    if (!workspaceId) throw new WorkspaceRoutingError('missing-context');
+    const expected = workspaceSchemaName(workspaceId);
+    const row = await this.readRoutingRow(manager, workspaceId, expected);
+    if (cutoverCopyRefused(row.cutover_state, row.migration_error)) throw new WorkspaceRoutingError('upgrading');
+    assertCompatibleModuleVersion(Number(row.module_version));
+    return row.schema_name;
+  }
+
+  /** The registry row with its cutover columns, checked for presence, derived name, READY and schema version (both paths). */
+  private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string): Promise<RoutingRow> {
+    const rows: RoutingRow[] = await manager.query(
+      // sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts); the only value is $1
+      `SELECT r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
+              ${CUTOVER_ROUTING_COLUMNS_SQL}
+         FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`,
+      [workspaceId],
+    );
+    if (rows.length !== 1) throw new WorkspaceRoutingError('registry-missing');
+    const row = rows[0]!;
+    if (row.schema_name !== expected) throw new WorkspaceRoutingError('name-mismatch');
+    if (row.status !== 'READY') throw new WorkspaceRoutingError('not-ready');
+    if (!SUPPORTED_WORKSPACE_SCHEMA_VERSIONS.has(Number(row.schema_version))) throw new WorkspaceRoutingError('unsupported-version');
+    return row;
+  }
 
   /** Derived name only. Kept for callers that need the pure mapping without a database round trip. */
   schemaFor(workspaceId: string): string {
@@ -116,26 +137,7 @@ export class SchemaResolverService {
       // Part C3 (review H-1b, fail closed): a workspace whose cutover copy has STARTED but not verified is refused like a
       // blocked one, even if its block marker were lost; once the cutover is active (the one-way DB sentinel), so is one with
       // NO verified state (hws-cutover-routing.ts). An unreadable state makes this query fail: refused.
-      const rows: Array<{
-        schema_name: string;
-        status: string;
-        schema_version: number;
-        module_version: number;
-        migration_error: string | null;
-        cutover_state: string | null;
-        cutover_active: boolean;
-      }> = await manager.query(
-        // sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts); the only value is $1
-        `SELECT r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
-                ${CUTOVER_ROUTING_COLUMNS_SQL}
-           FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`,
-        [workspaceId],
-      );
-      if (rows.length !== 1) throw new WorkspaceRoutingError('registry-missing');
-      const row = rows[0];
-      if (row.schema_name !== expected) throw new WorkspaceRoutingError('name-mismatch');
-      if (row.status !== 'READY') throw new WorkspaceRoutingError('not-ready');
-      if (!SUPPORTED_WORKSPACE_SCHEMA_VERSIONS.has(Number(row.schema_version))) throw new WorkspaceRoutingError('unsupported-version');
+      const row = await this.readRoutingRow(manager, workspaceId, expected);
       // Part D, owner decisions D2/D3: an upgrade step failed with a structure that does not match this code: the workspace is
       // blocked until the step succeeds (503 "being upgraded"; never cached). Raised only after the caller's organisation is
       // bound and the row is visible to it, so another tenant still gets 'registry-missing' (404).

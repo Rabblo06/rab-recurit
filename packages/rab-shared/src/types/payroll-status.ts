@@ -31,3 +31,26 @@ export const PayrollRunStatus = {
 
 export type PayrollRunStatusType =
   (typeof PayrollRunStatus)[keyof typeof PayrollRunStatus];
+
+/**
+ * Payroll adjustment (owner decision 3, 21 Nov 2026): a money change added after hours are approved, as its own approved
+ * line. Exactly three kinds; no free-form deduction exists (Employment Rights Act 1996 s.13). A negative CORRECTION of an
+ * overpayment is the only reduction.
+ */
+export const PayrollAdjustmentKind = {
+  CORRECTION: 'correction',
+  BONUS: 'bonus',
+  EXPENSE: 'expense',
+} as const;
+
+export type PayrollAdjustmentKindType =
+  (typeof PayrollAdjustmentKind)[keyof typeof PayrollAdjustmentKind];
+
+export const PayrollAdjustmentStatus = {
+  PENDING_APPROVAL: 'pending_approval',
+  APPROVED: 'approved',
+  REJECTED: 'rejected',
+} as const;
+
+export type PayrollAdjustmentStatusType =
+  (typeof PayrollAdjustmentStatus)[keyof typeof PayrollAdjustmentStatus];
