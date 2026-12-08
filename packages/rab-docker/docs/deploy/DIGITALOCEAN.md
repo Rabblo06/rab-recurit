@@ -266,8 +266,8 @@ container's uid 999 must read it), put `$DEF_HASH` in the `default` line and `$A
 
 Write `$APP_PW` straight into runtime.env, never onto the screen, into a file you later copy around, or into a command
 argument (`printf` is a shell builtin, so the password is not in the process list; `tee` gets only the file name). This
-creates runtime.env from the generic template now; §4.7 then adds the DigitalOcean lines to it and keeps this
-`REDIS_URL` line:
+creates runtime.env from the generic template now; §4.7 then replaces the generic lines with the DigitalOcean ones and
+keeps this `REDIS_URL` line:
 
 ```sh
 R=/opt/crewflow/release/packages/rab-docker
@@ -292,7 +292,7 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
 | `/etc/crewflow/compose.env` | `digitalocean/env/compose.env.example` | root:root 0600 |
 | `/etc/crewflow/do-pg-ca.crt` | the cluster's "Download CA certificate" | root:root 0644 |
 | `/etc/crewflow/secrets/database.env` | `digitalocean/env/database.env.example` | root:root 0600 |
-| `/etc/crewflow/secrets/runtime.env` | created in §4.6 from `env/runtime.env.example` (with `REDIS_URL` already written); then the lines of `digitalocean/env/runtime.env.digitalocean.example` except `REDIS_URL` | root:root 0600 |
+| `/etc/crewflow/secrets/runtime.env` | created in §4.6 from `env/runtime.env.example` (with `REDIS_URL` already written); then **replace** each generic line with its line from `digitalocean/env/runtime.env.digitalocean.example` (and add the DigitalOcean-only ones), except `REDIS_URL`. Never leave both: the lint refuses a key set more than once | root:root 0600 |
 | `/etc/crewflow/secrets/redis-users.acl` | §4.6 | root:root 0644 |
 
 - compose.env: the `doadmin` URL (VPC host, `/crewflow`, port 25060, `sslmode=verify-full`), `PG_DATABASE_APP_PASSWORD`
@@ -509,15 +509,18 @@ database (the drill stack of §5.2 uses its own copy).
 migration, a wrong digest or a wrong database is recovered **only by a restore**. So, in this order; a "no" at any step
 is a stop:
 
-1. **See and review what will migrate (read-only).** Put the new digest in compose.env (keep the previous file as
-   `compose.env.<date>`), lint the env files (§4.7) and run the gate (§8), then download only the new API image and run
-   its read-only check. The check replaces `api-prestart.sh`, so nothing migrates and nothing serves; the running stack is
-   not touched:
+1. **See and review what will migrate (read-only).** Put the new digest in compose.env (do not keep copies of compose.env:
+   it holds the admin URL and passwords, and the previous digest is recorded in step 3), lint the env files (§4.7) and run
+   the gate (§8), then download only the new API image and run its read-only check as a one-off container. It runs the
+   check command instead of starting the server: the image's entrypoint and its refusals still apply, nothing migrates,
+   nothing serves, and the running stack is not touched:
    ```sh
    $C pull rab-api
    $C run --rm --no-deps rab-api node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js
    ```
-   Exit 0: nothing pending. Exit 1: the log lists each pending migration. Anything else: stop. Review the list as
+   Exit 0: nothing pending. Exit 1 whose log names pending migrations: review them (below). Exit 1 with any other
+   `[migration-guard]` message (connection, TLS, role or compatibility), or any other exit or refusal: stop, do not
+   deploy. Review the list as
    **expand-only** (`OWNER-LOGIN-DEPLOYMENT.md` §3.2 step 4; an automated expand-only lint is not approved yet): every
    pending migration only adds (tables, nullable or defaulted columns, indexes, functions, policies). If one drops,
    renames, retypes or narrows anything the running image uses, going back is a restore only (§4.14); you decide
@@ -641,7 +644,7 @@ If you choose it, the order is (each step is the plan's, not new tooling):
   A restore always goes to a **new** cluster (Databases → the cluster → Backups → Restore / "Fork"; choose a time).
   RPO: seconds to minutes within the 7 days. The restored cluster is a copy: it carries the source's roles, including
   `crewflow_owner` with its password, and gets its own host name (download its CA too; it may be the same project CA). **To confirm:** whether its `doadmin` password
-  differs (read it from the new cluster's Connection Details).
+  differs (read it from the new cluster's Connection Details); the drill resets it before use either way (§5.2).
 - **Droplet daily backups** (30 %): the host, Redis's AOF, the Caddy and Docker configuration. Not a database backup.
 - **Secrets:** your password manager (offline copy of `/etc/crewflow/` values). Without `APP_SECRET`, stored encrypted
   secrets and every session are unrecoverable.
@@ -657,16 +660,20 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
 2. **Never point production at it, and never start a Worker against it** (a Worker would send real emails and
    notifications from the copy). Drill stack, separate project name, API only:
    - a drill directory `/etc/crewflow-drill/` (root 0700) with its own compose.env (a copy of production's with the
-     drill cluster's host in `PG_ADMIN_URL` / `PG_DATABASE_HOST`, a NEW `PG_DATABASE_APP_PASSWORD` plus
+     drill cluster's host in `PG_ADMIN_URL` / `PG_DATABASE_HOST` and, in `PG_ADMIN_URL`, the drill cluster's OWN `doadmin`
+     password: reset it in the drill cluster's Users page first and use that one, never production's; a NEW
+     `PG_DATABASE_APP_PASSWORD` plus
      `CREWFLOW_ROTATE_APP_PASSWORD=1` so the copy never reuses the source credential (`RESTORE-DRILL.md` §2 step 2),
      `CREWFLOW_API_HOST_PORT=3900`, `CREWFLOW_SECRETS_DIR=/etc/crewflow-drill/secrets`, `CREWFLOW_PG_CA_FILE` = the
      drill cluster's downloaded CA);
    - **no production secret in the drill's secret files** (`/etc/crewflow-drill/secrets`, root 0700). Never copy
      production's runtime.env or ACL. Build the drill runtime.env from the same names with drill values: a NEW
      `APP_SECRET` (`openssl rand -hex 48`); a NEW Redis password pair and ACL for the drill's own rab-redis (the §4.6
-     commands, pointed at the drill directory); the email settings aimed at an **unroutable** relay
-     (`EMAIL_SMTP_HOST=smtp.drill.invalid`, the reserved `.invalid` domain never resolves; dummy user and password; port
-     2525); and the bucket names set to a **drill key**, either a read-only R2 token on the production bucket or a key for
+     commands, pointed at the drill directory); `EMAIL_DRIVER=SMTP` (so `RESEND_API_KEY` is never copied) with the email
+     settings aimed at an **unroutable** relay (`EMAIL_SMTP_HOST=smtp.drill.invalid`, the reserved `.invalid` domain never
+     resolves; dummy user and password; port 2525); `APP_ENCRYPTION_KEYRING` / `APP_ENCRYPTION_ACTIVE_KID`,
+     `APP_JWT_SIGNING_KEYRING` / `APP_JWT_ACTIVE_KID` and `ANTHROPIC_API_KEY` with drill values or left unset (any other
+     secret name: the same rule); and the bucket names set to a **drill key**, either a read-only R2 token on the production bucket or a key for
      a separate drill bucket, never the production read-write key. **To confirm** in the first drill: rab-api reaches
      healthy with the drill `APP_SECRET` (the boot checks do not decrypt stored secrets); if it does not, stop and record
      it, do not fall back to the production value;
