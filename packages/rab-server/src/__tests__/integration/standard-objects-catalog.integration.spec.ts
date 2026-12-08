@@ -14,7 +14,7 @@ import { declaredFingerprint } from '../../engine/core-modules/upgrade/workspace
 import { PAYROLL_ATTENDANCE_SYSTEM_TABLES, StandardObjectSyncError } from '../../engine/metadata/standard-objects/standard-object-plan';
 import { syncStandardObjects } from '../../engine/metadata/standard-objects/standard-object-sync';
 import { metadataCatalogDifferences } from './helpers/standard-metadata-equivalence';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Metadata engine M1 / E2 (OWNER-METADATA-ENGINE.md §1 E2, §0.3; M1 exit "metadata for every workspace matches the 21
@@ -66,7 +66,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       log: (l) => lines.push(l),
       expectedFingerprint: (level, major) => (level > 20 ? declaredFingerprint(level, major) : EXPECTED_WORKSPACE_FINGERPRINTS[level]),
       ...o,
-      workspaceRegistry: o.workspaceRegistry ? { ...WORKSPACE_UPGRADE_COMMANDS, ...o.workspaceRegistry } : undefined,
+      workspaceRegistry: o.workspaceRegistry ? { ...workspaceRegistryBefore('0.8.0'), ...o.workspaceRegistry } : undefined,
     }).run(session);
   // The 0.6.0 adoption run with 0.6.0's own workspace commands: release 0.7.0's (C3 Q3's level 23 in the Q3 branch) were not
   // part of 0.6.0, so they are emptied here (a 0.6.0 run that knew them would refuse its workspaces as STRUCTURE_BEHIND).

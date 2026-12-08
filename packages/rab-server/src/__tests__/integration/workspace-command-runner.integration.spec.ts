@@ -19,7 +19,7 @@ import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-sta
 import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionLegacyV14, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionLegacyV14, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * OWNER-DB-ULTIMATE Part D: the workspace command runner on a real (disposable) database, through the one runtime login
@@ -58,7 +58,7 @@ const L06 = Math.max(LATEST_WORKSPACE_MODULE_VERSION, ...(WORKSPACE_UPGRADE_COMM
  * The test's commands STAND IN for release 0.7.0's workspace commands (a real 0.7.0 workspace command, e.g. C3 Q3's level 23,
  * is proven by its own spec): the real releases up to 0.6.0 stay, the keys the test gives replace the real ones.
  */
-const withReal = (extra: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>): Record<string, readonly WorkspaceUpgradeCommand[]> => ({ ...WORKSPACE_UPGRADE_COMMANDS, ...extra });
+const withReal = (extra: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>): Record<string, readonly WorkspaceUpgradeCommand[]> => ({ ...workspaceRegistryBefore('0.8.0'), ...extra });
 
 describeIfDb('Part D workspace command runner (integration)', () => {
   const { adminUrl, appUrl } = RUN ? integrationTestDatabase() : ({} as never);

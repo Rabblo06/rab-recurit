@@ -21,7 +21,7 @@ import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upg
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { upgradeBlockMarker } from '../../engine/core-modules/upgrade/workspace-upgrade-block';
 import { withCutoverInactive } from './helpers/hws-fixtures';
-import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Owner decisions 2026-11-18 (follow-up to #219) on a real, disposable database, through UpgradeRun's beforeApply / afterApply
@@ -71,7 +71,9 @@ const PREV_072 = [...PREV_071, '0.7.1'];
 /** The real patch-only migration of case 7 (newer than every migration of this code; removed from core.migrations afterwards). */
 const PATCH_MIGRATION = 'CrossUpgradePatchProbe1799999990001';
 /** 0.6.0's workspace registry (no 0-7 entries): a 0.6.0 runner's code structure level, not this code's (as patch-release-upgrade). */
-const W06: Record<string, readonly WorkspaceUpgradeCommand[]> = Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => key !== '0-7'));
+const W06 = workspaceRegistryBefore('0.7.0');
+/** The 0.7 line's workspace registry (no 0-8 entries): every 0.7.x run of this file uses it. */
+const W07 = workspaceRegistryBefore('0.8.0');
 const MIGRATIONS_GLOB = join(__dirname, '..', '..', 'database', 'typeorm', 'core', 'migrations', '*.{ts,js}');
 /** What ran, in order, across the cutover probe and the patch migration (case 7). */
 const events: string[] = [];
@@ -151,7 +153,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       force: false,
       log: (l) => lines.push(l),
       registry: REGISTRY(),
-      workspaceRegistry: extra.workspaceRegistry ?? WORKSPACE_UPGRADE_COMMANDS,
+      workspaceRegistry: extra.workspaceRegistry ?? W07,
       workspaceRunner: { workspaceIds: ids },
     });
   const start = async (r: UpgradeRun, fresh = false) => {
@@ -364,7 +366,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       },
     };
     const step = `0.7.0_ProbeCutoverFollowUp_${T0 + 1}`;
-    const workspaceRegistry = { ...WORKSPACE_UPGRADE_COMMANDS, '0-7': [followUp] };
+    const workspaceRegistry = { ...W07, '0-7': [followUp] };
     const target = w;
     w = v; // the probe cutover works on this workspace now
     try {
@@ -416,7 +418,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
         cacheFlush: async () => undefined,
         ...(force ? { upgradeForce: true as const } : {}),
         testUpgrade: { codeVersion: '0.7.1', previousVersions: PREV_071, upgradeFrom: UF, registry },
-        testWorkspace: { registry: WORKSPACE_UPGRADE_COMMANDS, workspaceIds: [w.id] },
+        testWorkspace: { registry: W07, workspaceIds: [w.id] },
         runner: (options) =>
           runLockedMigrations({ ...options, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: [MIGRATIONS_GLOB, PatchProbeMigration] } }),
       },
@@ -580,7 +582,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
         force: false,
         log: (l) => lines.push(l),
         registry: R9(),
-        workspaceRegistry: WORKSPACE_UPGRADE_COMMANDS,
+        workspaceRegistry: W07,
         workspaceRunner: { workspaceIds: [w.id] },
       });
       expect(await start(at070)).toMatchObject({ kind: 'continue', from: '0.6.0' });

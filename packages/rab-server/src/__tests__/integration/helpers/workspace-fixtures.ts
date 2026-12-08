@@ -2,6 +2,10 @@ import { Client } from 'pg';
 
 import { ProvisionOptions, provisionWorkspaceSchema, WORKSPACE_TEMPLATE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { modulesThrough } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
+import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade/upgrade-commands/registry';
+import type { WorkspaceUpgradeCommand } from '../../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
+import { registryKeyRelease } from '../../../engine/core-modules/upgrade/upgrade-registry-key';
+import { compareVersions } from '../../../engine/core-modules/upgrade/upgrade-version';
 
 /**
  * Wave 2 lane S2: shared fixtures for the workspace-schema migrator, namespace and constraint suites. Every helper takes
@@ -17,6 +21,14 @@ export interface SeededWorkspace {
 
 /** Part D: a workspace upgrade registry with no structural command: the provisioners build the frozen level-20 template. */
 export const FROZEN_TEMPLATE_REGISTRY: Readonly<Record<string, readonly never[]>> = Object.freeze({});
+
+/**
+ * The workspace registry an image released before `release` knows: this code's registry without that or any later minor
+ * release's commands (a 0.7.x image never knows 0.8.0's structural commands, so they never follow a 0.7 test registry).
+ */
+export function workspaceRegistryBefore(release: string): Record<string, readonly WorkspaceUpgradeCommand[]> {
+  return Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => compareVersions(registryKeyRelease(key), release) < 0));
+}
 
 /** Organisation + active owner user + a CREATING workspace whose subdomain (and org slug) is `label`. */
 export async function seedWorkspace(admin: Client, label: string, opts: { orgSlug?: string } = {}): Promise<SeededWorkspace> {

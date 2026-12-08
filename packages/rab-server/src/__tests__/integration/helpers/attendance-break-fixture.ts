@@ -45,8 +45,8 @@ export async function seedBreakFixture(admin: Client, w: SeededWorkspace, schema
     one(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, $4) RETURNING id`, [w.org, user, type, workspaceId]);
   await manager(users.manager, 'internal', w.id);
   const sibling = await one(
-    `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $3, 'active', 'CREATING') RETURNING id`,
-    [w.org, users.otherManager, `brk-sibling-${tag}`],
+    `INSERT INTO core.manager_workspace (organisation_id, owner_user_id, name, subdomain, status, schema_status) VALUES ($1, $2, $3, $4, 'active', 'CREATING') RETURNING id`,
+    [w.org, users.otherManager, `brk-sibling-${tag}`, `brk-sibling-${tag}`], // name is text, subdomain citext: one parameter cannot be both
   );
   await manager(users.otherManager, 'internal', sibling);
   const vmX = await manager(users.vmX, 'venue', w.id);
