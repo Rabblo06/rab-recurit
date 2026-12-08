@@ -74,6 +74,11 @@ const PATCH_MIGRATION = 'CrossUpgradePatchProbe1799999990001';
 const W06 = workspaceRegistryBefore('0.7.0');
 /** The 0.7 line's workspace registry (no 0-8 entries): every 0.7.x run of this file uses it. */
 const W07 = workspaceRegistryBefore('0.8.0');
+/** Test-only diagnostic helper (see explainOutcome): no connection URL or password-like value is ever printed. */
+const redactDiagnostic = (l: string): string =>
+  l
+    .replace(/([a-z][a-z0-9+.-]*):\/\/[^\s'"`]+/gi, '$1://<redacted>')
+    .replace(/(password|passwd|pwd|secret|token|api[_-]?key)(\s*[=:]\s*)[^\s,;'"`]+/gi, '$1$2<redacted>');
 const MIGRATIONS_GLOB = join(__dirname, '..', '..', 'database', 'typeorm', 'core', 'migrations', '*.{ts,js}');
 /** What ran, in order, across the cutover probe and the patch migration (case 7). */
 const events: string[] = [];
@@ -413,7 +418,18 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
    * testUpgrade seam sets the version, the published list and the registry with the cutover probe; the runner seam only adds
    * the patch migration to this code's chain.
    */
+  let startFrom = 0;
+  /**
+   * Test-only diagnostic (lead ruling on #353, item 4b): on an unexpected outcome, print the start's reason and the log lines of
+   * that start, with any connection URL and password-like value redacted. Prints nothing when the outcome is the expected one.
+   */
+  const explainOutcome = (result: { outcome: string; reason: string }, expected: string) => {
+    if (result.outcome === expected) return;
+    // eslint-disable-next-line no-console
+    console.log([`[diagnostic] outcome ${result.outcome} (expected ${expected}): ${redactDiagnostic(result.reason)}`, ...lines.slice(startFrom).map(redactDiagnostic)].join('\n'));
+  };
   const startPatch = async (force = false, registry: Record<string, readonly UpgradeCommand[]> = REGISTRY()) => {
+    startFrom = lines.length;
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: appUrl, CREWFLOW_MIGRATE_ON_START: 'true' };
     if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
     return runMigrateOnStart(
@@ -457,6 +473,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
         const count = await allRowCount();
         const runs = cutoverRuns;
         const result = await startPatch();
+        explainOutcome(result, 'behind');
         expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['behind', 65]);
         expect(lines.some((l) => /FAILED \(behind\): UpgradeVersionTooOldError: .*0\.7\.0_TypeOrmMigrations is not completed/.test(l))).toBe(true);
         expect(await patchApplied()).toBe(false);
@@ -471,6 +488,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch();
+      explainOutcome(result, 'migrationFailed');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['migrationFailed', 66]);
       expect(lines.slice(from).some((l) => /FAILED \(migrationFailed\): MinorReleaseResumeFailedError: /.test(l))).toBe(true);
       // Review A: the 66 names the .0 command and its attempt, never a migration that did not run.
@@ -487,6 +505,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     it('7b2. review B: under --force the failed retry goes on: the patch migration applies, the start serves degraded (70), rows forced, still blocked', async () => {
       events.length = 0;
       const result = await startPatch(true);
+      explainOutcome(result, 'degradedContinue');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['degradedContinue', 70]);
       expect(events).toEqual(['cutover(patch migration applied=false)', 'patch migration']);
       expect(await patchApplied()).toBe(true);
@@ -503,6 +522,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch();
+      explainOutcome(result, 'ok');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
       // Nothing pending: 7b2's --force start already applied the patch migration, so the retry runs on that schema.
       expect(events).toEqual(['cutover(patch migration applied=true)']);
@@ -610,6 +630,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       const from = lines.length;
       const count = await allRowCount();
       const result = await startPatch(false, R9());
+      explainOutcome(result, 'migrationFailed');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['migrationFailed', 66]);
       expect(lines.slice(from).some((l) => /FAILED \(migrationFailed\): MinorReleaseResumeFailedError: .*was deferred \(not recorded\)/.test(l))).toBe(true);
       expect(lines.slice(from).some((l) => l.includes(`ERROR: the upgrade command ${DEFER_STEP} was DEFERRED again (not recorded) before any migration of this start`))).toBe(true);
@@ -628,6 +649,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch(true, R9());
+      explainOutcome(result, 'ok');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
       expect(events).toEqual(['defer(patch migration applied=false)', 'patch migration']);
       expect(await patchApplied()).toBe(true);
@@ -649,6 +671,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       events.length = 0;
       const from = lines.length;
       const result = await startPatch(false, R9());
+      explainOutcome(result, 'ok');
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
       expect(events).toEqual(['defer(patch migration applied=true)']);
       expect(lines.slice(from).some((l) => l.includes(`WARNING: ${DEFER_STEP} runs on a schema that an earlier --force start moved past 0.7.0`))).toBe(true);

@@ -60,6 +60,11 @@ const R06 = { '0-6': REAL_06 };
 const CURSOR_060 = lastStepOfVersion('0.6.0', UPGRADE_COMMANDS, R06);
 const PROBE_LITERAL = 'db:provision_workspace@DrunnerProbeLevel1799999999991';
 const T0 = 1786900000000;
+/** Test-only diagnostic helper (see explainOutcome): no connection URL or password-like value is ever printed. */
+const redactDiagnostic = (l: string): string =>
+  l
+    .replace(/([a-z][a-z0-9+.-]*):\/\/[^\s'"`]+/gi, '$1://<redacted>')
+    .replace(/(password|passwd|pwd|secret|token|api[_-]?key)(\s*[=:]\s*)[^\s,;'"`]+/gi, '$1$2<redacted>');
 /** The code version (0.8.0): this spec's start is the real one (not pinned); its refusal steps carry the code version's name. */
 const CODE = readAppVersion(process.env);
 
@@ -95,12 +100,23 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: appUrl, CREWFLOW_MIGRATE_ON_START: 'true', HWS_RUNTIME_ENABLED: 'true' };
     if (cache.redis) env.REDIS_URL = 'redis://127.0.0.1:1';
     if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    startFrom = lines.length;
     return runMigrateOnStart(
       { migrationApprovalMode: 'none' },
       { env, log: (l) => lines.push(l), cacheFlush: cache.flush ?? (async () => undefined), testWorkspace: { registry, workspaceIds: ids } },
     );
   };
+  let startFrom = 0;
   const exitOf = (r: { outcome: keyof typeof STARTUP_EXIT_CODES }) => STARTUP_EXIT_CODES[r.outcome];
+  /**
+   * Test-only diagnostic (lead ruling on #353, item 4b): on an unexpected outcome, print the start's reason and the log lines of
+   * that start, with any connection URL and password-like value redacted. Prints nothing when the outcome is the expected one.
+   */
+  const explainOutcome = (result: { outcome: string; reason: string }, expected: string) => {
+    if (result.outcome === expected) return;
+    // eslint-disable-next-line no-console
+    console.log([`[diagnostic] outcome ${result.outcome} (expected ${expected}): ${redactDiagnostic(result.reason)}`, ...lines.slice(startFrom).map(redactDiagnostic)].join('\n'));
+  };
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -139,6 +155,7 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     try {
 
     const first = await start(r1, [w1.id, w2.id]);
+    explainOutcome(first, 'ok');
     expect({ outcome: first.outcome, exit: exitOf(first) }).toEqual({ outcome: 'ok', exit: 0 });
     expect(first.upgrade?.workspaces).toMatchObject({ total: 2, adopted: 0, upgraded: 2, failures: [] });
     for (const w of [w1, w2]) {
@@ -151,6 +168,7 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     }
 
     const second = await start(r1, [w1.id, w2.id]);
+    explainOutcome(second, 'ok');
     expect({ outcome: second.outcome, exit: exitOf(second) }).toEqual({ outcome: 'ok', exit: 0 });
     expect((await rows(w1)).length).toBe(2 + REAL.length);
 
@@ -173,6 +191,7 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
 
     const data: WorkspaceUpgradeCommand = { kind: 'workspace', name: 'StartData', timestamp: T0 + 1, run: async ({ query, schemaName }) => void (await query(`SELECT count(*) FROM ${schemaName}.venue`)) };
     const third = await start({ '0-6': REAL_06, '0-7': [...REAL_07, probe, data] }, [w1.id, w2.id, w3.id]);
+    explainOutcome(third, 'ok');
     expect({ outcome: third.outcome, exit: exitOf(third) }).toEqual({ outcome: 'ok', exit: 0 });
     for (const w of [w1, w2, w3]) expect((await rows(w)).slice(-1)[0]).toMatchObject({ name: `0.7.0_StartData_${T0 + 1}`, status: 'completed' });
     } finally {
@@ -185,6 +204,7 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     await complete060(ok);
     expect(await frozen(orphan)).toBe('READY');
     const r = await start({ '0-6': REAL_06, '0-7': REAL_07 }, [ok.id, orphan.id]);
+    explainOutcome(r, 'degradedContinue');
     expect({ outcome: r.outcome, exit: exitOf(r), serve: r.serve }).toEqual({ outcome: 'degradedContinue', exit: 70, serve: true });
     expect(r.upgrade?.commandFailure).toMatchObject({ name: `${CODE}_WorkspaceCursor`, workspaceId: orphan.id });
     expect(await rows(orphan)).toEqual([]);
@@ -229,6 +249,7 @@ describeIfDb('Part D through the locked start (runMigrateOnStart)', () => {
     expect(await frozen(w)).toBe('READY');
     await admin.query(`DROP POLICY job_role_tenant ON ${w.schema}.job_role`);
     const r = await start({ '0-6': REAL_CMDS }, [w.id], { redis: true, flush: async () => { throw new Error('redis unreachable'); } });
+    explainOutcome(r, 'postCheck');
     expect({ outcome: r.outcome, exit: exitOf(r), serve: r.serve }).toEqual({ outcome: 'postCheck', exit: 68, serve: false });
     expect((await registryOf(admin, w.id)).migration_error).toMatch(/^upgrade-blocked: /);
   });
