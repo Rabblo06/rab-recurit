@@ -13,6 +13,7 @@ import { EnvironmentService } from '../../engine/core-modules/environment/enviro
 import { EnvironmentVariables } from '../../engine/core-modules/environment/environment-variables';
 import { WORKER_SCHEDULER_STATUS_KEY } from '../../engine/worker-shared/heartbeat.constants';
 import { AdminPanelService } from '../../engine/core-modules/platform-admin/admin-panel.service';
+import { SecretEncryptionService } from '../../engine/core-modules/secret-encryption/secret-encryption.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { StaffService } from '../../modules/staff/services/staff.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -309,28 +310,38 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     await owner.query(`DELETE FROM core.platform_admin WHERE user_id = $1`, [target.userId]);
   });
 
-  it('ABUSE (SMTP-TLS-01, #373 re-review F1): a stepped-up admin cannot move the saved SMTP password to another host without re-entering it, and the test endpoint never uses it there', async () => {
+  it('ABUSE (SMTP-TLS-01, #373 reviews): the saved SMTP password cannot be moved to another host, and the test endpoint never decrypts it, even for a row whose host changed underneath it', async () => {
     const token = await staleToken(admin);
     expect((await stepUpWith(token, { currentPassword: admin.password })).status).toBe(200);
     const saved = { host: 'smtp.saved.example.com', port: 2525, encryption: 'starttls', username: 'relay-user', fromEmail: 'noreply@example.com' };
     expect((await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...saved, password: 'saved-relay-password' })).status).toBe(200);
     const row = () =>
       owner.query(`SELECT smtp_host, smtp_port, smtp_username, smtp_encryption, encode(smtp_password_encrypted, 'hex') AS pw FROM core.platform_config WHERE organisation_id = $1`, [org.id]);
-    const refused = async () =>
-      (await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'platform_config.smtp_stored_password_refused'`, [admin.userId]))[0].n as number;
+    const count = async (action: string) =>
+      (await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = $2`, [admin.userId, action]))[0].n as number;
     const before = await row();
     expect(before[0].pw).toBeTruthy();
-    const refusedBefore = await refused();
+    const refusedBefore = await count('platform_config.smtp_stored_password_refused');
+    const testedBefore = await count('platform_config.smtp_tested');
 
+    // 1. A new host without a password is refused; the row is unchanged and the refusal survives the 400.
     const moved = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...saved, host: 'smtp.attacker.example.com' });
     expect(moved.status).toBe(400);
     expect(await row()).toEqual(before);
-    // The refusal is audited in its own transaction, so the 400 did not roll it back.
-    expect(await refused()).toBe(refusedBefore + 1);
+    expect(await count('platform_config.smtp_stored_password_refused')).toBe(refusedBefore + 1);
 
-    const tested = await http().post('/rest/v1/admin/config/smtp/test').set(bearer(token)).send({ host: 'smtp.attacker.example.com', port: 2525, encryption: 'starttls', username: 'relay-user' });
-    expect(tested.status).toBe(400);
-    expect(await refused()).toBe(refusedBefore + 2);
+    // 2. A row already bound to another host (e.g. written before the binding existed): the test still never uses it.
+    await owner.query(`UPDATE core.platform_config SET smtp_host = 'smtp.other.example.com' WHERE organisation_id = $1`, [org.id]);
+    const decrypt = jest.spyOn(SecretEncryptionService.prototype, 'decrypt');
+    try {
+      const tested = await http().post('/rest/v1/admin/config/smtp/test').set(bearer(token)).send({ host: 'smtp.other.example.com', port: 2525, encryption: 'starttls', username: 'relay-user' });
+      expect(tested.status).toBe(400);
+      expect(decrypt).not.toHaveBeenCalled();
+    } finally {
+      decrypt.mockRestore();
+    }
+    expect(await count('platform_config.smtp_tested')).toBe(testedBefore);
+    expect(await count('platform_config.smtp_stored_password_refused')).toBe(refusedBefore + 2);
     expect(JSON.stringify(await owner.query(`SELECT metadata FROM core.audit_log WHERE actor_user_id = $1 AND action LIKE 'platform_config.smtp%'`, [admin.userId]))).not.toContain('saved-relay-password');
     await owner.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org.id]);
   });

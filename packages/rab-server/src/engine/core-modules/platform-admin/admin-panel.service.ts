@@ -150,8 +150,14 @@ export class AdminPanelService {
 
   async getConfig(ctx: AuthContext): Promise<ConfigResponse> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const config = await this.loadSmtpConfig(manager, ctx);
-      const hasPassword = Boolean(config?.smtpPasswordEncrypted);
+      // N5: whether a password is stored, computed in SQL; the ciphertext itself is never loaded here.
+      const { entities, raw } = await manager
+        .createQueryBuilder(PlatformConfig, 'pc')
+        .addSelect('pc.smtp_password_encrypted IS NOT NULL', 'has_pw')
+        .where('pc.organisation_id = :id', { id: ctx.organisationId })
+        .getRawAndEntities();
+      const config = entities[0] ?? null;
+      const hasPassword = (raw[0] as { has_pw?: boolean } | undefined)?.has_pw === true;
 
       return {
         authentication: { method: 'email_password' },
@@ -177,9 +183,12 @@ export class AdminPanelService {
     // Lane D (M10-2): who receives every outgoing email (incl. password-reset links) — a recent step-up is required.
     await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.update');
     const refusedChanges = await this.tenantContext.runInTenantContext(ctx, async (manager): Promise<string[] | null> => {
-      const existing = await this.loadSmtpConfig(manager, ctx);
-      // SMTP-TLS-01 (#373 re-review F1): keeping the stored password is allowed only for the target it was saved for.
-      // Otherwise a stepped-up session could move the host to its own relay and let the test endpoint send it there.
+      // F2 (re-review of ed15009f8): the row is read FOR UPDATE, so a concurrent secret rotation either finishes first
+      // (and this rewrite carries its new ciphertext) or waits for this transaction; it can never be undone by it.
+      const existing = await this.loadSmtpConfigForUpdate(manager, ctx);
+      // SMTP-TLS-01 (#373 re-review F1): keeping the stored password is allowed only for the target it was saved for, so
+      // stored data stays consistent for any future consumer (today none: real sends use EMAIL_SMTP_*, and the test
+      // endpoint never uses the stored password).
       if (!dto.password && existing?.smtpPasswordEncrypted) {
         const changes = storedSmtpTargetChanges(existing, dto);
         if (changes.length > 0) return changes;
@@ -208,7 +217,7 @@ export class AdminPanelService {
 
       // Never the password, not even hashed — see AuditService.record's own doc comment.
       await this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_UPDATED, {
-        metadata: { host: dto.host, port: dto.port, encryption: dto.encryption },
+        metadata: { host: dto.host, port: dto.port, encryption: dto.encryption, passwordChanged: Boolean(dto.password) },
       });
       return null;
     });
@@ -219,19 +228,24 @@ export class AdminPanelService {
     return this.getConfig(ctx);
   }
 
-  /** The tenant's platform_config row INCLUDING the hidden (`select: false`) encrypted password column. */
-  private loadSmtpConfig(manager: EntityManager, ctx: AuthContext): Promise<PlatformConfig | null> {
+  /**
+   * The tenant's platform_config row INCLUDING the hidden (`select: false`) encrypted password column, locked FOR UPDATE.
+   * Only updateSmtpConfig loads the ciphertext, and only to keep it unchanged for an unchanged target.
+   */
+  private loadSmtpConfigForUpdate(manager: EntityManager, ctx: AuthContext): Promise<PlatformConfig | null> {
     // The PROPERTY path: `pc.smtp_password_encrypted` (the column name) is selected unaliased and never hydrated.
     return manager
       .createQueryBuilder(PlatformConfig, 'pc')
       .addSelect('pc.smtpPasswordEncrypted')
       .where('pc.organisation_id = :id', { id: ctx.organisationId })
+      .setLock('pessimistic_write')
       .getOne();
   }
 
   /**
-   * SMTP-TLS-01 (#373 re-review N2): an attempt to use the stored password for another target is audited in its OWN
-   * transaction, so the refusal that follows cannot roll it back. Never the password.
+   * SMTP-TLS-01 (#373 re-review N2): a request that relied on the stored password (an update that changes the target
+   * without a password, or a test without a password) is audited in its OWN transaction, so the refusal that follows
+   * cannot roll it back. Never the password.
    */
   private async auditStoredPasswordRefused(ctx: AuthContext, route: 'update' | 'test', target: SmtpTarget, changes: string[]): Promise<void> {
     await this.tenantContext.runInTenantContext(ctx, (manager) =>
@@ -274,17 +288,15 @@ export class AdminPanelService {
    * `assertPublicHost` resolves `dto.host` and rejects loopback/private/link-local/metadata addresses before nodemailer
    * ever opens a socket — see its own doc comment for the residual DNS-rebinding risk this doesn't close.
    *
-   * SMTP-TLS-01 follow-up (security review of #373, F1): the STORED SMTP password is a secret this endpoint must never
-   * hand to an arbitrary host. So, in this order:
+   * SMTP-TLS-01 (#373 reviews, owner decision on the re-review of ed15009f8): this endpoint NEVER reads or decrypts the
+   * stored SMTP password, so it can only send what the admin typed in this request. In this order:
    *   1. a production runtime (`isProductionRuntime`) refuses `encryption: 'none'` together with credentials (400,
    *      before anything else);
-   *   2. a recent step-up is required (`platform.smtp_config.test`, as for updating the settings) before any read or
-   *      decrypt, so a hijacked session alone cannot run it;
-   *   3. the stored password is used ONLY when `password` is omitted AND host, port, username and encryption equal the
-   *      saved ones AND the encryption is not 'none' (`storedSmtpTargetChanges`); anything else needs the password typed
-   *      in: 400, audited in its own transaction, nothing decrypted, checked before any DNS lookup. updateSmtpConfig keeps
-   *      that binding true: it never keeps the stored password for a changed target;
-   *   4. the test is audited (host, port, encryption, whether the stored password was used; never a secret or address)
+   *   2. a recent step-up is required (`platform.smtp_config.test`, as for updating the settings), so a hijacked
+   *      session alone cannot run it;
+   *   3. `password` is required: without it, 400, audited (`platform_config.smtp_stored_password_refused`, route 'test')
+   *      in its own transaction, before any DNS lookup or socket;
+   *   4. the test is audited (host, port, encryption, whether a test email was asked for; never a secret or address)
    *      BEFORE any socket is opened: an audit that cannot be written means no test (fail closed);
    *   5. 'starttls' REQUIRES STARTTLS (never a clear-text fallback), 'tls' is implicit TLS.
    */
@@ -295,22 +307,10 @@ export class AdminPanelService {
     }
     await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.test');
 
-    let password = dto.password;
-    let usedStoredPassword = false;
-    if (!password && dto.username) {
-      const refusedChanges = await this.tenantContext.runInTenantContext(ctx, async (manager): Promise<string[] | null> => {
-        const stored = await this.loadSmtpConfig(manager, ctx);
-        if (!stored?.smtpPasswordEncrypted) return ['no_stored_password'];
-        const changes = storedSmtpTargetChanges(stored, dto);
-        if (changes.length > 0) return changes;
-        password = this.secretEncryption.decrypt(stored.smtpPasswordEncrypted);
-        usedStoredPassword = true;
-        return null;
-      });
-      if (refusedChanges) {
-        if (!refusedChanges.includes('no_stored_password')) await this.auditStoredPasswordRefused(ctx, 'test', dto, refusedChanges);
-        throw new BadRequestException('Enter the SMTP password: the saved password is only used for the saved host, port, username and encryption, never without encryption.');
-      }
+    const password = dto.password;
+    if (!password) {
+      await this.auditStoredPasswordRefused(ctx, 'test', dto, ['password_required']);
+      throw new BadRequestException('Enter the SMTP password: the test never uses the saved password.');
     }
 
     try {
@@ -322,7 +322,7 @@ export class AdminPanelService {
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Never the password or the recipient address, not even hashed — see AuditService.record's own doc comment.
       await this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_TESTED, {
-        metadata: { host: dto.host, port: dto.port, encryption: dto.encryption, usedStoredPassword, testEmail: Boolean(dto.sendTo) },
+        metadata: { host: dto.host, port: dto.port, encryption: dto.encryption, testEmail: Boolean(dto.sendTo) },
       });
     });
 
