@@ -11318,6 +11318,108 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   act on (offline capture then needs the app to have been opened online first in that run). No UI test drives the
   offline path (it needs a canned backend that toggles connectivity and the offline flag).
 
+## SMTP-TLS-01: STARTTLS required for outbound SMTP and the admin SMTP probes; plain-text SMTP refused in production; admin SMTP test gated by step-up and never using the stored password (branch fix/smtp-require-tls, 2026-12-07, review fixes 2026-12-08; no SQL)
+- **Finding (security finding format, architecture §5.8).** Severity: **Medium** (confidentiality of credentials and of
+  account-takeover links; higher on hosts that block port 465, e.g. DigitalOcean droplets block 25 / 465 / 587, so the relay is
+  reached on another port with STARTTLS). Actor: anyone on the network path between rab-worker (or rab-api) and the SMTP relay.
+  Action: strips `STARTTLS` from the relay's EHLO answer (or the relay simply does not offer it). Consequence before: nodemailer's
+  default STARTTLS is opportunistic, so the Worker carried on in clear text: `AUTH` with the relay password, then every message
+  body, including password-reset, activation and invitation links (account takeover). Separately, `EMAIL_SMTP_NO_TLS=true` was
+  accepted in production. A second actor, a platform admin (or a stolen platform-admin session), could call
+  `POST /rest/v1/admin/config/smtp/test` with any public host, the saved username, no password and `encryption: 'none'`: the
+  service decrypted the stored SMTP password and sent it, in clear text, to the host the caller named (credential exfiltration),
+  with no step-up and no audit row. A re-review found the same secret could be moved through the settings themselves:
+  `updateSmtpConfig` kept the stored password whenever the request omitted one, whatever host, port, username or encryption it
+  set, so a stepped-up session could PATCH the host to its own relay and then run the test against the now "saved" target.
+  Rows written that way may already exist, so a stored password can be bound to a host it was never entered for: binding
+  the test to the saved target cannot be made safe for existing data.
+- **Where (before the fix):** `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts:37-38` (`secure` only for
+  port 465, `requireTLS` never set); the same options in the admin probes `platform-admin/admin-health.service.ts:244-245` and
+  `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:231-275` (stored password used for
+  any host, `encryption: 'starttls'` not enforced, no step-up, no audit, no timeouts); `updateSmtpConfig`
+  (`admin-panel.service.ts:156-159`, `passwordEncrypted = dto.password ? encrypt(dto.password) : existing?.smtpPasswordEncrypted`
+  for any new target, read without a row lock); `environment/env.validation.ts:318`
+  (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
+- **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false); a development-only switch with no
+  production refusal (fail-open configuration); a stored secret released to a caller-chosen destination. The stored SMTP
+  password has no legitimate consumer except that test: real sends use the `EMAIL_SMTP_*` environment variables.
+- **Fix:** one pure helper, `email/smtp-tls-options.ts` `smtpTlsOptions(port, noTls)`: implicit TLS (`secure: true`) **only on
+  port 465**; any other port = `requireTLS: true` (the send fails if the server does not upgrade; nodemailer docs: "If the server
+  does not support STARTTLS, sending fails with an error"); `EMAIL_SMTP_NO_TLS=true` = plain text, for a local test sink only.
+  Used by the send driver and both admin probes (so the health cards report what a real send would do; the email health probe
+  now closes its transport after `verify()`). `productionConfigurationProblems` refuses `EMAIL_SMTP_NO_TLS=true` whatever
+  `EMAIL_DRIVER` says, so rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when
+  `NODE_ENV=production`. Development, test and the two local compose harnesses that use a plain SMTP sink
+  (`NODE_ENV=development`) are unchanged. Admin SMTP test (`AdminPanelService.testSmtp`, the service layer, so any caller is
+  bound): (1) in a production runtime (the repo's `isProductionRuntime(process.env)`, `throttler/rate-limit-bypass.ts`: `NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET` = production), `encryption: 'none'` with a username or password is refused (400) before
+  anything else;
+  (2) `assertRecentStepUp(ctx, 'platform.smtp_config.test')` (new action in `STEP_UP_ACTIONS`, covered by
+  `lane-d-step-up-adoption.integration.spec.ts`) runs before anything is read; (3) **the test never reads or decrypts the
+  stored password** (owner decision on the re-review of ed15009f8): `password` is required in every request, and without it
+  the service returns 400 before any DNS lookup or socket, after writing `platform_config.smtp_stored_password_refused`
+  (route `test`). So the password a test sends is only ever the one the admin typed in that same request; (4) a new audit
+  action `platform_config.smtp_tested` (catalogue: `security_configuration`, `warning`) is written after the public-host check
+  and before any socket opens, with host, port, encryption and whether a test email was requested, never the password; if
+  the audit write fails, no connection is made; (5) `requireTLS` when the admin chose `starttls`, and 10 s connection,
+  greeting and socket timeouts; the transport is always closed. Saved settings (`AdminPanelService.updateSmtpConfig`, after
+  its own step-up, `platform.smtp_config.update`), kept consistent for any future consumer: it refuses with 400 "Re-enter the
+  SMTP password when changing the host, port, username or encryption" when the request omits the password, a password is
+  stored, and host, port, username or encryption differs from the saved values or the encryption is `none`
+  (`storedSmtpTargetChanges`); neither update nor insert runs, and the refusal writes
+  `platform_config.smtp_stored_password_refused` (route `update`). Both refusal rows (catalogue: `security_configuration`,
+  `critical`; metadata: route, the differing fields or `password_required`, host, port, encryption; never a secret) are
+  written in a SEPARATE tenant transaction, so the 400 does not roll them back. The row is read `FOR UPDATE`
+  (`setLock('pessimistic_write')`), so a concurrent `secret:rotate` either finishes first and its new ciphertext is what is
+  kept, or waits; it can no longer be undone by this rewrite. `platform_config.smtp_updated` now records `passwordChanged`.
+  `getConfig` (and so `setMaintenanceMode`, which returns it) computes `hasPassword` in SQL
+  (`smtp_password_encrypted IS NOT NULL`) and never loads the ciphertext; only `updateSmtpConfig` loads it, by its property
+  path. (The column-name `addSelect` used before was never hydrated, so `hasPassword` was always false; that bug is what
+  kept the stored-password path from working until now.) `host` is limited to 253 characters in both DTOs.
+- **Worker retry behaviour (unchanged, stated so nobody assumes otherwise):** a relay that does not upgrade fails the send with
+  nodemailer code `ETLS`. `ETLS` is **not** in the Worker's `PERMANENT_CODES`
+  (`packages/rab-worker/src/queues/rab-email/email-send.processor.ts:52`: `EMPTY_BODY`, `ECONFIG`, `ENOAUTH`, `EMAXRECIPIENTS`,
+  `EREQUIRETLS`, `EFILEACCESS`, `EURLACCESS`), so `classifyEmailSendError` falls through to the reply code: a TLS handshake or
+  certificate failure (no reply code) or a `4xx` answer to `STARTTLS` (e.g. `454`) is **retried** with the queue's normal
+  backoff; a `5xx` answer other than `503` (e.g. `502` from a relay that does not implement `STARTTLS`, as in the regression
+  test) carries `responseCode` and ends the job FAILED without retry. Either way no attempt authenticates without TLS, so no
+  retry leaks the password, and a misconfigured relay shows up as `ETLS` failures, not as silent clear-text delivery.
+- **Regression tests:** `email/drivers/smtp.driver.require-tls.spec.ts`: a local fake SMTP server that advertises AUTH but not
+  STARTTLS; the factory-built driver's send is rejected with code `ETLS`, the server sees `EHLO` and `STARTTLS` (refused) and
+  never `AUTH`, `MAIL` or `DATA`; a control proves the old options did authenticate in clear text against the same server.
+  `email/email-driver.factory.spec.ts`: the options passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require
+  STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit, plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper.
+  `platform-admin/admin-panel.smtp-test.spec.ts` (fake SMTP server, no STARTTLS): testSmtp without a password, against the
+  saved target or another host, or with no username → 400, nothing read, decrypt never called, no `smtp_tested` row, one
+  refusal row in its own transaction, no socket; a typed password never reads the stored one; no recent step-up → refused,
+  nothing read, audited or connected; production `none` with a username or with a password → 400 before step-up;
+  `starttls` against the no-STARTTLS server → `ok: false`, the server never sees `AUTH`, the audit row has no secret; audit
+  write failure → no socket. updateSmtpConfig: each changed field (host, port, username, username removed, encryption,
+  `none`) without a password → 400, no update, no insert, refusal audited; a stored `none` row with an identical target and
+  no password → 400 `['encryption_none']`; the same changes with a new password succeed (`passwordChanged: true`); an
+  unchanged target keeps the stored password (`passwordChanged: false`); the read takes `pessimistic_write` before
+  `getOne`; chained abuse (PATCH a new host without a password → 400, then a test against that host → 400, decrypt never
+  called); step-up first. getConfig: `hasPassword` from `IS NOT NULL`, the ciphertext never selected.
+  `lane-d-step-up-adoption.integration.spec.ts` (real database): after a step-up, a PATCH to a new host without a password
+  → 400 with the row unchanged; then the owner moves `smtp_host` to another host directly in the database and a test against
+  it without a password → 400, `SecretEncryptionService.decrypt` never called, no `smtp_tested` row, two refusal rows, no
+  secret in any SMTP audit metadata.
+  `environment/env.validation.production.spec.ts` (the refusal, also with `EMAIL_DRIVER=RESEND`) and
+  `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or unset boots; development and test
+  still accept true).
+- **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets
+  `rejectUnauthorized: false`), but the relay itself sees every message (provider trust, unchanged). Outside production an admin
+  may still run the test with `encryption: 'none'` and a typed password against a public host (development convenience).
+  In production, an admin who passes step-up can still send a password they type themselves to any public host
+  (`assertPublicHost`): that is their own knowledge, not a stored secret, and every attempt is audited. The stored password
+  is never sent anywhere by this code; existing rows whose ciphertext was kept for a different host stay as they are (no
+  consumer reads them; re-saving with the password re-binds them). **Follow-up needed (N2):** the new audit actions
+  (`platform_config.smtp_tested`, `platform_config.smtp_stored_password_refused`) reach the security audit sink
+  (catalogue) but not the admin panel's Audit tab, whose allowlist is fixed by a SQL function; adding them needs a separate
+  migration (not in this PR). No web UI calls the test endpoint today (the console's email settings are read-only), so there is no step-up prompt
+  to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
+  job against a broken relay (accepted; see Worker retry behaviour).
+
 ## Venue Manager staffing requests — party name, per-person request roles, Venue Manager role creation (branch feat/request-party-roles, lane S2, 2026-12-06; DRAFT: new SQL, owner review first)
 
 Ports the owner's handoff of 2026-12-03 onto main's structure. Two new tenant tables, `core.shift_party` (a request's

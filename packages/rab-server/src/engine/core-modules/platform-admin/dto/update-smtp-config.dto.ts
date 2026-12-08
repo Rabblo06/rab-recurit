@@ -5,6 +5,8 @@ import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLen
 export class UpdateSmtpConfigDto {
   @IsString()
   @MinLength(1)
+  // SMTP-TLS-01 re-review N4: a DNS name is at most 253 characters.
+  @MaxLength(253)
   host!: string;
 
   @IsInt()
