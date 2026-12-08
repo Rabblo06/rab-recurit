@@ -321,16 +321,20 @@ void main() {
       await capture(tester, 'staff-check-in-required');
 
       await tester.tap(checkIn);
+      // The check-in time is a temporary success toast since the owner's
+      // December UI (no persistent badge): read it before it auto-dismisses.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      final at = f.checkedInAt!.toLocal();
+      final hm =
+          '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
+      expect(find.text('Checked in · $hm'), findsOneWidget);
       await tester.pumpAndSettle();
       expect(f.checkInBodies, hasLength(1));
       expect(f.checkInBodies.single, {'shiftId': 'shift-ci'});
       expect(locationCalls, 0, reason: 'no GPS where the geofence is off');
       expect(scans, 0, reason: 'Check In does not scan the QR');
 
-      final at = f.checkedInAt!.toLocal();
-      final hm =
-          '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
-      expect(find.text('Checked in · $hm'), findsOneWidget);
       expect(checkIn, findsNothing);
       expect(clockIn, findsOneWidget);
       expect(find.text('Clock in'), findsWidgets);
@@ -422,7 +426,8 @@ void main() {
     // Another device already checked in at 11:51 (server time).
     f.checkedInAt = _noon().subtract(const Duration(minutes: 9));
     await tester.tap(checkIn);
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
     final at = f.checkedInAt!.toLocal();
     expect(
       find.text(
@@ -430,6 +435,7 @@ void main() {
       ),
       findsOneWidget,
     );
+    await tester.pumpAndSettle();
     expect(clockIn, findsOneWidget);
   });
 
@@ -442,7 +448,9 @@ void main() {
     expect(f.checkInReads, greaterThanOrEqualTo(1));
     expect(checkIn, findsNothing);
     expect(clockIn, findsOneWidget);
-    expect(find.byKey(const ValueKey('checked-in-badge')), findsOneWidget);
+    // No persistent "Checked in" badge since the owner's December UI; the
+    // unlocked Clock in above is the observable result.
+    expect(find.byKey(const ValueKey('checked-in-badge')), findsNothing);
   });
 
   testWidgets('old booking (checkInRequired false) keeps the old Clock in flow', (
@@ -507,7 +515,8 @@ void main() {
     await provider.loadCheckIn('shift-ci');
     await tester.pumpAndSettle();
     expect(find.text('Clock In'), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-checked-in')), findsOneWidget);
+    // The persistent detail badge was removed with the owner's December UI.
+    expect(find.byKey(const ValueKey('detail-checked-in')), findsNothing);
   });
 
   group('Teams countdown labels', () {

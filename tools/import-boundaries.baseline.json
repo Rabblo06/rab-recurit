@@ -96,7 +96,7 @@
       "packages/rab-front/src/features/settings/workspace/InitialManagerPage.tsx": 1
     },
     "mobile-feature-to-feature": {
-      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 6,
+      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 4,
       "packages/rab-mobile/lib/features/auth_flow/matched_auth_layout.dart": 2,
       "packages/rab-mobile/lib/features/calendar/calendar_screen.dart": 3,
       "packages/rab-mobile/lib/features/history/history_screen.dart": 3,

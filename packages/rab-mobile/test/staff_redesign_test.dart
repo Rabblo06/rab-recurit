@@ -91,11 +91,12 @@ AttendanceSummary _attendance(
 
 void main() {
   group('shift colour identity', () {
-    test('palette is the three approved pastels in reference order', () {
+    test('palette is the four approved pastels in reference order', () {
       expect(ShiftVisualStyle.palette, [
         ShiftVisualStyle.mint,
         ShiftVisualStyle.peach,
         ShiftVisualStyle.lavender,
+        ShiftVisualStyle.yellow,
       ]);
       expect(ShiftVisualStyle.mint.card, const Color(0xFFECFCF5));
       expect(ShiftVisualStyle.peach.card, const Color(0xFFFFF2E9));
