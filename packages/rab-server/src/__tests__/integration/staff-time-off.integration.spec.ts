@@ -31,7 +31,7 @@ import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
- * core.staff_time_off (StaffTimeOffSchema1786722230000, DRAFT; owner decisions 42 and 48) end to end on real PostgreSQL
+ * core.staff_time_off (StaffTimeOffSchema1786723230000, DRAFT; owner decisions 42 and 48) end to end on real PostgreSQL
  * with FORCE RLS: staff request → manager approve → the offer hard block at send AND at confirmation, judged on
  * organisation-local days (overnight, an organisation zone ahead of UTC, a daylight-saving change), and the abuse cases of
  * rab-workforce-architecture.md §1.2:

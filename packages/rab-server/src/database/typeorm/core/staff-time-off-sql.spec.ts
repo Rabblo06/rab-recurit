@@ -11,18 +11,18 @@ import {
 import {
   EXPECTED_STAFF_TIME_OFF_STATE,
   STAFF_TIME_OFF_GUARD_FUNCTION_SQL,
-  STAFF_TIME_OFF_MAX_DAYS_1786722230000,
+  STAFF_TIME_OFF_MAX_DAYS_1786723230000,
   STAFF_TIME_OFF_OWNERSHIP_SQL,
   STAFF_TIME_OFF_PARITY_TRIGGERS,
   STAFF_TIME_OFF_SECURITY_SQL,
   STAFF_TIME_OFF_TABLE_SQL,
-  STAFF_TIME_OFF_TEXT_MAX_1786722230000,
+  STAFF_TIME_OFF_TEXT_MAX_1786723230000,
   STAFF_TIME_OFF_UPDATABLE_COLUMNS,
   staffTimeOffStateProblems,
 } from './staff-time-off-sql';
 
 /**
- * Static shape of StaffTimeOffSchema1786722230000 (DRAFT, owner SQL review; decisions 42, 48). The database behaviour (RLS,
+ * Static shape of StaffTimeOffSchema1786723230000 (DRAFT, owner SQL review; decisions 42, 48). The database behaviour (RLS,
  * grants, the exclusion constraint, the parity guard) is proven in staff-time-off.integration.spec.ts; this pins the text.
  */
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
@@ -83,8 +83,8 @@ describe('core.staff_time_off SQL', () => {
   });
 
   it('the CHECK limits are the @rab/shared limits (frozen literals in the migration SQL)', () => {
-    expect(STAFF_TIME_OFF_MAX_DAYS_1786722230000).toBe(STAFF_TIME_OFF_MAX_DAYS);
-    expect(STAFF_TIME_OFF_TEXT_MAX_1786722230000).toBe(STAFF_TIME_OFF_TEXT_MAX);
+    expect(STAFF_TIME_OFF_MAX_DAYS_1786723230000).toBe(STAFF_TIME_OFF_MAX_DAYS);
+    expect(STAFF_TIME_OFF_TEXT_MAX_1786723230000).toBe(STAFF_TIME_OFF_TEXT_MAX);
   });
 
   it('ENABLE + FORCE RLS and no PUBLIC access, in the same migration', () => {
@@ -278,7 +278,7 @@ describe('core.staff_time_off SQL', () => {
 
   it('the migration hands the table to crewflow only inside withCrewflowCoreCreate and self-checks before commit', () => {
     const source = readFileSync(
-      join(__dirname, 'migrations', '1786722230000-StaffTimeOffSchema.ts'),
+      join(__dirname, 'migrations', '1786723230000-StaffTimeOffSchema.ts'),
       'utf8',
     );
     expect(source).toContain('withCrewflowCoreCreate(queryRunner');

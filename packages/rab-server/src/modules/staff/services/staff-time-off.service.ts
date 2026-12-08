@@ -80,7 +80,7 @@ export interface StaffTimeOffPage {
 }
 
 /**
- * Date-specific staff time off (core.staff_time_off, StaffTimeOffSchema1786722230000; owner decisions 42, 48). Staff request
+ * Date-specific staff time off (core.staff_time_off, StaffTimeOffSchema1786723230000; owner decisions 42, 48). Staff request
  * time off and cancel their own request; a manager approves, declines, cancels approved time off or enters approved time off
  * directly. APPROVED time off is a hard block on new offers (staff-time-off-check.ts), never here.
  *

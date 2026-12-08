@@ -212,7 +212,7 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       // + the parity triggers later migrations add with the same reviewed function (core.payroll_adjustment, 1786723100000;
       // core.organisation_payroll_setting and core.payroll_record_holiday_pay, 1786723110000).
       // + the parity triggers later migrations add with the same reviewed function (core.staff_role_rate 1786722210000, core.shift_resolved_rate 1786722220000).
-      // + core.staff_time_off 1786722230000.
+      // + core.staff_time_off 1786723230000.
       expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length);
     });
 

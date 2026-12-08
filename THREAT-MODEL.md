@@ -11145,7 +11145,7 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
   registration are not built (server route missing).
 
-## Staff time off: requested by staff, approved by a manager, a hard block on new offers (branch feat/staff-time-off, 2026-11-24; owner decisions 42 and 48; DRAFT SQL StaffTimeOffSchema1786722230000)
+## Staff time off: requested by staff, approved by a manager, a hard block on new offers (branch feat/staff-time-off, 2026-11-24; owner decisions 42 and 48; DRAFT SQL StaffTimeOffSchema1786723230000)
 - **Surface:** a new core table `core.staff_time_off` (date ranges per staff member, organisation_id + workspace_id, FORCE
   RLS) and nine routes: staff `GET/POST /rest/v1/me/time-off`, `POST /rest/v1/me/time-off/:id/cancel` (staff app only,
   `offer.respond`); managers `GET /rest/v1/time-off?status=`, `GET/POST /rest/v1/staff/:staffProfileId/time-off`,

@@ -1,5 +1,5 @@
 /**
- * Date-specific staff time off (`core.staff_time_off`, StaffTimeOffSchema1786722230000; owner decisions 42 and 48).
+ * Date-specific staff time off (`core.staff_time_off`, StaffTimeOffSchema1786723230000; owner decisions 42 and 48).
  *
  * Owner decision 42: staff REQUEST time off and a manager APPROVES it; APPROVED time off is a hard block on new offers for
  * those dates, judged in the organisation's time zone. A request that is still `requested` does not block (flagged reading

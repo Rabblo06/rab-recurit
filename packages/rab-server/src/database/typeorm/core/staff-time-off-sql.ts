@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition / check module (database layer). Every interpolation is a code constant of this repository (table, column, constraint, trigger, policy and role names, numeric limits); no request or row data reaches these templates. Reviewed 2026-11-24 (Lane C staff time off, DRAFT for owner SQL review).
 /**
- * Lane C, owner decisions 42 and 48: date-specific staff time off. SQL of migration StaffTimeOffSchema1786722230000, kept as
+ * Lane C, owner decisions 42 and 48: date-specific staff time off. SQL of migration StaffTimeOffSchema1786723230000, kept as
  * data so the exact statements can be reviewed, scanned and unit-tested. DRAFT — owner SQL review first.
  *
  * Decision 48: a CORE table (not a per-workspace table) carrying organisation_id AND workspace_id, FORCE RLS, and the service
@@ -66,8 +66,8 @@ export const STAFF_TIME_OFF_UPDATABLE_COLUMNS: readonly string[] =
   ]);
 
 /** CHECK limits (also the DTOs' limits; pinned to @rab/shared by the spec). */
-export const STAFF_TIME_OFF_MAX_DAYS_1786722230000 = 366;
-export const STAFF_TIME_OFF_TEXT_MAX_1786722230000 = 500;
+export const STAFF_TIME_OFF_MAX_DAYS_1786723230000 = 366;
+export const STAFF_TIME_OFF_TEXT_MAX_1786723230000 = 500;
 
 const TENANT = `(organisation_id = core.current_org()) AND (workspace_id = core.current_workspace())`;
 const WORKSPACE_MANAGER = `(EXISTS (SELECT 1 FROM core.manager_profile mp
@@ -99,9 +99,9 @@ CREATE TABLE core.staff_time_off (
   CONSTRAINT staff_time_off_organisation_id_fkey FOREIGN KEY (organisation_id) REFERENCES core.organisation(id) ON DELETE CASCADE,
   CONSTRAINT staff_time_off_workspace_fkey FOREIGN KEY (workspace_id, organisation_id) REFERENCES core.manager_workspace(id, organisation_id) ON DELETE CASCADE,
   CONSTRAINT staff_time_off_status_check CHECK (status IN ('requested', 'approved', 'declined', 'cancelled')),
-  CONSTRAINT staff_time_off_dates_check CHECK (ends_on >= starts_on AND ends_on - starts_on < ${STAFF_TIME_OFF_MAX_DAYS_1786722230000}),
-  CONSTRAINT staff_time_off_note_check CHECK (note IS NULL OR char_length(note) <= ${STAFF_TIME_OFF_TEXT_MAX_1786722230000}),
-  CONSTRAINT staff_time_off_decline_reason_check CHECK (decline_reason IS NULL OR char_length(decline_reason) BETWEEN 1 AND ${STAFF_TIME_OFF_TEXT_MAX_1786722230000}),
+  CONSTRAINT staff_time_off_dates_check CHECK (ends_on >= starts_on AND ends_on - starts_on < ${STAFF_TIME_OFF_MAX_DAYS_1786723230000}),
+  CONSTRAINT staff_time_off_note_check CHECK (note IS NULL OR char_length(note) <= ${STAFF_TIME_OFF_TEXT_MAX_1786723230000}),
+  CONSTRAINT staff_time_off_decline_reason_check CHECK (decline_reason IS NULL OR char_length(decline_reason) BETWEEN 1 AND ${STAFF_TIME_OFF_TEXT_MAX_1786723230000}),
   CONSTRAINT staff_time_off_decision_check CHECK (CASE status
     WHEN 'requested' THEN decided_by IS NULL AND decided_at IS NULL AND decline_reason IS NULL AND cancelled_by IS NULL AND cancelled_at IS NULL
     WHEN 'approved' THEN decided_by IS NOT NULL AND decided_at IS NOT NULL AND decline_reason IS NULL AND cancelled_by IS NULL AND cancelled_at IS NULL

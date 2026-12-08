@@ -27,8 +27,8 @@ import {
  * policies, triggers and the guard function's owner / SECURITY INVOKER / search_path / no PUBLIC EXECUTE, then secureOwnerInvariantViolations() empty. down() refuses while any time-off row exists
  * (retention).
  */
-export class StaffTimeOffSchema1786722230000 implements MigrationInterface {
-  name = 'StaffTimeOffSchema1786722230000';
+export class StaffTimeOffSchema1786723230000 implements MigrationInterface {
+  name = 'StaffTimeOffSchema1786723230000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     this.assertInTransaction(queryRunner, 'up');

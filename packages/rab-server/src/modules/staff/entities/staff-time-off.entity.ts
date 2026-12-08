@@ -8,7 +8,7 @@ import {
 } from 'typeorm';
 
 /**
- * Date-specific staff time off (owner decisions 42, 48; StaffTimeOffSchema1786722230000). A `core` table, not a workspace
+ * Date-specific staff time off (owner decisions 42, 48; StaffTimeOffSchema1786723230000). A `core` table, not a workspace
  * table (decision 48; see core/staff-time-off-sql.ts): it declares `schema: 'core'` (hws-startup-guard check 4) and carries
  * organisation_id + workspace_id, both bound by RLS. `staffProfileId` names a workspace row by id only (no foreign key);
  * `staffUserId` is that profile's user id, set by StaffTimeOffService from the profile, never from a client.
