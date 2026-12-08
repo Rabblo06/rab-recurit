@@ -247,7 +247,8 @@ describeIfDb('reports: background CSV exports (integration)', () => {
       // Without payroll.view a NEW export of the same report has no pay column.
       const fresh = await service.request(ctxOf(manager), { reportKey: ReportKey.HOURS_AND_PAY_BY_VENUE, ...PERIOD });
       expect(fresh.includePay).toBe(false);
-      await expect(service.request(ctxOf(manager), { reportKey: ReportKey.PAYROLL_RUN_SUMMARY, payrollRunId: randomUUID() })).rejects.toBeInstanceOf(NotFoundException);
+      // The run summary's object flag is payroll.view: 403 at request, before any run lookup (as for the owner above).
+      await expect(service.request(ctxOf(manager), { reportKey: ReportKey.PAYROLL_RUN_SUMMARY, payrollRunId: randomUUID() })).rejects.toBeInstanceOf(ForbiddenException);
     });
     await withRevoked(manager, PermissionFlag.REPORT_EXPORT, async () => {
       expect((await http().post(`/rest/v1/reports/exports/${id}/link`).set(auth(token))).status).toBe(403);
@@ -322,9 +323,25 @@ describeIfDb('reports: background CSV exports (integration)', () => {
 
     // The file table: the runtime login can neither read nor write it directly, even its own row.
     await markReady(manager, id, 'secret,content');
-    expect(pgCode(await asUser(manager, (m) => m.query(`SELECT csv_content FROM core.report_export_file WHERE export_id = $1`, [id])).catch((e) => e))).toBe('42501');
-    expect(pgCode(await asWorker(manager, (m) => m.query(`SELECT csv_content FROM core.report_export_file WHERE export_id = $1`, [id])).catch((e) => e))).toBe('42501');
-    expect(pgCode(await asUser(manager, (m) => m.query(`UPDATE core.report_export_file SET download_count = 0 WHERE export_id = $1`, [id])).catch((e) => e))).toBe('42501');
+    // The row really exists (read as the fixture superuser), so "0 rows" below can only mean the database refused it.
+    expect(await adminDataSource.query(`SELECT count(*)::int AS n FROM core.report_export_file WHERE export_id = $1`, [id])).toEqual([{ n: 1 }]);
+    // crewflow_app holds no grant on the file table: 42501. The owner login (CI) inherits rab_secure_owner's table grants
+    // through crewflow, so the privilege check passes, but the FORCE RLS RESTRICTIVE report_export_file_runtime_deny returns
+    // and changes exactly zero rows. No other outcome is accepted in either mode.
+    const [{ u: runtimeRole }] = await asUser(manager, (m) => m.query(`SELECT current_user AS u`));
+    const refusedOrNoRows = (result: unknown, rows: (r: unknown) => number) => {
+      if (runtimeRole === 'crewflow_app') {
+        expect(pgCode(result)).toBe('42501');
+      } else {
+        expect(pgCode(result)).toBeUndefined();
+        expect(rows(result)).toBe(0);
+      }
+    };
+    const selected = (r: unknown) => (r as unknown[]).length;
+    const affected = (r: unknown) => (r as [unknown, number])[1];
+    refusedOrNoRows(await asUser(manager, (m) => m.query(`SELECT csv_content FROM core.report_export_file WHERE export_id = $1`, [id])).catch((e) => e), selected);
+    refusedOrNoRows(await asWorker(manager, (m) => m.query(`SELECT csv_content FROM core.report_export_file WHERE export_id = $1`, [id])).catch((e) => e), selected);
+    refusedOrNoRows(await asUser(manager, (m) => m.query(`UPDATE core.report_export_file SET download_count = 0 WHERE export_id = $1`, [id])).catch((e) => e), affected);
     expect(pgCode(await asUser(manager, (m) => m.query(`DELETE FROM core.report_export_file WHERE export_id = $1`, [id])).catch((e) => e))).toBe('42501');
     // The definers keep their callers apart: a person cannot store or purge a file, the Worker cannot issue or take a link.
     expect(pgCode(await asUser(manager, (m) => m.query(`SELECT core.report_export_file_put($1::uuid, $2::uuid, 'x')`, [randomUUID(), manager.userId])).catch((e) => e))).toBe('42501');
