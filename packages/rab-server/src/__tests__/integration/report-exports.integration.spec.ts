@@ -356,8 +356,9 @@ describeIfDb('reports: background CSV exports (integration)', () => {
     expect(pgCode(await asWorker(manager, (m) => m.query(`UPDATE core.report_export SET status = 'expired', file_deleted_at = now() WHERE id = $1`, [id])).catch((e) => e))).toBe('23514');
     expect(pgCode(await asWorker(manager, (m) => m.query(`UPDATE core.report_export SET status = 'pending', csv_bytes = NULL, row_count = NULL, ready_at = NULL, file_expires_at = NULL WHERE id = $1`, [id])).catch((e) => e))).toBe('23514');
 
-    // No DELETE for the runtime login on the export row (grant parity / no grant); the row stays.
-    expect(pgCode(await asUser(manager, (m) => m.query(`DELETE FROM core.report_export WHERE id = $1`, [id])).catch((e) => e))).toBe('42501');
+    // No DELETE on the export row. crewflow_app: no grant (42501). Owner login: inherits crewflow's DELETE, but FORCE RLS has
+    // no DELETE policy, so 0 rows (and the grant-parity row trigger never fires); the row stays.
+    refusedOrNoRows(await asUser(manager, (m) => m.query(`DELETE FROM core.report_export WHERE id = $1`, [id])).catch((e) => e), affected);
     expect(await adminDataSource.query(`SELECT 1 FROM core.report_export WHERE id = $1`, [id])).toHaveLength(1);
 
     // The file must belong to an existing export of this workspace with the same requester (composite FK), once (PK).
