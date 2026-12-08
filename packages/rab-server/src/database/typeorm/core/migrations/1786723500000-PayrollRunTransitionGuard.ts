@@ -24,7 +24,8 @@ import {
  * core.payroll_run (the copy every request uses while HWS is off) gets its state machine in the database: a BEFORE UPDATE row
  * trigger calling the new core.payroll_run_transition_guard(), which allows a status change only along
  * PAYROLL_RUN_TRANSITIONS (@rab/shared: prepared → finalised; finalised terminal) and keeps a finalised run's stamp
- * (finalised_at, finalised_by) unchanged, for every writer (23514 otherwise). The service mirrors it with
+ * (finalised_at, finalised_by) unchanged, for every writer (23514 otherwise); on prepared → finalised it also refuses the
+ * run's creator as finaliser, or a NULL preparer / finaliser (42501; owner decision 5, lead decision 104 a). The service mirrors it with
  * assertTransition(PAYROLL_RUN_TRANSITIONS) (409). Statements and reasoning: upgrade-commands/0-7/payroll-run-transition-guard.ts.
  * The workspace-schema copies (HWS on) follow with a 0.7.0 workspace structure level (the function already serves them).
  *

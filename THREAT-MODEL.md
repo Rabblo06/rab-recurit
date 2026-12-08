@@ -11204,7 +11204,9 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   Outside that move `approved_by` never changes (so a two-step "set approved_by, then flip status" is refused at step one).
   The service mirrors the same rule (live columns + history, null reviewer refused). The payroll_run finaliser rule (core
   and workspace copies, plus a real per-line `prepared_by`) moves to a follow-up blocked on the 0.7.0 chain; until then the
-  run rule is service-only (creator via `prepared_by`, top-ups via the audit row).
+  run rule is service-only (creator via `prepared_by`, top-ups via the audit row). Update (lead decision 104 a): the
+  creator rule is now also in the database, on core and every workspace copy (core.payroll_run_transition_guard(), entry
+  "payroll_run state machine in the database" below); top-ups and a per-line `prepared_by` stay service-only.
 - **Tests:** payroll-approval (11) / (11b): no proof, a sign-in or ordinary grant, a sign-in grant planted under the action
   key, a proof for another action, an un-enrolled approver: all 403; the real step-up with code then exactly one approval,
   a second approval on the same proof 403; a reviewer who did not finalise: service 403 and DB 42501.
@@ -11534,12 +11536,20 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   trigger on core.payroll_run (INVOKER, owner crewflow, no PUBLIC / crewflow_app EXECUTE): any other status change, and any
   change of a finalised run's finalised_at / finalised_by, is refused with 23514 for every writer, the superuser included
   (an owner-run repair must DISABLE the trigger explicitly). INSERT stays with RLS (payroll_run_insert requires `prepared`).
+- **Maker-checker in the database (lead decision 104 a, release gate; owner decision 5, no override):** on prepared →
+  finalised the same function refuses with 42501, for every writer, when `NEW.finalised_by = OLD.prepared_by`, or when
+  either is NULL (fail closed). Checked before adding it: PayrollRunService.finalise already refuses the preparer (403,
+  `preparedByCaller`), and it is the only code that finalises a run (no worker, auto-finalise or single-manager path), so no
+  legitimate path finalises its own run. The database checks the creator column only; the service also counts anyone
+  whose prepare added lines (audit rows), so top-up preparers stay service-only. Single-manager organisations cannot
+  finalise any run they created (unchanged from the service rule).
 - **Not yet covered (here):** the workspace-schema copies (HWS on). The function names no schema and is ready for them;
   the trigger on each workspace copy is structure level 27 (next entry). HWS is not active anywhere.
 - **Assumption flagged (payroll):** "a finalised run's stamp never changes" is read from the run's documented meaning
   (finalised = locked, terminal) rather than an explicit owner decision; updated_at may still be touched.
 - **Tests:** `payroll-run-transition-guard.integration.spec.ts` (runtime login as the payroll manager: prepared → finalised
-  works; finalised → prepared refused; restamp refused; the superuser is refused too; updated_at touch allowed; no tenant
+  works for a run another user prepared; the preparer finalising, and a NULL finaliser, refused 42501, the superuser too;
+  finalised → prepared refused; restamp refused; the superuser is refused too; updated_at touch allowed; no tenant
   context updates nothing; down/up idempotent), `payroll-run-transition-guard-sql.spec.ts` (statics, end-state check,
   goldens), `payroll-transitions.spec.ts` (exhaustive table, finalised terminal).
 

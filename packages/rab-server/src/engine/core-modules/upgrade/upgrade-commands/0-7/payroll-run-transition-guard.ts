@@ -22,6 +22,11 @@ import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
  * an owner-run repair must DISABLE the trigger explicitly):
  *   - a status change is allowed only along PAYROLL_RUN_TRANSITIONS: prepared → finalised. Anything else (finalised →
  *     prepared, an unknown state) is refused with 23514;
+ *   - maker-checker (owner decision 5, no override; lead decision 104 a, release gate): on that move the finaliser must not
+ *     be the run's creator, `NEW.finalised_by <> OLD.prepared_by`, and neither may be NULL (fail closed), else 42501. The
+ *     service refuses the same case first (PayrollRunService.finalise, 403) and also counts anyone whose prepare added
+ *     lines (audit rows); the database checks the creator column only. PayrollRunService.finalise is the only writer that
+ *     finalises a run (no worker or auto-finalise path), so no legitimate path finalises its own run;
  *   - a finalised run is terminal: its finalisation stamp (finalised_at, finalised_by) can no longer change (23514).
  * INSERT is not guarded here: payroll_run_insert's WITH CHECK already requires status = 'prepared' for the runtime, and the
  * HWS cutover copy must insert historical finalised runs into workspace copies.
@@ -39,6 +44,11 @@ BEGIN
   IF NEW.status IS DISTINCT FROM OLD.status THEN
     IF NOT (OLD.status = 'prepared' AND NEW.status = 'finalised') THEN
       RAISE EXCEPTION 'payroll_run status % -> % is not allowed', OLD.status, NEW.status USING ERRCODE = '23514';
+    END IF;
+    -- Owner decision 5 (maker-checker, no override): whoever prepared the run never finalises it. A missing preparer or
+    -- finaliser is refused too (fail closed).
+    IF OLD.prepared_by IS NULL OR NEW.finalised_by IS NULL OR NEW.finalised_by = OLD.prepared_by THEN
+      RAISE EXCEPTION 'permission denied: whoever prepared a payroll_run cannot finalise it' USING ERRCODE = '42501';
     END IF;
   ELSIF OLD.status = 'finalised'
         AND (NEW.finalised_at IS DISTINCT FROM OLD.finalised_at OR NEW.finalised_by IS DISTINCT FROM OLD.finalised_by) THEN

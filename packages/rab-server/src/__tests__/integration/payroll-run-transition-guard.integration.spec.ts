@@ -94,14 +94,14 @@ describeIfDb('payroll_run transitions are enforced by the database (integration,
       await app.query('ROLLBACK');
     }
   };
-  /** A fresh run in the given state, committed by the superuser (cleaned up in afterAll). */
-  const runIn = async (status: 'prepared' | 'finalised'): Promise<string> => {
+  /** A fresh run in the given state, prepared by `preparedBy` (default: the payroll manager), committed by the superuser (cleaned up in afterAll). */
+  const runIn = async (status: 'prepared' | 'finalised', preparedBy: string = w.owner): Promise<string> => {
     // One run per (workspace, period): clear the previous fixture first.
     await admin.query(`DELETE FROM ${S}.payroll_run WHERE organisation_id = $1`, [w.org]);
     const { rows } = await admin.query(
       `INSERT INTO ${S}.payroll_run (organisation_id, workspace_id, period_id, prepared_by, status, finalised_at, finalised_by)
        VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 = 'finalised' THEN now() END, CASE WHEN $5 = 'finalised' THEN $4::uuid END) RETURNING id`,
-      [w.org, w.id, period, w.owner, status],
+      [w.org, w.id, period, preparedBy, status],
     );
     return rows[0].id as string;
   };
@@ -135,13 +135,35 @@ describeIfDb('payroll_run transitions are enforced by the database (integration,
     expect(refused).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
   });
 
-  it('the listed transition works for the payroll manager: prepared → finalised', async () => {
-    const id = await runIn('prepared');
+  it('the listed transition works for the payroll manager: prepared → finalised (a run another user prepared)', async () => {
+    const id = await runIn('prepared', other);
     const result = await asManager(async () => {
       const r = await app.query(`UPDATE ${S}.payroll_run SET status = 'finalised', finalised_at = now(), finalised_by = $2, updated_at = now() WHERE id = $1`, [id, w.owner]);
       return r.rowCount;
     });
     expect(result).toBe(1);
+  });
+
+  it('abuse (maker-checker, owner decision 5): whoever prepared the run cannot finalise it (42501); a missing finaliser is refused too', async () => {
+    const id = await runIn('prepared'); // prepared by the payroll manager
+    const refused = await asManager(() =>
+      app
+        .query(`UPDATE ${S}.payroll_run SET status = 'finalised', finalised_at = now(), finalised_by = $2, updated_at = now() WHERE id = $1`, [id, w.owner])
+        .then(
+          () => ({ code: 'ok', message: '' }),
+          (e: { code?: string; message?: string }) => ({ code: e.code ?? 'error', message: e.message ?? '' }),
+        ),
+    );
+    expect(refused).toEqual({ code: '42501', message: expect.stringContaining('whoever prepared a payroll_run cannot finalise it') });
+    expect(await asManager(() => code(app.query(`UPDATE ${S}.payroll_run SET status = 'finalised', finalised_at = now(), finalised_by = NULL WHERE id = $1`, [id])))).toBe('42501');
+    // Every writer: the superuser is refused the same way (rolled back).
+    await admin.query('BEGIN');
+    try {
+      expect(await code(admin.query(`UPDATE ${S}.payroll_run SET status = 'finalised', finalised_at = now(), finalised_by = $2 WHERE id = $1`, [id, w.owner]))).toBe('42501');
+    } finally {
+      await admin.query('ROLLBACK');
+    }
+    expect(await stored(id)).toEqual({ status: 'prepared', finalised_by: null });
   });
 
   it('abuse: the payroll manager cannot reopen a finalised run (finalised → prepared is refused with 23514)', async () => {
