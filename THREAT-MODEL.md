@@ -11269,12 +11269,14 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   before any read: jobs and other services never pass the guard), then requires a bound workspace and an ACTIVE membership
   row; the SECURITY DEFINER function re-checks the active membership from `core.current_uid/current_org/current_workspace`
   (never a parameter) and the service projects only userId, firstName, lastName, email. A Venue Manager and a custom
-  workspace member (with or without staff.view) hold no role.view: 403 at the route and the service. **Open (owner
-  decision):** role.view is not re-checked inside the definer. Doing so means a rab_secure_owner definer reading
-  `core.role_permission` and `core.permission`, two crewflow-owned tables that are not in the frozen R4 list
-  (`secure-owner-invariants.ts`, "may only shrink by an owner-reviewed change"); the migration self-check refuses it
-  (`r4-table-added`). A direct call as the runtime role by an active member without role.view therefore still returns the
-  four fields of their own workspace's members (the data the route already withholds from them).
+  workspace member (with or without staff.view) hold no role.view: 403 at the route and the service. **Owner decision 103
+  (option b, for now):** role.view is checked at the route (PermissionGuard) and in the service (MembersService.directory)
+  only, not inside the definer, and the frozen R4 list is unchanged. A check in the definer would mean a rab_secure_owner
+  definer reading `core.role_permission` and `core.permission`, two crewflow-owned tables that are not in R4
+  (`secure-owner-invariants.ts`, "may only shrink by an owner-reviewed change"); the migration self-check refuses that
+  (`r4-table-added`). **Residual:** an active member of the bound workspace without role.view who calls
+  `core.workspace_member_directory` directly as the runtime role gets the four fields (userId, firstName, lastName, email) of
+  their own workspace's active and suspended members — the data the route and the service refuse them with 403.
   `GET /rest/v1/admin/users/directory`: `JwtAuthGuard` + `PlatformAdminGuard`, `assertActivePlatformAdmin` in the service,
   `core.is_active_platform_admin(core.current_uid())` in the function; EVERY search shorter than 3 characters after
   trimming, an empty or missing one included, is a 400 `SEARCH_TOO_SHORT` in the service and 22023 in the function, so
