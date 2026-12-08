@@ -11205,7 +11205,102 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   to the same device can bring back an old queue; the server refuses it after 72 h. The Secure Enclave signer and its
   registration are not built (server route missing).
 
-
+## Staff time off: requested by staff, approved by a manager, a hard block on new offers (branch feat/staff-time-off, 2026-11-24; owner decisions 42 and 48; DRAFT SQL StaffTimeOffSchema1786723230000)
+- **Surface:** a new core table `core.staff_time_off` (date ranges per staff member, organisation_id + workspace_id, FORCE
+  RLS) and nine routes: staff `GET/POST /rest/v1/me/time-off`, `POST /rest/v1/me/time-off/:id/cancel` (staff app only,
+  `offer.respond`); managers `GET /rest/v1/time-off?status=`, `GET/POST /rest/v1/staff/:staffProfileId/time-off`,
+  `POST /rest/v1/time-off/:id/approve|decline|cancel` (`staff.view` to read, `staff.edit` to decide or enter). It touches
+  another person's data (a staff member's absences) and which offers, and therefore which paid work, a person can get.
+- **Threats:** a staff member reading or cancelling a colleague's time off, or approving their own; a manager of another
+  workspace / organisation reading or deciding it; a Venue Manager seeing absences; a client naming `organisationId`,
+  `status`, `staffUserId` or `decidedBy`; a direct insert naming someone else; deleting the history; an offer slipping
+  through on a blocked day (time zone, overnight shift, daylight saving, time off approved after the offer was sent, or a
+  caller whose RLS view of the table is empty).
+- **Controls:** five layers. (1) PermissionGuard on every handler; (2) the same flag re-checked first in
+  `StaffTimeOffService` (403 before any read); (3) scope: a manager reaches only staff they created
+  (`StaffService.findOwnedProfileTx`) in the bound organisation and workspace, a staff member only rows with their own
+  profile AND user id — 404 otherwise; (4) RLS tenant predicate on every policy; (5) per-actor policies: managers =
+  non-venue, non-archived `core.manager_profile` of the bound workspace, never on their own row (no self-approval), INSERT
+  only approved rows they requested and decided, UPDATE only requested/approved rows into a decision or a cancellation;
+  staff = `staff_user_id = core.current_uid()`, INSERT only `requested` rows for themselves, UPDATE only their own
+  still-requested row to `cancelled`. Column UPDATE grants (decision / cancellation columns only), no DELETE grant (time off
+  is declined or cancelled, never deleted), grant-parity triggers hold the owner login to the same (UPDATE allow-list,
+  DELETE, TRUNCATE). Mutations are named actions checked by `assertTransition(STAFF_TIME_OFF_TRANSITIONS)` and written as a
+  compare-and-set on the previous status. Audit rows (`staff_time_off.*`, not shipped off-host) carry ids and dates only,
+  never the note or the decline reason. The offer block (`assertNoApprovedTimeOff`) runs in `assertStaffEligibleForOffer`
+  (every send path) and again in `applyOfferConfirmation`; it computes the organisation-local first day (start) and last
+  day (end − 1 µs) with `AT TIME ZONE core.organisation.timezone` in one statement and FAILS CLOSED (409
+  `STAFF_TIME_OFF_UNVERIFIABLE`) when no organisation is visible or the session is not one whose RLS shows that staff
+  member's time off — never a silent pass. Overlapping approved ranges are refused by an exclusion constraint (409).
+- **Transition guard (closes the earlier RLS gap):** RLS sees the old row (USING) and the new row (WITH CHECK) separately
+  and permissive policies are OR-ed, so the manager UPDATE policy alone cannot pair a specific old status with a specific
+  new one (it would allow approved → approved / declined). `core.staff_time_off_guard()` (BEFORE UPDATE, SECURITY INVOKER,
+  `search_path = pg_catalog, pg_temp`, owned by crewflow, no EXECUTE for PUBLIC) mirrors `STAFF_TIME_OFF_TRANSITIONS` at
+  the database layer (any other edge, including an UPDATE that keeps the status, is 23514), keeps `decided_by` /
+  `decided_at` unchanged on a cancellation, and refuses a decision whose decider is the staff member. The service still
+  refuses the same edges first (409); the guard is the backstop for any caller that skips the service. The same function
+  also fires BEFORE INSERT (`staff_time_off_insert_guard`): every timestamp is the database clock — on INSERT `created_at`,
+  `updated_at` and any `decided_at` / `cancelled_at` are set to `now()`; on UPDATE `updated_at` is set to `now()`, and so is
+  `decided_at` on a decision and `cancelled_at` on a cancellation — so no caller can backdate a request or a decision. The
+  approve and cancel routes bind an empty-body DTO, so a body field such as `decidedBy` or `status` is a 400, never
+  silently ignored. A caller with staff.edit but no live non-venue manager profile is refused by the INSERT policy (42501),
+  which the service answers as 404 (out of scope), never a 500.
+- **Confirmed work (decision 99, lead default a):** approving time off, and entering it (approved at once), is refused with
+  409 `STAFF_TIME_OFF_CONFIRMED_CLASH`, listing the clashing assignment ids, while the staff member holds a `confirmed` (or
+  `completed`) assignment touching any organisation-local day of the range — the same day rule as the offer block (start
+  and end − 1 µs `AT TIME ZONE core.organisation.timezone`, on the seat's own window). The check and the confirmation's
+  time-off check both take a per-staff transaction advisory lock first, so an approval and a confirmation for one person
+  serialise instead of both passing on stale reads. Paths that change a confirmed assignment's time: none widen it. The seat
+  window is written at send (checked by `assertStaffEligibleForOffer`) and re-checked at confirmation; the only later write
+  is the replacement/standby confirmation moving the window start up to `now()` (a subset, never a new day); shift time edits
+  are DRAFT-only and never touch a seat's window.
+- **SECURITY TRADE-OFF (owner may veto):** `staff_profile_id ↔ staff_user_id` consistency is enforced by the service (it
+  copies the user id from the profile it scoped), not by a constraint: a core table cannot name the workspace-schema
+  staff_profile. Only the owner connection could write an inconsistent row (profile X, user Y). Both readers key on both ids,
+  so such a row is inert for everyone else: the offer block matches BOTH ids (it blocks neither X's real user nor Y's own
+  profile), and the overlap exclusion is keyed on workspace + staff_profile_id + staff_user_id, so it never refuses X's
+  genuine approval. Neither list shows it either: both match the profile on both ids.
+- **Flagged assumptions:** requested (unapproved) time off does not block (reading of decision 42); a staff member cannot
+  withdraw APPROVED time off (they ask a manager); a manager cancels only approved time off and declines requests; time off
+  that already ended is refused (it blocks nothing); a manager never decides their own time off; the existing flags are
+  reused (staff.view / staff.edit / offer.respond), no permission migration; custom workspace members see no time off (the
+  RLS second predicate); no notifications yet (a new notification type needs a CHECK change = more owner SQL); decision 99
+  (lead default a): time off is never approved over confirmed work (409 with the assignment ids, a manager cancels or
+  reassigns the shift first), and a `completed` assignment counts as confirmed work (the statuses the no-double-booking
+  exclusion treats as booked); a staff member may still REQUEST time off over a confirmed shift (requests block nothing);
+  decision 101 (owner decision PENDING): a CEO whose `manager_profile.workspace_id` is NULL is not a time-off reader (the
+  check's `reader` predicate needs a live non-venue manager profile OF the bound workspace, the same sessions RLS shows the
+  rows to). In practice they never reach that check: `staff_profile_select` also admits a manager only through
+  `manager_profile.workspace_id`, so the staff profile is invisible and every offer send is refused 404 `Staff member not
+  found.` and every confirmation 409 `This staff member can no longer be confirmed.` (fail closed, never a pass; the time-off
+  check would answer 409 `STAFF_TIME_OFF_UNVERIFIABLE`). The predicate is deliberately unchanged; the owner either accepts
+  this, or CEO profiles get a workspace stamped (a data/onboarding change, not a looser check). Pinned by an integration
+  test.
+- **Tests:** `staff-time-off.integration.spec.ts` (zero rows without tenant context; request → approve → send refused
+  409 and cancel lifts it; requested does not block; approval after send stops confirmation with the claim rolled back;
+  23:30 UTC in a UTC+1 organisation; overnight, end-at-midnight and daylight-saving day computation on real PostgreSQL;
+  fail-closed without tenant context and for a Venue Manager session; staff cannot read / cancel a colleague's row (404),
+  insert approved rows or decide (42501, routes 401/403); raw inserts with someone else's staff_user_id 42501; Venue
+  Manager sees nothing; other workspace / organisation 404; revoked flag 403 with nothing written; forbidden body fields
+  400 (also on the empty-body approve / cancel routes); no DELETE privilege and immutable columns 42501; re-decision 409;
+  the database guard refusing a raw re-decision, re-stamp or decision-rewriting cancellation 23514; overlapping approval
+  409; audit without the note; approving or entering over a confirmed shift 409 `STAFF_TIME_OFF_CONFIRMED_CLASH` with the
+  ids, the next day approvable; an owner-written inconsistent approved row does not block the genuine approval; raw
+  backdated INSERT / decision / cancellation stamped `now()`; staff.edit without a live manager profile 404; the offer block
+  for a CEO sender; two real connections interleaving an approval and a confirmation for the same staff and day in both
+  orders, the second waiting on the advisory lock and then refused 409 `STAFF_TIME_OFF` / `STAFF_TIME_OFF_CONFIRMED_CLASH`;
+  decision 101 pinned: a CEO with a NULL profile workspace gets 404 on send and 409 on confirm, the same confirmation going
+  through once the profile is bound again; a staff member naming a manager as decider is refused by RLS 42501, naming
+  themselves by the guard trigger 23514), `constraint-regression.integration.spec.ts` (the shared transition table equals the status
+  CHECK), `staff-time-off.service.spec.ts`, `staff-time-off-check.spec.ts`, `staff-time-off-sql.spec.ts`,
+  `staff-time-off-transitions.spec.ts`, `StaffTimeOffTab.spec.tsx` (console: named actions with an empty body, decline
+  needs a reason, cancel confirms first, 403 shows no add form).
+- **Console:** a "Time off" tab in the staff detail panel (`features/users/StaffTimeOffTab.tsx`) lists that staff member's
+  time off from `GET /staff/:id/time-off` and offers only the edges the server allows (approve / decline with a reason for
+  requests, cancel for approved, add approved time off); it never sends a status, an organisation or a person id in a body.
+- **Residual:** no staff app (iPhone / mobile) request screen yet, so staff requests arrive only through the API; no
+  workspace-wide pending list in the console (the route exists); the block is checked at send and at confirmation only,
+  not at staff accept (the confirmation re-check covers it).
 
 ## iPhone offline sync client for POST /attendance/me/sync, partial success and backoff (branch feat/iphone-offline-sync-client, 2026-11-21; M4 Lane B iPhone 2/3, stacked on feat/iphone-offline-queue; no SQL, no server code)
 - **Surface:** the iPhone app's client for the DESIGN §7 contract (route not merged on the server; nothing calls it

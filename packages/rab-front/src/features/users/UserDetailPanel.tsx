@@ -12,13 +12,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   IconUserOff, IconUserCheck, IconKey, IconSend, IconMail, IconBan, IconTrash, IconDotsVertical,
   IconPencil, IconHome2, IconHistory, IconNotes, IconPhone, IconChevronDown, IconPlus,
-  IconChevronLeft, IconCheck, IconUsersGroup, IconStar, IconHash, IconBriefcase, IconCalendarEvent, IconCurrencyPound, IconCircleCheck, IconUser, IconMapPin, IconBuilding, IconClock, IconTag, IconAlignLeft,
+  IconChevronLeft, IconCheck, IconUsersGroup, IconStar, IconHash, IconBriefcase, IconCalendarEvent, IconCurrencyPound, IconCircleCheck, IconUser, IconMapPin, IconBuilding, IconClock, IconTag, IconAlignLeft, IconCalendarOff,
 } from '@tabler/icons-react';
 import DetailTabs from './DetailTabs';
 import UserTimeline from './UserTimeline';
 import { AnimatePresence, motion } from 'framer-motion';
 import { contentSwap } from '../../shared/motion';
 import StaffReviewsTab from './StaffReviewsTab';
+import StaffTimeOffTab from './StaffTimeOffTab';
 import StaffDocumentsSection from './documents/StaffDocumentsSection';
 import { IconFileText } from '@tabler/icons-react';
 import { api } from '../../shared/api';
@@ -37,7 +38,7 @@ import VenueManagerTeamSection from './VenueManagerTeamSection';
 import { getApiErrorCode, getApiErrorMessage } from '../../shared/lib/apiError';
 
 type UserType = 'staff' | 'manager';
-type DetailTab = 'home' | 'timeline' | 'email' | 'note' | 'staff' | 'reviews' | 'documents';
+type DetailTab = 'home' | 'timeline' | 'email' | 'note' | 'staff' | 'reviews' | 'time-off' | 'documents';
 
 /** Same suggestion lists as CreateUserModal's own — kept in sync, not re-derived from a shared module (three short arrays, not worth a new shared file for). */
 const EMPLOYMENT_TYPES = ['Full-time', 'Part-time', 'Temporary', 'Casual', 'Contract'];
@@ -457,7 +458,15 @@ export default function UserDetailPanel() {
       setUserType(detail.type === 'manager' || detail.type === 'venueManager' ? 'manager' : 'staff');
       setScope(detail.type === 'venueManager' ? 'workspace' : 'org');
       setId(detail.id);
-      setTab(detail.tab === 'notes' ? 'note' : detail.tab === 'reviews' && detail.type === 'staff' ? 'reviews' : 'home');
+      setTab(
+        detail.tab === 'notes'
+          ? 'note'
+          : detail.tab === 'reviews' && detail.type === 'staff'
+            ? 'reviews'
+            : detail.tab === 'time-off' && detail.type === 'staff'
+              ? 'time-off'
+              : 'home',
+      );
       setTeamPickerOpen(false);
       setEditingField(null);
       setShowMore(false);
@@ -822,6 +831,7 @@ export default function UserDetailPanel() {
               { id: 'note', label: 'Notes', icon: <IconNotes size={14} /> },
               ...(teamApiBase ? [{ id: 'staff' as const, label: 'Assigned staff', icon: <IconUsersGroup size={14} /> }] : []),
               ...(userType === 'staff' ? [{ id: 'reviews' as const, label: 'Staff reviews', icon: <IconStar size={14} /> }] : []),
+              ...(userType === 'staff' ? [{ id: 'time-off' as const, label: 'Time off', icon: <IconCalendarOff size={14} /> }] : []),
               ...(userType === 'staff' ? [{ id: 'documents' as const, label: 'Documents', icon: <IconFileText size={14} /> }] : []),
             ]}
             value={tab}
@@ -1002,6 +1012,7 @@ export default function UserDetailPanel() {
             )}
 
             {tab === 'reviews' && userType === 'staff' && id && <StaffReviewsTab staffId={id} staffName={name} />}
+            {tab === 'time-off' && userType === 'staff' && id && <StaffTimeOffTab staffId={id} staffName={name} />}
             {tab === 'documents' && userType === 'staff' && id && <StaffDocumentsSection staffId={id} staffName={name} />}
             {tab === 'staff' && teamApiBase && id && (
               <VenueManagerTeamSection venueManagerId={id} venueManagerName={name} apiBase={teamApiBase} pickerOpen={teamPickerOpen} onPickerClose={() => setTeamPickerOpen(false)} />

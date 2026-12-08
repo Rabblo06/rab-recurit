@@ -488,6 +488,8 @@ execute|staff_document_offer_block(uuid,text[],date)|crewflow|true
 execute|staff_document_record_scan(uuid,text)|PUBLIC|false
 execute|staff_document_record_scan(uuid,text)|crewflow_app|true
 execute|staff_document_record_scan(uuid,text)|crewflow|true
+execute|staff_time_off_guard()|crewflow_app|false
+execute|staff_time_off_guard()|crewflow|true
 execute|suspend_workspace_membership(uuid)|PUBLIC|false
 execute|suspend_workspace_membership(uuid)|crewflow_app|true
 execute|suspend_workspace_membership(uuid)|crewflow|true
@@ -729,6 +731,7 @@ owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=tr
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_time_off_guard()|crewflow|definer=false
 owner|function|suspend_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|unlink_provider_identities_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|user_owns_manager_workspace(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -855,6 +858,7 @@ owner|table|staff_document_requirement|crewflow
 owner|table|staff_document|crewflow
 owner|table|staff_profile|crewflow
 owner|table|staff_role_rate|crewflow
+owner|table|staff_time_off|crewflow
 owner|table|stored_file|crewflow
 owner|table|upgrade_migration|rab_secure_owner
 owner|table|user_auth_identity|rab_secure_owner
@@ -962,6 +966,7 @@ rls|staff_document_requirement|enable=true|force=true
 rls|staff_document|enable=true|force=true
 rls|staff_profile|enable=true|force=true
 rls|staff_role_rate|enable=true|force=true
+rls|staff_time_off|enable=true|force=true
 rls|stored_file|enable=true|force=true
 rls|upgrade_migration|enable=true|force=true
 rls|user_auth_identity|enable=true|force=true
@@ -1164,6 +1169,8 @@ table|staff_profile|crewflow_app|S,I,U,D
 table|staff_profile|crewflow|S,I,U,D,T,R,G
 table|staff_role_rate|crewflow_app|S,I,D
 table|staff_role_rate|crewflow|S,I,U,D,T,R,G
+table|staff_time_off|crewflow_app|S,I
+table|staff_time_off|crewflow|S,I,U,D,T,R,G
 table|stored_file|crewflow_app|S,I,U
 table|stored_file|crewflow|S,I,U,D,T,R,G
 table|upgrade_migration|crewflow_app|
