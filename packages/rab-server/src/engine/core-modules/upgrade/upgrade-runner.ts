@@ -351,6 +351,16 @@ export class UpgradeRun {
             `Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
         );
       }
+      if (withoutRow.length) {
+        // Lead ruling on review F1: not reopened (an operator --force history), but never silent: one loud line naming every
+        // missing earlier-release step.
+        const missing = withoutRow.map((v) => {
+          const commands = commandsForVersion(v, this.registry);
+          const steps = [migrationsStepName(v), ...commands.map((c) => commandStepName(v, c))];
+          return `${v} instance steps absent (${steps.join(', ')}), a --force history; ${commands.map((c) => c.name).join(', ')} was not run`;
+        });
+        log(`WARNING: fresh-install replay: ${missing.join('; ')}`);
+      }
     }
     if (replay.length && decision.kind !== 'rollback' && onlyOwnFailedMigrationRows(rows)) {
       const evidence = await this.freshEvidence(session, 'before');

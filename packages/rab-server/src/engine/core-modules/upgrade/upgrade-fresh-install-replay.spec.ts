@@ -337,13 +337,23 @@ describe('fresh-install replay rule: through the runner', () => {
     expect(mockLedger).toHaveLength(1);
   });
 
-  it('F1: a completed 0.8.0 migrations step without any 0.7.0 row (an operator --force history) is not reopened', async () => {
+  it('F1: a completed 0.8.0 migrations step without any 0.7.0 row (an operator --force history) is not reopened, but WARNS naming every missing step', async () => {
     mockState.ledgerExists = true;
     mockLedger.push({ name: migrationsStepName('0.8.0'), status: 'completed', attempt: 1, v: '0.8.0', forced: true });
     const lines: string[] = [];
     await start(run('0.8.0', lines), false);
-    expect(lines.some((l) => /fresh-install|fresh-install replay/.test(l))).toBe(false);
+    expect(lines.filter((l) => /fresh-install/.test(l))).toEqual([
+      `WARNING: fresh-install replay: 0.7.0 instance steps absent (${migrationsStepName('0.7.0')}, ${CUTOVER}), a --force history; ProbeCutover was not run`,
+    ]);
+    expect(lines.some((l) => l.startsWith('upgrade fresh-install decision:'))).toBe(false);
     expect(mockLedger).toHaveLength(1);
+  });
+
+  it('no WARN when the earlier release has rows (a normal 0.7.0 -> 0.8.0 upgrade)', async () => {
+    await start(run('0.7.0', [], ['0.4.0', '0.5.0', '0.6.0']), true);
+    const lines: string[] = [];
+    await start(run('0.8.0', lines), false);
+    expect(lines.some((l) => /fresh-install replay/.test(l))).toBe(false);
   });
 
   it('F2: a forced fresh install whose replayed cutover deferred runs it first on the next --force start (decision forced)', async () => {
