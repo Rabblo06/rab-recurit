@@ -11,7 +11,7 @@ import { STAFF_ROLE_RATE_PARITY_TRIGGERS } from '../../database/typeorm/core/sta
 import { SHIFT_RESOLVED_RATE_PARITY_TRIGGERS } from '../../database/typeorm/core/shift-resolved-rate-sql';
 import { integrationTestDatabase } from '../../database/typeorm/core/integration-test-database-gate';
 
-/** core.report_export's parity triggers (ReportExport1786723200000, which exports no trigger-name list of its own). */
+/** core.report_export's parity triggers (ReportExport1786723410000, which exports no trigger-name list of its own). */
 const REPORT_EXPORT_PARITY_TRIGGERS = ['_report_export_grant_parity_delete', '_report_export_grant_parity_update'] as const;
 
 /**
@@ -208,14 +208,14 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       // Core only: every workspace schema adds its own module-20 copies (16 each), so a database-wide count depends on how
       // many workspaces exist (67 core + 16 per workspace). Tables created after OwnerLoginGrantParityGuards1786721420000 carry
       // their own parity triggers from their own migration (GRANT_PARITY_TARGETS stays frozen for that historical migration):
-      // ReportExport1786723200000 adds _report_export_grant_parity_update and _report_export_grant_parity_delete.
+      // ReportExport1786723410000 adds _report_export_grant_parity_update and _report_export_grant_parity_delete.
       const rows = await q(owner)(
         `SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
           WHERE c.relnamespace = 'core'::regnamespace AND t.tgname LIKE '\\_%\\_grant\\_parity\\_%' AND t.tgenabled = 'O'`,
       );
       // + the parity triggers later migrations add with the same reviewed function: core.staff_role_rate 1786722210000,
       // core.shift_resolved_rate 1786722220000, core.payroll_adjustment 1786723100000, core.organisation_payroll_setting and
-      // core.payroll_record_holiday_pay 1786723110000, core.report_export 1786723200000.
+      // core.payroll_record_holiday_pay 1786723110000, core.report_export 1786723410000.
       expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length);
     });
 

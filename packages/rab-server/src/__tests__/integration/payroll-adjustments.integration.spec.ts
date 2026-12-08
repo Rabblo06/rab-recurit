@@ -463,7 +463,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(lines[0]).toContain('"Gross (GBP)","Holiday pay (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)"');
     expect(csv.text).toContain(',"-1.50","0.00","0.00",'); // a negative correction stays a number (quoted like every cell, never prefixed)
 
-    // #340 (owner decision 29, PayrollAdjustmentWorkerRead1786723210000): the payroll run summary report, built under the
+    // #340 (owner decision 29, PayrollAdjustmentWorkerRead1786723420000): the payroll run summary report, built under the
     // Worker's own binding, is byte-identical to this export: the same Corrections / Bonuses / Expenses / Total cells and the
     // adjustment-only staff rows (s0's bonus, s2's expense). Before the worker read branch it read zero adjustment lines.
     const job: ReportExportJob = {
@@ -496,7 +496,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(slips.map((s: { staff_profile_id: string }) => s.staff_profile_id).sort()).toEqual(staff.slice(0, 3).map((s) => s.profileId).sort());
   });
 
-  it('worker read branch (1786723210000): approved lines of the bound organisation and workspace only, never without a tenant; people without payroll rights still see nothing', async () => {
+  it('worker read branch (1786723420000): approved lines of the bound organisation and workspace only, never without a tenant; people without payroll rights still see nothing', async () => {
     const counts = (await adminDataSource.query(
       `SELECT count(*)::int AS total, (count(*) FILTER (WHERE status = 'approved'))::int AS approved FROM core.payroll_adjustment WHERE organisation_id = $1`, [orgId]))[0] as { total: number; approved: number };
     expect(counts.approved).toBeGreaterThan(0); // approved rows exist (superuser count)...

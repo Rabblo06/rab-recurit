@@ -26,9 +26,11 @@ import { secureOwnerInvariantViolations } from '../secure-owner-invariants';
  * the exact new text (otherwise the transaction rolls back); then the secure-owner invariants. down() is the mirror: it
  * requires exactly the new predicate (so a partial or foreign state is refused, never overwritten) and restores the exact
  * old one.
+ *
+ * Renumbered 1786723210000 -> 1786723420000 (merge order; statements byte-identical).
  */
-export class PayrollAdjustmentWorkerRead1786723210000 implements MigrationInterface {
-  name = 'PayrollAdjustmentWorkerRead1786723210000';
+export class PayrollAdjustmentWorkerRead1786723420000 implements MigrationInterface {
+  name = 'PayrollAdjustmentWorkerRead1786723420000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     this.assertInTransaction(queryRunner, 'up');

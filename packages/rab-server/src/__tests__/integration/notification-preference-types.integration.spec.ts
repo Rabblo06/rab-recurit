@@ -10,12 +10,12 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723200000, notificationTypeCheckValues } from '../../database/typeorm/core/migrations/1786723200000-ReportExport';
+import { NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723410000, notificationTypeCheckValues } from '../../database/typeorm/core/report-export-sql';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory } from './helpers/test-identities';
 
 /**
- * #340 review (HIGH): ReportExport1786723200000 rebuilt `notification_preference_notification_type_check` from a pre-Lane-D
+ * #340 review (HIGH): ReportExport1786723410000 rebuilt `notification_preference_notification_type_check` from a pre-Lane-D
  * list and silently dropped main's 'staff_document_expiring' (StaffDocumentSchema1786722300000), so the first user to
  * customise that preference got a 500 on the CHECK. These pin the contract after ALL migrations: the database CHECK allows
  * exactly the values @rab/shared's NotificationType declares (no value missing, none extra), and the real route accepts
@@ -51,7 +51,7 @@ describeIfDb('notification preference types: database CHECK equals NotificationT
   });
 
   it('after all migrations the CHECK allows exactly Object.values(NotificationType)', async () => {
-    const rows = (await owner.query(NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723200000)) as Array<{ def: string }>;
+    const rows = (await owner.query(NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723410000)) as Array<{ def: string }>;
     expect(rows).toHaveLength(1);
     const allowed = notificationTypeCheckValues(rows[0]!.def);
     expect(allowed).not.toBeNull();

@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition / check module (database layer). Every interpolation is a code constant of this repository (policy expressions written out below); no request or row data reaches these templates.
 /**
- * PayrollAdjustmentWorkerRead1786723210000, kept as data so the exact statements can be reviewed, scanned and unit-tested.
+ * PayrollAdjustmentWorkerRead1786723420000, kept as data so the exact statements can be reviewed, scanned and unit-tested.
  * Approved under the owner's blanket SQL approval (coordinator ruling on #340, 2026-12-08; logged for the owner, independent
  * review follows).
  *

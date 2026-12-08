@@ -11147,7 +11147,7 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   view or definer, and under FORCE RLS a view's owner is itself subject to the table's policies, so it needs a dedicated
   NOLOGIN owner role plus a policy branch for it, or a SECURITY DEFINER read function owned by a role that is not
   `crewflow`. That is new role SQL of its own, so it is logged as a follow-up rather than added to this PR.
-- **Worker read branch (#340 follow-up, PayrollAdjustmentWorkerRead1786723210000, 2026-12-08; approved under the owner's
+- **Worker read branch (#340 follow-up, PayrollAdjustmentWorkerRead1786723420000, 2026-12-08; approved under the owner's
   blanket SQL approval, logged for the owner, independent review follows):** the payroll run summary report (owner
   decision 29) is built by the Worker as the worker actor (`rab.actor_type = 'worker'`, no user), so without a branch for
   it the report read zero adjustment lines and its Corrections / Bonuses / Expenses / Total columns and adjustment-only

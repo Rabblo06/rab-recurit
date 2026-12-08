@@ -63,7 +63,7 @@ export const NotificationType = {
   // StaffDocumentSchema1786722300000 (widens the preference CHECK): a staff document expires in 30 / 7 days or today
   // (worker, once per document and threshold) — to the staff member and to the workspace owner.
   STAFF_DOCUMENT_EXPIRING: 'staff_document_expiring',
-  // ReportExport1786723200000 (owner decision 29, widens the preference CHECK): the Worker built a requested report export.
+  // ReportExport1786723410000 (owner decision 29, widens the preference CHECK): the Worker built a requested report export.
   REPORT_EXPORT_READY: 'report_export_ready',
 } as const;
 

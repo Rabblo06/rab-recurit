@@ -14,15 +14,15 @@ import {
   WORKER_ACTOR_PREDICATE,
   WORKER_APPROVED_ALTERNATIVE,
 } from './payroll-adjustment-worker-read-sql';
-import { PayrollAdjustmentWorkerRead1786723210000 } from './migrations/1786723210000-PayrollAdjustmentWorkerRead';
+import { PayrollAdjustmentWorkerRead1786723420000 } from './migrations/1786723420000-PayrollAdjustmentWorkerRead';
 
-/** Static shape of PayrollAdjustmentWorkerRead1786723210000. Behaviour (RLS, the report): payroll-adjustments.integration.spec.ts. */
+/** Static shape of PayrollAdjustmentWorkerRead1786723420000. Behaviour (RLS, the report): payroll-adjustments.integration.spec.ts. */
 const md5 = (s: string) => createHash('md5').update(s.replace(/\s+/g, ' ')).digest('hex');
 const state = (using: string, over: Partial<PayrollAdjustmentSelectState> = {}): PayrollAdjustmentSelectState => ({
   using_expr: using, no_check: true, permissive: true, cmd: 'r', to_public: true, policies: PAYROLL_ADJUSTMENT_POLICY_SET, ...over,
 });
 
-describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
+describe('PayrollAdjustmentWorkerRead1786723420000 (static)', () => {
   it('the new USING is the old one with exactly ONE more OR alternative: the worker predicate AND an approved line', () => {
     expect(WORKER_APPROVED_ALTERNATIVE).toBe(`(${WORKER_ACTOR_PREDICATE} AND (status = 'approved'::text))`);
     expect(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER).toBe(`${PAYROLL_ADJUSTMENT_SELECT_USING_BEFORE.slice(0, -2)} OR ${WORKER_APPROVED_ALTERNATIVE}))`);
@@ -80,7 +80,7 @@ describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
 
   it('the migration refuses to run outside a transaction, before touching the database', async () => {
     const query = jest.fn();
-    const migration = new PayrollAdjustmentWorkerRead1786723210000();
+    const migration = new PayrollAdjustmentWorkerRead1786723420000();
     await expect(migration.up({ isTransactionActive: false, query } as never)).rejects.toThrow(/outside a transaction/);
     await expect(migration.down({ isTransactionActive: false, query } as never)).rejects.toThrow(/outside a transaction/);
     expect(query).not.toHaveBeenCalled();
@@ -95,7 +95,7 @@ describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
         return sql.includes('pg_catalog.pg_policy') ? [state(PAYROLL_ADJUSTMENT_SELECT_USING_AFTER)] : [];
       }),
     };
-    await expect(new PayrollAdjustmentWorkerRead1786723210000().up(runner as never)).rejects.toThrow(/refusing to run up/);
+    await expect(new PayrollAdjustmentWorkerRead1786723420000().up(runner as never)).rejects.toThrow(/refusing to run up/);
     expect(sqls.some((s) => s.startsWith('ALTER POLICY'))).toBe(false);
   });
 
@@ -110,7 +110,7 @@ describe('PayrollAdjustmentWorkerRead1786723210000 (static)', () => {
         return sql.includes('pg_catalog.pg_policy') ? [state(using)] : [];
       }),
     };
-    await expect(new PayrollAdjustmentWorkerRead1786723210000().up(runner as never)).rejects.toThrow(/unexpected state after up \(rolled back\)/);
+    await expect(new PayrollAdjustmentWorkerRead1786723420000().up(runner as never)).rejects.toThrow(/unexpected state after up \(rolled back\)/);
     expect(sqls[0]).toContain(`set_config('search_path', 'pg_catalog, pg_temp', true)`);
     expect(sqls.filter((s) => s.startsWith('ALTER POLICY'))).toEqual([PAYROLL_ADJUSTMENT_WORKER_READ_UP_SQL]);
   });
