@@ -286,12 +286,14 @@ describeIfDb('M4 §11: core.attendance staff-own-or-manager RLS predicate (integ
           (
             await app.query(
               `INSERT INTO core.payroll_record (organisation_id, workspace_id, attendance_id, shift_id, staff_profile_id, status, worked_minutes, pay_rate_pence, amount_pence)
-               VALUES ($1, $2, $3, $4, $5, 'pending_approval', 480, 1200, 9600) RETURNING id`,
+               VALUES ($1, $2, $3, $4, $5, 'pending_approval', 480, 1200, 9600)`,
               [w.org, w.id, att.xA, shiftX, staff],
             )
           ).rowCount,
         );
-      // The Venue Manager linked to the shift's venue finalises (payroll_record_insert's canReadShift).
+      // The Venue Manager linked to the shift's venue finalises (payroll_record_insert's canReadShift). No RETURNING, as in
+      // PayrollService: a Venue Manager may insert the record but not read it back (payroll_record_select), and a RETURNING
+      // row that fails the SELECT policy is refused as an RLS violation.
       expect(await insertAs(users.vmX)).toBe(1);
       // A Venue Manager of another venue cannot see the attendance, so the mirror check fails closed.
       await expect(insertAs(users.vmY)).rejects.toMatchObject({ code: '42501' });
