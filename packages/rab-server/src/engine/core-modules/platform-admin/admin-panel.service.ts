@@ -2,6 +2,7 @@ import { HealthStatus, HealthStatusType } from '@rab/shared';
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { TypeOrmHealthIndicator } from '@nestjs/terminus';
 import nodemailer from 'nodemailer';
+import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
@@ -9,6 +10,7 @@ import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { smtpTlsOptions } from '../email/smtp-tls-options';
 import { SecretEncryptionService } from '../secret-encryption/secret-encryption.service';
+import { isProductionRuntime } from '../throttler/rate-limit-bypass';
 import { FileService } from '../storage/file.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import { AuthContext } from '../tenant/auth-context.interface';
@@ -23,6 +25,32 @@ import { requireReason } from './admin-actor';
 
 /** The admin SMTP test's connection, greeting and inactivity bound. */
 const SMTP_TEST_TIMEOUT_MS = 10_000;
+
+/** The saved SMTP target a stored password belongs to, and a candidate target (an update or a test). */
+interface SmtpTarget {
+  host: string;
+  port: number;
+  username?: string | null;
+  encryption: string;
+}
+
+/**
+ * SMTP-TLS-01 (#373 re-review F1): the stored SMTP password is bound to the host, port, username and encryption it was
+ * saved with. Returns what differs between that saved target and a candidate (empty = the same target). Encryption
+ * 'none' never qualifies: the password would cross the network in clear text.
+ */
+export function storedSmtpTargetChanges(
+  stored: Pick<PlatformConfig, 'smtpHost' | 'smtpPort' | 'smtpUsername' | 'smtpEncryption'>,
+  target: SmtpTarget,
+): string[] {
+  const changes: string[] = [];
+  if ((stored.smtpHost ?? null) !== target.host) changes.push('host');
+  if ((stored.smtpPort ?? null) !== target.port) changes.push('port');
+  if ((stored.smtpUsername ?? null) !== (target.username ?? null)) changes.push('username');
+  if ((stored.smtpEncryption ?? null) !== target.encryption) changes.push('encryption');
+  if (target.encryption === 'none') changes.push('encryption_none');
+  return changes;
+}
 
 export interface RecentUserItem {
   id: string;
@@ -122,11 +150,7 @@ export class AdminPanelService {
 
   async getConfig(ctx: AuthContext): Promise<ConfigResponse> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const config = await manager
-        .createQueryBuilder(PlatformConfig, 'pc')
-        .addSelect('pc.smtp_password_encrypted')
-        .where('pc.organisation_id = :id', { id: ctx.organisationId })
-        .getOne();
+      const config = await this.loadSmtpConfig(manager, ctx);
       const hasPassword = Boolean(config?.smtpPasswordEncrypted);
 
       return {
@@ -152,8 +176,14 @@ export class AdminPanelService {
   async updateSmtpConfig(ctx: AuthContext, dto: UpdateSmtpConfigDto): Promise<ConfigResponse> {
     // Lane D (M10-2): who receives every outgoing email (incl. password-reset links) — a recent step-up is required.
     await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.update');
-    await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const existing = await manager.findOne(PlatformConfig, { where: { organisationId: ctx.organisationId! } });
+    const refusedChanges = await this.tenantContext.runInTenantContext(ctx, async (manager): Promise<string[] | null> => {
+      const existing = await this.loadSmtpConfig(manager, ctx);
+      // SMTP-TLS-01 (#373 re-review F1): keeping the stored password is allowed only for the target it was saved for.
+      // Otherwise a stepped-up session could move the host to its own relay and let the test endpoint send it there.
+      if (!dto.password && existing?.smtpPasswordEncrypted) {
+        const changes = storedSmtpTargetChanges(existing, dto);
+        if (changes.length > 0) return changes;
+      }
       const passwordEncrypted = dto.password
         ? this.secretEncryption.encrypt(dto.password)
         : existing?.smtpPasswordEncrypted;
@@ -180,8 +210,35 @@ export class AdminPanelService {
       await this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_UPDATED, {
         metadata: { host: dto.host, port: dto.port, encryption: dto.encryption },
       });
+      return null;
     });
+    if (refusedChanges) {
+      await this.auditStoredPasswordRefused(ctx, 'update', dto, refusedChanges);
+      throw new BadRequestException('Re-enter the SMTP password when changing the host, port, username or encryption');
+    }
     return this.getConfig(ctx);
+  }
+
+  /** The tenant's platform_config row INCLUDING the hidden (`select: false`) encrypted password column. */
+  private loadSmtpConfig(manager: EntityManager, ctx: AuthContext): Promise<PlatformConfig | null> {
+    // The PROPERTY path: `pc.smtp_password_encrypted` (the column name) is selected unaliased and never hydrated.
+    return manager
+      .createQueryBuilder(PlatformConfig, 'pc')
+      .addSelect('pc.smtpPasswordEncrypted')
+      .where('pc.organisation_id = :id', { id: ctx.organisationId })
+      .getOne();
+  }
+
+  /**
+   * SMTP-TLS-01 (#373 re-review N2): an attempt to use the stored password for another target is audited in its OWN
+   * transaction, so the refusal that follows cannot roll it back. Never the password.
+   */
+  private async auditStoredPasswordRefused(ctx: AuthContext, route: 'update' | 'test', target: SmtpTarget, changes: string[]): Promise<void> {
+    await this.tenantContext.runInTenantContext(ctx, (manager) =>
+      this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED, {
+        metadata: { route, changes, host: target.host, port: target.port, encryption: target.encryption },
+      }),
+    );
   }
 
   async setMaintenanceMode(ctx: AuthContext, dto: MaintenanceModeDto): Promise<ConfigResponse> {
@@ -219,21 +276,42 @@ export class AdminPanelService {
    *
    * SMTP-TLS-01 follow-up (security review of #373, F1): the STORED SMTP password is a secret this endpoint must never
    * hand to an arbitrary host. So, in this order:
-   *   1. production refuses `encryption: 'none'` together with credentials (400, before anything else);
+   *   1. a production runtime (`isProductionRuntime`) refuses `encryption: 'none'` together with credentials (400,
+   *      before anything else);
    *   2. a recent step-up is required (`platform.smtp_config.test`, as for updating the settings) before any read or
    *      decrypt, so a hijacked session alone cannot run it;
-   *   3. the stored password is used ONLY when `password` is omitted AND host, port and username equal the stored ones
-   *      AND the encryption is not 'none'; anything else needs the password typed in (400 otherwise);
+   *   3. the stored password is used ONLY when `password` is omitted AND host, port, username and encryption equal the
+   *      saved ones AND the encryption is not 'none' (`storedSmtpTargetChanges`); anything else needs the password typed
+   *      in: 400, audited in its own transaction, nothing decrypted, checked before any DNS lookup. updateSmtpConfig keeps
+   *      that binding true: it never keeps the stored password for a changed target;
    *   4. the test is audited (host, port, encryption, whether the stored password was used; never a secret or address)
    *      BEFORE any socket is opened: an audit that cannot be written means no test (fail closed);
    *   5. 'starttls' REQUIRES STARTTLS (never a clear-text fallback), 'tls' is implicit TLS.
    */
   async testSmtp(ctx: AuthContext, dto: TestSmtpDto): Promise<{ ok: boolean; message: string }> {
     const hasCredentials = Boolean(dto.username || dto.password);
-    if (dto.encryption === 'none' && hasCredentials && this.env.get('NODE_ENV') === 'production') {
+    if (dto.encryption === 'none' && hasCredentials && isProductionRuntime(process.env)) {
       throw new BadRequestException('An SMTP test with a username or password needs encryption (STARTTLS or TLS) in production.');
     }
     await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.test');
+
+    let password = dto.password;
+    let usedStoredPassword = false;
+    if (!password && dto.username) {
+      const refusedChanges = await this.tenantContext.runInTenantContext(ctx, async (manager): Promise<string[] | null> => {
+        const stored = await this.loadSmtpConfig(manager, ctx);
+        if (!stored?.smtpPasswordEncrypted) return ['no_stored_password'];
+        const changes = storedSmtpTargetChanges(stored, dto);
+        if (changes.length > 0) return changes;
+        password = this.secretEncryption.decrypt(stored.smtpPasswordEncrypted);
+        usedStoredPassword = true;
+        return null;
+      });
+      if (refusedChanges) {
+        if (!refusedChanges.includes('no_stored_password')) await this.auditStoredPasswordRefused(ctx, 'test', dto, refusedChanges);
+        throw new BadRequestException('Enter the SMTP password: the saved password is only used for the saved host, port, username and encryption, never without encryption.');
+      }
+    }
 
     try {
       await assertPublicHost(dto.host);
@@ -241,27 +319,7 @@ export class AdminPanelService {
       return { ok: false, message: 'Could not connect. Check the host, port and credentials.' };
     }
 
-    let password = dto.password;
-    let usedStoredPassword = false;
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      if (!password && dto.username) {
-        const stored = await manager
-          .createQueryBuilder(PlatformConfig, 'pc')
-          .addSelect('pc.smtp_password_encrypted')
-          .where('pc.organisation_id = :id', { id: ctx.organisationId })
-          .getOne();
-        const sameTarget =
-          !!stored?.smtpPasswordEncrypted &&
-          dto.encryption !== 'none' &&
-          stored.smtpHost === dto.host &&
-          stored.smtpPort === dto.port &&
-          stored.smtpUsername === dto.username;
-        if (!sameTarget) {
-          throw new BadRequestException('Enter the SMTP password: the saved password is only used for the saved host, port and username, with encryption.');
-        }
-        password = this.secretEncryption.decrypt(stored!.smtpPasswordEncrypted!);
-        usedStoredPassword = true;
-      }
       // Never the password or the recipient address, not even hashed — see AuditService.record's own doc comment.
       await this.auditService.record(manager, ctx, AuditAction.PLATFORM_CONFIG_SMTP_TESTED, {
         metadata: { host: dto.host, port: dto.port, encryption: dto.encryption, usedStoredPassword, testEmail: Boolean(dto.sendTo) },

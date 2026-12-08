@@ -4,6 +4,7 @@ import { AddressInfo, createServer, Server, Socket } from 'node:net';
 import { AuditAction } from '../audit/audit.service';
 import { AdminPanelService } from './admin-panel.service';
 import { TestSmtpDto } from './dto/test-smtp.dto';
+import { UpdateSmtpConfigDto } from './dto/update-smtp-config.dto';
 
 // The fake relay listens on 127.0.0.1, which the real assertPublicHost refuses by design; it is covered by its own spec.
 jest.mock('./utils/assert-public-host.util', () => ({ assertPublicHost: jest.fn().mockResolvedValue(undefined) }));
@@ -53,26 +54,42 @@ async function smtpWithoutStartTls(): Promise<{ port: number; verbs: string[]; c
 
 const ctx = { userId: 'u-1', organisationId: 'o-1' } as never;
 
-function build(opts: { nodeEnv?: string; stored?: Record<string, unknown> | null; stepUp?: jest.Mock; record?: jest.Mock }) {
+/** N1: the production refusal reads the repo's `isProductionRuntime(process.env)`, so the tests set NODE_ENV there. */
+async function inProduction<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    return await fn();
+  } finally {
+    process.env.NODE_ENV = previous;
+  }
+}
+
+function build(opts: { stored?: Record<string, unknown> | null; stepUp?: jest.Mock; record?: jest.Mock }) {
   const decrypt = jest.fn(() => 'stored-relay-password');
+  const encrypt = jest.fn(() => Buffer.from('new-ciphertext'));
   const record = opts.record ?? jest.fn().mockResolvedValue(undefined);
   const stepUp = opts.stepUp ?? jest.fn().mockResolvedValue(undefined);
-  const qb = { addSelect: () => qb, where: () => qb, getOne: jest.fn().mockResolvedValue(opts.stored ?? null) };
-  const manager = { createQueryBuilder: jest.fn(() => qb) };
+  const qb: { addSelect: jest.Mock; where: jest.Mock; getOne: jest.Mock } = {
+    addSelect: jest.fn(() => qb),
+    where: jest.fn(() => qb),
+    getOne: jest.fn().mockResolvedValue(opts.stored ?? null),
+  };
+  const manager = { createQueryBuilder: jest.fn(() => qb), update: jest.fn().mockResolvedValue(undefined), insert: jest.fn().mockResolvedValue(undefined) };
   const tenantContext = { runInTenantContext: jest.fn((_c: unknown, fn: (m: unknown) => unknown) => fn(manager)) };
-  const env = { get: jest.fn((k: string) => (k === 'NODE_ENV' ? (opts.nodeEnv ?? 'test') : undefined)) };
+  const env = { get: jest.fn(() => undefined) };
   const service = new AdminPanelService(
     tenantContext as never,
     { record } as never,
     env as never,
-    { decrypt } as never,
+    { decrypt, encrypt } as never,
     {} as never,
     {} as never,
     {} as never,
     {} as never,
     { assertRecentStepUp: stepUp } as never,
   );
-  return { service, decrypt, record, stepUp, qb };
+  return { service, decrypt, encrypt, record, stepUp, qb, manager, tenantContext };
 }
 
 describe('AdminPanelService.testSmtp (SMTP-TLS-01 follow-up, #373 review F1)', () => {
@@ -90,12 +107,33 @@ describe('AdminPanelService.testSmtp (SMTP-TLS-01 follow-up, #373 review F1)', (
     smtpHost: '127.0.0.1',
     smtpPort: fake.port,
     smtpUsername: 'relay-user',
+    smtpEncryption: 'starttls',
     smtpPasswordEncrypted: Buffer.from('ciphertext'),
     ...over,
   });
 
-  it('ABUSE: password omitted and a host other than the stored one -> 400; the stored password is never decrypted and no socket is opened', async () => {
-    const { service, decrypt, record } = build({ stored: storedFor({ smtpHost: 'smtp.saved.example' }) });
+  it('ABUSE: password omitted and a host other than the stored one -> 400; never decrypted, no socket; the attempt is audited in its own transaction', async () => {
+    const { service, decrypt, record, tenantContext } = build({ stored: storedFor({ smtpHost: 'smtp.saved.example' }) });
+    await expect(service.testSmtp(ctx, dto({}))).rejects.toBeInstanceOf(BadRequestException);
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(expect.anything(), ctx, AuditAction.PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED, {
+      metadata: { route: 'test', changes: ['host'], host: '127.0.0.1', port: fake.port, encryption: 'starttls' },
+    });
+    // The read and the refusal audit are two separate tenant transactions (the throw cannot roll the audit back).
+    expect(tenantContext.runInTenantContext).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(record.mock.calls)).not.toContain('stored-relay-password');
+    expect(fake.verbs).toEqual([]);
+  });
+
+  it('the hidden password column is selected by its PROPERTY path (the column name is never hydrated)', async () => {
+    const { service, qb } = build({ stored: storedFor() });
+    await service.testSmtp(ctx, dto({}));
+    expect(qb.addSelect).toHaveBeenCalledWith('pc.smtpPasswordEncrypted');
+  });
+
+  it('password omitted and nothing stored -> 400, no refusal audit, no socket', async () => {
+    const { service, decrypt, record } = build({ stored: null });
     await expect(service.testSmtp(ctx, dto({}))).rejects.toBeInstanceOf(BadRequestException);
     expect(decrypt).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
@@ -105,6 +143,7 @@ describe('AdminPanelService.testSmtp (SMTP-TLS-01 follow-up, #373 review F1)', (
   it.each([
     ['another port', { smtpPort: 1 }, {}],
     ['another username', { smtpUsername: 'someone-else' }, {}],
+    ['another encryption', { smtpEncryption: 'tls' }, {}],
     ['encryption none', {}, { encryption: 'none' }],
   ])('ABUSE: password omitted with %s -> 400, never decrypted, no AUTH', async (_n, storedOver, dtoOver) => {
     const { service, decrypt } = build({ stored: storedFor(storedOver) });
@@ -128,8 +167,10 @@ describe('AdminPanelService.testSmtp (SMTP-TLS-01 follow-up, #373 review F1)', (
     ['a username', { username: 'relay-user' }],
     ['a password', { username: undefined, password: 'typed' }],
   ])("ABUSE: production refuses encryption 'none' with %s (400, before the step-up and any socket)", async (_n, over) => {
-    const { service, stepUp, decrypt } = build({ nodeEnv: 'production', stored: storedFor() });
-    await expect(service.testSmtp(ctx, dto({ encryption: 'none', ...over } as Partial<TestSmtpDto>))).rejects.toBeInstanceOf(BadRequestException);
+    const { service, stepUp, decrypt } = build({ stored: storedFor() });
+    await inProduction(() =>
+      expect(service.testSmtp(ctx, dto({ encryption: 'none', ...over } as Partial<TestSmtpDto>))).rejects.toBeInstanceOf(BadRequestException),
+    );
     expect(stepUp).not.toHaveBeenCalled();
     expect(decrypt).not.toHaveBeenCalled();
     expect(fake.verbs).toEqual([]);
@@ -165,5 +206,89 @@ describe('AdminPanelService.testSmtp (SMTP-TLS-01 follow-up, #373 review F1)', (
     const { service } = build({ stored: null, record });
     await expect(service.testSmtp(ctx, dto({ password: 'typed-password' }))).rejects.toThrow('audit down');
     expect(fake.verbs).toEqual([]);
+  });
+});
+
+describe('AdminPanelService.updateSmtpConfig: the stored password stays bound to its target (SMTP-TLS-01, #373 re-review F1)', () => {
+  const saved = {
+    smtpHost: 'smtp.saved.example',
+    smtpPort: 2525,
+    smtpUsername: 'relay-user',
+    smtpEncryption: 'starttls',
+    smtpPasswordEncrypted: Buffer.from('ciphertext'),
+  };
+  const update = (over: Partial<UpdateSmtpConfigDto> = {}): UpdateSmtpConfigDto =>
+    ({ host: 'smtp.saved.example', port: 2525, encryption: 'starttls', username: 'relay-user', fromEmail: 'noreply@example.com', ...over }) as UpdateSmtpConfigDto;
+  const MESSAGE = 'Re-enter the SMTP password when changing the host, port, username or encryption';
+
+  it.each([
+    ['host', { host: 'smtp.attacker.example' }, ['host']],
+    ['port', { port: 2587 }, ['port']],
+    ['username', { username: 'someone-else' }, ['username']],
+    ['username removed', { username: undefined }, ['username']],
+    ['encryption', { encryption: 'tls' }, ['encryption']],
+    ['encryption none', { encryption: 'none' }, ['encryption', 'encryption_none']],
+  ])('ABUSE: a changed %s without a password -> 400, nothing written, the attempt audited (no secret)', async (_n, over, changes) => {
+    const { service, manager, record, encrypt, decrypt } = build({ stored: saved });
+    await expect(service.updateSmtpConfig(ctx, update(over as Partial<UpdateSmtpConfigDto>))).rejects.toThrow(new BadRequestException(MESSAGE));
+    expect(manager.update).not.toHaveBeenCalled();
+    expect(manager.insert).not.toHaveBeenCalled();
+    expect(encrypt).not.toHaveBeenCalled();
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0][2]).toBe(AuditAction.PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED);
+    expect(record.mock.calls[0][3]).toEqual({ metadata: expect.objectContaining({ route: 'update', changes }) });
+  });
+
+  it.each([
+    ['host', { host: 'smtp.new.example' }],
+    ['port', { port: 2587 }],
+    ['username', { username: 'new-user' }],
+    ['encryption', { encryption: 'tls' }],
+  ])('the same %s change WITH a new password succeeds (encrypted, written, audited as an update)', async (_n, over) => {
+    const { service, manager, record, encrypt } = build({ stored: saved });
+    await service.updateSmtpConfig(ctx, update({ ...over, password: 'new-relay-password' } as Partial<UpdateSmtpConfigDto>));
+    expect(encrypt).toHaveBeenCalledWith('new-relay-password');
+    expect(manager.update).toHaveBeenCalledTimes(1);
+    expect((manager.update.mock.calls[0] as unknown[])[2]).toMatchObject({ smtpPasswordEncrypted: Buffer.from('new-ciphertext') });
+    expect(record.mock.calls.map((c) => c[2])).toEqual([AuditAction.PLATFORM_CONFIG_SMTP_UPDATED]);
+    expect(JSON.stringify(record.mock.calls)).not.toContain('new-relay-password');
+  });
+
+  it('an unchanged target without a password keeps the stored password (only the from-fields change)', async () => {
+    const { service, manager, encrypt } = build({ stored: saved });
+    await service.updateSmtpConfig(ctx, update({ fromName: 'Crewflow' }));
+    expect(encrypt).not.toHaveBeenCalled();
+    expect((manager.update.mock.calls[0] as unknown[])[2]).toMatchObject({ smtpHost: 'smtp.saved.example', smtpPasswordEncrypted: saved.smtpPasswordEncrypted });
+  });
+
+  it('nothing stored yet: a first save without a password is allowed (there is no secret to move)', async () => {
+    const { service, manager } = build({ stored: null });
+    await service.updateSmtpConfig(ctx, update({ host: 'smtp.first.example' }));
+    expect(manager.insert).toHaveBeenCalledTimes(1);
+  });
+
+  it('ABUSE (chained): PATCH a new host without a password -> 400, then a test against that host -> 400; decrypt is never called', async () => {
+    const { service, manager, decrypt, record } = build({ stored: saved });
+    await expect(service.updateSmtpConfig(ctx, update({ host: 'smtp.attacker.example' }))).rejects.toThrow(new BadRequestException(MESSAGE));
+    expect(manager.update).not.toHaveBeenCalled();
+    // The row is unchanged (the mock still returns the saved target), so the test on the attacker host is refused too.
+    await expect(
+      service.testSmtp(ctx, { host: 'smtp.attacker.example', port: 2525, encryption: 'starttls', username: 'relay-user' } as TestSmtpDto),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(record.mock.calls.map((c) => [c[2], (c[3] as { metadata: { route: string } }).metadata.route])).toEqual([
+      [AuditAction.PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED, 'update'],
+      [AuditAction.PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED, 'test'],
+    ]);
+  });
+
+  it('the step-up comes first: a stale session is refused before any read or write', async () => {
+    const stepUp = jest.fn().mockRejectedValue(new ForbiddenException({ code: 'STEP_UP_REQUIRED' }));
+    const { service, manager, qb } = build({ stored: saved, stepUp });
+    await expect(service.updateSmtpConfig(ctx, update({ host: 'smtp.attacker.example' }))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(stepUp).toHaveBeenCalledWith(ctx, 'platform.smtp_config.update');
+    expect(qb.getOne).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 });

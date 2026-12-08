@@ -50,6 +50,12 @@ export const AuditAction = {
   PLATFORM_CONFIG_SMTP_UPDATED: 'platform_config.smtp_updated',
   /** SMTP-TLS-01 follow-up: an admin SMTP connection test (metadata: host, port, encryption, usedStoredPassword, testEmail; never a secret or address). */
   PLATFORM_CONFIG_SMTP_TESTED: 'platform_config.smtp_tested',
+  /**
+   * SMTP-TLS-01 (#373 re-review N2): a request that would have used the STORED SMTP password for another host, port,
+   * username or encryption (route update | test) was refused. Written in its own transaction (the refusal does not roll
+   * it back). Metadata: route, changes, host, port, encryption; never a secret.
+   */
+  PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED: 'platform_config.smtp_stored_password_refused',
   PLATFORM_CONFIG_MAINTENANCE_MODE_CHANGED: 'platform_config.maintenance_mode_changed',
   MANAGER_VENUE_ASSIGNED: 'manager.venue_assigned',
   MANAGER_VENUE_UNASSIGNED: 'manager.venue_unassigned',

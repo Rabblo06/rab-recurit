@@ -11268,11 +11268,15 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   accepted in production. A second actor, a platform admin (or a stolen platform-admin session), could call
   `POST /rest/v1/admin/config/smtp/test` with any public host, the saved username, no password and `encryption: 'none'`: the
   service decrypted the stored SMTP password and sent it, in clear text, to the host the caller named (credential exfiltration),
-  with no step-up and no audit row.
+  with no step-up and no audit row. A re-review found the same secret could be moved through the settings themselves:
+  `updateSmtpConfig` kept the stored password whenever the request omitted one, whatever host, port, username or encryption it
+  set, so a stepped-up session could PATCH the host to its own relay and then run the test against the now "saved" target.
 - **Where (before the fix):** `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts:37-38` (`secure` only for
   port 465, `requireTLS` never set); the same options in the admin probes `platform-admin/admin-health.service.ts:244-245` and
   `platform-admin/admin-panel.service.ts:303-304`; the admin SMTP test `admin-panel.service.ts:231-275` (stored password used for
-  any host, `encryption: 'starttls'` not enforced, no step-up, no audit, no timeouts); `environment/env.validation.ts:318`
+  any host, `encryption: 'starttls'` not enforced, no step-up, no audit, no timeouts); `updateSmtpConfig`
+  (`admin-panel.service.ts:156-159`, `passwordEncrypted = dto.password ? encrypt(dto.password) : existing?.smtpPasswordEncrypted`
+  for any new target); `environment/env.validation.ts:318`
   (production refusals had no rule for `EMAIL_SMTP_NO_TLS`).
 - **Root cause:** opportunistic STARTTLS (nodemailer `requireTLS` defaults to false); a development-only switch with no
   production refusal (fail-open configuration); a stored secret released to a caller-chosen destination without binding it to
@@ -11285,13 +11289,26 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   `EMAIL_DRIVER` says, so rab-api and rab-worker (the same `EnvironmentModule` validation) do not boot with it when
   `NODE_ENV=production`. Development, test and the two local compose harnesses that use a plain SMTP sink
   (`NODE_ENV=development`) are unchanged. Admin SMTP test (`AdminPanelService.testSmtp`, the service layer, so any caller is
-  bound): (1) with `NODE_ENV=production`, `encryption: 'none'` with a username or password is refused (400) before anything else;
+  bound): (1) in a production runtime (the repo's `isProductionRuntime(process.env)`, `throttler/rate-limit-bypass.ts`: `NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET` = production), `encryption: 'none'` with a username or password is refused (400) before
+  anything else;
   (2) `assertRecentStepUp(ctx, 'platform.smtp_config.test')` (new action in `STEP_UP_ACTIONS`, covered by
-  `lane-d-step-up-adoption.integration.spec.ts`) runs before any read or decrypt of the stored password; (3) the stored password
-  is used only when the request omits the password and `host`, `port` and `username` all equal the saved values and `encryption`
-  is not `none`; otherwise the request must carry the password (400, nothing decrypted); (4) a new audit action
-  `platform_config.smtp_tested` (catalogue: `security_configuration`, `warning`) is written in the same tenant transaction before
-  any socket opens, with host, port, encryption, whether the stored password was used and whether a test email was requested,
+  `lane-d-step-up-adoption.integration.spec.ts`) runs before any read or decrypt of the stored password; (3) **the stored
+  password is bound to the target it was saved for**, at both ends, by one helper (`storedSmtpTargetChanges`): host, port,
+  username and encryption must all equal the saved values and the encryption must not be `none`. `testSmtp` uses the stored
+  password only when the request omits the password and that holds (checked before any DNS lookup); otherwise 400, nothing
+  decrypted. `updateSmtpConfig` (after its own step-up, `platform.smtp_config.update`) refuses with 400 "Re-enter the SMTP
+  password when changing the host, port, username or encryption" when the request omits the password, a password is stored,
+  and any of the four differs or the encryption is `none`; neither update nor insert runs. So the saved target can only
+  change together with a password typed for it, and the stored password only ever reaches the host it was entered for. Both
+  refusals write `platform_config.smtp_stored_password_refused` (catalogue: `security_configuration`, `critical`; metadata:
+  route, the differing fields, host, port, encryption; never a secret) in a SEPARATE tenant transaction, so the 400 does not
+  roll it back. The hidden `smtp_password_encrypted` column is now read by its property path (`pc.smtpPasswordEncrypted`):
+  the column-name form used before was selected unaliased and never hydrated, so `getConfig`'s `hasPassword` was always
+  false and a stored password could not actually be found (the binding must hold against a working read, not rely on that
+  bug); (4) a new audit action
+  `platform_config.smtp_tested` (catalogue: `security_configuration`, `warning`) is written after the public-host check and
+  before any socket opens, with host, port, encryption, whether the stored password was used and whether a test email was requested,
   never the password; if the audit write fails, no connection is made; (5) `requireTLS` when the admin chose `starttls`, and
   10 s connection, greeting and socket timeouts; the transport is always closed.
 - **Worker retry behaviour (unchanged, stated so nobody assumes otherwise):** a relay that does not upgrade fails the send with
@@ -11308,19 +11325,29 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   `email/email-driver.factory.spec.ts`: the options passed to `nodemailer.createTransport` (ports 587 / 2525 / 25 require
   STARTTLS, unset `EMAIL_SMTP_NO_TLS` too, 465 implicit, plain only with `EMAIL_SMTP_NO_TLS=true`) and the pure helper.
   `platform-admin/admin-panel.smtp-test.spec.ts` (fake SMTP server, no STARTTLS): password omitted with a different host, port,
-  username or `encryption: 'none'` → 400, the stored password is never decrypted, no audit row, no socket; no recent step-up →
+  username, encryption or `encryption: 'none'` → 400, the stored password is never decrypted, no socket, the attempt audited in
+  its own transaction without a secret; the hidden column is selected by its property path; updateSmtpConfig: each changed
+  field (host, port, username, username removed, encryption, `none`) without a password → 400, no update, no insert, refusal
+  audited; the same change with a new password succeeds; an unchanged target keeps the stored password; chained abuse (PATCH
+  a new host without a password → 400, then a test against that host → 400, decrypt never called); no recent step-up →
   refused, nothing read, decrypted, audited or connected; production `none` with a username or with a password → 400 before
   step-up; `starttls` against the no-STARTTLS server → `ok: false`, the server never sees `AUTH`, the audit row has no secret;
   same saved target → decrypted once, `usedStoredPassword: true`, still no clear-text `AUTH`; audit write failure → no socket.
+  `lane-d-step-up-adoption.integration.spec.ts` (real database): the same chain over HTTP after a step-up; the row is
+  unchanged and two refusal rows are in `audit_log`, with no secret in any SMTP audit metadata.
   `environment/env.validation.production.spec.ts` (the refusal, also with `EMAIL_DRIVER=RESEND`) and
   `environment/env.validation.spec.ts` (production `validate()` throws with the name; false or unset boots; development and test
   still accept true).
 - **Residual:** `requireTLS` proves encryption, and Node verifies the relay's certificate by default (no SMTP transport sets
   `rejectUnauthorized: false`), but the relay itself sees every message (provider trust, unchanged). Outside production an admin
   may still run the test with `encryption: 'none'` and a typed password against a public host (development convenience; the
-  stored password is never released for `none`). In production, an admin who passes step-up can still send a password they type
+  stored password is never released for `none`, and it can no longer be re-pointed: changing host, port, username or
+  encryption needs the password again). In production, an admin who passes step-up can still send a password they type
   themselves to any public host (`assertPublicHost`): that is their own knowledge, not a stored secret, and every attempt is
-  audited. No web UI calls the test endpoint today (the console's email settings are read-only), so there is no step-up prompt
+  audited. An admin who knows the relay password can, of course, save a new target with it: the binding protects the stored
+  secret from sessions that do not know it, not from someone who does. The two new audit actions reach the security audit
+  sink (catalogue) but not the admin panel's Audit tab, whose allowlist is fixed by a SQL function (adding them needs a
+  migration; not in this PR). No web UI calls the test endpoint today (the console's email settings are read-only), so there is no step-up prompt
   to wire in `rab-front`; a future UI must use `features/auth/stepup`. `ETLS` retries cost a few extra connection attempts per
   job against a broken relay (accepted; see Worker retry behaviour).
 
