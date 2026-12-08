@@ -350,9 +350,15 @@ SMTP blocked?" and "Droplet limits"). With `EMAIL_DRIVER=SMTP`, set `EMAIL_SMTP_
 is not blocked (many relays offer 2525; the DigitalOcean template sets `EMAIL_SMTP_PORT=2525`, check that your relay
 offers it), or ask DigitalOcean support to lift the block, or use `EMAIL_DRIVER=RESEND` (HTTPS). The runtime lint
 (`verify-digitalocean.cjs --lint-env-file runtime`) refuses ports 25, 465 and 587, an unset port with the SMTP driver (the
-API's default is 587), and `EMAIL_SMTP_NO_TLS=true`. The driver uses implicit TLS only on port 465; on any other port it upgrades with STARTTLS when the relay
-offers it, but does **not** require it (see Q5, §10). **To confirm in the rehearsal:** the activation email of §4.12
+API's default is 587), and `EMAIL_SMTP_NO_TLS=true`. Since SMTP-TLS-01 (#373) the driver uses implicit TLS only on port
+465 and **requires** STARTTLS on every other port (2525 included): a relay that does not offer it is refused, never used
+in clear text. rab-api and rab-worker also refuse to boot in production with `EMAIL_SMTP_NO_TLS=true` (Q5, §10). Check
+that your relay offers STARTTLS on the port you choose. **To confirm in the rehearsal:** the activation email of §4.12
 arrives.
+
+**The admin panel's "test SMTP" action** (`POST /rest/v1/admin/config/smtp/test`) needs a recent step-up
+(`platform.smtp_config.test`) and the SMTP password typed in every time: it never uses a stored password. It tests the
+values you type, not the `EMAIL_SMTP_*` settings the Worker sends with; to test those, send a real email (§4.10 step 9).
 
 ### 4.8 Cloudflare DNS
 
@@ -778,17 +784,14 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 - **Q3 (owner):** an off-site, encrypted logical dump to R2 (plan §5.1) in addition to decision 53, before real payroll
   data? `RESTORE-DRILL.md` recommends it; decision 53 does not require it.
 - **Q4 (owner):** high availability later now means Advanced Edition (from $130/month), not "+$30" (§2 finding 1).
-- **Q5 (security finding, open; format of architecture §5.8).** Severity: **Medium** on DigitalOcean (the port block
-  rules out implicit TLS on 465). Actor: anyone on the network path between the droplet and the SMTP relay. Action: strips
-  the relay's `STARTTLS` capability from the greeting. Consequence: the Worker authenticates and sends in clear text, so
-  the SMTP credentials and the message bodies (password-reset and invitation links) are readable. Where:
-  `packages/rab-server/src/engine/core-modules/email/email-driver.factory.ts` (the SMTP case, lines 33-40) builds the
-  transport with `secure` only for port 465 and never sets nodemailer's `requireTLS`; `EMAIL_SMTP_NO_TLS=true` is not
-  refused in production. Root cause: opportunistic STARTTLS. Fix (a separate code PR, not this runbook): `requireTLS:
-  true` whenever TLS is not explicitly disabled, and a production refusal of `EMAIL_SMTP_NO_TLS=true`. Regression test:
-  the factory spec asserts `requireTLS` in production, and a send to an SMTP test server that offers no STARTTLS fails.
-  Until it lands: prefer `EMAIL_DRIVER=RESEND` (HTTPS), or accept the risk explicitly for SMTP on a non-blocked port.
-  (The fix is open as #373; whichever of #332 and #373 merges second updates this entry and §4.7a.)
+- **Q5 (security finding, FIXED by SMTP-TLS-01, #373; `THREAT-MODEL.md` SMTP-TLS-01).** Was: Medium on DigitalOcean (the
+  port block rules out implicit TLS on 465); anyone on the network path could strip the relay's `STARTTLS` capability, and
+  the Worker then authenticated and sent in clear text (SMTP credentials, password-reset and invitation links). Now:
+  `email/smtp-tls-options.ts` gives implicit TLS on port 465 only and `requireTLS` on every other port, so a relay without
+  STARTTLS is refused (the send fails with `ETLS`; nothing is sent in clear text); production refuses
+  `EMAIL_SMTP_NO_TLS=true` at boot (rab-api and rab-worker). The admin "test SMTP" action needs a step-up and a typed
+  password every time and never uses a stored password. What stays with you: choose a relay that offers STARTTLS on a
+  non-blocked port (2525 in the template), or use `EMAIL_DRIVER=RESEND` (HTTPS); the relay itself still sees every message.
 - **Q6 (owner):** where the web console runs on Cloudflare (Workers static assets for workspace host names, or Pages
   without them, §4.8a), and who writes and reviews the Worker / headers configuration (not committed today).
 - **A1:** PostgreSQL 16 (matches the evidence); 17 or 18 also work with the image.
