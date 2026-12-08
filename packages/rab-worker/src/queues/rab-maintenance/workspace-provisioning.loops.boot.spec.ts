@@ -9,7 +9,10 @@ jest.mock('@rab/server/database/postgres/index', () => ({
   probePgSessionAffinity: async () => ({ pidA: 1, pidB: 2 }),
   createPgClient: () => ({}),
 }));
-jest.mock('@rab/server/database/boot-checks/database-boot-gates', () => ({ checkSchemaCompatibility: async () => ({ warnings: [] }) }));
+jest.mock('@rab/server/database/boot-checks/database-boot-gates', () => ({
+  checkSchemaCompatibility: async () => ({ warnings: [] }),
+  readSchemaCompatibilityFingerprint: async () => '1:aa:bb',
+}));
 jest.mock('./workspace-provisioning.job', () => ({ runWorkspaceProvisioningCycle: jest.fn() }));
 jest.mock('./workspace-core-orphans.job', () => ({ runWorkspaceCoreOrphanCycle: jest.fn() }));
 jest.mock('./workspace-schema-drift.job', () => ({ runWorkspaceSchemaDriftCycle: jest.fn() }));
@@ -38,7 +41,12 @@ describe('startWorkspaceProvisioningLoops under the in-process retry (F3)', () =
   it('after N transient first-connection failures: one client per attempt, every failed one closed, loops registered once', async () => {
     mockClients.failFirst = 3;
     const registered: string[] = [];
-    const runtime = { every: (loop: { name: string }) => void registered.push(loop.name), isShuttingDown: false };
+    // Idle-quiet G: the provisioning cycle is started through runOnce (the start-up cycle), the daily loops through every.
+    const runtime = {
+      every: (loop: { name: string }) => void registered.push(loop.name),
+      runOnce: async (loop: { name: string }) => (registered.push(loop.name), 'idle'),
+      isShuttingDown: false,
+    };
     const logger = { log: () => undefined, warn: () => undefined, error: () => undefined };
     const delays: number[] = [];
     const handle = await retryTransientBootStep(

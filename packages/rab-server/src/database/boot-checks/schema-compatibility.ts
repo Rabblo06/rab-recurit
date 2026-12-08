@@ -387,3 +387,31 @@ export async function checkSchemaCompatibility(query: CompatibilityQuery, option
   assertSchemaCompatible(assessment, options.label);
   return assessment;
 }
+
+// ------------------------------------------------------------------------------------------------ cheap re-check (idle-quiet G)
+
+/**
+ * Idle-quiet G: a FINGERPRINT of exactly the two facts `checkSchemaCompatibility` reads for a caller that does not scan
+ * workspaces (the in-process provisioner): the set of ledger names in `core.migrations` and the body of
+ * `core.provision_workspace(uuid)`. Both are hashed SERVER-SIDE, so one row of about 150 bytes crosses the wire instead of
+ * every ledger name (295 rows) and the 165 KB function body. The verdict of the full check is a pure function of those two
+ * facts plus code constants, so an unchanged fingerprint means an unchanged verdict; any change (a migration added, removed
+ * or renamed, any byte of the function body) changes the fingerprint and the caller runs the full check again.
+ *
+ * It never decides compatibility on its own: it only says "nothing changed since the full check whose verdict is cached"
+ * (rab-worker provisioning-compatibility-cache.ts). sha256 (pg_catalog, PostgreSQL 11+), not md5, so a FIPS-mode server
+ * that disables md5() does not break it. Ordered by name with the "C" collation, so the aggregate never depends on the
+ * database's locale. A missing function hashes to NULL ("missing" below), a distinct value.
+ */
+export const SCHEMA_COMPATIBILITY_FINGERPRINT_SQL =
+  `SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", ` +
+  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, ',' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", ` +
+  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"`;
+
+/** The fingerprint as one comparable string: `<ledger count>:<ledger sha256 | empty>:<function sha256 | missing>`. Throws on a read failure. */
+export async function readSchemaCompatibilityFingerprint(query: CompatibilityQuery): Promise<string> {
+  const rows = (await query(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL)) as Array<{ migrationCount: number | string | null; migrationsSha256: string | null; provisionFunctionSha256: string | null }>;
+  const row = rows[0];
+  if (!row) throw new Error('schema compatibility fingerprint: no row returned');
+  return `${Number(row.migrationCount ?? 0)}:${row.migrationsSha256 ?? 'empty'}:${row.provisionFunctionSha256 ?? 'missing'}`;
+}

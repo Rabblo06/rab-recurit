@@ -60,6 +60,11 @@ export interface WorkerJobDependencies {
   timerTriggerOutcomes?: (kind: TimerTriggerKind, outcome: TimerTriggerOutcome) => void;
   /** Phase D-Q4b: the trigger producer, for no-show / late clock-in arming in both shift-monitor paths. Absent ⇒ never arms. */
   timerTriggers?: TimerTriggerArmProducer;
+  /**
+   * Idle-quiet G: wakes the in-process workspace provisioning cycle (the `crewflow-workspace-provisioning` consumer calls it).
+   * main.ts points it at the loops once they exist; absent ⇒ the consumer does nothing (the start-up cycle and the sweep cover it).
+   */
+  workspaceProvisioningWake?: { wake(): void };
 }
 
 /**

@@ -276,7 +276,7 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
     const pg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: ownerUrl }, { processRole: 'worker' });
     const runs: Array<{ name: string; run: () => Promise<unknown> }> = [];
     const errors: string[] = [];
-    const runtime = { every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), isShuttingDown: false };
+    const runtime = { every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), runOnce: (def: { name: string; run: () => Promise<unknown> }) => (runs.push(def), Promise.resolve('idle')), isShuttingDown: false };
     const loops = await startWorkspaceProvisioningLoops({
       pg,
       endpoint: 'primary',
@@ -296,7 +296,7 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
     const current = await startWorkspaceProvisioningLoops({
       pg,
       endpoint: 'primary',
-      runtime: { every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), isShuttingDown: false } as never,
+      runtime: { every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), runOnce: (def: { name: string; run: () => Promise<unknown> }) => (runs.push(def), Promise.resolve('idle')), isShuttingDown: false } as never,
       logger,
       intervalMs: 60_000,
       expectedMigrations: applied,
@@ -331,7 +331,7 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
       startWorkspaceProvisioningLoops({
         pg,
         endpoint: 'primary',
-        runtime: { every: () => undefined, isShuttingDown: false } as never,
+        runtime: { every: () => undefined, runOnce: () => Promise.resolve('idle'), isShuttingDown: false } as never,
         logger,
         intervalMs: 60_000,
         expectedMigrations: ['x'],
@@ -352,7 +352,7 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
     const applied = (await admin.query<Array<{ name: string }>>(`SELECT name FROM core.migrations ORDER BY timestamp, id`)).map((r) => r.name);
     const runs: Array<{ name: string; run: () => Promise<unknown> }> = [];
     const runtime = {
-      every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def),
+      every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), runOnce: (def: { name: string; run: () => Promise<unknown> }) => (runs.push(def), Promise.resolve('idle')),
       get isShuttingDown() {
         return isShuttingDown();
       },

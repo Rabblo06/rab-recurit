@@ -831,9 +831,10 @@ services:
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
       S3_SERVER_SIDE_ENCRYPTION: NONE
-      # The owner's "feel instant" onboarding pin (5 s instead of the 60 s code default), now read by the in-process
-      # workspace provisioner (Agent 2 interface). OWNER DECISION to relax it.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "5"
+      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the code default, 300 s, backing off to 20 min while
+      # empty). Onboarding stays prompt: the API wakes the Worker on demand after each workspace commit. Inherited by
+      # digitalocean/docker-compose.digitalocean.yml.
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       PG_POOL_MAX_CONNECTIONS: "12"
       CREWFLOW_RUNTIME_ISOLATION: enforce
       # O3 C1/C2 (like Twenty): the Worker never migrates and only CONSUMES the job schedulers the API registers (production

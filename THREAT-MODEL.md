@@ -12839,3 +12839,92 @@ Reversal:   drop isOwnerPasswordMismatch from the identity bootStep, drop Schema
   `workspace-provisioning.loops.boot.spec.ts` (N transient failures: every failed client closed, loops registered once),
   `schema-wait.spec.ts` (named pending timeout), `database-boot-gate-rules.spec.ts` (the unreachable gate refusal carries its
   driver code; gate decisions carry none).
+
+## 2026-12-08 — idle-quiet G: on-demand workspace provisioning, a cached schema-compatibility check, no idle provisioning session (branch perf/idle-provisioner-loop, stacked on fix/worker-boot-retry #383; NEW SQL: one read-only statement, owner review first)
+
+- **Problem:** the Worker's in-process provisioner polled every 5 s (production pin). Every cycle ran the provisioner-strict
+  schema check: it read every name in `core.migrations` (295 rows) and the whole 164,891-byte body of
+  `core.provision_workspace(uuid)`, about 180 KB a cycle, about 130 MB and 4,300 statements an hour, on a session held open
+  for the life of the process. Neon could never scale to zero.
+- **Control 1, on-demand wake (ids only, a hint):** after the transaction that creates a workspace (`createFor`) or replays a
+  CREATING / FAILED one (`create` idempotent replay) COMMITS, `WorkspaceProvisioningWakeService` (engine/core-modules) enqueues
+  one `workspace-provisioning-wake` job on the new `crewflow-workspace-provisioning` consumer queue through
+  `AfterCommitPublisher` (a rollback publishes nothing; at most one per transaction, 16 in flight, fail-fast producer, a
+  publish failure is logged and never fails the request). The payload is exactly `{organisationId, workspaceId}` (registry:
+  organisation scope, legacy prefix, `attempts: 1`, no backoff, 10 s delay so the API's own server-path build normally wins).
+  The organisationId is the verified context's, never a client value.
+  - The Worker consumer validates the payload (exactly those two keys, both UUIDs; anything else is an UnrecoverableError and
+    wakes nothing) and then only WAKES the provisioning cycle. It passes no id on: the cycle re-reads every pending
+    workspace from the registry under the advisory lock, with the unchanged identity assertion (`current_user = crewflow`)
+    and the unchanged schema check, exactly as a timed cycle did. The ids select nothing and authorise nothing.
+  - **Forged or replayed job:** anyone who can write to the BullMQ Redis can already enqueue any job. A forged wake can only
+    cause an extra provisioning cycle (about 8 statements); cycles never overlap (one cycle, at most one queued follow-up,
+    consumer concurrency 1), so a flood costs database wake time, not integrity. It cannot pick a workspace, a schema name, a
+    status or an organisation.
+- **Control 2, safety sweep:** a lost wake (Redis down at commit, a Worker restart) is picked up by the sweep:
+  `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` now 5..3600, default 300, production and QA 300 (image, production, local-build,
+  QA compose; DigitalOcean inherits image.yml), doubling while sweeps find nothing up to 4x (at most 3600 s); any work, wake,
+  failure or refusal returns to the base interval. A full batch (10 attempted with progress) runs the next cycle at once.
+- **Control 3, cached schema check (same protection, fewer runs):** the FULL `checkSchemaCompatibility` (process
+  'provisioner', unchanged) runs at the first cycle after start and whenever a server-side fingerprint changes:
+  `count(core.migrations)`, SHA-256 of the migration names sorted with COLLATE "C", SHA-256 of the `provision_workspace`
+  body. Its verdict, pass OR refusal, is cached against that fingerprint and reused only while the fingerprint is unchanged.
+  A verdict is cached only when the fingerprint read before and after the full check agree (a migration landing during the
+  check is re-checked next cycle). An unreadable fingerprint, a failed full check that is not a SchemaCompatibilityError, or
+  a missing function (`'missing'` in the fingerprint) fails the cycle or keeps the refusal: fail closed. The ledger ahead /
+  pending / interleaved and unknown / behind / ahead function refusals are the full check's own and unchanged. SHA-256 (not
+  md5) so a FIPS-mode server cannot disable it. The fingerprint covers exactly the two inputs the per-cycle check read
+  before; nothing that check did not cover is now uncovered.
+- **Control 4, no idle provisioning session:** `ReconnectingPgClient.release()` ends the provisioning connection after every
+  cycle (in `finally`, also after a refusal or failure). The next cycle reconnects and re-applies `SET ROLE crewflow` through
+  the same `onConnect`, then re-asserts identity, so a fresh session can never skip the identity check. Session-level
+  advisory locks die with the session, so a release can never leave the provisioning lock held. Between sweeps the loop
+  runs zero statements and holds zero sessions.
+- **Unchanged:** the provisioner identity check (`assertProvisioningIdentity`, `actAsProvisioningRole`), the start-up session
+  probe, the deployment identity, the advisory lock, the bounded lock wait, the daily drift and orphan loops, the server
+  path (`createFor` still builds the schema inline when it can).
+
+New SQL (read-only, one statement, run by the provisioning session as `crewflow`; replaces the per-cycle ledger and
+function-body reads except at start and on a fingerprint change):
+
+```sql
+SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, ',' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"
+```
+
+```
+SECURITY TRADE-OFF (IDLE-G-1): the schema check is reused while a fingerprint is unchanged
+Decision:   the full provisioner-strict check runs at start and on a fingerprint change, not every cycle.
+Reason:     owner's idle-quiet goal: the per-cycle check shipped ~180 KB and kept Neon awake.
+Risk:       a change to core.migrations or the provision function that kept the same count and both SHA-256 values would be
+            missed; this needs a SHA-256 collision.
+Mitigation: both verdicts are cached (a refusal stays a refusal); before/after fingerprints must agree to cache; any read
+            error fails the cycle; a restart always re-runs the full check.
+Reversal:   call checkSchemaCompatibility directly in compatibleForThisCycle (drop ProvisioningCompatibilityCache).
+```
+
+```
+SECURITY TRADE-OFF (IDLE-G-2): a lost wake waits for the safety sweep
+Decision:   a DEFERRED or FAILED-retry workspace is built about 10 s after commit when the wake arrives (was within 5 s), and
+            within the sweep (5 to 20 min in production) when the wake is lost.
+Reason:     a 5 s poll is the idle cost this change removes.
+Risk:       availability only: a manager whose wake was lost waits longer for a non-READY workspace. Nothing is skipped.
+Mitigation: the server path still builds READY inline in the request; a Worker restart runs a cycle at once; the sweep base
+            is configurable down to 5 s.
+Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep then backs off only to 20 s).
+```
+
+- **Residuals:** (1) the BullMQ scan lock still holds its own session-lock connection and pool between scans (about 3 idle
+  sessions, 2 statements per scan); not changed here, noted as the next idle-quiet opportunity. (2) A wake enqueued while the
+  Worker is down is consumed when it starts; that cycle and the start-up cycle may run back to back (harmless).
+- **Tests:** `manager-workspace.provisioning-wake.spec.ts` (one wake after commit with ids only and the exact job id and
+  delay; nothing before commit; a rollback publishes nothing; replay of CREATING / FAILED wakes, READY does not; refused
+  scope / no transaction publishes nothing), `queue-registry.spec.ts` (new queue: organisation scope, payload keys,
+  attempts 1, abuse cases), `workspace-provisioning.loops.idle.spec.ts` (fake timers plus a statement spy: boot runs the full
+  check once and closes the session; zero statements and no session between sweeps; backoff 300→600→1200 s; an idle sweep
+  reads only the fingerprint; a wake builds a pending workspace; coalesced wakes run one follow-up; the sweep picks up a
+  missed request; a ledger-ahead database is refused before any lock or discovery and stays refused on the fingerprint
+  alone; a changed provision_workspace body re-runs the full check and an unknown literal is refused; a missing migration is
+  refused and provisioning resumes when it is restored; shutdown leaves no timer or session),
+  `provisioning-compatibility-cache.spec.ts` (fingerprint moved during the full check: nothing cached; read errors throw),
+  `workspace-provisioning-wake.processors.spec.ts` (malformed payloads fail closed and wake nothing),
+  `reconnecting-pg-client.spec.ts` (release: fresh session, no backoff, no reconnect line, no-op after close).
