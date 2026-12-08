@@ -33,7 +33,9 @@ test('Staff: white selected rows, charcoal checked + indeterminate boxes, refere
   await releaseTime(page);
   const bar = page.getByRole('toolbar', { name: 'Bulk actions for selected records' });
   await expect(bar).toContainText('Selected: 2');
-  await expect(bar.getByRole('button')).toHaveText(['Activate', 'Deactivate', 'Send Email', 'Delete']);
+  // New UI: Delete is a hold-to-confirm button named "Hold to delete N" (its label is painted twice for the fill edge).
+  await expect(bar.getByRole('button')).toHaveText(['Activate', 'Deactivate', 'Send Email', /Hold to delete 2/]);
+  await expect(bar.getByRole('button', { name: 'Hold to delete 2', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Clear selection' })).toBeVisible();
   // Centred over the main content (not the whole window) and above the list footer.
   const [dock, main, footer] = await Promise.all([page.locator('.bulk-action-dock').boundingBox(), page.locator('.main-content').boundingBox(), page.locator('.list-footer').boundingBox()]);
@@ -79,42 +81,49 @@ test('account menu: real profile, permitted actions with icons, opens upward', a
 });
 
 test('Operations + : categories, search, each category, duplicate refusal, link validation, add, remove', async ({ page }) => {
-  // Virtual time (support/virtual-time.ts) for the one step whose result depends on a timer chain (see the Record step).
+  // Virtual time (support/virtual-time.ts) for the steps whose result depends on a timer chain (see the Record step).
   await useVirtualTime(page);
   await fixtures(page);
   await page.goto('/');
-  const plus = page.getByRole('button', { name: 'Add menu item' });
-  await plus.click();
+  // New UI (owner-approved, shell/SidebarNavigation.tsx): sidebar items are added in the workspace layout edition, opened
+  // by "Edit workspace layout"; each editable section has its own "+", every change stays a draft until "Save layout",
+  // and Cancel discards it. Object, View and Record shortcuts are added as soon as they are chosen; Folder creates
+  // "New folder" (renamed inline); Link still validates the address and confirms name, icon and folder.
+  await page.getByRole('button', { name: 'Edit workspace layout' }).click();
+  await expect(page.getByRole('region', { name: 'Workspace layout edition' })).toBeVisible();
+  const operations = page.getByRole('navigation', { name: 'Operations' });
+  // The section's own "+" at the end of its list (the header "+" opens the same menu at the top).
+  const plus = operations.getByRole('button', { name: 'Add menu item to Operations' }).last();
   const pop = page.locator('.add-menu');
+  await plus.click();
   await expect(pop.locator('.add-menu-row')).toHaveText([/Object/, /View/, /Record/, /Folder/, /Link/]);
   await page.screenshot({ path: path.join(OUT, '5a-add-menu.png'), clip: { x: 0, y: 250, width: 560, height: 520 } });
 
-  // Object → Shifts → confirm → added. The filtered list appears only after the step transition's frames have run, so
-  // it is waited for on virtual time too (see the Record step below for why).
+  // Object: something already in the sidebar is shown but cannot be added twice (duplicate refusal) …
   await freezeTime(page);
   await pop.getByRole('button', { name: /^Object/ }).click();
-  await pop.getByRole('textbox', { name: /Search/ }).fill('shif');
+  const search = pop.getByRole('textbox', { name: /Search/ });
+  await search.fill('shif');
   const rowTexts = () => pop.locator('.add-menu-row').allInnerTexts();
-  await advanceUntil(page, async () => JSON.stringify(await rowTexts()) === JSON.stringify(['Shifts']));
+  await advanceUntil(page, async () => (await rowTexts()).some((text) => /^Shifts\s*· Already in sidebar$/.test(text)));
   await releaseTime(page);
-  await expect(pop.locator('.add-menu-row')).toHaveText(['Shifts']);
+  await expect(pop.getByRole('button', { name: 'Shifts · Already in sidebar', exact: true })).toBeDisabled();
+  await expect(pop.getByRole('button', { name: 'Open Shifts', exact: true })).toBeEnabled(); // the existing operational views stay available
+  // … while a page that is not there yet is added at once.
+  await search.fill('venue off');
+  await expect(pop.locator('.add-menu-row')).toHaveText(['Venue Offers']);
   await page.screenshot({ path: path.join(OUT, '5b-object.png'), clip: { x: 0, y: 250, width: 560, height: 520 } });
-  await pop.locator('.add-menu-row', { hasText: 'Shifts' }).click();
-  await pop.getByRole('button', { name: 'Add' }).click();
-  await expect(page.getByLabel('Your shortcuts').getByRole('link', { name: 'Shifts' })).toBeVisible();
-
-  // Duplicate is refused
-  await plus.click();
-  await pop.getByRole('button', { name: /^Object/ }).click();
-  await pop.locator('.add-menu-row', { hasText: 'Shifts' }).click();
-  await expect(pop.getByRole('alert')).toHaveText('That is already in your sidebar.');
-  await pop.getByRole('button', { name: 'Back' }).click();
+  await pop.locator('.add-menu-row', { hasText: 'Venue Offers' }).click();
+  await expect(pop).toHaveCount(0);
+  const list = operations.getByLabel('Your shortcuts');
+  await expect(list.getByRole('link', { name: 'Venue Offers' })).toBeVisible();
 
   // View
+  await plus.click();
   await pop.getByRole('button', { name: /^View/ }).click();
   await page.screenshot({ path: path.join(OUT, '5c-view.png'), clip: { x: 0, y: 250, width: 560, height: 560 } });
   await pop.locator('.add-menu-row', { hasText: 'Offers · Pending' }).click();
-  await pop.getByRole('button', { name: 'Add' }).click();
+  await expect(list.getByRole('button', { name: 'Offers · Pending', exact: true })).toBeVisible();
 
   // Record (server-scoped search). The result needs a chain of page timers: the step transition's frames, the 250 ms
   // search debounce, then React Query's setTimeout(0) notifications around the /search response. The fixtures pin the
@@ -133,15 +142,17 @@ test('Operations + : categories, search, each category, duplicate refusal, link 
   await releaseTime(page);
   await expect(staffRow).toBeVisible();
   await page.screenshot({ path: path.join(OUT, '5d-record.png'), clip: { x: 0, y: 250, width: 560, height: 520 } });
-  await pop.locator('.add-menu-row', { hasText: 'Staff Test 1' }).click();
-  await pop.getByRole('button', { name: 'Add' }).click();
+  await staffRow.click();
+  await expect(list.getByRole('button', { name: 'Staff Test 1', exact: true })).toBeVisible();
 
-  // Folder
+  // Folder: created as "New folder" with its name already in inline edit; type the name, Enter.
   await plus.click();
   await pop.getByRole('button', { name: /^Folder/ }).click();
-  await pop.getByLabel('Name').fill('Weekend');
+  await expect(list.getByLabel('Folder name')).toHaveValue('New folder');
+  await list.getByLabel('Folder name').fill('Weekend');
+  await list.getByLabel('Folder name').press('Enter');
+  await expect(list.locator('.shortcut-folder .shortcut-item', { hasText: 'Weekend' })).toBeVisible();
   await page.screenshot({ path: path.join(OUT, '5e-folder.png'), clip: { x: 0, y: 250, width: 560, height: 520 } });
-  await pop.getByRole('button', { name: 'Add' }).click();
 
   // Link: unsafe refused, https accepted into the folder
   await plus.click();
@@ -154,22 +165,29 @@ test('Operations + : categories, search, each category, duplicate refusal, link 
   await pop.getByLabel('Add to').selectOption({ label: 'Weekend' });
   await page.screenshot({ path: path.join(OUT, '5f-link.png'), clip: { x: 0, y: 250, width: 560, height: 560 } });
   await pop.getByRole('button', { name: 'Add' }).click();
+  await expect(list.locator('.shortcut-folder', { hasText: 'Weekend' }).getByRole('link', { name: /docs\.example\.com/ })).toBeVisible();
 
-  const list = page.getByLabel('Your shortcuts');
+  // Nothing is stored until Save layout.
+  await page.getByRole('button', { name: 'Save layout' }).click();
+  // Its "Saved on this device" confirmation shows for only ~0.2 s, so persistence is proven by the reload below instead.
+  await expect(page.getByRole('button', { name: 'Edit workspace layout' })).toBeVisible();
   await expect(list.getByRole('link', { name: /docs\.example\.com/ })).toHaveAttribute('rel', 'noopener noreferrer');
   await page.screenshot({ path: path.join(OUT, '5g-sidebar-with-shortcuts.png'), clip: { x: 0, y: 0, width: 260, height: 900 } });
 
-  // Opening a record shortcut opens the existing detail experience; a view opens the filtered list.
+  // Opening a view shortcut opens the filtered list.
   await list.getByRole('button', { name: 'Offers · Pending', exact: true }).click();
   await expect(page).toHaveURL(/\/offers\?status=pending$/);
 
   // Persisted per user + workspace on this device: survives a reload.
   await page.reload();
-  await expect(page.getByLabel('Your shortcuts').getByRole('link', { name: 'Shifts' })).toBeVisible();
-  // Remove (shortcut only — nothing else changes)
-  await page.getByRole('button', { name: 'Options for Shifts' }).click();
+  await expect(page.getByRole('navigation', { name: 'Operations' }).getByLabel('Your shortcuts').getByRole('link', { name: 'Venue Offers' })).toBeVisible();
+  // Remove (shortcut only — nothing else changes), again inside the layout edition and only once saved.
+  await page.getByRole('button', { name: 'Edit workspace layout' }).click();
+  await page.getByRole('button', { name: 'Options for Venue Offers' }).click();
   await page.getByRole('menuitem', { name: 'Remove from sidebar' }).click();
-  await expect(page.getByLabel('Your shortcuts').getByRole('link', { name: 'Shifts' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save layout' }).click();
+  await expect(page.getByRole('button', { name: 'Edit workspace layout' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Operations' }).getByRole('link', { name: 'Venue Offers' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Shifts', exact: true }).first()).toBeVisible(); // the real nav item is untouched
 });
 
@@ -244,7 +262,7 @@ test('Settings active selection uses the same white highlight', async ({ page })
   await fixtures(page);
   await page.goto('/settings/account');
   const current = page.getByRole('complementary', { name: 'Settings navigation' }).locator('[aria-current="page"]');
-  await expect(current).toHaveAttribute('aria-label', 'Account');
+  await expect(current).toHaveAttribute('aria-label', 'Accounts');
   expect(await current.locator('.nav-active-pill').evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgb(255, 255, 255)');
   await page.screenshot({ path: path.join(OUT, '9-settings-active.png'), clip: { x: 0, y: 0, width: 560, height: 600 } });
 });
@@ -290,6 +308,9 @@ test('narrow (390px): the dock keeps readable labels — first action inline, th
   await expect(bar.getByRole('button')).toHaveText(['Activate', 'More']);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await bar.getByRole('button', { name: 'More' }).click();
-  await expect(page.getByRole('menu', { name: 'More bulk actions' }).getByRole('menuitem')).toHaveText(['Deactivate', 'Send Email', 'Delete']);
+  // Delete is the hold-to-confirm item ("Hold to delete N"), a menu item like the others.
+  const more = page.getByRole('menu', { name: 'More bulk actions' });
+  await expect(more.getByRole('menuitem')).toHaveText(['Deactivate', 'Send Email', /Hold to delete 1/]);
+  await expect(more.getByRole('menuitem', { name: 'Hold to delete 1', exact: true })).toBeVisible();
   await page.screenshot({ path: path.join(OUT, '10-narrow-dock.png') });
 });
