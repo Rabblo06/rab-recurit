@@ -407,7 +407,11 @@ export class UpgradeRun {
       this.freshReplay = replay;
     }
     if (force) log('WARNING: upgrade --force: the previous-version check is skipped; every logbook row of this run is marked forced');
-    if (minor !== null && ledgerExists && (decision.kind === 'continue' || decision.kind === 'forced')) await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
+    // Re-review L2 of 7ba029728: a fresh replay runs the .0's instance commands in afterApply (after every migration) anyway,
+    // so the patch's "resume the .0 first" gate does not apply to it (it would refuse 65: the .0's migrations step never completed).
+    if (minor !== null && ledgerExists && !this.freshReplay && (decision.kind === 'continue' || decision.kind === 'forced')) {
+      await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
+    }
     return decision;
   }
 

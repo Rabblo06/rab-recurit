@@ -417,6 +417,29 @@ describe('fresh-install replay rule: through the runner', () => {
     expect(mockLedger.map((x) => x.name)).toEqual([migrationsStepName('0.8.0'), migrationsStepName('0.7.0'), CUTOVER, migrationsStepName('0.8.0'), migrationsStepName('0.8.1')]);
   });
 
+  it('L2: the .0 has an instance command: after a failed fresh 0.8.0 post-check, the 0.8.1 start replays 0.7.0 and runs the .0 command after the migrations (no 65)', async () => {
+    const probe08: UpgradeCommand = { name: 'Probe08', timestamp: 1786995200001, run: async () => undefined };
+    seedFailedMigrations('0.8.0');
+    const lines: string[] = [];
+    const r = new UpgradeRun({
+      codeVersion: '0.8.1',
+      previousVersions: PREVIOUS_081,
+      upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+      force: false,
+      log: (l) => lines.push(l),
+      registry: { '0-7': [cutover], '0-8': [probe08] },
+      workspaceRegistry: {},
+      host: {} as never,
+    });
+    await start(r, false);
+    expect(r.report.decision).toBe('continue');
+    expect(lines.filter((l) => l.startsWith('upgrade fresh-install decision:'))).toEqual(['upgrade fresh-install decision: fresh-replay; earlier release(s) with instance commands: 0.7.0']);
+    const names = mockLedger.map((x) => `${x.name}:${x.status}`);
+    expect(names).toContain(`${commandStepName('0.8.0', probe08)}:completed`);
+    expect(names.indexOf(`${CUTOVER}:completed`)).toBeLessThan(names.indexOf(`${commandStepName('0.8.0', probe08)}:completed`));
+    expect(names[names.length - 1]).toBe(`${migrationsStepName('0.8.1')}:completed`);
+  });
+
   it('R2: a completed 0.8.0 line without 0.7.0 (a --force history) WARNs on every 0.8.1 start, naming every missing step', async () => {
     mockState.ledgerExists = true;
     mockLedger.push({ name: migrationsStepName('0.8.0'), status: 'completed', attempt: 1, v: '0.8.0', forced: true });
