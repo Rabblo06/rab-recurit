@@ -187,6 +187,26 @@ test('runtime.env: a budget above the 2 GiB plan, a second API or Worker, or a p
 
 // ---------------------------------------------------------------------------------------------------------- Redis ACL
 
+test('runtime.env: an SMTP port DigitalOcean blocks (25, 465, 587), an unset port with SMTP, or EMAIL_SMTP_NO_TLS=true is refused', () => {
+  const r = v.digitalOceanRuntimeText();
+  assert.match(r, /^EMAIL_SMTP_PORT=2525$/m, 'the DigitalOcean template sets the non-blocked port');
+  assert.deepEqual(v.lintRuntimeEnv(r), []);
+  for (const port of ['25', '465', '587']) {
+    assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_PORT', port)), new RegExp(`EMAIL_SMTP_PORT: ${port} is blocked outbound on DigitalOcean droplets`));
+  }
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_PORT', null)), /EMAIL_SMTP_PORT: must be set with EMAIL_DRIVER=SMTP/);
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_PORT', '')), /EMAIL_SMTP_PORT: must be set with EMAIL_DRIVER=SMTP/);
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_PORT', '2525x')), /EMAIL_SMTP_PORT: must be a port number/);
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_NO_TLS', 'true')), /EMAIL_SMTP_NO_TLS: must be unset or false/);
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_NO_TLS', 'TRUE')), /EMAIL_SMTP_NO_TLS: must be unset or false/);
+  assert.deepEqual(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_NO_TLS', 'false')), []);
+  assert.deepEqual(v.lintRuntimeEnv(withKey(r, 'EMAIL_SMTP_PORT', '2587')), []);
+  // RESEND sends over HTTPS: a leftover blocked port is not a problem, but EMAIL_SMTP_NO_TLS=true still is.
+  const resend = withKey(withKey(r, 'EMAIL_DRIVER', 'RESEND'), 'EMAIL_SMTP_PORT', '587');
+  assert.deepEqual(v.lintRuntimeEnv(resend), []);
+  assertRefused(v.lintRuntimeEnv(withKey(resend, 'EMAIL_SMTP_NO_TLS', 'true')), /EMAIL_SMTP_NO_TLS: must be unset or false/);
+});
+
 test('ACL: the template passes; the default user must be ON with its own SHA-256 password', () => {
   assert.deepEqual(v.lintRedisAcl(aclTemplate()), []);
   const acl = aclTemplate();

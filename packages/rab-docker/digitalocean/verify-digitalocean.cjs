@@ -33,6 +33,8 @@
  *     Caddyfile with per-hostname Authenticated Origin Pulls (require_and_verify against OUR client CA, never Cloudflare's
  *     shared origin-pull CA) and strict_sni_host on; every database URL query key at most once;
  *   - the M9 load test: the connection budget of runtime.env fits the 2 GiB plan's 47 connections (one API, one Worker);
+ *   - SMTP from a droplet: with the SMTP driver, EMAIL_SMTP_PORT set and not 25 / 465 / 587 (blocked outbound by
+ *     DigitalOcean; the API's default is 587), and EMAIL_SMTP_NO_TLS unset or false;
  *   - AI stays off (AI_ENABLED unset or false).
  * Prints names and reasons only, never a value. Exit 0 = pass, 1 = a check failed, 2 = usage / docker compose unavailable.
  */
@@ -291,6 +293,9 @@ function connectionBudget(text) {
   return { total, apiInstances, workerInstances, apiPool, workerPool, migrate, runtimePool: intOr(env, 'PG_POOL_MAX_CONNECTIONS', BUDGET.apiPoolDefault) };
 }
 
+/** Outbound SMTP ports DigitalOcean blocks on every droplet ("Why is SMTP blocked?", "Droplet limits"). */
+const DO_BLOCKED_SMTP_PORTS = Object.freeze([25, 465, 587]);
+
 /** DigitalOcean rules for runtime.env (the generic lint runs too). */
 function lintRuntimeEnv(text, { template = false } = {}) {
   const problems = [];
@@ -313,6 +318,16 @@ function lintRuntimeEnv(text, { template = false } = {}) {
     if (b.total > DO_PLAN_CONNECTIONS) problems.push(`connection budget: up to ${b.total} connections, more than the 2 GiB plan's ${DO_PLAN_CONNECTIONS} (the API would refuse to start)`);
   }
   if (env.has('PG_SSL_ALLOW_SELF_SIGNED')) problems.push('PG_SSL_ALLOW_SELF_SIGNED: never in production');
+  // SMTP from a droplet (runbook §4.7a): DigitalOcean blocks outbound 25, 465 and 587 on every droplet, and the API's
+  // default EMAIL_SMTP_PORT is 587, so with the SMTP driver the port must be set, and to one that is not blocked.
+  // RESEND sends over HTTPS and ignores the port.
+  if ((env.get('EMAIL_DRIVER') ?? '').trim().toUpperCase() !== 'RESEND') {
+    const port = (env.get('EMAIL_SMTP_PORT') ?? '').trim();
+    if (port === '') problems.push('EMAIL_SMTP_PORT: must be set with EMAIL_DRIVER=SMTP (the default, 587, is blocked on DigitalOcean droplets; use a port your relay offers, e.g. 2525)');
+    else if (!/^[0-9]+$/.test(port)) problems.push('EMAIL_SMTP_PORT: must be a port number');
+    else if (DO_BLOCKED_SMTP_PORTS.includes(Number(port))) problems.push(`EMAIL_SMTP_PORT: ${Number(port)} is blocked outbound on DigitalOcean droplets (25, 465 and 587); use a port your relay offers, e.g. 2525`);
+  }
+  if (env.has('EMAIL_SMTP_NO_TLS') && (env.get('EMAIL_SMTP_NO_TLS') ?? '').trim().toLowerCase() !== 'false') problems.push('EMAIL_SMTP_NO_TLS: must be unset or false in production (true sends the SMTP password and every reset and invitation link in clear text)');
   if (!template) {
     for (const k of ['APP_URL', 'ACCOUNTS_URL']) {
       const u = parseUrl(env.get(k));

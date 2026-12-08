@@ -49,7 +49,7 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
 | #313 | the restore drill and load-test evidence this runbook cites (`docs/hardening/RESTORE-DRILL.md`, `LOAD-TEST.md`); until it merges those two files are only on its branch |
-| #355 | the new web front end; build the front from `main` after it merges (§4.8a) |
+| #355 (merged 2026-12-08) | the new web front end is on `main`; build the front from the approved `main` commit (§4.8a) |
 
 Re-check this table against `main` on the day: a PR listed here may already be merged.
 
@@ -116,8 +116,10 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
    the SMTP/Resend key, the bucket key, the Cloudflare Origin CA private key.
 4. **DNS and TLS:** the Cloudflare records, SSL mode, Origin CA certificate, and per-hostname Authenticated Origin Pulls
    with a client certificate you generate (its CA key kept offline) (§4.8-4.9).
-5. **MFA flags:** set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER` / `_INITIAL_MANAGER` when you are ready (decision 2, step 2);
-   agents never change them.
+5. **MFA flags:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` is in the template (decision 2, step 1; the first-admin
+   bootstrap needs it). Decision 2, step 2 (`AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
+   `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true`) is yours to set, on the server, when you decide; its decided target is before
+   any real data enters production (§4.12 step 6, §11). Agents never change these flags.
 6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
 7. **Cutover:** decide fresh install (default) or carrying the test data (§4.13a, with its warning); switch the `api`
    record and the front end, then turn OpenShip / Vercel off and, once happy, delete the Neon project (§4.13).
@@ -260,7 +262,20 @@ unset DEF_PW
 
 Copy `digitalocean/env/redis-users.acl.example` to `/etc/crewflow/secrets/redis-users.acl` (root:root 0644: the Redis
 container's uid 999 must read it), put `$DEF_HASH` in the `default` line and `$APP_HASH` in the `crewflow` line, then
-`unset DEF_HASH APP_HASH`. Keep `$APP_PW` for runtime.env (next step), then `unset APP_PW`.
+`unset DEF_HASH APP_HASH`.
+
+Write `$APP_PW` straight into runtime.env, never onto the screen, into a file you later copy around, or into a command
+argument (`printf` is a shell builtin, so the password is not in the process list; `tee` gets only the file name). This
+creates runtime.env from the generic template now; §4.7 then adds the DigitalOcean lines to it and keeps this
+`REDIS_URL` line:
+
+```sh
+R=/opt/crewflow/release/packages/rab-docker
+sudo install -m 0600 -o root -g root $R/env/runtime.env.example /etc/crewflow/secrets/runtime.env
+sudo sed -i '/^REDIS_URL=/d' /etc/crewflow/secrets/runtime.env
+printf 'REDIS_URL=redis://crewflow:%s@rab-redis:6379\n' "$APP_PW" | sudo tee -a /etc/crewflow/secrets/runtime.env >/dev/null
+unset APP_PW
+```
 
 Why the `default` user is ON with a password, not OFF: decision 25.3, and the 2026-11-02 finding that a `default` user
 without command permissions makes Redis 7.4 silently drop BullMQ data replayed from the AOF on restart. The `default`
@@ -277,14 +292,15 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
 | `/etc/crewflow/compose.env` | `digitalocean/env/compose.env.example` | root:root 0600 |
 | `/etc/crewflow/do-pg-ca.crt` | the cluster's "Download CA certificate" | root:root 0644 |
 | `/etc/crewflow/secrets/database.env` | `digitalocean/env/database.env.example` | root:root 0600 |
-| `/etc/crewflow/secrets/runtime.env` | `env/runtime.env.example`, then the lines of `digitalocean/env/runtime.env.digitalocean.example` | root:root 0600 |
+| `/etc/crewflow/secrets/runtime.env` | created in §4.6 from `env/runtime.env.example` (with `REDIS_URL` already written); then the lines of `digitalocean/env/runtime.env.digitalocean.example` except `REDIS_URL` | root:root 0600 |
 | `/etc/crewflow/secrets/redis-users.acl` | §4.6 | root:root 0644 |
 
 - compose.env: the `doadmin` URL (VPC host, `/crewflow`, port 25060, `sslmode=verify-full`), `PG_DATABASE_APP_PASSWORD`
   (`openssl rand -hex 32`), the same host/port/database in `PG_DATABASE_HOST` / `_PORT` / `_NAME`,
   `CREWFLOW_BUNDLED_DB=0`, the image digest, the Redis image digest.
-- database.env: optionally a deployment id (`uuidgen`), recommended so a restore-drill copy can never pass as production.
-- runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL=redis://crewflow:<APP_PW>@rab-redis:6379`,
+- database.env: a deployment id (`uuidgen`). The app treats it as optional (BC-11); this runbook sets it, because the
+  restore drill (§5.2) relies on it so that a restored copy can never pass as production.
+- runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL` (already written in §4.6; do not retype it),
   `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, the https URLs, email, the bucket (a key scoped to that one bucket),
   `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2, step 1).
 - **Workspace host routing (option B).** `WORKSPACE_BASE_DOMAIN=<your-domain>` and
@@ -331,8 +347,10 @@ worker switches. The production refusals (`env.validation.ts`, `security-audit-s
 
 **SMTP from a droplet: DigitalOcean blocks outbound ports 25, 465 and 587 on all droplets** (DigitalOcean docs, "Why is
 SMTP blocked?" and "Droplet limits"). With `EMAIL_DRIVER=SMTP`, set `EMAIL_SMTP_PORT` to a port your relay offers that
-is not blocked (many relays offer 2525), or ask DigitalOcean support to lift the block, or use `EMAIL_DRIVER=RESEND`
-(HTTPS). The driver uses implicit TLS only on port 465; on any other port it upgrades with STARTTLS when the relay
+is not blocked (many relays offer 2525; the DigitalOcean template sets `EMAIL_SMTP_PORT=2525`, check that your relay
+offers it), or ask DigitalOcean support to lift the block, or use `EMAIL_DRIVER=RESEND` (HTTPS). The runtime lint
+(`verify-digitalocean.cjs --lint-env-file runtime`) refuses ports 25, 465 and 587, an unset port with the SMTP driver (the
+API's default is 587), and `EMAIL_SMTP_NO_TLS=true`. The driver uses implicit TLS only on port 465; on any other port it upgrades with STARTTLS when the relay
 offers it, but does **not** require it (see Q5, §10). **To confirm in the rehearsal:** the activation email of §4.12
 arrives.
 
@@ -355,8 +373,8 @@ arrives.
 ### 4.8a Web front end (`rab-front`): build and hosting
 
 The web console is a static Vite build; it holds no secret and talks to the API over HTTPS with cookies
-(`withCredentials`). Build it from the approved `main` commit (after #355 merges, §0), on your machine or in CI, never
-on the droplet:
+(`withCredentials`). Build it from the approved `main` commit (the new web UI, #355, is on `main` since 2026-12-08), on your machine or in CI,
+never on the droplet:
 
 ```sh
 corepack enable && yarn install --immutable && npx nx build rab-front
@@ -486,6 +504,38 @@ One `$C up -d` runs, in this order, enforced by compose `depends_on` conditions:
 Run ONE API and ONE Worker; deploy stop-then-start (C5). Never scale rab-api, never point a second stack at the same
 database (the drill stack of §5.2 uses its own copy).
 
+**Before every deploy after the first: back up, then start (mandatory; `OWNER-LOGIN-DEPLOYMENT.md` §3.2-3.3).** Because
+`up` applies every pending migration on start with no separate review step (accepted risk G-07 / BC-11), a wrong
+migration, a wrong digest or a wrong database is recovered **only by a restore**. So, in this order; a "no" at any step
+is a stop:
+
+1. **See and review what will migrate (read-only).** Put the new digest in compose.env (keep the previous file as
+   `compose.env.<date>`), lint the env files (§4.7) and run the gate (§8), then download only the new API image and run
+   its read-only check. The check replaces `api-prestart.sh`, so nothing migrates and nothing serves; the running stack is
+   not touched:
+   ```sh
+   $C pull rab-api
+   $C run --rm --no-deps rab-api node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js
+   ```
+   Exit 0: nothing pending. Exit 1: the log lists each pending migration. Anything else: stop. Review the list as
+   **expand-only** (`OWNER-LOGIN-DEPLOYMENT.md` §3.2 step 4; an automated expand-only lint is not approved yet): every
+   pending migration only adds (tables, nullable or defaulted columns, indexes, functions, policies). If one drops,
+   renames, retypes or narrows anything the running image uses, going back is a restore only (§4.14); you decide
+   whether to go ahead.
+2. **Confirm the latest managed backup succeeded:** Databases → the cluster → Backups lists a daily backup from the last
+   24 hours, and point-in-time restore is offered (the 7-day window, §5.1). No recent backup: stop and resolve it with
+   DigitalOcean first.
+3. **Record the point-in-time-restore marker:** run `SELECT now();` on the cluster as `doadmin` (read-only, the same way
+   as the role check of §4.3a) and write the result as a comment in compose.env next to the new digest, together with the
+   previous digest, e.g. `# <date> deploy: new sha256:<new>, previous sha256:<old>, PITR marker <now() result>`, and in
+   your release notes. That marker is the restore point of §4.14 if this deploy goes wrong.
+4. **Only then pull and start:** `$C pull && $C up -d` (both services, stop-then-start).
+
+Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the only place the gate accepts it; default
+`none`, owner decision C4). Then an API start that would apply migrations to a non-fresh database also needs
+`CREWFLOW_MIGRATION_APPROVED=<token>` for exactly the pending set, given to that one start and never written to a file
+(`OWNER-LOGIN-DEPLOYMENT.md` §3, step 1). It makes step 1 a hard gate instead of a habit; it is your choice.
+
 ### 4.10b Health checks
 
 | What | How | Healthy means |
@@ -505,7 +555,8 @@ the boot checks again: treat it as an incident (someone changed database securit
 
 Requires (decision steps 2 and 6): #211 merged (old database setting names refused), 0.7.0 shipped (item 16), the image
 digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10 steps 1-3 on the
-production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`.
+production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`. Every later
+deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to that comment.
 
 ### 4.12 First platform admin, with MFA
 
@@ -516,8 +567,8 @@ production values. Keep the previous digest in a comment in compose.env with its
 4. Activate, set a password, **enrol your authenticator** (required at that sign-in), store the recovery codes offline.
 5. Remove `BOOTSTRAP_ADMIN_EMAIL` from compose.env, `$C up -d`. Later starts log "A platform administrator already
    exists".
-6. Decision 2, step 2 (before real data): you set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
-   `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
+6. Decision 2, step 2 (your decision, §3.5; decided target: before any real data): when you decide, set
+   `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
 
 ### 4.13 Cutover from the temporary test deploy (decision step 7: by default a fresh install)
 
@@ -578,7 +629,7 @@ If you choose it, the order is (each step is the plan's, not new tooling):
 | Before the DNS switch | Nothing to roll back; OpenShip keeps serving. Fix and retry. |
 | After the switch, the app misbehaves, schema unchanged | Previous image digest in compose.env, `$C pull && $C up -d` (both services go back together). Only a digest whose start lines showed `mode=enforce` (`MIGRATION-AND-ROLLBACK-PLAN.md` §6, R-3). The first DigitalOcean release has no predecessor: roll forward. |
 | After the switch, DigitalOcean itself fails in the first week | Point `api` back at OpenShip (still off, not deleted: turn it on first). It serves the OLD test database: anything written on DigitalOcean meanwhile is not there. A decision for you, not automatic. |
-| Data loss or a bad migration | Point-in-time restore into a NEW cluster (§5.1), rebind the deployment identity (R-7), set the new host in compose.env, `$C up -d`. Revoke all sessions afterwards. |
+| Data loss or a bad migration | Point-in-time restore into a NEW cluster (§5.1); for a bad migration, restore to the **PITR marker recorded before that deploy** (§4.10a step 3), and put the previous digest back in compose.env. Rebind the deployment identity (R-7), set the new host in compose.env, `$C up -d`. Revoke all sessions afterwards. Writes after the marker are lost. |
 | The new web console misbehaves | Cloudflare keeps previous deployments: roll back to the previous one (Pages / Workers deployment history), or point `<console-host>` back at the old front end while it is still switched on. The API is unaffected. |
 | The droplet is lost | Create a droplet from its latest daily backup (or a new one plus §4.4-4.9), same firewall, same trusted source; the database is unaffected. Queued jobs since the backup are lost; the sweeps re-create the time-based ones. |
 
@@ -609,10 +660,20 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
      drill cluster's host in `PG_ADMIN_URL` / `PG_DATABASE_HOST`, a NEW `PG_DATABASE_APP_PASSWORD` plus
      `CREWFLOW_ROTATE_APP_PASSWORD=1` so the copy never reuses the source credential (`RESTORE-DRILL.md` §2 step 2),
      `CREWFLOW_API_HOST_PORT=3900`, `CREWFLOW_SECRETS_DIR=/etc/crewflow-drill/secrets`, `CREWFLOW_PG_CA_FILE` = the
-     drill cluster's downloaded CA), and copies of the three secret files;
-   - the drill database.env: with a deployment id declared, the copy refuses every process until rebound as a
-     throwaway (`MIGRATION-AND-ROLLBACK-PLAN.md` §5.2 step 4) — that refusal is the expected first result; rebind, or
-     run the drill without a deployment id in the drill database.env and record that you did;
+     drill cluster's downloaded CA);
+   - **no production secret in the drill's secret files** (`/etc/crewflow-drill/secrets`, root 0700). Never copy
+     production's runtime.env or ACL. Build the drill runtime.env from the same names with drill values: a NEW
+     `APP_SECRET` (`openssl rand -hex 48`); a NEW Redis password pair and ACL for the drill's own rab-redis (the §4.6
+     commands, pointed at the drill directory); the email settings aimed at an **unroutable** relay
+     (`EMAIL_SMTP_HOST=smtp.drill.invalid`, the reserved `.invalid` domain never resolves; dummy user and password; port
+     2525); and the bucket names set to a **drill key**, either a read-only R2 token on the production bucket or a key for
+     a separate drill bucket, never the production read-write key. **To confirm** in the first drill: rab-api reaches
+     healthy with the drill `APP_SECRET` (the boot checks do not decrypt stored secrets); if it does not, stop and record
+     it, do not fall back to the production value;
+   - the drill database.env: a copy of production's (it holds no secret), with the deployment id. The copy refuses every
+     process until it is rebound as a throwaway (`db:bind-identity`, audited; `MIGRATION-AND-ROLLBACK-PLAN.md` §5.2
+     step 4). That refusal is the expected first result, and the rebind is part of the drill: never remove the
+     deployment id to skip it;
    - **without** the DigitalOcean override (its fixed subnet would collide with production's network; the drill stack
      gets its own Docker subnet; compose.env's `CREWFLOW_BUNDLED_DB=0` keeps the bundled db off):
      `sudo docker compose -p crewflow-drill --env-file /etc/crewflow-drill/compose.env -f $R/docker-compose.image.yml up -d rab-redis db-setup rab-api`
@@ -666,8 +727,11 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 
 ## 8. Operations
 
-- **Deploy:** gate (`--environment ... --caddyfile /etc/caddy/Caddyfile`), `$C pull && $C up -d`. Never scale rab-api; never a second stack on the same
-  database (except the API-only drill stack against a drill copy).
+- **Deploy:** gate (`--environment ... --caddyfile /etc/caddy/Caddyfile`); for every deploy after the first, the four
+  steps of "Before every deploy after the first" (§4.10a: read-only pending-migration check and expand-only review,
+  latest managed backup confirmed, `SELECT now()` PITR marker recorded next to the digest); only then
+  `$C pull && $C up -d`. Never scale rab-api; never a second stack on the same database (except the API-only drill
+  stack against a drill copy).
 - **Logs:** the audit sink is `stdout`, which is compliant only with an **off-host, append-only** log shipper collecting
   rab-api and rab-worker (BC-07). Choose one before go-live (Q2, §10). Container logs are capped at 10 MB × 5.
 - **Monthly:** re-check Cloudflare's IP ranges against the firewall and the Caddyfile; `apt` reboot if required; review
@@ -684,7 +748,10 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 
 - **Database:** reachable only from the droplet (trusted sources), only over TLS verify-full against the cluster's own
   CA, only on the direct port; the admin URL reaches only the one-shot db-setup and db-harden; rab-api and rab-worker
-  run as `crewflow_owner` (NOSUPERUSER, NOBYPASSRLS, FORCE RLS, CREATEROLE removed by db-harden).
+  run as `crewflow_owner` (NOSUPERUSER, NOBYPASSRLS, FORCE RLS on the tenant tables, CREATEROLE removed by db-harden).
+  Caveat: as the schema-owning login, `crewflow_owner` is exempt from RLS on the NOT-FORCE tables and able to alter
+  policies (PT-01, §4.3a). RLS does not fence the runtime login itself; the compensating controls are the off-host audit
+  sink, the private network with verify-full, PITR and the tested restore.
 - **Containers:** the full H1-H6 hardening plus `enforce`: if Docker ever failed to apply a control, the API and the
   Worker refuse to start rather than run weakened.
 - **Redis:** never published; ACL with passwords; `noeviction` and AOF so jobs are not silently lost.
@@ -704,8 +771,6 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 - **Q3 (owner):** an off-site, encrypted logical dump to R2 (plan §5.1) in addition to decision 53, before real payroll
   data? `RESTORE-DRILL.md` recommends it; decision 53 does not require it.
 - **Q4 (owner):** high availability later now means Advanced Edition (from $130/month), not "+$30" (§2 finding 1).
-- **A1:** PostgreSQL 16 (matches the evidence); 17 or 18 also work with the image.
-- **A2:** port 80 open to Cloudflare as decision 25.4 says; closing it is allowed and stricter.
 - **Q5 (security finding, open; format of architecture §5.8).** Severity: **Medium** on DigitalOcean (the port block
   rules out implicit TLS on 465). Actor: anyone on the network path between the droplet and the SMTP relay. Action: strips
   the relay's `STARTTLS` capability from the greeting. Consequence: the Worker authenticates and sends in clear text, so
@@ -716,6 +781,7 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
   true` whenever TLS is not explicitly disabled, and a production refusal of `EMAIL_SMTP_NO_TLS=true`. Regression test:
   the factory spec asserts `requireTLS` in production, and a send to an SMTP test server that offers no STARTTLS fails.
   Until it lands: prefer `EMAIL_DRIVER=RESEND` (HTTPS), or accept the risk explicitly for SMTP on a non-blocked port.
+  (The fix is open as #373; whichever of #332 and #373 merges second updates this entry and §4.7a.)
 - **Q6 (owner):** where the web console runs on Cloudflare (Workers static assets for workspace host names, or Pages
   without them, §4.8a), and who writes and reviews the Worker / headers configuration (not committed today).
 - **A1:** PostgreSQL 16 (matches the evidence); 17 or 18 also work with the image.
@@ -769,12 +835,18 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] An email arrives (§4.10 step 9).
 - [ ] First restore drill done, RTO and RPO recorded (§5.2).
 - [ ] First platform admin activated with MFA enrolled; `BOOTSTRAP_ADMIN_EMAIL` removed again.
-- [ ] Decision 2 step 2 (`AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER`) set before any real data.
+- [ ] Decision 2 step 2 (your decision, §3.5): `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
+      `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` set before any real data, or your decision to defer them recorded.
 
 **Cutover (§4.13)**
 - [ ] Fresh install chosen, or §4.13a completed on a throwaway copy first and every approval it needs given.
 - [ ] Rollback options of §4.14 understood; OpenShip / Vercel switched off but not deleted for the first week.
 - [ ] Weekly restore drill scheduled; monthly Cloudflare-range re-check scheduled (§8).
+
+**Every deploy after the first (§4.10a)**
+- [ ] Read-only pending-migration check run and the list reviewed as expand-only; latest managed backup confirmed;
+      `SELECT now()` PITR marker recorded next to the new and previous digest in compose.env and the release notes;
+      only then `$C pull && $C up -d`.
 
 ## Sources (checked 2026-11-21; refreshed 2026-12-07)
 
