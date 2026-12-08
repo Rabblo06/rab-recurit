@@ -17,14 +17,17 @@
  *         core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no
  *         workspace_<32 hex> schema;
  *     (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run, EXCEPT non-forced
- *         failed attempts of the code version's own migrations step that the code version itself recorded (an earlier start
- *         of this same fresh install failed after core.upgrade_migration was created);
+ *         failed attempts of the migrations step of a version of the code's minor line (its .0 up to the code version) that a
+ *         version of that line recorded (an earlier start of this same fresh install failed after core.upgrade_migration was
+ *         created, possibly under the .0 before a patch);
  *     (4) this start leaves no migration pending.
  *   Any other start with no instance row (or only (3)'s exception) and such a code is REFUSED with a clear error and never
  *   replays. A start with other instance rows is REFUSED too when an earlier release it replays has no row of its migrations
- *   step while the code version's own migrations step has rows but never completed (an interrupted fresh install this rule
- *   cannot prove). One log line names the decision: fresh-replay, refused-populated ((1) or (2) failed) or
- *   refused-prior-upgrade-rows ((3) failed, or the interrupted install it cannot prove).
+ *   step, the minor line's migrations steps have rows but none completed, and (2)'s proof holds before the migrations (an
+ *   interrupted fresh install this rule cannot prove). Any other start with such a missing earlier release proceeds (an
+ *   operator's --force history) and logs one WARNING naming every missing step, on every start. One log line names the
+ *   decision: fresh-replay, refused-populated ((1) or (2) failed) or refused-prior-upgrade-rows ((3) failed, or the
+ *   interrupted install it cannot prove).
  *
  * Review of ff7342076 (F1): the exception in (3) and 'continue' in (1) cover a fresh install whose first start failed after
  * core.upgrade_migration existed (a failed migration among the last ones, or a failed post-check): onApplyFailure then wrote
@@ -82,11 +85,11 @@ export interface FreshReplayEvidence {
 export interface UpgradeRowCounts {
   instance: number;
   workspace: number;
-  /** Instance rows that are (3)'s exception: non-forced failed attempts of the code version's own migrations step, recorded by it. */
+  /** Instance rows that are (3)'s exception: non-forced failed attempts of a minor-line migrations step, recorded by that line. */
   ownFailedMigrations: number;
-  /** Every attempt of the code version's own migrations step (any status, forced or not). */
+  /** Every attempt of the minor line's migrations steps (any status, forced or not). */
   ownMigrations: number;
-  /** Completed attempts of the code version's own migrations step. */
+  /** Completed attempts of the minor line's migrations steps. */
   ownCompletedMigrations: number;
 }
 
@@ -131,7 +134,7 @@ export interface FreshReplayFacts {
   evidence: FreshReplayEvidence;
 }
 
-/** Pure: (3) with its exception: every instance row (if any) is a non-forced failed attempt of the code's own migrations step. */
+/** Pure: (3) with its exception: every instance row (if any) is a non-forced failed attempt of a minor-line migrations step. */
 export function onlyOwnFailedMigrationRows(rows: UpgradeRowCounts): boolean {
   return rows.instance === rows.ownFailedMigrations;
 }
@@ -157,15 +160,16 @@ export function decideFreshReplay(f: FreshReplayFacts): { decision: FreshReplayD
 }
 
 /**
- * Pure (F1): a start with other instance rows that owes an earlier release's replay it cannot prove: `replayVersionsWithoutRow`
- * (the releases it replays with no row of their migrations step) is not empty while the code version's own migrations step
- * has rows but never completed. Such a database is an interrupted fresh install (or a hand-edited logbook): refused, never
- * served without the earlier release. Once the code's migrations step has completed, a missing earlier release is an
- * operator's `--force` decision, which this rule does not reopen. Returns the reason, or null.
+ * Pure (F1, R1): a start with other instance rows that owes an earlier release's replay it cannot prove: `replayVersionsWithoutRow`
+ * (the releases it replays with no row of their migrations step) is not empty while the minor line's migrations steps have
+ * rows but none completed. Such a database is an interrupted fresh install (or a hand-edited logbook); the runner refuses it
+ * only when (2)'s proof also holds before the migrations (R3). Once a minor-line migrations step has completed, a missing
+ * earlier release is an operator's `--force` decision, which this rule does not reopen (the runner WARNs). Returns the
+ * reason, or null.
  */
 export function unprovenOwedReplay(rows: UpgradeRowCounts, replayVersionsWithoutRow: readonly string[], codeVersion: string): string | null {
   if (!replayVersionsWithoutRow.length || rows.ownMigrations === 0 || rows.ownCompletedMigrations > 0) return null;
-  return `no row of ${replayVersionsWithoutRow.map((v) => `${v}'s migrations step`).join(', ')} while ${codeVersion}'s migrations step has ${rows.ownMigrations} attempt(s), none completed`;
+  return `no row of ${replayVersionsWithoutRow.map((v) => `${v}'s migrations step`).join(', ')} while the ${codeVersion} line's migrations steps have ${rows.ownMigrations} attempt(s), none completed`;
 }
 
 /**

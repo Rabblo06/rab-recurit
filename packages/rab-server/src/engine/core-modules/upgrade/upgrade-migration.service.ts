@@ -156,21 +156,21 @@ export async function hasInstanceRows(query: Query): Promise<boolean> {
 
 /**
  * Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook, and, of the
- * instance rows, the attempts of the code version's own migrations step `ownMigrationsStep`: the non-forced FAILED ones that
- * code version itself recorded (onApplyFailure of an earlier, failed start of the same install: (3)'s exception), all of
- * them, and the completed ones (review F1 of ff7342076).
+ * instance rows, the attempts of the migrations steps of the code's MINOR LINE `ownMigrationsSteps` (the .0 and every patch up to
+ * the code; review R1 of c6b9e86cb): the non-forced FAILED ones that a version of that line recorded (onApplyFailure of an
+ * earlier, failed start of the same install: (3)'s exception), all of them, and the completed ones (review F1 of ff7342076).
  */
 export async function upgradeRowCounts(
   query: Query,
-  input: { ownMigrationsStep: string; codeVersion: string },
+  input: { ownMigrationsSteps: readonly string[]; lineVersions: readonly string[] },
 ): Promise<{ instance: number; workspace: number; ownFailedMigrations: number; ownMigrations: number; ownCompletedMigrations: number }> {
   const [row] = (await query(
     `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace,
-            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1 AND m.status = 'failed' AND NOT m.forced AND NOT m.is_initial AND m.executed_by_version = $2)::int AS "ownFailedMigrations",
-            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1)::int AS "ownMigrations",
-            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1 AND m.status = 'completed')::int AS "ownCompletedMigrations"
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'failed' AND NOT m.forced AND NOT m.is_initial AND m.executed_by_version = ANY($2::text[]))::int AS "ownFailedMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]))::int AS "ownMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'completed')::int AS "ownCompletedMigrations"
        FROM core.upgrade_migration m`,
-    [input.ownMigrationsStep, input.codeVersion],
+    [[...input.ownMigrationsSteps], [...input.lineVersions]],
   )) as Array<{ instance: number | string; workspace: number | string; ownFailedMigrations: number | string; ownMigrations: number | string; ownCompletedMigrations: number | string }>;
   return {
     instance: Number(row?.instance ?? 0),

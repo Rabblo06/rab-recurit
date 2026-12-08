@@ -18,6 +18,8 @@ import { MigrateOnStartResult, runMigrateOnStart } from '../../database/typeorm/
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
+import type { UpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
 import { LEDGER_SELECT_SQL, LedgerRow, withDatabase } from './ledger-contract';
 
@@ -53,6 +55,29 @@ export const RELEASE_070 = {
   upgradeFrom: { '0.7.0': ['0.6.0'] } as Readonly<Record<string, readonly string[]>>,
   registry: throughMinor7(UPGRADE_COMMANDS),
   workspaceRegistry: throughMinor7(WORKSPACE_UPGRADE_COMMANDS),
+};
+
+/** A release pinned for an in-process start (Cluster.startAs). */
+export interface PinnedRelease {
+  codeVersion: string;
+  previousVersions: readonly string[];
+  upgradeFrom: Readonly<Record<string, readonly string[]>>;
+  registry: Readonly<Record<string, readonly UpgradeCommand[]>>;
+  workspaceRegistry: Readonly<Record<string, readonly WorkspaceUpgradeCommand[]>>;
+  /** The last migration timestamp the release ships; every code migration when omitted. */
+  lastMigration?: number;
+}
+
+/**
+ * Review R1 of c6b9e86cb: a hypothetical hotfix 0.8.1 of the code (the same instance and workspace registries and migrations
+ * as 0.8.0; 0.8.0 published before it), for the "failed fresh 0.8.0 install, then the documented hotfix start" case.
+ */
+export const RELEASE_081: PinnedRelease = {
+  codeVersion: '0.8.1',
+  previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0', '0.8.0'],
+  upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+  registry: UPGRADE_COMMANDS,
+  workspaceRegistry: WORKSPACE_UPGRADE_COMMANDS,
 };
 
 const DB_NAME_RE = /^b2_ledger_[0-9a-f]{8}_[a-z0-9]+$/;
@@ -196,18 +221,33 @@ export class Cluster {
    * (through V070_LAST). The child-process start path cannot be pinned: CREWFLOW_APP_VERSION must equal package.json.
    */
   async start070(db: string, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
+    return this.startAs(db, { ...RELEASE_070, lastMigration: V070_LAST }, env);
+  }
+
+  /**
+   * ONE start of `release` on `db`, IN PROCESS, through the same real start path as start070, with the code pinned by the
+   * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations through
+   * `release.lastMigration` (every code migration when omitted). Review R1 of c6b9e86cb: also a hypothetical patch (0.8.1).
+   */
+  async startAs(db: string, release: PinnedRelease, env: Record<string, string> = {}): Promise<MigrateOnStartResult & { lines: string[] }> {
     const workspaceIds = (await this.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
     const lines: string[] = [];
     const seam: LockedMigrationOptions['assertTarget'] = async (): Promise<GuardedTarget> => ({ target: 'test', app: { database: db, host: '127.0.0.1' } });
+    const last = release.lastMigration;
     const result = await runMigrateOnStart(
       { migrationApprovalMode: 'none' },
       {
         env: { NODE_ENV: 'test', PG_DATABASE_URL: withDatabase(this.ownerUrl, db), ...env } as NodeJS.ProcessEnv,
         log: (l) => lines.push(l.replace(/postgres(ql)?:\/\/[^\s'"]+/g, 'postgres://<redacted>')),
         runner: (options) =>
-          runLockedMigrations({ ...options, assertTarget: seam, dotenvValues: {}, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(V070_LAST) } }),
-        testUpgrade: { codeVersion: RELEASE_070.codeVersion, previousVersions: RELEASE_070.previousVersions, upgradeFrom: RELEASE_070.upgradeFrom, registry: RELEASE_070.registry },
-        testWorkspace: { registry: RELEASE_070.workspaceRegistry, workspaceIds },
+          runLockedMigrations({
+            ...options,
+            assertTarget: seam,
+            dotenvValues: {},
+            ...(last === undefined ? {} : { dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(last) } }),
+          }),
+        testUpgrade: { codeVersion: release.codeVersion, previousVersions: release.previousVersions, upgradeFrom: release.upgradeFrom, registry: release.registry },
+        testWorkspace: { registry: release.workspaceRegistry, workspaceIds },
       },
     );
     return { ...result, lines };

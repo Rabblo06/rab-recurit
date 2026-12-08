@@ -38,16 +38,16 @@ jest.mock('./upgrade-migration.service', () => {
     upgradeLedgerExists: async () => mockState.ledgerExists,
     hasInstanceRows: async () => mockLedger.length > 0,
     instanceVersions: async () => [],
-    unforcedInstanceVersions: async () => [],
+    unforcedInstanceVersions: async () => [...new Set(mockLedger.filter((r) => !r.forced).map((r) => r.v))],
     versionStartedUnforced: async (_q: unknown, version: string) => mockLedger.some((r) => r.v === version && !r.forced),
     isLastAttemptCompleted: async (_q: unknown, input: { name: string }) => last(input.name)?.status === 'completed',
     lastInstanceAttemptExecutedBy: async (_q: unknown, name: string) => last(name)?.v ?? null,
-    upgradeRowCounts: async (_q: unknown, input: { ownMigrationsStep: string; codeVersion: string }) => {
-      const own = mockLedger.filter((r) => r.name === input.ownMigrationsStep);
+    upgradeRowCounts: async (_q: unknown, input: { ownMigrationsSteps: readonly string[]; lineVersions: readonly string[] }) => {
+      const own = mockLedger.filter((r) => input.ownMigrationsSteps.includes(r.name));
       return {
         instance: mockLedger.length,
         workspace: mockState.workspaceRows,
-        ownFailedMigrations: own.filter((r) => r.status === 'failed' && !r.forced && r.v === input.codeVersion).length,
+        ownFailedMigrations: own.filter((r) => r.status === 'failed' && !r.forced && input.lineVersions.includes(r.v)).length,
         ownMigrations: own.length,
         ownCompletedMigrations: own.filter((r) => r.status === 'completed').length,
       };
@@ -171,7 +171,7 @@ describe('fresh-install replay rule: pure parts', () => {
 
   it('F1: an owed replay with no row of the earlier release is unproven while the code\'s migrations step never completed', () => {
     const rows = { instance: 1, workspace: 0, ownFailedMigrations: 0, ownMigrations: 1, ownCompletedMigrations: 0 };
-    expect(unprovenOwedReplay(rows, ['0.7.0'], '0.8.0')).toBe("no row of 0.7.0's migrations step while 0.8.0's migrations step has 1 attempt(s), none completed");
+    expect(unprovenOwedReplay(rows, ['0.7.0'], '0.8.0')).toBe("no row of 0.7.0's migrations step while the 0.8.0 line's migrations steps have 1 attempt(s), none completed");
     expect(unprovenOwedReplay(rows, [], '0.8.0')).toBeNull(); // the earlier release has rows: pendingFreshReplay's job
     expect(unprovenOwedReplay({ ...rows, ownCompletedMigrations: 1, ownMigrations: 2 }, ['0.7.0'], '0.8.0')).toBeNull(); // a --force decision, not reopened
     expect(unprovenOwedReplay({ ...rows, ownMigrations: 0 }, ['0.7.0'], '0.8.0')).toBeNull(); // the code line has no rows: the version check decides
@@ -332,7 +332,7 @@ describe('fresh-install replay rule: through the runner', () => {
     expect(error).toMatchObject({ name: 'FreshInstallReplayRefusedError', decision: 'refused-prior-upgrade-rows' });
     expect((error as Error).message).toMatch(/would otherwise skip the instance command\(s\) of 0\.7\.0 for good\. .* Nothing was applied\.$/);
     expect(lines).toContain(
-      "upgrade fresh-install decision: refused-prior-upgrade-rows (no row of 0.7.0's migrations step while 0.8.0's migrations step has 1 attempt(s), none completed); earlier release(s) with instance commands: 0.7.0",
+      "upgrade fresh-install decision: refused-prior-upgrade-rows (no row of 0.7.0's migrations step while the 0.8.0 line's migrations steps have 1 attempt(s), none completed); earlier release(s) with instance commands: 0.7.0",
     );
     expect(mockLedger).toHaveLength(1);
   });
@@ -387,5 +387,64 @@ describe('fresh-install replay rule: through the runner', () => {
     expect(error).toBeInstanceOf(FreshInstallReplayRefusedError);
     expect(error).toMatchObject({ decision: 'refused-populated' });
     expect((error as Error).message).toMatch(/cannot read the fresh-install evidence before the migrations \(fail closed\)\. Nothing was applied\.$/);
+  });
+  const PREVIOUS_081 = [...PREVIOUS_080, '0.8.0'];
+  const WARN_070 = `WARNING: fresh-install replay: 0.7.0 instance steps absent (${migrationsStepName('0.7.0')}, ${CUTOVER}), a --force history; ProbeCutover was not run`;
+
+  it('R1: a failed fresh 0.8.0 start (migration failure) then the hotfix 0.8.1 (decision fresh): replays 0.7.0 before the 0.8.0 and 0.8.1 steps', async () => {
+    seedFailedMigrations('0.8.0');
+    const lines: string[] = [];
+    const r = run('0.8.1', lines, PREVIOUS_081);
+    await start(r, true);
+    expect(r.report.decision).toBe('fresh');
+    expect(lines.filter((l) => l.startsWith('upgrade fresh-install decision:'))).toEqual(['upgrade fresh-install decision: fresh-replay; earlier release(s) with instance commands: 0.7.0']);
+    expect(mockLedger.map((x) => `${x.name}:${x.status}:${x.v}`)).toEqual([
+      `${migrationsStepName('0.8.0')}:failed:0.8.0`,
+      `${migrationsStepName('0.7.0')}:completed:0.8.1`,
+      `${CUTOVER}:completed:0.8.1`,
+      `${migrationsStepName('0.8.0')}:completed:0.8.1`,
+      `${migrationsStepName('0.8.1')}:completed:0.8.1`,
+    ]);
+  });
+
+  it('R1: the post-check variant (the hotfix 0.8.1 start is decision continue): replays, never records 0.8.0 / 0.8.1 without 0.7.0', async () => {
+    seedFailedMigrations('0.8.0');
+    const lines: string[] = [];
+    const r = run('0.8.1', lines, PREVIOUS_081);
+    await start(r, false);
+    expect(r.report.decision).toBe('continue');
+    expect(lines.filter((l) => l.startsWith('upgrade fresh-install decision:'))).toEqual(['upgrade fresh-install decision: fresh-replay; earlier release(s) with instance commands: 0.7.0']);
+    expect(mockLedger.map((x) => x.name)).toEqual([migrationsStepName('0.8.0'), migrationsStepName('0.7.0'), CUTOVER, migrationsStepName('0.8.0'), migrationsStepName('0.8.1')]);
+  });
+
+  it('R2: a completed 0.8.0 line without 0.7.0 (a --force history) WARNs on every 0.8.1 start, naming every missing step', async () => {
+    mockState.ledgerExists = true;
+    mockLedger.push({ name: migrationsStepName('0.8.0'), status: 'completed', attempt: 1, v: '0.8.0', forced: true });
+    for (let i = 0; i < 2; i++) {
+      const lines: string[] = [];
+      await start(run('0.8.1', lines, PREVIOUS_081), false);
+      expect(lines.filter((l) => /fresh-install/.test(l))).toEqual([WARN_070]);
+    }
+    expect(mockLedger.some((x) => x.name === CUTOVER)).toBe(false);
+  });
+
+  it('R3: a POPULATED database with a forced failed 0.8.0 attempt and no 0.7.0 row proceeds under --force exactly as after a forced success, with the WARNING', async () => {
+    seedFailedMigrations('0.8.0', true);
+    before = { ...EMPTY, organisationBytes: 8192 };
+    after = before;
+    const lines: string[] = [];
+    const r = run('0.8.0', lines, PREVIOUS_080, true);
+    await start(r, false);
+    expect(r.report.decision).toBe('forced');
+    expect(lines.filter((l) => /fresh-install/.test(l))).toEqual([WARN_070]);
+    expect(mockLedger.map((x) => `${x.name}:${x.status}`)).toEqual([`${migrationsStepName('0.8.0')}:failed`, `${migrationsStepName('0.8.0')}:completed`]);
+    // Ruling 2 still holds: the same logbook on a FRESH database is refused (65).
+    mockLedger.length = 0;
+    seedFailedMigrations('0.8.0', true);
+    before = EMPTY;
+    after = EMPTY;
+    applied = false;
+    const error = await run('0.8.0', [], PREVIOUS_080, true).beforeApply(session, { fresh: true, attribution: null, unrestrictedTarget: false }).then(() => null, (e: unknown) => e);
+    expect(error).toMatchObject({ name: 'FreshInstallReplayRefusedError', decision: 'refused-prior-upgrade-rows' });
   });
 });

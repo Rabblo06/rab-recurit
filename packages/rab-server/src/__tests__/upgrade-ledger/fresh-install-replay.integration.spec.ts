@@ -17,6 +17,9 @@
  *   FR-6  review F1 of ff7342076: a fresh install whose first start FAILS at the code's last migration (after
  *         core.upgrade_migration exists) exits 66 with only '<code>_TypeOrmMigrations' failed recorded; the next clean start
  *         still replays (fresh-replay), 0.7.0's steps before 0.8.0's completed migrations step, exactly 1 activation row.
+ *   FR-7  review R1 of c6b9e86cb: the same failed first 0.8.0 start, then the documented hotfix start as 0.8.1 (in process,
+ *         the testUpgrade seam, 0.8.0 published before it): fresh-replay, 0.7.0's steps before the 0.8.0 and 0.8.1 migrations
+ *         steps, exactly 1 activation row.
  *
  * Gated like ledger-upgrade.integration.spec.ts (B1's modules and an owner-login disposable cluster).
  */
@@ -25,7 +28,7 @@ import { randomBytes } from 'node:crypto';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { b1, EXIT, LedgerRow, loginOf, migrationsStep, urls } from './ledger-contract';
-import { Cluster } from './ledger-fixtures';
+import { Cluster, RELEASE_081 } from './ledger-fixtures';
 
 jest.setTimeout(1_800_000);
 
@@ -127,6 +130,26 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toHaveLength(steps070().length + 2);
+  });
+
+  it('FR-7 a failed fresh 0.8.0 start, then the hotfix 0.8.1 start, still replays 0.7.0 before the 0.8.0 and 0.8.1 steps', async () => {
+    const db = cl.dbName('fr7');
+    await cl.createDatabase(db);
+    const chain = codeMigrationNames();
+    const failed = await B1.start(db, { env: { ...HWS_ON, ...B1.seams.failMigrationEnv(chain[chain.length - 1]!) } });
+    expect([failed.exitCode, failed.serve]).toEqual([EXIT.migrationFailed, false]);
+    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`]);
+    const hotfix = await cl.startAs(db, RELEASE_081, HWS_ON);
+    expect([hotfix.outcome, hotfix.serve]).toEqual(['ok', true]);
+    expect(decisionLines(hotfix.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
+    expect((await cl.migrationNames(db)).length).toBe(chain.length);
+    expect(await activations(db)).toBe(1);
+    expect(instance(await cl.ledger(db))).toEqual([
+      `${migrationsStep(V)}:failed:1`,
+      ...steps070().map((n) => `${n}:completed:1`),
+      `${migrationsStep(V)}:completed:2`,
+      `${migrationsStep('0.8.1')}:completed:1`,
+    ]);
   });
 
   it('FR-4 refused-populated: a populated database whose whole logbook was deleted is refused (65), nothing applied or recorded', async () => {

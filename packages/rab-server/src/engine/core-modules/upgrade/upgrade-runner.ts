@@ -320,20 +320,28 @@ export class UpgradeRun {
     //       core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no
     //       workspace_<32 hex> schema;
     //   (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run, EXCEPT non-forced
-    //       failed attempts of the code version's own migrations step that the code version itself recorded (an earlier start
-    //       of this same fresh install failed after core.upgrade_migration was created);
+    //       failed attempts of the migrations step of a version of the code's minor line (its .0 up to the code version) that a
+    //       version of that line recorded (an earlier start of this same fresh install failed after core.upgrade_migration was
+    //       created, possibly under the .0 before a patch);
     //   (4) this start leaves no migration pending.
     // Any other start with no instance row (or only (3)'s exception) and such a code is REFUSED with a clear error and never
     // replays. A start with other instance rows is REFUSED too when an earlier release it replays has no row of its migrations
-    // step while the code version's own migrations step has rows but never completed (an interrupted fresh install this rule
-    // cannot prove). One log line names the decision: fresh-replay, refused-populated ((1) or (2) failed) or
-    // refused-prior-upgrade-rows ((3) failed, or the interrupted install it cannot prove).
+    // step, the minor line's migrations steps have rows but none completed, and (2)'s proof holds before the migrations (an
+    // interrupted fresh install this rule cannot prove). Any other start with such a missing earlier release proceeds (an
+    // operator's --force history) and logs one WARNING naming every missing step, on every start. One log line names the
+    // decision: fresh-replay, refused-populated ((1) or (2) failed) or refused-prior-upgrade-rows ((3) failed, or the
+    // interrupted install it cannot prove).
     // (2)'s AFTER half and (4) are checked in afterApply (fresh-install-replay.ts explains (4)).
     const replay = freshReplayVersions(codeVersion, this.previousVersions, (v) => commandsForVersion(v, this.registry).length);
     const noRows: UpgradeRowCounts = { instance: 0, workspace: 0, ownFailedMigrations: 0, ownMigrations: 0, ownCompletedMigrations: 0 };
+    // Review R1 of c6b9e86cb: "own" is the code's MINOR LINE (the .0 and every patch up to the code), so a hotfix 0.8.1 started
+    // after a failed fresh 0.8.0 start still sees 0.8.0's failed migrations attempts as (3)'s exception.
+    const lineVersions = [...new Set([...this.previousVersions, codeVersion])].filter(
+      (v) => isVersionOf(v) && minorReleaseOf(v) === minorReleaseOf(codeVersion) && compareVersions(v, codeVersion) <= 0,
+    );
     const rows =
       replay.length && decision.kind !== 'rollback' && ledgerExists
-        ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsStep: migrationsStepName(codeVersion), codeVersion }))
+        ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsSteps: lineVersions.map(migrationsStepName), lineVersions }))
         : noRows;
     if (replay.length && decision.kind !== 'rollback' && !onlyOwnFailedMigrationRows(rows)) {
       // Review F1 of ff7342076: other instance rows exist. An earlier release with no row of its migrations step while this
@@ -342,7 +350,10 @@ export class UpgradeRun {
       for (const v of replay) {
         if ((await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)))) === null) withoutRow.push(v);
       }
-      const unproven = unprovenOwedReplay(rows, withoutRow, codeVersion);
+      // Review R3 (lead ruling): refused only where proof (2) holds BEFORE the migrations (a genuinely fresh or interrupted
+      // install). A populated database proceeds exactly as after a forced success, with the WARNING below.
+      let unproven = unprovenOwedReplay(rows, withoutRow, codeVersion);
+      if (unproven && freshEvidenceProblems(await this.freshEvidence(session, 'before')).length) unproven = null;
       if (unproven) {
         log(`upgrade fresh-install decision: refused-prior-upgrade-rows (${unproven}); earlier release(s) with instance commands: ${replay.join(', ')}`);
         throw new FreshInstallReplayRefusedError(
