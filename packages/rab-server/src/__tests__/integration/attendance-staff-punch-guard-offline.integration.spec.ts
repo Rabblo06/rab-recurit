@@ -411,7 +411,10 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
   });
 
   it('a live clock-out of an offline-recorded row after the end is refused even inside the grace (D3); a plain row closes there', async () => {
-    await expect(clockOut('e', false, { iv: '0 seconds' }, { setup: eOfflineRow })).rejects.toMatchObject(refused('never later than the booking'));
+    // A live clock-out (no time source) that keeps offline_recorded true; writing it false would be refused earlier, by the
+    // "stays offline-recorded" rule, and never reach the booking-end rule this case is about.
+    await expect(clockOut('e', true, { iv: '0 seconds' }, { setup: eOfflineRow })).rejects.toMatchObject(refused('never later than the booking'));
+    await expect(clockOut('e', false, { iv: '0 seconds' }, { setup: eOfflineRow })).rejects.toMatchObject(refused('stays offline-recorded'));
     await expect(clockOut('e', false, { iv: '0 seconds' })).resolves.toEqual({ offline_recorded: false, clock_out_time_source: null });
   });
 

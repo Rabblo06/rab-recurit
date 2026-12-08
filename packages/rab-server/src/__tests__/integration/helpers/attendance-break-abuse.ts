@@ -37,6 +37,15 @@ export function registerBreakAbuseCases(ctx: BreakAbuseContext): void {
     }
   };
   const run = (sql: string, params: unknown[] = []) => ctx.app().query(sql, params);
+  /** One refused-or-not statement inside a savepoint, so a refusal does not abort the rest of the transaction (25P02). */
+  const attempt = async (sql: string, params: unknown[] = []) => {
+    await run('SAVEPOINT abuse_attempt');
+    const outcome = await code(run(sql, params));
+    await run(outcome === 'ok' ? 'RELEASE SAVEPOINT abuse_attempt' : 'ROLLBACK TO SAVEPOINT abuse_attempt');
+    return outcome;
+  };
+  /** Re-binds the acting user inside the current transaction (the tenant binding is unchanged). */
+  const actAs = (user: string) => run(`SELECT set_config('rab.user_id', $1, true)`, [user]);
   const insertBreak = (attendance: string, profile: string, startedAt = 'now()', source = 'staff') =>
     run(
       `INSERT INTO ${q()}.attendance_break (organisation_id, workspace_id, attendance_id, staff_profile_id, started_at, start_source)
@@ -168,11 +177,19 @@ export function registerBreakAbuseCases(ctx: BreakAbuseContext): void {
     expect(out).toEqual({ closed: 1, row: { start_source: 'staff', end_source: 'staff', closed: true } });
   });
 
-  it('re-review item 2: staff cannot dodge the window by moving their own clock_out_at and closing the break as clock_out (23514)', async () => {
+  it('re-review item 2: staff cannot dodge the window by moving their own clock_out_at (42501, punch guard) nor by closing the break as clock_out at a moved clock-out (23514)', async () => {
     const fx = ctx.fx();
+    // First line (#368's attendance_staff_punch_guard): a staff member may not move their own clock_out_at at all; only a
+    // whole live clock-out inside the clock-out window is theirs to write.
+    const moved = await as({ user: fx.users.staffA }, () => code(run(`UPDATE ${q()}.attendance SET clock_out_at = now() + interval '10 minutes' WHERE id = $1`, [fx.att.xA])));
+    expect(moved).toBe('42501');
+    // Second line (the break guard's own window): even with the attendance's clock_out_at already 10 minutes ahead (written
+    // here by the manager, who may write it), the staff member cannot close their break as clock_out at that time.
     const out = await as({ user: fx.users.staffA }, async () => {
       const id = (await insertBreak(fx.att.xA, fx.profiles.a)).rows[0].id as string;
+      await actAs(fx.users.manager);
       await run(`UPDATE ${q()}.attendance SET clock_out_at = now() + interval '10 minutes' WHERE id = $1`, [fx.att.xA]);
+      await actAs(fx.users.staffA);
       return coded(run(`UPDATE ${q()}.attendance_break SET ended_at = now() + interval '10 minutes', end_source = 'clock_out' WHERE id = $1`, [id]));
     });
     expect(out).toBe('23514:attendance_break_staff_window');
@@ -180,8 +197,12 @@ export function registerBreakAbuseCases(ctx: BreakAbuseContext): void {
 
   it('re-review item 3: a break cannot start at or after the attendance\'s clock-out, nor on an attendance that is no longer open (42501)', async () => {
     const fx = ctx.fx();
-    const afterClockOut = await as({ user: fx.users.staffA }, async () => {
+    // The staff member cannot back-date their own clock-out (42501, punch guard) ...
+    expect(await as({ user: fx.users.staffA }, () => code(run(`UPDATE ${q()}.attendance SET clock_out_at = now() - interval '1 minute' WHERE id = $1`, [fx.att.xA])))).toBe('42501');
+    // ... and once the attendance has a clock-out (written here by the manager), no break starts on it (42501, break guard).
+    const afterClockOut = await as({ user: fx.users.manager }, async () => {
       await run(`UPDATE ${q()}.attendance SET clock_out_at = now() - interval '1 minute' WHERE id = $1`, [fx.att.xA]);
+      await actAs(fx.users.staffA);
       return code(insertBreak(fx.att.xA, fx.profiles.a));
     });
     expect(afterClockOut).toBe('42501');
@@ -232,9 +253,9 @@ export function registerBreakAbuseCases(ctx: BreakAbuseContext): void {
     const fx = ctx.fx();
     const outcome = await as({ user: fx.users.staffA }, async () => {
       const id = (await insertBreak(fx.att.xA, fx.profiles.a, `now() - interval '1 minute'`)).rows[0].id as string;
-      const moved = await code(run(`UPDATE ${q()}.attendance_break SET started_at = started_at - interval '1 hour' WHERE id = $1`, [id]));
-      const paid = await code(run(`UPDATE ${q()}.attendance_break SET is_paid = true WHERE id = $1`, [id]));
-      const late = await code(run(`UPDATE ${q()}.attendance_break SET ended_at = now() + interval '10 minutes', end_source = 'staff' WHERE id = $1`, [id]));
+      const moved = await attempt(`UPDATE ${q()}.attendance_break SET started_at = started_at - interval '1 hour' WHERE id = $1`, [id]);
+      const paid = await attempt(`UPDATE ${q()}.attendance_break SET is_paid = true WHERE id = $1`, [id]);
+      const late = await attempt(`UPDATE ${q()}.attendance_break SET ended_at = now() + interval '10 minutes', end_source = 'staff' WHERE id = $1`, [id]);
       return { moved, paid, late };
     });
     expect(outcome).toEqual({ moved: '42501', paid: '42501', late: '23514' });

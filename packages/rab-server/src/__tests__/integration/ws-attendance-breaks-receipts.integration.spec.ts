@@ -218,7 +218,7 @@ describeIfDb('M4 §13 PR 2: attendance breaks and sync receipts in workspace sch
     try {
       await takeAttendanceLevelsDownTo(admin, 27);
       expect((await admin.query(LEVEL_28_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      expect((await fn('core.provision_workspace(uuid)')).includes(ATTENDANCE_CORRECTION_INSERT_ONLY.structure!.provisionFunctionLiteral!)).toBe(true);
+      expect((await fn('core.provision_workspace(uuid)')).includes(PAYROLL_RUN_TRANSITION_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
       expect(await fn('core.verify_workspace_schema_v1(uuid)')).not.toContain('v_l28');
       await new WorkspaceAttendanceBreaksReceipts1786723530000().up(runnerOf(admin));
       expect((await fn('core.provision_workspace(uuid)')).includes(ATTENDANCE_BREAKS_RECEIPTS.structure!.provisionFunctionLiteral!)).toBe(true);

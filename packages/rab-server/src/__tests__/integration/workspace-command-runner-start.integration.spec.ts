@@ -46,7 +46,9 @@ const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x'
 const L = codeWorkspaceStructureLevel();
 const P = L + 1;
 const REAL_06 = WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [];
-const REAL_07 = WORKSPACE_UPGRADE_COMMANDS['0-7'] ?? [];
+// Test registry: release 0.8.0's workspace commands (structure level 28, then its SyncStandardObjects) run under the 0.7.0
+// bucket, as in ws-attendance-breaks-receipts, so one start reaches this code's level L and the probe is level L + 1.
+const REAL_07 = [...(WORKSPACE_UPGRADE_COMMANDS['0-7'] ?? []), ...(WORKSPACE_UPGRADE_COMMANDS['0-8'] ?? [])];
 const REAL_CMDS = [...REAL_06, ...REAL_07];
 /** The literal of the SQL provisioner this code's migrations installed: the newest structural command's (structure level L). */
 const FROZEN_LITERAL = [...REAL_CMDS].reverse().find((c) => c.structure?.provisionFunctionLiteral)!.structure!.provisionFunctionLiteral!;
