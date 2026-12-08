@@ -81,7 +81,8 @@ const STAFF_SORT_COLUMNS: Record<string, string> = {
 };
 
 export const STAFF_ROLE_KEY = 'staff';
-export const STAFF_ROLE_PERMISSIONS = [PermissionFlag.OFFER_RESPOND, PermissionFlag.PAYSLIP_VIEW_OWN, PermissionFlag.ATTENDANCE_CLOCK];
+// STAFF_DOCUMENT_OWN: StaffDocumentPermissions1786722310000 (own documents: view + upload, never verify; OWNER DECISION).
+export const STAFF_ROLE_PERMISSIONS = [PermissionFlag.OFFER_RESPOND, PermissionFlag.PAYSLIP_VIEW_OWN, PermissionFlag.ATTENDANCE_CLOCK, PermissionFlag.STAFF_DOCUMENT_OWN];
 const MAX_SEND_ATTEMPTS = 3;
 
 /**
@@ -344,6 +345,18 @@ export class StaffService {
   }
 
   /**
+   * Lane C (StaffRoleRateService): the staff profile `id` inside the caller's transaction, under this service's strict
+   * write-path scope (`assertOwned`, the caller's own created_by; no delegated read scope). 404 for a missing profile, a
+   * profile RLS hides (another workspace / organisation) or one outside the caller's scope — never 403.
+   */
+  async findOwnedProfileTx(manager: EntityManager, ctx: AuthContext, id: string): Promise<StaffProfile> {
+    const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
+    if (!profile?.user) throw new NotFoundException('Staff member not found.');
+    this.assertOwned(ctx, profile);
+    return profile;
+  }
+
+  /**
    * A `jobRoleId` on a create/update request was previously only checked
    * for organisation membership — a real gap: any manager could assign
    * another manager's *private* job role by guessing its UUID, even though
@@ -391,7 +404,9 @@ export class StaffService {
             AND (:tag::text IS NULL OR (:tag = 'favourite' AND t.is_favourite) OR (:tag = 'emergency' AND t.is_emergency)))`,
           { teamUserId: ctx.userId, venueIds: scope.venueIds, tag: dto.tag ?? null })
         .leftJoin(JobRole, 'jr', 'jr.id = sp.jobRoleId');
-      if (dto.q?.trim()) query.andWhere("(u.firstName ILIKE :q OR u.lastName ILIKE :q OR CONCAT(u.firstName, ' ', u.lastName) ILIKE :q)", { q: toIlikePattern(dto.q.trim()) });
+      // Name OR job-role name (owner handoff 2026-12-03: a Venue Manager searches their team for "Bartender"). Only narrows the
+      // rows the team EXISTS above already allows; the role is the person's own (sp.job_role_id, LEFT JOIN, same tenant).
+      if (dto.q?.trim()) query.andWhere("(u.firstName ILIKE :q OR u.lastName ILIKE :q OR CONCAT(u.firstName, ' ', u.lastName) ILIKE :q OR jr.name ILIKE :q)", { q: toIlikePattern(dto.q.trim()) });
       if (dto.status) query.andWhere('sp.employmentStatus = :status', { status: dto.status });
       const total = await query.getCount();
       const { skip, take } = paginationSkipTake(dto);

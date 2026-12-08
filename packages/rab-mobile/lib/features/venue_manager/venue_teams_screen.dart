@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -332,7 +333,7 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
                 child: ScheduleNavHeader(title: 'Teams'),
               ),
               Expanded(
-                child: RefreshIndicator(
+                child: CrewRefreshIndicator(
                   onRefresh: _load,
                   child: ListView(
                     key: const ValueKey('vm-teams-list'),
@@ -367,7 +368,7 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
                       if (report == null && _loading)
                         const Padding(
                           padding: EdgeInsets.all(24),
-                          child: Center(child: CircularProgressIndicator()),
+                          child: Center(child: CrewSpinner()),
                         )
                       else if (report == null)
                         ScheduleMessageCard(
