@@ -67,6 +67,10 @@ describe('worker schema wait', () => {
 
   it('a limit of 0 refuses on the first pending (the previous behaviour); shutdown stops the wait', async () => {
     await expect(waitForCompatibleSchema({ check: async () => Promise.reject(pending()), maxWaitMs: 0, log: () => undefined, ...clock() })).rejects.toThrow(/still pending/);
+    // Idle-quiet D: a named error, so the start-up keeps waiting for the migration in-process instead of exiting.
+    await expect(waitForCompatibleSchema({ check: async () => Promise.reject(pending()), maxWaitMs: 0, log: () => undefined, ...clock() })).rejects.toMatchObject({
+      name: 'SchemaPendingTimeoutError',
+    });
     await expect(
       waitForCompatibleSchema({ check: async () => Promise.reject(pending()), maxWaitMs: 900_000, log: () => undefined, shouldAbort: () => true, ...clock() }),
     ).rejects.toThrow(/shutdown requested/);
