@@ -29,7 +29,6 @@ import { isSilentError, notifyApiError } from './shared/lib/mutationFeedback';
 import {
   AiChatPage,
   Users,
-  UserProfile,
   Shifts,
   Offers,
   VenueOffers,
@@ -416,7 +415,6 @@ export default function App() {
             <Route path="up-next" element={<UpNextRoute />} />
             <Route path="chat" element={<AiChatPage />} />
             <Route path="users" element={<Users />} />
-            <Route path="users/:id" element={<UserProfile />} />
             <Route path="shifts" element={<Shifts />} />
             <Route path="shifts/open" element={<Shifts key="open" fixedStatus="open" title="Open Shifts" />} />
             <Route path="shifts/draft" element={<Shifts key="draft" fixedStatus="draft" title="Draft Shifts" />} />

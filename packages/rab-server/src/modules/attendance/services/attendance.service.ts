@@ -3,6 +3,7 @@ import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignme
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
 import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
   assertSafePence,
   assertTransition,
@@ -201,7 +202,8 @@ const ATTENDANCE_SUMMARY_SELECT = (manager: EntityManager) => {
   JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
   JOIN ${t.shift} s ON s.id = a.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   LEFT JOIN ${t.payroll_record} pr ON pr.attendance_id = a.id
@@ -1109,7 +1111,8 @@ export class AttendanceService {
         `SELECT count(*)::int AS count FROM ${t.attendance} a
            JOIN ${t.shift} s ON s.id = a.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('a')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
            JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
            JOIN core."user" u ON u.id = sp.user_id
          ${where}`,

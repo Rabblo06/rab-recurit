@@ -118,6 +118,29 @@ export const AuditAction = {
   PAYSLIP_UPLOADED: 'payslip.uploaded',
   PAYSLIP_NET_RECORDED: 'payslip.net_recorded',
   PAYSLIP_MARKED_PAID: 'payslip.marked_paid',
+  // Lane D staff documents (StaffDocumentService). entityType 'staff_document'; targetUserId = the staff member. Metadata
+  // carries type, dates, status, scan state and file id — never the file name or contents.
+  STAFF_DOCUMENT_UPLOADED: 'staff_document.uploaded',
+  STAFF_DOCUMENT_UPLOAD_REJECTED: 'staff_document.upload_rejected',
+  STAFF_DOCUMENT_VERIFIED: 'staff_document.verified',
+  STAFF_DOCUMENT_REJECTED: 'staff_document.rejected',
+  STAFF_DOCUMENT_REVOKED: 'staff_document.revoked',
+  STAFF_DOCUMENT_REQUIREMENTS_CHANGED: 'staff_document.requirements_changed',
+  /**
+   * Payroll adjustments (owner decision 3; PayrollAdjustmentService). `entityType` `payroll_adjustment`, `targetUserId` the
+   * staff member it pays. Metadata: kind, amountPence, staffProfileId, correctsPayrollRecordId (created); kind, amountPence,
+   * createdBy (approved); kind, reason (rejected, like payroll_record.rejected). The creation reason stays on the row only.
+   */
+  PAYROLL_ADJUSTMENT_CREATED: 'payroll_adjustment.created',
+  PAYROLL_ADJUSTMENT_APPROVED: 'payroll_adjustment.approved',
+  PAYROLL_ADJUSTMENT_REJECTED: 'payroll_adjustment.rejected',
+  /** Run prepare added approved adjustments to a run (`entityType` payroll_run; metadata periodId, adjustments, carriedForward). */
+  PAYROLL_ADJUSTMENTS_INCLUDED: 'payroll_run.adjustments_included',
+  /**
+   * The organisation's holiday pay setting changed (owner decision 4; HolidayPayService). `entityType`
+   * `organisation_payroll_setting`. Metadata: before { mode, rateBps, isDefault }, after { mode, rateBps }.
+   */
+  PAYROLL_HOLIDAY_PAY_SETTING_CHANGED: 'payroll_setting.holiday_pay_changed',
   STAFF_REVIEW_SAVED: 'shift_review.saved',
   // Wave 5 (lane DATA) — named archive/restore actions. `entityType`/`entityId` = the archived record; staff and
   // manager rows also carry `targetUserId` so the person's timeline shows them. Metadata never carries pay or email.
@@ -125,6 +148,8 @@ export const AuditAction = {
   VENUE_RESTORED: 'venue.restored',
   JOB_ROLE_ARCHIVED: 'job_role.archived',
   JOB_ROLE_RESTORED: 'job_role.restored',
+  /** A Venue Manager created a job role from the staffing-request screen (POST /shifts/request/roles). */
+  JOB_ROLE_CREATED: 'job_role.created',
   STAFF_ARCHIVED: 'staff.archived',
   STAFF_RESTORED: 'staff.restored',
   /**
@@ -154,6 +179,14 @@ export const AuditAction = {
   VENUE_ROLE_RATE_CREATED: 'venue_role_rate.created',
   VENUE_ROLE_RATE_UPDATED: 'venue_role_rate.updated',
   VENUE_ROLE_RATE_DELETED: 'venue_role_rate.deleted',
+  /**
+   * A staff member's own pay rate for a job role (`core.staff_role_rate`) was created, changed or deleted
+   * (StaffRoleRateService; Lane C). `entityType` `staff_role_rate`, `targetUserId` the staff member. Metadata:
+   * staffProfileId, jobRoleId, effectiveFrom, effectiveTo (+ the changed field NAMES on update) — never a pay amount.
+   */
+  STAFF_ROLE_RATE_CREATED: 'staff_role_rate.created',
+  STAFF_ROLE_RATE_UPDATED: 'staff_role_rate.updated',
+  STAFF_ROLE_RATE_DELETED: 'staff_role_rate.deleted',
   VENUE_PHOTO_UPDATED: 'venue.photo_updated',
   FILE_UPLOADED: 'file.uploaded',
   FILE_DOWNLOAD_AUTHORIZED: 'file.download_authorized',
