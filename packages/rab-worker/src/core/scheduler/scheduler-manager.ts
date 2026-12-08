@@ -182,9 +182,10 @@ export class CrewflowSchedulerManager {
       if (previous) {
         // Inert while BullMQ sees the same `every` (it keeps the scheduler's own next run); used only when the stored
         // `every` differs — including a change another replica made between this pass's listing and this upsert.
-        // Idle-quiet B2: never later than one NEW interval from now, so shortening an interval (e.g. turning planning off
-        // again: 1800 s → 60 s) takes effect within that new interval instead of after the old, longer one.
-        if (previous.next !== undefined) repeat.startDate = Math.min(previous.next, now() + every);
+        // Kept on the scheduler's own next run even when the interval shrinks (a rolling deploy whose replicas disagree must
+        // never pull a run forward): turning business-scan planning off again (1800 s → the pre-B2 interval) therefore
+        // takes effect after the already-planned fallback run, at most one fallback interval later.
+        if (previous.next !== undefined) repeat.startDate = previous.next;
         if (changed) report.intervalChanged.push(`${id} ${previous.every}→${every}`);
       } else if (def.firstRunAfterInterval) {
         repeat.startDate = now() + every;

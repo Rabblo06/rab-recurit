@@ -12796,7 +12796,9 @@ SQL review.
   interval); a write not mapped to a wake (or a lost wake) is seen at the next planned run or fallback tick (≤ 1800 s;
   was ≤ the pre-B2 interval); an overdue provisional no-show older than 24 h that the scan still skips is re-checked at
   the fallback tick; payroll period attention and staff document expiry move phase once (to their aligned slot, at most
-  one interval later); a rollback to a pre-B2 API keeps the next run on the aligned slot once (≤ 1800 s).
+  one interval later); turning planning off again, or a rollback to a pre-B2 API, keeps each scan's already-planned
+  fallback run (≤ 1800 s away) before the pre-B2 interval resumes (a scheduler's next run is never pulled forward, the
+  rolling-deploy invariant).
 - **Tests:** business-scan-planning.contract.spec.ts (rule, bounds, ids, every wake key is a real audit action),
   business-scan-wake.service.spec.ts (off = no Redis; after the outermost commit only, never on rollback; one task per
   transaction; metadata-only payload; re-plan on write is earlier; plan id never reuses the running bucket; failing add

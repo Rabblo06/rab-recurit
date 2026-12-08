@@ -192,10 +192,11 @@ describe('idle-quiet B2: aligned fallback schedulers for the business timers', (
     expect(q.get(id)!.next % 1_800_000).toBe(0);
   });
 
-  it('turning planning off again: the pre-B2 interval takes effect within ONE new interval (not after the old 1800 s)', async () => {
+  it('turning planning off again: the pre-B2 interval, starting at the already-planned fallback run (never pulled forward)', async () => {
     const p = plan();
     clock = 1_800_000_000_000;
     await managerOf(p).reconcile();
+    const alignedSlot = byName('late-clock-in').next;
     const off = (() => {
       const validated = validate({ ...base, WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }) as unknown as Record<string, unknown>;
       return buildSchedulerPlan({ get: (k: string) => validated[k] });
@@ -207,7 +208,8 @@ describe('idle-quiet B2: aligned fallback schedulers for the business timers', (
     const own = off.intervalOf(off.jobs.find((d) => d.jobName === 'late-clock-in')!);
     expect(own).toBeLessThan(1_800_000);
     expect(lateClockIn.every).toBe(own);
-    expect(lateClockIn.next).toBe(clock + own);
+    expect(lateClockIn.next).toBe(alignedSlot);
+    expect(lateClockIn.next - clock).toBeLessThanOrEqual(1_800_000);
   });
 });
 
