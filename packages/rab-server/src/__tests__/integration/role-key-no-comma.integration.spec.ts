@@ -89,7 +89,7 @@ describeIfDb('role.key can never contain a comma (integration, throwaway databas
     const result = await rolledBack(admin, () =>
       code(admin.query(`INSERT INTO core.role (organisation_id, workspace_id, key, name) VALUES ($1, $2, 'custom_night_staff', 'Night staff')`, [w.org, w.id])),
     );
-    expect(result).toBe('ok:');
+    expect(result).toBe('ok'); // code() reports a success as 'ok' (no constraint)
   });
 
   it('preflight: up() refuses a database that already holds a comma key (rolled back, nothing changed)', async () => {
