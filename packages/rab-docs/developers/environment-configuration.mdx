@@ -80,7 +80,7 @@ Boot fails if every provider is disabled, or if enabling a provider leaves its c
 
 ## Health and posture checks
 
-`HEALTH_READYZ_CACHE_SECONDS` (15-30, default 20: how long one `/readyz` probe of the database, a fresh login and Redis is reused per API process), `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (default 30; below 15 the API uses 15: the running semantic posture check; the boot check is separate and unchanged). `/healthz` has no setting: it never touches the database or Redis.
+`HEALTH_READYZ_CACHE_SECONDS` (15-30, default 20: how long one `/readyz` probe of the database, a fresh login and Redis is reused per API process), `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (default 30; below 15 the process uses 15: the running semantic posture check in the API and the Worker; the boot check is separate and unchanged). `/healthz` has no setting: it never touches the database or Redis.
 
 ## AI
 

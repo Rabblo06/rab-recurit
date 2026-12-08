@@ -1,7 +1,7 @@
 import type { DataSource } from 'typeorm';
 
 import { isPgProductionEnvironment } from '../../../database/postgres/pg-config';
-import { SEMANTIC_MONITOR_MIN_INTERVAL_MS, SemanticPostureMonitor } from '../../../database/posture-drift/semantic-posture-monitor';
+import { POSTURE_MONITOR_INTERVAL_ENV, postureMonitorIntervalMsFromEnv, SemanticPostureMonitor } from '../../../database/posture-drift/semantic-posture-monitor';
 import type { SemanticPosture } from '../../../database/posture-drift/semantic-posture';
 import { createSecurityAuditSink, securityAuditSinkConfig, SecurityAuditSink } from '../audit-sink/security-audit-sink';
 
@@ -32,25 +32,8 @@ export function resetSecurityReadinessForTests(): void {
   providers.length = 0;
 }
 
-export const POSTURE_MONITOR_INTERVAL_ENV = 'SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES';
-
-/**
- * The running posture check's interval from SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES (whole minutes; unset = the monitor's
- * 30-minute default). Not a whole number of minutes (1-1440) refuses to start (fail closed). Below 15 it is raised to 15 by
- * the monitor (semanticMonitorIntervalMs), said once here.
- */
-export function postureMonitorIntervalMsFromEnv(env: Record<string, string | undefined>, log?: (line: string) => void): number | undefined {
-  const raw = env[POSTURE_MONITOR_INTERVAL_ENV]?.trim();
-  if (raw === undefined || raw === '') return undefined;
-  if (!/^\d{1,4}$/.test(raw) || Number(raw) < 1 || Number(raw) > 1440) {
-    throw new Error(`${POSTURE_MONITOR_INTERVAL_ENV} must be a whole number of minutes between 1 and 1440`);
-  }
-  const ms = Number(raw) * 60_000;
-  if (ms < SEMANTIC_MONITOR_MIN_INTERVAL_MS) {
-    log?.(`[posture-monitor] ${POSTURE_MONITOR_INTERVAL_ENV}=${raw} is below the 15-minute floor; the running check uses 15 minutes`);
-  }
-  return ms;
-}
+// The interval setting lives in the monitor module (shared by the API and the Worker); re-exported for existing callers.
+export { POSTURE_MONITOR_INTERVAL_ENV, postureMonitorIntervalMsFromEnv };
 
 export interface SecurityPostureMonitoring {
   sink: SecurityAuditSink;

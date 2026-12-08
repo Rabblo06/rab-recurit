@@ -2011,7 +2011,7 @@ export class EnvironmentVariables {
   HEALTH_READYZ_CACHE_SECONDS?: number;
 
   /**
-   * Idle-quiet: minutes between two running semantic posture checks in the API (the boot check is unchanged). Unset = 30.
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
    * 1-1440 accepted; below 15 the monitor uses 15 (semantic-posture-monitor.ts, semanticMonitorIntervalMs).
    */
   @IsOptional()

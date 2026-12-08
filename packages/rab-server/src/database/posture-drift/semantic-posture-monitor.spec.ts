@@ -7,8 +7,13 @@
 import type { SecurityAuditSink } from '../../engine/core-modules/audit-sink/security-audit-sink';
 import { ownerLoginPostureAnswer } from '../../__tests__/helpers/owner-login-posture-fake';
 import { OWNER_LOGIN_CREATEROLE_MARK_SQL } from '../boot-checks/owner-login-posture';
-import { postureMonitorIntervalMsFromEnv } from '../../engine/core-modules/health/security-readiness';
-import { SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS, SEMANTIC_MONITOR_MIN_INTERVAL_MS, SemanticPostureMonitor, semanticMonitorIntervalMs } from './semantic-posture-monitor';
+import {
+  postureMonitorIntervalMsFromEnv,
+  SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS,
+  SEMANTIC_MONITOR_MIN_INTERVAL_MS,
+  SemanticPostureMonitor,
+  semanticMonitorIntervalMs,
+} from './semantic-posture-monitor';
 import { isCreateRoleHardeningOnly, readSemanticPosture, SEMANTIC_OBJECT_SQL, SEMANTIC_ROLE_SQL, SemanticDrift } from './semantic-posture';
 
 const ownerLine = (createrole: boolean) =>
@@ -173,6 +178,28 @@ describe('running check interval (idle-quiet): default 30 min, never more often 
       monitor.stop();
     }
     expect(unref).toHaveBeenCalled();
+  });
+
+  it('no interval passed (the API and the Worker pass none): start() reads SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES in the monitor module', async () => {
+    const db = fakeDb({ roles: [ownerLine(false)] });
+    const baseline = await readSemanticPosture(db.query);
+    const spy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref: () => undefined })) as never);
+    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined);
+    const before = process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+    try {
+      for (const [setting, used] of [['45', 45 * 60_000], ['5', 15 * 60_000], [undefined, 30 * 60_000]] as const) {
+        if (setting === undefined) delete process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+        else process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES = setting;
+        spy.mockClear();
+        const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'worker process', log: () => undefined });
+        monitor.start();
+        expect(spy.mock.calls[0]![1]).toBe(used);
+        monitor.stop();
+      }
+    } finally {
+      if (before === undefined) delete process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+      else process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES = before;
+    }
   });
 
   it('SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: whole minutes 1-1440; below 15 is said once and clamped by the monitor; junk refuses to start', () => {

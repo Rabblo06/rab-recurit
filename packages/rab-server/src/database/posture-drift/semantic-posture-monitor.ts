@@ -77,6 +77,27 @@ export const SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS = 30 * 60_000;
 /** The floor: a configured or passed interval below this is raised to it (idle-quiet: never more often than every 15 min). */
 export const SEMANTIC_MONITOR_MIN_INTERVAL_MS = 15 * 60_000;
 
+export const POSTURE_MONITOR_INTERVAL_ENV = 'SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES';
+
+/**
+ * The running check's interval from SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES (whole minutes; unset = the 30-minute default).
+ * Read here, in the monitor module, so the API and the Worker (both start the monitor through startSecurityPostureMonitoring,
+ * neither passes an interval) follow the same setting. Not a whole number of minutes (1-1440) throws: the caller refuses to
+ * start (fail closed). Below 15 it is raised to 15 (semanticMonitorIntervalMs), said once.
+ */
+export function postureMonitorIntervalMsFromEnv(env: Record<string, string | undefined>, log?: (line: string) => void): number | undefined {
+  const raw = env[POSTURE_MONITOR_INTERVAL_ENV]?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d{1,4}$/.test(raw) || Number(raw) < 1 || Number(raw) > 1440) {
+    throw new Error(`${POSTURE_MONITOR_INTERVAL_ENV} must be a whole number of minutes between 1 and 1440`);
+  }
+  const ms = Number(raw) * 60_000;
+  if (ms < SEMANTIC_MONITOR_MIN_INTERVAL_MS) {
+    log?.(`[posture-monitor] ${POSTURE_MONITOR_INTERVAL_ENV}=${raw} is below the 15-minute floor; the running check uses 15 minutes`);
+  }
+  return ms;
+}
+
 /** The interval the monitor actually uses: the default when none is given, never below the 15-minute floor. */
 export function semanticMonitorIntervalMs(intervalMs?: number): number {
   const wanted = intervalMs === undefined || !Number.isFinite(intervalMs) ? SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS : intervalMs;
@@ -125,7 +146,8 @@ export class SemanticPostureMonitor {
 
   start(): void {
     if (this.timer) return;
-    const interval = semanticMonitorIntervalMs(this.options.intervalMs);
+    // No interval passed (the API and the Worker pass none): the environment setting, else the 30-minute default.
+    const interval = semanticMonitorIntervalMs(this.options.intervalMs ?? postureMonitorIntervalMsFromEnv(process.env, this.options.log));
     this.timer = setInterval(() => void this.checkOnce(), interval);
     this.timer.unref();
   }

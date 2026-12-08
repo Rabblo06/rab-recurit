@@ -12784,11 +12784,18 @@ SQL review.
     most once every 5 min and only when something asks (in the background for `/readyz`; awaited by the admin Health
     card). Never on a timer, never per request. Upgrades only run in another process before this one starts
     (api-prestart.sh / the `upgrade` command), so the boot read is the "after an upgrade" read for every deploy.
-  - Posture monitor: the boot check is unchanged (refuses to start on any difference from the golden). The running check
-    is the same full comparison (objects, workspaces, roles, owner-login role rules), now every 30 min by default,
-    `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (1-1440 accepted; anything below 15 runs at 15; junk refuses to start). On
-    drift: readiness false, one SECURITY ALERT line, one `security.posture.drift` audit-sink event, unready until restart
-    (unchanged). It is never run per request or per health check.
+  - Posture monitor (API and Worker; both start it through startSecurityPostureMonitoring and pass no interval): the boot
+    check is unchanged (refuses to start on any difference from the golden). The running check is the same full comparison
+    (objects, workspaces, roles, owner-login role rules), now every 30 min by default (was a hard-coded 5 min, floor 30 s),
+    `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` read inside semantic-posture-monitor.ts (1-1440 accepted; anything below 15
+    runs at 15; junk refuses to start). On drift: API readiness false / the Worker exits (unchanged), one SECURITY ALERT
+    line, one `security.posture.drift` audit-sink event, unready until restart (unchanged). Never per request or per health
+    check.
+  - Idle measurement (agent M) confirmed the old cost: every 10 s container probe opened a NEW database connection (the
+    login probe's 5 s cache never covered a 10 s interval: ~360 logins/hour, each a TLS handshake on Neon; a 2.2 s local
+    stall once turned /healthz 503), and each upgrade-status read ran ~19 statements (~2,200/hour behind the 30 s cache).
+    Both are gone at idle. The pool checkout's `RESET ROLE` only runs when a query runs, so removing the idle queries
+    removes it too; unchanged.
   - Read replica (opt-in; refused under the owner-login architecture today): the probe timer only probes while reads are
     asking for the replica (a routeRead() in the last 60 s). Freshness only comes from a probe sample and expires after
     maxLag, so the first replica-eligible read after a pause runs on the primary (`stale`) and wakes the probe; a
@@ -12815,8 +12822,8 @@ SQL review.
   keep it throttled. Risk accepted: an unthrottled endpoint that does no I/O and returns a constant body; a flood costs
   only CPU, which the throttler (it still answers 429 after its own Redis call) did not prevent either. `/readyz` stays
   throttled.
-- **Security trade-off T2 (veto point):** posture drift is detected up to 30 min after the change (was 5 min), and the
-  container no longer turns unhealthy on drift (only `/readyz` does). Chosen: idle-quiet; the boot check, RLS, FORCE RLS,
+- **Security trade-off T2 (veto point):** posture drift is detected up to 30 min after the change (was 5 min), in the API
+  and the Worker, and the API container no longer turns unhealthy on drift (only `/readyz` does). Chosen: idle-quiet; the boot check, RLS, FORCE RLS,
   the payroll lock and every per-request control are untouched (the monitor detects, it never enforces). Stricter
   alternative: keep 5 min (the database never sleeps). Mitigation: `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES=15`; alert
   on `/readyz`, not on container health.
@@ -12840,6 +12847,7 @@ SQL review.
   read, none for 30 requests over 150 s, one background re-read after 5 min; the cache setting's range),
   `security-readiness.spec.ts` (drift → `/readyz` 503 through the real controller),
   `semantic-posture-monitor.spec.ts` (default 30 min, every value below 15 min raised to 15, one unref-ed timer at the
-  clamped interval, the env setting's range and junk refusal), `pg-replica.idle-pause.spec.ts` (no tick probes without a
+  clamped interval, start() with no interval reads the env setting in the monitor module, the setting's range and junk
+  refusal), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
