@@ -325,6 +325,15 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     "+ policy|staff_time_off|staff_time_off_own_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()))|check=",
     "+ policy|staff_time_off|staff_time_off_own_update|w|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()) AND (status = 'requested'::text))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (staff_user_id = core.current_uid()) AND (status = 'cancelled'::text) AND (cancelled_by = core.current_uid()) AND (decided_by IS NULL))",
   ],
+  // Members directory (DRAFT, owner SQL review pending; THREAT-MODEL "Members directory and platform-admin member
+  // directory"): one SELECT policy on core.workspace_membership for rab_secure_owner only, bound organisation + workspace AND
+  // the transaction-local rab.member_directory = 'on' (set and cleared by core.workspace_member_directory() alone), so that
+  // definer can read the bound workspace's memberships (before: only the caller's own row through *_self_select) while the
+  // other rab_secure_owner definers reading workspace_membership gain nothing. Added only; no runtime login gains a table privilege. The two definer functions (owner
+  // rab_secure_owner, EXECUTE crewflow_app only) are pinned by the golden posture snapshot.
+  '1786723400000-AdminMemberDirectory': [
+    "+ policy|workspace_membership|workspace_directory_definer_select|r|permissive=true|roles=rab_secure_owner|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (current_setting('rab.member_directory'::text, true) = 'on'::text))|check=",
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
