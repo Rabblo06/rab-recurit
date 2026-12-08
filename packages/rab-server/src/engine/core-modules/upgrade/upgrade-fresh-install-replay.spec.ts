@@ -541,5 +541,94 @@ describe('fresh-install replay rule: through the runner', () => {
       expect(lines).not.toContain(MIGRATIONS_ONLY);
       expect(names()).toEqual(rows);
     });
+
+    describe('D6 after deploy-prepare: migrationsOnlyFreshInstall is exactly this FR-8 decision (the identity auto-bind reads it)', () => {
+      /** The API start's beforeApply on the CURRENT chain, then the auto-bind's question (after the migrations, before afterApply). */
+      const askAfterCurrent = async (r: UpgradeRun, unrestrictedTarget = false) => {
+        await r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget, chainCurrent: true });
+        applied = true;
+        return r.migrationsOnlyFreshInstall(session);
+      };
+
+      it('true after deploy-prepare on an empty database, on a production and on a test target', async () => {
+        for (const unrestrictedTarget of [false, true]) {
+          mockLedger.length = 0;
+          applied = false;
+          chainOnly();
+          const r = run('0.8.0', []);
+          expect(await askAfterCurrent(r, unrestrictedTarget)).toBe(true);
+          expect(r.report.decision).toBe('fresh');
+        }
+      });
+
+      it('true for a code with nothing to replay too (the decision does not depend on an earlier release having commands)', async () => {
+        chainOnly();
+        const r = run('0.7.0', [], ['0.4.0', '0.5.0', '0.6.0']);
+        expect(await askAfterCurrent(r, true)).toBe(true);
+      });
+
+      it('false for an ordinary fresh install (the classification decides that one), and before beforeApply ever ran', async () => {
+        const r = run('0.8.0', []);
+        expect(await r.migrationsOnlyFreshInstall(session)).toBe(false);
+        await r.beforeApply(session, { fresh: true, attribution: null, unrestrictedTarget: false });
+        expect(r.report.decision).toBe('fresh');
+        expect(await r.migrationsOnlyFreshInstall(session)).toBe(false);
+      });
+
+      it('false without chainCurrent (not a CURRENT chain): the start is refused or continues, never this path', async () => {
+        chainOnly();
+        const r = run('0.7.0', [], ['0.4.0', '0.5.0', '0.6.0']);
+        await r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true, chainCurrent: false });
+        expect(r.report.decision).not.toBe('fresh');
+        expect(await r.migrationsOnlyFreshInstall(session)).toBe(false);
+      });
+
+      it('false on a populated database, with a workspace logbook row, with an absent proof table, or with any instance row', async () => {
+        const cases: Array<() => void> = [
+          () => (before = { ...EMPTY, userBytes: 8192 }),
+          () => (before = { ...EMPTY, organisationBytes: 8192 }),
+          () => (before = { ...EMPTY, workspaceSchemas: 1 }),
+          () => (mockState.workspaceRows = 1),
+          () => (before = { ...EMPTY, platformAdminPresent: false }),
+          () => seedFailedMigrations('0.7.0'),
+        ];
+        for (const arrange of cases) {
+          mockLedger.length = 0;
+          before = EMPTY;
+          mockState.workspaceRows = 0;
+          applied = false;
+          chainOnly();
+          arrange();
+          // A code with nothing to replay on a test target: beforeApply does not refuse, so only the decision is under test.
+          const r = run('0.7.0', [], ['0.4.0', '0.5.0', '0.6.0']);
+          await r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true, chainCurrent: true }).catch(() => undefined);
+          applied = true;
+          expect(await r.migrationsOnlyFreshInstall(session)).toBe(false);
+        }
+      });
+
+      it('false on the restart after the first start (instance rows exist: decision continue)', async () => {
+        chainOnly();
+        await startCurrent(run('0.8.0', []), false);
+        const r = run('0.8.0', []);
+        expect(await askAfterCurrent(r)).toBe(false);
+        expect(r.report.decision).toBe('continue');
+      });
+
+      it('re-checked at bind time: a proof table written after beforeApply turns it false (logged); an unreadable row throws (68)', async () => {
+        chainOnly();
+        after = { ...EMPTY, platformAdminBytes: 8192 };
+        const lines: string[] = [];
+        expect(await askAfterCurrent(run('0.8.0', lines))).toBe(false);
+        expect(lines.some((l) => l.includes('the migrations-only fresh-install proof no longer holds') && l.includes('core.platform_admin'))).toBe(true);
+        after = EMPTY;
+        mockLedger.length = 0;
+        applied = false;
+        const r = run('0.8.0', []);
+        await r.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: false, chainCurrent: true });
+        evidenceMissing = true;
+        await expect(r.migrationsOnlyFreshInstall(session)).rejects.toBeInstanceOf(FreshInstallReplayPostCheckError);
+      });
+    });
   });
 });

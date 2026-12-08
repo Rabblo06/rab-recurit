@@ -12535,3 +12535,39 @@ SQL review.
     (fails closed).
   - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
     `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.
+
+## 2026-12-08 — D6 identity auto-bind after a deploy-prepare fresh install (branch fix/d6-autobind-after-deploy-prepare; gap flagged and not fixed in #353; no SQL)
+
+- **Asset:** the deployment identity marker (`core.deployment_identity`, D6): it binds a database to one declared deployment
+  (environment, deployment id, database name, host set), so a process of another deployment (a test or staging process, a
+  clone or restore elsewhere) is refused by the target guard, and a non-production target is refused on a database bound to
+  production. The migrate-on-start child auto-binds it ONLY on a fresh install (owner rule "auto-bind only on an EMPTY or
+  fresh-install database"): on an existing database the first starter could otherwise claim live data under whatever
+  identity it declares.
+- **Problem:** a migrations-only deploy-prepare release step (the DigitalOcean stack's rab-migrate) applies the whole chain to
+  an empty database without the upgrade logbook and never binds. The first API start then classifies CURRENT (not EMPTY /
+  BOOTSTRAP-PARTIAL / proven CHAIN-PARTIAL), so the auto-bind logged "NOT auto-bound" although the install was fresh; the
+  replay rule (#353, FR-8) already treated that start as fresh.
+- **Control:** the auto-bind's fresh-install test is now the classification (unchanged) OR the upgrade runner's own FR-8
+  decision, `UpgradeRun.migrationsOnlyFreshInstall`: true ONLY when beforeApply took the FR-8 branch (state CURRENT,
+  core.upgrade_migration present with no row of any kind, zero pages in core.organisation, core.manager_workspace,
+  core.workspace_schema_registry, core."user" and core.platform_admin with all five present, no workspace_<32 hex> schema),
+  the start's decision is 'fresh', and the same proof still holds at bind time (re-read on the locked session). No new
+  condition. Consulted only when the marker is unbound and the classification says not fresh; every other D6 rule (declared
+  environment required, production bootstrap flag and declared id, the bind's own planBind checks) is unchanged.
+- **Equivalence with a normal fresh install:** the same bind call, inputs and target authority as when the child installs an
+  EMPTY database; the proof is at least as strong on data (five tables, not three, plus an empty logbook). The first-starter
+  race (another deployment's process reaching the empty database first) is the same as for a normal fresh install.
+- **Fail closed:** the flag is reset at every beforeApply and is false when beforeApply never ran or threw; only an explicit
+  `true` binds; an unreadable evidence row at bind time throws FreshInstallReplayPostCheckError (68, never served).
+- **Threat considered:** a populated database or one with any logbook row reaching the bind through this path. The FR-8
+  branch requires zero logbook rows and the physical proof; a restart after the first start (instance rows) is decision
+  'continue' and never consults it.
+- **Tests:** `owner-login.spec.ts` (autoBindFreshInstall: binds on the FR-8 decision, not on false / absent / non-boolean /
+  throwing; not consulted for a classified fresh install or a bound marker; BC-11 undeclared stays unbound),
+  `upgrade-fresh-install-replay.spec.ts` (migrationsOnlyFreshInstall true only on the FR-8 branch, false for an ordinary fresh
+  install, without chainCurrent, populated / workspace row / absent table / instance row, on restart; re-checked at bind time;
+  unreadable row throws), `fresh-install-replay.integration.spec.ts` FR-8 (marker bound to the declared test/<id> after
+  deploy-prepare plus the API start, kept on restart) and FR-9 (populated: refused 65, unbound; logbook row: NOT auto-bound).
+- **Residual:** the bootstrapRoles evidence of the CHAIN-PARTIAL proof is not part of FR-8 (by the lead ruling on #353);
+  with every identity and tenant table physically empty there is no data an early bind could claim.
