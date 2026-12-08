@@ -266,6 +266,8 @@ describeIfDb('constraint + state regression in core and every workspace schema (
       { name: 'PAYROLL_ADJUSTMENT_TRANSITIONS', table: 'payroll_adjustment', column: 'status', transitions: shared.PAYROLL_ADJUSTMENT_TRANSITIONS, coreOnly: true },
       // Review C-1: `payroll_run_status_check`, mirrored by core.payroll_run_transition_guard() on core and every workspace copy.
       { name: 'PAYROLL_RUN_TRANSITIONS', table: 'payroll_run', column: 'status', transitions: shared.PAYROLL_RUN_TRANSITIONS },
+      // Owner decision 29: report exports (`report_export_status_check`; mirrored by core.report_export_guard()). Core-only table.
+      { name: 'REPORT_EXPORT_TRANSITIONS', table: 'report_export', column: 'status', transitions: shared.REPORT_EXPORT_TRANSITIONS, coreOnly: true },
     ];
     /** Exported transition tables with NO persisted column (documented gap, see WAVE2_LANE_S2_REPORT.md). */
     // ARCHIVE_TRANSITIONS (wave 5, DATA lane): the state is persisted as archived_at nullness, guarded by the

@@ -2,10 +2,11 @@ import 'reflect-metadata';
 import './helpers/use-local-storage-env'; // MUST be imported before AppModule — see that file's own doc comment
 
 import { INestApplication } from '@nestjs/common';
+import { ReportKey } from '@rab/shared';
 import { Test } from '@nestjs/testing';
 import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -17,6 +18,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { AttendanceQrService } from '../../modules/attendance/services/attendance-qr.service';
 import { payrollDate } from '../../modules/payroll/services/payroll-allocation';
+import { buildReportCsv, ReportExportJob } from '../../modules/reports/services/report-builders';
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
@@ -75,6 +77,9 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
 
   const ctxOf = (userId: string): AuthContext => ({ organisationId: orgId, workspaceId: a.workspaceId, userId, role: '' }) as AuthContext;
   const asUser = <T>(userId: string, sql: string, params: unknown[] = []) => tenantContext.runInTenantContext(ctxOf(userId), (m) => m.query(sql, params) as Promise<T>);
+  /** The Worker's own binding (rab-worker runScopedForOrg): the worker actor, no user, one organisation + workspace. */
+  const asWorker = <T>(organisationId: string, workspaceId: string, fn: (m: EntityManager) => Promise<T>) =>
+    tenantContext.runInTenantContext({ organisationId, workspaceId, userId: '', role: '', actorType: 'worker' } as AuthContext, fn);
   const row = async (id: string) => (await adminDataSource.query(`SELECT * FROM core.payroll_adjustment WHERE id = $1`, [id]))[0];
   /** A fresh sign-in records a step-up grant for its session (OIDC max_age semantics). */
   /**
@@ -474,6 +479,20 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     expect(lines[0]).toContain('"Gross (GBP)","Holiday pay (GBP)","Corrections (GBP)","Bonuses (GBP)","Expenses (GBP)","Total (GBP)"');
     expect(csv.text).toContain(',"-1.50","0.00","0.00",'); // a negative correction stays a number (quoted like every cell, never prefixed)
 
+    // #340 (owner decision 29, PayrollAdjustmentWorkerRead1786723420000): the payroll run summary report, built under the
+    // Worker's own binding, is byte-identical to this export: the same Corrections / Bonuses / Expenses / Total cells and the
+    // adjustment-only staff rows (s0's bonus, s2's expense). Before the worker read branch it read zero adjustment lines.
+    const job: ReportExportJob = {
+      id: randomUUID(), organisation_id: orgId, workspace_id: a.workspaceId!, requested_by: a.userId, report_key: ReportKey.PAYROLL_RUN_SUMMARY,
+      period_from: null, period_to: null, venue_id: null, payroll_run_id: runId, include_pay: true, include_hours: true,
+      scope_kind: 'owner', scope_owner_user_id: a.userId, scope_venue_ids: [],
+    };
+    const report = await asWorker(orgId, a.workspaceId!, (m) => buildReportCsv(m, job, { lateGraceMinutes: 10 }));
+    expect(report.csv).toBe(csv.text);
+    expect(report.rowCount).toBe(prepared.body.staff.length);
+    // The two adjustment-only rows are there: no shifts, no hours, no gross, no holiday pay, then their adjustment.
+    expect(report.csv.split('\n').filter((l) => l.includes(',"0","0.00","0.00","0.00",'))).toHaveLength(2);
+
     const fin = await http().post(`/rest/v1/payroll/runs/${runId}/finalise`).set(auth(await asC('payroll.run.finalise')));
     expect(fin.status).toBe(200);
     for (const id of [ids.bonus, ids.expense, ids.minus]) expect((await row(id)).locked_at).not.toBeNull();
@@ -491,6 +510,35 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     // Payslips exist for every paid person, adjustment-only staff included.
     const slips = await adminDataSource.query(`SELECT staff_profile_id FROM ${businessTable(a.workspaceId!, 'payslip')} WHERE run_id = $1`, [runId]);
     expect(slips.map((s: { staff_profile_id: string }) => s.staff_profile_id).sort()).toEqual(staff.slice(0, 3).map((s) => s.profileId).sort());
+  });
+
+  it('worker read branch (1786723420000): approved lines of the bound organisation and workspace only, never without a tenant; people without payroll rights still see nothing', async () => {
+    const counts = (await adminDataSource.query(
+      `SELECT count(*)::int AS total, (count(*) FILTER (WHERE status = 'approved'))::int AS approved FROM core.payroll_adjustment WHERE organisation_id = $1`, [orgId]))[0] as { total: number; approved: number };
+    expect(counts.approved).toBeGreaterThan(0); // approved rows exist (superuser count)...
+    expect(counts.total).toBeGreaterThan(counts.approved); // ...and so do pending / rejected ones the worker must not see
+    // (ii) The worker actor with NO tenant context bound: zero rows (the tenant predicate still gates the branch).
+    const unbound = await dataSource.transaction(async (m) => {
+      await m.query(`SELECT set_config('rab.actor_type', 'worker', true)`);
+      return m.query(`SELECT count(*)::int AS n FROM core.payroll_adjustment`);
+    });
+    expect(unbound).toEqual([{ n: 0 }]);
+    // The worker bound to ANOTHER organisation's workspace sees none of A's rows; bound to A's, it sees A's (and only A's).
+    expect(await asWorker(otherManager.organisationId, otherManager.workspaceId!, (m) => m.query(`SELECT id FROM core.payroll_adjustment`))).toEqual([]);
+    const bound = await asWorker<Array<{ organisation_id: string; workspace_id: string; status: string }>>(orgId, a.workspaceId!, (m) =>
+      m.query(`SELECT organisation_id, workspace_id, status FROM core.payroll_adjustment`));
+    expect(bound).toHaveLength(counts.approved); // approved lines only: never a pending or rejected one
+    expect(bound.every((r) => r.organisation_id === orgId && r.workspace_id === a.workspaceId && r.status === 'approved')).toBe(true);
+    // The worker bound to a SECOND workspace of the SAME organisation sees none of workspace 1's rows.
+    const secondWorkspace = await factory.createInternalManager({ id: orgId }, { label: 'adj-ws2' });
+    expect(secondWorkspace.workspaceId).toBeTruthy();
+    expect(secondWorkspace.workspaceId).not.toBe(a.workspaceId);
+    expect(await asWorker(orgId, secondWorkspace.workspaceId!, (m) => m.query(`SELECT id FROM core.payroll_adjustment`))).toEqual([]);
+    // (iii) A person session without payroll rights is unchanged by the branch: a staff member with no approved line of
+    // their own and a Venue Manager of the workspace see zero rows.
+    expect(await asUser(staff[3]!.userId, `SELECT id FROM core.payroll_adjustment`)).toEqual([]);
+    const [vmUser] = await adminDataSource.query(`SELECT user_id FROM core.manager_profile WHERE workspace_id = $1 AND type = 'venue' LIMIT 1`, [a.workspaceId]);
+    expect(await asUser(vmUser.user_id, `SELECT id FROM core.payroll_adjustment`)).toEqual([]);
   });
 
   it('a line approved after the run is finalised sits on the next period (carried forward), never in the finalised run', async () => {

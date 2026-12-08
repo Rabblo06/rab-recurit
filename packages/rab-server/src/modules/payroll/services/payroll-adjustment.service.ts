@@ -350,13 +350,8 @@ export class PayrollAdjustmentService {
   }
 
   /** The approved lines of one run (manager read; RLS lets only workspace payroll managers see every staff member's). */
-  async linesForRun(m: EntityManager, ctx: AuthContext, runId: string): Promise<AdjustmentLine[]> {
-    const rows = await m.query(
-      `SELECT id, staff_profile_id, kind, amount_pence, corrects_payroll_record_id FROM core.payroll_adjustment
-        WHERE run_id = $1 AND organisation_id = $2 AND workspace_id = $3 AND status = 'approved' ORDER BY created_at, id`,
-      [runId, ctx.organisationId, ctx.workspaceId],
-    );
-    return rows.map(toLine);
+  linesForRun(m: EntityManager, ctx: AuthContext, runId: string): Promise<AdjustmentLine[]> {
+    return loadRunAdjustmentLines(m, ctx.organisationId!, ctx.workspaceId!, runId);
   }
 
   /**
@@ -446,6 +441,19 @@ export class PayrollAdjustmentService {
       };
     }
   }
+}
+
+/**
+ * The approved lines of one run: the one query behind `linesForRun` (run finalise) and the run view
+ * (`loadPayrollRunView`, which the payroll run summary report also reads). No permission check: every caller checks first.
+ */
+export async function loadRunAdjustmentLines(m: EntityManager, organisationId: string, workspaceId: string, runId: string): Promise<AdjustmentLine[]> {
+  const rows = await m.query(
+    `SELECT id, staff_profile_id, kind, amount_pence, corrects_payroll_record_id FROM core.payroll_adjustment
+        WHERE run_id = $1 AND organisation_id = $2 AND workspace_id = $3 AND status = 'approved' ORDER BY created_at, id`,
+    [runId, organisationId, workspaceId],
+  );
+  return rows.map(toLine);
 }
 
 function toLine(r: Record<string, unknown>): AdjustmentLine {
