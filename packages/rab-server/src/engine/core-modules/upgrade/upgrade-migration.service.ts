@@ -154,13 +154,31 @@ export async function hasInstanceRows(query: Query): Promise<boolean> {
   return rows.length > 0;
 }
 
-/** Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook. */
-export async function upgradeRowCounts(query: Query): Promise<{ instance: number; workspace: number }> {
+/**
+ * Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook, and, of the
+ * instance rows, the attempts of the code version's own migrations step `ownMigrationsStep`: the non-forced FAILED ones that
+ * code version itself recorded (onApplyFailure of an earlier, failed start of the same install: (3)'s exception), all of
+ * them, and the completed ones (review F1 of ff7342076).
+ */
+export async function upgradeRowCounts(
+  query: Query,
+  input: { ownMigrationsStep: string; codeVersion: string },
+): Promise<{ instance: number; workspace: number; ownFailedMigrations: number; ownMigrations: number; ownCompletedMigrations: number }> {
   const [row] = (await query(
-    `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace
+    `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace,
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1 AND m.status = 'failed' AND NOT m.forced AND NOT m.is_initial AND m.executed_by_version = $2)::int AS "ownFailedMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1)::int AS "ownMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = $1 AND m.status = 'completed')::int AS "ownCompletedMigrations"
        FROM core.upgrade_migration m`,
-  )) as Array<{ instance: number | string; workspace: number | string }>;
-  return { instance: Number(row?.instance ?? 0), workspace: Number(row?.workspace ?? 0) };
+    [input.ownMigrationsStep, input.codeVersion],
+  )) as Array<{ instance: number | string; workspace: number | string; ownFailedMigrations: number | string; ownMigrations: number | string; ownCompletedMigrations: number | string }>;
+  return {
+    instance: Number(row?.instance ?? 0),
+    workspace: Number(row?.workspace ?? 0),
+    ownFailedMigrations: Number(row?.ownFailedMigrations ?? 0),
+    ownMigrations: Number(row?.ownMigrations ?? 0),
+    ownCompletedMigrations: Number(row?.ownCompletedMigrations ?? 0),
+  };
 }
 
 /** The executed_by_version of an instance step's newest attempt (null: never recorded). */

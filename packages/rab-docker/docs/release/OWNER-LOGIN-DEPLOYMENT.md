@@ -512,6 +512,18 @@ provider's uptime monitor (or any external HTTP checker) at the API through the 
   - **Plain start, nothing pending:** a deferral records nothing and the start serves (exit 0). `/healthz` stays
     `upgradeFailed: false`; the WARNING `upgrade command <step> DEFERRED, not recorded` in the log is the only sign. The
     `.0` stays incomplete, so the next minor release refuses (65) until a start completes the command.
+- **(f) A fresh install of 0.8.0 or later replays the instance commands of earlier releases (lead ruling on #353).**
+  A fresh 0.8.0 install runs 0.7.0's HWS cutover before 0.8.0's own steps and records them under 0.7.0's step names. With
+  HWS off, the cutover defers exactly as on a fresh 0.7.0 install, and every later start runs it again until it completes.
+  If a first start fails after the logbook exists (exit 66, `0.8.0_TypeOrmMigrations` failed), the next start still
+  replays. Refusals:
+  - **Exit 65 ("Nothing was applied"):** the database has no instance row in the logbook but is not provably empty
+    (`refused-populated`), or it holds upgrade rows the rule cannot account for (`refused-prior-upgrade-rows`). Restore
+    the logbook from the backup the database was upgraded with, or install onto an empty database.
+  - **Exit 68:** the emptiness proof failed after this start's migrations. The migrations are applied; nothing was replayed
+    and 0.8.0 is not recorded. **Exit 68 stops only the migrating rab-api container**, like every post-check failure today.
+    A Worker or any other process that does not migrate is not stopped by it: stop them by hand (`$P stop rab-worker`)
+    until the cause is fixed.
 
 **3.7 One API (C5).** Rolling and blue-green deploys are not supported, and the gate refuses more than one rab-api replica or a start-first update:
 - two versions race for the migration lock, and a waiter can block for up to 600 s;

@@ -14,6 +14,9 @@
  *         nothing applied, nothing recorded.
  *   FR-5  refused-prior-upgrade-rows: the same database with only its INSTANCE rows deleted (the workspace cursors remain)
  *         is refused with 65, nothing applied, nothing recorded.
+ *   FR-6  review F1 of ff7342076: a fresh install whose first start FAILS at the code's last migration (after
+ *         core.upgrade_migration exists) exits 66 with only '<code>_TypeOrmMigrations' failed recorded; the next clean start
+ *         still replays (fresh-replay), 0.7.0's steps before 0.8.0's completed migrations step, exactly 1 activation row.
  *
  * Gated like ledger-upgrade.integration.spec.ts (B1's modules and an owner-login disposable cluster).
  */
@@ -102,6 +105,28 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+  });
+
+  it('FR-6 a fresh install whose first start fails at the last migration (logbook already created) still replays on the next start', async () => {
+    const db = cl.dbName('fr6');
+    await cl.createDatabase(db);
+    const chain = codeMigrationNames();
+    const last = chain[chain.length - 1]!;
+    const failed = await B1.start(db, { env: { ...HWS_ON, ...B1.seams.failMigrationEnv(last) } });
+    expect([failed.exitCode, failed.serve]).toEqual([EXIT.migrationFailed, false]);
+    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`]);
+    expect(await activations(db)).toBe(0);
+    const next = await B1.start(db, { env: HWS_ON });
+    expect([next.exitCode, next.serve]).toEqual([EXIT.ok, true]);
+    expect(decisionLines(next.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
+    expect((await cl.migrationNames(db)).length).toBe(chain.length);
+    expect(await activations(db)).toBe(1);
+    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`, ...steps070().map((n) => `${n}:completed:1`), `${migrationsStep(V)}:completed:2`]);
+    // A restart records nothing new.
+    const again = await B1.start(db, { env: HWS_ON });
+    expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
+    expect(await activations(db)).toBe(1);
+    expect(instance(await cl.ledger(db))).toHaveLength(steps070().length + 2);
   });
 
   it('FR-4 refused-populated: a populated database whose whole logbook was deleted is refused (65), nothing applied or recorded', async () => {

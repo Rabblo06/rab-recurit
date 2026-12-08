@@ -90,6 +90,9 @@ import {
   FreshInstallReplayRefusedError,
   FreshReplayEvidence,
   freshReplayVersions,
+  onlyOwnFailedMigrationRows,
+  unprovenOwedReplay,
+  UpgradeRowCounts,
 } from './fresh-install-replay';
 import { decideUpgradeStart, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import {
@@ -311,25 +314,52 @@ export class UpgradeRun {
     // whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
     // order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
     // when ALL of these hold:
-    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, or a CHAIN-PARTIAL with the fresh-install proof);
+    //   (1) the start's decision is 'fresh' (EMPTY, BOOTSTRAP-PARTIAL, or a CHAIN-PARTIAL with the fresh-install proof), or
+    //       'continue' when (3)'s exception applies;
     //   (2) the fresh-install proof holds BEFORE the migrations and again AFTER them: zero pages in core.organisation,
     //       core.manager_workspace, core.workspace_schema_registry, core."user" and core.platform_admin, and no
     //       workspace_<32 hex> schema;
-    //   (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run;
+    //   (3) no core.upgrade_migration row of any kind (instance or workspace) exists before this run, EXCEPT non-forced
+    //       failed attempts of the code version's own migrations step that the code version itself recorded (an earlier start
+    //       of this same fresh install failed after core.upgrade_migration was created);
     //   (4) this start leaves no migration pending.
-    // Any other start with no instance row and such a code is REFUSED with a clear error and never replays. One log line names
-    // the decision: fresh-replay, refused-populated ((1) or (2) failed) or refused-prior-upgrade-rows ((3) failed).
+    // Any other start with no instance row (or only (3)'s exception) and such a code is REFUSED with a clear error and never
+    // replays. A start with other instance rows is REFUSED too when an earlier release it replays has no row of its migrations
+    // step while the code version's own migrations step has rows but never completed (an interrupted fresh install this rule
+    // cannot prove). One log line names the decision: fresh-replay, refused-populated ((1) or (2) failed) or
+    // refused-prior-upgrade-rows ((3) failed, or the interrupted install it cannot prove).
     // (2)'s AFTER half and (4) are checked in afterApply (fresh-install-replay.ts explains (4)).
     const replay = freshReplayVersions(codeVersion, this.previousVersions, (v) => commandsForVersion(v, this.registry).length);
-    if (replay.length && !facts.instance && decision.kind !== 'rollback') {
-      const rows = ledgerExists ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q)) : { instance: 0, workspace: 0 };
-      const evidence = await this.freshEvidence(session);
+    const noRows: UpgradeRowCounts = { instance: 0, workspace: 0, ownFailedMigrations: 0, ownMigrations: 0, ownCompletedMigrations: 0 };
+    const rows =
+      replay.length && decision.kind !== 'rollback' && ledgerExists
+        ? await withUpgradeScope(session, 'status', (q) => upgradeRowCounts(q, { ownMigrationsStep: migrationsStepName(codeVersion), codeVersion }))
+        : noRows;
+    if (replay.length && decision.kind !== 'rollback' && !onlyOwnFailedMigrationRows(rows)) {
+      // Review F1 of ff7342076: other instance rows exist. An earlier release with no row of its migrations step while this
+      // code's own migrations step was attempted but never completed is an interrupted fresh install this rule cannot prove.
+      const withoutRow: string[] = [];
+      for (const v of replay) {
+        if ((await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)))) === null) withoutRow.push(v);
+      }
+      const unproven = unprovenOwedReplay(rows, withoutRow, codeVersion);
+      if (unproven) {
+        log(`upgrade fresh-install decision: refused-prior-upgrade-rows (${unproven}); earlier release(s) with instance commands: ${replay.join(', ')}`);
+        throw new FreshInstallReplayRefusedError(
+          'refused-prior-upgrade-rows',
+          `refused-prior-upgrade-rows: refusing to start ${codeVersion}: ${unproven}. ${codeVersion} would otherwise skip the instance command(s) of ${withoutRow.join(', ')} for good. ` +
+            `Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
+        );
+      }
+    }
+    if (replay.length && decision.kind !== 'rollback' && onlyOwnFailedMigrationRows(rows)) {
+      const evidence = await this.freshEvidence(session, 'before');
       const verdict = decideFreshReplay({ decisionKind: decision.kind, rows, evidence });
       log(`upgrade fresh-install decision: ${verdict.decision}${verdict.reasons.length ? ` (${verdict.reasons.join('; ')})` : ''}; earlier release(s) with instance commands: ${replay.join(', ')}`);
       if (verdict.decision !== 'fresh-replay') {
         throw new FreshInstallReplayRefusedError(
           verdict.decision,
-          `${verdict.decision}: refusing to start ${codeVersion} on a database with no instance row in core.upgrade_migration that is not a proven fresh install (${verdict.reasons.join('; ')}). ` +
+          `${verdict.decision}: refusing to start ${codeVersion} on a database with no instance row in core.upgrade_migration${rows.ownFailedMigrations ? ` (other than ${rows.ownFailedMigrations} failed attempt(s) of its own migrations step)` : ''} that is not a proven fresh install (${verdict.reasons.join('; ')}). ` +
             `${codeVersion} would otherwise skip the instance command(s) of ${replay.join(', ')}. Restore the upgrade logbook from the backup this database was upgraded with, or install onto an empty database. Nothing was applied.`,
         );
       }
@@ -427,10 +457,17 @@ export class UpgradeRun {
     }
   }
 
-  /** The physical evidence of the fresh-install replay rule's condition (2), on the locked session (catalog reads only). */
-  private async freshEvidence(session: UpgradeSession): Promise<FreshReplayEvidence> {
+  /**
+   * The physical evidence of the fresh-install replay rule's condition (2), on the locked session (catalog reads only). An
+   * unreadable row fails closed: before the migrations a refusal (65, nothing applied; review F5), after them a post-check (68).
+   */
+  private async freshEvidence(session: UpgradeSession, phase: 'before' | 'after'): Promise<FreshReplayEvidence> {
     const [row] = (await session.query(FRESH_REPLAY_EVIDENCE_SQL)) as FreshReplayEvidence[];
-    if (!row) throw new FreshInstallReplayPostCheckError('fresh-install replay: cannot read the fresh-install evidence (fail closed)');
+    if (!row) {
+      const message = `fresh-install replay: cannot read the fresh-install evidence ${phase} the migrations (fail closed)`;
+      if (phase === 'before') throw new FreshInstallReplayRefusedError('refused-populated', `refused-populated: ${message}. Nothing was applied.`);
+      throw new FreshInstallReplayPostCheckError(message);
+    }
     return row;
   }
 
@@ -474,7 +511,7 @@ export class UpgradeRun {
     let earlier: string[] = [];
     if (this.freshReplay) {
       // The fresh-install replay rule, (2)'s AFTER half: still provably empty after this start's migrations.
-      const after = freshEvidenceProblems(await this.freshEvidence(session));
+      const after = freshEvidenceProblems(await this.freshEvidence(session, 'after'), 'after');
       if (after.length) {
         log(`upgrade fresh-install decision: refused-populated (after the migrations: ${after.join('; ')})`);
         throw new FreshInstallReplayPostCheckError(
@@ -483,7 +520,9 @@ export class UpgradeRun {
       }
       earlier = this.freshReplay;
       log(`upgrade ${codeVersion}: fresh install: replaying the instance commands of ${earlier.join(', ')} first, each under its own step name`);
-    } else if (decision.kind === 'continue') {
+    } else {
+      // Review F2 of ff7342076: every decision but rollback (which returned above), so a --force start ('forced') after a
+      // forced fresh install whose replayed command deferred or failed runs it first too, never completing the code without it.
       earlier = await this.pendingFreshReplay(session);
       if (earlier.length) log(`upgrade ${codeVersion}: re-running the incomplete fresh-install replay of ${earlier.join(', ')} first`);
     }
