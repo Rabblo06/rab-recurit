@@ -417,7 +417,7 @@ export const SEMANTIC_GOLDEN_PG17: readonly string[] = Object.freeze([
   "policy|password_reset_token|password_reset_token_secure_owner_definer|PERMISSIVE|rab_secure_owner|*|using=ff380729f4cc508971cb4724ed93233d|check=ff380729f4cc508971cb4724ed93233d",
   "policy|password_reset_token|password_reset_token_tenant|PERMISSIVE|public|*|using=f7960d545fd4f89857d0966ce0fcdbaa|check=f7960d545fd4f89857d0966ce0fcdbaa",
   "policy|payroll_adjustment|payroll_adjustment_insert|PERMISSIVE|public|a|using=-|check=61b21755e129b8b55f83302419c5bee9",
-  "policy|payroll_adjustment|payroll_adjustment_select|PERMISSIVE|public|r|using=5dcb679b4f681e8dcf371111f4da2b04|check=-",
+  "policy|payroll_adjustment|payroll_adjustment_select|PERMISSIVE|public|r|using=613f73e1213b40ce6af79a80d6286bd9|check=-",
   "policy|payroll_adjustment|payroll_adjustment_update|PERMISSIVE|public|w|using=90891e4f7efae8e33e01dbc62be2bd34|check=90891e4f7efae8e33e01dbc62be2bd34",
   "policy|payroll_calendar_period|payroll_calendar_period_insert|PERMISSIVE|public|a|using=-|check=ee9af075d3189025ea9d0998c4e22d6a",
   "policy|payroll_calendar_period|payroll_calendar_period_select|PERMISSIVE|public|r|using=f7960d545fd4f89857d0966ce0fcdbaa|check=-",

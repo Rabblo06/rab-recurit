@@ -11147,6 +11147,28 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   view or definer, and under FORCE RLS a view's owner is itself subject to the table's policies, so it needs a dedicated
   NOLOGIN owner role plus a policy branch for it, or a SECURITY DEFINER read function owned by a role that is not
   `crewflow`. That is new role SQL of its own, so it is logged as a follow-up rather than added to this PR.
+- **Worker read branch (#340 follow-up, PayrollAdjustmentWorkerRead1786723210000, 2026-12-08; approved under the owner's
+  blanket SQL approval, logged for the owner, independent review follows):** the payroll run summary report (owner
+  decision 29) is built by the Worker as the worker actor (`rab.actor_type = 'worker'`, no user), so without a branch for
+  it the report read zero adjustment lines and its Corrections / Bonuses / Expenses / Total columns and adjustment-only
+  rows disagreed with the run view. `payroll_adjustment_select` USING now reads
+  `TENANT AND (workspace non-venue manager OR own approved line OR rab.actor_type = 'worker')`, the same worker predicate
+  as `payroll_record_holiday_pay_select`. SELECT only: no write policy, grant or other object changes. The branch stays
+  under the tenant predicate: no tenant bound = zero rows, and the Worker only ever sees the organisation and workspace
+  of the export it is building (`runScopedForOrg`). The report and the run view share ONE implementation
+  (`loadPayrollRunView` + `loadRunAdjustmentLines`), so they cannot drift apart. The migration replaces only the exact
+  stored predicate (deparsed text, shape and the table's policy set checked before and after, in one transaction);
+  down() restores the exact old one and refuses any other state.
+  - *Residual (BC-01, the same as holiday pay):* `rab.actor_type` is a custom GUC that the runtime role can set, so the
+    branch holds only while TenantContextService is the only code that sets it. `worker-actor-type-trusted-only.spec.ts`
+    fences this statically (no raw `set_config` of the marker in rab-server / rab-worker; `actorType: 'worker'` only in
+    allow-listed files). An injected statement on the runtime login could set it and read the bound workspace's
+    adjustment lines (reason text included). That is the accepted G-02 / BC-01 class.
+  - *Tests:* `payroll-adjustments.integration.spec.ts`: the report built under the Worker binding is byte-identical to the
+    run's CSV export (adjustment columns, total, the two adjustment-only rows); the worker actor with no tenant bound gets
+    zero rows; bound to another organisation it gets none of A's; a staff member without an approved line of their own
+    and a Venue Manager still get zero. `payroll-adjustment-worker-read-sql.spec.ts` covers the statements, the semantic
+    golden hashes, and the refusal of any unexpected state.
 
 ## Rolled-up holiday pay: per-organisation setting and a frozen per-record line (Lane P2, M5, owner decision 4 / assumption A3, branch feat/payroll-holiday-pay, 2026-11-21; NEW SQL: PayrollHolidayPay1786723110000, DRAFT for owner review)
 - **Asset / actors:** the holiday pay added to every approved shift, and the rule that decides it. Attackers considered: a
