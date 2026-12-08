@@ -226,8 +226,8 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
   // Lead ruling on #353 item C, option (a), condition 3: a workspace 0.6.0 left at structure level 22 (synced, or stopped
   // before its SyncStandardObjects step) is upgraded by this code: the 0.6.0 step passes on the FROZEN 21-table definitions,
   // level 28 is applied, and the 0.8.0 SyncStandardObjects brings the metadata to the current 23 tables. Test registry: the
-  // 0.8.0 commands run under the 0.7.0 bucket (as in ws-attendance-breaks-receipts), so one 0.7.0 runner pass reaches 28.
-  it('a 0.6.0 / level-22 workspace upgraded by this code passes the 0.6.0 step, reaches level 28, and its catalog is in sync', async () => {
+  // 0.8.0 commands run under the 0.7.0 bucket (as in ws-attendance-breaks-receipts), so one 0.7.0 runner pass reaches 29 (level 28, the 0.8.0 sync, then ATT-REF-01's level 29).
+  it('a 0.6.0 / level-22 workspace upgraded by this code passes the 0.6.0 step, reaches level 29, and its catalog is in sync', async () => {
     const synced = await make('l22s');
     const unsynced = await make('l22u');
     expect((await adopt([synced.id])).failures).toEqual([]);
@@ -252,7 +252,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       expect(rows.filter((r) => r.name === sync08Step)).toEqual([{ name: sync08Step, status: 'completed', attempt: 1 }]);
       expect(rows.findIndex((r) => r.name === SYNC_STEP)).toBeLessThan(rows.findIndex((r) => r.name === sync08Step));
       const reg = (await admin.query(`SELECT module_version, status FROM core.workspace_schema_registry WHERE workspace_id = $1`, [ws.id])).rows[0];
-      expect({ level: Number(reg.module_version), status: reg.status }).toEqual({ level: 28, status: 'READY' });
+      expect({ level: Number(reg.module_version), status: reg.status }).toEqual({ level: 29, status: 'READY' }); // 0.8.0 ends at level 29 (ATT-REF-01 staff write guard, after its SyncStandardObjects)
       expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TABLES)).toEqual([]);
       const again = await asCrewflow(ws, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: ws.id, organisationId: ws.org, schemaName: ws.schema }));
       expect(again).toEqual({ objectsInserted: 0, objectsUpdated: 0, fieldsInserted: 0, fieldsUpdated: 0, optionsInserted: 0, optionsUpdated: 0 });

@@ -12582,6 +12582,130 @@ SQL review.
   - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
     `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.
 
+## ATT-REF-01: staff write guard on shift_assignment, shift, venue and shift_report, core and every workspace copy (branch fix/att-ref-01-staff-write-guard, 2026-12-08; core migration StaffWriteGuard1786723610000 + workspace structure level 29, WorkspaceStaffWriteGuard1786723620000, release 0.8.0; NEW SQL, owner review first)
+- **Finding closed (security finding format, §5.8; architecture §5.7 layers 4 and 5).** Severity: MEDIUM. Actor: a staff
+  member's own database session, that is the runtime login (crewflow_owner) with their tenant context bound
+  (`rab.user_id` = their user), reached through any application bug in a staff request path. Action: on their own seat
+  `UPDATE shift_assignment SET period = <wider>, break_minutes = 0` (or `pay_rate_snapshot_pence`, `attendance_reviewed_at`
+  = NULL, `staff_profile_id`, a revived no-show or cancelled status); `UPDATE venue SET enforce_geofence = false`
+  (or `offline_attendance_enabled`, `lat` / `lng` / `geofence_radius_m`); `UPDATE shift_report SET status = 'pending',
+  finalised_at = NULL` on a finalised report, punch, then restore it; `UPDATE shift` of its times, break or rate; INSERT of a
+  confirmed seat of their own with any rate; DELETE of a finalised report. Consequence before: allowed.
+  `shift_assignment_tenant`, `shift_tenant`, `venue_tenant` and `shift_report_tenant` are FOR ALL and their WITH CHECK binds
+  organisation and workspace only (1786677200000-ManagerVenueWorkspaceBinding.ts), and no trigger limited the columns. The
+  attendance staff-punch guard (#368 / Decision 106) reads exactly these rows to bound a staff clock-in / clock-out (booking
+  window, break deduction, geofence, review and finalised gates), and payroll re-derives earnings from the seat's rate
+  snapshot, so each of these writes widened what those guards admit or repriced work. Root cause: the staff paths' limits
+  lived in the service alone. Location: `core.shift_assignment` / `shift` / `venue` / `shift_report` and every
+  `workspace_<hex>` copy; `OfferService.staffAccept` / `decline`, `AttendanceService.checkIn` / `markShiftInProgress` /
+  `performClockOut`, `completeShiftIfSettled`.
+- **Change.** `core.staff_write_guard()` (plpgsql, SECURITY INVOKER, search_path pinned, owner crewflow, no EXECUTE for
+  PUBLIC or crewflow_app) and one ROW BEFORE INSERT OR UPDATE OR DELETE trigger `staff_write_guard` on each of the four
+  tables: the core copies in StaffWriteGuard1786723610000, every workspace copy through the 0.8.0 workspace command
+  `StaffWriteGuard` (structure level 29), folded into `core.provision_workspace` by WorkspaceStaffWriteGuard1786723620000.
+  The function names no schema for the rows it reads (`TG_TABLE_SCHEMA`, `%I` only), so one function serves every copy.
+  Decision order:
+  - owner roles (crewflow, rab_secure_owner) and superusers pass: definers, migrations, the HWS cutover copy, foreign-key
+    actions;
+  - the Worker passes (`rab.actor_type` = 'worker' with no user bound);
+  - a non-venue manager of this workspace passes (#368's / payroll_record_select's rule);
+  - a Venue Manager of the row's venue passes, checked before AND after the change (the seat's and report's venue through
+    their shift, the shift's venue_id, the venue itself), except on a shift_assignment whose OLD or NEW staff_profile_id
+    is their own (review F2): a Venue Manager who is also staff is restricted like any staff member on their own seat;
+  - a user who is neither a staff member (no staff_profile of theirs visible in this workspace) nor a Venue Manager of this
+    workspace passes, unchanged: a custom-role workspace member (member invitations create no staff or manager profile)
+    whose role may carry scheduling or venue permissions;
+  - everyone else (a staff member's session, a Venue Manager outside their venue, a session with no user that is not the
+    Worker) may make only the writes the service's staff paths make, else 42501 (statement aborted, row unchanged):
+    - never an INSERT or a DELETE, and no UPDATE of a venue or a shift_report at all;
+    - shift_assignment: their own seat only, and only `status` and the six check-in columns. Status only
+      offered → staff_accepted / declined once the seat's job_offer already carries that status (staffAccept and decline
+      update the offer first; review F3b), and confirmed → completed once their attendance on that seat is clocked out;
+      the check-in only once, on a confirmed seat not yet checked in, with `check_in_source` 'staff' or 'qr' and
+      `checked_in_at` within 120 s of now() (checkIn writes now() in the same statement; review F3a);
+    - shift: only `status` (and `updated_at`), partially_filled / fully_filled / confirmed → in_progress by a caller with
+      a confirmed seat on it whose attendance is clocked in (clockIn saves the attendance first; review F3c), and
+      in_progress → completed only by a caller holding a seat (any status) on that shift and when no seat is still open
+      (openSeatSql's rule; review F4: every staff path to completeShiftIfSettled, the lazy offer expiry included, starts
+      from the caller's own seat on that shift).
+  Both column checks skip STORED generated columns (`shift.search_vector`): in a BEFORE trigger NEW holds NULL for them, and
+  they are derived from the base columns the check does compare.
+  Every message starts with `staff write guard: `. No table, column, policy, grant or data change; every tenant table keeps
+  ENABLE + FORCE RLS. `core.verify_workspace_schema_v1` is unchanged (a trigger changes none of its counts). With the HWS
+  cutover active the resolver serves a workspace only at the code's structure level (review C-1a), so a level-28 workspace is
+  not served until the runner moves it to 29.
+- **Release.** Level 29 joins the 0.8.0 bucket (0.8.0 is not published: `CREWFLOW_PREVIOUS_VERSIONS` ends at 0.7.0), after
+  0.8.0's SyncStandardObjects data step. A patch release (0.8.1) cannot carry a structural command, and 0.9.0 would add an
+  upgrade hop for a release nobody runs yet.
+- **Tests.**
+  - `staff-write-guard.integration.spec.ts` (core) and `ws-staff-write-guard.integration.spec.ts` (a level-29 workspace
+    schema) run the same cases (`helpers/staff-write-guard-fixture.ts`) as the runtime login (asserted crewflow_owner, not
+    superuser / BYPASSRLS).
+  - Staff A is refused (42501, the row re-read unchanged): period widened + break 0 on their own seat, the rate snapshot,
+    `staff_profile_id`, `shift_id`, clearing `attendance_reviewed_at`, reviving a no-show, self-confirming an offer,
+    completing a seat whose attendance is open, un-completing a seat, writing Staff B's seat, inserting a seat, deleting a
+    seat, rewriting a recorded check-in, the venue's `enforce_geofence` / `offline_attendance_enabled` / geofence fields and
+    DELETE, resetting / restamping / deleting / inserting a shift report, and a shift's times, break, rate, cancellation,
+    completion with an open seat, in_progress without a confirmed seat, and DELETE.
+  - A Venue Manager of another venue (including moving a shift from their venue to another one) and a session with no
+    user that is not the Worker are refused the same way.
+  - The staff paths pass: accept and decline after their offer update (in one transaction, the service's order),
+    AttendanceService.checkIn's exact compare-and-set, the clock-out's completion, the clock-in roll-up with a clocked-in
+    attendance, the completion roll-up by a staff member with a seat on the shift.
+  - Review F3/F4 refusals: accept or decline with the offer still pending or carrying the other status; a check-in stamped
+    3 h back or 1 h ahead, or with no source; the clock-in roll-up by Staff B whose confirmed seat has no clocked-in
+    attendance; the completion roll-up by Staff A, who holds no seat on that shift.
+  - Review F2: a user who is Venue Manager of X and also staff, with a confirmed seat on an X shift, is refused on that
+    seat for `pay_rate_snapshot_pence`, `break_minutes` and `attendance_reviewed_at`, an inserted seat of their own and
+    moving another seat onto their profile; the same user still writes Staff A's seat on X (break, rate, review stamp).
+  - Review F5: a column added later to shift_assignment or shift (ALTER TABLE in a rolled-back transaction) is refused to a
+    staff session by default, while the same session's check-in still passes; `SET LOCAL ROLE crewflow` with Staff A's
+    context passes a rate and break write the runtime login is refused (documents residual (1)).
+  - A manager (period, break, rate, review stamp, venue, shift, report reset, insert and delete), a Venue Manager of the
+    venue, the Worker and a custom-role member are unchanged.
+  - With no tenant context the four tables read zero rows and an UPDATE touches nothing.
+  - Migrations: the core end state, down() / up() / re-run; the workspace runner upgrade 28 → 29 (declared v2 fingerprint,
+    verify clean, counts unchanged, idempotent); both provisioners build level 29; the predecessor, core-state and down()
+    guards of both migrations. `[l29-fp]` prints the measured fingerprint per major.
+  - Pure: `staff-write-guard-sql.spec.ts` (function text, `%I`-only dynamic SQL, allow-lists, the semantic goldens) and
+    `structure-level-29.spec.ts`.
+- **Residuals:**
+  - (1) **The guard stops service-layer bugs and mass assignment in staff paths, not a session that can already run
+    arbitrary SQL (injected or otherwise compromised).** Such a session has several bypasses, all pre-existing classes
+    (BC-01, owner-accepted, as for #368's guard):
+    - `SET LOCAL ROLE crewflow`: the owner pass. The runtime login is a member of the table owner (owner-login runtime,
+      BC-01), and the guard admits current_user crewflow. Asserted by the F5 test, so a future change to this is visible;
+    - `ALTER TABLE ... DISABLE TRIGGER staff_write_guard` or `DROP TRIGGER`, run as a member of the table owner;
+    - `set_config('rab.actor_type', 'worker', true)` with no user (the Worker pass), or `set_config('rab.user_id', ...)`
+      to a manager's id, or to a random uuid, which lands in the custom-member pass (no staff or Venue Manager profile
+      for that id).
+    Detection for that case stays with the semantic posture monitor, which pins the function body, its owner and ACL and
+    the four triggers (enabled = O) on core and every workspace copy; prevention needs the restricted runtime role
+    (crewflow_app, no owner membership) and an unforgeable actor binding, out of this finding's scope.
+  - (2) A Venue Manager of a venue can still change that venue's geofence and flags, and its shifts and other staff members'
+    seats, at the database layer (the service decides what a Venue Manager may do). On their own seat they are restricted
+    (F2). A non-venue manager who also holds a staff profile is NOT restricted on their own seat by this guard: managers
+    are trusted with every seat of the workspace (the service and audit govern them); review F2 scoped the own-seat rule to
+    Venue Managers.
+  - (3) A custom-role member (no staff or manager profile) is not restricted by this guard, by design: those tables have
+    such writers today. If a staff member's own staff_profile were hidden from them by RLS they would be treated as such a
+    member; the staff_profile_select policy always admits the user's own row.
+  - (4) The completion checks read under the caller's RLS: a race (the attendance closed or a seat freed in a concurrent
+    transaction not yet committed) can refuse a legitimate staff completion with 42501, which the service does not map
+    (a 500, retryable). Fails closed.
+  - (5) `check_in_offline` is not in the staff allow-list: offline attendance is off (`venue_offline_attendance_disabled`).
+    The offline check-in service, when it exists, needs this guard extended (new SQL, owner review).
+  - (6) TRUNCATE by the runtime login (a member of the table owner) is neither a row trigger nor RLS: a pre-existing gap on
+    every table, not changed here.
+  - (7) The platform-admin ShiftCompletionRepair command binds the platform admin's user, who holds no staff or Venue
+    Manager profile in the workspace, so it passes unchanged (the custom-member clause); its own "no open seat" rule still
+    applies in the service.
+  - (8) The F3 order checks are only as strong as the rows they read: a staff session that can write its own job_offer
+    status (accept / decline) or its own attendance clock-in can satisfy them. Those writes are bounded by their own
+    controls (the offer's pending / expiry / deadline compare-and-set in the service; #368's punch guard for the clock-in
+    window), so F3 ties the seat and shift moves to them rather than adding an independent bound. The check-in time bound
+    is ±120 s of the transaction's now(), which checkIn writes in the same statement; a long transaction does not move it.
+
 ## 2026-12-08 — D6 identity auto-bind after a deploy-prepare fresh install (branch fix/d6-autobind-after-deploy-prepare; gap flagged and not fixed in #353; no SQL)
 
 - **Asset:** the deployment identity marker (`core.deployment_identity`, D6): it binds a database to one declared deployment

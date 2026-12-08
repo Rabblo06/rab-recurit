@@ -1,6 +1,7 @@
 import type { UpgradeCommand } from '../upgrade-command';
 import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
 import { ATTENDANCE_BREAKS_RECEIPTS } from './attendance-breaks-receipts';
+import { STAFF_WRITE_GUARD } from './staff-write-guard';
 import { SYNC_STANDARD_OBJECTS_0_8 } from './sync-standard-objects';
 
 /** Release 0.8.0's upgrade commands (none). Keep them ordered by timestamp. */
@@ -15,5 +16,8 @@ export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([])
  *     whose core copies already carry columns its own schema lacks.
  *   - data: SyncStandardObjects (lead ruling on #353 item C, option (a)): the current standard-object definitions (23 tables and
  *     the level-28 columns), after level 28; 0.6.0's own sync runs on its frozen 21-table definitions.
+ *   - level 29: StaffWriteGuard (security finding ATT-REF-01; NEW SQL, owner review first): the staff write guard trigger on
+ *     every workspace copy of shift_assignment, shift, venue and shift_report. Triggers only (no column), so it may run after
+ *     the sync. 0.8.0 is not published yet, so the level joins this bucket (staff-write-guard.ts explains the choice).
  */
-export const WORKSPACE_UPGRADE_COMMANDS_0_8: readonly WorkspaceUpgradeCommand[] = Object.freeze([ATTENDANCE_BREAKS_RECEIPTS, SYNC_STANDARD_OBJECTS_0_8]);
+export const WORKSPACE_UPGRADE_COMMANDS_0_8: readonly WorkspaceUpgradeCommand[] = Object.freeze([ATTENDANCE_BREAKS_RECEIPTS, SYNC_STANDARD_OBJECTS_0_8, STAFF_WRITE_GUARD]);
