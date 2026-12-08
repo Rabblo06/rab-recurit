@@ -105,6 +105,7 @@ const REFUSAL_NAMES = new Set([
   'ProcessorRegistrationError',
   'RedisPreflightError',
   'BootRefusal',
+  'BootRestart',
 ]);
 
 /** Redis replies that are decisions, not outages: authentication and permission. */
@@ -156,36 +157,58 @@ export function describeBootFailure(error: unknown): string {
   return [name, code ? `code ${code}` : undefined].filter(Boolean).join(' ') || 'unknown error';
 }
 
+/** A long, fixed wait for failures that need a person or another service rather than the network (a 28P01 login). */
+export interface SlowBootWait {
+  when: (error: unknown) => boolean;
+  /** What the log line calls it, e.g. "crewflow_owner login refused". */
+  reason: string;
+  delayMs: number;
+}
+
 export interface BootRetryDeps {
-  /** Step-specific failures that are also waited for (the identity step: a crewflow_owner password db-setup has not stored yet). */
-  alsoTransient?: (error: unknown) => boolean;
+  /**
+   * Step-specific failures that are also waited for, at their own fixed delay (security review F6 of #383: the identity step's
+   * 28P01, 5 min, so a password db-setup has not stored yet neither refuses nor keeps the database awake every minute).
+   */
+  slow?: SlowBootWait;
+  /** True once the Worker is held (a refusal elsewhere, posture drift during start-up): the step stops at once. */
+  stopped?: () => boolean;
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   initialMs?: number;
   maxMs?: number;
 }
 
+/** The identity step's 28P01 wait after the owner-password wait's own bound (security review F6 of #383). */
+export const OWNER_LOGIN_RETRY_MS = 300_000;
+
 /**
  * Runs one start-up step; on a TRANSIENT failure waits (1 s, 2 s, 4 s ... 60 s, then 60 s forever) and runs THAT step again,
- * logging one line per attempt. A refusal is rethrown at once, unchanged. Steps that already passed are never re-run.
+ * logging one line per attempt. A `slow` failure waits its own fixed delay. A refusal is rethrown at once, unchanged. Steps
+ * that already passed are never re-run. Once `stopped()` is true it throws BootRefusal (already handled by the hold).
  */
 export async function retryTransientBootStep<T>(step: string, run: () => Promise<T>, deps: BootRetryDeps = {}): Promise<T> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // eslint-disable-next-line no-console
   const log = deps.log ?? ((line: string) => console.warn(line));
   const maxMs = deps.maxMs ?? BOOT_RETRY_MAX_MS;
+  const stopped = deps.stopped ?? (() => false);
   let delay = deps.initialMs ?? BOOT_RETRY_INITIAL_MS;
   for (let attempt = 1; ; attempt += 1) {
+    if (stopped()) throw new BootRefusal(null);
     try {
       return await run();
     } catch (error) {
-      if (classifyBootFailure(error) !== 'transient' && !deps.alsoTransient?.(error)) throw error;
+      if (stopped()) throw new BootRefusal(error);
+      const slow = deps.slow?.when(error) ? deps.slow : null;
+      if (!slow && classifyBootFailure(error) !== 'transient') throw error;
+      const wait = slow ? slow.delayMs : delay;
       log(
-        `[worker-boot] ${step}: not reachable (${describeBootFailure(error)}), attempt ${attempt}; retrying in ${Math.round(delay / 1000)} s. ` +
+        `[worker-boot] ${step}: ${slow ? slow.reason : 'not reachable'} (${describeBootFailure(error)}), attempt ${attempt}; retrying in ${Math.round(wait / 1000)} s. ` +
           'The Worker stays up and unhealthy and runs no job until this step succeeds.',
       );
-      await sleep(delay);
-      delay = Math.min(delay * 2, maxMs);
+      await sleep(wait);
+      if (!slow) delay = Math.min(delay * 2, maxMs);
     }
   }
 }
@@ -222,60 +245,113 @@ export class BootRefusal extends Error {
   }
 }
 
+/**
+ * Thrown when a transient failure hit a step whose partial state cannot be cleaned up in-process (Nest's application context:
+ * providers of a failed attempt are unreachable). The Worker holds (unhealthy, idle, everything closed) and EXITS after
+ * BOOT_RESTART_DELAY_MS, so the restart policy starts a fresh process, whose earlier steps wait in-process for the database.
+ * At most one restart per delay (security review F3 of #383).
+ */
+export class BootRestart extends Error {
+  constructor(readonly original: unknown) {
+    super('the Worker restarts after a delay');
+    this.name = 'BootRestart';
+  }
+}
+
+export const BOOT_RESTART_DELAY_MS = 300_000;
+
+/** The part of a BullMQ Worker the gated start uses. */
+export interface GatedWorker {
+  run(): Promise<unknown>;
+}
+
+/**
+ * Security review F1 of #383: every consumer and scan Worker is created STOPPED (BullMQ `autorun: false`) and started here,
+ * after the LAST start-up gate passed. Never while held: a refusal or posture drift during the start-up means no Worker ever
+ * runs. Returns the number started.
+ */
+export function startGatedWorkers(workers: readonly GatedWorker[], options: { held: () => boolean; onError: (error: unknown) => void }): number {
+  if (options.held()) return 0;
+  for (const worker of workers) {
+    worker.run().catch((error: unknown) => options.onError(error));
+  }
+  return workers.length;
+}
+
 export interface RefusalHoldDeps {
   log?: (line: string) => void;
   exit?: (code: number) => never;
   /** Keeps the process alive while held (default: a long, ref'd interval that does nothing). */
   keepAlive?: () => void;
+  /** Schedules the delayed exit of a BootRestart hold (default: setTimeout). */
+  schedule?: (fn: () => void, ms: number) => void;
   releaseTimeoutMs?: number;
   env?: Record<string, string | undefined>;
 }
 
+export interface RefusalCloseOptions {
+  /**
+   * Security review F2 of #383: a closer that stops job processing (BullMQ consumers, scan Workers, job runtimes). All of
+   * them start FIRST, in parallel, before any other resource is closed.
+   */
+  stopsJobs?: boolean;
+}
+
 export interface RefusalHold {
-  /** Registers a resource to close if the start-up is refused after it was opened. Closed in reverse order. */
-  onRefusal(close: () => unknown): void;
-  /** Logs `line` (once), closes every registered resource, removes the heartbeat file and stays up. Never resolves. */
-  hold(line: string | null): Promise<never>;
+  /** Registers a resource to close if the start-up is refused after it was opened. Job stoppers first, the rest in reverse. */
+  onRefusal(close: () => unknown, options?: RefusalCloseOptions): void;
+  /**
+   * Logs `line` (once), closes every registered resource, removes the heartbeat file and stays up. Never resolves. With
+   * `exitAfterMs` (BootRestart) it exits 1 after that delay instead of idling forever.
+   */
+  hold(line: string | null, options?: { exitAfterMs?: number }): Promise<never>;
   readonly held: boolean;
 }
 
 /**
- * The refusal state. Logs exactly one line, then closes the start-up's resources (BullMQ consumers and scan workers, the job
- * runtimes, the database pools, every Redis connection), so nothing can fetch or run a job. If they cannot all be closed
- * within the bound, it exits non-zero instead (fail closed: an unhealthy Worker must never process a job). Then it removes
- * the per-instance heartbeat file (the health check reports unhealthy at once) and keeps the process alive, idle: no timer
- * touches the database or Redis. SIGTERM/SIGINT still stop it (the early boot signal guard is never released in this state).
+ * The refusal state. Logs exactly one line, then stops every job processor first (consumers, scan Workers, runtimes, in
+ * parallel) and only then closes the other resources (database pools, Redis connections) in reverse order, so nothing can
+ * fetch or run a job. If they cannot all be closed within the bound, it exits non-zero instead (fail closed: an unhealthy
+ * Worker must never process a job). Then it removes the per-instance heartbeat file (the health check reports unhealthy at
+ * once) and keeps the process alive, idle: no timer touches the database or Redis. SIGTERM/SIGINT still stop it (the early
+ * boot signal guard is never released in this state). `held` is true from the first call, before anything is closed.
  */
 export function createRefusalHold(deps: RefusalHoldDeps = {}): RefusalHold {
   // eslint-disable-next-line no-console
   const log = deps.log ?? ((line: string) => console.error(line));
   const exit = deps.exit ?? ((code: number) => process.exit(code));
   const keepAlive = deps.keepAlive ?? (() => void setInterval(() => undefined, 1 << 30));
+  const schedule = deps.schedule ?? ((fn: () => void, ms: number) => void setTimeout(fn, ms));
   const releaseTimeoutMs = deps.releaseTimeoutMs ?? REFUSAL_RELEASE_TIMEOUT_MS;
   const env = deps.env ?? process.env;
+  const jobStoppers: Array<() => unknown> = [];
   const closers: Array<() => unknown> = [];
   let holding: Promise<never> | null = null;
 
-  const releaseAll = async (): Promise<boolean> => {
-    let ok = true;
-    for (const close of [...closers].reverse()) {
-      try {
-        await close();
-      } catch {
-        ok = false;
-      }
+  const attempt = async (close: () => unknown): Promise<boolean> => {
+    try {
+      await close();
+      return true;
+    } catch {
+      return false;
     }
+  };
+  const releaseAll = async (): Promise<boolean> => {
+    // Every job stopper starts now, synchronously, in parallel: no consumer waits behind a slow pool or Redis close.
+    const stopped = await Promise.all(jobStoppers.map(attempt));
+    let ok = stopped.every(Boolean);
+    for (const close of [...closers].reverse()) ok = (await attempt(close)) && ok;
     return ok;
   };
 
   return {
-    onRefusal(close) {
-      closers.push(close);
+    onRefusal(close, options = {}) {
+      (options.stopsJobs ? jobStoppers : closers).push(close);
     },
     get held() {
       return holding !== null;
     },
-    hold(line) {
+    hold(line, options = {}) {
       if (holding) return holding;
       holding = (async (): Promise<never> => {
         if (line) log(line);
@@ -291,6 +367,7 @@ export function createRefusalHold(deps: RefusalHoldDeps = {}): RefusalHold {
           log('[worker-boot] refused, and the resources the start-up had opened could not all be closed: exiting so no job can run');
           return exit(1);
         }
+        // After the closers: nothing can write the heartbeat any more (security review F5 of #383).
         const healthFile = env.CREWFLOW_INSTANCE_HEALTH_FILE?.trim();
         if (healthFile) {
           try {
@@ -300,6 +377,7 @@ export function createRefusalHold(deps: RefusalHoldDeps = {}): RefusalHold {
           }
         }
         keepAlive();
+        if (options.exitAfterMs !== undefined) schedule(() => exit(1), options.exitAfterMs);
         return new Promise<never>(() => undefined);
       })();
       return holding;

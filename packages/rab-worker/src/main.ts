@@ -52,7 +52,18 @@ import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
 import { createInstanceHeartbeat } from './core/runtime/instance-heartbeat';
 import { resolveWatchdogStaleMs, startEventLoopWatchdog } from './core/runtime/event-loop-watchdog';
 import { isOwnerPasswordMismatch, retryWhileOwnerPasswordStale } from './core/runtime/owner-password-wait';
-import { BootRefusal, createRefusalHold, probeRedisOnce, retryTransientBootStep } from './core/runtime/boot-supervisor';
+import {
+  BOOT_RESTART_DELAY_MS,
+  BootRefusal,
+  BootRestart,
+  classifyBootFailure,
+  createRefusalHold,
+  OWNER_LOGIN_RETRY_MS,
+  probeRedisOnce,
+  retryTransientBootStep,
+  SlowBootWait,
+  startGatedWorkers,
+} from './core/runtime/boot-supervisor';
 import { enforceRuntimeIsolation } from './core/runtime/runtime-isolation';
 import { resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
 import { startWorkspaceProvisioningLoops, WorkspaceProvisioningLoopsHandle } from './queues/rab-maintenance/workspace-provisioning.loops';
@@ -174,7 +185,7 @@ const refusalHold = createRefusalHold();
  * final. Only `bootStep` retries, and only a database or Redis that is not reachable yet.
  */
 function refuseStartup(error: unknown): never {
-  if (error instanceof BootRefusal) throw error; // already logged once
+  if (error instanceof BootRefusal || error instanceof BootRestart) throw error; // already logged once
   const message = error instanceof Error ? error.message : 'unknown error';
   const prefix =
     error instanceof Error && error.name === 'RuntimeDbError'
@@ -214,8 +225,8 @@ function refuseStartup(error: unknown): never {
  * 08xxx, a Neon quota / compute error, Redis loading or closed): THIS step alone is retried in-process, 1 s doubling to 60 s,
  * one line per attempt, forever; the steps before it are not re-run. Anything else is a refusal (refuseStartup).
  */
-function bootStep<T>(step: string, run: () => Promise<T>, alsoTransient?: (error: unknown) => boolean): Promise<T> {
-  return retryTransientBootStep(step, run, { alsoTransient }).catch(refuseStartup);
+function bootStep<T>(step: string, run: () => Promise<T>, slow?: SlowBootWait): Promise<T> {
+  return retryTransientBootStep(step, run, { slow, stopped: () => refusalHold.held }).catch(refuseStartup);
 }
 
 /**
@@ -284,8 +295,9 @@ async function bootstrap(): Promise<void> {
   // runs after it succeeds.
   // Idle-quiet D: an unreachable database is waited for in-process (bootStep). A 28P01 that outlasts the owner-password wait's
   // own 120 s bound (its expiry message is logged once) no longer exits: on a platform that ignores depends_on, db-setup may
-  // simply not have run yet, so the identity step keeps waiting at bootStep's backoff, one line per attempt, and recovers by
-  // itself once crewflow_owner logs in. Every identity / marker / environment refusal is still final.
+  // simply not have run yet, so the identity step keeps waiting, every 5 min (security review F6 of #383: not every minute,
+  // which would keep the database awake), one line per attempt, and recovers by itself once crewflow_owner logs in. Every
+  // identity / marker / environment refusal is still final.
   let ownerPasswordWaitExpired = false;
   await bootStep(
     'database identity',
@@ -298,7 +310,7 @@ async function bootstrap(): Promise<void> {
               throw Object.assign(new Error('crewflow_owner login still refused after the owner-password wait'), { driverCode: '28P01' });
             },
           }),
-    isOwnerPasswordMismatch,
+    { when: isOwnerPasswordMismatch, reason: 'crewflow_owner login refused (db-setup may not have stored its password yet)', delayMs: OWNER_LOGIN_RETRY_MS },
   );
   // Owner-login architecture: the Worker NEVER migrates (the API start or the release step does). While the only schema
   // finding is "pending" — that migration still running — it waits, bounded (CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS), instead
@@ -349,9 +361,21 @@ async function bootstrap(): Promise<void> {
   scanTicksRedis.on('error', () => undefined);
   refusalHold.onRefusal(() => scanTicksRedis.disconnect());
 
-  // abortOnError false: Nest's default calls process.exit(1) itself when TypeORM cannot connect; bootStep decides instead.
-  const appContext = await bootStep('application context', () =>
-    NestFactory.createApplicationContext(WorkerModule, { logger: ['error', 'warn', 'log'], abortOnError: false }),
+  // abortOnError false: Nest's default calls process.exit(1) itself when TypeORM cannot connect (after TypeORM's own retries).
+  // Not retried in-process (security review F3 of #383): the providers of a failed attempt cannot be closed. A transient
+  // failure holds (unhealthy, idle, everything closed) and exits after BOOT_RESTART_DELAY_MS, so a fresh process starts and
+  // waits in-process at the steps above; at most one restart per delay. Anything else is a refusal.
+  const appContext = await NestFactory.createApplicationContext(WorkerModule, { logger: ['error', 'warn', 'log'], abortOnError: false }).catch(
+    (error: unknown) => {
+      if (classifyBootFailure(error) === 'transient') {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[worker-boot] application context: not reachable (${error instanceof Error ? error.name : 'unknown error'}); the Worker holds, unhealthy and running no job, and restarts in ${BOOT_RESTART_DELAY_MS / 1000} s`,
+        );
+        throw new BootRestart(error);
+      }
+      return refuseStartup(error);
+    },
   );
   refusalHold.onRefusal(() => appContext.close());
   // The worker's tenant-scoped work runs on this DataSource — it must be the restricted, RLS-bound role, exactly like the API.
@@ -561,10 +585,11 @@ async function bootstrap(): Promise<void> {
     redis,
     logger,
     (def) => (def.key !== 'timerTriggers' || timerTriggers.mode !== 'off') && (def.key !== 'auditEvents' || auditSinkMode !== 'none'),
+    false,
   );
-  // A refusal after this point (provisioning identity, Redis preflight, wake listener) stops every consumer first: they take
-  // no new job and their active ones finish (bounded by the hold, which exits non-zero past it) before the Worker idles.
-  refusalHold.onRefusal(() => Promise.all([...consumers.values()].map((worker) => worker.close())));
+  // Security review F1 of #383: created STOPPED (autorun false); they run only after the last start-up gate (startGatedWorkers,
+  // below). A refusal before that closes them unstarted; the hold stops job processors first (F2).
+  refusalHold.onRefusal(() => Promise.all([...consumers.values()].map((worker) => worker.close())), { stopsJobs: true });
   // XP-08 / XD-06: the pool against the most database work this process can start at once — one boot line, no behaviour
   // change (measure the `db pool primary: … waiting=` line under a burst before resizing; see pool-demand.ts).
   try {
@@ -593,7 +618,7 @@ async function bootstrap(): Promise<void> {
   });
   // Per-instance heartbeat file — a no-op unless CREWFLOW_INSTANCE_HEALTH_FILE is set (the Worker bundle sets it). The
   // global Redis key below can be refreshed by another replica; see instance-heartbeat.ts.
-  refusalHold.onRefusal(() => runtime.beginShutdown());
+  refusalHold.onRefusal(() => runtime.beginShutdown(), { stopsJobs: true });
   const instanceHeartbeat = createInstanceHeartbeat('jobs', runtime);
   let scheduler: BullmqScheduler | null = null;
   // Phase D-Q4a Lane A: the scan lock as soon as startBullmqScheduler opens it (onScanLock), before its first scan Worker.
@@ -658,10 +683,14 @@ async function bootstrap(): Promise<void> {
   }
 
   // Heartbeat: unchanged in both modes (the liveness signal Admin Health and invitation sends read).
+  // Security review F5 of #383: a held Worker never writes its heartbeat file again (the hold removed it).
   const beat = () => {
+    if (refusalHold.held) return;
     if (scheduler?.consumersRunning()) runtime.markConsumersReady();
     instanceHeartbeat.beat();
-    redis.set(WORKER_HEARTBEAT_KEY, Date.now().toString(), 'EX', WORKER_HEARTBEAT_TTL_SECONDS).then(instanceHeartbeat.markRedisOk, () => {
+    redis.set(WORKER_HEARTBEAT_KEY, Date.now().toString(), 'EX', WORKER_HEARTBEAT_TTL_SECONDS).then(() => {
+      if (!refusalHold.held) instanceHeartbeat.markRedisOk();
+    }, () => {
       // Best-effort — a missed heartbeat just makes the next Health tab read report Down/stale, which is correct.
     });
   };
@@ -670,10 +699,17 @@ async function bootstrap(): Promise<void> {
   // Security readiness: the Worker has no readiness endpoint, so on posture drift it shuts down (exit 1). Its restart then
   // meets the boot-time semantic check, which refuses while the drift is there — it never keeps running jobs on a database
   // whose security objects changed under it.
+  // Security review F4 of #383: `shutdown` exists only once the start-up completed; drift found before that (a later step
+  // still waiting) holds the Worker instead: no job processor was started, none will be.
+  let shutdownOnDrift: ((signal: string, exitCode?: number) => Promise<void>) | null = null;
   runtime.interval(() => {
     if (!securityReady()) {
-      logger.error('SECURITY: the database security posture changed since boot (posture monitor) — shutting the Worker down');
-      void shutdown('SECURITY-POSTURE-DRIFT', 1);
+      if (shutdownOnDrift) {
+        logger.error('SECURITY: the database security posture changed since boot (posture monitor) — shutting the Worker down');
+        void shutdownOnDrift('SECURITY-POSTURE-DRIFT', 1);
+      } else {
+        void refusalHold.hold('SECURITY: the database security posture changed during start-up (posture monitor) — the Worker holds, running no job');
+      }
     }
   }, HEARTBEAT_INTERVAL_MS);
 
@@ -695,7 +731,7 @@ async function bootstrap(): Promise<void> {
     mirrorKey: WORKER_STATS_KEY,
     durationsKey: PROVISIONER_CYCLE_DURATIONS_KEY,
   });
-  refusalHold.onRefusal(() => provisioningRuntime.beginShutdown());
+  refusalHold.onRefusal(() => provisioningRuntime.beginShutdown(), { stopsJobs: true });
   const provisioningBeat = () => {
     redis.set(PROVISIONER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
   };
@@ -742,11 +778,18 @@ async function bootstrap(): Promise<void> {
         memberScanLock = lock;
       },
       registerSchedulers: schedulerRole === 'register',
+      // Security review F1 of #383: created STOPPED; run only after the last start-up gate (startGatedWorkers, below).
+      autorunScanWorkers: false,
     }));
     const started = scheduler;
+    refusalHold.onRefusal(
+      () => {
+        started.manager.stop();
+        return Promise.all(started.scanWorkers.map((worker) => worker.close()));
+      },
+      { stopsJobs: true },
+    );
     refusalHold.onRefusal(async () => {
-      started.manager.stop();
-      await Promise.all(started.scanWorkers.map((worker) => worker.close()));
       await started.manager.close();
       await started.scanLock.close();
     });
@@ -776,24 +819,33 @@ async function bootstrap(): Promise<void> {
   let wakeListener: DispatchWakeListener<PgClient> | null = null;
   if (coordinator && dispatchConfig.dispatchMode === 'event') {
     const wakeCoordinator = coordinator;
-    const listenConnection = new ReconnectingPgClient(
-      {
-        ...pgClientConfig(pg, { endpoint: 'lock', purpose: 'wake-listener', statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }),
-        keepAlive: true,
-      },
-      { label: 'wake-listener', logger, initialBackoffMs: 1_000, maxBackoffMs: 30_000 },
-    );
-    wakeListener = new DispatchWakeListener<PgClient>(listenConnection, {
-      onWake: (queue) => wakeCoordinator.wake(queue),
-      onConnected: () => wakeCoordinator.wakeAll(),
-      verifyIdentity: async (client) => {
-        const shim = { query: async (sql: string, params?: unknown[]) => (await client.query(sql, params)).rows } as unknown as DataSource;
-        await assertRuntimeDbRole(shim, 'worker-wake-listener');
-      },
-      logger,
+    // Security review F3 of #383: a NEW connection and listener per attempt; a failed attempt stops (closes) its own.
+    const listener = await bootStep('wake listener', async () => {
+      const listenConnection = new ReconnectingPgClient(
+        {
+          ...pgClientConfig(pg, { endpoint: 'lock', purpose: 'wake-listener', statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }),
+          keepAlive: true,
+        },
+        { label: 'wake-listener', logger, initialBackoffMs: 1_000, maxBackoffMs: 30_000 },
+      );
+      const attempt = new DispatchWakeListener<PgClient>(listenConnection, {
+        onWake: (queue) => wakeCoordinator.wake(queue),
+        onConnected: () => wakeCoordinator.wakeAll(),
+        verifyIdentity: async (client) => {
+          const shim = { query: async (sql: string, params?: unknown[]) => (await client.query(sql, params)).rows } as unknown as DataSource;
+          await assertRuntimeDbRole(shim, 'worker-wake-listener');
+        },
+        logger,
+      });
+      try {
+        await attempt.start();
+      } catch (error) {
+        await attempt.stop().catch(() => undefined);
+        throw error;
+      }
+      return attempt;
     });
-    const listener = wakeListener;
-    await bootStep('wake listener', () => listener.start());
+    wakeListener = listener;
     refusalHold.onRefusal(() => listener.stop());
   }
 
@@ -812,7 +864,18 @@ async function bootstrap(): Promise<void> {
   if (notificationQueueMonitor) {
     await notificationQueueMonitor.sample();
     notificationQueueMonitor.start();
+    refusalHold.onRefusal(() => notificationQueueMonitor.stop());
   }
+
+  // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
+  // runtime role, HWS, provisioning identity, Redis preflight, wake-listener identity). Only now does any consumer or scan
+  // Worker take a job. Never when held.
+  if (refusalHold.held) throw new BootRefusal(null);
+  startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
+    held: () => refusalHold.held,
+    onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
+  });
+  beat();
 
   // eslint-disable-next-line no-console
   console.log(`rab-worker ready${schedulerMode === 'bullmq' ? ' (scheduler=bullmq)' : ''}`);
@@ -892,6 +955,7 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  shutdownOnDrift = shutdown;
   releaseEarlyBootSignalGuard(); // synchronous swap: there is no window with neither handler installed
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('SIGINT', () => void shutdown('SIGINT'));
@@ -900,6 +964,10 @@ async function bootstrap(): Promise<void> {
 bootstrap().catch((error) => {
   // Idle-quiet D: a refusal (already logged by refuseStartup) or an unexpected start-up error (logged here, once) both end in
   // the refusal hold: up, idle, unhealthy, every opened resource closed. Never an exit the restart policy would loop on.
+  if (error instanceof BootRestart) {
+    void refusalHold.hold(null, { exitAfterMs: BOOT_RESTART_DELAY_MS });
+    return;
+  }
   if (!(error instanceof BootRefusal)) {
     // eslint-disable-next-line no-console
     console.error('Worker failed to start:', error);

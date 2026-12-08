@@ -8,9 +8,12 @@ import {
   classifyBootFailure,
   createRefusalHold,
   describeBootFailure,
+  GatedWorker,
+  OWNER_LOGIN_RETRY_MS,
   probeRedisOnce,
   RedisProbeClient,
   retryTransientBootStep,
+  startGatedWorkers,
 } from './boot-supervisor';
 
 /**
@@ -198,10 +201,10 @@ describe('retryTransientBootStep', () => {
     expect(h.lines).toEqual([]);
   });
 
-  it('the identity step alone also waits out a 28P01 (db-setup has not stored the crewflow_owner password yet)', async () => {
+  it('the identity step waits out a 28P01 every 5 min (not every minute), naming it a refused login, not "not reachable"', async () => {
     const h = retryHarness();
     const stale = () => named('RuntimeDbError', 'Cannot reach (driver code 28P01)', { driverCode: '28P01' });
-    const is28P01 = (e: unknown) => (e as { driverCode?: unknown }).driverCode === '28P01';
+    const slow = { when: (e: unknown) => (e as { driverCode?: unknown }).driverCode === '28P01', reason: 'crewflow_owner login refused', delayMs: OWNER_LOGIN_RETRY_MS };
     let calls = 0;
     await retryTransientBootStep(
       'database identity',
@@ -209,14 +212,35 @@ describe('retryTransientBootStep', () => {
         calls += 1;
         if (calls <= 3) throw stale();
       },
-      { ...h.deps, alsoTransient: is28P01 },
+      { ...h.deps, slow },
     );
     expect(calls).toBe(4);
+    expect(h.delays).toEqual([300, 300, 300].map((x) => x * SECOND));
     expect(h.lines).toHaveLength(3);
-    // Without the step's own predicate a 28P01 is final (any other step), and an identity mismatch is final either way.
+    expect(h.lines[0]).toContain('[worker-boot] database identity: crewflow_owner login refused (RuntimeDbError code 28P01), attempt 1; retrying in 300 s');
+    expect(h.lines[0]).not.toContain('not reachable');
+    // Without the step's own wait a 28P01 is final (any other step), and an identity mismatch is final either way.
     await expect(retryTransientBootStep('other step', async () => Promise.reject(stale()), h.deps)).rejects.toMatchObject({ driverCode: '28P01' });
     const mismatch = named('RuntimeDbError', 'runtime identity mismatch between A and B. Refusing to start.');
-    await expect(retryTransientBootStep('database identity', async () => Promise.reject(mismatch), { ...h.deps, alsoTransient: is28P01 })).rejects.toBe(mismatch);
+    await expect(retryTransientBootStep('database identity', async () => Promise.reject(mismatch), { ...h.deps, slow })).rejects.toBe(mismatch);
+  });
+
+  it('a refusal elsewhere during a retry (held) stops the step at once: no further attempt, no further line', async () => {
+    const h = retryHarness();
+    let held = false;
+    let calls = 0;
+    const result = retryTransientBootStep(
+      'bullmq scheduler',
+      async () => {
+        calls += 1;
+        if (calls === 2) held = true; // e.g. posture drift found while this step was waiting
+        throw pgError('ECONNREFUSED');
+      },
+      { ...h.deps, stopped: () => held },
+    );
+    await expect(result).rejects.toBeInstanceOf(BootRefusal);
+    expect(calls).toBe(2);
+    expect(h.lines).toHaveLength(1);
   });
 
   it('no full boot or posture re-run per retry: only the failing step runs again', async () => {
@@ -350,55 +374,121 @@ describe('createRefusalHold', () => {
   });
 });
 
-describe('main.ts wiring (source)', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'main.ts'), 'utf8');
+describe('refusal hold: job processors stop first (security review F2)', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-  it('waits for every database and Redis start-up step in-process', () => {
-    for (const step of [
-      'database identity',
-      'schema wait',
-      'database boot gates',
-      'session-lock probe',
-      'redis',
-      'application context',
-      'runtime role check',
-      'HWS invariants',
-      'session-lock pool',
-      'session-lock role check',
+  it('with a slow closer registered after the consumers, every consumer and scan worker close starts first, in parallel', async () => {
+    const events: string[] = [];
+    const hold = createRefusalHold({ log: () => undefined, exit: (() => undefined) as unknown as (code: number) => never, keepAlive: () => undefined, env: {} });
+    hold.onRefusal(() => void events.push('redis'));
+    hold.onRefusal(
+      () =>
+        new Promise<void>((resolve) => {
+          events.push('consumers:start');
+          setTimeout(() => {
+            events.push('consumers:done');
+            resolve();
+          }, 5);
+        }),
+      { stopsJobs: true },
+    );
+    hold.onRefusal(
+      () =>
+        new Promise<void>((resolve) => {
+          events.push('slow-pool:start');
+          setTimeout(resolve, 10);
+        }),
+    );
+    hold.onRefusal(() => void events.push('scan-workers:start'), { stopsJobs: true });
+    void hold.hold('[worker-boot] refused');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(events.slice(0, 2).sort()).toEqual(['consumers:start', 'scan-workers:start']);
+    expect(events.indexOf('slow-pool:start')).toBeGreaterThan(events.indexOf('consumers:done'));
+    expect(events.at(-1)).toBe('redis');
+  });
+
+  it('a BootRestart hold closes everything, then exits 1 after the delay (one fresh start per delay, never a hot loop)', async () => {
+    const exits: number[] = [];
+    const scheduled: number[] = [];
+    let closed = 0;
+    let fire: (() => void) | null = null;
+    const hold = createRefusalHold({
+      log: () => undefined,
+      exit: ((code: number) => void exits.push(code)) as unknown as (code: number) => never,
+      keepAlive: () => undefined,
+      schedule: (fn, ms) => {
+        scheduled.push(ms);
+        fire = fn;
+      },
+      env: {},
+    });
+    hold.onRefusal(() => void (closed += 1));
+    void hold.hold(null, { exitAfterMs: 300_000 });
+    await settle();
+    expect(closed).toBe(1);
+    expect(scheduled).toEqual([300_000]);
+    expect(exits).toEqual([]);
+    (fire as unknown as () => void)();
+    expect(exits).toEqual([1]);
+  });
+});
+
+describe('gated start: no consumer runs before every gate passed (security review F1)', () => {
+  function fakeWorkers(n: number) {
+    const runs: number[] = [];
+    const workers: GatedWorker[] = Array.from({ length: n }, (_v, i) => ({ run: async () => void runs.push(i) }));
+    return { workers, runs };
+  }
+
+  it('Redis preflight and provisioning failing transiently: no run() until the last gate passed, then every worker runs once', async () => {
+    const h = retryHarness();
+    const { workers, runs } = fakeWorkers(5); // consumers + scan workers, created stopped
+    let preflightDown = 2;
+    let provisioningDown = 3;
+    const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
+    const stopped = () => hold.held;
+    await retryTransientBootStep(
       'workspace provisioning',
+      async () => {
+        expect(runs).toEqual([]);
+        if (provisioningDown-- > 0) throw pgError('57P03');
+      },
+      { ...h.deps, stopped },
+    );
+    await retryTransientBootStep(
       'bullmq scheduler',
-      'wake listener',
-    ]) {
-      expect(source).toMatch(new RegExp(`bootStep\\(\\s*'${step}'`));
-    }
-    // Nest must not exit by itself when TypeORM cannot connect.
-    expect(source).toContain('abortOnError: false');
-    // The gates make one attempt per call; bootStep owns the backoff.
-    expect(source).toContain("runDatabaseBootGates('worker', { retry: { attempts: 1 } })");
-    // Only the identity step also waits out a 28P01, and only after the owner-password wait's own bound.
-    expect(source.match(/^\s*isOwnerPasswordMismatch,$/gm)).toHaveLength(1);
+      async () => {
+        expect(runs).toEqual([]);
+        if (preflightDown-- > 0) throw new Error('Connection is closed.');
+      },
+      { ...h.deps, stopped },
+    );
+    expect(runs).toEqual([]);
+    expect(startGatedWorkers(workers, { held: () => hold.held, onError: () => undefined })).toBe(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(runs.sort()).toEqual([0, 1, 2, 3, 4]);
   });
 
-  it('a refused start-up never exits: process.exit appears only in the SIGTERM / posture-drift shutdown', () => {
-    const refuse = source.slice(source.indexOf('function refuseStartup'), source.indexOf('function bootStep'));
-    expect(refuse).not.toContain('process.exit');
-    expect(refuse).toContain('throw new BootRefusal(error)');
-    const tail = source.slice(source.indexOf('bootstrap().catch'));
-    expect(tail).not.toContain('process.exit');
-    expect(tail).toContain('refusalHold.hold(null)');
-    const shutdown = source.slice(source.indexOf('const shutdown = async'), source.indexOf("releaseEarlyBootSignalGuard(); // synchronous"));
-    const exitsOutsideShutdown = source.replace(shutdown, '').match(/^\s*process\.exit\(/gm) ?? [];
-    expect(exitsOutsideShutdown).toEqual([]);
-    // The fail-closed refusals are still the boot-time refusals they were (the posture-drift shutdown is unchanged).
-    expect(source).toContain("void shutdown('SECURITY-POSTURE-DRIFT', 1);");
+  it('a refusal (Redis preflight, provisioning identity) before the start: no worker ever runs', async () => {
+    const h = retryHarness();
+    const { workers, runs } = fakeWorkers(3);
+    const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
+    let closed = 0;
+    hold.onRefusal(() => void (closed += 1), { stopsJobs: true });
+    await expect(
+      retryTransientBootStep('bullmq scheduler', async () => Promise.reject(named('RedisPreflightError', 'maxmemory-policy allkeys-lru')), { ...h.deps, stopped: () => hold.held }),
+    ).rejects.toMatchObject({ name: 'RedisPreflightError' });
+    void hold.hold('[worker-scheduler] refused: maxmemory-policy allkeys-lru');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(startGatedWorkers(workers, { held: () => hold.held, onError: () => undefined })).toBe(0);
+    expect(runs).toEqual([]);
+    expect(closed).toBe(1);
   });
 
-  it('consumers are closed before the Worker idles on a refusal raised after they were created', () => {
-    const consumersAt = source.indexOf('const consumers = createConsumerWorkers(');
-    const closeAt = source.indexOf('refusalHold.onRefusal(() => Promise.all([...consumers.values()].map((worker) => worker.close())));');
-    expect(consumersAt).toBeGreaterThan(0);
-    expect(closeAt).toBeGreaterThan(consumersAt);
-    // Registered before the first later step that can refuse.
-    expect(closeAt).toBeLessThan(source.indexOf("bootStep('workspace provisioning'"));
+  it('a worker whose run() fails is reported, never thrown into the start-up', async () => {
+    const errors: unknown[] = [];
+    startGatedWorkers([{ run: async () => Promise.reject(new Error('boom')) }], { held: () => false, onError: (e) => void errors.push(e) });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(errors).toHaveLength(1);
   });
 });
