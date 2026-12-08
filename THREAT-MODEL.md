@@ -12165,3 +12165,50 @@ SQL review.
   `env.validation.clock-in-floor.spec.ts`: the 15-minute ceiling; `env.validation.qr.spec.ts`: the 120-minute grace
   ceiling. Own-attendance 409s:
   `manual-attendance.integration.spec.ts`.
+
+## attendance staff-punch guard knows the offline provenance columns, and every workspace copy gets it (branch feat/m4-breaks-receipts-db, 2026-12-08; Decision 106; core migration AttendanceStaffPunchGuardOffline1786723540000 + the trigger at structure level 28; DRAFT: new SQL, owner review first)
+- **Finding closed (security finding format, §5.8).** Severity: HIGH as a combination, not exploitable alone. Actor: any
+  staff member clocking in once both #368's core guard (AttendanceStaffPunchGuard1786723220000) and #353's offline columns
+  (AttendanceBreaksReceipts1786723520000) are applied. Action: an ordinary live clock-in. Consequence before: refused (42501).
+  `offline_recorded` is NOT NULL DEFAULT false, so the guard's clock-in allow-list ("every other column must be NULL") saw a
+  non-NULL column it did not know. Every staff clock-in on core would have failed. The workspace copies (HWS on) had no guard
+  at all. Root cause: two PRs each correct alone, never composed. Fix: core.attendance_staff_punch_guard() is replaced (same
+  owner, ACL and trigger), and level 28 creates its trigger on every workspace attendance, after the offline columns.
+- **What a staff member's own write may be now.** Owner roles, the Worker, managers and Venue Managers are unchanged.
+  - A **live punch** follows the #368 rule unchanged: offline_recorded false, no claimed time, time source NULL or 'server',
+    at server time ±120 s.
+  - An **offline punch** must carry a claimed time and an offline source. Owner decisions 47 and 58, design D2-D4, Decision 106:
+    - The applied time stays inside the booking: clock-in at or after the effective start (D3, no early allowance) and at or
+      before its end; the clock-out at or before the end (no grace) on every offline-recorded row.
+    - It is never in the future (server time + 120 s).
+    - An untrusted clock-out is never applied (D4).
+    - The sync time (created_at, or updated_at for the clock-out) is within ±120 s of server time.
+    - It lands only on a seat not yet reviewed (`attendance_reviewed_at IS NULL`) whose shift report is not finalised. Every
+      seat is reviewed before finalise, and payroll counts only approved attendance, so an offline row always passes a
+      person first.
+    - offline_recorded never goes back to false.
+  - 'manager' is never the time source of a staff write.
+  - Refusals are 42501. A server- or sync-time miss is 23514 `attendance_staff_punch_window`.
+- **Tests:**
+  - `attendance-staff-punch-guard-offline.integration.spec.ts` runs as the runtime login, on core or in the workspace schema
+    once the cutover is active. It covers:
+    - the live clock-in;
+    - a live punch with offline_recorded and no claimed time, or with an offline source;
+    - 'manager' on clock-in and clock-out;
+    - offline clock-ins in the future, before the start, before start − 15 min, or untrusted before the start;
+    - an offline write on a reviewed seat, or after the report is finalised;
+    - valid trusted and untrusted clock-ins, and a valid offline clock-out, all landing on an unreviewed seat;
+    - an untrusted, future, unflagged or after-end offline clock-out;
+    - offline_recorded true → false.
+  - `attendance-staff-punch-guard-offline-sql.spec.ts` (pure).
+  - `attendance-staff-punch-guard-sql.spec.ts` (the goldens pin the replaced body).
+- **Residuals:**
+  - (g) The database does not bound the sync delay beyond the booking window and "not in the future". Ticket validity
+    (decision 58), its 16 h capture and 72 h sync limits (D5), and the device-key signature are enforced by the service only.
+    A runtime-session bug could write an offline punch with a stale or absent ticket. It would still be clamped to the
+    booking, flagged offline-recorded, and held for a person's review before payroll.
+  - The shift-report lookup runs under the staff member's RLS (`shift_report_tenant` admits the workspace). If a later
+    policy hid the report from staff, "not finalised" would read as true. The unreviewed-seat check still holds: finalise
+    requires every seat reviewed.
+  - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
+    `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.

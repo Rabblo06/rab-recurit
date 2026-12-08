@@ -1,3 +1,4 @@
+import { attendanceStaffPunchGuardTriggerSql } from '../0-7/attendance-staff-punch-guard';
 import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
 
 /**
@@ -562,10 +563,15 @@ export function attendanceBreaksReceiptsSql(schema: string): string {
 
 export const ATTENDANCE_BREAKS_RECEIPTS_TIMESTAMP = 1786723530000;
 
-/** The level-28 statements for one workspace schema (the same builder as core, workspace mode). */
+/**
+ * The level-28 statements for one workspace schema (the same builder as core, workspace mode), then the staff punch guard
+ * trigger on the workspace's attendance (Decision 106: the workspace copies of #368's guard, at #353's level; the function is
+ * core.attendance_staff_punch_guard(), replaced for the offline columns by AttendanceStaffPunchGuardOffline1786723540000, and
+ * resolves its lookups through TG_TABLE_SCHEMA). The trigger comes after the offline columns it reads.
+ */
 export function workspaceAttendanceBreaksReceiptsSql(schema: string): string {
   if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('Invalid workspace schema');
-  return attendanceBreaksReceiptsSql(schema);
+  return [attendanceBreaksReceiptsSql(schema), attendanceStaffPunchGuardTriggerSql(schema)].join(';\n');
 }
 
 /**

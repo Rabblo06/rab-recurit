@@ -5,6 +5,7 @@ import { WorkspacePayrollRunTransitionGuard1786723510000 } from '../../../databa
 import { WorkspaceAttendanceCorrectionInsertOnly1786722130000 } from '../../../database/typeorm/core/migrations/1786722130000-WorkspaceAttendanceCorrectionInsertOnly';
 import { WorkspaceAttendanceStaffScope1786722120000 } from '../../../database/typeorm/core/migrations/1786722120000-WorkspaceAttendanceStaffScope';
 import { correctionAttendanceFkSql } from '../../../database/typeorm/workspace-schema/attendance-correction-evidence-restrict-sql';
+import { attendanceStaffPunchGuardTriggerDownSql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
 import { attendanceCorrectionInsertOnlyDownSql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
 import { attendanceCorrectionTenantOnlySql, attendanceTenantOnlySql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
 import { payrollRunTransitionGuardDownSql } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
@@ -30,6 +31,7 @@ export async function takeAttendanceLevelsDownTo(admin: Client, level: number): 
   if (level < 28 && (await applied('WorkspaceAttendanceBreaksReceipts1786723530000'))) {
     for (const s of await schemas('attendance')) {
       const q = `"${s}"`;
+      await admin.query(attendanceStaffPunchGuardTriggerDownSql(s));
       await admin.query(`DROP TABLE IF EXISTS ${q}.attendance_sync_receipt`);
       await admin.query(`DROP TABLE IF EXISTS ${q}.attendance_break`);
       await admin.query(`DROP INDEX IF EXISTS ${q}.attendance_offline_idx`);

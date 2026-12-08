@@ -234,6 +234,10 @@ const APPROVED_COMMAND_MODULES = [
   // Review decision 51 (release gate): the payslip own-pay WITH CHECK builders (import-free), shared by the core migration
   // PayslipOwnPayRls1786723000000 and the level-27 workspace command, so both copies get the same predicate text.
   'database/typeorm/workspace-schema/payslip-own-pay-rls-sql.ts',
+  // Decision 106: #368's staff punch guard statements (import-free), shared by the core migrations
+  // AttendanceStaffPunchGuard1786723220000 / AttendanceStaffPunchGuardOffline1786723540000 and the level-28 workspace command
+  // (its trigger on every workspace attendance).
+  'engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard.ts',
 ];
 const approved = (fromFile: string, spec: string) =>
   APPROVED_COMMAND_MODULES.includes(relative(SRC_ROOT, resolve(dirname(fromFile), `${spec}.ts`)).replace(/\\/g, '/'));
