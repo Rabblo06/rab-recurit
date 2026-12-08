@@ -22,6 +22,7 @@ import { NotificationService } from '../../notification/services/notification.se
 import { Shift } from '../../scheduling/entities/shift.entity';
 import { ShiftAssignment } from '../../scheduling/entities/shift-assignment.entity';
 import { StaffProfile } from '../../staff/entities/staff-profile.entity';
+import { resolveSeatPayRate } from '../../staff/services/staff-role-rate-resolution';
 import { JobOffer } from '../entities/job-offer.entity';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
 import { confirmationDeadlineSql, effectiveAssignmentTime } from '../../scheduling/utils/assignment-time';
@@ -210,14 +211,31 @@ export async function applyOfferConfirmation(
     );
   }
 
+  // Snapshotted at confirmation, not at send or staff-accept (§1 A6), by THE seat rate lookup (resolveSeatPayRate). "In
+  // force" is judged on the seat's window start BEFORE the replacement/standby trim above (`assignment` as loaded, i.e.
+  // `effectiveAssignmentTime(assignment, shift)`; lead default, decision 102.2, keeping #311's choice), never on the trimmed
+  // start now(): a replacement approved after midnight for a seat that started the evening before takes the earlier day's rate.
+  //   - a person the Venue Manager requested in a DIFFERENT role (core.shift_staff_role; owner decision 98 a) takes that
+  //     role's rate — venue role rate in force on the seat's window start before the replacement/standby trim,
+  //     organisation-local, both ends inclusive (decision 40) → the role's default — never a per-staff rate (decision 97);
+  //     £0 is refused, 409 REQUEST_ROLE_UNPRICED (39);
+  //   - otherwise a rate typed on the shift (decision 41), else the staff member's own rate for this job role in force on the
+  //     seat's window start before the replacement/standby trim, organisation-local (decision 40), else the shift's rate
+  //     re-read from the row just locked by the UPDATE above; £0 refused, 409 PAY_RATE_REQUIRED (39).
+  // Written once here and never recalculated: a later rate change never reprices this confirmed work.
+  const seatRate = await resolveSeatPayRate(manager, {
+    shiftId: shift.id,
+    venueId: shift.venueId,
+    staffProfileId: assignment.staffProfileId,
+    jobRoleId: shift.jobRoleId,
+    startsAt: effectiveAssignmentTime(assignment, shift).startsAt,
+    fallbackPence: assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence'),
+  });
   try {
     await manager.update(ShiftAssignment, assignment.id, {
       status: ShiftAssignmentStatus.CONFIRMED,
       confirmedAt: new Date(),
-      // Snapshotted at confirmation, not at send or staff-accept (§1 A6) —
-      // re-read from the shift row just locked by the UPDATE above, in
-      // case the rate changed since the offer was sent.
-      payRateSnapshotPence: assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence'),
+      payRateSnapshotPence: seatRate.payRatePence,
     });
   } catch (error) {
     if (isExclusionViolation(error)) {
@@ -236,6 +254,8 @@ export async function applyOfferConfirmation(
     metadata: {
       offerBatchId: offer.offerBatchId,
       ...(kind !== OfferKind.STANDARD ? { offerKind: kind, shiftId: assignment.shiftId } : {}),
+      // The per-person role that priced this confirmation, and the frozen rate (security review F2 of #364).
+      ...(seatRate.source === 'request_role' ? { effectiveJobRoleId: seatRate.effectiveJobRoleId, payRateSnapshotPence: seatRate.payRatePence } : {}),
     },
   });
   const staffProfile = await manager.findOne(StaffProfile, { where: { id: offer.staffProfileId } });

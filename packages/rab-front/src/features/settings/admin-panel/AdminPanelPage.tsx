@@ -84,9 +84,6 @@ export default function AdminPanelPage() {
 
   return (
     <div className="ap-root">
-      <div className="ap-page-header">
-        <h1 className="ap-page-title">Admin panel</h1>
-      </div>
       {maintenanceOn && (
         <div className="ap-maint" role="status">
           Maintenance mode is on for your organisation{myOrg.data ? ` (${myOrg.data.name})` : ''}. Non-admin users see a maintenance message.{' '}
