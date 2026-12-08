@@ -12207,8 +12207,10 @@ SQL review.
     (decision 58), its 16 h capture and 72 h sync limits (D5), and the device-key signature are enforced by the service only.
     A runtime-session bug could write an offline punch with a stale or absent ticket. It would still be clamped to the
     booking, flagged offline-recorded, and held for a person's review before payroll.
-  - The shift-report lookup runs under the staff member's RLS (`shift_report_tenant` admits the workspace). If a later
-    policy hid the report from staff, "not finalised" would read as true. The unreviewed-seat check still holds: finalise
-    requires every seat reviewed.
+  - The finalised check can fail open: it reads `shift_report` under the staff caller's RLS (`shift_report_tenant` admits
+    the workspace today). A report the caller cannot see reads as "not finalised". The effective control is the reviewed
+    check, because finalise refuses while any seat is unreviewed.
+  - The reviewed check relies on `shift_assignment.attendance_reviewed_at`, which a staff session can still rewrite
+    (ATT-REF-01). **Offline attendance must not be enabled before ATT-REF-01 lands.**
   - The service that writes offline punches does not exist yet (offline mode stays off until 0.7.0 is live, decision 44;
     `venue_offline_attendance_disabled`). The time-source values come from #353's CHECK and design §10.
