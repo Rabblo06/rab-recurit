@@ -272,7 +272,8 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       const err = await asStaffA(() =>
         app
           .query(
-            `UPDATE core.attendance SET clock_out_at = now() + interval '3 hours', status = 'clocked_out', worked_minutes = 240, earned_pence = 4800,
+            // 200 worked minutes stays inside computeWorkedMinutes' bound (240 elapsed minus the 30-minute break), so only the window refuses it.
+            `UPDATE core.attendance SET clock_out_at = now() + interval '3 hours', status = 'clocked_out', worked_minutes = 200, earned_pence = 4000,
                     clock_out_method = 'manual' WHERE id = $1`,
             [openA],
           )
