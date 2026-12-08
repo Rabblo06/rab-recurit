@@ -126,17 +126,15 @@ export class StaffTimeOffConfirmedClashException extends ConflictException {
 }
 
 /** Code-constant SQL; the table names come from businessTables (the bound workspace schema), every value is bound. */
-export function staffTimeOffConfirmedClashSql(tables: {
-  shift_assignment: string;
-  shift: string;
-}): string {
+export function staffTimeOffConfirmedClashSql(manager: EntityManager): string {
+  const t = businessTables(manager);
   const time = assignmentTimeSql('sa', 's');
   // sql-injection-reviewed: table names come from businessTables (the bound workspace schema), the time fragments from assignmentTimeSql with literal aliases; every value is a bound $n parameter.
   return `
 SELECT o.timezone IS NOT NULL AS zone_visible,
        coalesce((SELECT pg_catalog.array_agg(sa.id::text ORDER BY sa.id)
-                   FROM ${tables.shift_assignment} sa
-                   JOIN ${tables.shift} s ON s.id = sa.shift_id
+                   FROM ${t.shift_assignment} sa
+                   JOIN ${t.shift} s ON s.id = sa.shift_id
                   WHERE sa.staff_profile_id = $1::uuid
                     AND sa.status IN ('confirmed', 'completed')
                     AND (${time.start} AT TIME ZONE o.timezone)::date <= $3::date
@@ -158,10 +156,11 @@ export async function assertNoConfirmedWorkClash(
   range: { startsOn: string; endsOn: string },
 ): Promise<void> {
   await lockStaffTimeOff(manager, staffProfileId);
-  const rows = (await manager.query(
-    staffTimeOffConfirmedClashSql(businessTables(manager)),
-    [staffProfileId, range.startsOn, range.endsOn],
-  )) as Array<{
+  const rows = (await manager.query(staffTimeOffConfirmedClashSql(manager), [
+    staffProfileId,
+    range.startsOn,
+    range.endsOn,
+  ])) as Array<{
     zone_visible: boolean | null;
     assignment_ids: string[] | null;
   }>;

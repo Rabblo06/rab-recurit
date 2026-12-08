@@ -10,6 +10,14 @@ import {
   staffTimeOffConfirmedClashSql,
 } from './staff-time-off-check';
 
+// The clash SQL reads its table names from businessTables(manager); a fixed schema here, no database.
+jest.mock('../../../engine/core-modules/tenant/business-tables', () => ({
+  businessTables: () => ({
+    shift_assignment: 'ws.shift_assignment',
+    shift: 'ws.shift',
+  }),
+}));
+
 /**
  * Owner decision 42 (hard block), without a database: the contract of the one statement (organisation time zone, the
  * end-minus-1µs last day, both ids, approved only) and every fail-closed path. The day arithmetic itself runs on
@@ -138,10 +146,10 @@ describe('organisationToday', () => {
 });
 
 describe('confirmed-work clash (decision 99)', () => {
-  const sql = staffTimeOffConfirmedClashSql({
-    shift_assignment: 'ws.shift_assignment',
-    shift: 'ws.shift',
-  }).replace(/\s+/g, ' ');
+  const sql = staffTimeOffConfirmedClashSql({} as EntityManager).replace(
+    /\s+/g,
+    ' ',
+  );
 
   it('same day rule as the hard block: the seat window in the organisation zone, its last day at end - 1 microsecond', () => {
     expect(sql).toContain(
@@ -157,6 +165,9 @@ describe('confirmed-work clash (decision 99)', () => {
       'LEFT JOIN core.organisation o ON o.id = core.current_org()',
     );
     expect(sql).toContain('o.timezone IS NOT NULL AS zone_visible');
+    expect(sql).toContain(
+      'FROM ws.shift_assignment sa JOIN ws.shift s ON s.id = sa.shift_id',
+    );
   });
 
   it('a lock taken via the advisory-lock helper keys on the staff profile', async () => {
