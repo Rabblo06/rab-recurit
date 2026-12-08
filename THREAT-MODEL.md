@@ -11210,8 +11210,12 @@ workspace-table shape (structure level 27) is the reviewed alternative.
 - **Tests:** payroll-approval (11) / (11b): no proof, a sign-in or ordinary grant, a sign-in grant planted under the action
   key, a proof for another action, an un-enrolled approver: all 403; the real step-up with code then exactly one approval,
   a second approval on the same proof 403; a reviewer who did not finalise: service 403 and DB 42501.
-  payroll-maker-checker-rls (core, runtime login): finaliser / reviewer approving 42501, run preparer finalising 42501, a
-  third manager allowed.
+  payroll-maker-checker-rls (core, runtime login): finaliser / reviewer approving 42501, a third manager allowed. The run
+  preparer finalising is refused 42501 (and a NULL finaliser; the superuser too), while a run another user prepared
+  finalises, in payroll-run-transition-guard.integration.spec.ts (core while HWS is off, the workspace schema once the
+  cutover is active) and ws-payroll-run-transition-guard.integration.spec.ts (a level-27 workspace copy): "abuse
+  (maker-checker, owner decision 5): whoever prepared the run cannot finalise it (42501); a missing finaliser is refused
+  too" and "the listed transition works for the payroll manager: prepared → finalised (a run another user prepared)".
 
 ## Payroll adjustments: corrections, bonuses and expenses as separate approved lines (Lane P2, M5, owner decision 3, branch feat/payroll-adjustments, 2026-11-21; NEW SQL: PayrollAdjustmentSchema1786723100000, DRAFT for owner review)
 - **Asset / actors:** money added to a person's pay after their hours were approved. Attackers considered: a payroll

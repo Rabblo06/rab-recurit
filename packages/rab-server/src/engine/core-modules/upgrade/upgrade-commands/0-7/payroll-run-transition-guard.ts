@@ -126,14 +126,14 @@ export function workspacePayrollRunTransitionGuardSql(schema: string): string {
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
- * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`; the fingerprints ci job prints `MISMATCH (measured …)`).
- * PLACEHOLDERS: level 27 now also carries the payslip own-pay predicates, so the values measured in run 47925237427 no longer
- * apply; re-measured by the fingerprints ci job before merge (review C-1c refuses placeholders on any non-disposable database).
+ * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). Level 27 with the payslip own-pay predicates (decision 51)
+ * and the maker-checker function body, measured by the fingerprints ci job (owner-login (16|17|18, fingerprints), run
+ * 47980883919 on 5925499e3, "v20 -> structure level 27").
  */
 export const PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '0000000000000000000000000000000000000000000000000000000000000046',
-  17: '0000000000000000000000000000000000000000000000000000000000000047',
-  18: '0000000000000000000000000000000000000000000000000000000000000048',
+  16: '4579a58cb0d4947f8706ccf4a2411e232cd14808b08d6f6bdcc8eee1f621dfd6',
+  17: '584cb7f5d20b650e1e85b438effe0d0cdbf3d3366696f2d17ee774bfcda186a3',
+  18: 'c6a661f93693ff9a4ff32eea8806ffd7720ae2eb4d5ff01105d9fada54255670',
 });
 
 export const PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000';
