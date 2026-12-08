@@ -30,6 +30,8 @@ describe('production configuration refusals (CF-40, CF-16, CF-34)', () => {
     ['0.0.0.0/0', { TRUSTED_PROXY_CIDRS: '0.0.0.0/0' }, /over-broad/],
     ['a whole Docker private range', { TRUSTED_PROXY_CIDRS: '172.16.0.0/12' }, /over-broad/],
     ['::/0', { TRUSTED_PROXY_CIDRS: '::/0' }, /over-broad/],
+    ['plain-text SMTP (SMTP-TLS-01)', { EMAIL_SMTP_NO_TLS: true }, /EMAIL_SMTP_NO_TLS=true/],
+    ['plain-text SMTP even with another driver (SMTP-TLS-01)', { EMAIL_DRIVER: 'RESEND', EMAIL_SMTP_NO_TLS: true }, /EMAIL_SMTP_NO_TLS=true/],
   ])('refuses %s', (_name, over, pattern) => {
     expect(problems(over as Partial<EnvironmentVariables>).join('\n')).toMatch(pattern);
   });

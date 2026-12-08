@@ -48,6 +48,15 @@ export const AuditAction = {
   MEMBER_SUSPENDED: 'member.suspended',
   MEMBER_REINSTATED: 'member.reinstated',
   PLATFORM_CONFIG_SMTP_UPDATED: 'platform_config.smtp_updated',
+  /** SMTP-TLS-01 follow-up: an admin SMTP connection test (metadata: host, port, encryption, testEmail; never a secret or address). The test never uses the stored password. */
+  PLATFORM_CONFIG_SMTP_TESTED: 'platform_config.smtp_tested',
+  /**
+   * SMTP-TLS-01 (#373 re-review N2): a request that relied on the STORED SMTP password was refused: route 'update' (host,
+   * port, username or encryption changed, or 'none', without a new password) or route 'test' (no password; the test never
+   * uses the stored one). Written in its own transaction (the refusal does not roll it back). Metadata: route, changes,
+   * host, port, encryption; never a secret.
+   */
+  PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED: 'platform_config.smtp_stored_password_refused',
   PLATFORM_CONFIG_MAINTENANCE_MODE_CHANGED: 'platform_config.maintenance_mode_changed',
   MANAGER_VENUE_ASSIGNED: 'manager.venue_assigned',
   MANAGER_VENUE_UNASSIGNED: 'manager.venue_unassigned',
@@ -179,6 +188,17 @@ export const AuditAction = {
   VENUE_ROLE_RATE_CREATED: 'venue_role_rate.created',
   VENUE_ROLE_RATE_UPDATED: 'venue_role_rate.updated',
   VENUE_ROLE_RATE_DELETED: 'venue_role_rate.deleted',
+  /**
+   * Date-specific staff time off (`core.staff_time_off`, StaffTimeOffService; owner decisions 42, 48): a staff member
+   * requested or cancelled their own request; a manager approved, declined, cancelled approved time off or entered approved
+   * time off directly. `entityType` `staff_time_off`, `targetUserId` the staff member. Metadata: staffProfileId, startsOn,
+   * endsOn (+ the previous status on a decision / cancellation) — never the staff note or the decline reason.
+   */
+  STAFF_TIME_OFF_REQUESTED: 'staff_time_off.requested',
+  STAFF_TIME_OFF_ENTERED: 'staff_time_off.entered',
+  STAFF_TIME_OFF_APPROVED: 'staff_time_off.approved',
+  STAFF_TIME_OFF_DECLINED: 'staff_time_off.declined',
+  STAFF_TIME_OFF_CANCELLED: 'staff_time_off.cancelled',
   /**
    * A staff member's own pay rate for a job role (`core.staff_role_rate`) was created, changed or deleted
    * (StaffRoleRateService; Lane C). `entityType` `staff_role_rate`, `targetUserId` the staff member. Metadata:
