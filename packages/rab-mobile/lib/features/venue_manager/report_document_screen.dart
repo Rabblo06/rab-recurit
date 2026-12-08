@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -150,7 +151,7 @@ class _ReportDocumentScreenState extends State<ReportDocumentScreen> {
 
     Widget body;
     if (_loading) {
-      body = const Center(child: CircularProgressIndicator());
+      body = const Center(child: CrewSpinner());
     } else if (_error != null) {
       body = _message(
         key: const Key('document-error'),
