@@ -1,3 +1,4 @@
+import { payslipOwnPayAlterSql } from '../../../../../database/typeorm/workspace-schema/payslip-own-pay-rls-sql';
 import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
 
 /**
@@ -21,6 +22,11 @@ import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
  * an owner-run repair must DISABLE the trigger explicitly):
  *   - a status change is allowed only along PAYROLL_RUN_TRANSITIONS: prepared → finalised. Anything else (finalised →
  *     prepared, an unknown state) is refused with 23514;
+ *   - maker-checker (owner decision 5, no override; lead decision 104 a, release gate): on that move the finaliser must not
+ *     be the run's creator, `NEW.finalised_by <> OLD.prepared_by`, and neither may be NULL (fail closed), else 42501. The
+ *     service refuses the same case first (PayrollRunService.finalise, 403) and also counts anyone whose prepare added
+ *     lines (audit rows); the database checks the creator column only. PayrollRunService.finalise is the only writer that
+ *     finalises a run (no worker or auto-finalise path), so no legitimate path finalises its own run;
  *   - a finalised run is terminal: its finalisation stamp (finalised_at, finalised_by) can no longer change (23514).
  * INSERT is not guarded here: payroll_run_insert's WITH CHECK already requires status = 'prepared' for the runtime, and the
  * HWS cutover copy must insert historical finalised runs into workspace copies.
@@ -38,6 +44,11 @@ BEGIN
   IF NEW.status IS DISTINCT FROM OLD.status THEN
     IF NOT (OLD.status = 'prepared' AND NEW.status = 'finalised') THEN
       RAISE EXCEPTION 'payroll_run status % -> % is not allowed', OLD.status, NEW.status USING ERRCODE = '23514';
+    END IF;
+    -- Owner decision 5 (maker-checker, no override): whoever prepared the run never finalises it. A missing preparer or
+    -- finaliser is refused too (fail closed).
+    IF OLD.prepared_by IS NULL OR NEW.finalised_by IS NULL OR NEW.finalised_by = OLD.prepared_by THEN
+      RAISE EXCEPTION 'permission denied: whoever prepared a payroll_run cannot finalise it' USING ERRCODE = '42501';
     END IF;
   ELSIF OLD.status = 'finalised'
         AND (NEW.finalised_at IS DISTINCT FROM OLD.finalised_at OR NEW.finalised_by IS DISTINCT FROM OLD.finalised_by) THEN
@@ -90,27 +101,39 @@ export function payrollRunTransitionGuardDownSql(schema: string): string {
 // payroll_run unguarded). NEW SQL, owner SQL review FIRST. The core copy got the function and its trigger
 // (PayrollRunTransitionGuard1786723500000). This command applies to every existing READY workspace schema exactly the trigger
 // statement the core copy got (payrollRunTransitionGuardSql, created only when missing), calling the SAME core function (it
-// names no schema). Nothing is dropped (no mayDrop), no grant changes, no table / index / policy / key / CHECK changes, so
-// core.verify_workspace_schema_v1 is unchanged. WorkspacePayrollRunTransitionGuard1786723510000 folds the same statement into
-// core.provision_workspace so new workspaces are built at level 27.
+// names no schema).
+// Release gate (the 0.7.0 release-gate audit of main's newer core-only controls; owner decision 51): the SAME level also gives
+// every workspace copy the own-pay refusal the core copies got from PayslipOwnPayRls1786723000000 — payslipOwnPayAlterSql(schema,
+// true): ALTER POLICY payslip_update / payslip_document_insert WITH CHECK only (USING untouched), each the reviewed expression
+// plus ONE "not the caller's own payslip" conjunct (payslip-own-pay-rls-sql.ts). Without it, once the cutover is active (the
+// core copies fenced read-only), a manager who is also a staff member could write their own payslip in the workspace copy.
+// ALTER POLICY re-sets the same expression on a re-run (idempotent). Nothing is dropped (no mayDrop), no grant changes, no
+// table / index / key / CHECK change and the policy count is unchanged, so core.verify_workspace_schema_v1 is unchanged.
+// WorkspacePayrollRunTransitionGuard1786723510000 folds the same statements into core.provision_workspace so new workspaces
+// are built at level 27.
 
 export const PAYROLL_RUN_TRANSITION_GUARD_TIMESTAMP = 1786723510000;
 
 /** The level-27 statements for one workspace schema (a validated `workspace_<32 hex>` name; 'core' is refused here). */
 export function workspacePayrollRunTransitionGuardSql(schema: string): string {
   if (!/^workspace_[0-9a-f]{32}$/.test(schema)) throw new Error('Invalid workspace schema');
-  return payrollRunTransitionGuardSql(schema);
+  // The two ALTER POLICY statements without their trailing semicolons: every level's statements are joined with ';\n'.
+  const ownPay = payslipOwnPayAlterSql(schema, true)
+    .split(';\n')
+    .map((statement) => statement.replace(/;\s*$/, ''));
+  return [payrollRunTransitionGuardSql(schema), ...ownPay].join(';\n');
 }
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-27 workspace per PostgreSQL major. Measured, never derived
- * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). Measured by the fingerprints ci job (owner-login
- * (16|17|18, fingerprints), run 47925237427 on 6821d9d7f, "v20 -> structure level 27").
+ * (ws-payroll-run-transition-guard.integration.spec.ts `[l27-fp]`). Level 27 with the payslip own-pay predicates (decision 51)
+ * and the maker-checker function body, measured by the fingerprints ci job (owner-login (16|17|18, fingerprints), run
+ * 47980883919 on 5925499e3, "v20 -> structure level 27").
  */
 export const PAYROLL_RUN_TRANSITION_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '423f9cee7e0c1230b52f9e810513db51999ad4d7608b747ed731bfaa89f8a921',
-  17: '5c9cbe431fc9fd02e1736841332916c1edd9d2bfcb4b6bd9e40bb3cdf6a87b9f',
-  18: '3ff8b44d4624d141d3f9193ea171936294f12177b6f8d89b0b90a767bbbbaca9',
+  16: '4579a58cb0d4947f8706ccf4a2411e232cd14808b08d6f6bdcc8eee1f621dfd6',
+  17: '584cb7f5d20b650e1e85b438effe0d0cdbf3d3366696f2d17ee774bfcda186a3',
+  18: 'c6a661f93693ff9a4ff32eea8806ffd7720ae2eb4d5ff01105d9fada54255670',
 });
 
 export const PAYROLL_RUN_TRANSITION_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspacePayrollRunTransitionGuard1786723510000';

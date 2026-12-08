@@ -115,7 +115,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const ids = [...(await schedulers(redis, prefix)).keys()].sort();
     expect(ids).toEqual(SEPARATE_MODE_SCAN_IDS.filter((id) => !GATED.includes(id)).sort());
     const jobs = await pending(redis, prefix);
-    expect(jobs).toHaveLength(20); // D-Q2: + ai-stale-turn-sweep (held ON)
+    expect(jobs).toHaveLength(21); // D-Q2: + ai-stale-turn-sweep (held ON); Lane D: + staff-document-expiry
     expect(jobs.some((j) => GATED.includes(String(j.scheduler)))).toBe(false);
     await manager.close();
   });
@@ -125,7 +125,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const intervalOf = intervalOfEnv();
     const on = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: SCAN_JOBS, intervalOf, isEnabled: ALL_ON, logger: quietLogger });
     await on.reconcile();
-    expect((await schedulers(redis, prefix)).size).toBe(22);
+    expect((await schedulers(redis, prefix)).size).toBe(23); // Lane D: + staff-document-expiry
     const before = await pending(redis, prefix);
     // A brand-new scheduler's first job is due immediately (wait), which removeJobScheduler alone would leave behind.
     expect(before.filter((j) => GATED.includes(String(j.scheduler))).map((j) => j.state)).toEqual(['wait', 'wait']);
@@ -147,7 +147,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     expect([...(await schedulers(redis, prefix)).keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const again = await pending(redis, prefix);
     expect([...perScheduler(again).values()].every((n) => n === 1)).toBe(true);
-    expect(again).toHaveLength(22);
+    expect(again).toHaveLength(23);
     await on.close();
     await off.close();
   });
@@ -258,7 +258,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const all = await schedulers(redis, prefix);
     expect([...all.keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const jobsNow = await pending(redis, prefix);
-    expect(jobsNow).toHaveLength(22);
+    expect(jobsNow).toHaveLength(23);
     expect([...perScheduler(jobsNow).values()].every((n) => n === 1)).toBe(true);
     // The 24 h sweep's next run never moved forward to "now" while the replicas flipped its interval.
     expect(jobsNow.find((j) => j.scheduler === schedulerIdOf(storage))!.id).toBe(storageFirst.id);

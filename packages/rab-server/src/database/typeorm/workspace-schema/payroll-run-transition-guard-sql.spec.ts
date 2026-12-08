@@ -9,6 +9,7 @@ import {
   PAYROLL_RUN_GUARD_FUNCTION_SQL,
   payrollRunTransitionGuardDownSql,
   payrollRunTransitionGuardSql,
+  workspacePayrollRunTransitionGuardSql,
 } from '../../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { SEMANTIC_GOLDEN_PG16 } from '../../posture-drift/semantic-golden.pg16';
@@ -39,6 +40,13 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     expect(PAYROLL_RUN_GUARD_BODY).toContain(`ELSIF OLD.status = 'finalised'`);
     expect(PAYROLL_RUN_GUARD_BODY).toMatch(/NEW\.finalised_at IS DISTINCT FROM OLD\.finalised_at OR NEW\.finalised_by IS DISTINCT FROM OLD\.finalised_by/);
     expect(PAYROLL_RUN_GUARD_BODY.match(/USING ERRCODE = '23514'/g)).toHaveLength(2);
+    // Maker-checker (owner decision 5, lead decision 104 a): inside the status-change branch, a NULL preparer / finaliser or
+    // the preparer finalising is refused with 42501.
+    expect(PAYROLL_RUN_GUARD_BODY).toContain(
+      `    IF OLD.prepared_by IS NULL OR NEW.finalised_by IS NULL OR NEW.finalised_by = OLD.prepared_by THEN\n      RAISE EXCEPTION 'permission denied: whoever prepared a payroll_run cannot finalise it' USING ERRCODE = '42501';`,
+    );
+    expect(PAYROLL_RUN_GUARD_BODY.indexOf('NEW.finalised_by = OLD.prepared_by')).toBeLessThan(PAYROLL_RUN_GUARD_BODY.indexOf(`ELSIF OLD.status = 'finalised'`));
+    expect(PAYROLL_RUN_GUARD_BODY.match(/USING ERRCODE = '42501'/g)).toHaveLength(1);
     // Fail closed: no role, actor or setting exempts anyone.
     expect(PAYROLL_RUN_GUARD_BODY).not.toMatch(/current_user|session_user|current_setting|pg_has_role|crewflow|rab_secure_owner/);
     expect(PAYROLL_RUN_GUARD_FUNCTION_SQL).toBe(
@@ -94,7 +102,9 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     expect(named.map(({ version, c }) => [version, c.name, c.timestamp, c.structure?.level])).toEqual([
       ['0-7', 'PayrollRunTransitionGuard', 1786723510000, 27],
     ]);
-    expect(named[0].c.sql?.(W)).toBe(payrollRunTransitionGuardSql(W));
+    // The level-27 statement is the trigger, then (decision 51, release gate) the payslip own-pay WITH CHECK on the copy.
+    expect(named[0].c.sql?.(W)).toBe(workspacePayrollRunTransitionGuardSql(W));
+    expect(workspacePayrollRunTransitionGuardSql(W).startsWith(`${payrollRunTransitionGuardSql(W)};\n`)).toBe(true);
     const body = md5(`${PAYROLL_RUN_GUARD_BODY}|`);
     // def= (posture #253): md5(tgtype | columns | WHEN | deferrable | initdeferred | args | transition tables); a BEFORE UPDATE
     // row trigger with no columns, WHEN or args: the same shape as payroll_record_guard, so the same hash.

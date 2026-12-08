@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -184,10 +185,7 @@ class _SetPasswordSheetContentState extends State<SetPasswordSheetContent> {
                     ? const SizedBox(
                         width: 20,
                         height: 20,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
+                        child: CrewSpinner(strokeWidth: 2, color: Colors.white),
                       )
                     : Text(
                         'Continue to Biometric Setup',

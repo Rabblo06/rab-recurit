@@ -229,6 +229,11 @@ const APPROVED_COMMAND_MODULES = [
   'engine/metadata/standard-objects/standard-object-definition.ts',
   'database/typeorm/workspace-schema/standard-objects/standard-object-definitions.ts',
   'database/typeorm/workspace-schema/workspace-tables.ts',
+  // Review A-2: the canonical workspace schema name and the cutover lock statement (import-free).
+  'engine/core-modules/tenant/workspace-schema-name.ts',
+  // Review decision 51 (release gate): the payslip own-pay WITH CHECK builders (import-free), shared by the core migration
+  // PayslipOwnPayRls1786723000000 and the level-27 workspace command, so both copies get the same predicate text.
+  'database/typeorm/workspace-schema/payslip-own-pay-rls-sql.ts',
 ];
 const approved = (fromFile: string, spec: string) =>
   APPROVED_COMMAND_MODULES.includes(relative(SRC_ROOT, resolve(dirname(fromFile), `${spec}.ts`)).replace(/\\/g, '/'));
