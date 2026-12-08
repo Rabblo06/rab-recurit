@@ -3,22 +3,21 @@ import { ModuleRef } from '@nestjs/core';
 import { ThrottlerRedisClientProvider } from '@rab/server/engine/core-modules/throttler/throttler-redis-client.provider';
 import { WORKER_STATS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
 
-import { CycleContext } from '../../core/runtime/worker-runtime';
 import { Process, Processor } from '../../core/scheduler/decorators';
 import { SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { SCAN_JOBS } from '../../core/scheduler/scan-jobs';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import { resolveInviteAutoDeleteEnabled, runAccountInviteCleanupCycle } from './account-invite-cleanup.job';
 import { runLoginHandoffCleanupCycle } from './login-handoff-cleanup.job';
-import { runOutboxRetentionCycle } from './outbox-retention.job';
 import { checkRecentStorageCleanup, runStorageCleanupCycle } from './storage-cleanup.job';
-import { reportTokenCleanupResult, runTokenCleanupCycle } from './token-cleanup.job';
 import { defaultProvisioningHealthSinks, runWorkspaceProvisioningHealthCycle } from './workspace-provisioning-health.job';
 
 /**
- * Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). The two enable
- * switches (LOGIN_HANDOFF_CLEANUP_ENABLED, OUTBOX_RETENTION_ENABLED) stay inside the cycle exactly as before: a disabled
- * cycle does no work and returns `false`, so it is never stamped as a successful run in either scheduler mode.
+ * Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). The enable switch
+ * LOGIN_HANDOFF_CLEANUP_ENABLED stays inside the cycle exactly as before: a disabled cycle does no work and returns
+ * `false`, so it is never stamped as a successful run in either scheduler mode. Idle-quiet E: token cleanup and outbox
+ * retention are no longer scans of their own — they are steps of the daily retention job (`daily-retention`, handled by
+ * rab-ai/ai.processors.ts AiMaintenanceProcessor because its AI step needs AiRetentionService).
  */
 @Processor(SCAN_QUEUES.maintenance)
 export class MaintenanceScanProcessor {
@@ -40,14 +39,6 @@ export class MaintenanceScanProcessor {
     if (result.expired || result.deleted || result.retained) {
       logger.log(`account-invite cleanup: expired=${result.expired} deleted=${result.deleted} retained=${result.retained}`);
     }
-  }
-
-  @Process('token-cleanup')
-  async tokenCleanup(): Promise<void> {
-    const { runtimeDataSource, logger } = this.deps.get();
-    // XP-09 Q2/Q3: every step runs (a failing step never stops the others), batches loop until short within the run cap;
-    // a failed step is logged with a fixed message and then fails the cycle (tokenCleanupFailures + `cycle failed`).
-    reportTokenCleanupResult(await runTokenCleanupCycle(runtimeDataSource), logger);
   }
 
   // Wave 4/5 (DB5 contract §2, MFA-lane request): single-use cross-host login handoffs, purged 1 h past expiry/consumption
@@ -90,37 +81,6 @@ export class MaintenanceScanProcessor {
     if (!field || !this.moduleRef) return null;
     const redis = this.moduleRef.get(ThrottlerRedisClientProvider, { strict: false }).client;
     return redis.hget(WORKER_STATS_KEY, field);
-  }
-
-  // Wave 5 lane OPS (G6): terminal outbox/event retention. OUTBOX_RETENTION_ENABLED=false (default) → the cycle is a no-op
-  // (no query, no delete); enabled starts in OUTBOX_RETENTION_MODE=report (counts only). Deletes go only through DB5's
-  // core.purge_terminal_* functions under each tenant scope; one replica at a time (session advisory lock on the direct
-  // connection). See queues/rab-maintenance/outbox-retention.job.ts.
-  @Process('outbox-retention')
-  async outboxRetention(ctx: CycleContext): Promise<boolean> {
-    const { runtimeDataSource, directDataSource, tenantContext, environmentService: env, logger } = this.deps.get();
-    const config = {
-      enabled: env.get('OUTBOX_RETENTION_ENABLED'),
-      mode: env.get('OUTBOX_RETENTION_MODE'),
-      days: {
-        email_outbox: env.get('OUTBOX_RETENTION_EMAIL_DAYS'),
-        push_delivery: env.get('OUTBOX_RETENTION_PUSH_DAYS'),
-        realtime_event: env.get('OUTBOX_RETENTION_REALTIME_DAYS'),
-        worker_event: env.get('OUTBOX_RETENTION_WORKER_EVENT_DAYS'),
-      },
-      batchSize: env.get('OUTBOX_RETENTION_BATCH_SIZE'),
-      maxBatchesPerScope: env.get('OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE'),
-    };
-    const result = await runOutboxRetentionCycle(runtimeDataSource, directDataSource, tenantContext, config);
-    if (!result.ran) return false;
-    const r = result.rows;
-    logger.log(
-      `outbox retention (${result.mode}${result.mode === 'report' ? ', counts only' : ''}): email=${r.email_outbox} push=${r.push_delivery} ` +
-        `realtime=${r.realtime_event} workerEvent=${r.worker_event} scopes=${result.scopes} truncated=${result.truncated}`,
-    );
-    ctx.setStat('lastOutboxRetentionMode', String(result.mode));
-    ctx.setStat('lastOutboxRetentionRows', r.email_outbox + r.push_delivery + r.realtime_event + r.worker_event);
-    return true;
   }
 
   // Phase B P8 (E6, owner decision C): read-only daily stuck-workspace alert. Counts only; Sentry warning (when SENTRY_DSN is

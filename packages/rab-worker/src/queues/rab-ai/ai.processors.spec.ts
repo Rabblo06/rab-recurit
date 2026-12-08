@@ -2,8 +2,14 @@ import { Job } from 'bullmq';
 
 import type { AiTurnJobData } from '@rab/server/engine/worker-shared/ai-queue.constants';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
-import { AI_RETENTION_LOCK, AiMaintenanceProcessor, AiTurnConsumer, aiJobKind } from './ai.processors';
+import { AI_RETENTION_LOCK } from '../rab-maintenance/daily-retention.job';
+import { AiMaintenanceProcessor, AiTurnConsumer, aiJobKind } from './ai.processors';
 
+// Idle-quiet E: AI retention is a step of the daily retention job; the token step is stubbed here (covered elsewhere).
+jest.mock('../rab-maintenance/token-cleanup.job', () => ({
+  TOKEN_CLEANUP_BATCH: 1000,
+  runTokenCleanupCycle: jest.fn(async () => ({ refreshTokensDeleted: 0, passwordResetTokensDeleted: 0, oauthTransactionsDeleted: 0, batches: 0, capHit: false, steps: [] })),
+}));
 jest.mock('../../core/locking/advisory-lock', () => ({
   withAdvisoryLock: jest.fn(async (_ds: unknown, name: string, work: () => Promise<unknown>) => (name === 'locked-elsewhere' ? { acquired: false } : { acquired: true, value: await work() })),
 }));
@@ -90,23 +96,27 @@ describe('rab-ai processors (unit)', () => {
 
   const depsWith = (mode: string) => {
     const deps = new WorkerDependencies();
-    deps.provide({ runtimeDataSource: {}, directDataSource: {}, environmentService: { get: () => mode }, logger: { log: jest.fn() } } as never);
+    const env: Record<string, unknown> = { AI_RETENTION_MODE: mode, OUTBOX_RETENTION_ENABLED: false, RETENTION_BATCH_PAUSE_MS: 0 };
+    deps.provide({ runtimeDataSource: {}, directDataSource: {}, tenantContext: {}, environmentService: { get: (k: string) => env[k] }, logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } } as never);
     return deps;
   };
+  const ctx = () => ({ setStat: jest.fn() }) as never;
 
-  it('retention OFF (default): no lock, no database call, returns false (never stamped as a run)', async () => {
+  it('daily retention, AI step OFF (default): no AI lock, no AI database call', async () => {
     const runCycle = jest.fn();
     const p = new AiMaintenanceProcessor(depsWith('off'), { runCycle } as never);
-    await expect(p.aiRetention()).resolves.toBe(false);
+    await p.dailyRetention(ctx());
     expect(runCycle).not.toHaveBeenCalled();
+    const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
+    expect(withAdvisoryLock.mock.calls.filter((c) => c[1] === AI_RETENTION_LOCK)).toHaveLength(0);
   });
 
-  it('retention report/purge runs under the cross-replica advisory lock with the configured mode', async () => {
-    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'report', organisations: 2, conversations: 3, truncated: 0 });
+  it('daily retention, AI step report/purge: runs under the cross-replica advisory lock with the configured mode and the batch pause', async () => {
+    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'report', organisations: 2, conversations: 3, truncated: 0, usageRows: 0 });
     const p = new AiMaintenanceProcessor(depsWith('report'), { runCycle } as never);
-    await expect(p.aiRetention()).resolves.toBe(true);
-    expect(runCycle).toHaveBeenCalledWith({}, 'report');
+    await p.dailyRetention(ctx());
+    expect(runCycle).toHaveBeenCalledWith({}, 'report', { pauseMs: 0, sleep: undefined });
     const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
-    expect(withAdvisoryLock.mock.calls[0][1]).toBe(AI_RETENTION_LOCK);
+    expect(withAdvisoryLock.mock.calls.some((c) => c[1] === AI_RETENTION_LOCK)).toBe(true);
   });
 });

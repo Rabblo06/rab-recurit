@@ -83,7 +83,7 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     expect(first.upserted).toHaveLength(EXPECTED_COUNT);
     const before = await pendingSchedulerJobs(redis, prefix);
     expect(before).toHaveLength(EXPECTED_COUNT);
-    // By name: exactly the expected scheduler ids (incl. ai-retention), one pending job each.
+    // By name: exactly the expected scheduler ids (incl. daily-retention), one pending job each.
     expect(before.map((j) => j.scheduler).sort()).toEqual([...EXPECTED_SCAN_SCHEDULER_IDS].sort());
     expect(new Set(before.map((j) => j.scheduler))).toEqual(new Set(SCAN_JOBS.map(schedulerIdOf)));
     for (let i = 0; i < 3; i += 1) await manager.reconcile();
@@ -92,12 +92,13 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     // Same job ids = same next-run timestamps (`repeat:<id>:<nextMillis>`): restarts/reconciles never re-trigger a scan.
     expect(after.map((j) => j.id).sort()).toEqual(before.map((j) => j.id).sort());
     const token = new Queue('crewflow-scan-maintenance', { connection: redis, prefix });
-    const s = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:token-cleanup');
-    expect(s).toMatchObject({ every: 24 * 60 * 60 * 1000, name: 'token-cleanup' });
-    // AI Phase 1: the ai-retention scan gets its own scheduler on the maintenance queue, at AI_RETENTION_INTERVAL_MINUTES.
-    const ai = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:ai-retention');
-    expect(ai).toMatchObject({ every: 60 * 60 * 1000, name: 'ai-retention' });
-    expect(after.filter((j) => j.scheduler === 'crewflow:crewflow-scan-maintenance:ai-retention')).toHaveLength(1);
+    // Idle-quiet E: ONE daily retention scheduler (token cleanup + outbox + AI retention) at WORKER_DAILY_RETENTION_INTERVAL_SECONDS.
+    const s = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:daily-retention');
+    expect(s).toMatchObject({ every: 24 * 60 * 60 * 1000, name: 'daily-retention' });
+    expect(after.filter((j) => j.scheduler === 'crewflow:crewflow-scan-maintenance:daily-retention')).toHaveLength(1);
+    for (const folded of ['token-cleanup', 'outbox-retention', 'ai-retention']) {
+      expect(await token.getJobScheduler(`crewflow:crewflow-scan-maintenance:${folded}`)).toBeUndefined();
+    }
     await token.close();
     await manager.close();
   });

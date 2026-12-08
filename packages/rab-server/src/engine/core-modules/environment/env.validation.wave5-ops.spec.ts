@@ -50,6 +50,12 @@ describe('wave 5 lane OPS environment variables', () => {
     ['METADATA_L1_CACHE_MAX_BYTES', '1000'],
     ['LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES', '0'],
     ['LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES', '1441'],
+    // Idle-quiet E: the daily retention job's pause between delete batches (0..10000 ms).
+    ['RETENTION_BATCH_PAUSE_MS', '-1'],
+    ['RETENTION_BATCH_PAUSE_MS', '10001'],
+    ['RETENTION_BATCH_PAUSE_MS', '1.5'],
+    ['WORKER_DAILY_RETENTION_INTERVAL_SECONDS', '3599'],
+    ['WORKER_DAILY_RETENTION_INTERVAL_SECONDS', '86401'],
   ])('refuses to boot with %s=%s (below the floor / outside the range)', (key, value) => {
     expect(() => validate({ ...base, [key]: value })).toThrow(new RegExp(key));
   });
@@ -59,5 +65,13 @@ describe('wave 5 lane OPS environment variables', () => {
     expect(env.OUTBOX_RETENTION_EMAIL_DAYS).toBe(30);
     expect(env.OUTBOX_RETENTION_REALTIME_DAYS).toBe(7);
     expect(env.OUTBOX_RETENTION_MODE).toBe('purge');
+  });
+
+  it('idle-quiet E: the daily retention job runs every 24 h by default with a 200 ms pause between delete batches; 0 disables the pause', () => {
+    const env = validate({ ...base });
+    expect(env.WORKER_DAILY_RETENTION_INTERVAL_SECONDS).toBe(86_400);
+    expect(env.RETENTION_BATCH_PAUSE_MS).toBe(200);
+    expect(validate({ ...base, RETENTION_BATCH_PAUSE_MS: '0' }).RETENTION_BATCH_PAUSE_MS).toBe(0);
+    expect(validate({ ...base, WORKER_DAILY_RETENTION_INTERVAL_SECONDS: '3600' }).WORKER_DAILY_RETENTION_INTERVAL_SECONDS).toBe(3_600);
   });
 });

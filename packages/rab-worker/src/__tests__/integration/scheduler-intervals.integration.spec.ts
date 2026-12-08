@@ -269,7 +269,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
 
   it('firstRunAfterInterval (generic hook, default off): a new scheduler is first due one interval later; default is due now', async () => {
     const prefix = track(freshPrefix());
-    const delayed: ScanJobDefinition = { ...def('token-cleanup'), firstRunAfterInterval: true };
+    const delayed: ScanJobDefinition = { ...def('daily-retention'), firstRunAfterInterval: true };
     const immediate = def('account-invite-cleanup');
     const t0 = Date.now();
     const manager = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: [delayed, immediate], intervalOf: intervalOfEnv(), logger: quietLogger });

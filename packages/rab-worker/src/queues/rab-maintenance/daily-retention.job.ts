@@ -1,0 +1,312 @@
+import { DataSource } from 'typeorm';
+
+import { runScopedForOrg } from '../../core/database/scoped-job';
+import { withAdvisoryLock } from '../../core/locking/advisory-lock';
+import { OutboxRetentionConfig, OutboxRetentionTable, runOutboxRetentionCycle } from './outbox-retention.job';
+import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from './token-cleanup.job';
+
+/**
+ * Idle-quiet E (Twenty-style data clean-up): ONE daily retention job instead of three timers. It replaces the scans
+ * `token-cleanup` (daily), `outbox-retention` (hourly when enabled) and `ai-retention` (hourly when enabled): the database
+ * is touched for retention once a day (WORKER_DAILY_RETENTION_INTERVAL_SECONDS, default 86 400 s, bounds 3 600–86 400).
+ *
+ * WHAT IT DELETES — only through the existing, reviewed SECURITY DEFINER functions listed in DAILY_RETENTION_TARGETS. This
+ * file holds no DELETE / TRUNCATE statement of its own, adds no function, widens no grant and uses no TRUNCATE anywhere (no
+ * whole table is ever disposable: each table also holds live rows). Each step keeps its own owner gate and window exactly as
+ * before this change:
+ *   1. auth-tokens          refresh + password-reset tokens dead > 181 days (window FIXED inside
+ *                           core.worker_cleanup_auth_tokens; must outlive the longest 180-day session family, see
+ *                           auth/token/retention-policy.ts). ON, as before. System scope (no tenant context; ENABLE-not-FORCE
+ *                           pre-auth tables owned by the NOLOGIN rab_secure_owner).
+ *   2. oauth-transaction-state  Google/Microsoft sign-in state 1 h past expiry/consumption (window fixed in SQL). ON.
+ *   3. outbox               TERMINAL email / push / realtime / worker_event rows older than OUTBOX_RETENTION_*_DAYS (database
+ *                           floors 30/30/7/30 d). Gated by OUTBOX_RETENTION_ENABLED (default false) and OUTBOX_RETENTION_MODE
+ *                           (report = counts only). One tenant scope at a time (TenantContextService; FORCE RLS applies).
+ *   4. ai-conversations     AI conversations idle > AI_RETENTION_DAYS (floor 30 d) + the usage ledger > 400 d. Gated by
+ *                           AI_RETENTION_MODE (default off). One organisation at a time, bound as the tenant context.
+ *
+ * WHAT IT NEVER DELETES: audit_log (insert-only), attendance, payroll and anything they depend on (6-year legal
+ * retention). NEVER_DELETE_TABLE_PATTERNS is checked against DAILY_RETENTION_TARGETS when this module loads (fail closed:
+ * the Worker refuses to start) and again by daily-retention.never-delete.spec.ts; the integration suite proves on a real
+ * database that no target function deletes anything outside DAILY_RETENTION_TARGETS and that no FK cascade from a target
+ * table reaches a protected table.
+ *
+ * BATCHES: every delete is a bounded batch (tokens 1 000, outbox OUTBOX_RETENTION_BATCH_SIZE default 1 000, AI 500), each its
+ * own transaction, with RETENTION_BATCH_PAUSE_MS (default 200 ms) between two batches of the same step. Each step is capped
+ * (tokens 20 batches / 60 s; outbox OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE per scope; AI 20 per organisation); a backlog
+ * drains over the following days.
+ *
+ * ISOLATION: a failing step is recorded (SQLSTATE or error name only — never a message, row value, token or email) and
+ * the next step still runs; after the last step the processor throws a fixed message so the existing failure counter /
+ * Sentry path reports it. Locks: the token functions serialise themselves; outbox and AI each take their existing
+ * session advisory lock on the direct connection, one after the other (never nested: the direct pool may hold one
+ * connection), so a second replica skips them.
+ */
+
+/** The retention steps, in run order. */
+export const DAILY_RETENTION_STEPS = Object.freeze(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations'] as const);
+export type DailyRetentionStepName = (typeof DAILY_RETENTION_STEPS)[number];
+
+export interface DailyRetentionTarget {
+  step: DailyRetentionStepName;
+  /** The reviewed SECURITY DEFINER function the step calls (regprocedure signature). */
+  fn: string;
+  /** Every table the function deletes from, schema-qualified (FK cascades included). */
+  tables: readonly string[];
+  window: string;
+}
+
+/**
+ * STATIC ALLOW-LIST of every table the daily retention job can delete from, and the only path to each. Adding a target is
+ * a reviewed change of this list (the never-delete checks run against it).
+ */
+export const DAILY_RETENTION_TARGETS: readonly DailyRetentionTarget[] = Object.freeze([
+  { step: 'auth-tokens', fn: 'core.worker_cleanup_auth_tokens(integer)', tables: ['core.refresh_token', 'core.password_reset_token'], window: '181 d after expiry / revocation / use (fixed in SQL)' },
+  { step: 'oauth-transaction-state', fn: 'core.worker_cleanup_oauth_transaction_state(integer)', tables: ['core.oauth_transaction_state'], window: '1 h after expiry / consumption (fixed in SQL)' },
+  { step: 'outbox', fn: 'core.purge_terminal_email_outbox(interval,integer)', tables: ['core.email_outbox'], window: 'OUTBOX_RETENTION_EMAIL_DAYS (floor 30 d)' },
+  { step: 'outbox', fn: 'core.purge_terminal_push_delivery(interval,integer)', tables: ['core.push_delivery'], window: 'OUTBOX_RETENTION_PUSH_DAYS (floor 30 d)' },
+  { step: 'outbox', fn: 'core.purge_terminal_realtime_event(interval,integer)', tables: ['core.realtime_event'], window: 'OUTBOX_RETENTION_REALTIME_DAYS (floor 7 d)' },
+  { step: 'outbox', fn: 'core.purge_terminal_worker_event(interval,integer)', tables: ['core.worker_event'], window: 'OUTBOX_RETENTION_WORKER_EVENT_DAYS (floor 30 d)' },
+  {
+    step: 'ai-conversations',
+    fn: 'core.ai_purge_expired_conversations(interval,integer,boolean)',
+    // ai_message, ai_action_proposal and ai_input_request go with their conversation (ON DELETE CASCADE).
+    tables: ['core.ai_conversation', 'core.ai_message', 'core.ai_action_proposal', 'core.ai_input_request'],
+    window: 'AI_RETENTION_DAYS since the last message (floor 30 d)',
+  },
+  { step: 'ai-conversations', fn: 'core.ai_usage_purge_expired(interval)', tables: ['core.ai_usage'], window: 'AI_USAGE_RETENTION_DAYS (400 d)' },
+]);
+
+/**
+ * Tables the job must NEVER delete from, by name pattern (any schema, core and every workspace schema): the audit trail and
+ * the 6-year legal records — attendance, payroll, timesheets, shift statements, pay rates — and what they depend on
+ * (shifts, assignments, staff, users, organisations, stored files: attendance evidence and payslips are stored files).
+ */
+export const NEVER_DELETE_TABLE_PATTERNS: readonly RegExp[] = Object.freeze([
+  /(^|\.)audit_log$/,
+  /attendance/,
+  /payroll/,
+  /timesheet/,
+  /shift_statement/,
+  /(^|\.)pay_/,
+  /_rate$/,
+  /(^|\.)shift$/,
+  /(^|\.)shift_assignment$/,
+  /(^|\.)shift_report$/,
+  /(^|\.)staff_profile$/,
+  /(^|\.)"?user"?$/,
+  /(^|\.)organisation$/,
+  /(^|\.)stored_file$/,
+]);
+
+export const isNeverDeleteTable = (qualified: string): boolean => NEVER_DELETE_TABLE_PATTERNS.some((re) => re.test(qualified));
+
+/** Throws when a target table is protected. Runs at module load (fail closed) and in the specs. */
+export function assertNoProtectedTargets(targets: readonly DailyRetentionTarget[] = DAILY_RETENTION_TARGETS): void {
+  const bad = targets.flatMap((t) => t.tables.filter(isNeverDeleteTable).map((table) => `${t.step}: ${table}`));
+  if (bad.length) throw new Error(`daily retention: protected table(s) in the target list: ${bad.join(', ')}`);
+}
+assertNoProtectedTargets();
+
+/** Session advisory lock names (unchanged from the scans they replace). */
+export const AI_RETENTION_LOCK = 'crewflow:ai-retention:v1';
+
+type TenantContextService = Parameters<typeof runScopedForOrg>[0];
+
+/** The slice of rab-server's AiRetentionService this job uses (typed structurally: no new rab-server import edge). */
+export interface AiRetentionRunner {
+  runCycle(
+    runtimeDataSource: DataSource,
+    mode: 'off' | 'report' | 'purge',
+    options?: { pauseMs?: number; sleep?: (ms: number) => Promise<void> },
+  ): Promise<{ ran: boolean; mode: 'off' | 'report' | 'purge'; organisations: number; conversations: number; truncated: number; usageRows: number }>;
+}
+
+export interface DailyRetentionConfig {
+  /** RETENTION_BATCH_PAUSE_MS. */
+  batchPauseMs: number;
+  /** The outbox step's existing configuration (OUTBOX_RETENTION_*). */
+  outbox: OutboxRetentionConfig;
+  /** AI_RETENTION_MODE. */
+  aiMode: 'off' | 'report' | 'purge';
+}
+
+/** Reads the configuration from the validated environment (EnvironmentService.get). */
+export function resolveDailyRetentionConfig(env: { get(key: string): unknown }): DailyRetentionConfig {
+  const n = (key: string) => Number(env.get(key));
+  const aiMode = env.get('AI_RETENTION_MODE');
+  const outboxMode = env.get('OUTBOX_RETENTION_MODE');
+  return {
+    batchPauseMs: n('RETENTION_BATCH_PAUSE_MS'),
+    outbox: {
+      // Strictly `true`: anything else (false, missing, malformed) leaves the step off — fail closed.
+      enabled: env.get('OUTBOX_RETENTION_ENABLED') === true,
+      mode: outboxMode === 'purge' ? 'purge' : 'report',
+      days: {
+        email_outbox: n('OUTBOX_RETENTION_EMAIL_DAYS'),
+        push_delivery: n('OUTBOX_RETENTION_PUSH_DAYS'),
+        realtime_event: n('OUTBOX_RETENTION_REALTIME_DAYS'),
+        worker_event: n('OUTBOX_RETENTION_WORKER_EVENT_DAYS'),
+      },
+      batchSize: n('OUTBOX_RETENTION_BATCH_SIZE'),
+      maxBatchesPerScope: n('OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE'),
+    },
+    aiMode: aiMode === 'report' || aiMode === 'purge' ? aiMode : 'off',
+  };
+}
+
+export interface DailyRetentionStepReport {
+  step: DailyRetentionStepName;
+  status: 'ran' | 'skipped' | 'failed';
+  /** purge: rows deleted; report: rows a purge would delete. */
+  mode?: 'purge' | 'report';
+  /** Why a step did nothing (its gate is off, another replica holds its lock, ...). */
+  skipped?: 'disabled' | 'locked' | 'unavailable';
+  /** Count per data type (table). */
+  rows: Record<string, number>;
+  batches?: number;
+  /** The step stopped at its cap with rows possibly left (they go on the next day's run). */
+  capped?: boolean;
+  /** SQLSTATE or error class name only. */
+  error?: string;
+}
+
+export interface DailyRetentionResult {
+  steps: DailyRetentionStepReport[];
+}
+
+export interface DailyRetentionDeps {
+  /** Pooled runtime login (every function call). */
+  runtimeDataSource: DataSource;
+  /** Direct connection, same login (session advisory locks). */
+  lockDataSource: DataSource;
+  tenantContext: TenantContextService;
+  /** Absent (unit fixtures) ⇒ the AI step reports `unavailable` when its mode is on. */
+  aiRetention?: AiRetentionRunner;
+  /** Test seam for the batch pause. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Test seams: the step implementations (default: the real cycles). */
+  runTokenCleanup?: typeof runTokenCleanupCycle;
+  runOutboxRetention?: typeof runOutboxRetentionCycle;
+}
+
+/** SQLSTATE (five characters) when the driver gave one, else the error's class name; never the message. */
+export function errorLabelOf(error: unknown): string {
+  const e = error as { code?: unknown; driverError?: { code?: unknown }; name?: unknown } | null | undefined;
+  for (const code of [e?.code, e?.driverError?.code]) if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return `SQLSTATE ${code}`;
+  return typeof e?.name === 'string' && /^[A-Za-z]{1,64}$/.test(e.name) ? e.name : 'Error';
+}
+
+function tokenStepReports(result: TokenCleanupResult): DailyRetentionStepReport[] {
+  const rows: Record<'auth-tokens' | 'oauth-transaction-state', Record<string, number>> = {
+    'auth-tokens': { refresh_token: result.refreshTokensDeleted, password_reset_token: result.passwordResetTokensDeleted },
+    'oauth-transaction-state': { oauth_transaction_state: result.oauthTransactionsDeleted },
+  };
+  return result.steps.map((s) => {
+    const step = s.step === 'auth-tokens' ? 'auth-tokens' : 'oauth-transaction-state';
+    return {
+      step,
+      status: s.failed ? 'failed' : 'ran',
+      mode: 'purge',
+      rows: rows[step],
+      batches: s.batches,
+      capped: s.stoppedBy !== null,
+      ...(s.failed ? { error: s.sqlState ? `SQLSTATE ${s.sqlState}` : 'Error' } : {}),
+    } satisfies DailyRetentionStepReport;
+  });
+}
+
+/** One daily run: every step, in order, each isolated from the others. */
+export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: DailyRetentionConfig): Promise<DailyRetentionResult> {
+  const pauseMs = Math.max(0, Math.trunc(config.batchPauseMs || 0));
+  const steps: DailyRetentionStepReport[] = [];
+
+  // 1 + 2. Tokens and OAuth sign-in state (one cycle, two internal steps that are already isolated from each other).
+  try {
+    const tokens = await (deps.runTokenCleanup ?? runTokenCleanupCycle)(deps.runtimeDataSource, { batchSize: TOKEN_CLEANUP_BATCH, pauseMs, sleep: deps.sleep });
+    steps.push(...tokenStepReports(tokens));
+  } catch (error) {
+    const label = errorLabelOf(error);
+    steps.push({ step: 'auth-tokens', status: 'failed', rows: {}, error: label }, { step: 'oauth-transaction-state', status: 'failed', rows: {}, error: label });
+  }
+
+  // 3. Terminal outbox / event rows (owner-gated).
+  try {
+    const outbox = await (deps.runOutboxRetention ?? runOutboxRetentionCycle)(deps.runtimeDataSource, deps.lockDataSource, deps.tenantContext as never, {
+      ...config.outbox,
+      pauseMs,
+      sleep: deps.sleep,
+    });
+    if (!outbox.ran) {
+      steps.push({ step: 'outbox', status: 'skipped', skipped: outbox.skipped ?? 'disabled', rows: {} });
+    } else {
+      steps.push({ step: 'outbox', status: 'ran', mode: outbox.mode, rows: { ...(outbox.rows as Record<OutboxRetentionTable, number>) }, capped: outbox.truncated > 0 });
+    }
+  } catch (error) {
+    steps.push({ step: 'outbox', status: 'failed', rows: {}, error: errorLabelOf(error) });
+  }
+
+  // 4. AI conversations + usage ledger (owner-gated).
+  try {
+    if (config.aiMode === 'off') {
+      steps.push({ step: 'ai-conversations', status: 'skipped', skipped: 'disabled', rows: {} });
+    } else if (!deps.aiRetention) {
+      steps.push({ step: 'ai-conversations', status: 'skipped', skipped: 'unavailable', rows: {} });
+    } else {
+      const ai = deps.aiRetention;
+      const mode = config.aiMode;
+      const locked = await withAdvisoryLock(deps.lockDataSource, AI_RETENTION_LOCK, () => ai.runCycle(deps.runtimeDataSource, mode, { pauseMs, sleep: deps.sleep }));
+      if (!locked.acquired) {
+        steps.push({ step: 'ai-conversations', status: 'skipped', skipped: 'locked', rows: {} });
+      } else {
+        const r = locked.value;
+        steps.push({ step: 'ai-conversations', status: 'ran', mode, rows: { ai_conversation: r.conversations, ai_usage: r.usageRows }, capped: r.truncated > 0 });
+      }
+    }
+  } catch (error) {
+    steps.push({ step: 'ai-conversations', status: 'failed', rows: {}, error: errorLabelOf(error) });
+  }
+
+  return { steps };
+}
+
+export interface DailyRetentionLogger {
+  log(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+const rowsText = (rows: Record<string, number>) =>
+  Object.entries(rows)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(' ');
+
+/**
+ * Logs one line per step with the count per data type (fixed messages: step names, table names, counts, SQLSTATEs) and,
+ * when any step failed, throws a fixed-message error AFTER every step has run (`daily retention cycle failed`, failure
+ * counter, Sentry). Returns the total rows deleted or counted.
+ */
+export function reportDailyRetentionResult(result: DailyRetentionResult, logger: DailyRetentionLogger): number {
+  let total = 0;
+  for (const s of result.steps) {
+    if (s.status === 'failed') {
+      logger.error(`daily retention: step ${s.step} failed (${s.error ?? 'Error'}); the other steps still ran`);
+      continue;
+    }
+    if (s.status === 'skipped') {
+      logger.log(`daily retention: step ${s.step} skipped (${s.skipped})`);
+      continue;
+    }
+    total += Object.values(s.rows).reduce((a, b) => a + b, 0);
+    const verb = s.mode === 'report' ? 'would delete (report mode, nothing deleted)' : 'deleted';
+    logger.log(`daily retention: step ${s.step} ${verb}: ${rowsText(s.rows)}${s.batches !== undefined ? ` batches=${s.batches}` : ''}`);
+    if (s.capped) logger.warn(`daily retention: step ${s.step} stopped at its cap; the rest is handled on the next run`);
+  }
+  const failed = result.steps.filter((s) => s.status === 'failed');
+  if (failed.length) {
+    const error = new Error(`daily retention: ${failed.length} step(s) failed: ${failed.map((s) => s.step).join(', ')} (details in the worker log)`);
+    error.stack = error.message;
+    throw error;
+  }
+  return total;
+}

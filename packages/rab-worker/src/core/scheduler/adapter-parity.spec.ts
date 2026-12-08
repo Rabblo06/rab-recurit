@@ -22,6 +22,7 @@ jest.mock('../../queues/rab-maintenance/account-invite-cleanup.job', () => ({
   resolveInviteAutoDeleteEnabled: jest.requireActual('../../queues/rab-maintenance/account-invite-cleanup.job').resolveInviteAutoDeleteEnabled,
 }));
 jest.mock('../../queues/rab-maintenance/token-cleanup.job', () => ({
+  TOKEN_CLEANUP_BATCH: 1000,
   runTokenCleanupCycle: jest.fn(),
   reportTokenCleanupResult: jest.requireActual('../../queues/rab-maintenance/token-cleanup.job').reportTokenCleanupResult,
 }));
@@ -56,6 +57,7 @@ import { ShiftScanProcessor } from '../../queues/rab-shifts/shift.processors';
 import { OfferScanProcessor } from '../../queues/rab-offers/offer.processors';
 import { ReportScanProcessor, ShiftStatementConsumer } from '../../queues/rab-reports/report.processors';
 import { MaintenanceScanProcessor } from '../../queues/rab-maintenance/maintenance.processors';
+import { AiMaintenanceProcessor } from '../../queues/rab-ai/ai.processors';
 import { RealtimeScanProcessor } from '../../queues/rab-realtime/realtime.processors';
 import { WorkerDependencies, WorkerJobDependencies } from './worker-dependencies';
 
@@ -69,6 +71,8 @@ const ENV: Record<string, unknown> = {
   LOGIN_HANDOFF_CLEANUP_ENABLED: false, STORAGE_CLEANUP_PURGE_DELETED_IMAGES_AFTER_DAYS: 9, NODE_ENV: 'test',
   OUTBOX_RETENTION_ENABLED: true, OUTBOX_RETENTION_MODE: 'report', OUTBOX_RETENTION_EMAIL_DAYS: 90, OUTBOX_RETENTION_PUSH_DAYS: 30,
   OUTBOX_RETENTION_REALTIME_DAYS: 7, OUTBOX_RETENTION_WORKER_EVENT_DAYS: 30, OUTBOX_RETENTION_BATCH_SIZE: 1000, OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: 20,
+  // Idle-quiet E: the daily retention job's batch pause and the AI step's mode.
+  RETENTION_BATCH_PAUSE_MS: 0, AI_RETENTION_MODE: 'off',
   // Phase A gating: the push/realtime adapters run their cycle only when their feature is on (see the gating test below).
   PUSH_ENABLED: true, REALTIME_ENABLED: true,
 };
@@ -77,7 +81,7 @@ const pushQueue = { publish: jest.fn(), republish: jest.fn() };
 // D-Q1: the producer queue carries its registry name (checked before add), like the real BoundedProducerQueue.
 const shiftStatementQueue = { name: 'rab-shift-statements', add: jest.fn() };
 const deps = {
-  logger: { log: jest.fn() },
+  logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
   runtimeDataSource: tag('runtime'), directDataSource: tag('direct'), tenantContext: tag('tenant'), auditService: tag('audit'),
   notificationService: tag('notifications'), realtimeEventService: tag('realtime-events'), environmentService: { get: (k: string) => ENV[k] },
   emailService: { ambiguousDeliverySafeToRetry: tag('email-ambiguous') }, emailQueue, emailOutboxService: tag('email-outbox'),
@@ -201,31 +205,40 @@ describe('scan adapters call the existing cycles exactly as main.ts did', () => 
     (invite.runAccountInviteCleanupCycle as jest.Mock).mockReset();
   });
 
-  it('maintenance scans: enable switches stay inside the cycle; disabled → false (never stamped); retention stats via ctx', async () => {
+  it('maintenance scans: enable switches stay inside the cycle; disabled → false (never stamped)', async () => {
     (invite.runAccountInviteCleanupCycle as jest.Mock).mockResolvedValue({});
-    (token.runTokenCleanupCycle as jest.Mock).mockResolvedValue({ refreshTokensDeleted: 0, passwordResetTokensDeleted: 0, oauthTransactionsDeleted: 0, batches: 2, capHit: false, steps: [] });
     (handoff.runLoginHandoffCleanupCycle as jest.Mock).mockResolvedValue({ ran: false });
     (storage.runStorageCleanupCycle as jest.Mock).mockResolvedValue({});
-    (retention.runOutboxRetentionCycle as jest.Mock).mockResolvedValue({ ran: true, mode: 'report', rows: { email_outbox: 1, push_delivery: 2, realtime_event: 3, worker_event: 4 }, scopes: 1, truncated: false });
     const p = new MaintenanceScanProcessor(holder);
     await p.accountInviteCleanup();
-    await p.tokenCleanup();
     await expect(p.loginHandoffCleanup()).resolves.toBe(false);
     await p.storageCleanup();
-    await expect(p.outboxRetention(ctx)).resolves.toBe(true);
     // Phase D wave 2 retention gate: WORKER_INVITE_AUTO_DELETE_ENABLED unset ⇒ OFF is passed explicitly.
     expect((invite.runAccountInviteCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource, { autoDeleteEnabled: false }]);
-    expect((token.runTokenCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource]);
     expect((handoff.runLoginHandoffCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource, d.directDataSource, { enabled: false }]);
     expect((storage.runStorageCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.storageReconcileCommand, 9]);
+  });
+
+  it('idle-quiet E daily retention: token cleanup and outbox retention run as steps with the same collaborators and env values; per-type counts via ctx', async () => {
+    (token.runTokenCleanupCycle as jest.Mock).mockResolvedValue({
+      refreshTokensDeleted: 3, passwordResetTokensDeleted: 0, oauthTransactionsDeleted: 1, batches: 2, capHit: false,
+      steps: [
+        { step: 'auth-tokens', batches: 1, rowsDeleted: 3, drained: true, stoppedBy: null, failed: false, sqlState: null },
+        { step: 'oauth-transaction-state', batches: 1, rowsDeleted: 1, drained: true, stoppedBy: null, failed: false, sqlState: null },
+      ],
+    });
+    (retention.runOutboxRetentionCycle as jest.Mock).mockResolvedValue({ ran: true, mode: 'report', rows: { email_outbox: 1, push_delivery: 2, realtime_event: 3, worker_event: 4 }, scopes: 1, truncated: 0 });
+    const retentionService = { runCycle: jest.fn() };
+    const p = new AiMaintenanceProcessor(holder, retentionService as never);
+    await p.dailyRetention(ctx as never);
+    expect((token.runTokenCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource, { batchSize: 1000, pauseMs: 0, sleep: undefined }]);
     expect((retention.runOutboxRetentionCycle as jest.Mock).mock.calls[0]).toEqual([
       d.runtimeDataSource, d.directDataSource, d.tenantContext,
-      { enabled: true, mode: 'report', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20 },
+      { enabled: true, mode: 'report', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20, pauseMs: 0, sleep: undefined },
     ]);
-    expect(ctx.setStat).toHaveBeenCalledWith('lastOutboxRetentionMode', 'report');
-    expect(ctx.setStat).toHaveBeenCalledWith('lastOutboxRetentionRows', 10);
-    (retention.runOutboxRetentionCycle as jest.Mock).mockResolvedValue({ ran: false });
-    await expect(p.outboxRetention(ctx)).resolves.toBe(false);
+    // AI_RETENTION_MODE=off: the AI step never calls the service.
+    expect(retentionService.runCycle).not.toHaveBeenCalled();
+    expect(ctx.setStat).toHaveBeenCalledWith('lastDailyRetentionRows', 14);
   });
 
   it('realtime publish: runtime connection, the dedicated publisher, NODE_ENV; consumers reuse the existing processor functions', async () => {

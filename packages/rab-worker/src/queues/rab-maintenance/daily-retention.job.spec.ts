@@ -1,0 +1,235 @@
+import { DataSource } from 'typeorm';
+
+import {
+  DailyRetentionConfig,
+  DailyRetentionDeps,
+  errorLabelOf,
+  reportDailyRetentionResult,
+  resolveDailyRetentionConfig,
+  runDailyRetentionCycle,
+} from './daily-retention.job';
+import { runOutboxRetentionCycle } from './outbox-retention.job';
+import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH } from './token-cleanup.job';
+
+/**
+ * Idle-quiet E — the ONE daily retention job (unit): step order and isolation, the owner gates of the outbox and AI steps,
+ * the batch size and the pause between batches reaching every step, per-type counts in the log, and the fixed-message
+ * failure after every step has run. The real deletes are covered against PostgreSQL by daily-retention.integration.spec.ts.
+ */
+jest.mock('../../core/locking/advisory-lock', () => ({
+  withAdvisoryLock: jest.fn(async (_ds: unknown, _name: string, work: () => Promise<unknown>) => ({ acquired: true, value: await work() })),
+}));
+
+const config = (over: Partial<DailyRetentionConfig> = {}): DailyRetentionConfig => ({
+  batchPauseMs: 200,
+  outbox: { enabled: true, mode: 'purge', days: { email_outbox: 30, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20 },
+  aiMode: 'purge',
+  ...over,
+});
+
+const tokenResult = (over: Partial<Awaited<ReturnType<typeof runTokenCleanupCycle>>> = {}) => ({
+  refreshTokensDeleted: 1200,
+  passwordResetTokensDeleted: 5,
+  oauthTransactionsDeleted: 7,
+  batches: 3,
+  capHit: false,
+  steps: [
+    { step: 'auth-tokens' as const, batches: 2, rowsDeleted: 1205, drained: true, stoppedBy: null, failed: false, sqlState: null },
+    { step: 'oauth-transaction-state' as const, batches: 1, rowsDeleted: 7, drained: true, stoppedBy: null, failed: false, sqlState: null },
+  ],
+  ...over,
+});
+
+function depsWith(over: Partial<DailyRetentionDeps> = {}) {
+  const runTokenCleanup = jest.fn().mockResolvedValue(tokenResult());
+  const runOutboxRetention = jest.fn().mockResolvedValue({ ran: true, mode: 'purge', rows: { email_outbox: 10, push_delivery: 0, realtime_event: 2, worker_event: 3 }, scopes: 4, truncated: 0 });
+  const aiRetention = { runCycle: jest.fn().mockResolvedValue({ ran: true, mode: 'purge', organisations: 2, conversations: 4, truncated: 0, usageRows: 1 }) };
+  const sleep = jest.fn().mockResolvedValue(undefined);
+  const deps: DailyRetentionDeps = {
+    runtimeDataSource: { tag: 'runtime' } as unknown as DataSource,
+    lockDataSource: { tag: 'lock' } as unknown as DataSource,
+    tenantContext: { tag: 'tenant' } as never,
+    aiRetention,
+    sleep,
+    runTokenCleanup: runTokenCleanup as unknown as typeof runTokenCleanupCycle,
+    runOutboxRetention: runOutboxRetention as unknown as typeof runOutboxRetentionCycle,
+    ...over,
+  };
+  return { deps, runTokenCleanup, runOutboxRetention, aiRetention, sleep };
+}
+
+const logger = () => ({ log: jest.fn(), warn: jest.fn(), error: jest.fn() });
+
+describe('daily retention job (idle-quiet E)', () => {
+  it('runs every step in order, each with the batch size and the pause between batches; logs the count per data type', async () => {
+    const { deps, runTokenCleanup, runOutboxRetention, aiRetention, sleep } = depsWith();
+    const result = await runDailyRetentionCycle(deps, config());
+    expect(result.steps.map((s) => [s.step, s.status, s.mode])).toEqual([
+      ['auth-tokens', 'ran', 'purge'],
+      ['oauth-transaction-state', 'ran', 'purge'],
+      ['outbox', 'ran', 'purge'],
+      ['ai-conversations', 'ran', 'purge'],
+    ]);
+    // Batches: 1 000 token rows per call; the outbox step keeps OUTBOX_RETENTION_BATCH_SIZE; every step gets the same pause.
+    expect(runTokenCleanup).toHaveBeenCalledWith(deps.runtimeDataSource, { batchSize: TOKEN_CLEANUP_BATCH, pauseMs: 200, sleep });
+    expect(TOKEN_CLEANUP_BATCH).toBe(1000);
+    expect(runOutboxRetention).toHaveBeenCalledWith(deps.runtimeDataSource, deps.lockDataSource, deps.tenantContext, { ...config().outbox, pauseMs: 200, sleep });
+    expect(aiRetention.runCycle).toHaveBeenCalledWith(deps.runtimeDataSource, 'purge', { pauseMs: 200, sleep });
+
+    const log = logger();
+    expect(reportDailyRetentionResult(result, log)).toBe(1200 + 5 + 7 + 10 + 0 + 2 + 3 + 4 + 1);
+    expect(log.log.mock.calls.map((c) => c[0])).toEqual([
+      'daily retention: step auth-tokens deleted: refresh_token=1200 password_reset_token=5 batches=2',
+      'daily retention: step oauth-transaction-state deleted: oauth_transaction_state=7 batches=1',
+      'daily retention: step outbox deleted: email_outbox=10 push_delivery=0 realtime_event=2 worker_event=3',
+      'daily retention: step ai-conversations deleted: ai_conversation=4 ai_usage=1',
+    ]);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it('owner gates stay as they were: outbox OFF and AI off skip their steps without any call; token cleanup still runs', async () => {
+    const { deps, runTokenCleanup, runOutboxRetention, aiRetention } = depsWith();
+    runOutboxRetention.mockResolvedValue({ ran: false, skipped: 'disabled', rows: {}, scopes: 0, truncated: 0 });
+    const result = await runDailyRetentionCycle(deps, config({ outbox: { ...config().outbox, enabled: false }, aiMode: 'off' }));
+    expect(runTokenCleanup).toHaveBeenCalledTimes(1);
+    // The outbox cycle itself returns before any query when disabled (its own guard, outbox-retention.job.ts).
+    expect(runOutboxRetention.mock.calls[0][3].enabled).toBe(false);
+    expect(aiRetention.runCycle).not.toHaveBeenCalled();
+    expect(result.steps.slice(2).map((s) => [s.step, s.status, s.skipped])).toEqual([
+      ['outbox', 'skipped', 'disabled'],
+      ['ai-conversations', 'skipped', 'disabled'],
+    ]);
+    const log = logger();
+    reportDailyRetentionResult(result, log);
+    expect(log.log).toHaveBeenCalledWith('daily retention: step outbox skipped (disabled)');
+    expect(log.log).toHaveBeenCalledWith('daily retention: step ai-conversations skipped (disabled)');
+  });
+
+  it('report mode counts only and says so', async () => {
+    const { deps, runOutboxRetention, aiRetention } = depsWith();
+    runOutboxRetention.mockResolvedValue({ ran: true, mode: 'report', rows: { email_outbox: 9, push_delivery: 0, realtime_event: 0, worker_event: 0 }, scopes: 1, truncated: 0 });
+    aiRetention.runCycle.mockResolvedValue({ ran: true, mode: 'report', organisations: 1, conversations: 2, truncated: 0, usageRows: 0 });
+    const result = await runDailyRetentionCycle(deps, config({ aiMode: 'report' }));
+    expect(aiRetention.runCycle).toHaveBeenCalledWith(deps.runtimeDataSource, 'report', expect.anything());
+    const log = logger();
+    reportDailyRetentionResult(result, log);
+    expect(log.log).toHaveBeenCalledWith('daily retention: step outbox would delete (report mode, nothing deleted): email_outbox=9 push_delivery=0 realtime_event=0 worker_event=0');
+    expect(log.log).toHaveBeenCalledWith('daily retention: step ai-conversations would delete (report mode, nothing deleted): ai_conversation=2 ai_usage=0');
+  });
+
+  it('isolation: a failing step never stops the next ones; the run then fails with a fixed message (no error text, no row data)', async () => {
+    const { deps, runTokenCleanup, runOutboxRetention, aiRetention } = depsWith();
+    runTokenCleanup.mockRejectedValue(Object.assign(new Error('connection to user@secret-host refused'), { code: '08006' }));
+    runOutboxRetention.mockRejectedValue(new TypeError('boom with person@example.test'));
+    const result = await runDailyRetentionCycle(deps, config());
+    expect(aiRetention.runCycle).toHaveBeenCalledTimes(1);
+    expect(result.steps.map((s) => [s.step, s.status, s.error])).toEqual([
+      ['auth-tokens', 'failed', 'SQLSTATE 08006'],
+      ['oauth-transaction-state', 'failed', 'SQLSTATE 08006'],
+      ['outbox', 'failed', 'TypeError'],
+      ['ai-conversations', 'ran', undefined],
+    ]);
+    const log = logger();
+    expect(() => reportDailyRetentionResult(result, log)).toThrow('daily retention: 3 step(s) failed: auth-tokens, oauth-transaction-state, outbox (details in the worker log)');
+    const printed = JSON.stringify([log.log.mock.calls, log.warn.mock.calls, log.error.mock.calls]);
+    expect(printed).not.toMatch(/secret-host|example\.test|boom/);
+    expect(log.log).toHaveBeenCalledWith('daily retention: step ai-conversations deleted: ai_conversation=4 ai_usage=1');
+  });
+
+  it('a token step failure inside the token cycle (Q2 isolation) is reported per step with its SQLSTATE only', async () => {
+    const { deps, runTokenCleanup } = depsWith();
+    runTokenCleanup.mockResolvedValue(
+      tokenResult({
+        refreshTokensDeleted: 0,
+        steps: [
+          { step: 'auth-tokens', batches: 1, rowsDeleted: 0, drained: false, stoppedBy: null, failed: true, sqlState: '23503' },
+          { step: 'oauth-transaction-state', batches: 1, rowsDeleted: 7, drained: true, stoppedBy: null, failed: false, sqlState: null },
+        ],
+      }),
+    );
+    const result = await runDailyRetentionCycle(deps, config());
+    expect(result.steps[0]).toMatchObject({ step: 'auth-tokens', status: 'failed', error: 'SQLSTATE 23503' });
+    expect(result.steps[1]).toMatchObject({ step: 'oauth-transaction-state', status: 'ran' });
+    expect(() => reportDailyRetentionResult(result, logger())).toThrow(/1 step\(s\) failed: auth-tokens/);
+  });
+
+  it('a step stopped at its cap warns that the rest goes on the next run', async () => {
+    const { deps, runOutboxRetention } = depsWith();
+    runOutboxRetention.mockResolvedValue({ ran: true, mode: 'purge', rows: { email_outbox: 20000, push_delivery: 0, realtime_event: 0, worker_event: 0 }, scopes: 1, truncated: 1 });
+    const log = logger();
+    reportDailyRetentionResult(await runDailyRetentionCycle(deps, config()), log);
+    expect(log.warn).toHaveBeenCalledWith('daily retention: step outbox stopped at its cap; the rest is handled on the next run');
+  });
+
+  it('the AI step is skipped as unavailable when no AI service is wired, and as locked when another replica holds its lock', async () => {
+    const { deps } = depsWith({ aiRetention: undefined });
+    const r1 = await runDailyRetentionCycle(deps, config());
+    expect(r1.steps[3]).toMatchObject({ step: 'ai-conversations', status: 'skipped', skipped: 'unavailable' });
+    const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
+    withAdvisoryLock.mockResolvedValueOnce({ acquired: false });
+    const { deps: d2, aiRetention } = depsWith();
+    const r2 = await runDailyRetentionCycle(d2, config());
+    expect(aiRetention.runCycle).not.toHaveBeenCalled();
+    expect(r2.steps[3]).toMatchObject({ step: 'ai-conversations', status: 'skipped', skipped: 'locked' });
+  });
+
+  it('resolveDailyRetentionConfig: reads the existing gates and windows; anything unexpected keeps a step off (fail closed)', () => {
+    const env: Record<string, unknown> = {
+      RETENTION_BATCH_PAUSE_MS: 250,
+      OUTBOX_RETENTION_ENABLED: true,
+      OUTBOX_RETENTION_MODE: 'purge',
+      OUTBOX_RETENTION_EMAIL_DAYS: 90,
+      OUTBOX_RETENTION_PUSH_DAYS: 30,
+      OUTBOX_RETENTION_REALTIME_DAYS: 7,
+      OUTBOX_RETENTION_WORKER_EVENT_DAYS: 30,
+      OUTBOX_RETENTION_BATCH_SIZE: 1000,
+      OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: 20,
+      AI_RETENTION_MODE: 'report',
+    };
+    expect(resolveDailyRetentionConfig({ get: (k) => env[k] })).toEqual({
+      batchPauseMs: 250,
+      outbox: { enabled: true, mode: 'purge', days: { email_outbox: 90, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 20 },
+      aiMode: 'report',
+    });
+    for (const bad of ['true', 1, undefined, null]) {
+      expect(resolveDailyRetentionConfig({ get: (k) => (k === 'OUTBOX_RETENTION_ENABLED' ? bad : env[k]) }).outbox.enabled).toBe(false);
+    }
+    for (const bad of ['PURGE', 'purge ', undefined, true]) {
+      expect(resolveDailyRetentionConfig({ get: (k) => (k === 'AI_RETENTION_MODE' ? bad : env[k]) }).aiMode).toBe('off');
+      expect(resolveDailyRetentionConfig({ get: (k) => (k === 'OUTBOX_RETENTION_MODE' ? bad : env[k]) }).outbox.mode).toBe('report');
+    }
+  });
+
+  it('errorLabelOf: SQLSTATE or class name only, never a message', () => {
+    expect(errorLabelOf(Object.assign(new Error('x'), { code: '55P03' }))).toBe('SQLSTATE 55P03');
+    expect(errorLabelOf({ driverError: { code: '42501' } })).toBe('SQLSTATE 42501');
+    expect(errorLabelOf(new RangeError('secret'))).toBe('RangeError');
+    expect(errorLabelOf({ name: 'not a name; DROP' })).toBe('Error');
+    expect(errorLabelOf(undefined)).toBe('Error');
+  });
+});
+
+describe('batch pause inside the existing cycles (idle-quiet E)', () => {
+  it('token cleanup pauses between two batches of a step, never before a step\'s first call', async () => {
+    const sleep = jest.fn().mockResolvedValue(undefined);
+    let auth = 0;
+    const ds = {
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes('worker_cleanup_auth_tokens')) return [{ refresh_tokens_deleted: auth++ < 2 ? 1000 : 3, password_reset_tokens_deleted: 0 }];
+        return [{ rows_deleted: 0 }];
+      }),
+    } as unknown as DataSource;
+    const r = await runTokenCleanupCycle(ds, { batchSize: 1000, pauseMs: 150, sleep });
+    expect(r.refreshTokensDeleted).toBe(2003);
+    // auth-tokens: 3 calls → 2 pauses; oauth: 1 call → 0 pauses.
+    expect(sleep.mock.calls).toEqual([[150], [150]]);
+    expect((ds.query as jest.Mock).mock.calls.map((c) => c[1])).toEqual([[1000], [1000], [1000], [1000]]);
+  });
+
+  it('token cleanup with no pause configured never sleeps (unchanged behaviour)', async () => {
+    const sleep = jest.fn();
+    const ds = { query: jest.fn(async () => [{ refresh_tokens_deleted: 0, password_reset_tokens_deleted: 0, rows_deleted: 0 }]) } as unknown as DataSource;
+    await runTokenCleanupCycle(ds, { sleep });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+});

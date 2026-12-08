@@ -19,6 +19,16 @@ export interface AiRetentionResult {
   usageRows: number;
 }
 
+/** Idle-quiet E: options the daily retention job passes (rab-worker `daily-retention.job.ts`). */
+export interface AiRetentionRunOptions {
+  /** Pause between two purge batches of one organisation (ms; 0 or absent = none). */
+  pauseMs?: number;
+  /** Test seam for the pause. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * AI conversation retention (AI_RETENTION_DAYS, default 90 days since the last message). Runs ONLY through the authorised
  * database function `core.ai_purge_expired_conversations` (SECURITY DEFINER, owner crewflow), one ORGANISATION at a time
@@ -27,8 +37,8 @@ export interface AiRetentionResult {
  * rows are never touched; only conversation content is purged).
  *
  * OFF by default (`AI_RETENTION_MODE=off`). `report` counts what would be purged (read-only); `purge` deletes — the owner
- * enables it after reviewing a report run. Scheduling and the cross-replica advisory lock live in the Worker job
- * (rab-worker `queues/rab-ai/ai-retention.job.ts`).
+ * enables it after reviewing a report run. Scheduling and the cross-replica advisory lock live in the Worker: since
+ * idle-quiet E this is a step of the ONE daily retention job (rab-worker `queues/rab-maintenance/daily-retention.job.ts`).
  */
 @Injectable()
 export class AiRetentionService {
@@ -38,13 +48,13 @@ export class AiRetentionService {
     private readonly audit: AuditService,
   ) {}
 
-  async runCycle(runtimeDataSource: DataSource, mode: 'off' | 'report' | 'purge' = this.config.retentionMode): Promise<AiRetentionResult> {
+  async runCycle(runtimeDataSource: DataSource, mode: 'off' | 'report' | 'purge' = this.config.retentionMode, options: AiRetentionRunOptions = {}): Promise<AiRetentionResult> {
     const result: AiRetentionResult = { ran: false, mode, organisations: 0, conversations: 0, truncated: 0, usageRows: 0 };
     if (mode === 'off') return result;
     result.ran = true;
     for await (const organisationId of organisationIds(runtimeDataSource)) {
       result.organisations += 1;
-      const outcome = await this.purgeOrganisation(organisationId, mode);
+      const outcome = await this.purgeOrganisation(organisationId, mode, options);
       result.conversations += outcome.conversations;
       if (outcome.truncated) result.truncated += 1;
       // 7b (D7-10): the usage ledger's own, longer retention — purge mode only (the SQL function only deletes).
@@ -54,7 +64,7 @@ export class AiRetentionService {
   }
 
   /** One organisation, bound as the tenant context (system worker actor). Exported for tests. */
-  async purgeOrganisation(organisationId: string, mode: 'report' | 'purge'): Promise<{ conversations: number; truncated: boolean }> {
+  async purgeOrganisation(organisationId: string, mode: 'report' | 'purge', options: AiRetentionRunOptions = {}): Promise<{ conversations: number; truncated: boolean }> {
     const ctx = { organisationId, workspaceId: null, userId: '', role: '', actorType: 'worker' as const };
     const days = this.config.retentionDays;
     if (mode === 'report') {
@@ -65,7 +75,10 @@ export class AiRetentionService {
       return { conversations: n, truncated: false };
     }
     let total = 0;
+    const pauseMs = Math.max(0, Math.trunc(options.pauseMs ?? 0));
     for (let batch = 0; batch < AI_RETENTION_MAX_BATCHES_PER_ORG; batch++) {
+      // Idle-quiet E: a short pause between two batches (each batch is its own transaction), never before the first.
+      if (batch > 0 && pauseMs > 0) await (options.sleep ?? defaultSleep)(pauseMs);
       const deleted = await this.tenantContext.runInTenantContext(ctx, async (m) => {
         const [row] = await m.query<Array<{ n: number }>>(`SELECT core.ai_purge_expired_conversations(make_interval(days => $1), $2, false) AS n`, [days, AI_RETENTION_BATCH_SIZE]);
         const n = Number(row?.n ?? 0);

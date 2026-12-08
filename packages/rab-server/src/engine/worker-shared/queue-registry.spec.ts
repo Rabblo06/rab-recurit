@@ -63,7 +63,8 @@ const PRE_DQ1_WORKER_OPTIONS: Record<PreDq4bQueueName, { concurrency: number; lo
  */
 const EXPECTED_WORKER_OPTIONS: Record<QueueName, { concurrency: number; lockDuration: number; maxStalledCount: number; stalledInterval: number }> = {
   ...PRE_DQ1_WORKER_OPTIONS,
-  'crewflow-scan-maintenance': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'], concurrency: 8 },
+  // Idle-quiet E: token-cleanup, outbox-retention and ai-retention folded into ONE daily-retention scan (8 → 6).
+  'crewflow-scan-maintenance': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'], concurrency: 6 },
   // Lane D (staff documents) `staff-document-expiry` and owner decision 29 `report-export` are two more scans on
   // crewflow-scan-reports, one more slot each (4 -> 6, the same rule).
   'crewflow-scan-reports': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-reports'], concurrency: 6 },
@@ -131,13 +132,16 @@ describe('queue registry (Phase D-Q1)', () => {
     expect(bullmqWorkerOptionsOf(name)).toEqual(EXPECTED_WORKER_OPTIONS[name]);
   });
 
-  it('Phase D-Q2 + Lane D + decision 29: the only Worker-option changes are one more slot on crewflow-scan-maintenance (ai-stale-turn-sweep) and two on crewflow-scan-reports (staff-document-expiry, report-export)', () => {
+  it('Phase D-Q2 + Lane D + decision 29 + idle-quiet E: the only Worker-option changes are on crewflow-scan-maintenance (+ai-stale-turn-sweep, then three retention scans folded into daily-retention) and two on crewflow-scan-reports (staff-document-expiry, report-export)', () => {
     const changed = (Object.keys(PRE_DQ1_WORKER_OPTIONS) as PreDq4bQueueName[]).filter((n) => JSON.stringify(bullmqWorkerOptionsOf(n)) !== JSON.stringify(PRE_DQ1_WORKER_OPTIONS[n]));
     expect(QUEUE_NAMES.filter((n) => !(n in PRE_DQ1_WORKER_OPTIONS))).toEqual(['crewflow-timer-triggers', 'crewflow-audit-events']);
     // Lane D's staff-document-expiry and decision 29's report-export slots on crewflow-scan-reports are the one other change (4 -> 6).
     expect(changed).toEqual(['crewflow-scan-reports', 'crewflow-scan-maintenance']);
     expect(acceptsJobName('crewflow-scan-reports', 'report-export')).toBe(true);
-    expect(bullmqWorkerOptionsOf('crewflow-scan-maintenance').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'].concurrency).toBe(1);
+    // 7 + 1 (ai-stale-turn-sweep) − 3 (token-cleanup, outbox-retention, ai-retention) + 1 (daily-retention) = 6.
+    expect(bullmqWorkerOptionsOf('crewflow-scan-maintenance').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'].concurrency).toBe(-1);
+    expect(acceptsJobName('crewflow-scan-maintenance', 'daily-retention')).toBe(true);
+    for (const folded of ['token-cleanup', 'outbox-retention', 'ai-retention']) expect(acceptsJobName('crewflow-scan-maintenance', folded)).toBe(false);
     expect(bullmqWorkerOptionsOf('crewflow-scan-reports').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-reports'].concurrency).toBe(2);
     expect(acceptsJobName('crewflow-scan-reports', 'staff-document-expiry')).toBe(true);
     expect(acceptsJobName('crewflow-scan-maintenance', 'ai-stale-turn-sweep')).toBe(true);
@@ -209,10 +213,10 @@ describe('queue registry (Phase D-Q1)', () => {
     expect(acceptsJobName('rab-ai', 'ai-agent' + '-run')).toBe(false); // EX-3 not approved: never accepted
   });
 
-  it('every scan job name is declared once, on one scan queue (25 scans: 21 pre-D-Q2 + ai-stale-turn-sweep + D-Q4a shift-scan-combined + Lane D staff-document-expiry + decision 29 report-export)', () => {
+  it('every scan job name is declared once, on one scan queue (23 scans: 21 pre-D-Q2 + ai-stale-turn-sweep + D-Q4a shift-scan-combined + Lane D staff-document-expiry + decision 29 report-export, with idle-quiet E folding token-cleanup, outbox-retention and ai-retention into daily-retention)', () => {
     const names = SCAN_QUEUE_NAMES.flatMap((q) => [...QUEUE_SETTINGS[q].jobNames]);
-    expect(names).toHaveLength(25);
-    expect(new Set(names).size).toBe(25);
+    expect(names).toHaveLength(23);
+    expect(new Set(names).size).toBe(23);
   });
 
   it('an unknown queue name fails closed (UnknownQueueError), never a default', () => {
