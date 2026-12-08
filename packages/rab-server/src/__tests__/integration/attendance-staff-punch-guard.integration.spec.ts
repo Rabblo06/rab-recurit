@@ -508,11 +508,11 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(Number((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE shift_assignment_id = $1`, [seat.a])).rows[0].n)).toBe(n);
     });
 
-    it('a worker marker with a USER bound is not the Worker (hidden: 0 rows; the guard alone: 42501)', async () => {
-      const flag = `UPDATE core.attendance SET status = 'missing_clock_out' WHERE id = $1`;
-      expect(await ownerCount(openA)).toBe(1);
-      expect(await as({ user: u.staffC, worker: true }, () => rowCount(flag, [openA]))).toBe(0);
-      expect(await guardAlone({ user: u.staffC, worker: true }, flag, [openA])).toBe('42501');
+    it('a worker marker with a USER bound is not the Worker (42501, the row is unchanged)', async () => {
+      // The staff-scope RLS shows the row to the worker marker, so here the guard itself refuses.
+      const before = await stored(openA);
+      expect(await as({ user: u.staffC, worker: true }, () => code(app.query(`UPDATE core.attendance SET status = 'missing_clock_out' WHERE id = $1`, [openA])))).toBe('42501');
+      expect(await stored(openA)).toEqual(before);
     });
 
     it("a Venue Manager of ANOTHER venue cannot write it (hidden: 0 rows; the guard alone: 42501); the shift venue's own Venue Manager cannot move it to a venue they do not manage (42501)", async () => {
