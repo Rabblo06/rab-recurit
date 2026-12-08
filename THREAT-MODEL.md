@@ -12756,3 +12756,48 @@ SQL review.
 - **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
   fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
   bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.
+
+## 2026-12-08 — Idle-quiet B1: outbox dispatch on enqueue-after-commit, long safety sweep (branch perf/idle-outbox-enqueue; one SQL change: `RETURNING statement_attempts` on the statement failure UPDATE)
+
+- **What changed:** the five outbox dispatchers (email_outbox, push_delivery, realtime_event, report_export, the payroll
+  statement queue) no longer poll Postgres every 2 / 15 / 30 s. The request that writes the row registers a wake on its
+  transaction (`OutboxDispatchWakeService`, built on the existing `AfterCommitPublisher`); the wake is a BullMQ job added to
+  the dispatcher's own scan queue only after the OUTERMOST commit, never inside the transaction, and discarded by any
+  rollback. The dispatcher's job scheduler stays, as a safety sweep: 300 s by default (configurable up to 3600 s), doubling
+  up to 8x while consecutive sweeps find nothing, reset by any run that finds work. A sweep tick that is not due returns
+  before the scan lock, so it runs no SQL. Interval mode (development / tests) keeps the old short polls.
+- **Data in the wake (secrets / PII):** none. The job is the scan queue's metadata-only `{ v: 1 }`, validated by
+  `scanJobTemplate` before Redis; the deduplication id is a constant per outbox (`wake.<jobName>`, or
+  `wake.<jobName>.at.<epoch ms>` for a timed wake). No row id, no tenant id, no email body, no push token reaches Redis
+  through this path. The new Redis hash `<scan prefix>:outbox-sweep-backoff` holds one small integer (0-3) per dispatcher
+  name (scoped by the BullMQ prefix, so two deployments sharing a Redis never back off each other).
+- **Tenant scoping and RLS: unchanged.** A wake only triggers the SAME scan handler the scheduler already ran, through the
+  same overlap guard and cross-replica scan lock; each dispatcher still claims rows per organisation / workspace under
+  `runInTenantContext` / worker context exactly as before, under the same RLS policies. A wake cannot choose a tenant or a
+  row: it can only make the dispatcher look for due work earlier.
+- **Encryption and retention: unchanged.** Email secret-body scrubbing, push token encryption, statement file storage and
+  the 24 h report-file deletion are the dispatchers' own code, untouched. Retry rules are unchanged (BullMQ backoff for
+  email / push sends; realtime `available_at` + 15 s; statement `attempts x 1 min`, 10 min lease, 5 attempts; report export
+  next cycle); the Worker now schedules a timed wake for each known retry / expiry time instead of relying on the next poll.
+- **Abuse cases considered:** (a) a burst of writes (one tenant flooding notifications) adds at most ONE waiting and ONE
+  "next" dispatcher run per outbox (BullMQ deduplication with keepLastIfActive), and each process holds at most 64 wakes in
+  flight; dispatcher batch limits per scope are unchanged, so one tenant cannot starve another more than before. (b) A
+  rolled-back write never wakes anything (tested); a wake without a committed row costs one empty dispatcher run. (c) Redis
+  unavailable: the wake fails fast (`boundedPublish`, 3 s) and is swallowed, the request still succeeds, and the row waits
+  for the safety sweep; a backoff read error fails OPEN (the sweep runs). (d) Someone able to write to Redis can at most set
+  the backoff streak (clamped to 3, i.e. 40 min between sweeps) or drop wakes; that actor can already delete every queue.
+- **Tests:** `outbox-dispatch-wake.service.spec.ts` (commit enqueues once, rollback never, burst dedups, metadata-only
+  payload, interval mode inert), `outbox-dispatch-wake.producers.spec.ts` (email, push, realtime, report export: commit
+  wakes, rollback and no-row writes do not), `outbox-sweep.spec.ts` (sweep picks up a row written with no wake; backoff while
+  empty and reset; a backed-off tick takes no lock and runs no query; a skipped wake is re-delayed; a full batch re-wakes;
+  no query on the old 2 s / 5 s / 15 s cadence over a 2-hour idle run with fake timers), `shift-statement.retry-wake.spec.ts`
+  (retry wake at attempts x 1 min, none at the attempt cap, lease wake when paused), `scheduler-plan.spec.ts` (300 s under
+  bullmq, old polls in interval mode, event-mode backstop unchanged).
+- **SQL change (worker, statement failure):** the existing UPDATE gains only `RETURNING statement_attempts` (same WHERE,
+  same SET, same RLS), so the consumer can schedule the retry wake.
+- **Residual / security trade-off (convenience over a stricter recovery bound):** recovery of rows whose wake or BullMQ
+  job was LOST (Redis outage, crash between commit and enqueue, a stuck QUEUED / PROCESSING row) now waits for the safety
+  sweep: up to 5 min, or up to 40 min after a long idle period, instead of at most 30 s. Normal delivery is about 1 s after
+  commit (faster than before for email, statements and report exports). The report-export expired-file sweep runs only on
+  runs that happen (a built export schedules a wake 24 h + 60 s later for its deletion). Owner may veto by lowering the
+  `WORKER_*_INTERVAL_SECONDS` values (bounds 1-3600 s) in both compose files.

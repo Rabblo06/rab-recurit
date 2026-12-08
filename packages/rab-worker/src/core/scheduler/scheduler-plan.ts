@@ -12,6 +12,7 @@ import {
   ShiftScanMode,
 } from './scan-jobs';
 import { DispatchConfig, dispatchIntervalOf, resolveDispatchConfig } from '../wake/dispatch-config';
+import { intervalModeOutboxPollMs } from './outbox-sweep';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the ONE place that turns the validated configuration into the
@@ -38,7 +39,14 @@ export interface SchedulerPlan {
 
 export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: DispatchConfig = resolveDispatchConfig(env)): SchedulerPlan {
   // event mode: the four dispatch scans tick at WORKER_DISPATCH_BACKSTOP_SECONDS (the backstop); every other interval as before.
-  const intervalOf = (def: ScanJobDefinition) => dispatchIntervalOf(def, resolveIntervalMs(def, env as { get(key: IntervalSourceEnvKey): number }), dispatchConfig);
+  // Idle-quiet B1: in interval mode (development / test) nothing consumes the outbox wakes, so the five outbox dispatchers
+  // keep their old short poll there (min(configured, old default)); bullmq uses the configured long safety sweep. Applied
+  // before the event-mode backstop, which still wins in event mode.
+  const intervalMode = isIntervalSchedulerMode(env);
+  const intervalOf = (def: ScanJobDefinition) => {
+    const configured = resolveIntervalMs(def, env as { get(key: IntervalSourceEnvKey): number });
+    return dispatchIntervalOf(def, intervalMode ? intervalModeOutboxPollMs(def, configured) : configured, dispatchConfig);
+  };
   // Phase A pa-intervals: push-dispatch only with PUSH_ENABLED=true, realtime-outbox-publish only with REALTIME_ENABLED=true.
   const isEnabled = (def: ScanJobDefinition) => isScanJobEnabled(def, env as { get(key: ScanEnableKey | 'WORKER_SHIFT_SCAN_MODE'): unknown });
   // Fail closed before anything is scheduled: every scan interval must resolve (validated env + bounds).
@@ -54,6 +62,16 @@ export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: Dispat
   const configuredPrefix = env.get('BULLMQ_PREFIX');
   const prefix = resolveScanPrefix(typeof nodeEnv === 'string' ? nodeEnv : 'development', typeof configuredPrefix === 'string' ? configuredPrefix : undefined);
   return { jobs: SCAN_JOBS, intervalOf, isEnabled, prefix, dispatchConfig, shiftScanMode };
+}
+
+/**
+ * Idle-quiet B1: whether the scans run on per-process timers (WORKER_SCHEDULER=interval, or unset outside production — the
+ * same default env.validation.ts / resolveWorkerSchedulerRole apply). Never true in production.
+ */
+function isIntervalSchedulerMode(env: SchedulerPlanEnv): boolean {
+  const raw = env.get('WORKER_SCHEDULER');
+  if (raw === undefined || raw === null || raw === '') return env.get('NODE_ENV') !== 'production';
+  return raw === 'interval';
 }
 
 /** The fixed scheduler ids of every ENABLED scan under `plan` (what the API registers and the consume-only Worker expects). */

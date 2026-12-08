@@ -1,6 +1,7 @@
 import { validate } from '@rab/server/engine/core-modules/environment/env.validation';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, resolveScanPrefix, SCAN_JOB_DATA, SCAN_JOB_OPTIONS, SCAN_QUEUE_NAMES } from './queue-registry';
 import { BULLMQ_DEFAULT_LOCK_DURATION_MS, lockDurationMsFor, resolveIntervalMs, SCAN_JOBS, scanJobsOn, schedulerIdOf } from './scan-jobs';
+import { intervalModeOutboxPollMs, isOutboxDispatchScan } from './outbox-sweep';
 
 /**
  * Registry completeness + verbatim parity with the pre-migration main.ts (a743806f, lines 286–584). The expected table
@@ -48,7 +49,12 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
       // Phase A: the 17 former constants are now env-seconds settings whose UNSET value resolves to the same cadence.
       if (typeof interval === 'number') {
         expect(def.interval.kind).toBe('env-seconds');
-        expect(resolveIntervalMs(def, env)).toBe(interval);
+        if (isOutboxDispatchScan(def)) {
+          // Idle-quiet B1: the outbox dispatchers are woken by an enqueue after commit; the setting is now the safety sweep
+          // (300 s). The pre-migration cadence is kept exactly where nothing consumes a wake: interval mode.
+          expect(resolveIntervalMs(def, env)).toBe(300_000);
+          expect(intervalModeOutboxPollMs(def, resolveIntervalMs(def, env))).toBe(interval);
+        } else expect(resolveIntervalMs(def, env)).toBe(interval);
       } else expect(def.interval).toEqual({ kind: 'env-minutes', key: interval });
     });
     expect(resolveIntervalMs(SCAN_JOBS[11]!, env)).toBe(15 * MIN);
@@ -72,11 +78,12 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
     expect(resolveIntervalMs(SCAN_JOBS[21]!, env)).toBe(5 * MIN);
   });
 
-  it('owner decision 29: the report export scan is appended last — reports queue, seconds setting (default 15), always registered', () => {
+  it('owner decision 29: the report export scan is appended last — reports queue, seconds setting (default 300 s safety sweep since idle-quiet B1; 15 s in interval mode), always registered', () => {
     expect(SCAN_JOBS.slice(24).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
       ['report-export', 'crewflow-scan-reports', { kind: 'env-seconds', key: 'WORKER_REPORT_EXPORT_INTERVAL_SECONDS' }, 'lastReportExportAt', 'reportExportFailures', true, undefined],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[24]!, env)).toBe(15_000);
+    expect(resolveIntervalMs(SCAN_JOBS[24]!, env)).toBe(300_000);
+    expect(intervalModeOutboxPollMs(SCAN_JOBS[24]!, resolveIntervalMs(SCAN_JOBS[24]!, env))).toBe(15_000);
   });
 
   it('Phase D-Q4a: the combined shift scan is appended last — shifts queue, tick = gcd of its members (default 300 s), only with WORKER_SHIFT_SCAN_MODE=combined', () => {

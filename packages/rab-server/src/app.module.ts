@@ -10,6 +10,7 @@ import { EmailModule } from './engine/core-modules/email/email.module';
 import { PushModule } from './engine/core-modules/push/push.module';
 import { TimerTriggerModule } from './engine/core-modules/timer-trigger/timer-trigger.module';
 import { ShiftStatementWakeModule } from './engine/core-modules/statement-wake/shift-statement-wake.module';
+import { OutboxDispatchWakeModule } from './engine/worker-shared/dispatch-wake/outbox-dispatch-wake.module';
 import { PushHttpModule } from './engine/core-modules/push/push-http.module';
 import { EnvironmentModule } from './engine/core-modules/environment/environment.module';
 import { ExceptionHandlerModule } from './engine/core-modules/exception-handler/exception-handler.module';
@@ -73,6 +74,7 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     TimerTriggerModule,
     // Phase X J1b: pay-statement dispatcher wake after a payroll approval commits (bullmq mode only; writes nothing).
     ShiftStatementWakeModule,
+    OutboxDispatchWakeModule,
     PushHttpModule,
     UserDeletionModule,
     AuthModule,

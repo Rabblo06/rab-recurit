@@ -703,14 +703,16 @@ services:
       CREWFLOW_MIGRATION_APPROVAL_MODE: ${CREWFLOW_MIGRATION_APPROVAL_MODE:-none}
       # Notification delivery (owner decision 2026-11-06), the SAME two values on rab-api and rab-worker. Fast publish: the
       # email (and, once PUSH_ENABLED=true, push) rows NotificationService.notify() writes are published right after the
-      # transaction commits; the dispatcher stays the safety net. The email sweep runs every 30 s (code default 2 s, bounds
-      # 1-60): the API registers the BullMQ scheduler with ITS value; the Worker only consumes it, and is set identically.
-      # Push and realtime sweeps keep the 2 s default (not set here). When PUSH_ENABLED is turned on, set
-      # WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "30" here on both services (owner rule; its immediate send is this flag). The
-      # gate and the verifier refuse PUSH_ENABLED=true without it (Phase X J2, SJ-03).
+      # transaction commits; the dispatcher stays the safety net. Idle-quiet B1: every outbox row (email, push, realtime,
+      # report export, pay statement) also wakes its dispatcher through BullMQ right after the commit, so the dispatcher's
+      # interval is only its SAFETY SWEEP (a lost wake), and an idle sweep backs off up to 8x. The email sweep runs every
+      # 300 s (code default 300 s, bounds 1-3600): the API registers the BullMQ scheduler with ITS value; the Worker only
+      # consumes it, and is set identically. Push and realtime sweeps keep the 300 s default (not set here). When
+      # PUSH_ENABLED is turned on, set WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "300" here on both services (owner rule; its
+      # immediate send is this flag). The gate and the verifier refuse PUSH_ENABLED=true without it (Phase X J2, SJ-03).
       # Committed (scripts/compose-owner-login.cjs and staging/verify-image-compose.cjs enforce both, on both services).
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06), the SAME values on rab-api and rab-worker. Timer triggers ON for all
       # four kinds (shadow run: 0 wrong / early / missed over 336 decisions). The kinds are listed explicitly so a future
       # kind is never switched on by default. No-show and late clock-in touch attendance and payroll: owner decision, see
@@ -725,13 +727,13 @@ services:
       WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: "300"
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
-      # Pay-statement dispatch sweep (owner decision 2026-11-11, Phase X J1a), the SAME value on rab-api and rab-worker:
-      # 30 s (code default 5 s, bounds 1-300). An approved pay record's statement is generated within one sweep (0-30 s);
-      # the 10-minute lease recovery and the failed-retry backoff each gain at most 25 s. Payroll rules, the
+      # Pay-statement dispatch safety sweep (owner decision 2026-11-11, Phase X J1a; idle-quiet B1), the SAME value on rab-api
+      # and rab-worker: 300 s (bounds 1-3600). The approval wakes the dispatcher after its commit (about 1 s); a failed
+      # attempt or a lease wakes it again when due (statement consumer), the sweep only covers a lost wake. Payroll rules, the
       # core.payroll_record_guard trigger, the generation fence and the consumer are unchanged. The API registers the
       # BullMQ scheduler with ITS value and the consume-only Worker never compares intervals, hence one value on both.
       # Committed; the gate and the verifier enforce it on both services.
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
 
     depends_on:
       rab-redis:
@@ -844,7 +846,7 @@ services:
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: "0"
       # Notification delivery (owner decision 2026-11-06): identical to rab-api (see its comment there).
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06): identical to rab-api (see its comment there).
       WORKER_TIMER_TRIGGERS: "on"
       WORKER_TIMER_TRIGGER_KINDS: "offer-expiry,manager-confirmation,no-show,late-clock-in"
@@ -852,7 +854,7 @@ services:
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
       # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a): identical to rab-api (see its comment there).
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
       # What the retired launcher gave the jobs child (H1-M1): HOME a path the process can neither write nor create (Node
       # searches $HOME/.node_modules), temp and XDG caches in its own 0700 tmpfs, and the per-instance heartbeat file.
       HOME: /nonexistent

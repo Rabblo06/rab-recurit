@@ -1,4 +1,8 @@
+import { Inject, Optional } from '@nestjs/common';
+import { REPORT_EXPORT_FILE_RETENTION_HOURS } from '@rab/shared';
 import { Job } from 'bullmq';
+
+import { OutboxDispatchWakeService } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 
 import { ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { Process, Processor } from '../../core/scheduler/decorators';
@@ -16,10 +20,26 @@ import { runShiftReportSchedulerCycle } from './shift-report-scheduler.job';
 import { enqueueShiftStatement } from './shift-statement-enqueue';
 import { processShiftStatementJob, runShiftStatementDispatchCycle } from './shift-statement.job';
 
+/**
+ * Idle-quiet B1: follow-up wakes for work the old short polls used to pick up on their next tick. A report export that was
+ * retried (or skipped by an unexpected error) runs again REPORT_EXPORT_RETRY_WAKE_MS later (the old 15 s cadence); a
+ * built export's file is deleted on time (ready + REPORT_EXPORT_FILE_RETENTION_HOURS, plus a clock-skew margin); a failed
+ * or deferred shift statement is handed out again when its unchanged back-off ends (plus a margin).
+ */
+export const REPORT_EXPORT_RETRY_WAKE_MS = 15_000;
+/** Database-vs-Worker clock margin on a follow-up wake (a statement's back-off is measured from the database's now()). */
+export const OUTBOX_FOLLOW_UP_MARGIN_MS = 5_000;
+/** A report file's deletion wake: its own wider margin (the wake is bucketed to the minute anyway). */
+export const REPORT_EXPORT_EXPIRY_WAKE_MARGIN_MS = 60_000;
+
 /** Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). */
 @Processor(SCAN_QUEUES.reports)
 export class ReportScanProcessor {
-  constructor(private readonly deps: WorkerDependencies) {}
+  constructor(
+    private readonly deps: WorkerDependencies,
+    /** Idle-quiet B1: follow-up wakes of the report-export builder (retry, file expiry). Optional: else the safety sweep. */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
+  ) {}
 
   @Process('shift-report-scheduler')
   async shiftReportScheduler(): Promise<void> {
@@ -98,6 +118,9 @@ export class ReportScanProcessor {
         `report export: built=${result.built} failed=${result.failed} retried=${result.retried} deleted=${result.deleted} swept=${result.swept} errors=${result.errors}`,
       );
     }
+    // Same attempt counting and retention as before; only what triggers the next run changed.
+    if (result.retried || result.errors) this.dispatchWake?.wakeAt('report-export', Date.now() + REPORT_EXPORT_RETRY_WAKE_MS);
+    if (result.built) this.dispatchWake?.wakeAt('report-export', Date.now() + REPORT_EXPORT_FILE_RETENTION_HOURS * 3_600_000 + REPORT_EXPORT_EXPIRY_WAKE_MARGIN_MS);
     return handled > 0;
   }
 }
@@ -105,11 +128,22 @@ export class ReportScanProcessor {
 /** The existing `rab-shift-statements` consumer (legacy `bull` prefix, concurrency 2): the same call as before. */
 @Processor(CONSUMER_QUEUES.shiftStatements.name)
 export class ShiftStatementConsumer {
-  constructor(private readonly deps: WorkerDependencies) {}
+  constructor(
+    private readonly deps: WorkerDependencies,
+    /** Idle-quiet B1: wakes the statement dispatcher when a failed / deferred record is due again. Optional: else the safety sweep. */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
+  ) {}
 
   @Process(CONSUMER_QUEUES.shiftStatements.jobName)
   async generate(job: Job<ShiftStatementJobData>): Promise<unknown> {
     const { tenantContext, fileService, notificationService, auditService } = this.deps.get();
-    return processShiftStatementJob(job.data, { tenantContext, files: fileService, notifications: notificationService, audit: auditService });
+    const wake = this.dispatchWake;
+    return processShiftStatementJob(job.data, {
+      tenantContext,
+      files: fileService,
+      notifications: notificationService,
+      audit: auditService,
+      ...(wake ? { onRetryDue: (dueInMs: number) => wake.wakeAt('statement', Date.now() + dueInMs + OUTBOX_FOLLOW_UP_MARGIN_MS) } : {}),
+    });
   }
 }

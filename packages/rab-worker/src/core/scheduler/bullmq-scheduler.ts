@@ -1,6 +1,6 @@
 import type { ClientConfig } from 'pg';
 import { Logger } from '@nestjs/common';
-import { Job, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, Job, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
 import * as os from 'node:os';
 import type Redis from 'ioredis';
 
@@ -20,6 +20,8 @@ import {
 } from './queue-registry';
 import { assertRedisReadyForBullmq, assertSupportedBullmqApi } from './redis-preflight';
 import { CrewflowSchedulerManager, ReconcileReport, VerifyReport } from './scheduler-manager';
+import { captureLegacyBatchLimit } from '../wake/legacy-batch-limit';
+import { createScanWakeProducer, isOutboxDispatchScan, OutboxSweepBackoff, outboxSweepBackoffKey, ScanWakeProducer, wakeRedelayMs } from './outbox-sweep';
 import { lockDurationMsFor, SCAN_JOBS, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
 
 /** The loop options both scheduler modes hand to WorkerRuntime for one scan (same name, stats keys, metric key). */
@@ -113,7 +115,8 @@ export function firstRunDelayFromStamp(stamp: string | null | undefined, interva
  */
 export const SCAN_OUTCOMES_KEY = 'rab:worker:scan-outcomes';
 export const SCAN_OUTCOMES_TTL_SECONDS = 7 * 24 * 60 * 60;
-export type ScanOutcome = CycleOutcome | 'disabled';
+/** `backoff` (idle-quiet B1): an outbox safety-sweep tick that was not due — returned before the scan lock, no SQL. */
+export type ScanOutcome = CycleOutcome | 'disabled' | 'backoff';
 
 export function redisScanOutcomeRecorder(redis: Pick<Redis, 'multi'>): (def: ScanJobDefinition, outcome: ScanOutcome) => void {
   return (def, outcome) => {
@@ -132,18 +135,38 @@ export interface ScanJobProcessorDeps {
   isEnabled: (def: ScanJobDefinition) => boolean;
   registry: Pick<HandlerRegistry, 'scan'>;
   intervalOf: (def: ScanJobDefinition) => number;
-  runtime: Pick<WorkerRuntime, 'runOnce'>;
+  runtime: Pick<WorkerRuntime, 'runOnce'> & Partial<Pick<WorkerRuntime, 'noteTrigger'>>;
   /** The cross-replica scan lock (ScanLock.run). */
   lock: <T>(schedulerId: string, work: () => Promise<T>) => Promise<AdvisoryLockResult<T>>;
   recordOutcome: (def: ScanJobDefinition, outcome: ScanOutcome) => void;
+  /**
+   * Idle-quiet B1 (absent ⇒ every scan exactly as before): for the five outbox dispatch scans, the safety sweep's backoff
+   * and the producer of the Worker's own "run again now" wake.
+   */
+  outboxSweep?: { backoff: Pick<OutboxSweepBackoff, 'isDue' | 'record'>; wake: Pick<ScanWakeProducer, 'wake'> };
 }
+
+/** The job fields the scan processor reads. A job without `repeatJobKey` was not added by a job scheduler: it is a wake. */
+export type ScanJobLike = Pick<Job, 'name'> & Partial<Pick<Job, 'repeatJobKey' | 'timestamp' | 'opts' | 'token'>> & {
+  moveToDelayed?: (timestamp: number, token?: string) => Promise<void>;
+};
+
+const SKIPPED_OUTCOMES: ReadonlySet<ScanOutcome> = new Set<ScanOutcome>(['skipped-running', 'skipped-locked', 'skipped-shutdown']);
 
 /**
  * The scan-queue job processor (bullmq mode), extracted so its outcome handling is unit-testable. Unchanged behaviour:
  * unknown job → UnrecoverableError; disabled scan → acknowledged without running; `failed` → throws (BullMQ failed);
  * every other outcome → returns `{ outcome }`. Phase D (D3): every outcome is also recorded via `recordOutcome`.
+ *
+ * Idle-quiet B1, the five outbox dispatch scans only (`deps.outboxSweep`):
+ *  - a SCHEDULER tick (the safety sweep) that its backoff says is not due returns `backoff` BEFORE the scan lock — no SQL;
+ *  - a WAKE (a job without `repeatJobKey`: added after a commit, or by a run that hit its batch limit) that finds the scan
+ *    running here or on another replica is re-delayed, not dropped (wakeRedelayMs), so a row committed after the running
+ *    claim is dispatched within seconds, not at the next sweep;
+ *  - a run that hit a batch limit wakes the dispatcher again at once (the old poll's next tick used to do it);
+ *  - the backoff resets on a run that found something (or failed), and grows on an empty sweep.
  */
-export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: Pick<Job, 'name'>) => Promise<{ outcome: ScanOutcome }> {
+export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: ScanJobLike) => Promise<{ outcome: ScanOutcome }> {
   return async (job) => {
     const def = deps.defs.get(job.name);
     // Fail closed: a job this registry does not know is never mapped to some other scan.
@@ -153,9 +176,32 @@ export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: Pick<J
       deps.recordOutcome(def, 'disabled');
       return { outcome: 'disabled' };
     }
-    const options = loopOptionsOf(def, deps.registry.scan(def), deps.intervalOf(def));
-    const outcome = await deps.runtime.runOnce(options, (work) => deps.lock(schedulerIdOf(def), work));
+    const intervalMs = deps.intervalOf(def);
+    const options = loopOptionsOf(def, deps.registry.scan(def), intervalMs);
+    const outbox = deps.outboxSweep && isOutboxDispatchScan(def) ? deps.outboxSweep : null;
+    const trigger: 'sweep' | 'wake' = job.repeatJobKey ? 'sweep' : 'wake';
+    if (outbox && trigger === 'sweep') {
+      const tickAt = typeof job.opts?.prevMillis === 'number' ? job.opts.prevMillis : Date.now();
+      if (!(await outbox.backoff.isDue(def, intervalMs, tickAt))) {
+        deps.runtime.noteTrigger?.(options);
+        deps.recordOutcome(def, 'backoff');
+        return { outcome: 'backoff' };
+      }
+    }
+    const run = () => deps.runtime.runOnce(options, (work) => deps.lock(schedulerIdOf(def), work));
+    const { value: outcome, scopesAtLimit } = outbox ? await captureLegacyBatchLimit(run) : { value: await run(), scopesAtLimit: 0 };
     deps.recordOutcome(def, outcome);
+    if (outbox) {
+      await outbox.backoff.record(def, outcome, trigger);
+      if (trigger === 'wake' && SKIPPED_OUTCOMES.has(outcome) && typeof job.moveToDelayed === 'function') {
+        const delay = wakeRedelayMs(typeof job.timestamp === 'number' ? job.timestamp : Date.now());
+        if (delay !== null) {
+          await job.moveToDelayed(Date.now() + delay, job.token);
+          throw new DelayedError(`${def.name} wake re-delayed ${delay} ms (scan already running)`);
+        }
+      }
+      if (scopesAtLimit > 0 && outcome !== 'failed') await outbox.wake.wake(def).catch(() => undefined);
+    }
     if (outcome === 'failed') throw scanFailure(def);
     return { outcome };
   };
@@ -385,6 +431,8 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
 
   const scanWorkers: Worker[] = [];
   const recordOutcome = redisScanOutcomeRecorder(redis);
+  // Idle-quiet B1: the outbox safety sweeps' backoff (shared by every replica, in Redis) and the Worker's own wakes.
+  const outboxSweep = { backoff: new OutboxSweepBackoff(redis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(redis, deps.prefix) };
   for (const queue of SCAN_QUEUE_NAMES) {
     const defs = byQueue.get(queue);
     if (!defs) continue;
@@ -398,6 +446,7 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
       runtime,
       lock: (schedulerId, work) => scanLock.run(schedulerId, work),
       recordOutcome,
+      outboxSweep,
     });
     const worker = new Worker(
       queue,

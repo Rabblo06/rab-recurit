@@ -1,7 +1,13 @@
+import { Inject, Optional } from '@nestjs/common';
+
+import { OutboxDispatchWakeService } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 import { Process, Processor } from '../../core/scheduler/decorators';
 import { SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
-import { runRealtimeOutboxPublishCycle } from './publish-outbox.job';
+import { DEFAULT_RETRY_BACKOFF_SECONDS, runRealtimeOutboxPublishCycle } from './publish-outbox.job';
+
+/** Idle-quiet B1: a retried row is due DEFAULT_RETRY_BACKOFF_SECONDS later; the follow-up wake lands just after that. */
+export const REALTIME_RETRY_WAKE_MARGIN_MS = 1_000;
 
 /**
  * Thin adapter — the pre-migration main.ts loop body, verbatim (see rab-email/email.processors.ts). Stage 2 Redis
@@ -9,7 +15,11 @@ import { runRealtimeOutboxPublishCycle } from './publish-outbox.job';
  */
 @Processor(SCAN_QUEUES.realtime)
 export class RealtimeScanProcessor {
-  constructor(private readonly deps: WorkerDependencies) {}
+  constructor(
+    private readonly deps: WorkerDependencies,
+    /** Idle-quiet B1: wakes this publisher again when a retried row is due (the old 2 s poll used to catch it). */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
+  ) {}
 
   @Process('realtime-outbox-publish')
   async realtimeOutboxPublish(): Promise<boolean> {
@@ -25,6 +35,8 @@ export class RealtimeScanProcessor {
       // D-Q5a: `failed` can be non-zero with nothing claimed (a lease reclaim that exhausted max_attempts) — still logged.
       logger.log(`realtime outbox publish: claimed=${result.claimed} published=${result.published} invalid=${result.invalid} retried=${result.retried} failed=${result.failed} lostLease=${result.lostLease}`);
     }
+    // Same retry and back-off as before (the row's available_at, set by markRealtimeEventRetry): only the trigger changed.
+    if (result.retried) this.dispatchWake?.wakeAt('realtime', Date.now() + DEFAULT_RETRY_BACKOFF_SECONDS * 1000 + REALTIME_RETRY_WAKE_MARGIN_MS);
     return Boolean(result.claimed);
   }
 }

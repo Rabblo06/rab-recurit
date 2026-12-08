@@ -26,6 +26,11 @@ const HISTORICAL_SECONDS: Record<string, number> = {
   // Owner decision 29 (new scan, not a former constant): the report export cadence.
   'report-export': 15,
 };
+// Idle-quiet B1: the five outbox dispatchers are woken by an enqueue after commit; their interval is now the safety sweep
+// (300 s by default). Their historical poll survives only in interval mode (scheduler-plan.spec.ts).
+const B1_SAFETY_SWEEP_SECONDS: Record<string, number> = {
+  'email-dispatch': 300, 'push-dispatch': 300, 'shift-statement-dispatch': 300, 'realtime-outbox-publish': 300, 'report-export': 300,
+};
 
 describe('Phase A scan interval settings', () => {
   it('maps the 17 former constants (plus Lane D staff-document-expiry and the decision-29 report export scan) one-to-one onto WORKER_<JOB>_INTERVAL_SECONDS keys; the 3 minutes keys are unchanged', () => {
@@ -61,7 +66,7 @@ describe('Phase A scan interval settings', () => {
           : def.interval.kind === 'combined-shift-scan'
             ? 300_000 // D-Q4a: gcd of its four 300-s members (registered only in combined mode)
             : def.interval.kind === 'env-seconds'
-            ? HISTORICAL_SECONDS[def.jobName]! * 1000
+            ? (B1_SAFETY_SWEEP_SECONDS[def.jobName] ?? HISTORICAL_SECONDS[def.jobName])! * 1000
             : { 'login-handoff-cleanup': 15, 'outbox-retention': 60, 'ai-retention': 60, 'ai-stale-turn-sweep': 5 }[def.jobName]! * 60_000;
       expect([def.jobName, resolveIntervalMs(def, env)]).toEqual([def.jobName, expected]);
     }
