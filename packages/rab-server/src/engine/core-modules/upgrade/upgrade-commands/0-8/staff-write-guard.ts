@@ -32,7 +32,9 @@ import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
  *      jobs, the deadline withdrawal, the cancellation follow-up).
  *   3. A non-venue manager of THIS workspace passes (manager_profile.type <> 'venue'; #368's / payroll_record_select's rule).
  *   4. A Venue Manager of the row's venue passes, before AND after the change (manager_venue of this workspace): the seat's
- *      and the report's venue through their shift, the shift's venue_id, the venue itself.
+ *      and the report's venue through their shift, the shift's venue_id, the venue itself. Never on a shift_assignment whose
+ *      OLD or NEW staff_profile_id is the caller's own (review F2): a Venue Manager who is also staff falls to step 6 on
+ *      their own seat, so they cannot reprice, unbreak or un-review it. A non-venue manager on their own seat is unchanged.
  *   5. A user who is neither a staff member (no staff_profile of theirs visible in this workspace) nor a Venue Manager of this
  *      workspace passes, unchanged: a custom-role workspace member (member invitations create "no staff/manager profile",
  *      member-invitation.service.ts) whose role may carry scheduling or venue permissions; the service and RLS govern them
@@ -45,16 +47,20 @@ import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
  *        STAFF_WRITE_GUARD_ASSIGNMENT_COLUMNS (status and the check-in columns; never period, break_minutes,
  *        pay_rate_snapshot_pence, attendance_reviewed_at / _by, staff_profile_id, shift_id, assigned_by, confirmed_at, ...):
  *          - status only offered -> staff_accepted (OfferService.staffAccept), offered -> declined (OfferService.decline)
- *            and confirmed -> completed (AttendanceService.performClockOut), the last only once their attendance on that
- *            seat is clocked out (the service closes the attendance first). No no_show / cancelled / rejected seat is
- *            revived, nothing is confirmed;
+ *            and confirmed -> completed (AttendanceService.performClockOut). The first two only once the seat's job_offer
+ *            already carries that status (both methods update the offer first); the last only once their attendance on
+ *            that seat is clocked out (the service closes the attendance first). No no_show / cancelled / rejected seat
+ *            is revived, nothing is confirmed;
  *          - the check-in columns only once, on a confirmed seat not yet checked in (AttendanceService.checkIn's
- *            compare-and-set), never a rewrite of a recorded check-in;
+ *            compare-and-set), with check_in_source 'staff' or 'qr' and checked_in_at within 120 seconds of now() (checkIn
+ *            writes now() in the same statement), never a rewrite of a recorded check-in;
  *      - shift: only status (and updated_at), along the two roll-ups a staff path performs:
  *          - partially_filled / fully_filled / confirmed -> in_progress (AttendanceService.markShiftInProgress on a
- *            clock-in), only by a caller with a confirmed seat on that shift;
- *          - in_progress -> completed (completeShiftIfSettled on a clock-out, a decline or the lazy offer expiry), only when
- *            no seat of the shift is still open (openSeatSql's rule, read under the caller's RLS as the service reads it).
+ *            clock-in), only by a caller with a confirmed seat on that shift whose attendance is clocked in (clockIn saves
+ *            the attendance first);
+ *          - in_progress -> completed (completeShiftIfSettled on a clock-out, a decline or the lazy offer expiry), only by a
+ *            caller holding a seat (any status) on that shift, and only when no seat of the shift is still open
+ *            (openSeatSql's rule, read under the caller's RLS as the service reads it).
  * Managers, Venue Managers of the venue, the Worker, definers and foreign-key actions are unchanged. A refusal is 42501 and
  * aborts the statement, so the row is unchanged. Every message starts with `staff write guard: `.
  *
@@ -92,8 +98,18 @@ const OLD_CHECK_IN = STAFF_WRITE_GUARD_CHECK_IN_COLUMNS.map((c) => `OLD.${c}`).j
 const VENUE_MANAGER_OF_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift s JOIN %I.manager_venue mv ON mv.venue_id = s.venue_id JOIN core.manager_profile mp ON mp.id = mv.manager_profile_id WHERE s.id = $1 AND mp.user_id = core.current_uid() AND mp.type = ''venue'' AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mv.organisation_id = core.current_org() AND mv.workspace_id = core.current_workspace())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
 /** A Venue Manager of the given venue (manager_venue of this workspace), read under the caller's RLS. $1 = venue id. */
 const VENUE_MANAGER_OF_VENUE = `'SELECT EXISTS (SELECT 1 FROM %I.manager_venue mv JOIN core.manager_profile mp ON mp.id = mv.manager_profile_id WHERE mv.venue_id = $1 AND mp.user_id = core.current_uid() AND mp.type = ''venue'' AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mv.organisation_id = core.current_org() AND mv.workspace_id = core.current_workspace())', TG_TABLE_SCHEMA`;
-/** The caller holds a confirmed seat on the given shift. $1 = shift id. */
-const OWN_CONFIRMED_SEAT_ON_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift_assignment sa JOIN %I.staff_profile sp ON sp.id = sa.staff_profile_id WHERE sa.shift_id = $1 AND sa.status = ''confirmed'' AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
+/** The caller holds a confirmed seat on the given shift whose attendance is clocked in (clockIn saves the attendance first). $1 = shift id. */
+const OWN_CLOCKED_IN_SEAT_ON_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift_assignment sa JOIN %I.staff_profile sp ON sp.id = sa.staff_profile_id JOIN %I.attendance a ON a.shift_assignment_id = sa.id WHERE sa.shift_id = $1 AND sa.status = ''confirmed'' AND sp.user_id = core.current_uid() AND a.clock_in_at IS NOT NULL)', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
+/** The caller holds a seat (any status) on the given shift: every staff path to completeShiftIfSettled starts from their own seat. $1 = shift id. */
+const OWN_SEAT_ON_SHIFT = `'SELECT EXISTS (SELECT 1 FROM %I.shift_assignment sa JOIN %I.staff_profile sp ON sp.id = sa.staff_profile_id WHERE sa.shift_id = $1 AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA`;
+/** One of the given staff_profile ids is the caller's own (read under their RLS). $1 = uuid[]. */
+const OWN_PROFILE_AMONG = `'SELECT EXISTS (SELECT 1 FROM %I.staff_profile sp WHERE sp.id = ANY ($1) AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA`;
+/** The seat's offer already carries the status the seat moves to (staffAccept and decline update the offer first). $1 = seat id, $2 = status. */
+const OFFER_IN_STATUS = `'SELECT EXISTS (SELECT 1 FROM %I.job_offer jo WHERE jo.shift_assignment_id = $1 AND jo.status = $2)', TG_TABLE_SCHEMA`;
+/** The check-in sources AttendanceService.checkIn writes (the column's CHECK allows exactly these). */
+export const STAFF_WRITE_GUARD_CHECK_IN_SOURCES = ['staff', 'qr'] as const;
+/** checkIn writes checked_in_at = now() in the same statement; a staff check-in further than this from now() is refused. */
+export const STAFF_WRITE_GUARD_CHECK_IN_SKEW_SECONDS = 120;
 /**
  * No seat of the given shift is still open: completeShiftIfSettled's rule (openSeatSql in complete-shift-if-settled.ts: offered,
  * staff_accepted or confirmed, an offered seat whose every offer expired counting as closed). $1 = shift id.
@@ -113,6 +129,7 @@ DECLARE
   v_col text;
   v_key uuid;
   v_keys uuid[] := ARRAY[]::uuid[];
+  v_subjects uuid[] := ARRAY[]::uuid[];
   c text;
 BEGIN
   -- The four reference tables only; on any other table every write is refused (fail closed).
@@ -159,6 +176,19 @@ BEGIN
         END IF;
         v_ok := v_ok AND coalesce(v_vm, false);
       END LOOP;
+      -- ... but never on a seat that is, or becomes, their own: a Venue Manager who is also staff falls to step 6 there.
+      IF v_ok IS TRUE AND TG_TABLE_NAME = 'shift_assignment' THEN
+        IF TG_OP IN ('UPDATE', 'DELETE') THEN
+          v_subjects := v_subjects || (pg_catalog.to_jsonb(OLD) ->> 'staff_profile_id')::uuid;
+        END IF;
+        IF TG_OP IN ('INSERT', 'UPDATE') THEN
+          v_subjects := v_subjects || (pg_catalog.to_jsonb(NEW) ->> 'staff_profile_id')::uuid;
+        END IF;
+        EXECUTE pg_catalog.format(${OWN_PROFILE_AMONG}) INTO v_vm USING v_subjects;
+        IF v_vm IS NOT FALSE THEN
+          v_ok := false;
+        END IF;
+      END IF;
     END IF;
     -- 5. A user who is neither a staff member (no staff_profile of theirs visible) nor a Venue Manager of this workspace
     --    (a custom-role workspace member): unchanged; the service and RLS govern their writes.
@@ -195,13 +225,21 @@ BEGIN
     END LOOP;
     -- ... the check-in once, on a confirmed seat not yet checked in ...
     IF (${NEW_CHECK_IN}) IS DISTINCT FROM (${OLD_CHECK_IN})
-       AND NOT coalesce(OLD.checked_in_at IS NULL AND OLD.status = 'confirmed' AND NEW.checked_in_at IS NOT NULL, false) THEN
+       AND NOT coalesce(OLD.checked_in_at IS NULL AND OLD.status = 'confirmed' AND NEW.checked_in_at IS NOT NULL
+                        AND NEW.check_in_source IN (${list(STAFF_WRITE_GUARD_CHECK_IN_SOURCES)})
+                        AND pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.checked_in_at - pg_catalog.now()))) <= ${STAFF_WRITE_GUARD_CHECK_IN_SKEW_SECONDS}, false) THEN
       RAISE EXCEPTION '${P}a staff member may check in only once, on their confirmed seat' USING ERRCODE = '42501';
     END IF;
     -- ... and status only along accept, decline and the clock-out's completion.
     IF NEW.status IS DISTINCT FROM OLD.status
        AND NOT ((OLD.status = 'offered' AND NEW.status IN ('staff_accepted', 'declined')) OR (OLD.status = 'confirmed' AND NEW.status = 'completed')) THEN
       RAISE EXCEPTION '${P}a staff member cannot move their shift_assignment from % to %', OLD.status, NEW.status USING ERRCODE = '42501';
+    END IF;
+    IF OLD.status = 'offered' AND NEW.status IS DISTINCT FROM OLD.status THEN
+      EXECUTE pg_catalog.format(${OFFER_IN_STATUS}) INTO v_ok USING OLD.id, NEW.status;
+      IF v_ok IS NOT TRUE THEN
+        RAISE EXCEPTION '${P}a staff member answers their seat only through its offer' USING ERRCODE = '42501';
+      END IF;
     END IF;
     IF OLD.status = 'confirmed' AND NEW.status = 'completed' THEN
       EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM %I.attendance a WHERE a.shift_assignment_id = $1 AND a.clock_out_at IS NOT NULL)', TG_TABLE_SCHEMA)
@@ -223,9 +261,12 @@ BEGIN
   IF NEW.status IS DISTINCT FROM OLD.status THEN
     v_ok := false;
     IF OLD.status IN ('partially_filled', 'fully_filled', 'confirmed') AND NEW.status = 'in_progress' THEN
-      EXECUTE pg_catalog.format(${OWN_CONFIRMED_SEAT_ON_SHIFT}) INTO v_ok USING OLD.id;
+      EXECUTE pg_catalog.format(${OWN_CLOCKED_IN_SEAT_ON_SHIFT}) INTO v_ok USING OLD.id;
     ELSIF OLD.status = 'in_progress' AND NEW.status = 'completed' THEN
-      EXECUTE pg_catalog.format(${NO_OPEN_SEAT_ON_SHIFT}) INTO v_ok USING OLD.id;
+      EXECUTE pg_catalog.format(${OWN_SEAT_ON_SHIFT}) INTO v_ok USING OLD.id;
+      IF v_ok IS TRUE THEN
+        EXECUTE pg_catalog.format(${NO_OPEN_SEAT_ON_SHIFT}) INTO v_ok USING OLD.id;
+      END IF;
     END IF;
     IF v_ok IS NOT TRUE THEN
       RAISE EXCEPTION '${P}a staff member cannot move a shift from % to %', OLD.status, NEW.status USING ERRCODE = '42501';
@@ -294,13 +335,13 @@ export function workspaceStaffWriteGuardSql(schema: string): string {
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-29 workspace per PostgreSQL major. Measured, never derived
- * (ws-staff-write-guard.integration.spec.ts `[l29-fp]`). PLACEHOLDERS until the CI fingerprints job measures them: the
- * MERGE GATE (placeholder-fingerprints.spec.ts) stays red until the measured values are committed.
+ * (the CI owner-login fingerprints job, generate-workspace-fingerprints.ts, on PR #381 at 93b83bb6b, 2026-12-08; also printed
+ * by ws-staff-write-guard.integration.spec.ts `[l29-fp]`).
  */
 export const STAFF_WRITE_GUARD_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
-  16: '0000000000000000000000000000000000000000000000000000000000000029',
-  17: '0000000000000000000000000000000000000000000000000000000000000029',
-  18: '0000000000000000000000000000000000000000000000000000000000000029',
+  16: 'a103002f15e593fb17715a641deb9ebdf98f5f70064ade2262345d65d963c366',
+  17: '135a202ad2f62119f50a7bde121302f690838b204a7a96966c0f5cd3be7618b8',
+  18: '9d88b916215dc09af558865a938546d1bd3032aff54208ae74e98e9b920bc69c',
 });
 
 export const STAFF_WRITE_GUARD_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceStaffWriteGuard1786723620000';

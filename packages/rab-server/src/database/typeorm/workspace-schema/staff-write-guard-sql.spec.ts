@@ -9,6 +9,8 @@ import {
 import {
   STAFF_WRITE_GUARD_ASSIGNMENT_COLUMNS,
   STAFF_WRITE_GUARD_CHECK_IN_COLUMNS,
+  STAFF_WRITE_GUARD_CHECK_IN_SKEW_SECONDS,
+  STAFF_WRITE_GUARD_CHECK_IN_SOURCES,
   STAFF_WRITE_GUARD_FUNCTION_SQL,
   STAFF_WRITE_GUARD_MESSAGE_PREFIX,
   STAFF_WRITE_GUARD_SHIFT_COLUMNS,
@@ -43,10 +45,11 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
     expect(sql).toContain(
       `SELECT NOT EXISTS (SELECT 1 FROM %I.staff_profile sp WHERE sp.user_id = core.current_uid()) AND NOT EXISTS (SELECT 1 FROM core.manager_profile mp WHERE mp.user_id = core.current_uid() AND mp.organisation_id = core.current_org() AND mp.workspace_id = core.current_workspace() AND mp.type = ''venue'')`,
     );
-    // The only dynamic SQL names the trigger's own schema with %I (never a value): 2 Venue Manager reads, the custom-member
-    // read, the own-seat read, the clock-out read, the own-confirmed-seat read and the open-seat read.
+    // The only dynamic SQL names the trigger's own schema with %I (never a value): 2 Venue Manager reads, the Venue Manager's
+    // own-seat read (F2), the custom-member read, the own-seat read, the offer-status read (F3b), the clock-out read, the
+    // own-clocked-in-seat read (F3c), the own-seat-on-shift read (F4) and the open-seat read.
     const formats = [...sql.matchAll(/pg_catalog\.format\('((?:[^']|'')*)'((?:, [A-Z_]+)+)\)/g)];
-    expect(formats).toHaveLength(7);
+    expect(formats).toHaveLength(10);
     for (const m of formats) {
       const args = m[2]!.split(', ').filter(Boolean);
       expect(new Set(args)).toEqual(new Set(['TG_TABLE_SCHEMA']));
@@ -54,7 +57,7 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
       expect(m[1]).not.toMatch(/%[sL]/);
       expect(m[1]).toMatch(/^SELECT (NOT )?EXISTS \(SELECT 1 FROM /);
     }
-    expect(sql.match(/\bEXECUTE pg_catalog\.format\(/g)).toHaveLength(7);
+    expect(sql.match(/\bEXECUTE pg_catalog\.format\(/g)).toHaveLength(10);
     // No staff INSERT or DELETE, and no staff UPDATE of a venue or a shift_report at all.
     expect(sql).toContain(`IF TG_OP <> 'UPDATE' OR TG_TABLE_NAME IN ('venue', 'shift_report') THEN`);
     // Any other table: every write refused.
@@ -66,7 +69,26 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
     }
     expect(sql).toContain(`INTO v_ok USING OLD.staff_profile_id;`);
     expect(sql).toContain(`(${STAFF_WRITE_GUARD_CHECK_IN_COLUMNS.map((c) => `NEW.${c}`).join(', ')}) IS DISTINCT FROM (${STAFF_WRITE_GUARD_CHECK_IN_COLUMNS.map((c) => `OLD.${c}`).join(', ')})`);
-    expect(sql).toContain(`AND NOT coalesce(OLD.checked_in_at IS NULL AND OLD.status = 'confirmed' AND NEW.checked_in_at IS NOT NULL, false) THEN`);
+    // F3a: the check-in once, with a source checkIn writes and a time within 120 s of now() (checkIn writes now()).
+    expect(STAFF_WRITE_GUARD_CHECK_IN_SOURCES).toEqual(['staff', 'qr']);
+    expect(STAFF_WRITE_GUARD_CHECK_IN_SKEW_SECONDS).toBe(120);
+    expect(sql).toContain(`AND NOT coalesce(OLD.checked_in_at IS NULL AND OLD.status = 'confirmed' AND NEW.checked_in_at IS NOT NULL
+                        AND NEW.check_in_source IN ('staff', 'qr')
+                        AND pg_catalog.abs(EXTRACT(EPOCH FROM (NEW.checked_in_at - pg_catalog.now()))) <= 120, false) THEN`);
+    // F2: a Venue Manager never passes on a seat that is, or becomes, their own (a NULL read also withdraws the pass).
+    expect(sql).toContain(`IF v_ok IS TRUE AND TG_TABLE_NAME = 'shift_assignment' THEN`);
+    expect(sql).toContain(`v_subjects := v_subjects || (pg_catalog.to_jsonb(OLD) ->> 'staff_profile_id')::uuid;`);
+    expect(sql).toContain(`v_subjects := v_subjects || (pg_catalog.to_jsonb(NEW) ->> 'staff_profile_id')::uuid;`);
+    expect(sql).toContain(`'SELECT EXISTS (SELECT 1 FROM %I.staff_profile sp WHERE sp.id = ANY ($1) AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA) INTO v_vm USING v_subjects;
+        IF v_vm IS NOT FALSE THEN
+          v_ok := false;`);
+    // F3b: offered -> staff_accepted / declined only once the seat's offer carries that status.
+    expect(sql).toContain(`'SELECT EXISTS (SELECT 1 FROM %I.job_offer jo WHERE jo.shift_assignment_id = $1 AND jo.status = $2)', TG_TABLE_SCHEMA) INTO v_ok USING OLD.id, NEW.status;`);
+    // F3c: the clock-in roll-up only with the caller's clocked-in attendance on their confirmed seat.
+    expect(sql).toContain(`JOIN %I.attendance a ON a.shift_assignment_id = sa.id WHERE sa.shift_id = $1 AND sa.status = ''confirmed'' AND sp.user_id = core.current_uid() AND a.clock_in_at IS NOT NULL)'`);
+    // F4: the completion roll-up only by a caller holding a seat on that shift, then only with no open seat.
+    expect(sql).toContain(`'SELECT EXISTS (SELECT 1 FROM %I.shift_assignment sa JOIN %I.staff_profile sp ON sp.id = sa.staff_profile_id WHERE sa.shift_id = $1 AND sp.user_id = core.current_uid())', TG_TABLE_SCHEMA, TG_TABLE_SCHEMA) INTO v_ok USING OLD.id;
+      IF v_ok IS TRUE THEN`);
     expect(sql).toContain(
       `AND NOT ((OLD.status = 'offered' AND NEW.status IN ('staff_accepted', 'declined')) OR (OLD.status = 'confirmed' AND NEW.status = 'completed')) THEN`,
     );
@@ -82,10 +104,12 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
     expect(sql).not.toMatch(/IF NOT v_ok\b|IF v_ok THEN/);
     // Every refusal is 42501 and carries the prefix.
     const raises = [...sql.matchAll(/RAISE EXCEPTION '((?:[^']|'')*)'/g)].map((m) => m[1]!);
-    expect(raises).toHaveLength(9);
+    expect(raises).toHaveLength(10);
     for (const r of raises) expect(r.startsWith(STAFF_WRITE_GUARD_MESSAGE_PREFIX)).toBe(true);
-    expect(sql.match(/USING ERRCODE = '42501'/g)).toHaveLength(9);
-    expect(sql).not.toMatch(/\bnow\(\)/);
+    expect(sql.match(/USING ERRCODE = '42501'/g)).toHaveLength(10);
+    // The only clock read is the check-in bound (F3a).
+    expect(sql.match(/\bnow\(\)/g)).toHaveLength(1);
+    expect(sql).not.toMatch(/clock_timestamp|statement_timestamp|current_timestamp/i);
   });
 
   it('the stored body (prosrc) is the text between the $guard$ markers; the semantic goldens pin it and the four triggers', () => {
