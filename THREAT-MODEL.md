@@ -11542,6 +11542,13 @@ SQL review.
   reads to clock in); if that row were hidden from them they would be treated as a non-subject and refused unless they
   are also a manager. (6) The 15-minute early bound and the 120-minute closing duplicate `CLOCK_IN_EARLY_MINUTES` and
   `QR_POST_SHIFT_GRACE_MINUTES`; the boot caps keep the service inside them.
+  (7) The guard's reference values come from rows a staff session with a tenant context can still rewrite: the
+  `core.shift_assignment` (`period`, `break_minutes`, `pay_rate_snapshot_pence`), `core.shift` and `core.venue`
+  (`enforce_geofence`) policies' WITH CHECK binds organisation and workspace only. So the clock-in early bound, the
+  clock-out closing bound, the break deduction and the geofence check are only as strong as those rows' integrity: a
+  staff session that first moves its booking's period, zeroes its break or turns enforcement on at its venue widens what
+  this guard admits. Follow-up finding **ATT-REF-01 (MEDIUM)**: a staff write guard on `shift_assignment`, `shift` and
+  `venue` (the same subject / positive-clause shape as this one), owner review first.
 - **Tests.** `attendance-staff-punch-guard.integration.spec.ts`, as the runtime login (asserted crewflow_owner, member of
   crewflow, not superuser / BYPASSRLS): Staff A's own session is refused (42501) moving clock_in_at, zeroing the break,
   inflating worked_minutes / earned_pence, claiming worked = elapsed on a 30-minute-break shift, moving clock_out_at of a
@@ -11549,7 +11556,7 @@ SQL review.
   `staff_profile_id` in either direction, clocking out as a manager correction, and deleting open or closed attendance
   (row unchanged each time); performClockOut's exact UPDATE on an open row whose booking ended three hours ago is 42501
   (row unchanged); a clock-out turning location_verified on at a venue without an enforced geofence is 42501 while the
-  same clock-out unverified passes; a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
+  same clock-out unverified passes, and turning it on without clock-out coordinates is 42501 even at an enforcing venue; a clock-out three hours ahead, a clock-in 40 minutes back and a `created_at` a day back are
   23514; a clock-in three hours back, on a shift starting in 5 hours, or verified without coordinates is 42501; Staff C
   cannot insert a finished attendance, a clock-in on a colleague's booking, a manager-recorded clock-in or one with a
   break, and Staff C's UPDATE / DELETE / INSERT on Staff A's rows is 42501 with the row (or count) unchanged; the worker

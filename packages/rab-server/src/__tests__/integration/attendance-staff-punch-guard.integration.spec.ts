@@ -378,8 +378,9 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
         },
         async () => {
           const before = (await admin.query(`SELECT status, clock_out_at, worked_minutes FROM core.attendance WHERE id = $1`, [late])).rows[0];
-          // clock_out_at = now(), worked = 360 minutes elapsed (the shift has no break): only the closing bound refuses it.
-          const c = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 360, 7200, null, null, null, false, 'manual', late, 'clocked_in', null, null]);
+          // clock_out_at = now() with zero worked minutes and pay: every other clause passes whatever the clock skew between
+          // the test host and the database, so only the closing bound can refuse it.
+          const c = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, null, null, null, false, 'manual', late, 'clocked_in', null, null]);
           const after = (await admin.query(`SELECT status, clock_out_at, worked_minutes FROM core.attendance WHERE id = $1`, [late])).rows[0];
           return { c, before, after };
         },
@@ -403,7 +404,8 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
           ).rows[0].id;
         },
         async () => {
-          const verified = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, 51.5, -0.12, 9, true, 'auto_geofence', open5, 'clocked_in', null, null]);
+          // The same method, coordinates and figures in both calls: only the verified flag (the geofence clause) differs.
+          const verified = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, 51.5, -0.12, 9, true, 'manual', open5, 'clocked_in', null, null]);
           const stillOpen = (await admin.query(`SELECT status, location_verified FROM core.attendance WHERE id = $1`, [open5])).rows[0];
           const plain = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, 51.5, -0.12, 9, false, 'manual', open5, 'clocked_in', null, null]);
           return { verified, stillOpen, plain };
@@ -412,6 +414,22 @@ describeIfDb('ATT-GUARD: core.attendance staff punch guard (integration, throwaw
       expect(result.verified).toBe('42501');
       expect(result.stillOpen).toEqual({ status: 'clocked_in', location_verified: false });
       expect(result.plain).toBe('ok');
+    });
+
+    it('a clock-out cannot turn location_verified on without clock-out coordinates, even at a venue that enforces its geofence (42501, row unchanged)', async () => {
+      const result = await stagedAs(
+        u.staffA,
+        async () => undefined,
+        async () => {
+          const before = (await admin.query(`SELECT status, clock_out_at, location_verified FROM core.attendance WHERE id = $1`, [openA])).rows[0];
+          const c = await savepointCode(PERFORM_CLOCK_OUT_SQL, [new Date(), 'clocked_out', 0, 0, null, null, null, true, 'manual', openA, 'clocked_in', null, null]);
+          const after = (await admin.query(`SELECT status, clock_out_at, location_verified FROM core.attendance WHERE id = $1`, [openA])).rows[0];
+          return { c, before, after };
+        },
+      );
+      expect(result.c).toBe('42501');
+      expect(result.before).toMatchObject({ status: 'clocked_in', clock_out_at: null, location_verified: false });
+      expect(result.after).toEqual(result.before);
     });
 
     it('staff_profile_id cannot move: Staff A cannot hand their row to Staff B, nor pull Staff B\'s row onto themselves (42501)', async () => {
