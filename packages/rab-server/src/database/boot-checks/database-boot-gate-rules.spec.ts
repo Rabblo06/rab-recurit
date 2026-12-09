@@ -8,6 +8,7 @@ import {
   DISPATCH_NOTIFY_STORED_SQL,
   cliCommandFromArgv,
   DatabaseBootGateError,
+  DatabaseUnreachableBootGateError,
   evaluateBootGates,
   EvaluateBootGatesInput,
   expectedRolesFor,
@@ -550,6 +551,21 @@ describe('database boot gates: bounded retry when the database is unreachable', 
     );
     expect(calls).toBe(5);
     expect(delays).toEqual([100, 200, 300, 300]);
+  });
+
+  it('idle-quiet D: the exhausted connect refusal carries the last driver code (same name and gate for every other caller)', async () => {
+    const error = await withDatabaseRetry(
+      'worker process',
+      async () => {
+        throw unreachable();
+      },
+      { attempts: 1, sleep: async () => undefined, log: () => undefined },
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(DatabaseUnreachableBootGateError);
+    expect(error).toBeInstanceOf(DatabaseBootGateError);
+    expect(error).toMatchObject({ name: 'DatabaseBootGateError', gate: 'connect', driverCode: 'ECONNREFUSED' });
+    // Every other gate decision has no driver code, so the Worker's start-up never retries one.
+    expect(new DatabaseBootGateError('semantic-posture', 'x')).not.toHaveProperty('driverCode');
   });
 
   it('succeeds once the database comes up; a gate refusal is never retried', async () => {

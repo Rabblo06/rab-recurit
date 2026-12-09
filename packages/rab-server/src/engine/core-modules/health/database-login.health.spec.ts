@@ -10,10 +10,10 @@ import {
 } from './database-login.health';
 
 /**
- * Owner decision 2026-11-13: /healthz must go DOWN when the API cannot open a NEW database connection (observed live: the
+ * Owner decision 2026-11-13: /readyz must go DOWN when the API cannot open a NEW database connection (observed live: the
  * runtime login's password changed, the pooled ping kept answering, the container stayed green). The indicator is a fresh
  * dedicated login, bounded (single flight, 5 s cache, 3 s deadline) and fixed-text (no driver message, login or SQLSTATE in
- * the response). The real-database proof is __tests__/integration/healthz-database-login.integration.spec.ts.
+ * the response). The real-database proof is __tests__/integration/readyz-database-login.integration.spec.ts.
  */
 type Script = { connect?: () => Promise<unknown>; query?: () => Promise<unknown> };
 
@@ -44,7 +44,7 @@ function harness(script: Script = {}) {
 
 const DRIVER_ERROR = Object.assign(new Error('password authentication failed for user "crewflow_owner"'), { code: '28P01' });
 
-describe('DatabaseLoginHealthIndicator (/healthz databaseLogin)', () => {
+describe('DatabaseLoginHealthIndicator (/readyz databaseLogin)', () => {
   let errorLog: jest.SpyInstance;
   let infoLog: jest.SpyInstance;
   beforeEach(() => {
@@ -81,7 +81,7 @@ describe('DatabaseLoginHealthIndicator (/healthz databaseLogin)', () => {
     await expect(h.indicator.isHealthy()).resolves.toEqual({ databaseLogin: { status: 'down', message: DATABASE_LOGIN_DOWN_MESSAGE } });
   });
 
-  it('down when the factory itself throws (configuration refused): fails closed, never throws out of /healthz', async () => {
+  it('down when the factory itself throws (configuration refused): fails closed, never throws out of /readyz', async () => {
     const indicator = new DatabaseLoginHealthIndicator(new HealthIndicatorService(), () => {
       throw new Error('PG_DATABASE_URL refused (value not shown)');
     });

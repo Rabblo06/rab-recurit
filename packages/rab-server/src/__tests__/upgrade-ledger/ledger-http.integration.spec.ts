@@ -9,7 +9,7 @@
  *   LW-3  the scope cannot come from the API: a body carrying upgrade_scope / upgradeScope / rab.upgrade_scope is a 400
  *         (forbidNonWhitelisted) and changes nothing; a header of the same name changes nothing either.
  *   LW-4  deleting the workspace removes its ledger row (the FK cascade).
- *   LH-1  /healthz (owner decision 2026-11-14): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }; no
+ *   LH-1  /readyz (owner decision 2026-11-14; on /healthz until idle-quiet made it process-alive plus the posture flag): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }; no
  *         version, step name, state word or error message anywhere in the body (the state is on the admin report, LH-2).
  *   LH-2  GET /rest/v1/admin/health/report (platform admin): `upgrade` = { appVersion, state, step, executedByVersion,
  *         attempt, forced, at }, never error_message; a failed latest attempt shows state `failed` (the admin banner);
@@ -35,22 +35,22 @@ import { lastInstanceStepOfVersion, lastStepOfVersion } from '../../engine/core-
 
 jest.setTimeout(300_000);
 
-/** Nothing about the upgrade beyond the boolean may reach public /healthz ("ok" is Terminus's own top-level status). */
-const HEALTHZ_FORBIDDEN = /TypeOrmMigrations|_[0-9]{13}|\d+\.\d+\.\d+|"(failed|behind|ahead|none|unknown)"|error_message|errorMessage|executedByVersion|appVersion|"step"|"state"/;
+/** Nothing about the upgrade beyond the boolean may reach public /readyz ("ok" is Terminus's own top-level status). */
+const READYZ_FORBIDDEN = /TypeOrmMigrations|_[0-9]{13}|\d+\.\d+\.\d+|"(failed|behind|ahead|none|unknown)"|error_message|errorMessage|executedByVersion|appVersion|"step"|"state"/;
 
 // DEAD-07: the validated TEST pair decides (an invalid pair throws, never a silent skip).
 const RUN = integrationTestDatabaseReady() && b1() !== null;
 const describeIfB1 = RUN ? describe : describe.skip;
 
-describeIfB1('the logbook through the real application (new workspace, /healthz, admin banner)', () => {
+describeIfB1('the logbook through the real application (new workspace, /readyz, admin banner)', () => {
   const B1 = b1()!;
   let app: INestApplication;
   let admin: DataSource;
   let factory: TestIdentityFactory;
   /** X2.4 (main): the admin report is cached IN PROCESS for 10 s; a test that changes the logbook forgets it. */
   let forgetAdminReport: () => void = () => undefined;
-  let statusService: { cached: unknown } | null = null;
-  /** UpgradeStatusService keeps its answer 30 s (B1); a test that changes the logbook forgets it. */
+  let statusService: { cached: unknown; refresh: () => Promise<unknown> } | null = null;
+  /** UpgradeStatusService keeps its answer 5 min (idle-quiet); a test that changes the logbook forgets it. */
   const forgetStatus = () => {
     if (statusService) statusService.cached = null;
   };
@@ -72,7 +72,7 @@ describeIfB1('the logbook through the real application (new workspace, /healthz,
     };
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { UpgradeStatusService } = require('../../engine/core-modules/upgrade/upgrade-status.service');
-    statusService = moduleRef.get(UpgradeStatusService, { strict: false }) as { cached: unknown };
+    statusService = moduleRef.get(UpgradeStatusService, { strict: false }) as { cached: unknown; refresh: () => Promise<unknown> };
     factory = new TestIdentityFactory({
       app,
       dataSource: moduleRef.get(DataSource),
@@ -190,13 +190,13 @@ describeIfB1('the logbook through the real application (new workspace, /healthz,
     expect(added.map((r) => [r.workspace_id, r.is_initial])).toEqual([[res.body.id, true]]);
   });
 
-  it('LH-1 /healthz says only whether the upgrade failed: a boolean, no version, step, state word or message', async () => {
-    const res = await http().get('/healthz');
+  it('LH-1 /readyz says only whether the upgrade failed: a boolean, no version, step, state word or message', async () => {
+    const res = await http().get('/readyz');
     expect(res.status).toBe(200);
     const upgrade = res.body?.info?.upgrade ?? res.body?.details?.upgrade;
     // Owner decision 2026-11-14: exactly { status: 'up', upgradeFailed }. A fresh install at the code's version: false.
     expect(upgrade).toEqual({ status: 'up', upgradeFailed: false });
-    expect(JSON.stringify(res.body)).not.toMatch(HEALTHZ_FORBIDDEN);
+    expect(JSON.stringify(res.body)).not.toMatch(READYZ_FORBIDDEN);
   });
 
   it('LH-2 the admin health report carries the upgrade state (the banner), never error_message; a failed latest attempt shows failed', async () => {
@@ -236,14 +236,16 @@ describeIfB1('the logbook through the real application (new workspace, /healthz,
       expect(card?.status).toBe('degraded');
       expect(card?.detail).toContain(last);
       expect(JSON.stringify(res.body)).not.toMatch(/planted/);
-      // /healthz follows the logbook too: upgradeFailed true and nothing else, still 200, no step, version or message.
-      forgetStatus();
-      const hz = await http().get('/healthz');
+      // /readyz follows the logbook too: upgradeFailed true and nothing else, still 200, no step, version or message.
+      // It never waits on a read itself (idle-quiet: the held status, re-read at boot and at most every 5 min), so the
+      // re-read that a new start or the 5-minute refresh would do is done here first.
+      await statusService!.refresh();
+      const hz = await http().get('/readyz');
       expect(hz.status).toBe(200);
       const up = hz.body?.info?.upgrade ?? hz.body?.details?.upgrade;
       expect(up).toEqual({ status: 'up', upgradeFailed: true });
       expect(JSON.stringify(hz.body)).not.toMatch(/planted/);
-      expect(JSON.stringify(hz.body)).not.toMatch(HEALTHZ_FORBIDDEN);
+      expect(JSON.stringify(hz.body)).not.toMatch(READYZ_FORBIDDEN);
     } finally {
       await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]);
       forgetAdminReport();
