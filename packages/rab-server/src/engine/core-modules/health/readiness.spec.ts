@@ -20,7 +20,7 @@ import { UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.s
 import { applyGlobalValidationPipe } from '../../utils/global-validation-pipe';
 
 /**
- * Idle-quiet (perf/idle-health-readyz): /healthz is process-alive only (no Postgres, no Redis), /readyz carries every check
+ * Idle-quiet (perf/idle-health-readyz): /healthz is process-alive plus the in-memory posture flag (no Postgres, no Redis), /readyz carries every check
  * /healthz used to make, with the dependency probes cached per process and the posture / upgrade state read from memory.
  * Real Nest HTTP stack (TerminusModule, both controllers); only the I/O edges are fakes that count their calls.
  */
@@ -78,7 +78,7 @@ async function harness(opts: { upgrades?: UpgradeStatusService | null; redisDown
   return { app, db, loginFactory, redisPing, upgrades };
 }
 
-describe('/healthz is process-alive only; /readyz is cached readiness', () => {
+describe('/healthz is process-alive + the in-memory posture flag; /readyz is cached readiness', () => {
   let app: INestApplication | undefined;
   let now = 1_000_000;
   beforeEach(() => {
@@ -92,7 +92,7 @@ describe('/healthz is process-alive only; /readyz is cached readiness', () => {
     jest.restoreAllMocks();
   });
 
-  it('/healthz: zero database and zero Redis calls, a constant body, 200 even with Redis down and posture drift', async () => {
+  it('/healthz: zero database and zero Redis calls; 200 with Redis down (dependencies are /readyz only)', async () => {
     const { dataSource, counter } = countingDataSource();
     const upgrades = new UpgradeStatusService(dataSource);
     const h = await harness({ upgrades, redisDown: true });
@@ -101,12 +101,32 @@ describe('/healthz is process-alive only; /readyz is cached readiness', () => {
     h.db.pingCheck.mockClear();
     h.loginFactory.mockClear();
     h.redisPing.mockClear();
-    registerSecurityReadiness(() => false);
     for (let i = 0; i < 25; i++) {
       const res = await request(app.getHttpServer()).get('/healthz');
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({ status: 'ok', info: {}, error: {}, details: {} });
+      expect(res.body).toEqual({ status: 'ok', info: { security: { status: 'up' } }, error: {}, details: { security: { status: 'up' } } });
       now += 60_000; // across every cache window: still nothing
+    }
+    expect(h.db.pingCheck).not.toHaveBeenCalled();
+    expect(h.loginFactory).not.toHaveBeenCalled();
+    expect(h.redisPing).not.toHaveBeenCalled();
+    expect(counter.runners).toBe(bootReads);
+  });
+
+  it('/healthz: posture drift is 503 (reason security-posture-drift) so the container turns unhealthy; still zero database, login and Redis calls', async () => {
+    const { dataSource, counter } = countingDataSource();
+    const h = await harness({ upgrades: new UpgradeStatusService(dataSource) });
+    app = h.app;
+    const bootReads = counter.runners;
+    h.db.pingCheck.mockClear();
+    h.loginFactory.mockClear();
+    h.redisPing.mockClear();
+    registerSecurityReadiness(() => false);
+    for (let i = 0; i < 3; i++) {
+      const res = await request(app.getHttpServer()).get('/healthz');
+      expect(res.status).toBe(503);
+      expect(res.body.error).toEqual({ security: { status: 'down', reason: 'security-posture-drift' } });
+      now += 60_000;
     }
     expect(h.db.pingCheck).not.toHaveBeenCalled();
     expect(h.loginFactory).not.toHaveBeenCalled();
@@ -153,6 +173,16 @@ describe('/healthz is process-alive only; /readyz is cached readiness', () => {
     const statuses = await Promise.all(Array.from({ length: 20 }, async () => (await request(app!.getHttpServer()).get('/readyz')).status));
     expect(statuses.every((s) => s === 200)).toBe(true);
     expect(h.db.pingCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('/readyz: a database down result is 503', async () => {
+    const h = await harness();
+    app = h.app;
+    h.db.pingCheck.mockImplementation((async () => ({ database: { status: 'down' as const } })) as never);
+    const res = await request(app.getHttpServer()).get('/readyz');
+    expect(res.status).toBe(503);
+    expect(res.body.error.database).toEqual({ status: 'down' });
+    expect(res.body.details.redis).toEqual({ status: 'up' });
   });
 
   it('/readyz: Redis down is 503 with fixed text only (no address, no driver message)', async () => {

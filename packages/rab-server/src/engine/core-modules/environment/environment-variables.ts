@@ -2012,13 +2012,13 @@ export class EnvironmentVariables {
 
   /**
    * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
-   * 1-1440 accepted; below 15 the monitor uses 15 (semantic-posture-monitor.ts, semanticMonitorIntervalMs).
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
    */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(1440)
+  @Max(60)
   SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
 
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */

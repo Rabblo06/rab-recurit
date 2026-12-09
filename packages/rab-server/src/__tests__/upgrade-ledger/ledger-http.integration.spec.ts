@@ -9,7 +9,7 @@
  *   LW-3  the scope cannot come from the API: a body carrying upgrade_scope / upgradeScope / rab.upgrade_scope is a 400
  *         (forbidNonWhitelisted) and changes nothing; a header of the same name changes nothing either.
  *   LW-4  deleting the workspace removes its ledger row (the FK cascade).
- *   LH-1  /readyz (owner decision 2026-11-14; on /healthz until idle-quiet made it process-alive only): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }; no
+ *   LH-1  /readyz (owner decision 2026-11-14; on /healthz until idle-quiet made it process-alive plus the posture flag): the upgrade entry is exactly { status: 'up', upgradeFailed: <bool> }; no
  *         version, step name, state word or error message anywhere in the body (the state is on the admin report, LH-2).
  *   LH-2  GET /rest/v1/admin/health/report (platform admin): `upgrade` = { appVersion, state, step, executedByVersion,
  *         attempt, forced, at }, never error_message; a failed latest attempt shows state `failed` (the admin banner);

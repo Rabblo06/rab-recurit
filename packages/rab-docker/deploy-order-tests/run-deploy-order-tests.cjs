@@ -184,7 +184,7 @@ class Project {
     }
     return out.sort();
   }
-  /** GET /readyz (idle-quiet: the upgradeFailed boolean and every dependency check moved off /readyz, now process-alive only). */
+  /** GET /readyz (idle-quiet: the upgradeFailed boolean and every dependency check moved off /healthz, now process-alive plus the posture flag). */
   readyz() {
     const r = run('docker', ['exec', this.container('rab-api'), 'wget', '-qO-', 'http://localhost:3000/readyz'], { timeout: 30_000 });
     return { code: r.code, body: r.stdout.trim() };

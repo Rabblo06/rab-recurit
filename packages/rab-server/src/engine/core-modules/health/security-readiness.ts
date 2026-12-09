@@ -8,7 +8,7 @@ import { createSecurityAuditSink, securityAuditSinkConfig, SecurityAuditSink } f
 /**
  * Owner-login architecture (M0 §6.4 controls 4 and 5; Agent 3's pieces, wired by the API and the Worker): the security
  * readiness flag. Process-wide, no I/O. `securityReady()` is true until a registered provider says otherwise; the API's
- * /readyz reports it (ReadinessController; /healthz is process-alive only), the Worker exits on it (its restart then meets
+ * /readyz and /healthz report it (memory only), the Worker exits on it (its restart then meets
  * the boot refusal).
  */
 const providers: Array<() => boolean> = [];
@@ -68,7 +68,7 @@ export function startSecurityPostureMonitoring(input: {
     processLabel: input.processLabel,
     sink,
     log,
-    intervalMs, // clamped to >= 15 min by the monitor (semanticMonitorIntervalMs)
+    intervalMs, // kept within 1-60 min by the monitor (semanticMonitorIntervalMs)
     // Production (the connection factory's own rule): a later ALTER DATABASE ... OWNER TO the login is a role problem too.
     production: isPgProductionEnvironment(input.env ?? process.env),
     session: async () => {

@@ -5,7 +5,7 @@ import { createPgClient, resolvePgEnvironmentCached } from '../../../database/po
 
 /**
  * /readyz `databaseLogin` (owner decision 2026-11-13, "fix 'API health check stays green when the DB login fails'"; on /healthz
- * until idle-quiet, perf/idle-health-readyz, made /healthz process-alive only).
+ * until idle-quiet, perf/idle-health-readyz, moved it off /healthz).
  *
  * Observed live: the runtime login's password changed in the database while rab-api kept running. Every NEW connection
  * then failed with 28P01, but the `database` ping (TypeORM `SELECT 1`) kept succeeding on connections the pool had opened

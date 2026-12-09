@@ -443,12 +443,12 @@ alone while an older Worker keeps running.
   - 200 means the API answered, PostgreSQL answered a ping within 5 s, a NEW database login succeeded, Redis answered a
     PING, and the database's security objects had not changed at the last running posture check. The three dependency
     probes are reused for 15-30 s per API process (`HEALTH_READYZ_CACHE_SECONDS`, default 20); the running posture check
-    runs every 30 minutes (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, never more often than every 15).
+    runs every 30 minutes by default (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, 1-60).
   - 503 means the database or Redis is unreachable, the runtime login is refused, or the security posture drifted.
     Posture drift stays 503 until a restart passes the boot check again.
   - Every probe set can wake a scale-to-zero database: a monitor polling every N minutes keeps it awake about that
-    often. `/healthz` is process-alive only (no database, no Redis, no state): it is the container health check, and
-    it never shows drift or `upgradeFailed`, so do not alert on it alone.
+    often. `/healthz` is the container health check: process-alive plus the in-memory posture flag (no database, no
+    Redis). It turns 503 on drift but never shows a dependency outage or `upgradeFailed`, so do not alert on it alone.
 - Optional second rule: alert when the 200 body contains `"upgradeFailed":true`. That is a failed upgrade served
   degraded (C3, section 2), or a patch start's `.0` command deferred under `upgrade --force` (3.6 (e): expected until a
   start completes that command). The body never names the migration or step; the name is in the API's start-up log.

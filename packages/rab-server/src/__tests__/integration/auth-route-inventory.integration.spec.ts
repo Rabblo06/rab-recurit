@@ -40,7 +40,7 @@ import { RATE_LIMIT_REQUIRED } from '../../engine/core-modules/throttler/rab-thr
  */
 const PRE_AUTH = 'pre-auth; per-IP throttled with @RateLimitRequired (Redis down = 503)';
 const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
-  'GET /healthz': 'liveness probe for the container health check: process-alive only, no I/O, a constant body',
+  'GET /healthz': 'liveness probe for the container health check: process-alive plus the in-memory posture flag, no I/O',
   'GET /readyz': 'readiness probe for traffic gating and uptime monitors (cached dependency probes, in-memory posture/upgrade state); returns no tenant data',
   'GET /rest/v1/auth/config': 'sign-in page bootstrap (enabled providers, base domain); an unknown org slug answers like no slug',
   'GET /rest/v1/public/workspace-host': 'resolves which workspace a host name belongs to before sign-in; throttled, no tenant data',

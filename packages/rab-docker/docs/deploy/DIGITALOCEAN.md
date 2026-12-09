@@ -549,7 +549,7 @@ Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the
 
 | What | How | Healthy means |
 |---|---|---|
-| rab-api (compose) | `wget -qO- http://localhost:3000/healthz` every 30 s, 15 retries, `start_period` 900 s | the process answers HTTP (process-alive only: no database, no Redis; it only listens after the boot gates passed) |
+| rab-api (compose) | `wget -qO- http://localhost:3000/healthz` every 30 s, 15 retries, `start_period` 900 s | the process answers HTTP and the posture monitor has seen no drift (memory only: no database, no Redis; it only listens after the boot gates passed); 503 `security-posture-drift` after drift |
 | rab-api readiness | `GET /readyz` (not a container check) | the database ping, a NEW `crewflow_owner` login, Redis PING (all three cached 15-30 s per process, `HEALTH_READYZ_CACHE_SECONDS`), the security posture unchanged since boot, and the upgrade status (always `up`; `upgradeFailed` true or false); 503 otherwise |
 | rab-worker (compose) | `worker-bundle-health.cjs` every 30 s, 3 retries, `start_period` 120 s | the Worker's own health probe |
 | rab-redis (compose) | PING as the PING-only `healthcheck` ACL user | Redis answers |
@@ -560,8 +560,10 @@ Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the
 
 A `/readyz` that turns unready after boot because of `security-posture-drift` stays unready until a restart passes
 the boot checks again: treat it as an incident (someone changed database security objects), not a flake. The running
-posture check runs every 30 minutes (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, never more often than every 15), so a
-change is seen within that interval. The container check (`/healthz`) does not turn unhealthy on drift: alert on `/readyz`.
+posture check runs every 30 minutes by default (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, 1-60; above 30 is warned
+about at start; below 15 keeps the database awake), so a change is seen within that interval. The container check
+(`/healthz`) turns unhealthy on drift too (from memory, no query), so compose marks rab-api unhealthy after 15 failed
+probes (about 7.5 minutes).
 Each `/readyz` request can wake the database (at most once per 15-30 s per API process); poll it no more often than the
 alerting needs if the database should be able to sleep.
 

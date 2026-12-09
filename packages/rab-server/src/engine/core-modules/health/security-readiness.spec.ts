@@ -8,7 +8,7 @@ import { registerSecurityReadiness, resetSecurityReadinessForTests, securityRead
 
 /**
  * Owner-login architecture: Agent 3's semantic posture monitor and audit sink, wired by the API and the Worker. Drift turns
- * /readyz unready (/healthz is process-alive only); an invalid sink configuration refuses to start; no baseline = no monitor (said once).
+ * /readyz unready (and /healthz 503, from memory); an invalid sink configuration refuses to start; no baseline = no monitor (said once).
  */
 describe('security readiness (posture monitor → /readyz)', () => {
   afterEach(() => resetSecurityReadinessForTests());
@@ -66,6 +66,15 @@ describe('security readiness (posture monitor → /readyz)', () => {
     expect(started.monitor).toBeNull();
     expect(lines.join('\n')).toMatch(/no boot posture baseline was read/);
     expect(securityReady()).toBe(true);
+  });
+
+  it('startSecurityPostureMonitoring: a bad SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES refuses to start even with no baseline (fail closed)', () => {
+    for (const bad of ['61', '0', 'abc', '1.5']) {
+      expect(() =>
+        startSecurityPostureMonitoring({ dataSource: {} as never, baseline: undefined, processLabel: 'worker process', env: { SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: bad }, log: () => undefined }),
+      ).toThrow(/whole number of minutes between 1 and 60/);
+    }
+    expect(startSecurityPostureMonitoring({ dataSource: {} as never, baseline: undefined, processLabel: 'worker process', env: { SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '1' }, log: () => undefined }).monitor).toBeNull();
   });
 
   it('with a baseline: the monitor is started, registered as readiness, and drift (a changed posture) turns readiness false', async () => {

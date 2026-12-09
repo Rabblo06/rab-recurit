@@ -7,8 +7,8 @@ import { upgradeStatusIndicator } from './upgrade-status';
 import { UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
 /**
- * GET /readyz (idle-quiet, perf/idle-health-readyz). /healthz became process-alive only (no Postgres, no Redis, like
- * Twenty's `health.check([])`); everything it used to check moved here, unchanged in WHAT it protects, changed only in WHEN:
+ * GET /readyz (idle-quiet, perf/idle-health-readyz). /healthz became process-alive plus the in-memory posture flag (no
+ * Postgres, no Redis); every other check it used to make moved here, unchanged in WHAT it protects, changed only in WHEN:
  *
  *  - dependencies, probed together and the result reused for HEALTH_READYZ_CACHE_SECONDS (15-30 s, default 20), single
  *    flight, so at most one probe set per window whatever the request rate, and none at all while nobody asks:
@@ -53,6 +53,14 @@ export interface ReadinessOptions {
 /** The API's Redis PING (production: the throttler's client). Rejects when Redis does not answer. */
 export const READINESS_REDIS_PING = Symbol('READINESS_REDIS_PING');
 export type ReadinessRedisPing = () => Promise<unknown>;
+
+/**
+ * The posture monitor's verdict as a health entry: memory only (security-readiness.ts), no database, no Redis. Shared by
+ * /readyz and /healthz, so posture drift still turns the container health check unhealthy (security review F1 on #384).
+ */
+export function securityIndicator(): HealthIndicatorResult {
+  return securityReady() ? { security: { status: 'up' } } : { security: { status: 'down', reason: 'security-posture-drift' } };
+}
 
 @Injectable()
 export class ReadinessService implements OnApplicationBootstrap {
@@ -106,7 +114,7 @@ export class ReadinessService implements OnApplicationBootstrap {
   }
 
   private security(): HealthIndicatorResult {
-    return securityReady() ? { security: { status: 'up' } } : { security: { status: 'down', reason: 'security-posture-drift' } };
+    return securityIndicator();
   }
 
   /** Cached (probeCacheMs, monotonic clock) and single-flight. */

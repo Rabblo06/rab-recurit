@@ -31,7 +31,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *     check stays 200 (asserted below: `database` is STILL up while the login is broken);
  *   - now: `databaseLogin` opens a NEW connection, sees 28P01 / 28000, and the readiness check answers 503, fixed text only;
  *   - restored: the next probe after the 5 s cache logs in again and it is 200.
- * Idle-quiet (perf/idle-health-readyz): this check moved from /healthz (now process-alive only) to /readyz. The real /readyz
+ * Idle-quiet (perf/idle-health-readyz): this check moved from /healthz (now process-alive plus the posture flag) to /readyz. The real /readyz
  * controller and ReadinessService are used, with the readiness cache at 0 here so only the indicator's own 5 s cache and
  * single flight bound the logins (production reuses a probe set for 15-30 s on top; readiness.spec.ts). Redis is not under
  * test (a constant PONG). A throw-away login (`cf_hz_<hex>`) is created for this file and dropped afterwards; no shared login

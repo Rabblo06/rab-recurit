@@ -493,7 +493,7 @@ Source: `packages/rab-server/src/engine/core-modules/health/health.controller.ts
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
-| GET | `/healthz` | — | Not throttled (process-alive only) | `check` |
+| GET | `/healthz` | — | Not throttled (process-alive + in-memory posture flag) | `check` |
 
 </Accordion>
 
