@@ -10635,6 +10635,15 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   full queue, per-user isolation, 72 h too-old, dismiss, discard, logout clear), `test/offline_ui_test.dart` (fixed card,
   no ticking, clock-out after a saved clock-in, saved clock-out disables the action; logout guard stay / discard / no
   queue; banner and saved-actions rows, dismiss only for refused rows).
+- **Security review fix (2026-12-09, M-1).** Logout no longer deletes a punch the server never received. Before: only
+  `pending` blocked logout, so a punch marked too old (72 h) or parked (refused as malformed even alone) was deleted
+  silently at logout and the pay it carried was lost with no trace. Now `clearIfNothingUnsent` / `clearForLogout` keep
+  the queue while any entry is pending, too old or parked (`QueuedPunch.isUnacknowledged`), and the guard asks ("could
+  not be sent. Tell your manager ... If you log out now it will be discarded"); only the explicit discard deletes them.
+  Server-refused results (the server has them) are still deleted without asking. `hasUnsent` (new punches saved after the
+  waiting ones) is unchanged. Tests: a too-old and a parked punch block logout until discardAll; refused-only clears.
+- **Residual (review L-1).** A Keystore reset (`resetOnError`) wipes secure storage, unsent punches included, without
+  warning; the logout guard then sees an empty queue. Tracked for the sync PR; the server never received them either way.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or

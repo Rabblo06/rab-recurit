@@ -412,13 +412,47 @@ void main() {
     );
 
     test(
-      'logout with only results left deletes them (nothing stays at rest)',
+      'a too-old or parked punch blocks logout (the server never received it); only discardAll deletes it',
       () async {
         final c = await enabled();
         await clockIn(c);
         boot.advance(OfflineLimits.maxSyncDelay + const Duration(minutes: 1));
         await c.markTooOld();
-        expect(await c.clearForLogout(), isTrue);
+        expect(c.hasUnsent, isFalse);
+        expect(c.unacknowledgedCount, 1);
+        expect(await c.clearForLogout(), isFalse);
+        expect(secure[OfflineQueueStore.queueKey('user-a')], isNotNull);
+        await OfflineQueueStore().update(
+          'user-a',
+          (all) => [for (final e in all) e.withState(QueuedPunchState.parked)],
+        );
+        final reloaded = controller();
+        await reloaded.ready;
+        expect(reloaded.entries.single.state, QueuedPunchState.parked);
+        expect(await reloaded.clearForLogout(), isFalse);
+        expect(reloaded.unacknowledgedCount, 1);
+        await reloaded.discardAll();
+        expect(await reloaded.clearForLogout(), isTrue);
+        expect(secure.keys.where((k) => k.contains('user-a')), isEmpty);
+      },
+    );
+
+    test(
+      'logout with only server-refused results left deletes them (nothing stays at rest)',
+      () async {
+        final c = await enabled();
+        await clockIn(c);
+        await OfflineQueueStore().update(
+          'user-a',
+          (all) => [
+            for (final e in all)
+              e.withState(QueuedPunchState.rejected, code: 'X_Y'),
+          ],
+        );
+        final reloaded = controller();
+        await reloaded.ready;
+        expect(reloaded.unacknowledgedCount, 0);
+        expect(await reloaded.clearForLogout(), isTrue);
         expect(secure.keys.where((k) => k.contains('user-a')), isEmpty);
       },
     );

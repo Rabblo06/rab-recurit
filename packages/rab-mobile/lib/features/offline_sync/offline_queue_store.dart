@@ -156,12 +156,14 @@ class OfflineQueueStore {
   });
 
   /// Logout once nothing is waiting: under the lock, re-reads the stored queue and deletes the queue and ticket only
-  /// when it holds no pending entry and is readable. Returns null when it cleared, otherwise what is stored (nothing is
+  /// when it is readable and holds no entry the server never received (pending, too old or parked; only server-refused
+  /// results are deleted without asking). Returns null when it cleared, otherwise what is stored (nothing is
   /// deleted). A storage error propagates (the caller refuses to log out silently).
   Future<OfflineQueueSnapshot?> clearIfNothingUnsent(String userId) =>
       _locked(() async {
         final snapshot = await _load(userId);
-        if (snapshot.unreadable || snapshot.entries.any((e) => e.isPending)) {
+        if (snapshot.unreadable ||
+            snapshot.entries.any((e) => e.isUnacknowledged)) {
           return snapshot;
         }
         await _storage.delete(key: queueKey(userId));
