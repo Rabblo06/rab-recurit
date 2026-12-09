@@ -13269,3 +13269,41 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   commit (faster than before for email, statements and report exports). The report-export expired-file sweep runs only on
   runs that happen (a built export schedules a wake 24 h + 60 s later for its deletion). Owner may veto by lowering the
   `WORKER_*_INTERVAL_SECONDS` values (bounds 1-3600 s) in both compose files.
+
+## Attendance list — effective-role check and JIT off (branch perf/attendance-list, 2026-12-09; no new SQL objects, no migration)
+- **Problem (measured locally, crewtest stack, 4,797 attendance rows, one Internal Manager, runtime login under RLS):**
+  `GET /attendance?limit=50` p95 ~1.7-1.9 s and Postgres OOM-killed under 8 concurrent clients. Root cause: the list joined
+  the effective job role on a COALESCE expression (`JOIN job_role jr ON jr.id = COALESCE(ssr.job_role_id, s.job_role_id)`,
+  added with per-person roles). PostgreSQL cannot estimate that join (28 rows estimated, 4,797 real), so it chose a nested
+  loop comparing every `core."user"` row with every attendance row (9.6 million comparisons, ~0.9 s for the page and ~0.6 s
+  again for the page-1 count). The RLS sub-plans also pushed the cost past `jit_above_cost`, adding ~0.14-0.24 s of JIT
+  compilation and LLVM memory to each statement in every backend.
+- **Change:** `AttendanceService.list` (SQL in `attendance-list-sql.ts`): (1) the inner join to the effective role becomes
+  the last WHERE condition `(SELECT jr.id FROM job_role jr WHERE jr.id = COALESCE(ssr.job_role_id, s.job_role_id)) IS NOT
+  NULL` in the count and the page-key statement; (2) the count and the page keys share one FROM (the count now also joins
+  shift_assignment, a NOT NULL same-workspace foreign key, so the total is exactly the rows the pages walk); (3) two steps
+  as `listMyHistory`: the page's ids, then the summary row of exactly those ids (fenced LATERAL, `WITH ORDINALITY` keeps the
+  order); (4) `set_config('jit', 'off', true)` for this transaction (decision 49 a, same as `listMyHistory`,
+  `OfferService.listMine`, `SearchService`).
+- **Controls unchanged:** permission check (`attendance.view`, layer 2), the resource scope as the FIRST WHERE condition
+  (layer 3), field policy (no filter/sort on hidden money), RLS on every joined table (layers 4/5: attendance's staff/venue
+  predicate, staff_profile, user, shift, venue, shift_assignment, shift_staff_role, job_role, payroll_record) — every join
+  that could narrow the row set is still an inner join. The role check keeps exactly the same rows: `job_role.id` is the
+  primary key (at most one match), and a missing or RLS-hidden role drops the row as before. The hydrate step only
+  receives ids from the scoped statement of the same transaction and re-applies the read scope itself (defence in depth).
+  JIT off is a planner setting of this transaction only: no role, RLS, search_path or tenant GUC change.
+- **Disclosure:** none new. Same page rows, same order, same fields. The page-1 total now equals exactly the rows the pages
+  walk; it can only be lower than before, and only where the old count included a row the page itself could never return
+  (a shift_assignment hidden by RLS, or attendance.shift_id / staff_profile_id differing from its seat's). Accepted
+  residual (correctness, not disclosure): under READ COMMITTED a row updated between the keys and the hydrate statement is
+  shown with its new values (e.g. a status that no longer matches the filter); scope and RLS are re-checked in the hydrate
+  step, so it never shows a row the caller may not list.
+- **Tests:** `attendance-list-query-shape.integration.spec.ts` (row-set and order equivalence with the frozen former
+  statements for every sort, direction, filter and page walk, as an Internal Manager, a co-manager and a Venue Manager;
+  per-person role names; another manager's staff, another venue and another organisation never appear; the hydrate step
+  returns nothing for out-of-scope or foreign ids, and the service's own hydrate statement returns nothing when out-of-scope ids
+  are swapped into it (created_by scope, co-manager, venue scope); a foreign staff profile naming the manager as creator
+  never appears (RLS alone rejects it); statement shape: JIT off first, page 1 = 3 statements, later pages 2, the
+  same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
+  Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
+  `w5-timeline-field-permissions`.
