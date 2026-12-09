@@ -592,10 +592,28 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
     expect(await admin.query(`SELECT 1 FROM core.shift_party WHERE party_name = 'Never stored' AND organisation_id = $1`, [a.organisationId])).toEqual([]);
   });
 
-  it('owner decision 39 on the per-person path (review F3): a Venue Manager names a role they just created (default 0) for one person; at approval that person is refused REQUEST_ROLE_UNPRICED with no seat and no offer, and the others are still sent', async () => {
+  it('owner decision 102.1 (b): a Venue Manager naming a role they just created (default 0) for one person is refused at SUBMISSION (409 REQUEST_ROLE_UNPRICED); nothing is written', async () => {
+    const shiftRole = await scheduling.createJobRole(ctxA, { name: `Busser ${SFX}`, defaultRatePence: 1500 } as never);
+    const unpriced = (await createRole({ venueId, name: `Unpriced at submit ${SFX}` }).expect(201)).body as { id: string };
+    expect(await admin.query(`SELECT default_rate_pence FROM ${await jobRoleTable()} WHERE id = $1`, [unpriced.id])).toEqual([{ default_rate_pence: '0' }]);
+    const time = window();
+    const refused = await asVm('/rest/v1/shifts/request')
+      .send({
+        venueId, jobRoleId: shiftRole.id, ...time, staffRequired: 2, staffProfileIds: [staff.profileId, teammate.profileId],
+        staffAssignments: [{ staffProfileId: staff.profileId, jobRoleId: unpriced.id, ...time }],
+      })
+      .expect(409);
+    expect(refused.body.code).toBe('REQUEST_ROLE_UNPRICED');
+    // No request shift with the shift role, no per-person role row and no submission audit for it.
+    expect(await admin.query(`SELECT count(*)::int AS n FROM core.shift_staff_role WHERE job_role_id = $1`, [unpriced.id])).toEqual([{ n: 0 }]);
+    expect(await admin.query(`SELECT count(*)::int AS n FROM ${siblingTable(await jobRoleTable(), 'shift')} WHERE job_role_id = $1`, [shiftRole.id])).toEqual([{ n: 0 }]);
+  });
+
+  it('owner decision 39 on the per-person path (review F3), defence in depth: a per-person role priced at submission whose rate is removed before approval is refused REQUEST_ROLE_UNPRICED at approval with no seat and no offer, and the others are still sent', async () => {
     const shiftRole = await scheduling.createJobRole(ctxA, { name: `Barback ${SFX}`, defaultRatePence: 1500 } as never);
     const unpriced = (await createRole({ venueId, name: `Unpriced ${SFX}` }).expect(201)).body as { id: string };
-    expect(await admin.query(`SELECT default_rate_pence FROM ${await jobRoleTable()} WHERE id = $1`, [unpriced.id])).toEqual([{ default_rate_pence: '0' }]);
+    // A manager prices the new role, the Venue Manager submits, then the rate is taken away again before approval.
+    await admin.query(`UPDATE ${await jobRoleTable()} SET default_rate_pence = 1600 WHERE id = $1`, [unpriced.id]);
     const time = window();
     const shiftId = (
       await asVm('/rest/v1/shifts/request')
@@ -605,6 +623,7 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
         })
         .expect(201)
     ).body.id as string;
+    await admin.query(`UPDATE ${await jobRoleTable()} SET default_rate_pence = 0 WHERE id = $1`, [unpriced.id]);
 
     const approved = await offers.approveShiftRequest(ctxA, shiftId, {});
     expect(approved.results.find((r) => r.staffProfileId === staff.profileId)).toMatchObject({ ok: false, code: 'REQUEST_ROLE_UNPRICED' });

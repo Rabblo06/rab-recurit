@@ -13056,3 +13056,31 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
+
+- **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.
+- **102.1, submission (b):** `SchedulingService.submitRequest` now prices every per-person role (core.shift_staff_role) at
+  submission with the same rule as approval and confirmation (`resolveRequestRolePayRate`: the venue rate in force on
+  THAT person's start, organisation-local, decision 40 → the role default; £0 or none → 409 `REQUEST_ROLE_UNPRICED`,
+  decision 39), exactly as the request's own role was already priced there (409 `PAY_RATE_REQUIRED`). Nothing is written
+  on a refusal (no shift, no request staff, no role rows, no audit). Approval and confirmation keep refusing as defence
+  in depth. Nothing is stored at submission: the rate is still snapshotted at confirmation only (§1 A6).
+  Consequence: a role a Venue Manager creates from the request form (#364, unpriced by design) can be named on a request
+  only after a manager prices it.
+- **102.2, cross-day replacement / standby (c):** `applyOfferConfirmation` keeps judging the rate window on the seat's
+  booked start before the replacement/standby trim (#311's choice, one implementation). When the trim moved the start
+  (`UPDATE ... RETURNING lower(period)`), the seat rate is resolved on the trimmed start too; if the two differ the
+  confirmation is refused with 409 `SEAT_RATE_DAY_AMBIGUOUS` and the whole transaction (offer claim, seat claim, trim)
+  rolls back. A refusal on the later day (no rate in force) propagates as a refusal. Same organisation-local day gives the
+  same rate by construction; undated sources (the shift's own rate) can never differ. No payroll rule is invented: when
+  two candidate rates disagree, nothing is picked.
+- **Actor → action → consequence closed:** a manager confirming a replacement after local midnight on a seat whose rate
+  changes at that midnight would have frozen the earlier day's rate without anyone choosing it; now they must align the
+  rate dates first. A Venue Manager can no longer submit a request whose per-person role has no pay rate.
+- **SQL:** none new. The one changed runtime statement is the existing trim `UPDATE`, which now also returns
+  `lower(period) AS starts_at` (`RETURNING` only; same `WHERE`, same `SET`).
+- **Tests:** `request-party-roles.spec.ts`: submission refused for a £0 default, no default, and a £0 venue rate in force
+  (nothing written, no audit); the per-person role is priced on that person's own start; confirmation refused with
+  `SEAT_RATE_DAY_AMBIGUOUS` when the rates differ across the local midnight (both days priced, no snapshot); the agree
+  case confirms at the common rate; a later-day refusal refuses; an untrimmed replacement is priced once.

@@ -53,7 +53,7 @@ import { Shift } from '../entities/shift.entity';
 import { ShiftRequestStaff } from '../entities/shift-request-staff.entity';
 import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
-import { resolvePayRate } from '../utils/resolve-pay-rate';
+import { resolvePayRate, resolveRequestRolePayRate } from '../utils/resolve-pay-rate';
 import { SHIFT_PARTY_NAME_MAX } from '../../../database/typeorm/core/shift-party-staff-role-sql';
 import { VenueService } from '../../venue/services/venue.service';
 import { AvailabilityService } from './availability.service';
@@ -1255,6 +1255,13 @@ export class SchedulingService {
         jobRoleId: dto.jobRoleId,
         startsAt: dto.startsAt,
       });
+      // Owner decision 102.1 (b), "refuse when unsure": a per-person role is priced at submission too, exactly like the
+      // request's own role above — no rate in force on that person's start (organisation-local, decision 40) or a £0 rate
+      // is refused now (409 REQUEST_ROLE_UNPRICED), not only at approval and confirmation, which keep refusing as defence in
+      // depth. Nothing is stored here: the rate is still resolved, and snapshotted, at confirmation (§1 A6).
+      for (const [staffProfileId, roleId] of staffRoles) {
+        await resolveRequestRolePayRate(manager, { venueId: dto.venueId, jobRoleId: roleId, startsAt: windows.get(staffProfileId)!.startsAt });
+      }
 
       const shift = manager.create(Shift, {
         organisationId: ctx.organisationId!,

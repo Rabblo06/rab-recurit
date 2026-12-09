@@ -8,7 +8,7 @@ import { validate } from 'class-validator';
 
 import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
-import { applyOfferConfirmation } from '../../offer/services/apply-offer-confirmation';
+import { applyOfferConfirmation, SEAT_RATE_DAY_AMBIGUOUS } from '../../offer/services/apply-offer-confirmation';
 import { StaffProfile } from '../../staff/entities/staff-profile.entity';
 import { STAFF_TIME_OFF_BLOCK_SQL } from '../../staff/services/staff-time-off-check';
 import { CreateShiftAndSendDto } from '../../offer/dto/create-shift-and-send.dto';
@@ -46,13 +46,18 @@ const staffUserId = randomUUID();
 function fixture() {
   const duplicate = jest.fn().mockResolvedValue(null);
   const unpricedCount = jest.fn().mockResolvedValue(0);
-  const qb: any = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), getOne: duplicate, getCount: unpricedCount };
+  const qb: any = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), orderBy: jest.fn().mockReturnThis(), getOne: duplicate, getCount: unpricedCount };
   const roles = new Map<string, Partial<JobRole>>([
     [roleId, { id: roleId, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Waiter', archivedAt: null }],
-    [otherRole, { id: otherRole, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Bartender', archivedAt: null }],
+    [otherRole, { id: otherRole, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, name: 'Bartender', archivedAt: null, defaultRatePence: 1700 }],
   ]);
   const manager: any = {
-    query: jest.fn(async (sql: string) => (sql.includes('owner_user_id') ? [{ owner_user_id: ownerUserId }] : [])),
+    query: jest.fn(async (sql: string) => {
+      if (sql.includes('owner_user_id')) return [{ owner_user_id: ownerUserId }];
+      // Decision 40: the organisation-local day of a per-person role's start (decision 102.1 prices it at submission).
+      if (sql.includes('AT TIME ZONE')) return [{ day: '2027-01-04' }];
+      return [];
+    }),
     createQueryBuilder: jest.fn().mockReturnValue(qb),
     create: jest.fn((_type: unknown, row: object) => row),
     save: jest.fn(async (row: object) => ({ id: randomUUID(), ...row })),
@@ -317,6 +322,39 @@ describe('SchedulingService.submitRequest: party name and per-person roles', () 
     expect(manager.save).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['no venue rate and a £0 default', { defaultRatePence: 0 }],
+    ['no venue rate and no default at all', { defaultRatePence: undefined }],
+  ])('decision 102.1 (b): 409 REQUEST_ROLE_UNPRICED at submission for a per-person role with %s; nothing is written', async (_label, patch) => {
+    const { service, manager, roles } = fixture();
+    roles.set(otherRole, { ...roles.get(otherRole), ...patch });
+    await expect(service.submitRequest(ctx, {
+      ...base, staffProfileIds: [staffId], staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, startsAt: base.startsAt, endsAt: base.endsAt }],
+    })).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+    expect(manager.save).not.toHaveBeenCalled();
+    expect(manager.insert).not.toHaveBeenCalled();
+    expect(service.auditService.record).not.toHaveBeenCalled();
+  });
+
+  it('decision 102.1 (b): a per-person venue rate of £0 in force on that person\'s start is refused at submission', async () => {
+    const { service, manager, qb } = fixture();
+    qb.getOne.mockResolvedValueOnce({ payRatePence: 0 });
+    await expect(service.submitRequest(ctx, {
+      ...base, staffProfileIds: [staffId], staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, startsAt: base.startsAt, endsAt: base.endsAt }],
+    })).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('decision 102.1 (b): the per-person role is priced on THAT person\'s own start (organisation-local day), not the request start', async () => {
+    const { service, manager } = fixture();
+    await service.submitRequest(ctx, {
+      ...base, staffProfileIds: [staffId], staffAssignments: [{ staffProfileId: staffId, jobRoleId: otherRole, startsAt: '2027-01-04T22:00:00Z', endsAt: '2027-01-05T02:00:00Z' }],
+    });
+    const dayCalls = manager.query.mock.calls.filter(([sql]: [string]) => sql.includes('AT TIME ZONE'));
+    expect(dayCalls.map(([, params]: [string, unknown[]]) => params)).toEqual([['2027-01-04T22:00:00.000Z']]);
+    expect(manager.save).toHaveBeenCalledTimes(1);
+  });
+
   it('403 without staffing_request:create', async () => {
     const { service, manager } = fixture();
     service.permissions.userHasPermission.mockResolvedValue(false);
@@ -512,42 +550,78 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, expect.anything(), expect.anything());
   });
 
-  it('F1 / decision 102.2: a replacement approved after local midnight takes the rate in force on the seat window start BEFORE the replacement/standby trim', async () => {
-    // Organisation in Europe/Paris (UTC+1 in January). The seat starts 23:30 local on 4 Jan (22:30Z); the replacement is
-    // approved at 00:30 local on 5 Jan (23:30Z), so the trim moves the seat's start to now() = 5 Jan local. Venue rate A
-    // (1800) ends 4 Jan, rate B (2500) starts 5 Jan. Both instants are 4 Jan in UTC: only the pre-trim, organisation-local
-    // day picks A; a regression to the trimmed start would pick B.
+  /**
+   * Decision 102.2 (c), "refuse when unsure". Organisation in Europe/Paris (UTC+1 in January). The seat starts 23:30 local on
+   * 4 Jan (22:30Z); the replacement is approved at 00:30 local on 5 Jan (23:30Z), so the trim moves the seat's start to
+   * now() = 5 Jan local. Both instants are 4 Jan in UTC: only organisation-local days tell them apart.
+   */
+  function crossDayReplacement(rateOn: (day: string) => number) {
+    const f = confirmFixture(otherRole);
+    f.offer.offerKind = 'replacement';
+    f.assignment.period = '["2027-01-04 22:30:00+00","2027-01-05 04:00:00+00")';
+    const parisDay = (iso: string) => new Date(new Date(iso).getTime() + 3_600_000).toISOString().slice(0, 10);
+    const days: string[] = [];
+    const base = f.manager.query.getMockImplementation()!;
+    f.manager.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql === STAFF_TIME_OFF_BLOCK_SQL) return base(sql, params);
+      if (sql.includes('AT TIME ZONE')) return [{ day: parisDay(String(params![0])) }];
+      // The trim: the database moves the seat's start to the approval instant and returns it (UPDATE -> [rows, count]).
+      if (sql.includes('SET period = tstzrange(now()')) return [[{ starts_at: '2027-01-04T23:30:00Z' }], 1];
+      if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'in_progress' }], 1];
+      return base(sql, params);
+    });
+    f.qb.andWhere.mockImplementation((clause: string, p?: { day?: string }) => {
+      if (clause.startsWith('r.effective_from <=') && p?.day) days.push(p.day);
+      return f.qb;
+    });
+    f.qb.getOne.mockImplementation(async () => ({ payRatePence: rateOn(days[days.length - 1]!) }));
+    return { f, days };
+  }
+
+  it('decision 102.2 (c): a replacement whose rate differs between the booked start\'s day and its own start\'s day is refused (409 SEAT_RATE_DAY_AMBIGUOUS); nothing is snapshotted', async () => {
     jest.useFakeTimers({ now: new Date('2027-01-04T23:30:00Z') });
     try {
-      const f = confirmFixture(otherRole);
-      f.offer.offerKind = 'replacement';
-      f.assignment.period = '["2027-01-04 22:30:00+00","2027-01-05 04:00:00+00")';
-      const parisDay = (iso: string) => new Date(new Date(iso).getTime() + 3_600_000).toISOString().slice(0, 10);
-      const days: string[] = [];
-      const base = f.manager.query.getMockImplementation()!;
-      f.manager.query.mockImplementation(async (sql: string, params?: unknown[]) => {
-        if (sql === STAFF_TIME_OFF_BLOCK_SQL) return base(sql, params);
-        if (sql.includes('AT TIME ZONE')) return [{ day: parisDay(String(params![0])) }];
-        // The database's view after the trim (were anything to re-read it): the seat now starts at the approval instant.
-        if (sql.includes('SELECT lower(period)')) return [{ starts_at: '2027-01-04T23:30:00Z' }];
-        if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'in_progress' }], 1];
-        return base(sql, params);
-      });
-      f.qb.andWhere.mockImplementation((clause: string, p?: { day?: string }) => {
-        if (clause.startsWith('r.effective_from <=') && p?.day) days.push(p.day);
-        return f.qb;
-      });
-      f.qb.getOne.mockImplementation(async () => ({ payRatePence: days[days.length - 1]! <= '2027-01-04' ? 1800 : 2500 }));
+      // Venue rate A (1800) ends 4 Jan, rate B (2500) starts 5 Jan.
+      const { f, days } = crossDayReplacement((day) => (day <= '2027-01-04' ? 1800 : 2500));
+      await expect(confirm(f)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: SEAT_RATE_DAY_AMBIGUOUS }) });
+      // Both days were priced: the booked start's (4 Jan) first, then the trimmed start's (5 Jan).
+      expect(days).toEqual(['2027-01-04', '2027-01-05']);
+      expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: expect.anything() }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
+  it('decision 102.2 (c): agree case: the same rate on both days confirms at that rate, judged on the pre-trim start first (#311)', async () => {
+    jest.useFakeTimers({ now: new Date('2027-01-04T23:30:00Z') });
+    try {
+      const { f, days } = crossDayReplacement(() => 1800);
       await confirm(f);
-
-      // The trim ran (replacement), yet the rate window was judged on the pre-trim start's local day: 4 Jan -> rate A.
       expect(f.manager.query.mock.calls.some(([sql]: [string]) => sql.includes('SET period = tstzrange(now()'))).toBe(true);
-      expect(days).toEqual(['2027-01-04']);
+      expect(days).toEqual(['2027-01-04', '2027-01-05']);
       expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1800 }));
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('decision 102.2 (c): a later-day refusal (no rate in force then) also refuses the confirmation', async () => {
+    jest.useFakeTimers({ now: new Date('2027-01-04T23:30:00Z') });
+    try {
+      const { f } = crossDayReplacement((day) => (day <= '2027-01-04' ? 1800 : 0));
+      await expect(confirm(f)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: REQUEST_ROLE_UNPRICED }) });
+      expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: expect.anything() }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('decision 102.2 (c): a replacement whose start was not trimmed (no row returned) is priced once, on its booked start', async () => {
+    const f = confirmFixture(otherRole);
+    f.offer.offerKind = 'replacement';
+    await confirm(f);
+    expect(f.dayQueries).toEqual([['2027-01-04T21:00:00.000Z']]);
+    expect(f.manager.update).toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: 1800 }));
   });
 
   it('decision 40 (#349): the per-person venue rate window uses the ORGANISATION-LOCAL date of the seat window start, both ends inclusive', async () => {
