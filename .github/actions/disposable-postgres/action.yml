@@ -83,6 +83,7 @@ runs:
           # takes its password; never on a command line. Nothing else about either role changes.
           rot="${RUNNER_TEMP}/disposable-pg/rotate"
           mkdir -p "${rot}"
+          trap 'rm -rf "${rot}"' EXIT
           printf '%s' "${su_pass}" > "${rot}/su"
           printf '%s' "${owner_pass}" > "${rot}/owner"
           docker cp "${rot}/su" disposable-postgres:/tmp/rotate-su

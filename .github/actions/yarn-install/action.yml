@@ -3,9 +3,12 @@ description: >-
   Sets up Node + Corepack and installs the workspace dependencies. CI audit 2026-12-09 (E): node_modules and
   .yarn/install-state.gz are cached under a key of the OS, the exact Node version, yarn.lock and every input that can
   change what `yarn install` links (the Yarn release, patches, .yarnrc.yml, the root and workspace manifests). On an EXACT
-  hit the install is skipped: the restored tree is byte-for-byte what `yarn install --immutable` produced for the same
-  inputs. Anything else (a partial hit or a miss) runs `yarn install --immutable` as before and then saves the fresh tree
-  right after the install, before any build or test step can write into node_modules.
+  hit the install is skipped: the restored tree (the root node_modules and every workspace's own node_modules, where the
+  node-modules linker puts versions it cannot hoist) is what `yarn install --immutable` produced for the same inputs on
+  a clean checkout. There are no restore-keys: a miss never installs on top of an older tree, it runs
+  `yarn install --immutable` from scratch as before and then saves the fresh tree right after the install, before any
+  build or test step can write into node_modules. packages/rab-website is not a Yarn workspace (it has its own npm
+  lockfile), so its node_modules is excluded.
 
 runs:
   using: composite
@@ -29,18 +32,17 @@ runs:
         set -euo pipefail
         # Fail closed: without a Node version or an input hash the key could match a tree built for something else.
         [ -n "${NODE_VERSION}" ] && [ -n "${INPUTS_HASH}" ] || { echo "cannot compute the node_modules cache key" >&2; exit 1; }
-        echo "prefix=node-modules-v1-${RUNNER_OS}-${RUNNER_ARCH}-node${NODE_VERSION}-" >> "$GITHUB_OUTPUT"
-        echo "key=node-modules-v1-${RUNNER_OS}-${RUNNER_ARCH}-node${NODE_VERSION}-${INPUTS_HASH}" >> "$GITHUB_OUTPUT"
+        echo "key=node-modules-v2-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS:-noimage}-node${NODE_VERSION}-${INPUTS_HASH}" >> "$GITHUB_OUTPUT"
 
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: modules
       with:
         path: |
           node_modules
+          packages/*/node_modules
+          !packages/rab-website/node_modules
           .yarn/install-state.gz
         key: ${{ steps.key.outputs.key }}
-        restore-keys: |
-          ${{ steps.key.outputs.prefix }}
 
     - name: Get Yarn cache directory
       if: steps.modules.outputs.cache-hit != 'true'
@@ -73,5 +75,7 @@ runs:
       with:
         path: |
           node_modules
+          packages/*/node_modules
+          !packages/rab-website/node_modules
           .yarn/install-state.gz
         key: ${{ steps.key.outputs.key }}

@@ -18,6 +18,19 @@ inputs:
   name:
     description: Artifact name (one per HWS mode per run)
     required: true
+  expected-sha256:
+    description: >-
+      mode=restore only, and required there: the archive SHA-256 the build job reported as its job output (the build
+      action's sha256 output, passed through needs.<build job>.outputs). It is stored by GitHub with the build job, not in
+      the artifact, so an archive that was not produced by that build job (altered, replaced, from another run or built in
+      another HWS mode) cannot pass even with a matching manifest.
+    required: false
+    default: ''
+
+outputs:
+  sha256:
+    description: mode=build only. SHA-256 of the uploaded data-directory archive.
+    value: ${{ steps.snapshot.outputs.sha256 }}
 
 runs:
   using: composite
@@ -27,9 +40,13 @@ runs:
       env:
         MODE: ${{ inputs.mode }}
         NAME: ${{ inputs.name }}
+        EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
       run: |
         case "$MODE" in build|restore) ;; *) echo "test-database: mode must be build or restore" >&2; exit 1 ;; esac
         [[ "$NAME" =~ ^test-db-[a-z0-9-]+$ ]] || { echo "test-database: bad artifact name" >&2; exit 1; }
+        if [ "$MODE" = restore ]; then
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "test-database: restore needs the build job's archive sha256" >&2; exit 1; }
+        fi
 
     # ---------------------------------------------------------------------------------------------------------- build
     - if: inputs.mode == 'build'
@@ -42,6 +59,7 @@ runs:
         TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
       run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
     - name: Snapshot the stopped cluster
+      id: snapshot
       if: inputs.mode == 'build'
       shell: bash
       run: |
@@ -61,6 +79,7 @@ runs:
           echo "hws=${HWS_RUNTIME_ENABLED:-unset}"
           echo "sha256=$(sha256sum "$out/pgdata.tar.zst" | cut -d' ' -f1)"
         } > "$out/manifest"
+        grep '^sha256=' "$out/manifest" >> "$GITHUB_OUTPUT"
         cat "$out/manifest" "$out/test-database.env"
         ls -l "$out"
         docker rm -f disposable-postgres > /dev/null
@@ -82,10 +101,14 @@ runs:
     - name: Check the snapshot belongs to this run, image and HWS mode
       if: inputs.mode == 'restore'
       shell: bash
+      env:
+        EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
       run: |
         set -euo pipefail
         dir="${RUNNER_TEMP}/test-db-artifact"
         m() { sed -n "s/^$1=//p" "$dir/manifest"; }
+        # First the binding that does not come from the artifact: the hash the build job reported.
+        [ "$(sha256sum "$dir/pgdata.tar.zst" | cut -d' ' -f1)" = "${EXPECTED_SHA256}" ] || { echo "snapshot archive is not the one the build job produced" >&2; exit 1; }
         want_image="$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" postgres-16)"
         [ "$(m commit)" = "${GITHUB_SHA}" ] || { echo "snapshot built from another commit" >&2; exit 1; }
         [ "$(m image)" = "${want_image}" ] || { echo "snapshot built on another PostgreSQL image" >&2; exit 1; }

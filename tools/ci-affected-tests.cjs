@@ -15,8 +15,9 @@
  *   affected  pull request whose every relevant change is a .ts source file of the project, added or modified. Runs the
  *             tests Jest's dependency graph relates to those files (`--findRelatedTests`), PLUS every spec that reads
  *             files or spawns processes at run time (the static "architecture" scans, migration-directory readers,
- *             CLI/child-process suites, and the specs importing a test helper that does so): a static import graph
- *             cannot see those dependencies, so they always run. Shards: enough for --target-seconds each, at most
+ *             CLI/child-process suites, and the specs importing test code that does so; test code is found by name
+ *             AND by the import graph, see testCodeFiles): a static import graph cannot see those dependencies, so
+ *             they always run. Shards: enough for --target-seconds each, at most
  *             --max-shards, never more than the number of tests.
  *   none      pull request with no relevant change to this project (only possible when every changed path is ignorable).
  *
@@ -24,7 +25,7 @@
  * file and not a .d.ts, not under src/database/ (migrations, RLS, boot checks: the test database itself is built from
  * them), and not a file the project's jest.config.ts names (globalSetup, setupFiles, testEnvironment, mappers).
  * A changed path is IGNORABLE when it is under a client package no server or worker code can import (rab-front,
- * rab-mobile, rab-website, rab-e2e-testing) AND no run-time file reader (the spec/helper set above) names that package
+ * rab-mobile, rab-website, rab-e2e-testing) AND no run-time file reader (the test-code set above) names that package
  * (a spec that reads its files has to name it). Anything else (root manifests, yarn.lock, rab-shared, rab-emails, rab-docker, rab-worker,
  * tools/, .github/, docs, a .json/.sql/.cjs/.md file inside the project) → full.
  */
@@ -35,8 +36,13 @@ const path = require('node:path');
 const IGNORABLE_PACKAGES = ['rab-front', 'rab-mobile', 'rab-website', 'rab-e2e-testing'];
 // File-system reads, child processes, and imports/requires of a COMPUTED path (Jest's dependency graph already follows
 // literal `import('x')` / `require('x')`). `exec(` only as a bare call: `re.exec(` is a RegExp, not a process.
+// Over-matching is the safe direction (an extra input only adds tests), so the fs and TypeScript-compiler entry points
+// are listed broadly, with their promise and callback forms.
 const DYNAMIC_ACCESS =
-  /\b(readFileSync|readFile|readdirSync|readdir|opendirSync|statSync|lstatSync|existsSync|accessSync|globSync|createReadStream|spawn|spawnSync|execFile|execFileSync|execSync|fork)\s*\(|(?<![.\w])exec\s*\(|child_process|fast-glob|\bglob\s*\(|require\.resolve\s*\(|\brequire\s*\(\s*[^'"`\s)]|\bimport\s*\(\s*[^'"`\s)]/;
+  /\b(readFileSync|readFile|readdirSync|readdir|opendirSync|opendir|statSync|stat|lstatSync|lstat|readlinkSync|readlink|realpathSync|existsSync|accessSync|access|globSync|createReadStream|spawn|spawnSync|execFile|execFileSync|execSync|fork|createProgram|createSourceFile)\s*\(|(?<![.\w])exec\s*\(|child_process|fs\/promises|fs\.promises|ts-morph|fast-glob|\bglob\s*\(|require\.resolve\s*\(|\brequire\s*\(\s*[^'"`\s)]|\bimport\s*\(\s*[^'"`\s)]/;
+// Relative module references: import/export ... from, side-effect and dynamic import, require, jest.mock & co.
+const RELATIVE_REFERENCE =
+  /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bjest\.(?:mock|doMock|unmock|requireActual|requireMock)\s*\(\s*)(['"`])(\.{1,2}\/[^'"`]+)\1/g;
 
 function parseArgs(argv) {
   const o = { maxShards: 3, targetSeconds: 1200 };
@@ -135,13 +141,57 @@ function classify(changes, projectDir, srcText) {
   return { selectable, fullReasons, ignored };
 }
 
-/** Spec files, and test helpers, that read files or spawn processes at run time (see the header). */
+const NAMED_TEST_FILE = /\.spec\.ts$|\/__tests__\/|\/__mocks__\/|\/helpers?\/|\.helpers?\.ts$|\.fixtures?\.ts$/;
+
+/**
+ * Which source files are test code, found by name AND by the import graph, so a helper nobody named "*.helper.ts" is
+ * still found:
+ *   - every spec and every file whose name or folder marks it as test code (NAMED_TEST_FILE);
+ *   - every other file whose importers are all test code (repeated until nothing changes): a module only tests use;
+ *   - every other file no source file imports (an entry point, or a module referenced in a way this parse cannot see).
+ *     Jest resolves those itself, so as a --findRelatedTests input one selects exactly the specs that really import it.
+ * A runtime module (imported by at least one runtime module) is not test code, so a runtime file reader such as a
+ * storage driver does not pull in every test that boots the app.
+ */
+function testCodeFiles(projectDir) {
+  const files = walk(path.join(projectDir, 'src')).filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'));
+  const known = new Set(files);
+  const resolve = (from, spec) => {
+    const base = path.posix.join(path.posix.dirname(from), spec);
+    for (const c of [base, `${base}.ts`, `${base}/index.ts`, base.replace(/\.[cm]?js$/, '.ts')]) if (known.has(c)) return c;
+    return null;
+  };
+  const importers = new Map(files.map((f) => [f, new Set()]));
+  const texts = new Map();
+  for (const f of files) {
+    const text = fs.readFileSync(f, 'utf8');
+    texts.set(f, text);
+    for (const m of text.matchAll(RELATIVE_REFERENCE)) {
+      const target = resolve(f, m[2]);
+      if (target && target !== f) importers.get(target).add(f);
+    }
+  }
+  const test = new Set(files.filter((f) => NAMED_TEST_FILE.test(f)));
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const f of files) {
+      if (test.has(f)) continue;
+      const by = importers.get(f);
+      if (by.size > 0 && [...by].every((i) => test.has(i))) {
+        test.add(f);
+        changed = true;
+      }
+    }
+  }
+  const unimported = files.filter((f) => !test.has(f) && importers.get(f).size === 0);
+  return { test: [...test], unimported, texts };
+}
+
+/** Test code (see testCodeFiles) that reads files or spawns processes at run time (see the header). */
 function dynamicAccessFiles(projectDir) {
-  const src = path.join(projectDir, 'src');
-  return walk(src)
-    .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'))
-    .filter((f) => /\.spec\.ts$/.test(f) || /\/__tests__\/|\/helpers?\/|\.helpers?\.ts$|\.fixtures?\.ts$/.test(f))
-    .filter((f) => DYNAMIC_ACCESS.test(withoutComments(fs.readFileSync(f, 'utf8'))))
+  const { test, unimported, texts } = testCodeFiles(projectDir);
+  return [...new Set([...test, ...unimported])]
+    .filter((f) => DYNAMIC_ACCESS.test(withoutComments(texts.get(f))))
     .sort();
 }
 
@@ -238,4 +288,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { parseNameStatus, classify, decide, dynamicAccessFiles, shardCount, jestConfigFiles, DYNAMIC_ACCESS };
+module.exports = { parseNameStatus, classify, decide, dynamicAccessFiles, testCodeFiles, shardCount, jestConfigFiles, DYNAMIC_ACCESS };

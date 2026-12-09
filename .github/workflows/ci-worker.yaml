@@ -16,8 +16,11 @@ on:
 
 concurrency:
   # The event is part of the group: the nightly run on main must not cancel (or be cancelled by) a push run on main.
-  group: ci-worker-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A push to main is grouped by its commit, so it is never cancelled or left pending behind a later merge: the HWS-off
+  # and search_path-trap variants no longer run on pull requests, so every commit that lands on main must run them.
+  # Only pull-request runs cancel an older run of the same PR.
+  group: ci-worker-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,6 +38,8 @@ jobs:
     env:
       NODE_ENV: test
       DB_TARGET: local
+    outputs:
+      db_sha256: ${{ steps.testdb.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +49,7 @@ jobs:
       - name: Build the workspace libraries (the migration harness imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
       - uses: ./.github/actions/test-database
+        id: testdb
         with:
           mode: build
           name: test-db-hws-on
@@ -106,6 +112,7 @@ jobs:
         with:
           mode: restore
           name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       # P5: no browser install. The Worker renders report PDFs natively (queues/rab-reports/render-pdf.util.ts); a test
       # that needed Chromium here would fail, which is the point (check-no-browser-in-worker.cjs above also refuses one).
       - name: Worker tests
@@ -192,6 +199,7 @@ jobs:
         with:
           mode: restore
           name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       - name: The gated migration 1786721330000 is NOT in the ledger (PHASE_D_D5=before is the real state)
         run: |
           set -euo pipefail
@@ -325,6 +333,7 @@ jobs:
         with:
           mode: restore
           name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       - name: Worker tests under the search_path trap
         run: |
           set -euo pipefail

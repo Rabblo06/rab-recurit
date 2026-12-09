@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseNameStatus, classify, decide, DYNAMIC_ACCESS, jestConfigFiles } = require('./ci-affected-tests.cjs');
+const { parseNameStatus, classify, decide, DYNAMIC_ACCESS, jestConfigFiles, dynamicAccessFiles } = require('./ci-affected-tests.cjs');
 
 const P = 'packages/rab-server';
 const ORIGINAL_CWD = process.cwd();
@@ -102,7 +102,28 @@ test('the dynamic-access pattern', () => {
   for (const s of ["readFileSync(p)", "fs.readdirSync(d)", "spawn('node')", "execFileSync('git')", "exec('ls')", "require(name)", 'await import(file)', "import { x } from 'node:child_process'"]) {
     assert.ok(DYNAMIC_ACCESS.test(s), s);
   }
+  for (const s of ["fs.promises.stat(p)", "await opendir(d)", "import { readFile } from 'fs/promises'", "ts.createProgram(files, {})", "import { Project } from 'ts-morph'"]) {
+    assert.ok(DYNAMIC_ACCESS.test(s), s);
+  }
   for (const s of ["/x/.exec(s)", "import('literal')", "require('literal')", 'const x = 1;']) assert.ok(!DYNAMIC_ACCESS.test(s), s);
+});
+
+test('a file reader only tests use is found by the import graph, whatever its name; a runtime reader is not', (t) => {
+  const root = project(t);
+  const src = path.join(root, P, 'src');
+  fs.mkdirSync(path.join(src, 'foo'), { recursive: true });
+  // Unnamed test support: no spec/helper/fixture in its name, imported only by a spec (through a re-export).
+  fs.writeFileSync(path.join(src, 'foo', 'scan.contract.ts'), "import { readdirSync } from 'node:fs';\nexport const scan = () => readdirSync('src');\n");
+  fs.writeFileSync(path.join(src, 'foo', 'relay.ts'), "export { scan } from './scan.contract';\n");
+  fs.writeFileSync(path.join(src, 'foo', 'invariant.spec.ts'), "import { scan } from './relay';\nscan();\n");
+  // A runtime reader: imported by a runtime module, so not test code.
+  fs.writeFileSync(path.join(src, 'foo', 'disk.ts'), "import { readFileSync } from 'node:fs';\nexport const read = (p: string) => readFileSync(p);\n");
+  fs.writeFileSync(path.join(src, 'foo', 'service.ts'), "import { read } from './disk';\nexport const s = read;\n");
+  fs.writeFileSync(path.join(src, 'main.ts'), "import { s } from './foo/service';\ns('x');\n");
+  const found = dynamicAccessFiles(P);
+  assert.ok(found.includes(`${P}/src/foo/scan.contract.ts`), found.join(','));
+  assert.ok(!found.includes(`${P}/src/foo/disk.ts`), found.join(','));
+  assert.ok(!found.includes(`${P}/src/foo/relay.ts`), 'relay reads nothing');
 });
 
 test('jest.config file references are found', (t) => {
