@@ -8,7 +8,7 @@ import { validate } from 'class-validator';
 
 import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
-import { applyOfferConfirmation, SEAT_RATE_DAY_AMBIGUOUS } from '../../offer/services/apply-offer-confirmation';
+import { applyOfferConfirmation, SEAT_RATE_DAY_AMBIGUOUS, trimmedStartFrom } from '../../offer/services/apply-offer-confirmation';
 import { StaffProfile } from '../../staff/entities/staff-profile.entity';
 import { STAFF_TIME_OFF_BLOCK_SQL } from '../../staff/services/staff-time-off-check';
 import { CreateShiftAndSendDto } from '../../offer/dto/create-shift-and-send.dto';
@@ -462,7 +462,7 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     for (const m of bound.splice(0)) unbindBusinessSchema(m as never);
   });
 
-  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number; localDay?: string; timeOffOn?: string } = {}) {
+  function confirmFixture(personRole: string | null, opts: { venueRate?: number | null; defaultRate?: number; localDay?: string; timeOffOn?: string; resolvedMarker?: boolean; staffRateOn?: (day: string) => number } = {}) {
     const shift = { id: randomUUID(), venueId, jobRoleId: roleId, status: 'offered', startsAt: new Date('2027-01-04T18:00:00Z'), endsAt: new Date('2027-01-05T02:00:00Z') };
     // The seat's booked window (21:00Z -> 03:00Z) differs from the shift's: the rate window is judged on THIS start.
     const assignment = { id: randomUUID(), shiftId: shift.id, staffProfileId: staffId, workspaceId: ctx.workspaceId, status: 'staff_accepted', period: '["2027-01-04 21:00:00+00","2027-01-05 03:00:00+00")' } as any;
@@ -494,10 +494,14 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
         if (sql === STAFF_TIME_OFF_BLOCK_SQL) return [{ first_day: '2027-01-04', last_day: '2027-01-05', reader: true, blocked_on: opts.timeOffOn ?? null }];
         if (sql.includes("SET status = 'manager_confirmed'")) return [[{ id: offer.id }], 1];
         if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'offered' }], 1];
+        // The replacement/standby trim: nothing trimmed unless a case says otherwise (TypeORM's UPDATE shape, [rows, count]).
+        if (sql.includes('SET period = tstzrange(now()')) return [[], 0];
+        // Decision 41 path (a shift with the resolved-rate marker): the staff member's own rate in force on the day.
+        if (sql.includes('core.staff_role_rate')) return opts.staffRateOn ? [{ pay_rate_pence: String(opts.staffRateOn(String(params![2]))) }] : [];
         // Owner decision 40: the organisation-local calendar date of the seat's start (PostgreSQL computes it).
         if (sql.includes('AT TIME ZONE')) return dayQueries.push(params ?? []), [{ day: opts.localDay ?? '2027-01-04' }];
-        // A request shift never carries the resolved-rate marker (decision 97).
-        if (sql.includes('core.shift_resolved_rate')) return [{ resolved: false }];
+        // A request shift never carries the resolved-rate marker (decision 97); a case may model a console shift that does.
+        if (sql.includes('core.shift_resolved_rate')) return [{ resolved: opts.resolvedMarker === true }];
         return [];
       }),
     };
@@ -555,9 +559,9 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
    * 4 Jan (22:30Z); the replacement is approved at 00:30 local on 5 Jan (23:30Z), so the trim moves the seat's start to
    * now() = 5 Jan local. Both instants are 4 Jan in UTC: only organisation-local days tell them apart.
    */
-  function crossDayReplacement(rateOn: (day: string) => number) {
-    const f = confirmFixture(otherRole);
-    f.offer.offerKind = 'replacement';
+  function crossDayReplacement(rateOn: (day: string) => number, opts: { kind?: 'replacement' | 'standby'; staffRate?: boolean } = {}) {
+    const f = opts.staffRate ? confirmFixture(null, { resolvedMarker: true, staffRateOn: rateOn }) : confirmFixture(otherRole);
+    f.offer.offerKind = opts.kind ?? 'replacement';
     f.assignment.period = '["2027-01-04 22:30:00+00","2027-01-05 04:00:00+00")';
     const parisDay = (iso: string) => new Date(new Date(iso).getTime() + 3_600_000).toISOString().slice(0, 10);
     const days: string[] = [];
@@ -565,6 +569,7 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     f.manager.query.mockImplementation(async (sql: string, params?: unknown[]) => {
       if (sql === STAFF_TIME_OFF_BLOCK_SQL) return base(sql, params);
       if (sql.includes('AT TIME ZONE')) return [{ day: parisDay(String(params![0])) }];
+      if (sql.includes('core.staff_role_rate')) days.push(String(params![2]));
       // The trim: the database moves the seat's start to the approval instant and returns it (UPDATE -> [rows, count]).
       if (sql.includes('SET period = tstzrange(now()')) return [[{ starts_at: '2027-01-04T23:30:00Z' }], 1];
       if (sql.includes('SET filled_count')) return [[{ filled_count: 1, required_count: 2, pay_rate_pence: '1500', status: 'in_progress' }], 1];
@@ -614,6 +619,37 @@ describe('applyOfferConfirmation: per-person role rate snapshot', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it.each([
+    ['a standby (venue rate of a per-person role)', { kind: 'standby' as const }],
+    ['a replacement priced from the staff member own rate (decision 41 marker)', { staffRate: true }],
+  ])('decision 102.2 (c): %s differing across the local midnight is refused (409 SEAT_RATE_DAY_AMBIGUOUS)', async (_label, opts) => {
+    jest.useFakeTimers({ now: new Date('2027-01-04T23:30:00Z') });
+    try {
+      const { f, days } = crossDayReplacement((day) => (day <= '2027-01-04' ? 1900 : 2600), opts);
+      await expect(confirm(f)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: SEAT_RATE_DAY_AMBIGUOUS }) });
+      expect(days).toEqual(['2027-01-04', '2027-01-05']);
+      expect(f.manager.update).not.toHaveBeenCalledWith(ShiftAssignment, f.assignment.id, expect.objectContaining({ payRateSnapshotPence: expect.anything() }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['a plain object', {}],
+    ['rows without a count', [{ starts_at: '2027-01-04T23:30:00Z' }]],
+    ['a returned row without its start', [[{}], 1]],
+    ['a count that does not match the rows', [[], 1]],
+    ['two trimmed rows', [[{ starts_at: '2027-01-04T23:30:00Z' }, { starts_at: '2027-01-04T23:30:00Z' }], 2]],
+    ['an unreadable start', [[{ starts_at: 'not a time' }], 1]],
+  ])('security review L1: an unrecognised trim result (%s) is refused, never read as "not trimmed"', (_label, value) => {
+    expect(() => trimmedStartFrom(value)).toThrow(ConflictException);
+  });
+
+  it('security review L1: the trim result shapes that are understood', () => {
+    expect(trimmedStartFrom([[], 0])).toBeNull();
+    expect(trimmedStartFrom([[{ starts_at: '2027-01-04T23:30:00Z' }], 1])).toEqual(new Date('2027-01-04T23:30:00Z'));
   });
 
   it('decision 102.2 (c): a replacement whose start was not trimmed (no row returned) is priced once, on its booked start', async () => {

@@ -47,13 +47,22 @@ export class SeatRateDayAmbiguousException extends ConflictException {
   }
 }
 
-/** The trimmed seat start from `UPDATE ... RETURNING lower(period)` (TypeORM returns [rows, count] for UPDATE); null when no row was trimmed. */
-function trimmedStartFrom(result: unknown): Date | null {
-  const rows = Array.isArray(result) && Array.isArray(result[0]) ? (result[0] as unknown[]) : Array.isArray(result) ? result : [];
-  const first = rows[0] as { starts_at?: unknown } | undefined;
-  if (!first || first.starts_at == null) return null;
-  const at = new Date(first.starts_at as string | Date);
-  if (!Number.isFinite(at.getTime())) throw new ConflictException('The seat start could not be read after the replacement trim.');
+/**
+ * The trimmed seat start from `UPDATE ... RETURNING lower(period) AS starts_at`. TypeORM's postgres driver returns
+ * `[rows, rowCount]` for UPDATE; no row trimmed is `[[], 0]` → null. Anything else (another shape, a row count that does not
+ * match the rows, a returned row without a readable start) is refused rather than read as "not trimmed", so the second-day
+ * check of decision 102.2 (c) can never be skipped silently (security review of #399, L1).
+ */
+export function trimmedStartFrom(result: unknown): Date | null {
+  const refuse = () => new ConflictException('The seat start could not be read after the replacement trim; nothing was confirmed.');
+  if (!Array.isArray(result) || result.length !== 2 || !Array.isArray(result[0]) || typeof result[1] !== 'number') throw refuse();
+  const [rows, count] = result as [unknown[], number];
+  if (rows.length !== count || rows.length > 1) throw refuse();
+  if (rows.length === 0) return null;
+  const startsAt = (rows[0] as { starts_at?: unknown } | null)?.starts_at;
+  if (startsAt == null) throw refuse();
+  const at = new Date(startsAt as string | Date);
+  if (!Number.isFinite(at.getTime())) throw refuse();
   return at;
 }
 

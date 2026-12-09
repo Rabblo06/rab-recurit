@@ -604,9 +604,22 @@ describeIfDb('Venue Manager request roles, party name and per-person rates (inte
       })
       .expect(409);
     expect(refused.body.code).toBe('REQUEST_ROLE_UNPRICED');
-    // No request shift with the shift role, no per-person role row and no submission audit for it.
+    expect(refused.body.message).toContain(`Unpriced at submit ${SFX}`);
+    // No request shift with the shift role, no request staff, no per-person role row and no submission audit for it.
     expect(await admin.query(`SELECT count(*)::int AS n FROM core.shift_staff_role WHERE job_role_id = $1`, [unpriced.id])).toEqual([{ n: 0 }]);
     expect(await admin.query(`SELECT count(*)::int AS n FROM ${siblingTable(await jobRoleTable(), 'shift')} WHERE job_role_id = $1`, [shiftRole.id])).toEqual([{ n: 0 }]);
+    expect(
+      await admin.query(
+        `SELECT count(*)::int AS n FROM ${siblingTable(await jobRoleTable(), 'shift_request_staff')} rs JOIN ${siblingTable(await jobRoleTable(), 'shift')} s ON s.id = rs.shift_id WHERE s.job_role_id = $1`,
+        [shiftRole.id],
+      ),
+    ).toEqual([{ n: 0 }]);
+    expect(
+      await admin.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE organisation_id = $1 AND action = 'shift.request_submitted' AND metadata->>'jobRoleId' = $2`, [
+        a.organisationId,
+        shiftRole.id,
+      ]),
+    ).toEqual([{ n: 0 }]);
   });
 
   it('owner decision 39 on the per-person path (review F3), defence in depth: a per-person role priced at submission whose rate is removed before approval is refused REQUEST_ROLE_UNPRICED at approval with no seat and no offer, and the others are still sent', async () => {

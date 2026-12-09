@@ -54,6 +54,7 @@ import { ShiftRequestStaff } from '../entities/shift-request-staff.entity';
 import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 import { resolvePayRate, resolveRequestRolePayRate } from '../utils/resolve-pay-rate';
+import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
 import { SHIFT_PARTY_NAME_MAX } from '../../../database/typeorm/core/shift-party-staff-role-sql';
 import { VenueService } from '../../venue/services/venue.service';
 import { AvailabilityService } from './availability.service';
@@ -1260,7 +1261,20 @@ export class SchedulingService {
       // is refused now (409 REQUEST_ROLE_UNPRICED), not only at approval and confirmation, which keep refusing as defence in
       // depth. Nothing is stored here: the rate is still resolved, and snapshotted, at confirmation (§1 A6).
       for (const [staffProfileId, roleId] of staffRoles) {
-        await resolveRequestRolePayRate(manager, { venueId: dto.venueId, jobRoleId: roleId, startsAt: windows.get(staffProfileId)!.startsAt });
+        try {
+          await resolveRequestRolePayRate(manager, { venueId: dto.venueId, jobRoleId: roleId, startsAt: windows.get(staffProfileId)!.startsAt });
+        } catch (error) {
+          // Same code, a message a Venue Manager can act on (they cannot set rates): name the role, ask a manager.
+          if (error instanceof ConflictException && (error.getResponse() as { code?: string })?.code === REQUEST_ROLE_UNPRICED) {
+            const roleName = (await manager.findOne(JobRole, { where: { id: roleId } }))?.name ?? 'a selected role';
+            throw new ConflictException({
+              statusCode: 409,
+              code: REQUEST_ROLE_UNPRICED,
+              message: `The role "${roleName}" has no pay rate yet. Ask a manager to set one, then submit the request again.`,
+            });
+          }
+          throw error;
+        }
       }
 
       const shift = manager.create(Shift, {
