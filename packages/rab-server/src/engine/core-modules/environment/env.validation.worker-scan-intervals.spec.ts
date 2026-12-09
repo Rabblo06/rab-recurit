@@ -21,7 +21,8 @@ const HISTORICAL: Record<string, number> = {
   WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: 60,
   WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: 60,
   WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS: 120,
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: 86_400,
+  // Idle-quiet E: the daily retention job took over token cleanup's 24 h key and bounds.
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: 86_400,
   WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS: 86_400,
   WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS: 300,
   WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS: 300,
@@ -42,8 +43,9 @@ describe('worker scan interval environment variables (Phase A)', () => {
   it('pre-existing keys keep their meaning and defaults (minutes keys, enable switches, reconcile period)', () => {
     const env = validate({ ...base });
     expect(env.LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES).toBe(15);
-    expect(env.OUTBOX_RETENTION_INTERVAL_MINUTES).toBe(60);
-    expect(env.AI_RETENTION_INTERVAL_MINUTES).toBe(60);
+    // Idle-quiet E: retired and read by nothing; no default, so ConfigModule does not write them into process.env.
+    expect(env.OUTBOX_RETENTION_INTERVAL_MINUTES).toBeUndefined();
+    expect(env.AI_RETENTION_INTERVAL_MINUTES).toBeUndefined();
     expect(env.REALTIME_ENABLED).toBe(false);
     expect(env.PUSH_ENABLED).toBe(false);
     expect(env.WORKER_SCHEDULER).toBe('interval');

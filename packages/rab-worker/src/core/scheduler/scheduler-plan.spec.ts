@@ -18,12 +18,11 @@ const envOf = (over: Record<string, string> = {}) => {
 const EXPECTED_IDS = [
   'crewflow:crewflow-scan-email:email-dispatch',
   'crewflow:crewflow-scan-maintenance:account-invite-cleanup',
-  'crewflow:crewflow-scan-maintenance:ai-retention',
   'crewflow:crewflow-scan-maintenance:ai-stale-turn-sweep',
+  // Idle-quiet E: replaces token-cleanup, outbox-retention and ai-retention.
+  'crewflow:crewflow-scan-maintenance:daily-retention',
   'crewflow:crewflow-scan-maintenance:login-handoff-cleanup',
-  'crewflow:crewflow-scan-maintenance:outbox-retention',
   'crewflow:crewflow-scan-maintenance:storage-cleanup',
-  'crewflow:crewflow-scan-maintenance:token-cleanup',
   'crewflow:crewflow-scan-maintenance:workspace-provisioning-health',
   'crewflow:crewflow-scan-offers:manager-confirmation-timeout',
   'crewflow:crewflow-scan-offers:offer-expiry',

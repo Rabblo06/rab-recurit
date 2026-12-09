@@ -13056,3 +13056,79 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## 2026-12-08 — One daily retention job with per-type windows; read-only size report (branch feat/daily-retention, idle-quiet E; no new SQL function, no grant change)
+
+- **Asset:** other people's data that the Worker deletes on a timer: refresh and password-reset tokens (security evidence
+  for refresh-token reuse detection), Google/Microsoft sign-in state, terminal outbox rows (sent email bodies can carry
+  names and links), AI conversations and the AI usage ledger. And the data it must never delete: `audit_log`
+  (insert-only), attendance, payroll and what they depend on (6-year legal retention).
+- **Change:** the scans `token-cleanup` (daily), `outbox-retention` and `ai-retention` (hourly when enabled) are replaced
+  by ONE scan, `crewflow-scan-maintenance:daily-retention` (WORKER_DAILY_RETENTION_INTERVAL_SECONDS, default 86 400 s,
+  bounds 3 600–86 400), which runs the same steps in order: auth tokens → OAuth sign-in state → outbox → AI. Every step
+  keeps its owner gate and its window exactly as before: tokens 181 days fixed in SQL (ON, as before); OAuth state 1 hour
+  (ON); outbox OUTBOX_RETENTION_ENABLED (default false) + OUTBOX_RETENTION_MODE and the per-table day settings with the
+  database floors 30/30/7/30; AI AI_RETENTION_MODE (default off) + AI_RETENTION_DAYS (floor 30). New setting
+  RETENTION_BATCH_PAUSE_MS (default 200, 0..10 000) pauses between two batches of the same step.
+- **Control (deletes only through reviewed definers):** the job holds no DELETE / TRUNCATE of its own and calls only the
+  existing SECURITY DEFINER functions listed in `DAILY_RETENTION_TARGETS` (core.worker_cleanup_auth_tokens,
+  core.worker_cleanup_oauth_transaction_state, the four core.purge_terminal_*, core.ai_purge_expired_conversations,
+  core.ai_usage_purge_expired). The outbox and AI functions are tenant-bound (`core.current_org()`; no context → 0 rows,
+  proven) and each organisation runs under TenantContextService. The token functions are system scope by design (the
+  pre-auth, ENABLE-not-FORCE tables owned by rab_secure_owner) and unchanged. No TRUNCATE anywhere: no target table is ever
+  wholly disposable.
+- **Control (never delete):** `NEVER_DELETE_TABLE_PATTERNS` (audit_log, attendance, payroll, timesheet, shift_statement,
+  pay_*, *_rate, shift, shift_assignment, shift_report, staff_profile, user, organisation, stored_file) is checked against
+  the allow-list when the module loads (the Worker refuses to start) and in `daily-retention.never-delete.spec.ts`
+  (also: the step sources contain no DELETE/TRUNCATE/DROP and name no unlisted purge function). On a real database
+  `daily-retention.integration.spec.ts` proves every allow-listed function body deletes only from allow-listed tables,
+  the ON DELETE CASCADE closure of the targets stays inside the allow-list (this is how `core.ai_input_request` was added
+  to the list: it cascades from `ai_conversation`), no SET NULL/SET DEFAULT FK and no DELETE trigger reaches a protected
+  table, a full run leaves the organisation's audit_log unchanged, and a direct DELETE of audit_log by the runtime login is
+  refused (42501).
+- **Fail closed:** the outbox step runs only for `OUTBOX_RETENTION_ENABLED === true` and purges only for mode `purge`
+  exactly; AI only for `report`/`purge` exactly; a failing step is recorded (SQLSTATE or error class only, never a message,
+  token, address or row value) and the next step still runs, then the scan fails with a fixed message (failure counter,
+  Sentry). Locks: the outbox and AI advisory locks are taken one after the other (never nested), so a second replica skips.
+- **Size report (`yarn db:size-report`, `size-report.ts`):** catalogue SELECTs only (pg_database_size, pg_class sizes and
+  reltuples, pg_index, pg_stat_user_tables, pg_stat_database.stats_reset), run in a session opened with
+  `default_transaction_read_only=on`, refused unless `SHOW default_transaction_read_only` is `on`, inside `BEGIN READ ONLY`.
+  The URL comes only from SIZE_REPORT_DATABASE_URL and is never printed; errors print a SQLSTATE or a fixed text only.
+  `size-report.integration.spec.ts` proves a write (CREATE TABLE, CREATE TEMP TABLE, INSERT into audit_log) fails with
+  25006 even when the session's login is the superuser. Running it against Neon or production is the owner's call.
+- **Retention assumptions flagged, not invented (owner decisions):** (1) the brief's 7-day window for sent outbox rows is
+  below the database floor of 30 days for email/push/worker_event (7 for realtime); the floors were NOT lowered and the
+  defaults stay as configured. (2) Tokens "7 days after expiry" conflicts with reuse detection: the 181-day window must
+  outlive the longest 180-day session family (retention-policy.ts, RefreshReuseRetentionExtension, WebSessionRetention), so
+  it is unchanged. (3) Pending uploads/exports and soft-deleted records (7 / 14 days) are NOT deleted: stored files and
+  soft-deleted rows are tombstoned by design (no DELETE grant or policy; attendance evidence and payslips are stored files;
+  users are referenced by payroll and audit). (4) `user_session` has no cleanup today (account-invite cleanup uses sessions
+  as evidence). (5) There is no legal-hold mechanism; nothing the job deletes is payroll or attendance data, so no open
+  payroll period depends on it. (6) Outbox and AI steps that ran hourly when enabled now run daily; their per-run caps are
+  scaled by the former hourly runs one run replaces (×24 at the default interval) and bounded by a 15-minute budget per
+  step, so a day's capacity is at least the old hourly × 24 (review finding 1); the token step already ran daily and keeps
+  its cap. (7) WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS, OUTBOX_RETENTION_INTERVAL_MINUTES and AI_RETENTION_INTERVAL_MINUTES are
+  no longer read (a set value is ignored, not refused); the Worker names any that is set in one warning at boot (never
+  the value), and the production compose no longer sets them.
+- **Review follow-ups (#385):** a step that stops at its cap on 3 consecutive runs gets its own warning (streak in the
+  Worker stats hash, `dailyRetentionCappedStreaks`); one failing organisation in the AI step no longer starves the others
+  (counted, rethrown once at the end; the error carries a count only); the static scan now covers EVERY core function the
+  step code calls (allow-list or a named read-only helper) and the whole Worker source tree (every destructive core
+  function is reviewed; no DELETE / TRUNCATE on a protected table outside one listed exception, below); no workspace-schema
+  structure references a target table (static) and no foreign key outside `core` references one (live catalog); both new
+  integration specs can no longer skip (the database gate throws when the TEST database is missing).
+- **Limits of the function-body proof (stated):** the integration check parses `pg_get_functiondef` text for static
+  `DELETE FROM` / `UPDATE` targets. It cannot follow dynamic SQL, so any `EXECUTE` in an allow-listed body fails the check
+  outright, and an `UPDATE` must target an allow-listed table (today none updates anything). It does not follow a call to
+  another function from inside a body (none of today's bodies calls a writing function; `PERFORM pg_advisory_xact_lock`
+  and `set_config` only); DELETE triggers on the closure are checked separately.
+- **Finding for the owner (not changed here, out of scope):** the existing account-invite cleanup
+  (`account-invite-cleanup.job.ts`, owner-gated by WORKER_INVITE_AUTO_DELETE_ENABLED, default false) runs
+  `DELETE FROM core."user"` for a never-activated invited user. `user` matches the never-delete patterns because payroll and
+  audit reference users; an invited user who never signed in has no attendance or payroll rows, so this is listed as the
+  single reviewed exception (`KNOWN_PROTECTED_DELETE_SITES`) and any new site fails the static spec.
+- **Size report, least privilege and side channel:** recommended to run it as a dedicated login granted only `pg_monitor`
+  (or `pg_read_all_stats`) and CONNECT, which can read no row and write nothing. It prints `workspace_<id>` schema sizes,
+  a per-tenant size signal visible only to the operator running it; the output must not be shared with tenants.
+- **Residual:** the token step remains table-wide (system scope), as before; its window is fixed in SQL and it never touches
+  a tenant-scoped table.

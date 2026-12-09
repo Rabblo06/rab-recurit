@@ -18,7 +18,6 @@ const PRE_MIGRATION_MAIN_TS: Array<[string, number | string, string, string]> = 
   ['offer expiry', MIN, 'lastOfferExpiryAt', 'offerExpiryFailures'],
   ['manager confirmation timeout', MIN, 'lastManagerConfirmationTimeoutAt', 'managerConfirmationTimeoutFailures'],
   ['replacement staff', 2 * MIN, 'lastReplacementStaffAt', 'replacementStaffFailures'],
-  ['token cleanup', 24 * 60 * MIN, 'lastTokenCleanupAt', 'tokenCleanupFailures'],
   ['login handoff cleanup', 'LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES', 'lastLoginHandoffCleanupAt', 'loginHandoffCleanupFailures'],
   ['storage cleanup', 24 * 60 * MIN, 'lastStorageCleanupAt', 'storageCleanupFailures'],
   ['shift report scheduler', 5 * MIN, 'lastShiftReportSchedulerAt', 'shiftReportSchedulerFailures'],
@@ -26,9 +25,8 @@ const PRE_MIGRATION_MAIN_TS: Array<[string, number | string, string, string]> = 
   ['shift statement dispatch', 5_000, 'lastShiftStatementDispatchAt', 'shiftStatementDispatchFailures'],
   ['payroll period attention', 30 * MIN, 'lastPayrollPeriodAttentionAt', 'payrollPeriodAttentionFailures'],
   ['realtime outbox publish', 2_000, 'lastRealtimeOutboxPublishAt', 'realtimeOutboxPublishFailures'],
-  ['outbox retention', 'OUTBOX_RETENTION_INTERVAL_MINUTES', 'lastOutboxRetentionAt', 'outboxRetentionFailures'],
-  // AI Phase 1 (not a pre-migration loop): AI conversation retention, appended last.
-  ['ai retention', 'AI_RETENTION_INTERVAL_MINUTES', 'lastAiRetentionAt', 'aiRetentionFailures'],
+  // Idle-quiet E: 'token cleanup' (after 'replacement staff'), 'outbox retention' (here) and AI Phase 1's 'ai retention' are
+  // steps of the daily retention scan (appended last, below) — no longer scans of their own.
 ];
 
 describe('scan job registry (BullMQ migration M2/M4)', () => {
@@ -37,8 +35,8 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
   const validated = validate({ DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) });
   const env = { get: (k: string) => (validated as unknown as Record<string, number>)[k]! };
 
-  it('has exactly the 19 jobs-process loops, in main.ts order, plus the AI retention scan, with the same names, intervals and stats keys', () => {
-    expect(SCAN_JOBS).toHaveLength(25); // Phase D-Q2 appends ai-stale-turn-sweep, Phase D-Q4a shift-scan-combined, Lane D staff-document-expiry, decision 29 report-export (below)
+  it('has the 17 remaining jobs-process loops, in main.ts order, with the same names, intervals and stats keys', () => {
+    expect(SCAN_JOBS).toHaveLength(23); // Phase D-Q2 appends ai-stale-turn-sweep, Phase D-Q4a shift-scan-combined, Lane D staff-document-expiry, decision 29 report-export, idle-quiet E daily-retention (below)
     SCAN_JOBS.slice(0, PRE_MIGRATION_MAIN_TS.length).forEach((def, i) => {
       const [name, interval, lastRunAt, failures] = PRE_MIGRATION_MAIN_TS[i]!;
       expect(def.name).toBe(name);
@@ -51,65 +49,72 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
         expect(resolveIntervalMs(def, env)).toBe(interval);
       } else expect(def.interval).toEqual({ kind: 'env-minutes', key: interval });
     });
-    expect(resolveIntervalMs(SCAN_JOBS[11]!, env)).toBe(15 * MIN);
-    expect(resolveIntervalMs(SCAN_JOBS[18]!, env)).toBe(60 * MIN);
-    expect(resolveIntervalMs(SCAN_JOBS[19]!, env)).toBe(60 * MIN);
+    expect(resolveIntervalMs(SCAN_JOBS[10]!, env)).toBe(15 * MIN);
+  });
+
+  it('idle-quiet E: ONE daily retention scan is appended last — maintenance queue, seconds setting (default 24 h), always registered, first run one interval after start', () => {
+    expect(SCAN_JOBS.slice(22).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy, d.firstRunAfterInterval])).toEqual([
+      ['daily-retention', 'crewflow-scan-maintenance', { kind: 'env-seconds', key: 'WORKER_DAILY_RETENTION_INTERVAL_SECONDS' }, 'lastDailyRetentionAt', 'dailyRetentionFailures', false, undefined, true],
+    ]);
+    expect(resolveIntervalMs(SCAN_JOBS[22]!, env)).toBe(24 * 60 * MIN);
+    // The three scans it replaces are gone (their stale scheduler ids are removed by the next registering reconcile).
+    expect(SCAN_JOBS.filter((d) => ['token-cleanup', 'outbox-retention', 'ai-retention'].includes(d.jobName))).toEqual([]);
   });
 
   it('Phase B P8 (owner decision C): ONE provisioning scan is appended last — the counts-only health alert, constant 24 h', () => {
-    expect(SCAN_JOBS.slice(20, 21).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse])).toEqual([
+    expect(SCAN_JOBS.slice(17, 18).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse])).toEqual([
       ['workspace-provisioning-health', 'crewflow-scan-maintenance', { kind: 'constant', ms: 24 * 60 * MIN }, 'lastWorkspaceProvisioningHealthAt', 'workspaceProvisioningHealthFailures', false],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[20]!, env)).toBe(86_400_000);
+    expect(resolveIntervalMs(SCAN_JOBS[17]!, env)).toBe(86_400_000);
     // The runtime drift scan is deferred (HWS prerequisite): not registered.
     expect(SCAN_JOBS.some((d) => /drift-runtime/.test(d.jobName))).toBe(false);
   });
 
   it('Phase D-Q2: the AI stale-turn sweep is appended — maintenance queue, minutes setting (default 5), OFF by default (AI_STALE_TURN_SWEEP)', () => {
-    expect(SCAN_JOBS.slice(21, 22).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
+    expect(SCAN_JOBS.slice(18, 19).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
       ['ai-stale-turn-sweep', 'crewflow-scan-maintenance', { kind: 'env-minutes', key: 'AI_STALE_TURN_SWEEP_INTERVAL_MINUTES' }, 'lastAiStaleTurnSweepAt', 'aiStaleTurnSweepFailures', true, 'AI_STALE_TURN_SWEEP'],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[21]!, env)).toBe(5 * MIN);
+    expect(resolveIntervalMs(SCAN_JOBS[18]!, env)).toBe(5 * MIN);
   });
 
-  it('owner decision 29: the report export scan is appended last — reports queue, seconds setting (default 15), always registered', () => {
-    expect(SCAN_JOBS.slice(24).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
+  it('owner decision 29: the report export scan is appended — reports queue, seconds setting (default 15), always registered', () => {
+    expect(SCAN_JOBS.slice(21, 22).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
       ['report-export', 'crewflow-scan-reports', { kind: 'env-seconds', key: 'WORKER_REPORT_EXPORT_INTERVAL_SECONDS' }, 'lastReportExportAt', 'reportExportFailures', true, undefined],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[24]!, env)).toBe(15_000);
+    expect(resolveIntervalMs(SCAN_JOBS[21]!, env)).toBe(15_000);
   });
 
   it('Phase D-Q4a: the combined shift scan is appended last — shifts queue, tick = gcd of its members (default 300 s), only with WORKER_SHIFT_SCAN_MODE=combined', () => {
-    expect(SCAN_JOBS.slice(22, 23).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy, d.shiftScanMode])).toEqual([
+    expect(SCAN_JOBS.slice(19, 20).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy, d.shiftScanMode])).toEqual([
       ['shift-scan-combined', 'crewflow-scan-shifts', { kind: 'combined-shift-scan' }, 'lastShiftScanCombinedAt', 'shiftScanCombinedFailures', true, undefined, 'combined'],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[22]!, env)).toBe(5 * MIN);
+    expect(resolveIntervalMs(SCAN_JOBS[19]!, env)).toBe(5 * MIN);
     expect(SCAN_JOBS.filter((d) => d.shiftScanMode === 'separate').map((d) => d.jobName)).toEqual(['shift-monitor', 'attendance-monitor', 'shift-report-scheduler', 'final-timesheet']);
   });
 
   it('Lane D: the staff document expiry scan is appended — reports queue, env-seconds (default 60 min), always on', () => {
-    expect(SCAN_JOBS.slice(23, 24).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
+    expect(SCAN_JOBS.slice(20, 21).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse, d.enabledBy])).toEqual([
       ['staff-document-expiry', 'crewflow-scan-reports', { kind: 'env-seconds', key: 'WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS' }, 'lastStaffDocumentExpiryAt', 'staffDocumentExpiryFailures', false, undefined],
     ]);
-    expect(resolveIntervalMs(SCAN_JOBS[23]!, env)).toBe(60 * MIN);
+    expect(resolveIntervalMs(SCAN_JOBS[20]!, env)).toBe(60 * MIN);
   });
 
-  it('the eight `return false` cycles are flagged (dispatchers, login-handoff and storage cleanup, outbox and AI retention)', () => {
+  it('the `return false` cycles are flagged (dispatchers, login-handoff and storage cleanup, ...)', () => {
     expect(SCAN_JOBS.filter((d) => d.mayReturnFalse).map((d) => d.jobName)).toEqual([
-      'email-dispatch', 'push-dispatch', 'login-handoff-cleanup', 'storage-cleanup', 'shift-statement-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention',
+      'email-dispatch', 'push-dispatch', 'login-handoff-cleanup', 'storage-cleanup', 'shift-statement-dispatch', 'realtime-outbox-publish',
       'ai-stale-turn-sweep', 'shift-scan-combined', 'report-export',
     ]);
   });
 
   it('scheduler ids are unique and `crewflow:<queue>:<jobName>`; job names unique per queue', () => {
     const ids = SCAN_JOBS.map(schedulerIdOf);
-    expect(new Set(ids).size).toBe(25);
+    expect(new Set(ids).size).toBe(23);
     for (const def of SCAN_JOBS) expect(schedulerIdOf(def)).toBe(`crewflow:${def.queue}:${def.jobName}`);
     expect(schedulerIdOf(SCAN_JOBS[1]!)).toBe('crewflow:crewflow-scan-email:email-dispatch');
     // Each queue's Worker concurrency = its number of distinct scans.
     expect(SCAN_QUEUE_NAMES.map((q) => [q, scanJobsOn(q).length])).toEqual([
       ['crewflow-scan-email', 1], ['crewflow-scan-push', 1], ['crewflow-scan-shifts', 5], ['crewflow-scan-offers', 3],
-      ['crewflow-scan-reports', 6], ['crewflow-scan-maintenance', 8], ['crewflow-scan-realtime', 1],
+      ['crewflow-scan-reports', 6], ['crewflow-scan-maintenance', 6], ['crewflow-scan-realtime', 1],
     ]);
   });
 
