@@ -404,9 +404,9 @@ services:
       REDIS_URL: redis://redis:6379
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET}
       HWS_RUNTIME_ENABLED: 'true'
-      # In-process provisioning, the same pinned 5 s as production (the code default is 60 s), so QA tests what production
-      # runs.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
+      # In-process provisioning safety sweep, the same 300 s as production (on-demand wakes do the prompt work), so QA tests
+      # what production runs.
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300'
       # Phase D (D1/D2): per_scope / poll (the code defaults) unless a QA run deliberately sets them; event needs global.
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
       WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-poll}

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException, Optional } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { ManagerType, normalizeSubdomain } from '@rab/shared';
@@ -13,10 +13,12 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../../engine/core-modules/tenant/workspace-membership.service';
 import { WorkspaceHostResolverService } from '../../../engine/core-modules/workspace-host/workspace-host-resolver.service';
+import { WorkspaceProvisioningWakeService } from '../../../engine/core-modules/workspace-provisioning-wake/workspace-provisioning-wake.service';
 import { CreateManagerWorkspaceDto } from '../dto/create-manager-workspace.dto';
 import { UpdateManagerWorkspaceNameDto } from '../dto/update-manager-workspace-name.dto';
 import { UpdateManagerWorkspaceSubdomainDto } from '../dto/update-manager-workspace-subdomain.dto';
 import { ManagerWorkspace } from '../entities/manager-workspace.entity';
+import { managerWorkspaceByOwnerCached } from './manager-workspace-display-cache';
 import { SubdomainAvailability, SubdomainService } from './subdomain.service';
 import { assertCallerMayProvision, WorkspaceProvisioningService } from './workspace-provisioning.service';
 import { markNewWorkspaceInitial } from '../../../engine/core-modules/upgrade/upgrade-migration.service';
@@ -116,7 +118,22 @@ export class ManagerWorkspaceService {
     private readonly provisioning: WorkspaceProvisioningService,
     private readonly hostResolver?: WorkspaceHostResolverService,
     private readonly environment?: EnvironmentService,
+    // Idle-quiet G: API only (the Worker and the CLI do not import WorkspaceProvisioningWakeModule; absent → no wake, the
+    // Worker's long safety sweep provisions the workspace).
+    @Optional() private readonly provisioningWake?: WorkspaceProvisioningWakeService,
   ) {}
+
+  /**
+   * Idle-quiet G: after THIS transaction's outermost commit, wake the Worker's provisioning cycle for a workspace still
+   * waiting for its schema (CREATING / FAILED). A rollback publishes nothing. Ids only, both server-derived (the bound
+   * session's organisation, the committed row's id); the Worker re-reads every pending workspace itself and the ids select
+   * nothing. Never throws into the transaction.
+   */
+  private wakeProvisioningAfterCommit(manager: EntityManager, ctx: AuthContext, workspace: { id: string; schemaStatus?: string | null }): void {
+    if (workspace.schemaStatus !== 'CREATING' && workspace.schemaStatus !== 'FAILED') return;
+    if (!ctx.organisationId) return;
+    this.provisioningWake?.afterCommit(manager, { organisationId: ctx.organisationId, workspaceId: workspace.id });
+  }
 
   /** See `ManagerWorkspaceResponse.schemaRequired`. `alsoRoutedHere`: this request itself just bound the workspace as the
    *  caller's operational home (create), so the session's next request routes through it although `ctx` predates that. */
@@ -172,7 +189,7 @@ export class ManagerWorkspaceService {
   async getMine(ctx: AuthContext, opts: { skipCache?: boolean } = {}): Promise<ManagerWorkspaceResponse> {
     const response = await this.tenantContext.runInTenantContext(coreOnly(ctx), async (manager): Promise<ManagerWorkspaceResponse> => {
       if (opts.skipCache) await this.entityCache.invalidate('manager_workspace_by_owner', ctx.userId);
-      const cached = await this.entityCache.getManagerWorkspaceByOwner(manager, ctx.userId);
+      const cached = await managerWorkspaceByOwnerCached(this.entityCache, manager, ctx.userId);
       if (cached) {
         return {
           id: cached.id,
@@ -326,7 +343,11 @@ export class ManagerWorkspaceService {
         // never creates or resumes a workspace, even when this service is reached without the HTTP guard chain.
         await assertCallerMayProvision(manager, core);
         const replay = await this.findReplay(manager, core, dto);
-        if (replay) return toResponse(replay);
+        if (replay) {
+          // A resume / retry re-POST of a workspace still waiting for its schema re-requests it (createFor wakes a new one).
+          this.wakeProvisioningAfterCommit(manager, core, replay);
+          return toResponse(replay);
+        }
         return this.createFor(manager, core, { ownerUserId: ctx.userId, name: dto.name, subdomain: dto.subdomain });
       });
     } catch (error) {
@@ -451,6 +472,8 @@ export class ManagerWorkspaceService {
       throwIfHostLabelViolation(error);
       throw error;
     }
+    // Idle-quiet G: published only after this transaction's outermost commit (never on rollback).
+    this.wakeProvisioningAfterCommit(manager, ctx, workspace);
     // Metadata engine M1 / E2: the new workspace's standard objects (the 21 workspace tables with their §0.3 locks), in THIS
     // transaction, BEFORE its is_initial row: that row says the release's SyncStandardObjects step is done for this workspace.
     await syncStandardObjectsForNewWorkspace((sql, parameters) => manager.query(sql, parameters) as Promise<unknown[]>, workspace);

@@ -20,6 +20,7 @@ import 'package:rab_staff/features/offers/offers_provider.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Phase C1b — the Flutter realtime client against a fake SSE server, on fake
 /// time (`tester.pump`): every stream is a real `Stream<List<int>>` body.
@@ -154,6 +155,7 @@ void _rt(String description, Future<void> Function(WidgetTester) body) =>
     });
 
 void main() {
+  reduceMotionForEachTest();
   late Map<String, String> secureStore;
   setUp(() {
     secureStore = {};

@@ -6,25 +6,6 @@
     "rows in the same PR. Never raise a count; import through the owning surface instead."
   ],
   "rules": {
-    "engine-to-modules": {
-      "packages/rab-server/src/engine/core-modules/audit/audit.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/guards/must-reset-password.guard.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/services/account-invite.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/services/account-lifecycle.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/services/auth.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/services/organisation-auth-providers.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/services/security-version.service.ts": 4,
-      "packages/rab-server/src/engine/core-modules/auth/token/services/password-reset-token.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/email/email-outbox.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/entity-cache/core-entity-cache.service.ts": 4,
-      "packages/rab-server/src/engine/core-modules/permissions/permissions.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/platform-admin/admin-inspect.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/platform-admin/admin-panel.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/platform-admin/organisation-suspension.service.ts": 1,
-      "packages/rab-server/src/engine/core-modules/resource-scope/resource-scope.service.ts": 2,
-      "packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts": 1
-    },
     "worker-deep-import": {
       "packages/rab-worker/src/core/database/scoped-job.ts": 1,
       "packages/rab-worker/src/core/database/workspace-discovery.ts": 1,
@@ -65,6 +46,7 @@
       "packages/rab-worker/src/queues/rab-reports/payroll-period-attention.job.ts": 5,
       "packages/rab-worker/src/queues/rab-reports/render-pdf.util.ts": 3,
       "packages/rab-worker/src/queues/rab-reports/report-email-content.ts": 1,
+      "packages/rab-worker/src/queues/rab-reports/report-export.job.ts": 1,
       "packages/rab-worker/src/queues/rab-reports/report-recipients.ts": 2,
       "packages/rab-worker/src/queues/rab-reports/report.processors.ts": 1,
       "packages/rab-worker/src/queues/rab-reports/shift-report-scheduler.job.ts": 14,
@@ -115,7 +97,7 @@
       "packages/rab-front/src/features/settings/workspace/InitialManagerPage.tsx": 1
     },
     "mobile-feature-to-feature": {
-      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 6,
+      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 4,
       "packages/rab-mobile/lib/features/auth_flow/matched_auth_layout.dart": 2,
       "packages/rab-mobile/lib/features/calendar/calendar_screen.dart": 3,
       "packages/rab-mobile/lib/features/history/history_screen.dart": 3,
