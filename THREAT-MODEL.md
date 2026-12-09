@@ -13070,9 +13070,19 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `ResourceScopeService.assertHasWorkspace` (403), `MembersService.directory` (403); 3-5 RLS: with `rab.workspace_id`
   unbound, `core.current_workspace()` is NULL and every workspace-table policy (the core copies and the `workspace_<hex>`
   schemas) returns zero rows, even with organisation and user bound.
-- **Organisation-admin exception (owner decision 0d, unchanged):** the CEO system role carries organisation-wide
-  `manager.manage`, which is the organisation-admin capability: `GET /managers/:id/venues` and the org-admin Venue Manager
-  team paths read the TARGET's workspace. A per-user `revoke` of `manager.manage` closes them for that CEO (tested).
+- **Organisation-admin exception (owner decision 0d, unchanged; flagged to the owner):** the CEO system role carries
+  organisation-wide `manager.manage` by default (VenueTeamOrgAdmin1786721090000), so a NEW workspace-less CEO is already an
+  organisation admin until a per-user `revoke`. Through it the CEO reads and writes across the organisation's workspaces:
+  `GET /managers/:id/venues`, the Manager list, search and timeline (`GET /managers/:id/timeline` returns audit rows whose
+  metadata can include pay amounts, e.g. `PAYROLL_RECORD_APPROVED`), and the org-admin Venue Manager paths — the team list,
+  `assignable-staff` (Staff name, email, phone), assigning and removing team Staff, and creating a Venue Manager. Whether
+  the default CEO role counts as "explicitly given an organisation-admin role" under decision 101 is an owner question.
+  A per-user `revoke` of `manager.manage` closes every one of these routes at the guard (tested for the venues, timeline,
+  team and assignable-staff reads); the `manager_profile` / `manager_workspace` RLS admin branches check `user_role` only
+  and do not honour the revoke (flagged as a follow-up, needs new SQL).
+- **Status codes (flagged):** per-record workspace routes refuse a workspace-less caller with 403 from
+  `RequireWorkspaceGuard` before any lookup, so it is not an existence oracle (tested: a real record and a random id get the
+  same status and body); the service-layer refusal is 404.
 - **Residual (flagged, not fixed):** nothing in the database forbids an active `workspace_membership` row for a CEO whose
   profile `workspace_id` is NULL; no product write path creates one today (`ManagerWorkspaceService.createFor` binds both,
   `ManagerService.createWithin` adds a membership only for Venue Managers). Such a row would make the CEO an ordinary member
@@ -13082,5 +13092,6 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   and records of another Manager over HTTP: no 5xx, nothing of the other Manager in any body, the core lists and records
   404/403; search and dashboard leak nothing; `runInWorkspaceContext` refuses before the callback runs; as the runtime
   login with organisation + CEO bound and no workspace, every `WORKSPACE_TABLES` table in `core` and the workspace schema
-  returns zero rows, with a control proving the owner does see the seeded rows; the organisation-admin path works and a
-  `manager.manage` revoke closes it).
+  returns zero rows, with a control proving the owner does see the seeded rows; the owner gets the same records over HTTP;
+  a real record and a random id give the same answer; the organisation-admin paths work and a `manager.manage` revoke
+  closes every one).
