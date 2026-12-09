@@ -19,7 +19,8 @@ export function nextDueSettingsOf(environmentService: WorkerJobDependencies['env
  * Idle-quiet B2: runs one business scan's UNCHANGED cycle, then plans its next run (business-scan-planning.contract.ts).
  *
  *  - Planning off (no planner, interval mode, combined shift scans, WORKER_BUSINESS_SCAN_PLANNING=off): `cycle()` exactly,
- *    nothing else — the pre-B2 behaviour.
+ *    nothing else — the pre-B2 behaviour. (`planner.plans(jobName)` is also true when the Worker adopted a slower
+ *    registered fallback scheduler for this scan, whatever its own switch says — review F1.)
  *  - The cycle throws: a retry is planned one pre-B2 interval later, then the error propagates unchanged (the scan is
  *    still recorded as failed).
  *  - Otherwise: the read-only next-due query (next-due-queries.ts) and `planAfterRun`. A failing next-due query is logged
@@ -33,7 +34,7 @@ export async function runPlannedScan<R>(
   cycle: () => Promise<R>,
   didWork: (result: R) => boolean,
 ): Promise<R> {
-  if (!planner?.enabled) return cycle();
+  if (!planner?.plans(jobName)) return cycle();
   let result: R;
   try {
     result = await cycle();

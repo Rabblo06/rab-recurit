@@ -108,20 +108,7 @@ export async function processAttendanceMonitorScopes(
   if (!Number.isInteger(grace) || grace < 0) throw new Error('clockOutGraceMinutes must be a non-negative integer.');
   const candidates: ScanCandidate[] = [];
   for (const scope of scopes) {
-    const due = await runScopedForOrg(tenantContext, scope.organisation_id, scope.workspace_id, (manager) => {
-      const t = businessTables(manager);
-      // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
-      return manager.query<ScanCandidate[]>(`
-        SELECT a.id AS attendance_id, a.organisation_id, a.workspace_id
-        FROM ${t.attendance} a
-        JOIN ${t.shift} s ON s.id=a.shift_id
-        JOIN ${t.shift_assignment} sa ON sa.id=a.shift_assignment_id
-        WHERE a.status='clocked_in' AND a.clock_out_at IS NULL
-          AND s.status!='cancelled'
-          AND ${assignmentTimeSql().end} < now() - make_interval(mins => $1::int)
-        ORDER BY ${assignmentTimeSql().end}, a.id LIMIT 500
-      `, [grace]);
-    });
+    const due = await runScopedForOrg(tenantContext, scope.organisation_id, scope.workspace_id, (manager) => discoverMissingClockOutInWorkspace(manager, grace));
     candidates.push(...due);
   }
 
@@ -134,6 +121,22 @@ export async function processAttendanceMonitorScopes(
   }
 
   return { flagged };
+}
+
+/** Per scope, the overdue missing-clock-out candidates (LIMIT 500), on the caller's RLS-bound manager (exported for the B2 parity spec). */
+export function discoverMissingClockOutInWorkspace(manager: EntityManager, grace: number): Promise<ScanCandidate[]> {
+  const t = businessTables(manager);
+  // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+  return manager.query<ScanCandidate[]>(`
+        SELECT a.id AS attendance_id, a.organisation_id, a.workspace_id
+        FROM ${t.attendance} a
+        JOIN ${t.shift} s ON s.id=a.shift_id
+        JOIN ${t.shift_assignment} sa ON sa.id=a.shift_assignment_id
+        WHERE a.status='clocked_in' AND a.clock_out_at IS NULL
+          AND s.status!='cancelled'
+          AND ${assignmentTimeSql().end} < now() - make_interval(mins => $1::int)
+        ORDER BY ${assignmentTimeSql().end}, a.id LIMIT 500
+      `, [grace]);
 }
 
 /** One overdue attendance row, inside the caller's scoped transaction (re-check, claim, status label, notify, audit). */

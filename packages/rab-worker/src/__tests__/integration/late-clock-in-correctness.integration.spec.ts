@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { formatLondonDateTime, ManagerType, NotificationType, ShiftAssignmentStatus, UserStatus } from '@rab/shared';
+import { formatLondonDateTime, MANAGER_CONFIRMATION_LEAD_MINUTES, ManagerType, NotificationType, ShiftAssignmentStatus, UserStatus } from '@rab/shared';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
@@ -22,7 +22,14 @@ import { StaffProfile } from '@rab/server/modules/staff/entities/staff-profile.e
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { isLockUnavailable } from '../helpers/legacy-discovery-lock';
 import { resolveResponsibleManager } from '../../core/domain/resolve-responsible-manager';
-import { runLateClockInCycle } from '../../queues/rab-shifts/late-clock-in.job';
+import { discoverLateClockInInWorkspace, runLateClockInCycle } from '../../queues/rab-shifts/late-clock-in.job';
+import { discoverConfirmationDeadlineInWorkspace, discoverOfferExpiryInWorkspace } from '../../queues/rab-offers/offer-expiry.job';
+import { discoverMissingClockOutInWorkspace } from '../../queues/rab-shifts/attendance-monitor.job';
+import { discoverShiftReportCandidates } from '../../queues/rab-reports/shift-report-scheduler.job';
+import { discoverShiftMonitorInWorkspace } from '../../queues/rab-shifts/shift-monitor.job';
+import { discoverInWorkspaces } from '../../core/database/workspace-discovery';
+import { JobOffer } from '@rab/server/modules/offer/entities/job-offer.entity';
+import { NO_SHOW_GRACE_MINUTES } from '@rab/server/modules/attendance/services/no-show-policy';
 import { nextDueInMs } from '../../core/scheduler/next-due-queries';
 import { PLANNED_SCAN_JOB_NAMES } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -771,6 +778,152 @@ describeIfDb('late clock-in correctness (integration)', () => {
       expect(await managerNotifications(fx, fx.assigningManagerUserId, assignmentId)).toHaveLength(1);
       // Handled: its completed worker_event takes it out of the next-due set (nothing left to plan for it).
       expect(await dueOf('late-clock-in', fx.organisationId)).toBeNull();
+    });
+
+    /**
+     * Review F3 — parity per time-driven scan, on real Postgres with RLS: for fixture rows at several clock offsets from
+     * their threshold, the scan's OWN discovery (the exported function the cycle calls, organisation-filtered) finds the row
+     * exactly when the next-due query says it is due (due_in_ms <= 0), and the due time is the offset. Offsets stay well
+     * away from 0 (the two queries run a few ms apart). One organisation per scan, so no other row moves the minimum.
+     */
+    describe('review F3: discovery is non-empty exactly when due_in_ms <= 0', () => {
+      const OFFSETS_MS = [-5 * 60_000, -45_000, 45_000, 5 * 60_000, 20 * 60_000];
+      const ctxOf = (fx: OrgFixture) => ({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.assigningManagerUserId });
+      const at = (offsetMs: number) => new Date(Date.now() + offsetMs);
+
+      async function seedAssignment(fx: OrgFixture, status: string, startsAt: Date, endsAt: Date): Promise<{ shiftId: string; assignmentId: string }> {
+        return withContext(ctxOf(fx), async (m) => {
+          const shift = await m.save(Shift, {
+            organisationId: fx.organisationId,
+            venueId: fx.venueId,
+            jobRoleId: fx.jobRoleId,
+            startsAt,
+            endsAt,
+            breakMinutes: 0,
+            requiredCount: 1,
+            payRatePence: 1500,
+            status: 'confirmed',
+            createdBy: fx.assigningManagerUserId,
+            workspaceId: fx.workspaceId,
+          });
+          const assignment = await m.save(ShiftAssignment, {
+            organisationId: fx.organisationId,
+            shiftId: shift.id,
+            staffProfileId: fx.staffProfileId,
+            status: status as never,
+            payRateSnapshotPence: 1500,
+            assignedBy: fx.assigningManagerUserId,
+            ...(status === ShiftAssignmentStatus.CONFIRMED ? { confirmedAt: new Date() } : {}),
+            period: toTstzRange(startsAt, endsAt),
+            workspaceId: fx.workspaceId,
+          });
+          return { shiftId: shift.id, assignmentId: assignment.id };
+        });
+      }
+
+      async function retime(fx: OrgFixture, ids: { shiftId: string; assignmentId: string }, startsAt: Date, endsAt: Date): Promise<void> {
+        await withContext(ctxOf(fx), async (m) => {
+          await m.update(Shift, ids.shiftId, { startsAt, endsAt });
+          await m.update(ShiftAssignment, ids.assignmentId, { period: toTstzRange(startsAt, endsAt) });
+        });
+      }
+
+      async function seedOffer(fx: OrgFixture, assignmentId: string, status: string, expiresAt: Date): Promise<string> {
+        return withContext(ctxOf(fx), async (m) => {
+          const offer = await m.save(JobOffer, {
+            organisationId: fx.organisationId,
+            shiftAssignmentId: assignmentId,
+            staffProfileId: fx.staffProfileId,
+            status: status as never,
+            offerKind: 'standard' as never,
+            sentAt: new Date(Date.now() - 3600_000),
+            expiresAt,
+            ...(status === 'staff_accepted' ? { staffAcceptedAt: new Date(Date.now() - 600_000) } : {}),
+            estimatedPayPence: 6000,
+            createdBy: fx.assigningManagerUserId,
+            workspaceId: fx.workspaceId,
+          });
+          return offer.id;
+        });
+      }
+
+      async function expectParity(job: (typeof PLANNED_SCAN_JOB_NAMES)[number], fx: OrgFixture, offsetMs: number, discover: (m: DataSource['manager']) => Promise<unknown[]>): Promise<void> {
+        const due = await dueOf(job, fx.organisationId);
+        const found = await discoverInWorkspaces(adminDataSource, tenantContext, discover, fx.organisationId);
+        expect({ job, offsetMs, dueKnown: due !== null }).toEqual({ job, offsetMs, dueKnown: true });
+        expect({ job, offsetMs, found: found.length > 0 }).toEqual({ job, offsetMs, found: due! <= 0 });
+        expect(Math.abs(due! - offsetMs)).toBeLessThan(15_000);
+      }
+
+      it('offer expiry: pending offer, threshold expires_at', async () => {
+        const fx = await seedOrgFixture('parityOfferExpiry');
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.OFFERED, at(26 * 3600_000), at(30 * 3600_000));
+        const offerId = await seedOffer(fx, ids.assignmentId, 'pending', at(OFFSETS_MS[0]!));
+        for (const offset of OFFSETS_MS) {
+          await withContext(ctxOf(fx), (m) => m.update(JobOffer, offerId, { expiresAt: at(offset) }));
+          await expectParity('offer-expiry', fx, offset, discoverOfferExpiryInWorkspace);
+        }
+      });
+
+      it('manager confirmation backstop: staff-accepted offer, threshold start - lead (standard offer)', async () => {
+        const fx = await seedOrgFixture('parityConfirmation');
+        const lead = MANAGER_CONFIRMATION_LEAD_MINUTES * 60_000;
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.STAFF_ACCEPTED, at(lead + OFFSETS_MS[0]!), at(lead + OFFSETS_MS[0]! + 4 * 3600_000));
+        await seedOffer(fx, ids.assignmentId, 'staff_accepted', at(3600_000));
+        for (const offset of OFFSETS_MS) {
+          await retime(fx, ids, at(lead + offset), at(lead + offset + 4 * 3600_000));
+          await expectParity('manager-confirmation-timeout', fx, offset, discoverConfirmationDeadlineInWorkspace);
+        }
+      });
+
+      it('late clock-in: confirmed, no attendance, threshold start + grace', async () => {
+        const fx = await seedOrgFixture('parityLate');
+        const grace = settings.lateClockInGraceMinutes * 60_000;
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.CONFIRMED, at(OFFSETS_MS[0]! - grace), at(8 * 3600_000));
+        for (const offset of OFFSETS_MS) {
+          await retime(fx, ids, at(offset - grace), at(offset - grace + 8 * 3600_000));
+          await expectParity('late-clock-in', fx, offset, (m) => discoverLateClockInInWorkspace(m, settings.lateClockInGraceMinutes));
+        }
+      });
+
+      it('missing clock-out: clocked in, not out, threshold end + grace', async () => {
+        const fx = await seedOrgFixture('parityClockOut');
+        const grace = settings.clockOutGraceMinutes * 60_000;
+        const end0 = at(OFFSETS_MS[0]! - grace);
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.CONFIRMED, new Date(end0.getTime() - 4 * 3600_000), end0);
+        await withContext(ctxOf(fx), (m) =>
+          m.save(Attendance, { organisationId: fx.organisationId, workspaceId: fx.workspaceId, shiftId: ids.shiftId, shiftAssignmentId: ids.assignmentId, staffProfileId: fx.staffProfileId, clockInAt: new Date(end0.getTime() - 4 * 3600_000), status: 'clocked_in' as never }),
+        );
+        for (const offset of OFFSETS_MS) {
+          const end = at(offset - grace);
+          await retime(fx, ids, new Date(end.getTime() - 4 * 3600_000), end);
+          await expectParity('attendance-monitor', fx, offset, (m) => discoverMissingClockOutInWorkspace(m, settings.clockOutGraceMinutes));
+        }
+      });
+
+      it('pre-shift report: shift not started or running, no up-to-date report, threshold start - window', async () => {
+        const fx = await seedOrgFixture('parityReport');
+        const window = settings.reportAvailableBeforeMinutes * 60_000;
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.CONFIRMED, at(window + OFFSETS_MS[0]!), at(window + OFFSETS_MS[0]! + 8 * 3600_000));
+        for (const offset of OFFSETS_MS) {
+          await retime(fx, ids, at(window + offset), at(window + offset + 8 * 3600_000));
+          await expectParity('shift-report-scheduler', fx, offset, (m) => discoverShiftReportCandidates(m, settings.reportAvailableBeforeMinutes));
+        }
+      });
+
+      it('shift monitor, provisional no-show: started, not checked in, no attendance, threshold start + no-show grace', async () => {
+        // The started-shift branch only (start <= now: no reminder window applies, no attendance: no post-shift milestone).
+        // The reminder branch's discovery is deliberately broader (every shift within 24 h); its windows are decided per
+        // assignment after discovery and pinned by the next-due SQL tests.
+        const fx = await seedOrgFixture('parityNoShow');
+        const grace = NO_SHOW_GRACE_MINUTES * 60_000;
+        const offsets = OFFSETS_MS.filter((o) => o < grace - 60_000);
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.CONFIRMED, at(offsets[0]! - grace), at(8 * 3600_000));
+        for (const offset of offsets) {
+          await retime(fx, ids, at(offset - grace), at(offset - grace + 8 * 3600_000));
+          await expectParity('shift-monitor', fx, offset, async (m) => (await discoverShiftMonitorInWorkspace(m)).flatMap((d) => [...d.assignments, ...d.lifecycleCandidates]));
+        }
+      });
     });
   });
 

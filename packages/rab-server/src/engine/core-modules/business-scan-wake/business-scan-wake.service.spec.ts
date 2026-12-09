@@ -1,5 +1,5 @@
 import { bullmqJobOptionsOf, SCAN_QUEUES } from '../../worker-shared/queue-registry';
-import { PLAN_BUCKET_MS, PLAN_MARGIN_MS, alignUp } from '../../worker-shared/business-scan-planning.contract';
+import { PLAN_BUCKET_MS, PLAN_MARGIN_MS, PlannedScanJobName, alignUp, currentBusinessScanCadenceAdopter } from '../../worker-shared/business-scan-planning.contract';
 import { currentBusinessScanWakerForTests, wakeBusinessScansAfterCommit } from './business-scan-wake-hook';
 import { BusinessScanWakeService, planBucketOf } from './business-scan-wake.service';
 
@@ -222,6 +222,89 @@ describe('BusinessScanWakeService (idle-quiet B2)', () => {
     expect(h.service.afterCommit(h.manager, 'offer.sent')).toBe(true); // the caller is never affected
     await flush();
     await h.destroy();
+  });
+
+  describe('review F1: the registered scheduler is the truth (flag mismatch between the API and the Worker)', () => {
+    const registered = (every: number, jobs: readonly PlannedScanJobName[] = ['offer-expiry', 'late-clock-in']) =>
+      new Map<PlannedScanJobName, number>(jobs.map((j) => [j, every]));
+    /** Replaces the queues' add (opened on demand by the adoption) with a recorder. */
+    const recordAdds = (h: ReturnType<typeof make>) => {
+      const real = h.internals.connection;
+      h.internals.connection = { status: 'ready' };
+      const realAdds = new Map<string, unknown>();
+      for (const [name, queue] of h.internals.queues) {
+        realAdds.set(name, queue.add);
+        queue.add = jest.fn(async (...args: unknown[]) => {
+          h.adds.push({ queue: name, call: args as AddCall });
+          return undefined;
+        });
+      }
+      return async () => {
+        h.internals.connection = real;
+        for (const [name, queue] of h.internals.queues) queue.add = realAdds.get(name) as jest.Mock;
+        await h.service.onModuleDestroy();
+      };
+    };
+
+    it('registered every=1800000 with the Worker switch OFF: the planner is enabled for those scans, and plans with the registered fallback', async () => {
+      const h = make({ ...BULLMQ, WORKER_BUSINESS_SCAN_PLANNING: 'off' });
+      expect(h.service.enabled).toBe(false);
+      expect(currentBusinessScanCadenceAdopter()).toBe(h.service);
+      const report = h.service.adoptRegisteredCadence(registered(1_800_000));
+      expect(h.service.enabled).toBe(true);
+      expect(report.planned.sort()).toEqual(['late-clock-in', 'offer-expiry']);
+      expect(report.disagreements).toEqual([
+        'offer-expiry: registered every 1800000 ms > its interval 300000 ms but planning is off here (planning it anyway)',
+        'late-clock-in: registered every 1800000 ms > its interval 300000 ms but planning is off here (planning it anyway)',
+      ]);
+      expect(h.service.plans('offer-expiry')).toBe(true);
+      expect(h.service.plans('shift-monitor')).toBe(false); // its scheduler still ticks at the pre-B2 interval
+      expect(h.service.fallbackMsOf('offer-expiry')).toBe(1_800_000);
+      expect(currentBusinessScanWakerForTests()).not.toBeNull(); // wakes too, but only for the adopted scans
+      const destroy = recordAdds(h);
+      // Due in 20 min: within the registered 30 min tick, so it is planned (the pre-B2 cadence is kept).
+      expect(await h.service.planAfterRun('offer-expiry', { dueInMs: 1_200_000, didWork: false, failed: false }, NOW)).toBe(NOW + 1_200_000 + PLAN_MARGIN_MS);
+      expect(await h.service.planAfterRun('shift-monitor', { dueInMs: 1_000, didWork: false, failed: false }, NOW)).toBeNull();
+      await h.service.wakeNow(['offer.confirmed'], NOW); // feeds shift-monitor (not adopted) and late-clock-in (adopted)
+      expect(jobsOf(h.adds)).toEqual(['late-clock-in', 'offer-expiry']);
+      await destroy();
+      expect(currentBusinessScanCadenceAdopter()).toBeNull();
+    });
+
+    it('a registered tick at the pre-B2 interval leaves a switched-off Worker exactly pre-B2 (no connection, nothing planned)', async () => {
+      const h = make({ ...BULLMQ, WORKER_BUSINESS_SCAN_PLANNING: 'off' });
+      const report = h.service.adoptRegisteredCadence(registered(300_000));
+      expect(report).toEqual({ planned: [], disagreements: [] });
+      expect(h.service.enabled).toBe(false);
+      expect(h.internals.queues.size).toBe(0);
+      await h.destroy();
+    });
+
+    it('planning on here but a slower registered fallback: planned against the slower tick, and reported', async () => {
+      const h = make(BULLMQ);
+      const report = h.service.adoptRegisteredCadence(registered(3_600_000, ['offer-expiry']));
+      expect(report.disagreements).toEqual(["offer-expiry: registered every 3600000 ms != this process's fallback 1800000 ms"]);
+      expect(h.service.fallbackMsOf('offer-expiry')).toBe(3_600_000);
+      expect(h.service.fallbackMsOf('late-clock-in')).toBe(1_800_000);
+      expect(await h.service.planAfterRun('offer-expiry', { dueInMs: 2_400_000, didWork: false, failed: false }, NOW)).toBe(NOW + 2_400_000 + PLAN_MARGIN_MS);
+      await h.destroy();
+    });
+
+    it('planning on here but the registered tick is the pre-B2 interval: still plans (harmless extra runs), reported', async () => {
+      const h = make(BULLMQ);
+      const report = h.service.adoptRegisteredCadence(registered(300_000, ['offer-expiry']));
+      expect(report.disagreements).toEqual(['offer-expiry: registered every 300000 ms is its pre-B2 interval but planning is on here']);
+      expect(h.service.plans('offer-expiry')).toBe(true);
+      await h.destroy();
+    });
+
+    it('fails closed when it must plan and cannot (a malformed interval): the caller fails the boot', async () => {
+      const env = { get: (k: string) => (k === 'REDIS_URL' ? UNREACHABLE : k === 'WORKER_OFFER_EXPIRY_INTERVAL_SECONDS' ? 'x' : ({ ...BULLMQ, WORKER_BUSINESS_SCAN_PLANNING: 'off' } as Record<string, string>)[k] ?? INTERVALS[k]) };
+      const service = new BusinessScanWakeService(env as never); // switched off: constructs without reading the intervals
+      expect(() => service.adoptRegisteredCadence(registered(1_800_000))).toThrow(/WORKER_OFFER_EXPIRY_INTERVAL_SECONDS/);
+      expect(service.enabled).toBe(false);
+      await service.onModuleDestroy();
+    });
   });
 
   it('a malformed pre-B2 interval refuses to construct (fail closed, never a silent default)', () => {

@@ -9,6 +9,7 @@ import {
   PLANNED_SCAN_JOB_NAMES,
   PLANNED_SCAN_JOBS,
   plannedJobId,
+  registeredCadenceDecision,
   resolveBusinessScanPlanning,
   scansWokenBy,
   wakeRunAt,
@@ -112,5 +113,88 @@ describe('business scan planning contract (idle-quiet B2)', () => {
     expect(scansWokenBy('shift.cancelled')).toContain('shift-cancellation-followup');
     expect(scansWokenBy('attendance.clocked_in')).toContain('attendance-monitor');
     expect(scansWokenBy('attendance.report_finalised')).toContain('final-timesheet');
+  });
+});
+
+describe('review F1: registeredCadenceDecision (the registered scheduler is the truth)', () => {
+  it('no registered scheduler: this process\'s own switches', () => {
+    expect(registeredCadenceDecision('offer-expiry', undefined, 300_000, false, 1_800_000)).toEqual({ plans: false, fallbackMs: 1_800_000, disagreement: null });
+    expect(registeredCadenceDecision('offer-expiry', undefined, 300_000, true, 1_800_000)).toEqual({ plans: true, fallbackMs: 1_800_000, disagreement: null });
+  });
+  it('registered tick slower than the pre-B2 interval: planned, against the slower tick', () => {
+    expect(registeredCadenceDecision('offer-expiry', 1_800_000, 300_000, false, 1_800_000)).toMatchObject({ plans: true, fallbackMs: 1_800_000, disagreement: expect.stringMatching(/planning is off here/) });
+    expect(registeredCadenceDecision('offer-expiry', 1_800_000, 300_000, true, 1_800_000)).toEqual({ plans: true, fallbackMs: 1_800_000, disagreement: null });
+    expect(registeredCadenceDecision('offer-expiry', 3_600_000, 300_000, true, 1_800_000)).toMatchObject({ plans: true, fallbackMs: 3_600_000, disagreement: expect.any(String) });
+    expect(registeredCadenceDecision('offer-expiry', 900_000, 300_000, true, 1_800_000)).toMatchObject({ plans: true, fallbackMs: 1_800_000, disagreement: expect.any(String) });
+  });
+  it('registered tick at (or faster than) the pre-B2 interval: own switch decides', () => {
+    expect(registeredCadenceDecision('offer-expiry', 300_000, 300_000, false, 1_800_000)).toEqual({ plans: false, fallbackMs: 1_800_000, disagreement: null });
+    expect(registeredCadenceDecision('offer-expiry', 300_000, 300_000, true, 1_800_000)).toMatchObject({ plans: true, disagreement: expect.stringMatching(/planning is on here/) });
+  });
+});
+
+describe('review F3: every wake-triggering service path records a MAPPED audit action', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const path = require('node:path') as typeof import('node:path');
+  const srcRoot = path.resolve(__dirname, '../..');
+  const read = (file: string) => fs.readFileSync(path.join(srcRoot, file), 'utf8');
+  const valueOf = AuditAction as unknown as Record<string, string>;
+  /** The services whose committed writes can bring a planned scan's due time nearer (the API's wake sources). */
+  const WAKE_SOURCES = [
+    'modules/offer/services/offer.service.ts',
+    'modules/offer/services/apply-offer-confirmation.ts',
+    'modules/offer/services/replacement-request.service.ts',
+    'modules/offer/services/withdraw-unconfirmed-offer.ts',
+    'modules/scheduling/services/scheduling.service.ts',
+    'modules/attendance/services/attendance.service.ts',
+    'modules/attendance/services/shift-report.service.ts',
+  ];
+  /**
+   * Actions those services record that deliberately wake nothing: none of them can make a planned scan's discovery
+   * non-empty EARLIER (they only remove work, or change nothing a scan reads). A new action recorded there must be added to
+   * BUSINESS_SCAN_WAKES or here, with its reason — never silently left out (it would wait up to the fallback tick).
+   */
+  const NOT_WAKING: Record<string, string> = {
+    OFFER_AVAILABILITY_CONFLICT_ACKNOWLEDGED: 'acknowledgement only; the offer is unchanged',
+    REPLACEMENT_REQUEST_CANCELLED_AT_APPROVAL: 'no offer is sent',
+    REPLACEMENT_REQUEST_REJECTED: 'no offer is sent',
+    JOB_ROLE_CREATED: 'no scan reads job roles',
+    JOB_ROLE_ARCHIVED: 'no scan reads job roles',
+    JOB_ROLE_RESTORED: 'no scan reads job roles',
+    SHIFT_ARCHIVED: 'removes work only',
+    SHIFT_REQUEST_SUBMITTED: 'a request changes nothing a scan reads until it is approved (shift.request_approved wakes)',
+    SHIFT_REQUEST_AVAILABILITY_CONFLICT_ACKNOWLEDGED: 'acknowledgement only',
+    SHIFT_REQUEST_DECLINED: 'removes work only',
+  };
+
+  it.each(WAKE_SOURCES)('%s: every audit action it records is mapped to the scans it feeds, or listed as not waking', (file) => {
+    const recorded = [...new Set([...read(file).matchAll(/AuditAction\.([A-Z0-9_]+)/g)].map((m) => m[1]!))];
+    expect(recorded.length).toBeGreaterThan(0);
+    const unaccounted = recorded.filter((name) => scansWokenBy(valueOf[name]!).length === 0 && !(name in NOT_WAKING));
+    expect(unaccounted).toEqual([]);
+  });
+
+  it('every mapped wake action is recorded by at least one production source (no dead mapping), and is a real audit action', () => {
+    const sources = [
+      ...WAKE_SOURCES,
+      '../../rab-worker/src/queues/rab-offers/offer-expiry.job.ts',
+      '../../rab-worker/src/queues/rab-shifts/shift-cancellation-followup.job.ts',
+      '../../rab-worker/src/queues/rab-shifts/shift-monitor.job.ts',
+    ].map(read).join('\n');
+    const nameOf = new Map(Object.entries(valueOf).map(([name, value]) => [value, name]));
+    for (const action of Object.keys(BUSINESS_SCAN_WAKES)) {
+      const name = nameOf.get(action);
+      expect({ action, name: name ?? null }).toEqual({ action, name: expect.any(String) });
+      expect({ action, recorded: new RegExp(`AuditAction\.${name}(?![A-Z0-9_])`).test(sources) }).toEqual({ action, recorded: true });
+    }
+  });
+
+  it('NOT_WAKING names real audit actions that are really unmapped', () => {
+    for (const name of Object.keys(NOT_WAKING)) {
+      expect(valueOf[name]).toEqual(expect.any(String));
+      expect(scansWokenBy(valueOf[name]!)).toEqual([]);
+    }
   });
 });

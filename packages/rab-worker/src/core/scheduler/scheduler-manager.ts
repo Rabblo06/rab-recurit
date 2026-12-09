@@ -35,6 +35,8 @@ export interface VerifyReport {
   missing: string[];
   /** Registered scans that are disabled here (not expected to exist). */
   disabled: string[];
+  /** Idle-quiet B2 review F1: the registered `every` (ms) of each present enabled scheduler, by scheduler id. */
+  everyMs: Record<string, number>;
 }
 
 export interface ReconcileReport {
@@ -49,6 +51,8 @@ export interface ReconcileReport {
   intervalChanged: string[];
   /** Idle-quiet B2: schedulers (re)timed to their epoch-aligned slot by this pass (`alignOf`). */
   aligned: string[];
+  /** Idle-quiet B2 review F1: the `every` (ms) this pass registered for each upserted scheduler, by scheduler id. */
+  everyMs: Record<string, number>;
 }
 
 export interface SchedulerManagerOptions {
@@ -122,7 +126,7 @@ export class CrewflowSchedulerManager {
    * `startDate` it is handed is only consulted when the stored `every` differs), so a reconcile never re-triggers a scan.
    */
   private async reconcileOnce(): Promise<ReconcileReport> {
-    const report: ReconcileReport = { upserted: [], removedStale: [], foreignUntouched: [], removedDisabled: [], disabled: [], intervalChanged: [], aligned: [] };
+    const report: ReconcileReport = { upserted: [], removedStale: [], foreignUntouched: [], removedDisabled: [], disabled: [], intervalChanged: [], aligned: [], everyMs: {} };
     const isEnabled = this.options.isEnabled ?? (() => true);
     const known = new Map(this.options.jobs.map((d) => [schedulerIdOf(d), d]));
     const desired = new Map<string, ScanJobDefinition>();
@@ -172,6 +176,7 @@ export class CrewflowSchedulerManager {
         if (changed) report.intervalChanged.push(`${id} ${previous!.every}→${every}`);
         report.aligned.push(id);
         report.upserted.push(id);
+        report.everyMs[id] = every;
         const planned = plannedScanJob(def.jobName);
         if (planned) {
           // One immediate run (deterministic id per slot: replicas registering together add it once) starts next-due planning.
@@ -192,6 +197,7 @@ export class CrewflowSchedulerManager {
       }
       await this.queue(def.queue).upsertJobScheduler(id, repeat, { name: template.name, data: template.data, opts: { ...template.opts } });
       report.upserted.push(id);
+      report.everyMs[id] = every;
     }
     if (report.aligned.length) this.options.logger.log(`scheduler reconcile aligned to their interval: ${report.aligned.join(', ')}`);
     if (report.removedStale.length) this.options.logger.warn(`scheduler reconcile removed stale Crewflow schedulers: ${report.removedStale.join(', ')}`);
@@ -206,20 +212,23 @@ export class CrewflowSchedulerManager {
    * Throws on a Redis failure (caller reports it).
    */
   async verify(): Promise<VerifyReport> {
-    const report: VerifyReport = { present: [], missing: [], disabled: [] };
+    const report: VerifyReport = { present: [], missing: [], disabled: [], everyMs: {} };
     const isEnabled = this.options.isEnabled ?? (() => true);
-    const existing = new Set<string>();
+    const existing = new Map<string, number | undefined>();
     for (const [name, queue] of this.queues) {
       const ownPrefix = crewflowSchedulerPrefixOf(name);
       for (const scheduler of await queue.getJobSchedulers(0, -1, true)) {
-        if (scheduler.key.startsWith(ownPrefix)) existing.add(scheduler.key);
+        if (scheduler.key.startsWith(ownPrefix)) existing.set(scheduler.key, toNumber(scheduler.every));
       }
     }
     for (const def of this.options.jobs) {
       const id = schedulerIdOf(def);
       if (!isEnabled(def)) report.disabled.push(id);
-      else if (existing.has(id)) report.present.push(id);
-      else report.missing.push(id);
+      else if (existing.has(id)) {
+        report.present.push(id);
+        const every = existing.get(id);
+        if (every !== undefined) report.everyMs[id] = every;
+      } else report.missing.push(id);
     }
     return report;
   }

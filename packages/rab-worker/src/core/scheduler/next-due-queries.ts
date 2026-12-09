@@ -53,7 +53,8 @@ export const NEXT_DUE_QUERIES: Readonly<Record<PlannedScanJobName, ((manager: En
 
 /**
  * ms until `jobName`'s next due time across every routable workspace (the minimum), null when nothing is due anywhere or
- * the scan is event-driven. Throws on a query failure (the caller then plans a retry at the pre-B2 interval: fail closed).
+ * the scan is event-driven. Throws on a query failure or a non-finite due time (the caller then plans a retry at the
+ * pre-B2 interval: fail closed).
  */
 export async function nextDueInMs(
   runtime: DataSource,
@@ -74,7 +75,9 @@ export async function nextDueInMs(
   for (const row of rows) {
     if (row.due_in_ms === null || row.due_in_ms === undefined) continue;
     const value = Number(row.due_in_ms);
-    if (!Number.isFinite(value)) continue;
+    // Review F3: a value that is not a finite number is a broken query, never "nothing due" — throw, so the caller plans
+    // a retry at the pre-B2 interval (fail closed).
+    if (!Number.isFinite(value)) throw new Error(`${jobName}: next-due query returned a non-finite due time`);
     if (min === null || value < min) min = value;
   }
   return min;

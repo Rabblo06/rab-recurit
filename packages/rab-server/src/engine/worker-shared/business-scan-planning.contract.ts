@@ -110,10 +110,91 @@ export function plannedJobId(kind: 'plan' | 'wake' | 'boot', jobName: PlannedSca
  */
 export const BUSINESS_SCAN_PLANNER = 'CREWFLOW_BUSINESS_SCAN_PLANNER';
 
-/** What a processor needs from the planner: whether planning is on, and "plan my next run from this outcome". */
+/** What a processor needs from the planner: whether runs of a scan are planned here, and "plan my next run from this outcome". */
 export interface BusinessScanPlanner {
-  readonly enabled: boolean;
+  /**
+   * True when runs of `jobName` are planned by this process: its own switches (resolveBusinessScanPlanning), or — Worker —
+   * the fallback cadence registered in Redis (adoptRegisteredCadence: the registered scheduler is the truth).
+   */
+  plans(jobName: PlannedScanJobName): boolean;
   planAfterRun(jobName: PlannedScanJobName, input: RunPlanInput, nowMs?: number): Promise<number | null>;
+}
+
+/**
+ * The Worker's scheduler side of the planner. After every scheduler listing (boot, and each verify/reconcile pass) the
+ * Worker hands it the REGISTERED `every` (ms) of each enabled planned scan's scheduler; a registered cadence slower than
+ * the scan's own WORKER_<JOB>_INTERVAL_SECONDS means somebody (the API that registered it) planned the scan, so this
+ * process plans it too, whatever its own switch says. Throws when it must plan and cannot (the caller fails the boot).
+ */
+export interface BusinessScanCadenceAdopter extends BusinessScanPlanner {
+  adoptRegisteredCadence(registeredEveryMs: ReadonlyMap<PlannedScanJobName, number>): RegisteredCadenceReport;
+}
+
+export interface RegisteredCadenceReport {
+  /** Planned scans this process now plans. */
+  planned: PlannedScanJobName[];
+  /** Human-readable disagreements between this process's switches and the registered schedulers (logged as an ERROR). */
+  disagreements: string[];
+}
+
+export interface RegisteredCadenceDecision {
+  plans: boolean;
+  /** The fallback the planner assumes for this scan: the registered tick when it is slower than this process's own. */
+  fallbackMs: number;
+  disagreement: string | null;
+}
+
+/**
+ * The registered-cadence rule (pure), per planned scan (review F1):
+ *  - no registered scheduler known → this process's own switches (a missing scheduler is reported by verify);
+ *  - registered `every` > the scan's pre-B2 interval → the scan only ticks at that `every`, so it IS planned here:
+ *    fallback = the slower of the registered tick and this process's own fallback; a disagreement when this process's
+ *    switch is off or its fallback differs;
+ *  - registered `every` ≤ the pre-B2 interval → the tick alone keeps the pre-B2 cadence: this process's own switch
+ *    decides (planning on here is then harmless extra runs, reported as a disagreement).
+ */
+export function registeredCadenceDecision(
+  jobName: PlannedScanJobName,
+  registeredEveryMs: number | undefined,
+  retryMs: number,
+  ownPlanning: boolean,
+  ownFallbackMs: number,
+): RegisteredCadenceDecision {
+  if (registeredEveryMs === undefined) return { plans: ownPlanning, fallbackMs: ownFallbackMs, disagreement: null };
+  if (registeredEveryMs > retryMs) {
+    if (!ownPlanning) {
+      return {
+        plans: true,
+        fallbackMs: registeredEveryMs,
+        disagreement: `${jobName}: registered every ${registeredEveryMs} ms > its interval ${retryMs} ms but planning is off here (planning it anyway)`,
+      };
+    }
+    return {
+      plans: true,
+      fallbackMs: Math.max(ownFallbackMs, registeredEveryMs),
+      disagreement: registeredEveryMs === ownFallbackMs ? null : `${jobName}: registered every ${registeredEveryMs} ms != this process's fallback ${ownFallbackMs} ms`,
+    };
+  }
+  return {
+    plans: ownPlanning,
+    fallbackMs: ownFallbackMs,
+    disagreement: ownPlanning ? `${jobName}: registered every ${registeredEveryMs} ms is its pre-B2 interval but planning is on here` : null,
+  };
+}
+
+let processCadenceAdopter: BusinessScanCadenceAdopter | null = null;
+
+/** The planner of this process (BusinessScanWakeService registers itself), read by the Worker's BullMQ scheduler. */
+export function registerBusinessScanCadenceAdopter(adopter: BusinessScanCadenceAdopter): void {
+  processCadenceAdopter = adopter;
+}
+
+export function unregisterBusinessScanCadenceAdopter(adopter: BusinessScanCadenceAdopter): void {
+  if (processCadenceAdopter === adopter) processCadenceAdopter = null;
+}
+
+export function currentBusinessScanCadenceAdopter(): BusinessScanCadenceAdopter | null {
+  return processCadenceAdopter;
 }
 
 /** Outcome of one run, as the processor reports it to the planner. */

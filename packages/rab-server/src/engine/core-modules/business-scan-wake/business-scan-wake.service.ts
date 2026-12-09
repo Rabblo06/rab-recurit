@@ -9,7 +9,7 @@ import { scanJobTemplate } from '../../worker-shared/queue-enqueue';
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
 import { JobNameOf, resolveScanPrefix, SCAN_JOB_DATA, ScanQueueName } from '../../worker-shared/queue-registry';
 import {
-  BusinessScanPlanner,
+  BusinessScanCadenceAdopter,
   BusinessScanPlanningSettings,
   nextPlannedRunAt,
   PLAN_BUCKET_MS,
@@ -18,9 +18,13 @@ import {
   plannedScanJob,
   PlannedScanJob,
   PlannedScanJobName,
+  registerBusinessScanCadenceAdopter,
+  RegisteredCadenceReport,
+  registeredCadenceDecision,
   resolveBusinessScanPlanning,
   RunPlanInput,
   scansWokenBy,
+  unregisterBusinessScanCadenceAdopter,
   wakeRunAt,
 } from '../../worker-shared/business-scan-planning.contract';
 import { registerBusinessScanWaker, unregisterBusinessScanWaker } from './business-scan-wake-hook';
@@ -54,12 +58,20 @@ export const BUSINESS_SCAN_WAKE_MAX_IN_FLIGHT = 32;
  * Planning off (interval mode, combined shift scans, WORKER_BUSINESS_SCAN_PLANNING=off): no Redis connection, no Queue,
  * no hook, every call returns false — exactly the pre-B2 behaviour. A failed add is logged by error name and swallowed:
  * the fallback scheduler tick still runs the scan.
+ *
+ * Review F1 (flag mismatch): in the Worker the REGISTERED scheduler is the truth. The BullMQ scheduler hands every listed
+ * `every` to `adoptRegisteredCadence`; a planned scan whose registered tick is slower than its pre-B2 interval is planned
+ * here even when this process's own switch is off (the connection, queues and hook are then opened on demand), and its
+ * planning assumes the registered tick as its fallback.
  */
 @Injectable()
-export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPlanner {
+export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanCadenceAdopter {
   private readonly logger = new Logger('BusinessScanWake');
   readonly settings: BusinessScanPlanningSettings;
-  private readonly connection: Redis | null = null;
+  private readonly get: (key: string) => unknown;
+  private connection: Redis | null = null;
+  /** Review F1: the last registered `every` (ms) of each planned scan's scheduler, as the Worker's scheduler listed it. */
+  private readonly registeredEveryMs = new Map<PlannedScanJobName, number>();
   private readonly queues = new Map<ScanQueueName, Queue>();
   private readonly retryMs = new Map<PlannedScanJobName, number>();
   /** Actions registered per open transaction (wakes are coalesced into one task per transaction). */
@@ -73,28 +85,42 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPla
   private readonly waker = { afterCommit: (manager: EntityManager, action: string) => this.afterCommit(manager, action) };
 
   constructor(env: EnvironmentService) {
-    const get = (key: string) => env.get(key as never) as unknown;
-    this.settings = resolveBusinessScanPlanning({ get });
-    if (!this.settings.enabled) return;
-    for (const job of PLANNED_SCAN_JOBS) {
-      const seconds = Number(get(job.retryKey));
-      if (!Number.isInteger(seconds) || seconds <= 0) throw new Error(`${job.retryKey} must be a positive integer`);
-      this.retryMs.set(job.jobName, seconds * 1000);
-    }
-    const prefix = resolveScanPrefix(String(get('NODE_ENV') ?? 'development'), get('BULLMQ_PREFIX') as string | undefined);
-    this.connection = createQueueProducerConnection(String(get('REDIS_URL')));
+    this.get = (key: string) => env.get(key as never) as unknown;
+    this.settings = resolveBusinessScanPlanning({ get: this.get });
+    registerBusinessScanCadenceAdopter(this);
+    if (this.settings.enabled) this.start();
+  }
+
+  /** Opens the producer connection, the scan queues and the wake hook (once). Throws on a malformed retry interval. */
+  private start(): void {
+    if (this.connection) return;
+    this.loadRetryIntervals();
+    const prefix = resolveScanPrefix(String(this.get('NODE_ENV') ?? 'development'), this.get('BULLMQ_PREFIX') as string | undefined);
+    const connection = createQueueProducerConnection(String(this.get('REDIS_URL')));
     for (const queueName of new Set(PLANNED_SCAN_JOBS.map((j) => j.queue))) {
-      const queue = new Queue(queueName, { connection: this.connection, prefix }, ProducerRedisConnection);
+      const queue = new Queue(queueName, { connection, prefix }, ProducerRedisConnection);
       queue.on('error', () => undefined);
       this.queues.set(queueName, queue);
     }
+    this.connection = connection;
     registerBusinessScanWaker(this.waker);
   }
 
+  private loadRetryIntervals(): void {
+    if (this.retryMs.size === PLANNED_SCAN_JOBS.length) return;
+    for (const job of PLANNED_SCAN_JOBS) {
+      const seconds = Number(this.get(job.retryKey));
+      if (!Number.isInteger(seconds) || seconds <= 0) throw new Error(`${job.retryKey} must be a positive integer`);
+      this.retryMs.set(job.jobName, seconds * 1000);
+    }
+  }
+
+  /** True once the producer is open: this process's own switch is on, or (Worker) a registered cadence was adopted. */
   get enabled(): boolean {
     return this.connection !== null;
   }
 
+  /** This process's own fallback (WORKER_BUSINESS_SCAN_FALLBACK_SECONDS), in ms. */
   get fallbackMs(): number {
     return this.settings.fallbackSeconds * 1000;
   }
@@ -106,13 +132,49 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPla
     return ms;
   }
 
+  private decision(jobName: PlannedScanJobName) {
+    return registeredCadenceDecision(jobName, this.registeredEveryMs.get(jobName), this.retryIntervalMs(jobName), this.settings.enabled, this.fallbackMs);
+  }
+
+  plans(jobName: PlannedScanJobName): boolean {
+    if (!this.enabled || !plannedScanJob(jobName)) return false;
+    return this.decision(jobName).plans;
+  }
+
+  /** The fallback tick `jobName`'s planning assumes: this process's own, or the slower registered one (F1). */
+  fallbackMsOf(jobName: PlannedScanJobName): number {
+    return this.decision(jobName).fallbackMs;
+  }
+
+  /**
+   * Review F1 (Worker): adopts the registered `every` of each listed planned scheduler (a scheduler not listed keeps its
+   * last known value — a missing one is reported by verify, and planning stays as it was: fail closed). Opens the producer
+   * when a scan must now be planned. Throws when it must plan and cannot (malformed interval); the caller reports it and
+   * fails the boot.
+   */
+  adoptRegisteredCadence(registeredEveryMs: ReadonlyMap<PlannedScanJobName, number>): RegisteredCadenceReport {
+    this.loadRetryIntervals();
+    for (const [jobName, every] of registeredEveryMs) {
+      if (plannedScanJob(jobName) && Number.isFinite(every) && every > 0) this.registeredEveryMs.set(jobName, every);
+    }
+    const planned: PlannedScanJobName[] = [];
+    const disagreements: string[] = [];
+    for (const job of PLANNED_SCAN_JOBS) {
+      const decision = this.decision(job.jobName);
+      if (decision.plans) planned.push(job.jobName);
+      if (decision.disagreement) disagreements.push(decision.disagreement);
+    }
+    if (planned.length) this.start();
+    return { planned, disagreements };
+  }
+
   /**
    * Registers a wake of every scan `action` feeds, after `manager`'s outermost commit (one task per transaction, however
    * many actions it audits). Outside an open transaction (the write already committed) the wake is published at once.
    * True when registered. Never throws.
    */
   afterCommit(manager: EntityManager, action: string): boolean {
-    if (!this.enabled || scansWokenBy(action).length === 0) return false;
+    if (!this.enabled || !scansWokenBy(action).some((jobName) => this.plans(jobName))) return false;
     const runner = manager.queryRunner as object | undefined;
     const open = Boolean(runner && !(runner as { isReleased?: boolean }).isReleased && (runner as { isTransactionActive?: boolean }).isTransactionActive);
     if (!open) {
@@ -139,7 +201,7 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPla
    */
   async wakeNow(actions: readonly string[], nowMs: number = Date.now()): Promise<void> {
     if (!this.enabled) return;
-    const jobs = new Set<PlannedScanJobName>(actions.flatMap((a) => scansWokenBy(a)));
+    const jobs = new Set<PlannedScanJobName>(actions.flatMap((a) => scansWokenBy(a)).filter((jobName) => this.plans(jobName)));
     const results = await Promise.allSettled(
       [...jobs].map((jobName) => {
         const windowMs = this.retryIntervalMs(jobName);
@@ -157,8 +219,8 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPla
    * add is logged and the fallback tick runs the scan.
    */
   async planAfterRun(jobName: PlannedScanJobName, input: RunPlanInput, nowMs: number = Date.now()): Promise<number | null> {
-    if (!this.enabled) return null;
-    const runAt = nextPlannedRunAt(nowMs, input, this.retryIntervalMs(jobName), this.fallbackMs);
+    if (!this.plans(jobName)) return null;
+    const runAt = nextPlannedRunAt(nowMs, input, this.retryIntervalMs(jobName), this.fallbackMsOf(jobName));
     if (runAt === null) return null;
     try {
       await this.add(plannedScanJob(jobName)!, 'plan', planBucketOf(runAt, nowMs), Math.max(0, runAt - nowMs));
@@ -180,6 +242,7 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanPla
 
   async onModuleDestroy(): Promise<void> {
     unregisterBusinessScanWaker(this.waker);
+    unregisterBusinessScanCadenceAdopter(this);
     if (!this.connection) return;
     const connection = this.connection;
     const queues = [...this.queues.values()];

@@ -35,7 +35,8 @@ import {
 } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { runPlannedScan, ScanPlanner } from './business-scan-planning';
 import { NEXT_DUE_QUERIES } from './next-due-queries';
-import { resolveIntervalMs, SCAN_JOBS } from './scan-jobs';
+import { resolveIntervalMs, SCAN_JOBS, schedulerIdOf } from './scan-jobs';
+import { createRegisteredCadenceCheck, createScanJobProcessor, registeredPlannedCadence } from './bullmq-scheduler';
 import { buildSchedulerPlan } from './scheduler-plan';
 
 const base = { REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://crewflow_owner:pg-secret@localhost:5432/rab' };
@@ -62,7 +63,7 @@ function harness(jobName: PlannedScanJobName, cycleResult: () => { didWork: bool
   const runs: number[] = [];
   const pending = new Map<string, NodeJS.Timeout>();
   const planner: ScanPlanner = {
-    enabled: true,
+    plans: () => true,
     planAfterRun: async (_job: PlannedScanJobName, input: RunPlanInput, nowMs: number = Date.now()) => {
       const runAt = nextPlannedRunAt(nowMs, input, RETRY_MS, FALLBACK_MS);
       if (runAt === null) return null;
@@ -248,7 +249,7 @@ describe('runPlannedScan: only WHEN changes, never WHAT', () => {
     const result = { expired: 3 };
     const cycle = jest.fn(async () => result);
     expect(await runPlannedScan(undefined, deps(), 'offer-expiry', cycle, () => true)).toBe(result);
-    const planner = { enabled: false, planAfterRun: jest.fn() } as unknown as ScanPlanner;
+    const planner = { plans: () => false, planAfterRun: jest.fn() } as unknown as ScanPlanner;
     expect(await runPlannedScan(planner, deps(), 'offer-expiry', cycle, () => true)).toBe(result);
     expect(cycle).toHaveBeenCalledTimes(2);
     expect(queries).toHaveLength(0);
@@ -257,7 +258,7 @@ describe('runPlannedScan: only WHEN changes, never WHAT', () => {
 
   it('returns the cycle result unchanged and reports did-work and the next due time', async () => {
     const planAfterRun = jest.fn(async () => null);
-    const planner = { enabled: true, planAfterRun } as unknown as ScanPlanner;
+    const planner = { plans: () => true, planAfterRun } as unknown as ScanPlanner;
     const result = { expired: 2 };
     dueRows = [{ due_in_ms: 9_000 }, { due_in_ms: 4_000 }];
     expect(await runPlannedScan(planner, deps(), 'offer-expiry', async () => result, (r) => r.expired > 0)).toBe(result);
@@ -266,7 +267,7 @@ describe('runPlannedScan: only WHEN changes, never WHAT', () => {
 
   it('a failing cycle plans a retry and the error propagates unchanged (the scan is still recorded as failed)', async () => {
     const planAfterRun = jest.fn(async () => null);
-    const planner = { enabled: true, planAfterRun } as unknown as ScanPlanner;
+    const planner = { plans: () => true, planAfterRun } as unknown as ScanPlanner;
     const boom = new Error('db down');
     await expect(runPlannedScan(planner, deps(), 'late-clock-in', async () => Promise.reject(boom), () => false)).rejects.toBe(boom);
     expect(planAfterRun).toHaveBeenCalledWith('late-clock-in', { dueInMs: undefined, didWork: false, failed: true });
@@ -275,7 +276,7 @@ describe('runPlannedScan: only WHEN changes, never WHAT', () => {
 
   it('a failing next-due query is logged and planned as unknown (retry at the pre-B2 interval: fail closed, never "never")', async () => {
     const planAfterRun = jest.fn(async () => null);
-    const planner = { enabled: true, planAfterRun } as unknown as ScanPlanner;
+    const planner = { plans: () => true, planAfterRun } as unknown as ScanPlanner;
     const d = deps();
     dueRows = null as never; // the spied query "fails" (iteration over null throws inside nextDueInMs)
     await runPlannedScan(planner, d, 'attendance-monitor', async () => ({ flagged: 0 }), () => false);
@@ -283,9 +284,19 @@ describe('runPlannedScan: only WHEN changes, never WHAT', () => {
     expect(planAfterRun).toHaveBeenCalledWith('attendance-monitor', { dueInMs: undefined, didWork: false, failed: false });
   });
 
+  it('review F3: a non-finite due time is a failure, not "nothing due" — logged and planned as a retry', async () => {
+    const planAfterRun = jest.fn(async () => null);
+    const planner = { plans: () => true, planAfterRun } as unknown as ScanPlanner;
+    const d = deps();
+    dueRows = [{ due_in_ms: 4_000 }, { due_in_ms: 'NaN' as never }];
+    await runPlannedScan(planner, d, 'offer-expiry', async () => ({ expired: 0 }), () => false);
+    expect((d.logger as unknown as { warn: jest.Mock }).warn).toHaveBeenCalledWith(expect.stringMatching(/next-due query failed/));
+    expect(planAfterRun).toHaveBeenCalledWith('offer-expiry', { dueInMs: undefined, didWork: false, failed: false });
+  });
+
   it('event-driven scans run no next-due query (null: woken by the writes that feed them)', async () => {
     const planAfterRun = jest.fn(async () => null);
-    const planner = { enabled: true, planAfterRun } as unknown as ScanPlanner;
+    const planner = { plans: () => true, planAfterRun } as unknown as ScanPlanner;
     for (const job of ['replacement-staff', 'shift-cancellation-followup', 'final-timesheet'] as const) {
       expect(NEXT_DUE_QUERIES[job]).toBeNull();
       await runPlannedScan(planner, deps(), job, async () => ({ n: 0 }), () => false);
@@ -327,5 +338,80 @@ describe('next-due SQL pins (read only, the scan\'s own predicate, database cloc
     expect(monitor.params![1]).toEqual(expect.arrayContaining(['shift-reminder-24h', 'shift-reminder-2h', 'shift-reminder-30m', 'clock-in-window-open']));
     expect(monitor.sql).toContain(`we.event_key = w.slug || ':' || sa.id::text`);
     expect(monitor.sql).toContain(`we.event_key = 'no-show:' || sa.id::text`);
+  });
+});
+
+describe('review F1/F2: the Worker scheduler side of planning', () => {
+  const def = (jobName: string) => SCAN_JOBS.find((d) => d.jobName === jobName)!;
+  const fakeAdopter = (planned: readonly PlannedScanJobName[] = [], disagreements: string[] = []) => ({
+    plans: jest.fn((jobName: PlannedScanJobName) => planned.includes(jobName)),
+    planAfterRun: jest.fn(async () => 1),
+    adoptRegisteredCadence: jest.fn(() => ({ planned: [...planned], disagreements })),
+  });
+
+  it('F1: the registered every of each ENABLED planned scheduler reaches the planner, by planned job name', () => {
+    const everyMs = { [schedulerIdOf(def('offer-expiry'))]: 1_800_000, [schedulerIdOf(def('late-clock-in'))]: 300_000, [schedulerIdOf(def('payroll-period-attention'))]: 1_800_000 };
+    const registered = registeredPlannedCadence(SCAN_JOBS, (d) => d.jobName !== 'late-clock-in', everyMs);
+    expect([...registered]).toEqual([['offer-expiry', 1_800_000]]); // not planned → ignored; disabled here → ignored
+  });
+
+  it('F1: registered every=1800000 with the Worker switch off → the real planner is enabled at boot (or the boot fails)', () => {
+    const logger = { error: jest.fn(), log: jest.fn() };
+    const adopter = fakeAdopter(['offer-expiry'], ['offer-expiry: registered every 1800000 ms > its interval 300000 ms but planning is off here (planning it anyway)']);
+    const check = createRegisteredCadenceCheck(SCAN_JOBS, () => true, () => adopter as never, logger);
+    check({ [schedulerIdOf(def('offer-expiry'))]: 1_800_000 }, true);
+    expect(adopter.adoptRegisteredCadence).toHaveBeenCalledWith(new Map([['offer-expiry', 1_800_000]]));
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error.mock.calls[0]![0]).toMatch(/DISAGREES with the registered schedulers.*planning is off here/);
+    check({ [schedulerIdOf(def('offer-expiry'))]: 1_800_000 }, false); // same disagreement: logged once per change
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    adopter.adoptRegisteredCadence.mockReturnValue({ planned: ['offer-expiry'], disagreements: [] });
+    check({}, false);
+    expect(logger.log).toHaveBeenCalledWith(expect.stringMatching(/now agrees/));
+
+    // A planner that must plan and cannot: the boot fails; a later pass only logs (the fallback tick keeps running).
+    const broken = { ...fakeAdopter(), adoptRegisteredCadence: jest.fn(() => { throw new Error('WORKER_OFFER_EXPIRY_INTERVAL_SECONDS must be a positive integer'); }) };
+    const failing = createRegisteredCadenceCheck(SCAN_JOBS, () => true, () => broken as never, logger);
+    expect(() => failing({ [schedulerIdOf(def('offer-expiry'))]: 1_800_000 }, true)).toThrow(/cannot plan the scans/);
+    expect(() => failing({ [schedulerIdOf(def('offer-expiry'))]: 1_800_000 }, false)).not.toThrow();
+    expect(logger.error).toHaveBeenLastCalledWith(expect.stringMatching(/run only at the registered fallback tick/));
+  });
+
+  describe('F2: a skipped run of a planned scan is re-planned once at its pre-B2 interval', () => {
+    const setup = (jobName: string, outcome: string, planner: ReturnType<typeof fakeAdopter> | null) => {
+      const d = def(jobName);
+      return createScanJobProcessor({
+        defs: new Map([[d.jobName, d]]),
+        isEnabled: () => true,
+        registry: { scan: () => async () => undefined },
+        intervalOf: () => 1_800_000,
+        runtime: { runOnce: jest.fn(async () => outcome) } as never,
+        lock: (_id, work) => work().then((value) => ({ acquired: true as const, value })),
+        recordOutcome: () => undefined,
+        planner: () => planner,
+      });
+    };
+
+    it.each(['skipped-running', 'skipped-locked'])('%s → one retry add (planAfterRun with an unknown due time)', async (outcome) => {
+      const planner = fakeAdopter(['offer-expiry']);
+      await expect(setup('offer-expiry', outcome, planner)({ name: 'offer-expiry' } as never)).resolves.toEqual({ outcome });
+      expect(planner.planAfterRun).toHaveBeenCalledTimes(1);
+      expect(planner.planAfterRun).toHaveBeenCalledWith('offer-expiry', { dueInMs: undefined, didWork: false, failed: false });
+    });
+
+    it('no retry for other outcomes, scans that are not planned here, non-planned scans, or no planner', async () => {
+      const planner = fakeAdopter(['offer-expiry']);
+      for (const outcome of ['succeeded', 'idle', 'skipped-shutdown']) await setup('offer-expiry', outcome, planner)({ name: 'offer-expiry' } as never);
+      await setup('late-clock-in', 'skipped-running', planner)({ name: 'late-clock-in' } as never); // planning off for it
+      await setup('payroll-period-attention', 'skipped-running', planner)({ name: 'payroll-period-attention' } as never);
+      await setup('offer-expiry', 'skipped-running', null)({ name: 'offer-expiry' } as never);
+      expect(planner.planAfterRun).not.toHaveBeenCalled();
+    });
+
+    it('a planner failure never changes the outcome (the fallback tick covers)', async () => {
+      const planner = fakeAdopter(['offer-expiry']);
+      planner.planAfterRun.mockRejectedValue(new Error('READONLY'));
+      await expect(setup('offer-expiry', 'skipped-locked', planner)({ name: 'offer-expiry' } as never)).resolves.toEqual({ outcome: 'skipped-locked' });
+    });
   });
 });
