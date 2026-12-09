@@ -1,0 +1,189 @@
+import 'reflect-metadata';
+import { ManagerType, PermissionFlag } from '@rab/shared';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { DataSource } from 'typeorm';
+
+import { AppModule } from '../../app.module';
+import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { WorkspaceRoutingError } from '../../engine/core-modules/tenant/schema-resolver.service';
+import { businessTables } from '../../engine/core-modules/tenant/business-tables';
+import { WORKSPACE_TABLES } from '../../database/typeorm/workspace-schema/workspace-tables';
+import { workspaceSchemaName } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
+import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { createAdminDataSource } from './helpers/admin-datasource';
+import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+
+/**
+ * Owner decision 101 (2026-12-09): a CEO profile with a NULL workspace_id is allowed, but that CEO sees NO workspace data
+ * until explicitly given a workspace or an organisation-admin role. Fail closed.
+ *
+ * Enforcement already in place, proven here end to end (real PostgreSQL, RLS on, the restricted runtime login):
+ *   - service: runInWorkspaceContext refuses a context without a workspace (WorkspaceRoutingError → 404), and
+ *     RequireWorkspaceGuard / ResourceScopeService.assertHasWorkspace refuse workspace routes;
+ *   - RLS: with rab.workspace_id unbound, core.current_workspace() is NULL, so every workspace-table policy (core copies and
+ *     the workspace schemas) returns zero rows for that CEO, even with organisation and user bound;
+ *   - the only org-level reads a workspace-less CEO keeps are the owner-approved organisation-admin paths (decision 0d:
+ *     organisation-wide manager.manage). Revoking manager.manage for that CEO closes them too.
+ * A second Manager of the same organisation holds real data (a venue and a Staff member) the CEO must never see.
+ */
+const describeIfDb = integrationTestDatabaseReady() && Boolean(process.env.REDIS_URL) ? describe : describe.skip;
+
+describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (integration)', () => {
+  jest.setTimeout(300_000);
+  let app: INestApplication;
+  let admin: DataSource;
+  let runtime: DataSource;
+  let tenantContext: TenantContextService;
+  let factory: TestIdentityFactory;
+  let owner: TestIdentity;
+  let staff: TestIdentity;
+  let vm: TestIdentity;
+  let ceo: TestIdentity;
+  let venueId: string;
+  const http = () => request(app.getHttpServer());
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication());
+    await app.init();
+    admin = createAdminDataSource();
+    await admin.initialize();
+    runtime = moduleRef.get(DataSource);
+    tenantContext = moduleRef.get(TenantContextService);
+    factory = new TestIdentityFactory({ app, dataSource: runtime, adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
+
+    const org = await factory.createOrganisation('d101');
+    owner = await factory.createInternalManager(org, { label: 'd101-owner' });
+    venueId = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: owner.workspaceId, userId: owner.userId, role: '' }, async (m) => {
+      const [row] = await m.query(
+        `INSERT INTO ${businessTables(m).venue} (organisation_id, name, created_by, workspace_id) VALUES ($1, 'D101 secret venue', $2, $3) RETURNING id`,
+        [org.id, owner.userId, owner.workspaceId],
+      );
+      return row.id as string;
+    });
+    staff = await factory.createStaff(org, { owner, label: 'd101-staff' });
+    vm = await factory.createVenueManager(org, { owner, venueIds: [venueId], label: 'd101-vm' });
+    ceo = await factory.createInternalManager(org, { type: ManagerType.CEO, workspace: false, label: 'd101-ceo' });
+  });
+
+  afterAll(async () => {
+    await admin?.destroy();
+    await app?.close();
+  });
+
+  /** The data the CEO must never see, as it would appear in any response body. */
+  const secrets = () => [venueId, staff.profileId!, staff.userId, staff.email, owner.workspaceId!, 'D101 secret venue'];
+  const leaks = (body: unknown) => secrets().filter((s) => JSON.stringify(body ?? null).includes(s));
+
+  it('the profile is allowed: NULL workspace_id, no membership, and the CEO can still sign in', async () => {
+    const [profile] = await admin.query(`SELECT workspace_id, type FROM core.manager_profile WHERE user_id = $1`, [ceo.userId]);
+    expect(profile).toEqual({ workspace_id: null, type: 'ceo' });
+    expect(await admin.query(`SELECT 1 FROM core.workspace_membership WHERE user_id = $1`, [ceo.userId])).toEqual([]);
+    const login = await factory.loginRaw(ceo);
+    expect(login.status).toBe(200);
+  });
+
+  it('ABUSE: every workspace list and every record of the other Manager is refused over HTTP (404/403), with nothing of it in the body', async () => {
+    const token = await factory.login(ceo);
+    const paths = [
+      '/staff', `/staff/${staff.profileId}`, '/venues', `/venues/${venueId}`, '/shifts', '/shifts/requests', '/offers', '/job-roles',
+      '/attendance', '/payroll/records', '/payroll/runs', '/payroll/calendar', '/members/directory', `/timeline/staff/${staff.profileId}`,
+      '/reports/exports', '/replacement-requests', '/venue-managers',
+    ];
+    const seen: Array<{ path: string; status: number; leaks: string[] }> = [];
+    for (const path of paths) {
+      const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
+      seen.push({ path, status: res.status, leaks: leaks(res.body) });
+    }
+    expect(seen.filter((s) => s.leaks.length > 0)).toEqual([]);
+    expect(seen.filter((s) => s.status >= 500)).toEqual([]);
+    // Fail closed on the workspace lists and records: a refusal, never a 200 with an empty or partial list.
+    const strict = new Set(['/staff', `/staff/${staff.profileId}`, '/venues', `/venues/${venueId}`, '/shifts', '/offers', '/job-roles', '/attendance', '/payroll/records', '/members/directory']);
+    expect(seen.filter((s) => strict.has(s.path) && s.status !== 404 && s.status !== 403)).toEqual([]);
+  });
+
+  it('ABUSE: global search and the dashboard return nothing of the other Manager', async () => {
+    const token = await factory.login(ceo);
+    for (const path of ['/search?q=D101', `/search?q=${encodeURIComponent(staff.email)}`, '/dashboard/summary']) {
+      const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
+      expect({ path, status: res.status < 500, leaks: leaks(res.body) }).toEqual({ path, status: true, leaks: [] });
+    }
+  });
+
+  it('ABUSE (layer 2): the workspace boundary refuses a context without a workspace before any query runs', async () => {
+    const ran = jest.fn();
+    await expect(
+      tenantContext.runInWorkspaceContext({ organisationId: ceo.organisationId, workspaceId: null, userId: ceo.userId, role: '' }, async () => ran()),
+    ).rejects.toBeInstanceOf(WorkspaceRoutingError);
+    expect(ran).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE (layers 4-5): as the runtime login with organisation + CEO bound and NO workspace, every workspace table returns zero rows (core copies and the workspace schema)', async () => {
+    const schemas = ['core', workspaceSchemaName(owner.workspaceId!)];
+    const counts = await runtime.transaction(async (m) => {
+      const out: Record<string, number | string> = {};
+      await m.query(
+        `SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', '', true)`,
+        [ceo.userId, ceo.organisationId],
+      );
+      for (const schema of schemas) {
+        for (const table of WORKSPACE_TABLES) {
+          const [{ present }] = await m.query(`SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present`, [`"${schema}"."${table}"`]);
+          if (!present) continue;
+          await m.query('SAVEPOINT d101');
+          try {
+            const [{ n }] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM "${schema}"."${table}"`);
+            out[`${schema}.${table}`] = n as number;
+            await m.query('RELEASE SAVEPOINT d101');
+          } catch (e) {
+            // A privilege refusal is also "no data"; anything else is a real failure.
+            await m.query('ROLLBACK TO SAVEPOINT d101');
+            out[`${schema}.${table}`] = (e as { code?: string }).code === '42501' ? 0 : `error ${(e as { code?: string }).code}`;
+          }
+        }
+      }
+      return out;
+    });
+    expect(Object.keys(counts).length).toBeGreaterThanOrEqual(WORKSPACE_TABLES.length);
+    expect(Object.entries(counts).filter(([, n]) => n !== 0)).toEqual([]);
+  });
+
+  it('control: the same query with the owning Manager and its workspace bound does see the seeded rows (the zero above is not vacuous)', async () => {
+    const seen = await runtime.transaction(async (m) => {
+      await m.query(
+        `SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`,
+        [owner.userId, owner.organisationId, owner.workspaceId],
+      );
+      const schema = workspaceSchemaName(owner.workspaceId!);
+      const [{ present }] = await m.query(`SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present`, [`"${schema}".venue`]);
+      const from = present ? `"${schema}"` : 'core';
+      const [v] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM ${from}.venue WHERE id = $1`, [venueId]);
+      const [s] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM ${from}.staff_profile WHERE id = $1`, [staff.profileId]);
+      return { venue: v.n, staff: s.n };
+    });
+    expect(seen).toEqual({ venue: 1, staff: 1 });
+  });
+
+  it('organisation-admin path (decision 0d): the CEO reads another Manager\'s venues only through organisation-wide manager.manage, and a revoke closes it', async () => {
+    const venuesOfVm = async () => http().get(`/rest/v1/managers/${vm.profileId}/venues`).set('Authorization', `Bearer ${await factory.login(ceo)}`);
+    const allowed = await venuesOfVm();
+    expect(allowed.status).toBe(200);
+    expect((allowed.body as Array<{ id: string }>).map((v) => v.id)).toContain(venueId);
+
+    await admin.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = $3`,
+      [ceo.userId, ceo.organisationId, PermissionFlag.MANAGER_MANAGE],
+    );
+    try {
+      const refused = await venuesOfVm();
+      expect([403, 404]).toContain(refused.status);
+      expect(leaks(refused.body)).toEqual([]);
+    } finally {
+      await admin.query(`DELETE FROM core.user_permission_override WHERE user_id = $1`, [ceo.userId]);
+    }
+  });
+});

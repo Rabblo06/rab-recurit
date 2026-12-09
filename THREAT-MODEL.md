@@ -13056,3 +13056,31 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## 2026-12-09 — Decision 101: a CEO profile with NULL workspace_id sees no workspace data (branch test/d101-ceo-no-workspace; tests only, no SQL)
+
+- **Owner rule:** a CEO profile with `workspace_id IS NULL` is allowed, but sees NO workspace data until explicitly given a
+  workspace or an organisation-admin role. Fail closed.
+- **Threat (actor → action → consequence):** a CEO created without a workspace (or whose onboarding never finished) signs in
+  and calls workspace routes, global search, the dashboard or the definers, or code runs on their behalf with only
+  organisation + user bound → if any layer treated "no workspace" as "the whole organisation", the CEO would read every
+  Manager's staff, venues, shifts, attendance and pay.
+- **Layers (already in place; this change proves them):** 1 `RequireWorkspaceGuard` on workspace routes; 2
+  `TenantContextService.runInWorkspaceContext` throws `WorkspaceRoutingError('missing-context')` before any query (→ 404),
+  `ResourceScopeService.assertHasWorkspace` (403), `MembersService.directory` (403); 3-5 RLS: with `rab.workspace_id`
+  unbound, `core.current_workspace()` is NULL and every workspace-table policy (the core copies and the `workspace_<hex>`
+  schemas) returns zero rows, even with organisation and user bound.
+- **Organisation-admin exception (owner decision 0d, unchanged):** the CEO system role carries organisation-wide
+  `manager.manage`, which is the organisation-admin capability: `GET /managers/:id/venues` and the org-admin Venue Manager
+  team paths read the TARGET's workspace. A per-user `revoke` of `manager.manage` closes them for that CEO (tested).
+- **Residual (flagged, not fixed):** nothing in the database forbids an active `workspace_membership` row for a CEO whose
+  profile `workspace_id` is NULL; no product write path creates one today (`ManagerWorkspaceService.createFor` binds both,
+  `ManagerService.createWithin` adds a membership only for Venue Managers). Such a row would make the CEO an ordinary member
+  of that workspace — "explicitly given a workspace" — so it is consistent with the rule, but it is an invariant enforced
+  by code paths only.
+- **Tests:** `ceo-no-workspace-abuse-cases.integration.spec.ts` (the profile is allowed and can sign in; 17 workspace lists
+  and records of another Manager over HTTP: no 5xx, nothing of the other Manager in any body, the core lists and records
+  404/403; search and dashboard leak nothing; `runInWorkspaceContext` refuses before the callback runs; as the runtime
+  login with organisation + CEO bound and no workspace, every `WORKSPACE_TABLES` table in `core` and the workspace schema
+  returns zero rows, with a control proving the owner does see the seeded rows; the organisation-admin path works and a
+  `manager.manage` revoke closes it).
