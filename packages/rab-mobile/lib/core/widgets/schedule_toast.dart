@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../api/api_client.dart';
 import '../motion/shift_motion.dart';
@@ -22,7 +24,7 @@ abstract final class ScheduleToast {
   static const maxVisible = 3;
   static const shortDuration = Duration(milliseconds: 4500);
   static const longDuration = Duration(seconds: 7);
-  static const appearDuration = Duration(milliseconds: 200);
+  static const appearDuration = Duration(milliseconds: 400);
   static const exitDuration = Duration(milliseconds: 160);
 
   static Duration durationFor(ScheduleMessageKind kind) => switch (kind) {
@@ -95,6 +97,16 @@ abstract final class ScheduleToast {
   );
 
   /// Removes every toast (visible and queued) from [context]'s root overlay.
+  static void dismissOn(OverlayState overlay) => _controllers[overlay]?.clear();
+
+  /// Removes only the toast(s) showing exactly [message] (and [title]) from
+  /// [overlay], visible or queued; every other toast stays.
+  static void dismissMessageOn(
+    OverlayState overlay,
+    String message, {
+    String? title,
+  }) => _controllers[overlay]?.removeMatching(message.trim(), title?.trim());
+
   static void dismissAll(BuildContext context) {
     final overlay = overlayOf(context);
     if (overlay != null) _controllers[overlay]?.clear();
@@ -147,6 +159,14 @@ class _ToastController extends ChangeNotifier {
     if (_queue.isNotEmpty) visible.add(_queue.removeFirst());
     if (visible.isEmpty) _removeEntry();
     notifyListeners();
+  }
+
+  void removeMatching(String message, String? title) {
+    bool matches(_ToastData t) => t.message == message && t.title == title;
+    _queue.removeWhere(matches);
+    for (final data in visible.where(matches).toList()) {
+      remove(data);
+    }
   }
 
   void clear() {
@@ -237,7 +257,7 @@ class _ToastHostState extends State<_ToastHost> {
   );
 }
 
-/// Owns one toast's entrance, remaining-time fill and auto-dismiss. Pressing
+/// Owns one toast's entrance and automatic dismissal. Pressing
 /// and holding the card pauses the countdown.
 class _ToastLifecycle extends StatefulWidget {
   const _ToastLifecycle({
@@ -261,13 +281,13 @@ class _ToastLifecycleState extends State<_ToastLifecycle>
   late final CurvedAnimation _curve = CurvedAnimation(
     parent: _appear,
     curve: Curves.easeOutCubic,
-    reverseCurve: Curves.easeInCubic,
+    reverseCurve: Curves.easeOutCubic,
   );
 
   /// Remaining-time driver when animations are allowed.
   AnimationController? _life;
 
-  /// Reduced motion: a plain timer, the fill held still.
+  /// Reduced motion: a plain timer without entrance/exit animation.
   Timer? _timer;
   final Stopwatch _elapsed = Stopwatch();
   bool _started = false;
@@ -339,63 +359,57 @@ class _ToastLifecycleState extends State<_ToastLifecycle>
 
   @override
   Widget build(BuildContext context) {
-    final life = _life;
-    Widget card(double remaining) => ScheduleToastCard(
-      message: widget.data.message,
-      title: widget.data.title,
-      kind: widget.data.kind,
-      remaining: remaining,
-      onDismiss: _dismiss,
+    Widget card(double expansion) => RepaintBoundary(
+      child: ScheduleToastCard(
+        message: widget.data.message,
+        title: widget.data.title,
+        kind: widget.data.kind,
+        expansion: expansion,
+      ),
     );
     Widget child = Listener(
       onPointerDown: (_) => _pause(),
       onPointerUp: (_) => _resume(),
       onPointerCancel: (_) => _resume(),
-      child: life == null
+      child: _reduced
           ? card(1)
           : AnimatedBuilder(
-              animation: life,
-              builder: (_, _) => card(1 - life.value),
+              animation: _curve,
+              builder: (_, _) => card(_curve.value),
             ),
     );
     child = Padding(padding: const EdgeInsets.only(bottom: 8), child: child);
     if (_reduced) return child;
-    return SizeTransition(
-      sizeFactor: _curve,
-      axisAlignment: -1,
-      child: FadeTransition(
-        opacity: _curve,
-        child: SlideTransition(
-          position: Tween(
-            begin: const Offset(0, -.25),
-            end: Offset.zero,
-          ).animate(_curve),
-          child: child,
-        ),
+    return FadeTransition(
+      opacity: _curve,
+      child: SlideTransition(
+        position: Tween(
+          begin: const Offset(0, -.06),
+          end: Offset.zero,
+        ).animate(_curve),
+        child: child,
       ),
     );
   }
 }
 
-/// The toast surface itself (also used directly by the visual test).
-/// [remaining] (0–1) is the share of display time left, drawn as a light
-/// semantic fill from the start edge.
+/// A compact status capsule opens into a readable message. Geometry moves;
+/// text never scales. The same native overlay, queue and dismissal lifecycle
+/// serve every caller. No web runtime or extra notification host is involved.
 class ScheduleToastCard extends StatelessWidget {
   const ScheduleToastCard({
     super.key,
     required this.message,
     required this.kind,
     this.title,
-    this.remaining = 1,
-    this.onDismiss,
+    this.expansion = 1,
   });
   final String message;
 
   /// Optional bold first line ("Attendance reviewed").
   final String? title;
   final ScheduleMessageKind kind;
-  final double remaining;
-  final VoidCallback? onDismiss;
+  final double expansion;
 
   static (Color fill, IconData icon, Color iconColor, Color text, String label)
   styleFor(ScheduleMessageKind kind) => switch (kind) {
@@ -431,98 +445,243 @@ class ScheduleToastCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (fill, icon, iconColor, textColor, label) = styleFor(kind);
-    final radius = BorderRadius.circular(ScheduleTokens.toastRadius);
+    final (fill, icon, iconColor, _, label) = styleFor(kind);
+    final progress = expansion.clamp(0.0, 1.0);
+    final heading = title ?? label;
+    final headingStyle = ScheduleType.bodyStrong.copyWith(
+      fontSize: 14.5,
+      color: Colors.white,
+    );
     return Semantics(
       key: ValueKey('schedule-toast-${kind.name}'),
       container: true,
       liveRegion: true,
       child: Material(
         type: MaterialType.transparency,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: ScheduleTokens.surface,
-            borderRadius: radius,
-            border: Border.all(color: ScheduleTokens.toastBorder),
-            boxShadow: ScheduleTokens.toastShadows,
-          ),
-          child: ClipRRect(
-            borderRadius: radius,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: FractionallySizedBox(
-                    alignment: AlignmentDirectional.centerStart,
-                    widthFactor: remaining.clamp(0.0, 1.0),
-                    child: ColoredBox(color: fill),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            // Measure once per toast frame, not the surrounding page. Large
+            // text gets a taller capsule instead of clipping the status line.
+            final headingPainter =
+                TextPainter(
+                  text: TextSpan(text: heading, style: headingStyle),
+                  textDirection: Directionality.of(context),
+                  textScaler: MediaQuery.textScalerOf(context),
+                )..layout(
+                  maxWidth: (constraints.maxWidth - 66).clamp(
+                    1,
+                    double.infinity,
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(14, 0, 0, 0),
-                  child: Row(
-                    children: [
-                      Icon(
-                        icon,
-                        size: 22,
-                        color: iconColor,
-                        semanticLabel: label,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 13),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (title != null)
-                                Text(
-                                  title!,
-                                  style: ScheduleType.bodyStrong.copyWith(
-                                    fontSize: 14.5,
+                );
+            final capsuleWidth = (headingPainter.width + 66).clamp(
+              48.0,
+              constraints.maxWidth,
+            );
+            final capsuleHeight = (headingPainter.height + 20).clamp(
+              48.0,
+              double.infinity,
+            );
+            headingPainter.dispose();
+            final geometry = _ToastGeometry(
+              expansion: progress,
+              capsuleWidth: capsuleWidth,
+              capsuleHeight: capsuleHeight,
+            );
+            final headingOffset =
+                (constraints.maxWidth - capsuleWidth) / 2 * (1 - progress);
+            final bodyOpacity = ((progress - .72) / .28).clamp(0.0, 1.0);
+            return SizedBox(
+              width: constraints.maxWidth,
+              child: _ToastExtent(
+                expansion: progress,
+                capsuleHeight: capsuleHeight,
+                child: CustomPaint(
+                  painter: _ToastSurfacePainter(geometry),
+                  child: ClipRRect(
+                    key: const ValueKey('schedule-toast-morph'),
+                    clipper: geometry,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Transform.translate(
+                            offset: Offset(
+                              Directionality.of(context) == TextDirection.rtl
+                                  ? -headingOffset
+                                  : headingOffset,
+                              0,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: fill,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    icon,
+                                    size: 18,
+                                    color: iconColor,
+                                    semanticLabel: label,
                                   ),
                                 ),
-                              Text(
+                                const SizedBox(width: 10),
+                                Flexible(
+                                  child: Text(heading, style: headingStyle),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          // Always keep the full message in the live region.
+                          // Only its paint fades as the capsule opens.
+                          Opacity(
+                            opacity: bodyOpacity,
+                            alwaysIncludeSemantics: true,
+                            child: Padding(
+                              padding: const EdgeInsetsDirectional.only(
+                                start: 38,
+                              ),
+                              child: Text(
                                 message,
                                 style: ScheduleType.body.copyWith(
-                                  fontSize: title == null ? 14.5 : 14,
-                                  fontWeight: title == null
-                                      ? FontWeight.w500
-                                      : FontWeight.w400,
-                                  // Owner reference: neutral dark text; the
-                                  // icon and fill carry the semantic colour.
-                                  color: title == null
-                                      ? ScheduleTokens.ink
-                                      : ScheduleTokens.muted,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w400,
+                                  color: const Color(0xFFE4E4E7),
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                        ],
                       ),
-                      IconButton(
-                        key: const ValueKey('schedule-toast-dismiss'),
-                        onPressed: onDismiss,
-                        tooltip: 'Dismiss',
-                        constraints: const BoxConstraints.tightFor(
-                          width: ScheduleTokens.touchTarget,
-                          height: ScheduleTokens.touchTarget,
-                        ),
-                        padding: EdgeInsets.zero,
-                        icon: const Icon(
-                          Icons.close_rounded,
-                          size: 18,
-                          color: ScheduleTokens.muted,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         ),
       ),
     );
   }
+}
+
+/// Reserve exactly the painted height while leaving the content at its final
+/// size. A normal SizeTransition would crop the capsule's lower rounded edge.
+class _ToastExtent extends SingleChildRenderObjectWidget {
+  const _ToastExtent({
+    required this.expansion,
+    required this.capsuleHeight,
+    required super.child,
+  });
+  final double expansion, capsuleHeight;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderToastExtent(expansion, capsuleHeight);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderToastExtent renderObject,
+  ) {
+    renderObject.update(expansion, capsuleHeight);
+  }
+}
+
+class _RenderToastExtent extends RenderProxyBox {
+  _RenderToastExtent(this._expansion, this._capsuleHeight);
+  double _expansion, _capsuleHeight;
+
+  void update(double expansion, double capsuleHeight) {
+    if (_expansion == expansion && _capsuleHeight == capsuleHeight) return;
+    _expansion = expansion;
+    _capsuleHeight = capsuleHeight;
+    markNeedsLayout();
+  }
+
+  Size _extent(Size fullSize) => constraints.constrain(
+    Size(
+      fullSize.width,
+      lerpDouble(_capsuleHeight, fullSize.height, _expansion)!,
+    ),
+  );
+
+  @override
+  void performLayout() {
+    child!.layout(constraints, parentUsesSize: true);
+    size = _extent(child!.size);
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    final fullSize = child!.getDryLayout(constraints);
+    return constraints.constrain(
+      Size(
+        fullSize.width,
+        lerpDouble(_capsuleHeight, fullSize.height, _expansion)!,
+      ),
+    );
+  }
+}
+
+/// Only this small overlay surface morphs; the message retains its final
+/// layout throughout. The rounded path also owns hit testing while opening.
+class _ToastGeometry extends CustomClipper<RRect> {
+  const _ToastGeometry({
+    required this.expansion,
+    required this.capsuleWidth,
+    required this.capsuleHeight,
+  });
+
+  final double expansion, capsuleWidth, capsuleHeight;
+
+  @override
+  RRect getClip(Size size) {
+    final width = lerpDouble(capsuleWidth, size.width, expansion)!;
+    final height = lerpDouble(capsuleHeight, size.height, expansion)!;
+    return RRect.fromRectAndRadius(
+      Rect.fromLTWH((size.width - width) / 2, 0, width, height),
+      const Radius.circular(ScheduleTokens.toastRadius),
+    );
+  }
+
+  @override
+  bool shouldReclip(_ToastGeometry oldClipper) =>
+      expansion != oldClipper.expansion ||
+      capsuleWidth != oldClipper.capsuleWidth ||
+      capsuleHeight != oldClipper.capsuleHeight;
+}
+
+class _ToastSurfacePainter extends CustomPainter {
+  const _ToastSurfacePainter(this.geometry);
+  final _ToastGeometry geometry;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final shape = geometry.getClip(size);
+    canvas.drawShadow(
+      Path()..addRRect(shape),
+      const Color(0x55000000),
+      8,
+      true,
+    );
+    canvas.drawRRect(shape, Paint()..color = const Color(0xFF111113));
+    canvas.drawRRect(
+      shape.deflate(.5),
+      Paint()
+        ..color = const Color(0xFF343438)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ToastSurfacePainter oldDelegate) =>
+      geometry.shouldReclip(oldDelegate.geometry);
 }

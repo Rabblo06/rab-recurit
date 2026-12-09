@@ -1,14 +1,15 @@
 import type { DataSource } from 'typeorm';
 
 import { isPgProductionEnvironment } from '../../../database/postgres/pg-config';
-import { SemanticPostureMonitor } from '../../../database/posture-drift/semantic-posture-monitor';
+import { POSTURE_MONITOR_INTERVAL_ENV, postureMonitorIntervalMsFromEnv, SemanticPostureMonitor } from '../../../database/posture-drift/semantic-posture-monitor';
 import type { SemanticPosture } from '../../../database/posture-drift/semantic-posture';
 import { createSecurityAuditSink, securityAuditSinkConfig, SecurityAuditSink } from '../audit-sink/security-audit-sink';
 
 /**
  * Owner-login architecture (M0 §6.4 controls 4 and 5; Agent 3's pieces, wired by the API and the Worker): the security
  * readiness flag. Process-wide, no I/O. `securityReady()` is true until a registered provider says otherwise; the API's
- * existing /healthz reports it (HealthController), the Worker exits on it (its restart then meets the boot refusal).
+ * /readyz and /healthz report it (memory only), the Worker exits on it (its restart then meets
+ * the boot refusal).
  */
 const providers: Array<() => boolean> = [];
 
@@ -30,6 +31,9 @@ export function securityReady(): boolean {
 export function resetSecurityReadinessForTests(): void {
   providers.length = 0;
 }
+
+// The interval setting lives in the monitor module (shared by the API and the Worker); re-exported for existing callers.
+export { POSTURE_MONITOR_INTERVAL_ENV, postureMonitorIntervalMsFromEnv };
 
 export interface SecurityPostureMonitoring {
   sink: SecurityAuditSink;
@@ -53,6 +57,8 @@ export function startSecurityPostureMonitoring(input: {
 }): SecurityPostureMonitoring {
   const log = input.log ?? ((line: string) => console.error(line)); // eslint-disable-line no-console
   const sink = createSecurityAuditSink(securityAuditSinkConfig(input.env ?? process.env), { log });
+  // Read before the baseline check so a bad value refuses to start even when no monitor runs (fail closed).
+  const intervalMs = input.intervalMs ?? postureMonitorIntervalMsFromEnv(input.env ?? process.env, log);
   if (!input.baseline) {
     log(`[posture-monitor] WARNING ${input.processLabel}: no boot posture baseline was read, so the semantic posture monitor is not running`);
     return { sink, monitor: null, stop: () => undefined };
@@ -62,7 +68,7 @@ export function startSecurityPostureMonitoring(input: {
     processLabel: input.processLabel,
     sink,
     log,
-    intervalMs: input.intervalMs,
+    intervalMs, // kept within 1-60 min by the monitor (semanticMonitorIntervalMs)
     // Production (the connection factory's own rule): a later ALTER DATABASE ... OWNER TO the login is a role problem too.
     production: isPgProductionEnvironment(input.env ?? process.env),
     session: async () => {

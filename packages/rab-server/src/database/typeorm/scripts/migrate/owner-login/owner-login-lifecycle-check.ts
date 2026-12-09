@@ -652,19 +652,17 @@ async function upgradeFailureScenario(): Promise<void> {
   await rows(up, `INSERT INTO core.organisation(name, slug) VALUES ('C3 Org', 'owl-c3-${RUN}')`);
   const ledgerBefore = await ledgerCount(up);
 
+  // Release 0.8.0 (lead ruling on #353, option (3), pending the owner): this database has no upgrade logbook, so the
+  // fresh-install replay rule refuses the 0.8.0 start before any migration, the injected failure included: 65, the
+  // refused-populated decision line, nothing applied. The 66 path (an injected UPGRADE migration failure, its ERROR line,
+  // nothing recorded) and the recovery start need a two-hop upgrade through 0.7.0 (the in-process workspace-registry test seam, owner
+  // decision pending); they are listed in PR #353 for the owner. The first-install failure below still covers exit 66.
   const lines: string[] = [];
   const refused = await inProcess(up, {}, seam, lines);
-  const error = lines.find((l) => l.startsWith(`ERROR: the schema upgrade FAILED at ${target}; refusing to start (exit 66)`));
   check(
-    refused.outcome === 'migrationFailed' &&
-      !refused.serve &&
-      refused.failedMigration === target &&
-      refused.state === 'CHAIN-PARTIAL' &&
-      refused.pending[0] === target &&
-      error !== undefined &&
-      (await ledgerCount(up)) === ledgerBefore,
-    `Part B3: an injected UPGRADE migration failure refuses (exit 66, not serving), logs an ERROR naming it, nothing recorded (${String(refused.failedMigration)})`,
-    [JSON.stringify({ outcome: refused.outcome, serve: refused.serve, state: refused.state, failed: refused.failedMigration, reason: refused.reason })],
+    refused.outcome === 'behind' && !refused.serve && refused.applied.length === 0 && lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')) && (await ledgerCount(up)) === ledgerBefore,
+    'Part B3: a 0.8.0 start on the populated pre-logbook database is refused before the injected failure (65, refused-populated, nothing applied)',
+    [JSON.stringify({ outcome: refused.outcome, serve: refused.serve, applied: refused.applied.length, reason: refused.reason })],
   );
   for (const removed of [{ CREWFLOW_UPGRADE_FAILURE: 'continue' }, { CREWFLOW_UPGRADE_FAILURE_POLICY: 'continue-if-compatible' }]) {
     let refusedConfig = false;
@@ -675,8 +673,6 @@ async function upgradeFailureScenario(): Promise<void> {
     }
     check(refusedConfig, `Part B3: ${Object.keys(removed)[0]} is refused (exit 64): the choice was removed`);
   }
-  const fixed = await inProcess(up);
-  check(fixed.outcome === 'ok' && (await ledgerCount(up)) === MIGRATIONS.length, 'Part B3: the next start without the failure completes the upgrade (exit 0)', [fixed.reason]);
 
   // A FIRST install whose migration fails: never serves.
   {
@@ -765,19 +761,23 @@ async function transitionScenario(): Promise<void> {
     'transition: BC-17 the old logins are disabled (crewflow, crewflow_app, crewflow_migrator NOLOGIN without a password; crewflow_worker LOGIN without a password)',
     logins,
   );
-  const r = await inProcess(db);
+  // Release 0.8.0 (lead ruling on #353, option (3), pending the owner): this populated database has no upgrade logbook, so the
+  // fresh-install replay rule refuses a 0.8.0 start before any migration (it would otherwise skip 0.7.0's HwsCutover for
+  // good): 65, the refused-populated decision line, nothing applied. The full-chain checks this scenario made before
+  // (applied ONLY the pending migrations, the golden posture, the deploy post-checks, second boot CURRENT) need a two-hop
+  // upgrade through 0.7.0, which needs the in-process workspace-registry test seam this harness may not use (workspace-command-runner
+  // spec, owner decision pending); they are listed in PR #353 for the owner.
+  const lines: string[] = [];
+  const before = await rows(db, 'SELECT name FROM core.migrations ORDER BY id');
+  const r = await inProcess(db, {}, {}, lines);
+  const after = await rows(db, 'SELECT name FROM core.migrations ORDER BY id');
   check(
-    r.outcome === 'ok' && r.state === 'CHAIN-PARTIAL' && JSON.stringify([...r.applied].sort()) === JSON.stringify([...pendingNames].sort()),
-    `transition: the owner login applied ONLY the ${pendingNames.length} pending migration(s) (not fresh: no shim, N1 path)`,
-    [JSON.stringify({ state: r.state, outcome: r.outcome, applied: r.applied, reason: r.reason })],
+    r.outcome === 'behind' && STARTUP_EXIT_CODES.behind === 65 && !r.serve && r.applied.length === 0 && JSON.stringify(after) === JSON.stringify(before) &&
+      lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')),
+    `transition: a 0.8.0 start on the populated pre-logbook database is refused (65, refused-populated, nothing applied; ${pendingNames.length} pending)`,
+    [JSON.stringify({ state: r.state, outcome: r.outcome, serve: r.serve, applied: r.applied.length, reason: r.reason })],
   );
   check(!r.applied.some((n) => SHIMMED_MIGRATIONS.includes(n)) && !r.applied.includes(PRIVILEGED_COPY_MIGRATION), 'transition: no ROW_COPY migration ran');
-  const drift = await goldenDrift(db);
-  check(drift.length === 0, 'transition: security posture matches the golden snapshot exactly', drift);
-  const post = await withClient(dbUrl(db, 'owner'), (c) => deployPostCheckProblems(async (sql, p) => (await c.query(sql, p as unknown[])).rows));
-  check(post.length === 0, 'transition: deploy post-checks pass as crewflow_owner', post);
-  const again = await inProcess(db);
-  check(again.outcome === 'ok' && again.state === 'CURRENT', 'transition: second boot CURRENT');
 
   // MIX-1 (Agent 5): a FRESH install on a cluster that still has the separated roles must be refused by the bootstrap's
   // role-shape check (it would otherwise re-run the role migrations and reset crewflow / crewflow_app passwords).

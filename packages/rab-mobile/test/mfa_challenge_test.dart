@@ -14,6 +14,7 @@ import 'package:rab_staff/features/auth_flow/auth_flow_shell.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Lane D (owner decision M10-1): an account with two-factor authentication
 /// signing in on mobile gets `409 SECOND_FACTOR_REQUIRED`; the app shows the
@@ -21,6 +22,7 @@ import 'support/biometric_test_support.dart';
 /// the server accepts the code, and fails closed when the challenge cannot be
 /// completed here (enrolment required) or has expired.
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Map<String, String> secureStore;
@@ -49,8 +51,7 @@ void main() {
 
   Future<void> reachPasswordForm(WidgetTester tester, AuthProvider auth) async {
     await tester.pumpWidget(ChangeNotifierProvider.value(value: auth, child: const RabApp()));
-    await settle(tester);
-    await tester.tap(find.text('Get Started'));
+    // The shell opens on the sign-in form (no Welcome step since the CF opening).
     await settle(tester);
     await tester.enterText(find.byType(TextField).at(0), 'boss@example.test');
     await tester.enterText(find.byType(TextField).at(1), 'password123');
@@ -138,7 +139,14 @@ void main() {
     await reachPasswordForm(tester, auth);
 
     expect(find.text('Verify your sign-in'), findsNothing);
-    expect(find.textContaining('Set it up in the Crewflow web console'), findsOneWidget);
+    // Shown inline on the sheet (persistent) and as a toast (transient).
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('login-error')),
+        matching: find.textContaining('Set it up in the Crewflow web console'),
+      ),
+      findsOneWidget,
+    );
     expect(cancelled, [
       {'challengeToken': 'mfc_enrol'},
     ]);

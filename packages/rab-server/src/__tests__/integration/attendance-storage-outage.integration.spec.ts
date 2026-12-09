@@ -95,7 +95,7 @@ describeIfDb('attendance stays up while object storage is down', () => {
     expect(Date.now() - outStarted).toBeLessThan(3000);
 
     // ---- the API is healthy without S3 (readiness is DB + Redis, not object storage)
-    expect((await request(app.getHttpServer()).get('/healthz')).status).toBe(200);
+    expect((await request(app.getHttpServer()).get('/readyz')).status).toBe(200);
 
     // ---- a report file whose bytes are unreachable: fast, clean 503 — not a hang, not a raw provider error
     const fileId = randomUUID();

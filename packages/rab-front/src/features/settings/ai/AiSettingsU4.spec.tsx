@@ -46,7 +46,7 @@ describe('U4 System prompt page (under Overview)', () => {
   it('opens from Overview with a breadcrumb; focus lands on the page heading; "Overview" goes back and focuses the Overview tab', async () => {
     renderSettings();
     fireEvent.click(await screen.findByRole('button', { name: 'Read system prompts' }));
-    const crumb = await screen.findByRole('navigation', { name: 'Breadcrumb' });
+    const crumb = await screen.findByRole('navigation', { name: 'AI settings breadcrumb' });
     expect(within(crumb).getByText('System prompt')).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'System prompt' })));
@@ -58,7 +58,7 @@ describe('U4 System prompt page (under Overview)', () => {
 
   it('the old ?tab=prompt link still opens the page; there is no Prompt tab', async () => {
     renderSettings('/settings/ai?tab=prompt');
-    expect(await screen.findByRole('navigation', { name: 'Breadcrumb' })).toBeInTheDocument();
+    expect(await screen.findByRole('navigation', { name: 'AI settings breadcrumb' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Prompt' })).not.toBeInTheDocument();
   });
 
@@ -119,7 +119,7 @@ describe('U4 Skills', () => {
     expect(screen.getByRole('button', { name: 'Create skill' })).toBeEnabled();
     expect(a11ySweep()).toEqual([]);
     fireEvent.click(within(table).getByText('Shift filling'));
-    expect(await screen.findByRole('navigation', { name: 'Breadcrumb' })).toHaveTextContent('Skills');
+    expect(await screen.findByRole('navigation', { name: 'AI settings breadcrumb' })).toHaveTextContent('Skills');
   });
 
   it('standard skill: only on/off — fields read-only, its text "Not available yet", Delete disabled WITH its reason; turning off sends only {reason}', async () => {
@@ -191,7 +191,7 @@ describe('U4 Tools', () => {
     expect(container.textContent).not.toMatch(/create tool/i);
     expect(a11ySweep()).toEqual([]);
     fireEvent.click(within(table).getByRole('button', { name: 'Open Unfilled shifts' }));
-    expect(await screen.findByRole('navigation', { name: 'Breadcrumb' })).toHaveTextContent('Tools');
+    expect(await screen.findByRole('navigation', { name: 'AI settings breadcrumb' })).toHaveTextContent('Tools');
     expect(screen.getByText('list_unfilled_shifts')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveAccessibleDescription('Built-in tools can’t be deleted.');

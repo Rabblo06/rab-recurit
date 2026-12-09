@@ -1,0 +1,23 @@
+import type { UpgradeCommand } from '../upgrade-command';
+import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
+import { ATTENDANCE_BREAKS_RECEIPTS } from './attendance-breaks-receipts';
+import { STAFF_WRITE_GUARD } from './staff-write-guard';
+import { SYNC_STANDARD_OBJECTS_0_8 } from './sync-standard-objects';
+
+/** Release 0.8.0's upgrade commands (none). Keep them ordered by timestamp. */
+export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([]);
+
+/**
+ * Release 0.8.0's WORKSPACE upgrade commands, run per workspace after the release's instance commands. 0.8.0 starts only on a
+ * database that completed 0.7.0 (CREWFLOW_UPGRADE_FROM_VERSIONS['0.8.0']), so the HWS cutover is done before any of these run.
+ *   - level 28: AttendanceBreaksReceipts (M4 design §13 PR 2: attendance_break + attendance_sync_receipt, and the attendance
+ *     columns they need; DRAFT SQL, owner review first). Lead decision (e) / review E-2 moved it out of 0.7.0 (it was level
+ *     27 there, "[after 0.7.0 cutover]", owner decision 44): the HWS cutover's column-gap check cannot verify a workspace
+ *     whose core copies already carry columns its own schema lacks.
+ *   - data: SyncStandardObjects (lead ruling on #353 item C, option (a)): the current standard-object definitions (23 tables and
+ *     the level-28 columns), after level 28; 0.6.0's own sync runs on its frozen 21-table definitions.
+ *   - level 29: StaffWriteGuard (security finding ATT-REF-01; NEW SQL, owner review first): the staff write guard trigger on
+ *     every workspace copy of shift_assignment, shift, venue and shift_report. Triggers only (no column), so it may run after
+ *     the sync. 0.8.0 is not published yet, so the level joins this bucket (staff-write-guard.ts explains the choice).
+ */
+export const WORKSPACE_UPGRADE_COMMANDS_0_8: readonly WorkspaceUpgradeCommand[] = Object.freeze([ATTENDANCE_BREAKS_RECEIPTS, SYNC_STANDARD_OBJECTS_0_8, STAFF_WRITE_GUARD]);
