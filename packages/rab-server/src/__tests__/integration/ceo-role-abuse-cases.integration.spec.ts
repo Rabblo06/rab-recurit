@@ -125,6 +125,14 @@ describeIfDb('CEO role abuse cases (integration)', () => {
     await adminDataSource.destroy();
   });
 
+  /** Owner decision 101: an explicit per-user grant of manager.manage (the CEO role default does not count with no workspace). */
+  const grantExplicit = async (userId: string, organisationId: string) => {
+    await adminDataSource.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'grant' FROM core.permission WHERE key = 'manager.manage'`,
+      [userId, organisationId],
+    );
+  };
+
   it('the platform admin can create a CEO with the expected permission set', async () => {
     const { managerToken } = await seedOrgWithManager(); // this manager is the platform admin (first claimed)
 
@@ -165,7 +173,7 @@ describeIfDb('CEO role abuse cases (integration)', () => {
     expect(secondCeo.status).toBe(403);
   });
 
-  it('a CEO can still create a Venue Manager (unaffected path)', async () => {
+  it('a CEO with no workspace creates a Venue Manager only with an explicit manager.manage grant (owner decision 101)', async () => {
     const { managerToken } = await seedOrgWithManager();
     const ceoEmail = `ceo-${randomUUID()}@example.test`;
     await request(app.getHttpServer())
@@ -183,12 +191,16 @@ describeIfDb('CEO role abuse cases (integration)', () => {
       passwordHash: await passwordHashing.hash(password),
     });
     const ceoToken = await login(ceoEmail);
+    const createVm = () =>
+      request(app.getHttpServer())
+        .post('/rest/v1/managers')
+        .set('Authorization', `Bearer ${ceoToken}`)
+        .send({ email: `vm-${randomUUID()}@example.test`, firstName: 'Venue', lastName: 'Mgr', type: 'venue' });
 
-    const res = await request(app.getHttpServer())
-      .post('/rest/v1/managers')
-      .set('Authorization', `Bearer ${ceoToken}`)
-      .send({ email: `vm-${randomUUID()}@example.test`, firstName: 'Venue', lastName: 'Mgr', type: 'venue' });
-    expect(res.status).toBe(201);
+    // The CEO role's default manager.manage does not count for a caller with no workspace: 404, never 403.
+    expect((await createVm()).status).toBe(404);
+    await grantExplicit(ceoUser.id, ceoUser.organisationId);
+    expect((await createVm()).status).toBe(201);
   });
 
   it('a CEO (non-platform-admin) cannot edit, deactivate, or reset-password an existing CEO', async () => {
@@ -228,6 +240,11 @@ describeIfDb('CEO role abuse cases (integration)', () => {
       passwordHash: await passwordHashing.hash(password),
     });
     const ceoBToken = await login(ceoBEmail);
+
+    // Owner decision 101: CEO B has no workspace, so without an explicit grant every one of these is 404 (never 403).
+    expect((await request(app.getHttpServer()).patch(`/rest/v1/managers/${ceoAId}`).set('Authorization', `Bearer ${ceoBToken}`).send({ jobTitle: 'Hijacked' })).status).toBe(404);
+    // With the grant, the CEO rule itself answers: only the platform administrator manages a CEO (403).
+    await grantExplicit(ceoBUser.id, ceoBUser.organisationId);
 
     const editRes = await request(app.getHttpServer())
       .patch(`/rest/v1/managers/${ceoAId}`)
