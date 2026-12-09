@@ -16,7 +16,8 @@
  *     check (a loud warning every start), no bootstrap, no auto-bind. Declared: the exact match against a bound marker.
  *   - client_connection_check_interval = 1 s and a SIGTERM self-cancel (main entry), so a killed child never keeps the lock
  *     for the length of a statement (M0-C, VERIFIED: up to 900 s otherwise).
- *   - after the chain: auto-bind (fresh install only), then deploy-post-checks on EVERY start (C-2), with an AHEAD ledger's
+ *   - after the chain: auto-bind (fresh install only; that includes the first start after a migrations-only deploy-prepare
+ *     run on an empty database, on exactly the FR-8 proof of the fresh-install replay rule), then deploy-post-checks on EVERY start (C-2), with an AHEAD ledger's
  *     provision-function-ahead / workspace-ahead findings as warnings (C-1: the image rollback stays healthy).
  *   - Phase X U-1 (SU-04, owner decision P1-5 2026-11-11): after a run that APPLIED at least one migration and whose
  *     post-checks passed, with the lock still held, the allow-listed `entitycache` epoch bump (cache-flush.ts /
@@ -63,6 +64,7 @@ import { resolveMigrationConnection } from '../migration-database-url';
 import { Classification, classifyDatabaseState, FreshInstallProof } from './fresh-install';
 import { runCacheFlush } from '../../cache-flush';
 import { MinorReleaseResumeFailedError, UpgradeRun, UpgradeRunReport } from '../../../../../engine/core-modules/upgrade/upgrade-runner';
+import { createUpgradeCommandHost } from '../../../../../engine/core-modules/upgrade/upgrade-command-host';
 import { upgradeSessionOf } from '../../../../../engine/core-modules/upgrade/upgrade-migration.service';
 import { UPGRADE_COMMANDS } from '../../../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import type { UpgradeCommand } from '../../../../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
@@ -187,9 +189,9 @@ export function outcomeOf(error: unknown): StartupOutcome {
     return 'identity';
   }
   if (name === 'MigrationSessionDatabaseError') return 'identity';
-  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError'].includes(name)) return 'behind';
+  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError', 'FreshInstallReplayRefusedError'].includes(name)) return 'behind';
   if (error instanceof Error && /needs the per-release approval|not a proven fresh install|APPROVAL_MODE=token needs/.test(error.message)) return 'behind';
-  if (['PostCheckFailure', 'MigrationsStillPendingError', 'WorkspaceBlockCacheError'].includes(name)) return 'postCheck';
+  if (['PostCheckFailure', 'MigrationsStillPendingError', 'WorkspaceBlockCacheError', 'FreshInstallReplayPostCheckError'].includes(name)) return 'postCheck';
   return 'migrationFailed';
 }
 
@@ -459,6 +461,9 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
       log,
       testFailCommand,
       registry,
+      // Release 0.7.0: upgrade commands read host facts (HWS flag, backup marker path) from THIS start's environment, the same
+      // one every other decision of the start uses (process.env in the migrate child; the given env in process).
+      host: createUpgradeCommandHost({ env }),
       ...(tw ? { workspaceRegistry: tw.registry, workspaceRunner: { workspaceIds: tw.workspaceIds } } : {}),
       // Part C3 (review L-4): a command that just BLOCKED workspaces bumps the epoch before it goes on; failing is fatal for it.
       flushBlockCache: async () => {
@@ -497,6 +502,8 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
           fresh,
           attribution: fresh ? null : attributeLedger(c.applied, code),
           unrestrictedTarget: guarded.target === 'local' || guarded.target === 'test',
+          // FR-8: deploy-prepare may have applied the whole chain without the logbook (upgrade-runner.ts decides).
+          chainCurrent: c.state === 'CURRENT',
           // A patch start resumes its .0's failed commands BEFORE these apply (upgrade-runner.ts, order invariant).
           pendingMigrations: pendingBefore,
         });
@@ -505,7 +512,17 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
       afterMigrations: async ({ queryRunner, applied: done, guarded }) => {
         applied = done;
         const query: Query = (sql, parameters) => queryRunner.query(sql, parameters) as Promise<unknown[]>;
-        await autoBindFreshInstall({ query, env, guardEnv: guardEnvUsed, guarded, classification, proof, log });
+        await autoBindFreshInstall({
+          query,
+          env,
+          guardEnv: guardEnvUsed,
+          guarded,
+          classification,
+          proof,
+          log,
+          // FR-8 / D6: the replay rule's own proven-fresh decision for a chain a migrations-only deploy-prepare applied.
+          migrationsOnlyFreshInstall: () => run.migrationsOnlyFreshInstall(upgradeSessionOf(queryRunner)),
+        });
         // Part D (review N2): the start's own workspace pass follows, so workspaces between the frozen template (20) and the
         // code's structure level are its job, not a refusal here.
         const problems = await deployPostCheckProblems(query, {
@@ -576,7 +593,12 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
     // migrations or the gates refuses (the C3 continue path and CREWFLOW_UPGRADE_FAILURE are removed: a failed
     // migration never serves). The logbook already holds the failed row (UpgradeRun.onApplyFailure); the next start is
     // attempt N+1. Only a failed upgrade COMMAND serves (exit 70), decided above in the success path.
-    if (error instanceof MinorReleaseResumeFailedError) {
+    if (error instanceof MinorReleaseResumeFailedError && error.deferred) {
+      // Release 0.7.0: the .0 step deferred (not recorded), it did not fail.
+      log(
+        `ERROR: the upgrade command ${error.step} was DEFERRED again (not recorded) before any migration of this start; no migration was applied (${pending.length} pending); refusing to start (exit 66). The next start runs it again.`,
+      );
+    } else if (error instanceof MinorReleaseResumeFailedError) {
       log(
         `ERROR: the upgrade command ${error.step} (attempt ${error.attempt ?? '?'}) failed again before any migration of this start; no migration was applied (${pending.length} pending); refusing to start (exit 66). The next start retries it.`,
       );
@@ -643,12 +665,23 @@ export function readTestFailCommand(env: Record<string, string | undefined>, ctx
   return value;
 }
 
+/** Pure: the classification half of D6's fresh-install rule (this run STARTED on an empty or provably fresh install). */
+export function classifiedFreshInstall(classification: Classification | null, proof: FreshInstallProof | null): boolean {
+  return classification !== null && (classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof?.fresh === true);
+}
+
 /**
  * D6 / owner rule "auto-bind only on an EMPTY or fresh-install database": binds the deployment identity marker inside the
- * locked run, after the marker migration, when (and only when) this run started on a fresh install and the marker is
- * still unbound. A non-production install binds only when CREWFLOW_DEPLOYMENT_ENVIRONMENT is declared.
+ * locked run, after the marker migration, when (and only when) this run is a fresh install and the marker is still unbound.
+ * A non-production install binds only when CREWFLOW_DEPLOYMENT_ENVIRONMENT is declared.
+ *
+ * "Fresh install" is either (a) this run's classification (EMPTY, BOOTSTRAP-PARTIAL, or the fresh-install proof of a
+ * CHAIN-PARTIAL), or (b) the FR-8 decision of the upgrade runner for a chain a migrations-only deploy-prepare run applied
+ * (UpgradeRun.migrationsOnlyFreshInstall: state CURRENT, core.upgrade_migration with no row of any kind, the fresh-install
+ * proof over every proof table, decision 'fresh', re-checked now). (b) is consulted only when (a) is false and the marker is
+ * unbound, so nothing else changes. Exported for the unit specs.
  */
-async function autoBindFreshInstall(input: {
+export async function autoBindFreshInstall(input: {
   query: Query;
   env: Record<string, string | undefined>;
   guardEnv: Record<string, string | undefined>;
@@ -656,12 +689,18 @@ async function autoBindFreshInstall(input: {
   classification: Classification | null;
   proof: FreshInstallProof | null;
   log: (line: string) => void;
+  /** (b) above. Absent = false (fail closed). */
+  migrationsOnlyFreshInstall?: () => Promise<boolean>;
 }): Promise<void> {
   const { query, guardEnv, guarded, classification, proof, log } = input;
-  const fresh = classification !== null && (classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof?.fresh === true);
   const q = query as unknown as (sql: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>>;
   const { marker, database } = await readDeploymentMarker(q);
   if (marker.state !== 'unbound') return;
+  let fresh = classifiedFreshInstall(classification, proof);
+  if (!fresh && input.migrationsOnlyFreshInstall && (await input.migrationsOnlyFreshInstall()) === true) {
+    fresh = true;
+    log('deployment identity marker is unbound on a fresh install whose chain a migrations-only step applied (FR-8 proof holds): auto-binding as on any fresh install');
+  }
   if (!fresh) {
     log('deployment identity marker is unbound on an existing database: NOT auto-bound (fresh install only); bind it with db:bind-identity');
     return;

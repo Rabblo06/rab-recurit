@@ -27,9 +27,16 @@ import { randomBytes } from 'crypto';
 import { Client, ClientConfig } from 'pg';
 
 export class PgSessionProbeError extends Error {
-  constructor(message: string) {
+  /**
+   * The pg driver's code when the probe could not reach the database (a connection or query that failed, never a
+   * session-stability finding). The Worker's start-up (idle-quiet D) retries only those; a finding has no code and is final.
+   */
+  readonly driverCode?: string;
+
+  constructor(message: string, driverCode?: string) {
     super(message);
     this.name = 'PgSessionProbeError';
+    if (driverCode !== undefined) this.driverCode = driverCode;
   }
 }
 
@@ -100,7 +107,7 @@ export async function probePgSessionAffinity(config: ClientConfig, options: PgSe
       await b.connect();
     } catch (error) {
       const code = (error as { code?: string }).code ?? 'unknown';
-      throw new PgSessionProbeError(`cannot open the two ${label} probe connections (driver code ${code}). Refusing to start.`);
+      throw new PgSessionProbeError(`cannot open the two ${label} probe connections (driver code ${code}). Refusing to start.`, code);
     }
 
     const pidA = await pidInOwnTransaction(a);
@@ -130,7 +137,7 @@ export async function probePgSessionAffinity(config: ClientConfig, options: PgSe
   } catch (error) {
     if (error instanceof PgSessionProbeError) throw error;
     const code = (error as { code?: string }).code ?? 'unknown';
-    throw new PgSessionProbeError(`the ${label} session probe failed (driver code ${code}). Refusing to start.`);
+    throw new PgSessionProbeError(`the ${label} session probe failed (driver code ${code}). Refusing to start.`, code);
   } finally {
     // Ending a session releases any session lock it still holds.
     await Promise.all([a.end().catch(() => undefined), b.end().catch(() => undefined)]);
