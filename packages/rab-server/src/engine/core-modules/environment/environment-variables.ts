@@ -699,15 +699,9 @@ export class EnvironmentVariables {
   @IsString()
   WORKER_SHUTDOWN_TIMEOUT_MS?: string;
 
-  /**
-   * PDF renderer P5 (owner decision D10): every report renders natively (@react-pdf/renderer, no browser). The key is
-   * kept for ONE release and accepts only `native` (unset or empty = native); `chromium` refuses to boot, because this
-   * Worker has no browser (roll back by redeploying the previous image). Delete the key in the release after.
-   */
-  @IsOptional()
-  @Transform(({ value }) => (value === '' ? undefined : value))
-  @IsIn(['native'], { message: 'PDF_RENDERER must be exactly native (chromium was retired in P5: the Worker has no browser)' })
-  PDF_RENDERER?: 'native' = 'native';
+  // PDF_RENDERER is deleted (Phase X X5.4), as owner decision D10 planned for the release after P5: every report renders
+  // natively and there is nothing to choose. The Worker logs one warning at boot if a deployment still sets it
+  // (rab-worker render-pdf.util.ts `retiredPdfRendererWarning`); the value is ignored.
 
   /**
    * PDF renderer P1 — size of the native renderer's worker_threads pool (rab-worker queues/rab-reports/native/runtime,
@@ -719,7 +713,7 @@ export class EnvironmentVariables {
   PDF_NATIVE_CONCURRENCY?: '1' | '2' | '3' | '4';
 
   /**
-   * PDF renderer P1 (F3) — render threads started at Worker boot when PDF_RENDERER=native (`pdfNativePrewarm`, rab-worker
+   * PDF renderer P1 (F3) — render threads started at Worker boot (`pdfNativePrewarm`, rab-worker
    * native/runtime/render-pool.ts). Unset → min(2, PDF_NATIVE_CONCURRENCY); exactly "0".."4" ("0" = none); more than the
    * pool size refuses to start (checked at Worker boot, where the pool size is known); anything else refuses to boot.
    */
@@ -952,6 +946,20 @@ export class EnvironmentVariables {
   @Min(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.minSeconds)
   @Max(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.maxSeconds)
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.maxSeconds)
+  WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.maxSeconds)
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -1703,6 +1711,30 @@ export class EnvironmentVariables {
   @IsString()
   STORAGE_LOCAL_ROOT: string = './storage';
 
+  /**
+   * Virus scanning of uploaded staff documents (Lane D). Host of a ClamAV `clamd` daemon reachable over TCP (INSTREAM).
+   * Unset = no scanner: every upload stays `not_scanned` and stays HIDDEN (no download, no verification) — never marked
+   * clean without a real scan. Which scanner and where it runs is an OWNER DECISION (recommended: ClamAV on our own server).
+   */
+  @IsOptional()
+  @IsString()
+  CLAMAV_HOST?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  CLAMAV_PORT: number = 3310;
+
+  /** Whole-scan deadline (connect + stream + verdict). A timeout is "scanner unavailable", never "clean". */
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  CLAMAV_TIMEOUT_MS: number = 30000;
+
   /** First path segment of every object key (e.g. `prod`, `staging`) so environments can share one bucket safely. Never authorization. */
   @IsOptional()
   @IsString()
@@ -1965,6 +1997,29 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   REALTIME_ENABLED: boolean = false;
+
+  /**
+   * Idle-quiet (perf/idle-health-readyz): how long one /readyz dependency probe (pooled `SELECT 1`, a fresh database login,
+   * a Redis PING) is reused by this process, in whole seconds, 15-30 (default 20). /healthz never probes anything.
+   * Read by health/readiness.service.ts (readyzCacheMsFromEnv), which refuses the same out-of-range values.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(15)
+  @Max(30)
+  HEALTH_READYZ_CACHE_SECONDS?: number;
+
+  /**
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
 
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */
   @IsOptional()

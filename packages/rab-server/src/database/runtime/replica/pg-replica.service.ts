@@ -11,7 +11,11 @@
  *     replica does not block startup: reads stay on the primary and the probe retries.
  *   - A probe every PG_DATABASE_REPLICA_PROBE_INTERVAL (maxLag/4, 250 ms–5 s) samples the primary's WAL position and the
  *     replica's replay position (replica-freshness.ts), re-checks pg_is_in_recovery() (a promoted standby is refused),
- *     and re-validates every 60 s.
+ *     and re-validates every 60 s. Idle-quiet (perf/idle-health-readyz): a tick probes only while reads are asking for the
+ *     replica (a routeRead() in the last REPLICA_IDLE_PAUSE_MS); with no such read the tick does nothing, so an idle API
+ *     sends neither database a query. Safe by construction: freshness only comes from a probe sample and expires after
+ *     maxLag, so the first replica-eligible read after a pause is routed to the primary ('stale') and wakes the probe;
+ *     a validation older than 60 s is redone by that probe before the replica is used again.
  *   - routeRead() hands out the replica DataSource only while it is validated AND fresh; otherwise it names the reason
  *     and the caller (TenantContextService) runs the read on the primary.
  *   - A replica transaction that fails with a connection-class or recovery-conflict error is reported here
@@ -46,6 +50,8 @@ export const REPLICA_MAX_LAG_DEFAULT_MS = 5_000;
 /** How long a replica connection attempt may take before the read falls back (the factory's connectTimeoutMs). */
 export const REPLICA_CONNECT_TIMEOUT_MS = 2_000;
 export const REPLICA_REVALIDATE_MS = 60_000;
+/** The probe pauses once no read has asked for the replica for this long (idle-quiet). */
+export const REPLICA_IDLE_PAUSE_MS = 60_000;
 
 export interface PgReplicaOptions {
   /** Explicit replica URL (tests and labs). Default: the factory's readReplicaDatabaseUrl() (PG_DATABASE_REPLICA_URL). */
@@ -114,6 +120,8 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
   private lastValidatedAt = 0;
   private closing = false;
   private maxLagMs = REPLICA_MAX_LAG_DEFAULT_MS;
+  /** When a read last asked for the replica (routeRead); the background probe runs only while this is recent. */
+  private lastRouteAt = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly primary: DataSource,
@@ -179,6 +187,7 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
 
   /** Where a read that opted into the replica should run right now. */
   routeRead(): ReplicaRoute {
+    this.lastRouteAt = this.now();
     if (this.state === 'not-configured') return { dataSource: null, reason: 'not-configured' };
     if (this.state === 'refused') return { dataSource: null, reason: 'refused' };
     if (this.state === 'unavailable' || !this.replica?.isInitialized) return { dataSource: null, reason: 'unavailable' };
@@ -335,8 +344,14 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
   private startProbe(): void {
     if (this.options.startProbe === false || this.timer) return;
     const interval = this.options.probeIntervalMs ?? Math.min(5_000, Math.max(250, Math.floor(this.maxLagMs / 4)));
-    this.timer = setInterval(() => void this.probe(), interval);
+    this.timer = setInterval(() => void this.probeIfInUse(), interval);
     this.timer.unref?.();
+  }
+
+  /** The timer's tick: probe only while reads are asking for the replica (idle-quiet). Public for tests. */
+  probeIfInUse(): Promise<void> {
+    if (this.now() - this.lastRouteAt >= REPLICA_IDLE_PAUSE_MS) return Promise.resolve();
+    return this.probe();
   }
 
   private replicaPoolMax(env: Env): number {

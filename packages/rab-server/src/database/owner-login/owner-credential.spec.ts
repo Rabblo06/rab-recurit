@@ -145,6 +145,7 @@ describe('HKDF label separation across the repository', () => {
   it('finds exactly the reviewed call sites', () => {
     expect(sites.map((s) => `${s.file} ${s.label}`).sort()).toEqual(
       [
+        'rab-server/src/engine/core-modules/platform-admin/member-directory-search-hash.ts crewflow-admin-member-directory-search-v1',
         'rab-server/src/engine/core-modules/secret-encryption/keyring.util.ts crewflow:key-purpose:v1:',
         'rab-server/src/engine/core-modules/secret-encryption/secret-encryption.service.ts rab-secret-encryption',
         'rab-server/src/engine/core-modules/secret-encryption/secret-encryption.service.ts rab-secret-encryption:',

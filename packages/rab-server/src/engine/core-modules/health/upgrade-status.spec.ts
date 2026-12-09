@@ -3,7 +3,7 @@ import { upgradeCard } from '../platform-admin/admin-health.service';
 import type { UpgradeStatus } from '../upgrade/upgrade-status.service';
 
 /**
- * Owner decision 2026-11-14 (OWNER-DB-ULTIMATE Part B): public /healthz carries ONLY `upgradeFailed: true | false`. No
+ * Owner decision 2026-11-14 (OWNER-DB-ULTIMATE Part B): public /readyz carries ONLY `upgradeFailed: true | false`. No
  * version, step name, state word or error text in any state; the detail stays on the platform-admin health report.
  */
 const STATES = ['ok', 'failed', 'behind', 'ahead', 'none', 'unknown'] as const;
@@ -17,7 +17,7 @@ const DETAIL: Omit<UpgradeStatus, 'state'> = {
 };
 const FORBIDDEN = ['0.6.0', 'FixThing', 'TypeOrmMigrations', 'behind', 'ahead', 'none', 'unknown', 'ok"', 'error', 'Error', 'step', 'version', 'attempt'];
 
-describe('public /healthz upgrade indicator: a boolean only', () => {
+describe('public /readyz upgrade indicator: a boolean only', () => {
   it.each(STATES)('state %s: exactly { status: up, upgradeFailed } and nothing else', (state) => {
     const body = upgradeStatusIndicator(state);
     expect(body).toEqual({ upgrade: { status: 'up', upgradeFailed: state === 'failed' } });

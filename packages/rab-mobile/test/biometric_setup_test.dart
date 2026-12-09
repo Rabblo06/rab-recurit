@@ -21,11 +21,13 @@ import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/auth/biometric_authenticator.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Increment 3 — the post-first-login setup offer: shown when capability is
 /// available+enrolled and not yet enabled for this account; skipped
 /// entirely otherwise.
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
     final fonts =
@@ -192,7 +194,7 @@ void main() {
       await mount(t, FakeBiometricAuthenticator());
       expect(find.text('Set up Biometric Login'), findsOneWidget);
       expect(find.text('Log in to see your shifts.'), findsOneWidget);
-      expect(find.text('Setup the passkey Login'), findsOneWidget);
+      expect(find.text('Set up biometric login'), findsOneWidget);
       expect(find.text('Protected by your device biometrics.'), findsOneWidget);
       expect(find.byIcon(Icons.verified_user_outlined), findsOneWidget);
       expect(find.byIcon(Icons.fingerprint), findsNWidgets(2));
@@ -209,9 +211,13 @@ void main() {
         const Size(80, 80),
       );
       final button = t.widget<FilledButton>(
-        find.widgetWithText(FilledButton, 'Enable Passkey'),
+        find.widgetWithText(FilledButton, 'Enable biometric login'),
       );
-      expect(button.style!.backgroundColor!.resolve({}), Colors.black);
+      // The owner's December auth sheet uses near-black #050908.
+      expect(
+        button.style!.backgroundColor!.resolve({}),
+        const Color(0xFF050908),
+      );
       expect(find.text('Skip for now'), findsOneWidget);
     },
   );
@@ -232,7 +238,7 @@ void main() {
       final nav = Navigator.of(
         t.element(find.byType(BiometricSetupSheetContent)),
       );
-      await t.tap(find.text('Enable Passkey'));
+      await t.tap(find.text('Enable biometric login'));
       await t.pumpAndSettle();
       expect(bio.authenticateCalls, 1);
       expect(auth.phase, AuthPhase.offeringBiometricSetup);
@@ -255,7 +261,7 @@ void main() {
       'native success enables trust and preserves $role root routing',
       (t) async {
         final auth = await mount(t, FakeBiometricAuthenticator(), role: role);
-        await t.tap(find.text('Enable Passkey'));
+        await t.tap(find.text('Enable biometric login'));
         await t.pumpAndSettle();
         expect(auth.phase, AuthPhase.authenticated);
         expect(auth.biometricEnabledForCurrentUser, isTrue);
@@ -294,9 +300,9 @@ void main() {
   ) async {
     final bio = _DeferredSetup();
     final auth = await mount(t, bio);
-    await t.tap(find.text('Enable Passkey'));
+    await t.tap(find.text('Enable biometric login'));
     await t.pump();
-    await t.tap(find.text('Enable Passkey'));
+    await t.tap(find.text('Enable biometric login'));
     await t.tap(find.text('Skip for now'));
     expect(bio.authenticateCalls, 1);
     expect(auth.phase, AuthPhase.offeringBiometricSetup);
@@ -314,9 +320,9 @@ void main() {
       testWidgets('setup responsive $size at $scale text', (t) async {
         await mount(t, FakeBiometricAuthenticator(), size: size, scale: scale);
         expect(t.takeException(), isNull);
-        await t.ensureVisible(find.text('Enable Passkey'));
+        await t.ensureVisible(find.text('Enable biometric login'));
         await t.pumpAndSettle();
-        expect(find.text('Enable Passkey').hitTestable(), findsOneWidget);
+        expect(find.text('Enable biometric login').hitTestable(), findsOneWidget);
         await t.ensureVisible(find.text('Skip for now'));
         await t.pumpAndSettle();
         expect(find.text('Skip for now').hitTestable(), findsOneWidget);

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import { listTotal, nextListResponse } from './support/live-list';
+import { addFilter } from './support/filter-menu';
 
 /**
  * Global Filter/Sort/Options system — Shifts, Offers, Venues, Payroll,
@@ -20,7 +21,7 @@ const SEED_PASSWORD = process.env.E2E_SEED_PASSWORD ?? 'ChangeMe123!';
 const BASE_URL = process.env.E2E_WEB_ORIGIN ?? 'http://127.0.0.1:5173';
 // The toolbar's Filter toggle ("Filter" / "Filter 2"), never the open popover's "Remove Status filter" buttons.
 const FILTER_BUTTON = /^Filter(\s*\d+)?$/;
-// Filter values are picked from the popover's <select> (role combobox): the Options popover's column checkboxes carry the
+// Filters are added through support/filter-menu.ts (Arc's field/value menu, keyed by API values). The Options popover's column checkboxes carry the
 // same names ("Status", "Type", ...) and can still be in the DOM while it closes.
 const API_ORIGIN = process.env.E2E_API_ORIGIN ?? 'http://127.0.0.1:3000';
 
@@ -46,8 +47,7 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
 
     const filterRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/shifts') && r.url().includes('status=draft')); // listen before the action that triggers it
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('status');
-    await page.getByRole('combobox', { name: 'Status', exact: true }).selectOption('draft');
+    await addFilter(page, 'status', 'draft');
     const filterResp = await filterRespP;
     const filterBody = await filterResp.json();
     expect(filterBody.data.length).toBeGreaterThan(0);
@@ -108,14 +108,15 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
     expect(sortResp.status()).toBe(200);
     await page.keyboard.press('Escape');
 
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toBeVisible();
+    // Offers are grouped by shift: the outer .offers-table header and each nested .offer-staff-table both honour the Role column.
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toBeVisible();
     await page.getByRole('button', { name: 'Options' }).click();
     await page.getByLabel('Role', { exact: true }).uncheck();
     await page.keyboard.press('Escape');
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toHaveCount(0);
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Options' }).click();
     await page.getByRole('button', { name: 'Reset columns' }).click();
-    await expect(page.locator('.table thead th', { hasText: 'Role' })).toBeVisible();
+    await expect(page.locator('.offers-table > thead th', { hasText: 'Role' })).toBeVisible();
   });
 
   await test.step('Venues: default Active filter applies, Type filter, Sort (name Z-A), Options', async () => {
@@ -135,8 +136,7 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
 
     const filterRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/venues') && r.url().includes('type=restaurant')); // listen before the action that triggers it
     await page.getByRole('button', { name: FILTER_BUTTON }).click();
-    await page.getByLabel('Add filter').selectOption('type');
-    await page.getByRole('combobox', { name: 'Type', exact: true }).selectOption('restaurant');
+    await addFilter(page, 'type', 'restaurant');
     const filterResp = await filterRespP;
     const filterBody = await filterResp.json();
     for (const row of filterBody.data) expect(row.type).toBe('restaurant');
@@ -145,7 +145,7 @@ test('Shifts, Offers, Venues, Payroll, Audit Log: Filter/Sort/Options all work a
     const sortRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/venues') && r.url().includes('direction=desc')); // listen before the action that triggers it
     await page.getByRole('button', { name: /^Sort/ }).click();
     await page.getByRole('button', { name: 'Name', exact: true }).click();
-    await page.getByRole('button', { name: 'Z–A' }).click();
+    await page.getByRole('radio', { name: 'Z–A' }).click();
     const sortResp = await sortRespP;
     expect(sortResp.status()).toBe(200);
     await page.keyboard.press('Escape');
@@ -235,8 +235,7 @@ test('Audit Log: Action filter, date sort actually reorders, Options', async ({ 
 
   const filterRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/audit-logs') && r.url().includes('action=user.created')); // listen before the action that triggers it
   await page.getByRole('button', { name: FILTER_BUTTON }).click();
-  await page.getByLabel('Add filter').selectOption('action');
-  await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('user.created');
+  await addFilter(page, 'action', 'user.created');
   const filterResp = await filterRespP;
   const filterBody = await filterResp.json();
   expect(filterBody.items.length).toBeGreaterThan(0);
@@ -248,7 +247,7 @@ test('Audit Log: Action filter, date sort actually reorders, Options', async ({ 
   const sortRespP = page.waitForResponse((r) => r.url().includes('/rest/v1/audit-logs') && r.url().includes('direction=asc')); // listen before the action that triggers it
   await page.getByRole('button', { name: 'Sort' }).click();
   await page.getByRole('button', { name: 'Date', exact: true }).click();
-  await page.getByRole('button', { name: 'Oldest first' }).click();
+  await page.getByRole('radio', { name: 'Oldest first' }).click();
   const sortResp = await sortRespP;
   const sortBody = await sortResp.json();
   const timestamps = sortBody.items.map((i: { createdAt: string }) => new Date(i.createdAt).getTime());
