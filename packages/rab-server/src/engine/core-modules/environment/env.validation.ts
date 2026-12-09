@@ -312,8 +312,8 @@ const OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM =
   'OFFLINE_ATTENDANCE_ENABLED=true is not allowed in production: offline clock-in stays off until M5 payroll adjustments exist and /attendance/me/sync has been pen-tested (owner rule 2026-11-21, ROLLOUT-CHECKLIST.md). Set OFFLINE_ATTENDANCE_ENABLED=false (or leave it unset).';
 
 /**
- * M4 HARD RULE for a production runtime NODE_ENV does not announce (security review of #308): RAB_RUNTIME_ENV, DB_TARGET or the
- * database URL policy saying production is a production runtime too (isProductionRuntime, the rate-limit switch's signals).
+ * M4 HARD RULE for a production runtime NODE_ENV does not announce (security review of #308): RAB_RUNTIME_ENV or DB_TARGET
+ * saying production is a production runtime too (isProductionRuntime, the rate-limit switch's signals; no database-URL signal).
  * Reads the RAW configuration for the signals and the validated value for the switch.
  */
 export function offlineAttendanceRuntimeProblem(validated: EnvironmentVariables, raw: Record<string, string | undefined>): string | null {

@@ -10547,8 +10547,11 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Tests.** `env.validation.offline-attendance.spec.ts`: default false, strict parsing, production + true refused through
   `validate()`, no approval constant in env.validation.ts, looser limits refused, stricter ones accepted.
 - **Security review fix (2026-11-21).** The refusal also covers a production runtime that NODE_ENV does not announce:
-  `RAB_RUNTIME_ENV=production`, `DB_TARGET=production` or the database URL policy (`isProductionRuntime`, the same signals
-  as the rate-limit switch) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset.
+  `RAB_RUNTIME_ENV=production` or `DB_TARGET=production` (`isProductionRuntime`, the same signals as the rate-limit switch;
+  trimmed, any case) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset. There
+  is no database-URL signal: a production runtime that announces itself through none of NODE_ENV, RAB_RUNTIME_ENV and
+  DB_TARGET is treated as development (residual; every deploy sets NODE_ENV=production). Whatever gate reads the switch
+  later must read the validated EnvironmentService value, never `process.env`.
   `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` is capped at 300 (the design's 5 minutes is the loosest). Tests added for both signals.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
