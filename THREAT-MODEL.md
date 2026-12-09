@@ -10553,8 +10553,12 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   a missing ticket, a negative or too-long elapsed time and a backwards sequence are untrusted; a 73 h sync is SYNC_TOO_LATE;
   an exhaustive grid proves S <= clockIn <= clockOut <= E for every applied trusted pair (pay can never exceed the
   schedule); overlapping breaks throw; a short offline break still deducts the scheduled break.
-- **Assumption flagged for the owner.** An UNTRUSTED offline clock-in is also raised to the scheduled start (DESIGN §4.4 says
-  "R if R is in the window"); this keeps D3 for both trust levels and can only lower pay.
+- **Clock-in bound = the database guard (Decision 106, refined 2026-12-08; owner 2026-12-09, brought up to date).** The
+  earlier assumption (an UNTRUSTED clock-in raised to the scheduled start) is withdrawn: it disagreed with the merged staff
+  punch guard (AttendanceStaffPunchGuardOffline1786723540000), which requires an untrusted clock-in within ±120 s of the
+  server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
+  time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
+  OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
 - **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
   (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
 - **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
