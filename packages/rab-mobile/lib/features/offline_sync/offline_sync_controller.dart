@@ -455,7 +455,9 @@ class OfflineSyncController extends ChangeNotifier {
 
   Future<void> _drain(bool userInitiated) async {
     final client = _client;
-    if (client == null || !_buildFlag) return;
+    // Never while the server says offline is off (its kill switch or the venue flag; security review M-2): entries stay
+    // pending until it is on again, instead of being sent, refused OFFLINE_NOT_ENABLED and dropped from the sync path.
+    if (client == null || !_buildFlag || !_serverEnabled) return;
     await ready;
     if (_disposed || _unreadable) return;
     final now = _deviceNow();
@@ -474,15 +476,24 @@ class OfflineSyncController extends ChangeNotifier {
     _notify(); // isSyncing
     var acknowledged = false;
     try {
+      var finished = true;
       while (!_disposed) {
         final batch = pending.take(OfflineLimits.maxBatch).toList();
         if (batch.isEmpty) break;
-        if (!await _sessionIsThisUser(client)) break;
-        final complete = await _send(client, batch, () => acknowledged = true);
-        if (!complete) break;
+        if (!await _sessionIsThisUser(client) ||
+            !await _send(client, batch, () => acknowledged = true)) {
+          finished = false;
+          break;
+        }
       }
-      _failures = 0;
-      _backoffUntil = null;
+      // A run that stopped early (an entry left unanswered, or another user's session) backs off like a failure
+      // (security review L-2): never an immediate resend on every reconcile.
+      if (finished) {
+        _failures = 0;
+        _backoffUntil = null;
+      } else {
+        _backOff();
+      }
     } on _StopSync {
       // The wait (backoff or Retry-After) is already set; entries stay as they are.
     }

@@ -92,9 +92,12 @@ void main() {
     'flags': <String>[],
   };
 
+  /// A controller whose last `/me/active` read said offline is on ([serverOn]); that read starts a sync of whatever is
+  /// waiting, which the test's own `syncNow()` joins (single flight).
   Future<OfflineSyncController> controller(
     ApiClient api, {
     String userId = 'user-a',
+    bool serverOn = true,
   }) async {
     final c = OfflineSyncController(
       userId: userId,
@@ -105,8 +108,39 @@ void main() {
       client: OfflineSyncClient(api),
     );
     await c.ready;
+    if (serverOn) {
+      await c.ingestActive({
+        'offline': {'enabled': true},
+      }, fetchDuration: Duration.zero);
+    }
     return c;
   }
+
+  test(
+    'security review M-2: while the server says offline is off, nothing is sent and entries stay pending',
+    () async {
+      await seed(2);
+      final s = server(
+        (entries, _) async => ok([for (final e in entries) applied(e)]),
+      );
+      final c = await controller(s.api, serverOn: false);
+      await c.syncNow(userInitiated: true);
+      await c.ingestActive({
+        'offline': {'enabled': false},
+      }, fetchDuration: Duration.zero);
+      await c.syncNow(userInitiated: true);
+      expect(s.batches, isEmpty);
+      expect(c.entries.every((e) => e.state == QueuedPunchState.pending), isTrue);
+      expect(c.entries, hasLength(2));
+      // On again: the next read sends them.
+      await c.ingestActive({
+        'offline': {'enabled': true},
+      }, fetchDuration: Duration.zero);
+      await c.syncNow();
+      expect(s.batches, hasLength(1));
+      expect(c.entries, isEmpty);
+    },
+  );
 
   test(
     'sends pending entries in clientSeq order, at most 25 per request, and deletes applied ones',
@@ -166,6 +200,11 @@ void main() {
         s.batches,
         hasLength(1),
         reason: 'an unanswered entry does not loop',
+      );
+      expect(
+        c.nextAutomaticAttemptAt,
+        now.add(const Duration(seconds: 1)),
+        reason: 'security review L-2: a run left incomplete backs off',
       );
       expect(c.entries.map((e) => e.idempotencyKey), [keyFor(4), keyFor(5)]);
       final rejected = c.entries.first;
