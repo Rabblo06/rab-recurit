@@ -21,7 +21,9 @@ import {
  * exist, the check not yet present); post-condition before commit (rolled back on any difference): the function's owner,
  * SECURITY DEFINER, volatility, search_path and ACL unchanged, the check present, rab_secure_owner's SELECT on
  * core.user_permission_override, then secureOwnerInvariantViolations() empty (R4 now lists permission, role_permission and
- * user_permission_override). down() restores the previous body exactly and revokes the grant.
+ * user_permission_override). down() restores the previous body exactly and revokes the grant. Rolling back also needs
+ * the three R4 additions reverted in code: R4 is a frozen list, so after down() the next secureOwnerInvariantViolations() run
+ * reports them as `r4-table-removed` until the list matches again (fails closed, by design).
  */
 export class WorkspaceMemberDirectoryRoleView1786723700000 implements MigrationInterface {
   name = 'WorkspaceMemberDirectoryRoleView1786723700000';

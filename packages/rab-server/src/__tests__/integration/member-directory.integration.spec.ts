@@ -213,8 +213,25 @@ describeIfDb('member directory (integration)', () => {
     expect(await callDefinerAs(withoutStaffView)).toEqual({ code: '42501' });
   });
 
-  it('ABUSE (decision 103): an override or a role.view role in ANOTHER organisation never satisfies the check', async () => {
-    // b holds role.view in organisation B only; bound to a's organisation and workspace it is refused (membership first, 42501).
+  it('ABUSE (decision 103): rab_secure_owner reads zero override rows with no tenant context bound (FORCE RLS applies to it)', async () => {
+    await override(a.userId, 'revoke');
+    try {
+      const counts = await owner.transaction(async (m) => {
+        await m.query(`SELECT pg_catalog.set_config('rab.user_id', '', true), pg_catalog.set_config('rab.organisation_id', '', true), pg_catalog.set_config('rab.workspace_id', '', true)`);
+        await m.query('SET LOCAL ROLE rab_secure_owner');
+        const [none] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM core.user_permission_override`);
+        await m.query(`SELECT pg_catalog.set_config('rab.organisation_id', $1, true)`, [a.organisationId]);
+        const [bound] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM core.user_permission_override WHERE user_id = $1`, [a.userId]);
+        return { none: none.n as number, bound: bound.n as number };
+      });
+      expect(counts).toEqual({ none: 0, bound: 1 });
+    } finally {
+      await dropOverride(a.userId);
+    }
+  });
+
+  it('ABUSE (decision 103): an override in ANOTHER organisation never satisfies the check (and a foreign member is refused first)', async () => {
+    // b holds role.view in organisation B only; bound to a's organisation and workspace it is refused at the membership check (42501).
     expect(await callDefinerAs(b.userId)).toEqual({ code: '42501' });
     // A grant override recorded for the member under organisation B does not count in organisation A.
     try {
