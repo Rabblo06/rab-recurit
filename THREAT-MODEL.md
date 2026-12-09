@@ -13081,18 +13081,19 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   assignVenue, unassignVenue) and `VenueManagerService` (the org-admin team scope, createForWorkspace), before any read.
   A caller bound to a workspace is unchanged. The rest of `/managers` (the CEO's Initial Manager invitation, list, notes,
   ...) is unchanged: a new organisation's CEO has no workspace and manages its Initial Manager there.
-- **Open owner questions (flagged, not changed):**
-  - The rule keys on "no workspace bound". A CEO without a grant can create its own workspace in one request
-    (`POST /manager-workspaces`; the console sends every workspace-less CEO to `/onboarding/workspace`). From then on it
-    is workspace-bound, and the CEO role's default `manager.manage` again reaches the other workspaces under decision 0d
-    (`ManagerService.listVenues` via `holdsOrganisationWideManagerManage`, `VenueManagerService.orgAdminTeamScope`,
-    `createForWorkspace`). Should the ruling also cover a workspace-bound CEO, i.e. an explicit grant required whenever
-    the target workspace is not the caller's? That would change decision 0d for every CEO.
-  - The rest of `/managers` still accepts the role default for a workspace-less CEO: PATCH, deactivate and reactivate,
-    reset-password, pending-email and email change (an INVITED Venue Manager's email followed by a resend is an account
-    takeover), DELETE, notes and emails. Global search and the dashboard still list Manager names.
-  - `/auth/capabilities` still reports `manager.manage` for a workspace-less CEO, so the console shows tabs that now
-    answer 404 (presentation only).
+- **The rest of `/managers` (owner F3, 2026-12-09):** the same rule for PATCH, deactivate, reactivate, archive, restore,
+  reset-password, pending-email and email change, notes (read and add), emails, bulk-email, DELETE and
+  erase-personal-data: route guard plus the service (`assertManagerRouteScopeTx`, and `assertCanManageManagersTx` for
+  archive, restore, delete and erase), 404 before any read. Unchanged and still reachable by a workspace-less CEO: the
+  Initial Manager invitation routes (owner: stay open), the Manager list and detail (`GET /managers`, `GET
+  /managers/:id`), creating a non-Venue Manager, resend-invite and cancel-invite (shared with the Initial Manager and
+  platform-admin flows); search and the dashboard list Manager names.
+- **Capabilities (owner F5):** `/auth/capabilities` reports `manager.manage` as its effective scope (false for a
+  workspace-less caller without a grant), and the console's organisation Managers panel then hides Timeline, Email,
+  Notes and Assigned staff.
+- **Follow-up (owner F1, separate PR stacked on this one):** the CEO role's default `manager.manage` will cover only the
+  CEO's OWN workspace; until then a CEO that creates its own workspace (`POST /manager-workspaces`) regains the decision
+  0d cross-workspace reach.
 - **Residual (flagged, needs new SQL, not done):** layers 3-5 do not carry this rule. The org-admin team flow binds the
   TARGET workspace with `rab.admin_scope = 'venue_team'`, and the `venue_manager_staff_org_admin` /
   `staff_profile_org_admin_picker` / `manager_profile` / `manager_workspace` admin branches accept role-granted
