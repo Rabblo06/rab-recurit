@@ -1,3 +1,4 @@
+import 'crew_spinner.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -74,10 +75,8 @@ class _PdfPagesState extends State<_PdfPages> {
     backgroundDecoration: const BoxDecoration(color: Color(0xFFEDEEF1)),
     builders: PdfViewPinchBuilders<DefaultBuilderOptions>(
       options: const DefaultBuilderOptions(),
-      documentLoaderBuilder: (_) =>
-          const Center(child: CircularProgressIndicator()),
-      pageLoaderBuilder: (_) =>
-          const Center(child: CircularProgressIndicator()),
+      documentLoaderBuilder: (_) => const Center(child: CrewSpinner()),
+      pageLoaderBuilder: (_) => const Center(child: CrewSpinner()),
       errorBuilder: (_, _) =>
           const Center(child: Text('This PDF could not be displayed.')),
     ),
