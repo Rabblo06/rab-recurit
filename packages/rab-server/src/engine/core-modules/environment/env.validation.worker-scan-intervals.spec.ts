@@ -43,8 +43,9 @@ describe('worker scan interval environment variables (Phase A)', () => {
   it('pre-existing keys keep their meaning and defaults (minutes keys, enable switches, reconcile period)', () => {
     const env = validate({ ...base });
     expect(env.LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES).toBe(15);
-    expect(env.OUTBOX_RETENTION_INTERVAL_MINUTES).toBe(60);
-    expect(env.AI_RETENTION_INTERVAL_MINUTES).toBe(60);
+    // Idle-quiet E: retired and read by nothing; no default, so ConfigModule does not write them into process.env.
+    expect(env.OUTBOX_RETENTION_INTERVAL_MINUTES).toBeUndefined();
+    expect(env.AI_RETENTION_INTERVAL_MINUTES).toBeUndefined();
     expect(env.REALTIME_ENABLED).toBe(false);
     expect(env.PUSH_ENABLED).toBe(false);
     expect(env.WORKER_SCHEDULER).toBe('interval');

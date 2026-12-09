@@ -581,14 +581,16 @@ export class EnvironmentVariables {
   /**
    * NO LONGER READ (idle-quiet E): outbox retention is a step of the daily retention job (rab-worker
    * `daily-retention.job.ts`, cadence WORKER_DAILY_RETENTION_INTERVAL_SECONDS). Kept, with its old bounds, only so an
-   * existing deployment that still sets it keeps booting; remove in a later clean-up.
+   * existing deployment that still sets it keeps booting; remove in a later clean-up. NO DEFAULT on purpose:
+   * `ConfigModule.forRoot({ validate })` writes every validated key that is absent from process.env back into process.env,
+   * so a default here made the Worker's retired-setting boot warning fire when nobody had set it.
    */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  OUTBOX_RETENTION_INTERVAL_MINUTES: number = 60;
+  OUTBOX_RETENTION_INTERVAL_MINUTES?: number;
 
   /**
    * Idle-quiet E: pause between two delete batches of the daily retention job (token cleanup, outbox purge, AI purge), so
@@ -1210,13 +1212,16 @@ export class EnvironmentVariables {
   @IsIn(['off', 'report', 'purge'])
   AI_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
 
-  /** NO LONGER READ (idle-quiet E): AI retention is a step of the daily retention job. Kept so existing deployments boot. */
+  /**
+   * NO LONGER READ (idle-quiet E): AI retention is a step of the daily retention job. Kept so existing deployments boot.
+   * No default, for the same reason as OUTBOX_RETENTION_INTERVAL_MINUTES (ConfigModule's process.env write-back).
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  AI_RETENTION_INTERVAL_MINUTES: number = 60;
+  AI_RETENTION_INTERVAL_MINUTES?: number;
 
   /**
    * Phase D-Q2: the Worker scan that ends AI turns stuck `queued` because their BullMQ job was lost (Redis loss). OFF by

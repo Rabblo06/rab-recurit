@@ -26,7 +26,6 @@ describe('wave 5 lane OPS environment variables', () => {
       OUTBOX_RETENTION_WORKER_EVENT_DAYS: 30,
       OUTBOX_RETENTION_BATCH_SIZE: 1000,
       OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: 20,
-      OUTBOX_RETENTION_INTERVAL_MINUTES: 60,
       METADATA_L1_CACHE_ENABLED: false,
       METADATA_L1_CACHE_TTL_MS: 2000,
       METADATA_L1_CACHE_MAX_ENTRIES: 5000,
@@ -35,6 +34,8 @@ describe('wave 5 lane OPS environment variables', () => {
       LOGIN_HANDOFF_CLEANUP_ENABLED: true,
       LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES: 15,
     });
+    // Idle-quiet E: retired (the daily retention job owns the cadence) and deliberately without a default.
+    expect(env.OUTBOX_RETENTION_INTERVAL_MINUTES).toBeUndefined();
   });
 
   it.each([
