@@ -1,12 +1,17 @@
 /**
- * OWNER-DB-ULTIMATE Part B3: the upgrade status for `/healthz` and the admin Health banner, Twenty's upgrade status / gauge
+ * OWNER-DB-ULTIMATE Part B3: the upgrade status for `/readyz` and the admin Health banner, Twenty's upgrade status / gauge
  * (twentyhq/twenty @ eedb0a73 `engine/core-modules/upgrade/services/upgrade-status.service.ts:102-116`,
  * `upgrade-gauge.service.ts:37-56`: up to date / behind / failed). Re-implemented, not copied.
  *
  * Read with PLAIN queries in one short transaction that sets `rab.upgrade_scope = 'status'` (read-only policy; no tenant is
  * bound on this connection). Returns fixed fields only: never `error_message` (it is stored as-is and may hold what a failing
- * step printed), never a workspace. Cached for CACHE_MS so /healthz polling does not hit the database each time; a read
- * failure reports `unknown` (informational: /healthz stays 200 by the owner's decision).
+ * step printed), never a workspace. A read failure reports `unknown` (informational: /readyz stays 200 by the owner's decision).
+ *
+ * Idle-quiet (perf/idle-health-readyz): read ONCE at boot (ReadinessService.onApplicationBootstrap; an upgrade only ever runs
+ * in another process before this one starts — api-prestart.sh / the `upgrade` command), then held in memory and re-read at
+ * most once every CACHE_MS (5 min), and only when something asks: never on a timer and never per request. /readyz reads the
+ * held value without waiting (`cachedStatus`); the admin Health card awaits `status()`. `refresh()` re-reads now (boot, and
+ * any future in-process upgrade).
  */
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
@@ -23,7 +28,8 @@ import {
   UpgradeSession,
   withUpgradeScope,
 } from './upgrade-migration.service';
-import { instanceStepsForVersion, lastInstanceStepOfVersion } from './upgrade-sequence';
+import { UPGRADE_COMMANDS } from './upgrade-commands/registry';
+import { InstanceRegistry, instanceStepsOfStart, instanceVersionsOfStart, lastInstanceStepOfVersion } from './upgrade-sequence';
 import { compareVersions, readAppVersion } from './upgrade-version';
 import { listReadyWorkspaces } from './workspace-command-runner';
 import { parseUpgradeBlock } from './workspace-upgrade-block';
@@ -40,7 +46,7 @@ export interface UpgradeStatus {
   forced: boolean | null;
   at: string | null;
   /**
-   * Owner D2/D3: the workspaces that failed a step or were refused (admin health only; /healthz uses `state` alone). Workspace
+   * Owner D2/D3: the workspaces that failed a step or were refused (admin health only; /readyz uses `state` alone). Workspace
    * id, step name, an error CLASS label and whether it is blocked (503, Worker paused); never a message. At most 50.
    */
   workspaces?: WorkspaceUpgradeIssue[];
@@ -74,7 +80,8 @@ export function upgradeStateOf(f: { ledgerExists: boolean; appComplete: boolean;
   return 'behind';
 }
 
-export async function readUpgradeStatus(session: UpgradeSession, appVersion: string): Promise<UpgradeStatus> {
+/** `registry`: the instance commands per release (default UPGRADE_COMMANDS; integration specs pass their test registry). */
+export async function readUpgradeStatus(session: UpgradeSession, appVersion: string, registry: InstanceRegistry = UPGRADE_COMMANDS): Promise<UpgradeStatus> {
   const empty: UpgradeStatus = { appVersion, state: 'none', step: null, executedByVersion: null, attempt: null, forced: null, at: null };
   if (!(await upgradeLedgerExists(session.query))) return empty;
   // L3: workspaces with no logbook row at all (cheap in steady state: after adoption every workspace has one); only those are
@@ -96,10 +103,15 @@ export async function readUpgradeStatus(session: UpgradeSession, appVersion: str
   return withUpgradeScope(session, 'status', async (q) => {
     const last = await getLastAttemptedInstanceStep(q);
     const versions = await instanceVersions(q);
-    const appComplete = await isLastAttemptCompleted(q, { name: lastInstanceStepOfVersion(appVersion), workspaceId: null });
+    // A patch release also resumes its minor .0's instance steps (upgrade-runner.ts): it is complete only when the .0's last
+    // instance step is completed too, and a failed .0 step (a cutover retried by the patch) reads as failed, not ok.
+    let appComplete = true;
+    for (const v of instanceVersionsOfStart(appVersion)) {
+      if (!(await isLastAttemptCompleted(q, { name: lastInstanceStepOfVersion(v, registry), workspaceId: null }))) appComplete = false;
+    }
     const workspaceStepFailed = (await countFailedWorkspaceCursors(q)) > 0 || readyWithoutCursor > 0;
     let appStepFailed = false;
-    for (const name of instanceStepsForVersion(appVersion)) {
+    for (const name of instanceStepsOfStart(appVersion, registry)) {
       const rows = (await q(`SELECT m.status FROM core.upgrade_migration m WHERE m.name = $1 AND m.workspace_id IS NULL ORDER BY m.attempt DESC LIMIT 1`, [name])) as Array<{ status: string }>;
       if (rows[0]?.status === 'failed') appStepFailed = true;
     }
@@ -157,7 +169,8 @@ async function readWorkspaceIssues(
 
 @Injectable()
 export class UpgradeStatusService {
-  static readonly CACHE_MS = 30_000;
+  /** At most one status read per process every 5 minutes (idle-quiet; was 30 s when /healthz polled it). */
+  static readonly CACHE_MS = 5 * 60_000;
   private readonly logger = new Logger(UpgradeStatusService.name);
   private cached: { at: number; value: UpgradeStatus } | null = null;
   /** Security review L5: ONE read in flight; concurrent callers on an expired cache share it (one connection, not N). */
@@ -165,14 +178,34 @@ export class UpgradeStatusService {
 
   constructor(private readonly dataSource: DataSource) {}
 
+  /** The status, read from the database only when the held value is missing or older than CACHE_MS. */
   async status(): Promise<UpgradeStatus> {
-    if (this.cached && Date.now() - this.cached.at < UpgradeStatusService.CACHE_MS) return this.cached.value;
+    if (this.cached && !this.stale()) return this.cached.value;
+    return this.refresh();
+  }
+
+  /** Re-read now (boot; after an upgrade). Shares a read already in flight. Never rejects (a failed read is `unknown`). */
+  refresh(): Promise<UpgradeStatus> {
     if (!this.inFlight) {
       this.inFlight = this.read().finally(() => {
         this.inFlight = null;
       });
     }
     return this.inFlight;
+  }
+
+  /**
+   * The held status WITHOUT waiting: null until the first read has finished. When the held value is older than CACHE_MS a
+   * re-read starts in the background (at most one per CACHE_MS); the caller still gets the held value at once. /readyz uses
+   * this, so a health request never waits on, or adds, a database read of its own.
+   */
+  cachedStatus(): UpgradeStatus | null {
+    if (this.stale()) void this.refresh(); // shares the boot read while it is still in flight
+    return this.cached?.value ?? null;
+  }
+
+  private stale(): boolean {
+    return !this.cached || performance.now() - this.cached.at >= UpgradeStatusService.CACHE_MS; // monotonic clock
   }
 
   private async read(): Promise<UpgradeStatus> {
@@ -191,7 +224,7 @@ export class UpgradeStatusService {
       this.logger.warn(`upgrade status unavailable (${error instanceof Error ? error.name : 'error'})`);
       value = { appVersion, state: 'unknown', step: null, executedByVersion: null, attempt: null, forced: null, at: null };
     }
-    this.cached = { at: Date.now(), value };
+    this.cached = { at: performance.now(), value };
     return value;
   }
 }

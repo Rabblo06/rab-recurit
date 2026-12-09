@@ -21,7 +21,7 @@ icon: "server"
 | `core-modules/platform-admin` | Admin Panel, organisation suspension, inspection sessions. |
 | `core-modules/environment` | Validated configuration. |
 | `core-modules/throttler` | Redis-backed rate limiting (default 120 requests/minute per IP). |
-| `core-modules/health` | `GET /healthz`. |
+| `core-modules/health` | `GET /healthz` (process-alive + in-memory posture flag) and `GET /readyz` (cached dependency probes, in-memory posture and upgrade state). |
 
 ## modules/ — the staffing domain
 

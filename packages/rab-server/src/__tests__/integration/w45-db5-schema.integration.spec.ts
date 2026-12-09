@@ -9,6 +9,7 @@ import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspac
 import { pgClientRunner, WorkspaceSchemaMigrator } from '../../database/typeorm/workspace-schema/workspace-schema-migrator';
 import { dropWorkspaceSchema, ledgerOf, provisionLegacyV14, provisionServerPath, registryOf, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { withCutoverInactive } from './helpers/hws-fixtures';
 
 /**
  * Waves 4+5 lane DB5 (schema owner): abuse-case and no-context tests for every object in docs/evidence/w45-db5/CONTRACT.md,
@@ -42,6 +43,7 @@ const spq = async (c: Client, sql: string, params?: unknown[]): Promise<string> 
 };
 
 describeIfDb('waves 4+5 lane DB5 schema contract', () => {
+  let restoreCutover: (() => Promise<void>) | undefined;
   const { adminUrl, appUrl } = RUN ? resolveIntegrationTestDatabase(process.env) : ({} as never);
   const sfx = Math.random().toString(36).slice(2, 8);
   let admin: Client;
@@ -120,9 +122,13 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     // D4: the fingerprint table follows the server's major (PG16 and PG18 differ), exactly as the runner selects it; the
     // migrator in this process and the assertions below then read the same table.
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
+    // Release 0.7.0, why pre-cutover: this schema contract is asserted on the core copies as well as every workspace schema
+    // (archive pair CHECKs, money CHECKs written into core); an activated database makes core read-only. Sentinel restored after.
+    restoreCutover = await withCutoverInactive({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
   });
 
   afterAll(async () => {
+    await restoreCutover?.();
     for (const c of clients) await c.end().catch(() => undefined);
     // Leave no fake (undecryptable) TOTP secrets behind for suites that scan every encrypted value (secret:rotate).
     await admin.query(
@@ -537,6 +543,10 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       ws = await readyWorkspace('a');
       venue = (await admin.query(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Hall', $3) RETURNING id`, [ws.org, ws.id, ws.owner])).rows[0].id;
       role = (await admin.query(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender') RETURNING id`, [ws.org, ws.id])).rows[0].id;
+      // The venue writes below run as the workspace's manager, as VenueService.archive / restore do (a user with venue.edit,
+      // never a session with no user): the ATT-REF-01 staff write guard refuses a venue write from a session with no user
+      // that is not the Worker.
+      await admin.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [ws.org, ws.owner, ws.id]);
     });
     const shift = async (status: string) =>
       (await admin.query(
@@ -548,14 +558,14 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     it('archive is a named pair: both columns or neither (23514), in core and in every workspace schema', async () => {
       expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_at = now() WHERE id = $1', [venue]))).toBe('23514');
       expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_by = $2 WHERE id = $1', [venue, ws.owner]))).toBe('23514');
-      const n = await asApp({ org: ws.org, ws: ws.id }, async (c) =>
+      const n = await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) =>
         (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, ws.owner])).rowCount);
       expect(n).toBe(1);
       // Another tenant cannot archive it (zero rows, not an error).
       const other = await newOrgUser('arch-b');
       expect(await asApp({ org: other.org }, async (c) => (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, other.user])).rowCount)).toBe(0);
       // Restore.
-      expect(await asApp({ org: ws.org, ws: ws.id }, async (c) => (await c.query('UPDATE core.venue SET archived_at = NULL, archived_by = NULL WHERE id = $1', [venue])).rowCount)).toBe(1);
+      expect(await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) => (await c.query('UPDATE core.venue SET archived_at = NULL, archived_by = NULL WHERE id = $1', [venue])).rowCount)).toBe(1);
       const wsChecks = (await admin.query(
         `SELECT conrelid::regclass::text AS t, conname FROM pg_constraint WHERE connamespace = $1::regnamespace AND conname LIKE '%archived%' ORDER BY 1, 2`,
         [ws.schema],

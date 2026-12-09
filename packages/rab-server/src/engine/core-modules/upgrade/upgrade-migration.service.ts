@@ -12,7 +12,7 @@
  * Access (Crewflow addition, OWNER-DB-ULTIMATE §0.2: FORCE RLS stays): the table's policies admit a transaction only when it
  * set the transaction-local `rab.upgrade_scope` (UpgradeMigration1786721470000):
  *   - 'upgrade'         read + insert, no tenant bound, insert only while THIS session holds the migration advisory lock;
- *   - 'status'          read, no tenant bound (/healthz, the admin banner, `upgrade` command output);
+ *   - 'status'          read, no tenant bound (/readyz, the admin banner, `upgrade` command output);
  *   - 'workspace_init'  read + insert the bound organisation's workspace rows (workspace creation).
  * Ordinary request handlers never set it and see nothing. This is a code-path convention enforced by the database, NOT a
  * boundary against code that runs as the same login and sets the scope itself (see the SECURITY TRADE-OFF in
@@ -155,6 +155,42 @@ export async function hasInstanceRows(query: Query): Promise<boolean> {
 }
 
 /**
+ * Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook, and, of the
+ * instance rows, the attempts of the migrations steps of the code's MINOR LINE `ownMigrationsSteps` (the .0 and every patch up to
+ * the code; review R1 of c6b9e86cb): the non-forced FAILED ones that a version of that line recorded (onApplyFailure of an
+ * earlier, failed start of the same install: (3)'s exception), all of them, and the completed ones (review F1 of ff7342076).
+ */
+export async function upgradeRowCounts(
+  query: Query,
+  input: { ownMigrationsSteps: readonly string[]; lineVersions: readonly string[] },
+): Promise<{ instance: number; workspace: number; ownFailedMigrations: number; ownMigrations: number; ownCompletedMigrations: number }> {
+  const [row] = (await query(
+    `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace,
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'failed' AND NOT m.forced AND NOT m.is_initial AND m.executed_by_version = ANY($2::text[]))::int AS "ownFailedMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]))::int AS "ownMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'completed')::int AS "ownCompletedMigrations"
+       FROM core.upgrade_migration m`,
+    [[...input.ownMigrationsSteps], [...input.lineVersions]],
+  )) as Array<{ instance: number | string; workspace: number | string; ownFailedMigrations: number | string; ownMigrations: number | string; ownCompletedMigrations: number | string }>;
+  return {
+    instance: Number(row?.instance ?? 0),
+    workspace: Number(row?.workspace ?? 0),
+    ownFailedMigrations: Number(row?.ownFailedMigrations ?? 0),
+    ownMigrations: Number(row?.ownMigrations ?? 0),
+    ownCompletedMigrations: Number(row?.ownCompletedMigrations ?? 0),
+  };
+}
+
+/** The executed_by_version of an instance step's newest attempt (null: never recorded). */
+export async function lastInstanceAttemptExecutedBy(query: Query, name: string): Promise<string | null> {
+  const [row] = (await query(
+    `SELECT m.executed_by_version AS v FROM core.upgrade_migration m WHERE m.workspace_id IS NULL AND m.name = $1 ORDER BY m.attempt DESC LIMIT 1`,
+    [name],
+  )) as Array<{ v: string }>;
+  return row?.v ?? null;
+}
+
+/**
  * Whether an earlier UNFORCED start already passed the previous-version check for `version`: an instance step row (not
  * is_initial, not forced, completed or failed) that this version recorded. Twenty's gate asks whether the instance is AT
  * OR PAST the previous version's last step (run-instance-commands.command.ts:154-158, areAllWorkspacesAtCommand); a start
@@ -168,6 +204,24 @@ export async function versionStartedUnforced(query: Query, version: string): Pro
       LIMIT 1`,
     [version],
   )) as unknown[];
+  return rows.length > 0;
+}
+
+/**
+ * The versions that executed an UNFORCED, non-initial instance row (completed or failed): a start of each passed the
+ * previous-version check. Review O3 of #240: a patch reads it to see whether its .0's line was started. Needs scope
+ * 'upgrade' or 'status'.
+ */
+export async function unforcedInstanceVersions(query: Query): Promise<string[]> {
+  const rows = (await query(
+    `SELECT DISTINCT m.executed_by_version AS v FROM core.upgrade_migration m WHERE m.workspace_id IS NULL AND NOT m.is_initial AND NOT m.forced`,
+  )) as Array<{ v: string }>;
+  return rows.map((r) => r.v);
+}
+
+/** Whether any earlier instance attempt of this step was written by a --force run. Needs scope 'upgrade' or 'status'. */
+export async function anyForcedInstanceAttempt(query: Query, name: string): Promise<boolean> {
+  const rows = (await query(`SELECT 1 FROM core.upgrade_migration m WHERE m.name = $1 AND m.workspace_id IS NULL AND m.forced LIMIT 1`, [name])) as unknown[];
   return rows.length > 0;
 }
 
