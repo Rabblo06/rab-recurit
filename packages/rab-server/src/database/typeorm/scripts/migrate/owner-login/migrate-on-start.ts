@@ -430,9 +430,11 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
 
   try {
     // Part D test hook (review): `testWorkspace` is reachable only from code (no environment variable maps to it) AND only
-    // under NODE_ENV=test; a production build / process refuses it before anything connects (exit 64).
+    // under NODE_ENV=test; a production build / process refuses it before anything connects (exit 64). Decision 108 (owner,
+    // 2026-12-09): like testUpgrade, it ALSO needs a disposable, non-production test database (assertTestWorkspaceSeam,
+    // once the marker has been read below).
     if (deps.testWorkspace && env.NODE_ENV !== 'test') {
-      throw new TestSeamRefusal('the testWorkspace hook is a test seam: only NODE_ENV=test. Refusing.');
+      throw new TestSeamRefusal('the testWorkspace hook is a test seam: only NODE_ENV=test on a disposable test database, never production. Refusing.');
     }
     if (deps.testUpgrade && env.NODE_ENV !== 'test') {
       throw new TestSeamRefusal('the testUpgrade hook is a test seam: only NODE_ENV=test on a disposable test database, never production. Refusing.');
@@ -447,6 +449,7 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
     const seamCtx = { production, disposableTestDatabase: pre.disposableTestDatabase };
     // Final review of #240: like readTestFailCommand, the upgrade-runner seam needs a disposable test database too.
     assertTestUpgradeSeam(deps.testUpgrade, env, seamCtx);
+    assertTestWorkspaceSeam(deps.testWorkspace, env, seamCtx);
     const testFailCommand = readTestFailCommand(env, seamCtx);
     const tu = deps.testUpgrade;
     const codeVersion = tu?.codeVersion ?? readAppVersion(env);
@@ -652,6 +655,22 @@ export function assertTestUpgradeSeam(
   if (testUpgrade === undefined) return;
   if (env.NODE_ENV !== 'test' || ctx.production || !ctx.disposableTestDatabase) {
     throw new TestSeamRefusal('the testUpgrade hook is a test seam: only NODE_ENV=test on a disposable test database, never production. Refusing.');
+  }
+}
+
+/**
+ * The testWorkspace hook (Decision 108, owner 2026-12-09): the same gate as testUpgrade, so the one CI harness allowed to
+ * pass it (owner-login-lifecycle-check.ts) can never inject a workspace registry into a production or a non-disposable
+ * database: only NODE_ENV=test on a disposable test database, never production (TestSeamRefusal, 64). Pure.
+ */
+export function assertTestWorkspaceSeam(
+  testWorkspace: MigrateOnStartDeps['testWorkspace'],
+  env: Record<string, string | undefined>,
+  ctx: { production: boolean; disposableTestDatabase: boolean },
+): void {
+  if (testWorkspace === undefined) return;
+  if (env.NODE_ENV !== 'test' || ctx.production || !ctx.disposableTestDatabase) {
+    throw new TestSeamRefusal('the testWorkspace hook is a test seam: only NODE_ENV=test on a disposable test database, never production. Refusing.');
   }
 }
 

@@ -65,6 +65,9 @@ RUN test -f packages/rab-server/dist/main.js || (echo "FATAL: packages/rab-serve
 # src/__tests__/** helpers (fixtures, a fake SMTP sink, test identities) into dist. Delete every __tests__/__mocks__/
 # __fixtures__ directory and spec/test/jest/test-helper file from the dist folders the runtime stage copies (the source
 # tree is untouched), prove nothing left there imports a deleted path, and clear any group/other write bit.
+# Decision 108: owner-login-lifecycle-check (the CI-only owner-login lifecycle harness, the one non-spec file allowed to
+# pass the testUpgrade / testWorkspace seams) is a test file too: tsc compiles it (it is not *.spec.ts), so it is deleted
+# here by name, the final stage proves it absent, and image_gate.py's test_file_pattern refuses it in a built image.
 # H3: type declarations (*.d.ts), source maps and TypeScript build-info files are build-only output as well: nothing loads
 # them at runtime, and a source map can embed original source. They are deleted from the same dist folders (only .d.ts is
 # emitted today, about 4.9 MB; the final stage refuses any source map that comes back). packages/rab-ui is no longer in
@@ -73,11 +76,11 @@ RUN set -eu; \
     dists="packages/rab-server/dist packages/rab-worker/dist packages/rab-shared/dist-cjs packages/rab-emails/dist"; \
     for d in $dists; do test -d "$d"; done; \
     find $dists -type d \( -name __tests__ -o -name __mocks__ -o -name __fixtures__ \) -prune -exec rm -rf {} +; \
-    find $dists -type f \( -name '*.spec.*' -o -name '*.test.*' -o -name 'jest-*' -o -name 'test-helpers.*' \) -delete; \
+    find $dists -type f \( -name '*.spec.*' -o -name '*.test.*' -o -name 'jest-*' -o -name 'test-helpers.*' -o -name 'owner-login-lifecycle-check.*' \) -delete; \
     find $dists -type f \( -name '*.d.ts' -o -name '*.d.cts' -o -name '*.d.mts' -o -name '*.map' -o -name '*.tsbuildinfo' \) -delete; \
-    left="$(find $dists \( -name __tests__ -o -name __mocks__ -o -name __fixtures__ -o -name '*.spec.*' -o -name '*.test.*' -o -name 'jest-*' -o -name 'test-helpers.*' \) -print)"; \
+    left="$(find $dists \( -name __tests__ -o -name __mocks__ -o -name __fixtures__ -o -name '*.spec.*' -o -name '*.test.*' -o -name 'jest-*' -o -name 'test-helpers.*' -o -name 'owner-login-lifecycle-check.*' \) -print)"; \
     if [ -n "$left" ]; then echo "FATAL: test files remain in runtime dist folders:"; echo "$left"; exit 1; fi; \
-    rc=0; refs="$(grep -rlE "(require\(|from |import\()[[:space:]]*['\"][^'\"]*(/__tests__/|/__mocks__/|/__fixtures__/|\.spec(\.js)?['\"]|\.test(\.js)?['\"]|/test-helpers(\.js)?['\"]|/jest-[A-Za-z0-9-]+(\.js)?['\"])" $dists)" || rc=$?; \
+    rc=0; refs="$(grep -rlE "(require\(|from |import\()[[:space:]]*['\"][^'\"]*(/__tests__/|/__mocks__/|/__fixtures__/|\.spec(\.js)?['\"]|\.test(\.js)?['\"]|/test-helpers(\.js)?['\"]|/jest-[A-Za-z0-9-]+(\.js)?['\"]|/owner-login-lifecycle-check(\.js)?['\"])" $dists)" || rc=$?; \
     if [ "$rc" -gt 1 ]; then echo "FATAL: the import scan itself failed (grep exit $rc)"; exit 1; fi; \
     if [ -n "$refs" ]; then echo "FATAL: runtime code imports a removed test file:"; echo "$refs"; exit 1; fi; \
     find $dists ! -type l -perm /022 -exec chmod go-w {} +
@@ -265,6 +268,7 @@ RUN set -eu; \
     test -f /app/packages/rab-server/dist/database/typeorm/workspace-schema/provision-workspace-schema.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
+    test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \
     test "$(stat -c %a /app/api-prestart.sh)" = 555; test "$(stat -c %a /app/worker-start.sh)" = 555; \
@@ -276,7 +280,7 @@ RUN set -eu; \
     test "$(stat -c '%u:%g' /app)" = 0:0; \
     bad="$(find /app -path /app/storage -prune -o ! -type l \( ! -user 0 -o ! -group 0 -o -perm /022 \) -print | head -n 20)"; \
     if [ -n "$bad" ]; then echo "FATAL: application files not root-owned or group/other-writable:"; echo "$bad"; exit 1; fi; \
-    tests="$(find /app/packages \( -name __tests__ -o -name '*.spec.js' -o -name '*.test.js' \) -print | head -n 20)"; \
+    tests="$(find /app/packages \( -name __tests__ -o -name '*.spec.js' -o -name '*.test.js' -o -name 'owner-login-lifecycle-check.*' \) -print | head -n 20)"; \
     if [ -n "$tests" ]; then echo "FATAL: compiled tests in the runtime image:"; echo "$tests"; exit 1; fi; \
     maps="$(find /app/packages \( -name '*.map' -o -name '*.tsbuildinfo' \) -print | head -n 20)"; \
     if [ -n "$maps" ]; then echo "FATAL: source maps or TypeScript build-info in the runtime image:"; echo "$maps"; exit 1; fi

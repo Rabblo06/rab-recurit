@@ -371,6 +371,51 @@ class Dockerfiles(unittest.TestCase):
             self.assertTrue(c.fails, name)
 
 
+class LifecycleHarnessNotShipped(unittest.TestCase):
+    """Decision 108: owner-login-lifecycle-check.ts is the one non-spec file allowed to pass the migrate-on-start
+    testUpgrade / testWorkspace seams. It is CI-only (gated at runtime by NODE_ENV=test plus the disposable-database
+    marker) and must never reach a production image. tsc compiles it (it is not *.spec.ts), so three layers keep it out:
+    the build stage deletes it by name and proves it gone, the final stage proves it absent, and the built-image
+    filesystem audit (test_file_pattern) reports it as a test file."""
+
+    SOURCE = os.path.join(g.REPO, 'packages', 'rab-server', 'src', 'database', 'typeorm', 'scripts', 'migrate', 'owner-login',
+                          'owner-login-lifecycle-check.ts')
+    COMPILED = '/app/packages/rab-server/dist/database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.js'
+    DOCKERFILE = os.path.join(g.REPO, 'packages', 'rab-docker', 'rab', 'Dockerfile')
+
+    def test_the_harness_still_lives_where_the_checks_look(self):
+        # A rename or move would silently walk past every check below: fail here first.
+        self.assertTrue(os.path.isfile(self.SOURCE), self.SOURCE)
+
+    def test_the_image_filesystem_audit_reports_the_compiled_harness(self):
+        test_re = re.compile(g.policy()['filesystem']['test_file_pattern'])
+        for path in (self.COMPILED, self.COMPILED[:-3] + '.cjs', self.COMPILED[:-3] + '.ts'):
+            self.assertTrue(test_re.search(path), path)
+        # ...and nothing the runtime needs next to it.
+        for path in ('/app/packages/rab-server/dist/database/typeorm/scripts/migrate/owner-login/migrate-on-start.js',
+                     '/app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js',
+                     '/app/packages/rab-server/dist/main.js'):
+            self.assertIsNone(test_re.search(path), path)
+
+    def test_the_dockerfile_deletes_it_and_proves_it_absent(self):
+        ins = [i for _, i in g.dockerfile_instructions(self.DOCKERFILE)]
+        prune = [i for i in ins if 'dists=' in i and '-delete' in i]
+        self.assertEqual(len(prune), 1, 'the build stage has one dist-pruning RUN')
+        delete = [ln for ln in prune[0].split(';') if '-type f' in ln and '-delete' in ln and "'*.spec.*'" in ln]
+        self.assertEqual(len(delete), 1)
+        self.assertIn("-name 'owner-login-lifecycle-check.*'", delete[0])
+        scan = [ln for ln in prune[0].split(';') if 'grep -rlE' in ln]
+        self.assertEqual(len(scan), 1, 'the build stage has one runtime-import scan')
+        self.assertIn('/owner-login-lifecycle-check(', scan[0])
+        left = [ln for ln in prune[0].split(';') if 'left=' in ln]
+        self.assertEqual(len(left), 1)
+        self.assertIn("-name 'owner-login-lifecycle-check.*'", left[0])
+        final = [i for i in ins if 'compiled tests in the runtime image' in i]
+        self.assertEqual(len(final), 1, 'the final stage has one compiled-tests check')
+        self.assertIn('test ! -e ' + self.COMPILED, final[0])
+        self.assertIn("-name 'owner-login-lifecycle-check.*'", final[0])
+
+
 class FinalStageCopyModes(unittest.TestCase):
     """The image's final gate refuses group/other-writable files under /app. A COPY keeps the source's mode, so a file that
     comes (directly or through `COPY . .` in `build`) from the build context carries the host checkout's umask: 0664 on a

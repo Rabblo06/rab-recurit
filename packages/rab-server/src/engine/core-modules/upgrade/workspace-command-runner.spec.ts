@@ -443,6 +443,41 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     expect(lines.join('\n')).toMatch(/testWorkspace hook is a test seam/);
   });
 
+  it('Decision 108: ABUSE deps.testWorkspace with NODE_ENV=test but no disposable-database marker (or a production target) is refused (64), like testUpgrade', async () => {
+    const { assertTestWorkspaceSeam, outcomeOf } = await import('../../../database/typeorm/scripts/migrate/owner-login/migrate-on-start');
+    const seam = { registry: {}, workspaceIds: [] };
+    const ok = { production: false, disposableTestDatabase: true };
+    expect(() => assertTestWorkspaceSeam(seam, { NODE_ENV: 'test' }, ok)).not.toThrow();
+    expect(() => assertTestWorkspaceSeam(undefined, { NODE_ENV: 'production' }, { production: true, disposableTestDatabase: false })).not.toThrow();
+    for (const [env, ctx] of [
+      [{ NODE_ENV: 'test' }, { production: false, disposableTestDatabase: false }], // NODE_ENV=test, no marker
+      [{ NODE_ENV: 'test' }, { production: true, disposableTestDatabase: true }],
+      [{ NODE_ENV: 'test' }, { production: true, disposableTestDatabase: false }],
+      [{ NODE_ENV: 'production' }, ok],
+      [{}, ok],
+    ] as const) {
+      let error: unknown;
+      try {
+        assertTestWorkspaceSeam(seam, env, ctx);
+      } catch (e) {
+        error = e;
+      }
+      expect((error as Error | undefined)?.name).toBe('TestSeamRefusal');
+      expect((error as Error).message).toMatch(/testWorkspace hook is a test seam: only NODE_ENV=test on a disposable test database/);
+      expect(outcomeOf(error)).toBe('config');
+    }
+  });
+
+  it('Decision 108: the start checks the testWorkspace gate right after reading the database marker, next to the testUpgrade gate', () => {
+    const src = readFileSync(join(__dirname, '..', '..', '..', 'database', 'typeorm', 'scripts', 'migrate', 'owner-login', 'migrate-on-start.ts'), 'utf8');
+    const marker = src.indexOf('const pre = await readMarkerState(env);');
+    const gate = src.indexOf('assertTestWorkspaceSeam(deps.testWorkspace, env, seamCtx);');
+    const use = src.indexOf('const tw = deps.testWorkspace;');
+    expect(marker).toBeGreaterThan(0);
+    expect(gate).toBeGreaterThan(marker);
+    expect(use).toBeGreaterThan(gate);
+  });
+
   it('the TypeScript provisioner refuses options.workspaceRegistry unless NODE_ENV=test, before touching the database', async () => {
     const { provisionWorkspaceSchema, WorkspaceSchemaProvisioningError } = await import('../../../database/typeorm/workspace-schema/provision-workspace-schema');
     const before = process.env.NODE_ENV;
@@ -456,7 +491,8 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     expect(client.query).not.toHaveBeenCalled();
   });
 
-  it('no environment / configuration path reaches either hook: only specs pass them', () => {
+  it('no environment / configuration path reaches either hook: only specs (and the allow-listed CI harness) pass them', () => {
+    const SEAM_FILES = ['migrate/owner-login/migrate-on-start.ts', 'migrate/owner-login/owner-login-lifecycle-check.ts'];
     const SRC = join(__dirname, '..', '..', '..');
     const all = (dir: string): string[] =>
       readdirSync(dir).flatMap((n) => {
@@ -468,10 +504,19 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     for (const f of all(SRC)) {
       const src = readFileSync(f, 'utf8');
       const rel = f.split(String.fromCharCode(92)).join('/');
-      if (/testWorkspace/.test(src) && !rel.endsWith('migrate/owner-login/migrate-on-start.ts')) offenders.push(`${rel}: testWorkspace`);
+      // Decision 108 (owner, 2026-12-09): exactly ONE non-spec file besides migrate-on-start.ts (which declares and gates the
+      // seams) may pass them: the CI-only owner-login lifecycle harness. Its use stays gated at runtime (testWorkspace:
+      // NODE_ENV=test; testUpgrade: NODE_ENV=test on a disposable, non-production database), and it never ships in the
+      // production image (packages/rab-docker/rab/Dockerfile deletes it; test_image_gate.py LifecycleHarnessNotShipped).
+      const seamAllowed = SEAM_FILES.some((allowed) => rel.endsWith(allowed));
+      if (/testWorkspace/.test(src) && !seamAllowed) offenders.push(`${rel}: testWorkspace`);
+      if (/testUpgrade/.test(src) && !seamAllowed) offenders.push(`${rel}: testUpgrade`);
       if (/workspaceRegistry\s*:/.test(src) && /provisionWorkspaceSchema\(/.test(src) && !rel.endsWith('workspace-schema/provision-workspace-schema.ts')) offenders.push(`${rel}: workspaceRegistry`);
       if (/process\.env\.[A-Z_]*(TEST_WORKSPACE|WORKSPACE_REGISTRY)/.test(src)) offenders.push(`${rel}: env`);
     }
     expect(offenders).toEqual([]);
+    // The allow-list names real files (a rename must not leave a dangling entry a new file could later match).
+    const rels = all(SRC).map((f) => f.split(String.fromCharCode(92)).join('/'));
+    for (const allowed of SEAM_FILES) expect(rels.filter((r) => r.endsWith(allowed))).toHaveLength(1);
   });
 });

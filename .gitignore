@@ -112,3 +112,7 @@ packages/rab-e2e-testing/web/.qa-shots/
 .env.ops
 **/.env.ops
 /activation_email.html
+
+# Python bytecode (image-security self-tests)
+__pycache__/
+*.pyc
