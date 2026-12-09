@@ -191,7 +191,7 @@ describe('(b) a patch release resumes its minor .0 (decideUpgradeStart)', () => 
   });
 });
 
-describe('(b) which instance steps one start runs, and what /healthz reads', () => {
+describe('(b) which instance steps one start runs, and what /readyz reads', () => {
   const probe: UpgradeCommand = { name: 'CutoverProbe', timestamp: 1786990000000, run: async () => undefined };
   const registry = { ...UPGRADE_COMMANDS, '0-7': [probe] };
 
@@ -204,7 +204,7 @@ describe('(b) which instance steps one start runs, and what /healthz reads', () 
     expect(() => instanceVersionsOfStart('0.7')).toThrow(AppVersionError);
   });
 
-  it('/healthz: a patch whose .0 step is still failed reads failed, not ok (the status reads both versions)', () => {
+  it('/readyz: a patch whose .0 step is still failed reads failed, not ok (the status reads both versions)', () => {
     expect(upgradeStateOf({ ledgerExists: true, anyRow: true, newer: false, appComplete: false, appStepFailed: true })).toBe('failed');
     expect(upgradeStateOf({ ledgerExists: true, anyRow: true, newer: false, appComplete: true, appStepFailed: false })).toBe('ok');
   });

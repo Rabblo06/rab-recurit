@@ -19,6 +19,8 @@ import {
   CompatibilityFinding,
   CompatibilityProcess,
   migrationTimestamp,
+  readSchemaCompatibilityFingerprint,
+  SCHEMA_COMPATIBILITY_FINGERPRINT_SQL,
   SchemaCompatibilityError,
   SchemaCompatibilityFacts,
 } from './schema-compatibility';
@@ -295,5 +297,31 @@ describe('checkSchemaCompatibility (reads over an injected query)', () => {
     await expect(
       checkSchemaCompatibility(f.query, { process: 'api', production: true, expected: CODE, label: 'api process', retired: [INTERLEAVED] }),
     ).resolves.toMatchObject({ retiredPresent: [INTERLEAVED], warnings: [] });
+  });
+});
+
+describe('idle-quiet G: the schema compatibility fingerprint (security review of #388, I2)', () => {
+  it('hashes the ledger names joined with a newline, sorted with the C collation (never a separator a name can contain)', () => {
+    expect(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL).toContain(`pg_catalog.string_agg(m.name, E'\\n' ORDER BY m.name COLLATE "C")`);
+    expect(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL).not.toContain(`string_agg(m.name, ','`);
+    // Why: with ',' the sets {"A,B"} and {"A", "B"} aggregate to the same text; with a newline they cannot (no name has one).
+    const join = (names: string[]) => [...names].sort().join('\n');
+    expect(join(['A,B'])).not.toBe(join(['A', 'B']));
+    expect([...RETIRED_MIGRATIONS, ...CODE].some((n) => n.includes('\n'))).toBe(false);
+  });
+
+  it('reads one row into `<count>:<ledger sha | empty>:<function sha | missing>`, read-only, no parameters', async () => {
+    const calls: Array<[string, unknown[] | undefined]> = [];
+    const row = (r: Record<string, unknown>) => async (sql: string, params?: unknown[]) => (calls.push([sql, params]), [r]);
+    await expect(readSchemaCompatibilityFingerprint(row({ migrationCount: '295', migrationsSha256: 'a'.repeat(64), provisionFunctionSha256: 'b'.repeat(64) }))).resolves.toBe(`295:${'a'.repeat(64)}:${'b'.repeat(64)}`);
+    await expect(readSchemaCompatibilityFingerprint(row({ migrationCount: 0, migrationsSha256: null, provisionFunctionSha256: null }))).resolves.toBe('0:empty:missing');
+    expect(calls.every(([sql, params]) => sql === SCHEMA_COMPATIBILITY_FINGERPRINT_SQL && params === undefined)).toBe(true);
+    expect(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL).toMatch(/^SELECT /);
+    expect(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL).not.toMatch(/\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|SET)\b/i);
+  });
+
+  it('ABUSE: no row, or a failed read, throws (the caller fails the cycle; nothing is cached)', async () => {
+    await expect(readSchemaCompatibilityFingerprint(async () => [])).rejects.toThrow(/no row/);
+    await expect(readSchemaCompatibilityFingerprint(async () => Promise.reject(new Error('permission denied for table migrations')))).rejects.toThrow(/permission denied/);
   });
 });
