@@ -1,0 +1,214 @@
+---
+title: "Running on a small or free database"
+sidebarTitle: "Small or free database"
+description: "What Crewflow does to the database when nobody is using it, the settings that control it, what users may notice, and how to measure idle queries yourself."
+icon: "moon"
+---
+
+A small or free managed PostgreSQL plan usually charges by compute time and data transfer. Neon's free plan is one example: its compute **scales to zero** after a few idle minutes and starts again on the next query. That only saves anything if the application really leaves the database alone when nobody is using it.
+
+The "idle-quiet" work makes Crewflow do that. When nobody is using the app, Crewflow should send no queries on short timers. The database is woken only by real requests, by work that falls due, and by a few long safety sweeps.
+
+<Warning>
+  **Status (2026-12-09): this describes six open pull requests, not `main`.** The behaviour and settings below arrive with
+  [#383](https://github.com/Rabblo06/rab-recurit/pull/383) (Worker boot retry),
+  [#384](https://github.com/Rabblo06/rab-recurit/pull/384) (`/healthz` and `/readyz`),
+  [#385](https://github.com/Rabblo06/rab-recurit/pull/385) (daily retention and size report),
+  [#386](https://github.com/Rabblo06/rab-recurit/pull/386) (business timers),
+  [#387](https://github.com/Rabblo06/rab-recurit/pull/387) (outbox wake after commit) and
+  [#388](https://github.com/Rabblo06/rab-recurit/pull/388) (workspace provisioning, stacked on #383).
+  Until each one merges, the running code keeps the old behaviour. The settings these PRs add, change or retire are listed in
+  [Environment configuration](/developers/environment-configuration#idle-quiet-settings-pending-prs-383-to-388).
+</Warning>
+
+## What stays quiet at idle
+
+"Idle" here means no browser tab, no mobile app and no external monitor calling the API. In that state:
+
+| Part | Before | After the idle-quiet PRs | PR |
+| --- | --- | --- | --- |
+| Container health check `GET /healthz` | Queried PostgreSQL and Redis on every call, every 10 s | Shows that the process is alive, plus the posture-drift flag held in memory. It sends no database or Redis call, and the compose health check runs every 30 s | #384 |
+| `GET /readyz` (new) | (did not exist) | Runs the checks `/healthz` used to run: pooled `SELECT 1`, a fresh login and a Redis `PING`. **It queries the database only when something calls it**, and reuses one result for `HEALTH_READYZ_CACHE_SECONDS` | #384 |
+| Upgrade status | Re-read every 30 s while `/healthz` was polled | Read once at boot. After that it is re-read at most once every 5 minutes, and only when `/readyz` or the admin Health page asks for it. Nothing re-reads it on a timer | #384 |
+| Running security-posture check (API and Worker) | Every 5 minutes | Every `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (default 30, accepts 1 to 60). The boot check is unchanged | #384 |
+| Outbox dispatchers: email, push, realtime, report export and pay statement | Polled every 2 to 30 s | Woken through BullMQ (Redis) right after the transaction that wrote the row commits. Their interval is now only a **safety sweep**, 300 s by default. While sweeps keep finding nothing they back off to every 2nd, 4th, then 8th tick (40 minutes at most), and a tick that is not due runs no SQL | #387 |
+| Nine business timers: offer expiry, manager confirmation, replacement staff, shift monitor, attendance monitor, late clock-in, cancellation follow-up, shift report and final timesheet | Fixed ticks every 60 to 300 s | Each runs at its next due time, after a committed write that can bring that time nearer, and on one shared fallback tick (`WORKER_BUSINESS_SCAN_FALLBACK_SECONDS`, default 1800 s) | #386 |
+| Workspace provisioning | Polled every 5 s in production, with a roughly 180 KB schema check on every cycle, on a session held open all the time | Woken by the API after each workspace commit. A safety sweep runs every `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` (300 s), backing off to 4 times that while nothing is pending. The full schema check runs only at start or when the schema fingerprint changes. No provisioning session is held between cycles | #388 |
+| Retention: tokens, outbox and AI | Token cleanup daily; outbox and AI retention hourly | One daily job (`WORKER_DAILY_RETENTION_INTERVAL_SECONDS`, default 86 400 s) runs all three in order, pausing `RETENTION_BATCH_PAUSE_MS` between delete batches. The retention windows are unchanged | #385 |
+| Worker start-up when the database or Redis is down | The process exited, and the restart policy restarted it in a loop | Retries the failing step in-process, waiting 1 s at first and doubling up to 60 s, with no crash loop. A refusal (for example identity or posture) keeps the Worker up, idle and unhealthy, instead of exiting | #383 |
+
+Some timers keep running at idle. Each wakes the database at its own interval:
+
+| What | Setting | Default | Notes |
+| --- | --- | --- | --- |
+| Account-invite clean-up | `WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS` | 900 s | Bounds 60 to 3600. Not changed by these PRs |
+| Login-handoff clean-up | `LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES` (with `LOGIN_HANDOFF_CLEANUP_ENABLED`) | 15 min | Bounds 1 to 1440. Not changed by these PRs |
+| Payroll-period attention | `WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS` | 1800 s | Not changed |
+| Staff-document expiry | `WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS` | 3600 s | Not changed |
+| Storage clean-up | `WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS` | 86 400 s | Not changed |
+| Security-posture check | `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` | 30 min | Runs in the API **and** in the Worker. Accepts 1 to 60 and warns above 30. A value below 15 is honoured, but it keeps a scale-to-zero database awake |
+| Business-timer fallback | `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS` | 1800 s | All nine planned timers share this tick, aligned to the clock |
+| Outbox safety sweeps | `WORKER_*_DISPATCH_INTERVAL_SECONDS`, `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS`, `WORKER_REPORT_EXPORT_INTERVAL_SECONDS` | 300 s, backing off to 2400 s | The five sweeps share the same ticks. The push and realtime sweeps exist only when push or realtime is enabled |
+| Provisioning safety sweep | `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | 300 s, backing off to 1200 s | |
+| Scheduler reconcile | `WORKER_SCHEDULER_RECONCILE_SECONDS` | 60 s | Redis only. It sends no PostgreSQL query |
+
+Each scan also takes the scan lock, which costs about two statements on a held lock session (#388 lists this as the next idle-quiet opportunity). These timers are not all aligned. On a database that suspends after 5 idle minutes, every wake keeps the compute running for at least those 5 minutes. A job every 15 minutes therefore keeps the compute up about a third of the time, even with no users. To find which timer wakes your database, measure it ([below](#measure-idle-queries-yourself)) rather than guessing.
+
+<Note>
+  Raising an interval within its bounds is an operator setting, not a code change. Some of these timers carry a security or
+  payroll meaning: the posture check, payroll-period attention and the handoff and invite clean-ups. Changing their cadence in
+  production is an owner decision. The bounds are there so a typo cannot make a business-timing scan dangerously slow.
+</Note>
+
+## Settings that matter on a small database
+
+The full table, with old and new defaults and the compose values, is in
+[Environment configuration](/developers/environment-configuration#idle-quiet-settings-pending-prs-383-to-388). In short:
+
+- **`WORKSPACE_PROVISIONER_INTERVAL_SECONDS`.** `docker-compose.production.yml` pinned this to `5`, so the Worker ran a provisioning cycle 720 times an hour. With #388 it is the safety sweep: 5 to 3600, default 300, and the production, image (DigitalOcean), local-build and QA compose files set `300`. Only the system e2e stack keeps 5 s, because one of its resilience tests needs a cycle within 30 s.
+- **Outbox safety sweeps** (#387): `WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS`, `WORKER_PUSH_DISPATCH_INTERVAL_SECONDS`, `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS`, `WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS` and `WORKER_REPORT_EXPORT_INTERVAL_SECONDS`. Each defaults to 300 with bounds up to 3600, and production commits `300` for email, push and statements. Set each one to the same value on rab-api and rab-worker: the API registers the scheduler with its own value.
+- **Business timers** (#386): `WORKER_BUSINESS_SCAN_PLANNING` (`on` by default; `off` restores the old fixed ticks) and `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS` (900 to 3600, default 1800). Both must be the same on rab-api and rab-worker. Each `WORKER_<JOB>_INTERVAL_SECONDS` keeps its old meaning as the cadence while work is due.
+- **Posture check** (#384): `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, default 30. It accepts 1 to 60 and warns above 30. Leave it at 15 or more on a database that should sleep. This range changed during review of #384 and may change again.
+- **`/readyz` cache** (#384): `HEALTH_READYZ_CACHE_SECONDS`, 15 to 30, default 20.
+- **Retention** (#385): `WORKER_DAILY_RETENTION_INTERVAL_SECONDS` (3600 to 86 400, default 86 400) and `RETENTION_BATCH_PAUSE_MS` (default 200). `WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS`, `OUTBOX_RETENTION_INTERVAL_MINUTES` and `AI_RETENTION_INTERVAL_MINUTES` are no longer read. The Worker logs a warning if one is still set.
+- **Keep these modes at their defaults.**
+  - `WORKER_SCHEDULER=bullmq` is what production runs. In `interval` mode, the development default for `yarn start`, nothing consumes a wake. The outbox dispatchers then keep their old 2 / 2 / 2 / 5 / 15 s polls, and business planning is off.
+  - Keep `WORKER_SHIFT_SCAN_MODE=separate`: `combined` turns planning off.
+  - Keep `WORKER_DISPATCH_MODE=poll`: `event` holds a `LISTEN` session and runs a backstop claim every 10 to 120 s.
+- **Uptime monitors.** Point an external uptime monitor at `GET /healthz`, which never touches the database. A monitor on `GET /readyz` wakes the database once per cache window (20 s by default) for as long as it polls. If you rely on `/readyz` for the `upgradeFailed` alert from the runbook, poll it as rarely as you can accept.
+
+## What users and operators may notice
+
+Normal paths get faster or stay the same. The trade-off is in the **fallback paths**, which only matter when a wake is lost: a crash between commit and enqueue, a Redis outage, or a write that no wake covers.
+
+| Path | Normal case | Worst case on the fallback path |
+| --- | --- | --- |
+| Email, push, realtime, report export, pay statement (#387) | About 1 s after commit (before: up to 15 to 30 s) | Up to 5 minutes. After a long idle period, up to 40 minutes (was at most 30 s) |
+| Business timers (#386) | About 2 s after the due time | A write with no wake, or a lost wake, waits up to the fallback tick: 30 minutes. Before, the wait was at most the old interval (60 to 300 s). Replacement staff, cancellation follow-up and final timesheet are woken within one old interval of the write (≤ 122 s, ≤ 62 s, ≤ 302 s) |
+| Deferred or retried workspace build (#388) | About 10 s after commit (was 5 s or less). A build done inline in the request is unchanged | A lost wake is picked up by the sweep within 5 to 20 minutes |
+| Outbox and AI retention (#385) | Same windows, so the same rows are deleted | Rows can stay up to a day longer than before, when retention ran hourly |
+| Posture drift (#384) | Detected at boot as before | While running, detected within 30 minutes instead of 5. Once detected, `/readyz` and `/healthz` both return 503; `/healthz` reads the flag from memory, so it sends no query |
+| Worker start with the database down (#383) | Waits and retries in-process, with one log line per attempt | Never exits on a transient failure. A refused Worker stays up and unhealthy until someone fixes the cause and restarts it |
+| First request after the database scaled to zero | n/a | The provider's cold start. Neon says the compute "reactivates automatically within a few hundred milliseconds" ([Scale to zero](https://neon.com/docs/introduction/scale-to-zero)) |
+
+### How stale `/readyz` can be
+
+- **Database, fresh login and Redis:** up to `HEALTH_READYZ_CACHE_SECONDS` old (15 to 30 s, default 20), plus however often your monitor polls. Each API process caches its own result.
+- **Posture drift:** the flag is read from memory. It is set by the running posture check, so it can be up to `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` late (30 minutes by default).
+- **`upgradeFailed`:** the value from the last read. A request that finds that value more than 5 minutes old starts a background re-read but still returns the old value, so after an `upgrade` command run against a running API, the status can lag by more than 5 minutes if nothing asked in between. `upgradeFailed: true` stays informational: `/readyz` still returns 200. Whether it should be 503 is an open owner question on #384.
+- **During start-up:** `/readyz` returns 503 with `ready: starting` until the boot upgrade-status read has finished.
+
+## Do idle open connections stop scale-to-zero?
+
+**No, not by themselves.** At idle, the API and Worker pools and the Worker's scan-lock sessions hold about a dozen open sessions. Those sessions do not keep a Neon compute awake while they are idle. They do not sit in an open transaction and they send nothing. What keeps it awake is SQL activity, an idle-in-transaction session, and new connections.
+
+The sources:
+
+- Neon's compute lifecycle documentation says a compute is placed into an idle state "if there are no active queries for 5 minutes", and that "It treats an 'idle-in-transaction' connection as active". It also says connections are closed when the compute is suspended, and "anything that exists within a session context is forgotten" (temporary tables, prepared statements, advisory locks, `LISTEN`). See [Compute lifecycle](https://neon.com/docs/introduction/compute-lifecycle).
+- Neon's open-source compute monitor ([`compute_tools/src/monitor.rs`](https://github.com/neondatabase/neon/blob/main/compute_tools/src/monitor.rs)) checks `pg_stat_activity` every 500 ms. Any client backend whose state is not `idle` counts as activity now. For backends in the `idle` state, it only takes their last `state_change` time as the last activity, so a connection that sits idle stops counting from its last query on. Logical-replication walsenders, active subscriptions and running autovacuum also block suspension.
+- Neon's troubleshooting page lists frequent connection requests as a cause of a compute that never suspends: "Each connection resets the scale to zero timer." See [Compute is not suspending](https://neon.com/docs/manage/computes). A client library that pings idle connections has the same effect. Neon's [connection errors page](https://neon.com/docs/connect/connection-errors) tells Elixir users to raise Postgrex's `:idle_interval` so the compute can suspend.
+
+So for Crewflow, the number of idle sessions matters less than:
+
+1. **Queries on a timer**, which the idle-quiet PRs remove or stretch.
+2. **Never leaving a transaction open.** The server already ends a session that stays idle in a transaction for 60 s (`idle_in_transaction_session_timeout`).
+3. **Not reconnecting in a loop.** Every new connection counts as activity.
+
+TCP keepalives (the pool sets `keepAlive`) are not SQL and do not change a backend's state in `pg_stat_activity`. Going by the monitor logic above they should not count, but we have not verified that on Neon.
+
+### Pool idle-timeout settings that help
+
+When a Neon compute suspends, it closes every session the pools and the Worker's long-lived sessions still hold. The next query on a pooled connection that was already closed can fail with `terminating connection due to administrator command` ([connection errors](https://neon.com/docs/connect/connection-errors)). The goal is for the pool to close its own idle connections before the provider does.
+
+- **`PG_POOL_IDLE_TIMEOUT_MS`** (default 600 000 ms = 10 minutes, bounds 0 to 86 400 000) is pg-pool's `idleTimeoutMillis` for the API and Worker pools. The default is longer than Neon's 5-minute suspend window, so on Neon the provider usually closes these connections first. A value below the suspend window, for example `60000` to `240000`, lets the pool close them first. Closing a connection does not wake the compute or keep it awake. The cost is a fresh connection and TLS handshake on the first query after a quiet minute. Neon's own `pg` examples use much shorter idle timeouts: `idleTimeoutMillis: 10000` in [Connection latency](https://neon.com/docs/connect/connection-latency), and "5 to 10 seconds" for serverless functions in [serverless connection pooling](https://neon.com/docs/guides/serverless-connection-pooling). A long-running server does not need to go that low.
+- **`PG_POOL_ALLOW_EXIT_ON_IDLE`** is for scripts and serverless functions that should exit when the pool is empty. Leave it `false` for rab-api and rab-worker.
+- **The Worker's single long-lived sessions** (the scan lock, and in `event` mode the `LISTEN` session) are not pg-pool connections, so `PG_POOL_IDLE_TIMEOUT_MS` does not close them. They reconnect when they are next needed, after the provider closes them. After #388 the provisioning session is released after every cycle and is no longer one of them.
+
+<Note>
+  Use a direct (non-pooler) host for Crewflow, never a transaction pooler such as Neon's `-pooler` host. The owner-login
+  architecture needs session state; the deployment runbook (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`)
+  states the rule. Either way the answer above holds: an idle session is idle whether it comes from Crewflow or from a pooler.
+</Note>
+
+## Measure idle queries yourself
+
+Measure on a **local** stack you can throw away. Never measure against Neon, production or any shared database: enabling `pg_stat_statements` and resetting it are server-wide changes, and query text can contain values.
+
+The Docker development stack (`packages/rab-docker/docker-compose.yml`) runs the Worker with `WORKER_SCHEDULER=bullmq`, like production. Do not measure with `yarn start` in `interval` mode, which keeps the old short polls. The local compose does not set every production value (for example, `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` is left at the code default), so copy any production value you want to test into your untracked override.
+
+<Steps>
+  <Step title="Open psql as the local superuser">
+    The bundled `db` container already has its password in its own environment, so nothing goes on your command line:
+
+    ```bash
+    docker compose -f packages/rab-docker/docker-compose.yml exec db \
+      sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U postgres -d crewflow'
+    ```
+  </Step>
+  <Step title="Load pg_stat_statements (once per local volume)">
+    ```sql
+    ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements';
+    ALTER SYSTEM SET pg_stat_statements.track = 'top';
+    ```
+
+    Quit psql, restart the database with `docker compose -f packages/rab-docker/docker-compose.yml restart db`, wait for
+    rab-api and rab-worker to reconnect, then open psql again and run:
+
+    ```sql
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+    ```
+
+    `track = 'top'` counts the statements the application sends. Use `'all'` to also count statements run inside
+    SECURITY DEFINER functions.
+  </Step>
+  <Step title="Make the stack idle, then reset the counters">
+    Close every browser tab and the mobile app, and stop anything that calls `/readyz`. Wait until queued work has drained
+    (a few minutes after start-up). Then:
+
+    ```sql
+    SELECT pg_stat_statements_reset();
+    SELECT sessions FROM pg_stat_database WHERE datname = 'crewflow';  -- note this number
+    SELECT now();                                                      -- start of the window
+    ```
+
+    Quit psql, so your own session is not part of the window.
+  </Step>
+  <Step title="Wait, then read the window">
+    Wait at least 30 minutes, so the 1800 s business fallback and the outbox back-off fall inside the window. 60 minutes is
+    better. Then open psql again:
+
+    ```sql
+    -- Statements per role and query, busiest first (your own psql session runs as postgres and is excluded).
+    SELECT r.rolname,
+           s.calls,
+           pg_catalog.left(pg_catalog.regexp_replace(s.query, '\s+', ' ', 'g'), 120) AS query
+      FROM pg_stat_statements s
+      JOIN pg_roles r ON r.oid = s.userid
+     WHERE r.rolname <> 'postgres'
+     ORDER BY s.calls DESC
+     LIMIT 40;
+
+    -- Total statements in the window.
+    SELECT pg_catalog.sum(s.calls) AS statements
+      FROM pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+     WHERE r.rolname <> 'postgres';
+
+    -- New sessions since the reset (subtract the number you noted). Each one resets Neon's idle timer.
+    SELECT sessions FROM pg_stat_database WHERE datname = 'crewflow';
+
+    -- Sessions open right now, and their state. Idle is fine; "idle in transaction" is not.
+    SELECT usename, application_name, state, pg_catalog.count(*)
+      FROM pg_stat_activity
+     WHERE backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid()
+     GROUP BY 1, 2, 3
+     ORDER BY 4 DESC;
+    ```
+
+    Divide by the window length to get statements per hour. Every remaining query should match a timer in
+    [What stays quiet at idle](#what-stays-quiet-at-idle). Anything else is a regression worth reporting.
+  </Step>
+</Steps>
+
+For a repeatable before/after comparison of two commits, use the cost harness in `packages/rab-e2e-testing/cost` (see its `README.md`). It starts its own disposable PostgreSQL with `pg_stat_statements` loaded, runs production's scan settings, and reports idle statements per minute (`--idle-seconds`).
+
+`yarn db:size-report` (#385) is the read-only companion for storage: database size, largest tables and indexes, and dead tuples. It reads its URL only from `SIZE_REPORT_DATABASE_URL`, refuses a session that is not read-only, and never prints the URL. It has only been tested against local disposable databases.
