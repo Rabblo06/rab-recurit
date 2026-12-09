@@ -94,8 +94,10 @@ describe('scheduler plan (O3 C2: one schedule for the API registration and the W
     // A configured value below the old poll is kept in interval mode; a configured sweep is used as-is under bullmq.
     expect(buildSchedulerPlan(envOf({ WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '1' })).intervalOf(byJob('email-dispatch'))).toBe(1_000);
     expect(buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '900' })).intervalOf(byJob('email-dispatch'))).toBe(900_000);
-    // Other scans are untouched by the cap.
-    expect(interval.intervalOf(byJob('offer-expiry'))).toBe(bullmq.intervalOf(byJob('offer-expiry')));
+    // Other scans are untouched by the cap. (Idle-quiet B2 plans offer-expiry under bullmq by default, at its fallback
+    // tick; compared here with B2 planning off, so only the B1 cap is under test.)
+    const bullmqUnplanned = buildSchedulerPlan(envOf({ ...flags, WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }));
+    expect(interval.intervalOf(byJob('offer-expiry'))).toBe(bullmqUnplanned.intervalOf(byJob('offer-expiry')));
   });
 
   it('prefix: crewflow:<NODE_ENV>:bull unless BULLMQ_PREFIX', () => {
