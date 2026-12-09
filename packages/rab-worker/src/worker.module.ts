@@ -11,6 +11,7 @@ import { PlatformAdminModule } from '@rab/server/engine/core-modules/platform-ad
 import { PushModule } from '@rab/server/engine/core-modules/push/push.module';
 import { TimerTriggerModule } from '@rab/server/engine/core-modules/timer-trigger/timer-trigger.module';
 import { BusinessScanWakeModule } from '@rab/server/engine/worker-shared/business-scan-wake.module';
+import { OutboxDispatchWakeModule } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake.module';
 import { RealtimeEventModule } from '@rab/server/engine/core-modules/realtime/realtime-event.module';
 import { ResourceScopeModule } from '@rab/server/engine/core-modules/resource-scope/resource-scope.module';
 import { SecretEncryptionModule } from '@rab/server/engine/core-modules/secret-encryption/secret-encryption.module';
@@ -152,6 +153,7 @@ export const WORKER_PROCESSORS = [
     // Idle-quiet B2: plans each business scan's next run from its next due time, and wakes the scans the Worker's own
     // writes feed. Planning off (interval mode, combined shift scans, WORKER_BUSINESS_SCAN_PLANNING=off): no Redis connection.
     BusinessScanWakeModule,
+    OutboxDispatchWakeModule,
     // Waves 4+5 integration: the API's global MemberAccessModule provides FieldPolicyService, which AttendanceService,
     // ShiftReportService, PayrollService and PayrollRunService now inject (wave 5 DATA, "money follows payroll.view").
     // The worker loads those services through AttendanceModule -> PayrollModule, so it needs the same global provider,

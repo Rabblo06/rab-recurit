@@ -15,8 +15,17 @@
  * they are steps of the daily retention job — so OUTBOX_RETENTION_INTERVAL_MINUTES and AI_RETENTION_INTERVAL_MINUTES are
  * no longer read.)
  *
+ * Idle-quiet B1 EXCEPTION to "defaults are the old cadences": the five OUTBOX dispatchers (email, push, realtime, shift
+ * statement, report export) are woken by an enqueue after the producing transaction commits
+ * (engine/worker-shared/dispatch-wake), so their scheduler is only a long SAFETY SWEEP: default 300 s, bounds up to 3600 s,
+ * and the Worker doubles it (up to 8×) while consecutive sweeps find nothing (rab-worker core/scheduler/outbox-sweep.ts).
+ * In WORKER_SCHEDULER=interval (development / test only) nothing consumes a wake, so those five keep their old short poll
+ * (`OUTBOX_DISPATCH_INTERVAL_MODE_POLL_SECONDS`, engine/worker-shared/dispatch-wake/outbox-dispatch-wake.ts) whatever larger value is configured.
+ *
  * BOUNDS ARE OWNER ASSUMPTIONS (Phase A hand-back), chosen so a typo cannot make a business-timing scan dangerously slow:
- *  - 2 s dispatchers (email / push / realtime): 1–60 s. Slower only delays delivery; 1 s floor bounds DB polling load.
+ *  - outbox safety sweeps (email / push / realtime / shift statement / report export, idle-quiet B1): 300 s default,
+ *    up to 3600 s. Delivery latency is the wake's (about 1 s), not the sweep's; the sweep bounds only how long a row
+ *    whose wake was lost (a crash between commit and enqueue, Redis down) waits.
  *  - offer expiry, manager confirmation timeout, cancellation follow-up (60 s): 10–300 s — at most 5 min of lag past an
  *    offer's / confirmation's deadline.
  *  - late clock-in, replacement staff (120 s): 30–600 s — with LATE_CLOCK_IN_GRACE_MINUTES=10 a late flag still lands
@@ -25,7 +34,6 @@
  *    wide; a scan interval longer than that window could skip the reminder entirely.
  *  - attendance monitor (300 s): 30–900 s.
  *  - shift report scheduler, final timesheet (300 s): 60–900 s.
- *  - shift statement dispatch (5 s): 1–300 s.
  *  - payroll period attention (1800 s): 300–7200 s.
  *  - account-invite cleanup (900 s): 60–3600 s.
  *  - daily retention, storage cleanup (86 400 s): 3600–86 400 s — housekeeping that touches retention may be made more
@@ -45,8 +53,8 @@ const s = (jobName: string, defaultSeconds: number, minSeconds: number, maxSecon
 
 export const WORKER_SCAN_INTERVAL_SETTINGS = Object.freeze({
   WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS: s('account-invite-cleanup', 900, 60, 3_600),
-  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: s('email-dispatch', 2, 1, 60),
-  WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: s('push-dispatch', 2, 1, 60),
+  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: s('email-dispatch', 300, 1, 3_600),
+  WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: s('push-dispatch', 300, 1, 3_600),
   WORKER_SHIFT_MONITOR_INTERVAL_SECONDS: s('shift-monitor', 300, 30, 600),
   WORKER_ATTENDANCE_MONITOR_INTERVAL_SECONDS: s('attendance-monitor', 300, 30, 900),
   WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: s('late-clock-in', 120, 30, 600),
@@ -59,13 +67,13 @@ export const WORKER_SCAN_INTERVAL_SETTINGS = Object.freeze({
   WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS: s('storage-cleanup', 86_400, 3_600, 86_400),
   WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS: s('shift-report-scheduler', 300, 60, 900),
   WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS: s('final-timesheet', 300, 60, 900),
-  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: s('shift-statement-dispatch', 5, 1, 300),
+  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: s('shift-statement-dispatch', 300, 1, 3_600),
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: s('payroll-period-attention', 1_800, 300, 7_200),
   // Lane D: staff document expiry alerts (30 / 7 / 0 days; idempotent per document and threshold).
   WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: s('staff-document-expiry', 3_600, 300, 86_400),
   // Owner decision 29: background report exports (build pending ones, delete files 24 h after they were ready).
-  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: s('report-export', 15, 5, 300),
-  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: s('realtime-outbox-publish', 2, 1, 60),
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: s('report-export', 300, 5, 3_600),
+  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: s('realtime-outbox-publish', 300, 1, 3_600),
 } as const satisfies Record<string, WorkerScanIntervalSetting>);
 
 export type WorkerScanIntervalKey = keyof typeof WORKER_SCAN_INTERVAL_SETTINGS;

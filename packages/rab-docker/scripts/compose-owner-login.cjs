@@ -67,16 +67,16 @@
  *     value it renders "false" on both; the operator turns it on with AI_ENABLED=true in compose.env only (exactly true or
  *     false), never in database.env / runtime.env (the committed line would override it), and never as a committed literal;
  *   - notification delivery (owner decision 2026-11-06): WORKER_FAST_PUBLISH_NOTIFY=true and
- *     WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS=30 committed, byte-identical, on rab-api AND rab-worker (the API registers the
+ *     WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS=300 (the idle-quiet B1 safety sweep) committed, byte-identical, on rab-api AND rab-worker (the API registers the
  *     email scheduler with its own value; notify() runs in both processes), and never re-entered in an env file;
  *   - the Phase D switches (owner decision 2026-11-06): timer triggers on for all four kinds and the safety-sweep
  *     intervals (offer expiry 300 s, manager confirmation 120 s, late clock-in 300 s), committed, byte-identical, on rab-api
  *     AND rab-worker, never re-entered in an env file; the shift monitor keeps its 300 s and the combined shift scan stays
  *     off (neither may be changed by an env file);
  *   - the pay-statement dispatch sweep (owner decision 2026-11-11, Phase X J1a): WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS
- *     =30 committed, byte-identical, on rab-api AND rab-worker, never re-entered in an env file;
+ *     =300 (idle-quiet B1 safety sweep) committed, byte-identical, on rab-api AND rab-worker, never re-entered in an env file;
  *   - the push and realtime sweeps once those features are ON (Phase X J2, SJ-03): PUSH_ENABLED / REALTIME_ENABLED must be
- *     the same on rab-api and rab-worker; with PUSH_ENABLED=true, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS=30 must be committed
+ *     the same on rab-api and rab-worker; with PUSH_ENABLED=true, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS=300 must be committed
  *     on both (owner rule 2026-11-06); with REALTIME_ENABLED=true, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS must be
  *     identical on both (its value is an owner decision not yet taken); neither interval may be set in an env file.
  *     `--lint-env-file runtime` renders the committed compose with the file's switches to apply the same rule;
@@ -335,13 +335,15 @@ const COMMITTED_KEYS = Object.freeze([
  *  - WORKER_FAST_PUBLISH_NOTIFY=true: notify()'s email (and, once PUSH_ENABLED=true, push) rows are published right after
  *    the transaction commits (NotifyFastPublishService); the dispatcher stays the safety net. Read wherever notify() runs,
  *    so both processes.
- *  - WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS=30 (code default 2, bounds 1-60): the API's register-schedulers step sets the
+ *  - WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS=300 (code default 300, bounds 1-3600; idle-quiet B1: every email row wakes the
+ *    dispatcher after its commit, so this is only the safety sweep for a lost wake): the API's register-schedulers step sets the
  *    BullMQ scheduler's `every` from ITS value; the consume-only Worker's read-only verify checks only that the scheduler
  *    exists, never its interval, so a different Worker value would go unnoticed. Hence one value, identical on both.
- * The code defaults (false / 2 s) stay for development and tests. Push and realtime sweeps are not committed (2 s default).
- * compose-owner-login.test.cjs re-reads the TypeScript source and fails when 30 leaves the code's bounds.
+ * The fast-publish default (false) stays for development and tests (interval mode keeps the old 2 s poll there). Push and
+ * realtime sweeps are not committed (300 s default).
+ * compose-owner-login.test.cjs re-reads the TypeScript source and fails when 300 leaves the code's bounds.
  */
-const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30' });
+const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
  * Phase D switches (owner decision 2026-11-06), committed on rab-api AND rab-worker with exactly these rendered values:
  *  - WORKER_TIMER_TRIGGERS=on with all four kinds LISTED (offer-expiry, manager-confirmation, no-show, late-clock-in), so a
@@ -368,21 +370,21 @@ const PHASE_D_SWITCHES = Object.freeze({
 const PHASE_D_UNCHANGED = Object.freeze({ WORKER_SHIFT_MONITOR_INTERVAL_SECONDS: '300', WORKER_SHIFT_SCAN_MODE: 'separate' });
 /**
  * Pay-statement dispatch (owner decision 2026-11-11, Phase X J1a), committed on rab-api AND rab-worker with exactly this
- * rendered value: the sweep that discovers approved pay records whose statement is pending runs every 30 s (code default
- * 5 s, bounds 1-300) instead of every 5 s per workspace. A statement is then generated 0-30 s after approval; the 10-minute
- * lease recovery and the failed-retry backoff each gain at most 25 s. Payroll rules, core.payroll_record_guard, the
+ * rendered value. Idle-quiet B1: the approval wakes the dispatcher after its commit (about 1 s) and a failed attempt or a
+ * lease wakes it again when due, so the sweep that discovers approved pay records whose statement is pending is only the
+ * safety sweep for a lost wake: 300 s (code default 300 s, bounds 1-3600). Payroll rules, core.payroll_record_guard, the
  * generation fence and the consumer are untouched. As for the email sweep, the API registers the BullMQ scheduler with ITS
- * value and the consume-only Worker never compares intervals, hence one value, identical on both. The code default stays
- * for development and tests. compose-owner-login.test.cjs re-reads the TypeScript source and fails when 30 leaves the
- * code's bounds.
+ * value and the consume-only Worker never compares intervals, hence one value, identical on both. Interval mode keeps the
+ * old 5 s poll for development and tests. compose-owner-login.test.cjs re-reads the TypeScript source and fails when 300
+ * leaves the code's bounds.
  */
-const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '30' });
+const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
  * Phase X J2 (S0-J SJ-03): the push and realtime sweep rule, enforced the moment the feature is switched on. Both switches
  * are off in production and live in runtime.env (both services read it). Before J2 the rule was a compose comment only, so
  * turning push on through runtime.env silently gave a 2 s push sweep (the code default).
  *  - PUSH_ENABLED=true: the owner rule (2026-11-06) - push's immediate send is WORKER_FAST_PUBLISH_NOTIFY (already true)
- *    and its sweep goes to 30 s, COMMITTED on rab-api AND rab-worker (the API registers the scheduler with ITS value; the
+ *    and its safety sweep is 300 s (idle-quiet B1: every push row wakes the dispatcher after its commit), COMMITTED on rab-api AND rab-worker (the API registers the scheduler with ITS value; the
  *    consume-only Worker never compares intervals).
  *  - REALTIME_ENABLED=true: no owner value exists yet (realtime has no immediate path, so its sweep interval IS the live
  *    latency; choosing it is a separate owner decision). The gate requires only what correctness needs: the same value on
@@ -390,7 +392,7 @@ const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTER
  * Either switch must be identical on both services, and neither interval may be set in an env file (commit it).
  */
 const FEATURE_SWEEPS = Object.freeze({
-  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '30', decision: 'owner rule 2026-11-06' }),
+  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '300', decision: 'owner rule 2026-11-06, idle-quiet B1' }),
   REALTIME_ENABLED: Object.freeze({ key: 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS', value: null, decision: 'value not yet decided by the owner' }),
 });
 /** The environment's own parse (strictBoolean since X3.1): only the exact string true switches it on. */

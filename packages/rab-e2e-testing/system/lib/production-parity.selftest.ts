@@ -148,8 +148,8 @@ test("the API health-check interval is production's (the health ping is part of 
 
 test('the guard itself fails on a drifted value, a worker-only setting and an unknown extra key', () => {
   const cost = read('packages/rab-e2e-testing/cost/docker-compose.cost.yml');
-  const drifted = [YAML.parse(cost.replace("WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30'", "WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '2'"), { merge: true })];
-  expect(driftOf('cost', drifted, 'api', 'rab-api')).toEqual(['WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: production 30 / harness 2']);
+  const drifted = [YAML.parse(cost.replace("WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300'", "WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '2'"), { merge: true })];
+  expect(driftOf('cost', drifted, 'api', 'rab-api')).toEqual(['WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: production 300 / harness 2']);
   // A setting only the worker has (the api would register another schedule) is a difference on the api.
   const workerOnly = [YAML.parse(cost.replace("<<: [*app-env, *scan-env]\n      PORT: '3000'", "<<: *app-env\n      PORT: '3000'"), { merge: true })];
   expect(driftOf('cost', workerOnly, 'api', 'rab-api').join(' ')).toContain('WORKER_TIMER_TRIGGERS: production on / harness off');

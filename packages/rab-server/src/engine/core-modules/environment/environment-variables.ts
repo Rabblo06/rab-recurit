@@ -874,7 +874,9 @@ export class EnvironmentVariables {
   // ───────────────────────── Phase A pa-intervals — worker scan intervals (seconds) ─────────────────────────
   // One key per periodic Worker scan. Defaults = the pre-existing hard-coded cadences (unset ⇒ no behaviour change);
   // bounds and their rationale live in worker-scan-intervals.ts (the single table the Worker also reads). Out of bounds,
-  // non-integer or non-numeric refuses to boot. Read by rab-worker only.
+  // non-integer or non-numeric refuses to boot. Read by rab-worker only. Idle-quiet B1: the five outbox dispatchers (email,
+  // push, realtime, shift statement, report export) are woken by an enqueue after commit; their key is the long safety
+  // sweep (default 300 s, up to 3600 s), and interval mode keeps their old short poll (worker-scan-intervals.ts).
 
   @IsOptional()
   @Type(() => Number)
