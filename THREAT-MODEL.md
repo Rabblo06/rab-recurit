@@ -13082,7 +13082,8 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `pg-config.spec.ts`, `core-datasource-connection.spec.ts`, `account-invite-cleanup.job.spec.ts`; real PostgreSQL:
   `tenant-context-framing.integration.spec.ts` (session explicitly ON: off inside both binders, read-only, core-identity;
   back ON after COMMIT and ROLLBACK on the same backend) and `workspace-execution-context.integration.spec.ts` (same).
-- **Residual:** an autocommit statement sent through a transaction pooler that drops startup options keeps JIT; those are
-  single-row pre-auth SECURITY DEFINER lookups, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
+- **Residual:** an autocommit statement, or a transaction with no binding statement (the Worker's workspace-discovery pages,
+  `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
+  startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
   on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
   touches attendance code).

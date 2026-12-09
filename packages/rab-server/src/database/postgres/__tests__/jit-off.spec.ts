@@ -15,12 +15,14 @@ import { pgStartupOptions } from '../create-pg-pool';
 const SERVER_SRC = path.resolve(__dirname, '../../..');
 const WORKER_SRC = path.resolve(__dirname, '../../../../../rab-worker/src');
 
-/** Runtime transactions that open with their OWN binding statement (not bindGucsSql), each with the statement it folds into. */
-const OWN_BINDERS: Record<string, string> = {
-  [path.join(SERVER_SRC, 'engine/core-modules/tenant/workspace-execution-context.ts')]: 'WorkspaceExecutionContext.run: its four identity GUCs',
-  [path.join(SERVER_SRC, 'modules/manager/services/organisation-onboarding.service.ts')]:
+/** Runtime transactions that open with their OWN binding statement (not bindGucsSql): file -> [binding sites, what they are]. */
+const OWN_BINDERS: Record<string, [number, string]> = {
+  [path.join(SERVER_SRC, 'engine/core-modules/tenant/workspace-execution-context.ts')]: [1, 'WorkspaceExecutionContext.run: its four identity GUCs'],
+  [path.join(SERVER_SRC, 'modules/manager/services/organisation-onboarding.service.ts')]: [
+    2,
     'CEO invitation acceptance (pre-auth) and the platform-admin organisation list: rab.user_id',
-  [path.join(WORKER_SRC, 'queues/rab-maintenance/account-invite-cleanup.job.ts')]: "the cleanup transaction's advisory lock statement",
+  ],
+  [path.join(WORKER_SRC, 'queues/rab-maintenance/account-invite-cleanup.job.ts')]: [1, "the cleanup transaction's advisory lock statement"],
 };
 
 describe('JIT off (jit-off.ts)', () => {
@@ -36,10 +38,13 @@ describe('JIT off (jit-off.ts)', () => {
     }
   });
 
-  it.each(Object.entries(OWN_BINDERS))('layer 1: %s binds it in code (%s)', (file) => {
-    const code = stripComments(fs.readFileSync(file, 'utf8'));
-    expect(code).toMatch(/\$\{JIT_OFF_SET_CONFIG\}/);
-  });
+  it.each(Object.entries(OWN_BINDERS).map(([file, [sites, what]]) => [file, sites, what] as const))(
+    'layer 1: %s binds it in code at exactly %i site(s) (%s)',
+    (file, sites) => {
+      const code = stripComments(fs.readFileSync(file, 'utf8'));
+      expect(code.match(/\$\{JIT_OFF_SET_CONFIG\}/g) ?? []).toHaveLength(sites);
+    },
+  );
 
   it('layer 2: every connection the factory builds starts with jit=off (primary, replica, read-only, lock, pinned)', () => {
     const endpoint = { target: {} } as never;
