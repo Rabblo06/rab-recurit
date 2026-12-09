@@ -13097,4 +13097,7 @@ Regression:   auth.service.single-connection.spec.ts and
 ```
 
 - **Residual:** the rule "a method handed a `manager` never opens its own transaction" is enforced by these tests for
-  the three paths, not by a lint. A heuristic scan of rab-server and rab-worker for the pattern found no other site.
+  the three paths, not by a lint. A heuristic scan of rab-server and rab-worker for the pattern found no other site. Re-run on 2026-12-09 against current main (security review): still no other site.
+  The scan is textual: a helper reached through an alias or a named callback would not be seen, and no lint enforces the
+  rule beyond these three paths. resetPassword and the report-PDF download are proven by the one-connection unit specs,
+  not by a real small-pool test (only refresh has one).
