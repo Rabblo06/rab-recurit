@@ -29,16 +29,23 @@
  * functions and operators the definers call.
  */
 
-/** R4 — frozen 2026-10-28 (Phase 0b). Any difference, addition or removal, fails until reviewed. */
+/**
+ * R4 — frozen 2026-10-28 (Phase 0b). Any difference, addition or removal, fails until reviewed.
+ * Owner decision 103 (2026-12-09, §62): + permission, role_permission, user_permission_override, read by the role.view check in
+ * core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786723700000).
+ */
 export const R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS: readonly string[] = [
   'ai_usage_daily',
   'audit_log',
   'host_label_claim',
   'manager_profile',
   'organisation_ai_setting',
+  'permission',
   'platform_config',
   'reserved_host_label',
   'role',
+  'role_permission',
+  'user_permission_override',
   'user_role',
   'workspace_membership',
   'workspace_schema_registry',
