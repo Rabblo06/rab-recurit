@@ -1,6 +1,6 @@
 import type { Client } from 'pg';
 
-import { checkSchemaCompatibility } from '@rab/server/database/boot-checks/database-boot-gates';
+import { checkSchemaCompatibility, readSchemaCompatibilityFingerprint } from '@rab/server/database/boot-checks/database-boot-gates';
 import { createPgClient, pgClientConfig, probePgSessionAffinity, ResolvedPgEnvironment } from '@rab/server/database/postgres/index';
 
 import { ReconnectingPgClient } from '../../core/database/reconnecting-pg-client';
@@ -203,6 +203,7 @@ export async function startWorkspaceProvisioningLoops(options: ProvisioningLoops
   // Idle-quiet G: the FULL check (unchanged) runs at boot and whenever the server-side fingerprint of those two facts
   // changes; otherwise its cached verdict, pass or refusal, is reused (provisioning-compatibility-cache.ts).
   const compatibility = new ProvisioningCompatibilityCache({
+    fingerprint: readSchemaCompatibilityFingerprint,
     fullCheck: async (query) => {
       await checkSchemaCompatibility(query, {
         process: 'provisioner',

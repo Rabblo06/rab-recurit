@@ -1,4 +1,5 @@
-import { CompatibilityQuery, readSchemaCompatibilityFingerprint } from '@rab/server/database/boot-checks/database-boot-gates';
+/** The query shape of `@rab/server`'s CompatibilityQuery (no deep import here: the reads are injected by the loops). */
+export type CompatibilityQuery = (sql: string, params?: unknown[]) => Promise<unknown[]>;
 
 /**
  * Idle-quiet G: the in-process provisioner's schema-compatibility check, made cheap WITHOUT changing what it protects.
@@ -25,8 +26,8 @@ export type CompatibilityVerdict = { compatible: true; full: boolean } | { compa
 export interface ProvisioningCompatibilityCacheOptions {
   /** The full, unchanged check. Throws SchemaCompatibilityError (matched by name) to refuse; any other error propagates. */
   fullCheck: (query: CompatibilityQuery) => Promise<void>;
-  /** Test seam (defaults to the server-side fingerprint read). */
-  fingerprint?: (query: CompatibilityQuery) => Promise<string>;
+  /** The server-side fingerprint read (`readSchemaCompatibilityFingerprint`, injected by the loops). */
+  fingerprint: (query: CompatibilityQuery) => Promise<string>;
 }
 
 export class ProvisioningCompatibilityCache {
@@ -34,7 +35,7 @@ export class ProvisioningCompatibilityCache {
   private readonly fingerprint: (query: CompatibilityQuery) => Promise<string>;
 
   constructor(private readonly options: ProvisioningCompatibilityCacheOptions) {
-    this.fingerprint = options.fingerprint ?? readSchemaCompatibilityFingerprint;
+    this.fingerprint = options.fingerprint;
   }
 
   /** Whether a verdict is cached (tests / diagnostics). */

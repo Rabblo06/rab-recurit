@@ -351,10 +351,13 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
   async function loopsWith(isShuttingDown: () => boolean, extra: { production?: boolean } = {}) {
     const applied = (await admin.query<Array<{ name: string }>>(`SELECT name FROM core.migrations ORDER BY timestamp, id`)).map((r) => r.name);
     const runs: Array<{ name: string; run: () => Promise<unknown> }> = [];
+    // Idle-quiet G: the loops hand their provisioning cycle to runtime.runOnce at start (captured here); a runtime already
+    // shutting down at start runs no cycle at all, so the shutdown signal applies only once the loops have started.
+    let started = false;
     const runtime = {
       every: (def: { name: string; run: () => Promise<unknown> }) => runs.push(def), runOnce: (def: { name: string; run: () => Promise<unknown> }) => (runs.push(def), Promise.resolve('idle')),
       get isShuttingDown() {
-        return isShuttingDown();
+        return started && isShuttingDown();
       },
     };
     const pg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: ownerUrl, HWS_RUNTIME_ENABLED: 'false' }, { processRole: 'worker' });
@@ -368,6 +371,7 @@ describeIfDb('T4: in-process workspace provisioning on the owner login (integrat
       production: extra.production ?? false,
       actAsCrewflow: true,
     });
+    started = true;
     opened.push(loops);
     return runs.find((r) => r.name === 'workspace provisioning')!.run;
   }
