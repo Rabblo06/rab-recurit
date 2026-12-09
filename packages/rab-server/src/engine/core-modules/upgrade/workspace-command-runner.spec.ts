@@ -456,7 +456,8 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     expect(client.query).not.toHaveBeenCalled();
   });
 
-  it('no environment / configuration path reaches either hook: only specs pass them', () => {
+  it('no environment / configuration path reaches either hook: only specs (and the allow-listed CI harness) pass them', () => {
+    const SEAM_FILES = ['migrate/owner-login/migrate-on-start.ts', 'migrate/owner-login/owner-login-lifecycle-check.ts'];
     const SRC = join(__dirname, '..', '..', '..');
     const all = (dir: string): string[] =>
       readdirSync(dir).flatMap((n) => {
@@ -468,10 +469,19 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     for (const f of all(SRC)) {
       const src = readFileSync(f, 'utf8');
       const rel = f.split(String.fromCharCode(92)).join('/');
-      if (/testWorkspace/.test(src) && !rel.endsWith('migrate/owner-login/migrate-on-start.ts')) offenders.push(`${rel}: testWorkspace`);
+      // Decision 108 (owner, 2026-12-09): exactly ONE non-spec file besides migrate-on-start.ts (which declares and gates the
+      // seams) may pass them: the CI-only owner-login lifecycle harness. Its use stays gated at runtime (testWorkspace:
+      // NODE_ENV=test; testUpgrade: NODE_ENV=test on a disposable, non-production database), and it never ships in the
+      // production image (packages/rab-docker/rab/Dockerfile deletes it; test_image_gate.py LifecycleHarnessNotShipped).
+      const seamAllowed = SEAM_FILES.some((allowed) => rel.endsWith(allowed));
+      if (/testWorkspace/.test(src) && !seamAllowed) offenders.push(`${rel}: testWorkspace`);
+      if (/testUpgrade/.test(src) && !seamAllowed) offenders.push(`${rel}: testUpgrade`);
       if (/workspaceRegistry\s*:/.test(src) && /provisionWorkspaceSchema\(/.test(src) && !rel.endsWith('workspace-schema/provision-workspace-schema.ts')) offenders.push(`${rel}: workspaceRegistry`);
       if (/process\.env\.[A-Z_]*(TEST_WORKSPACE|WORKSPACE_REGISTRY)/.test(src)) offenders.push(`${rel}: env`);
     }
     expect(offenders).toEqual([]);
+    // The allow-list names real files (a rename must not leave a dangling entry a new file could later match).
+    const rels = all(SRC).map((f) => f.split(String.fromCharCode(92)).join('/'));
+    for (const allowed of SEAM_FILES) expect(rels.filter((r) => r.endsWith(allowed))).toHaveLength(1);
   });
 });

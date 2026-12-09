@@ -13056,3 +13056,33 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## 2026-12-09 — Decision 108: the owner-login lifecycle harness may pass the migrate-on-start test seams, and never ships in the image (branch agent4/harness-allowlist; no SQL)
+
+- **Asset:** the migrate-on-start `testUpgrade` / `testWorkspace` seams. They pin the code version, the published and
+  upgrade-from lists and the workspace registry. In a production start, a seam would let a caller choose which release the
+  runner believes it is.
+- **Change:** the owner allowed exactly ONE non-spec file besides migrate-on-start.ts (which declares and gates the seams)
+  to pass them: `scripts/migrate/owner-login/owner-login-lifecycle-check.ts`, the CI-only harness run by
+  ci-migration-security. The guard spec in `workspace-command-runner.spec.ts` now names both files and checks
+  `testUpgrade` too (before, it checked only `testWorkspace`). Both allow-list entries must name a real file, so a
+  renamed file leaves no dangling entry that a new file could later match.
+- **Control (runtime, unchanged):** `testWorkspace` is refused unless NODE_ENV=test. `testUpgrade` is refused unless
+  NODE_ENV=test on a disposable test database (`crewflow.disposable_test_database`) that is not production
+  (TestSeamRefusal, exit 64). No environment variable maps to either seam.
+- **Control (image, new):** tsc compiles the harness into dist, because it is not a `*.spec.ts`. Three layers keep it out
+  of the runtime image:
+  - the Dockerfile build stage deletes `owner-login-lifecycle-check.*` from the dist folders, proves none is left, and
+    refuses any runtime import of it;
+  - the final stage asserts the compiled file is absent and adds the name to its compiled-tests scan;
+  - the built-image filesystem audit (`image_gate.py`, policy.json `filesystem.test_file_pattern`) reports it as a test
+    file.
+- **Threat considered:** the harness reaching production and being run there with a seam. It is absent from the image. If
+  it were present, the runtime gate would still refuse a seam under NODE_ENV=production or on a non-disposable database.
+- **Tests:**
+  - `workspace-command-runner.spec.ts`: no other non-spec file mentions either seam, and the allow-list entries exist.
+  - `test_image_gate.py` `LifecycleHarnessNotShipped`, run by the image-security-gate static job: the source still lives
+    where the checks look; the policy pattern matches the compiled harness but not migrate-on-start.js, the bootstrap or
+    main.js; the Dockerfile deletes it, re-checks it, and asserts it absent in the final stage.
+- **Residual:** the 0.6 → 0.7.0 → 0.8.0 two-hop restatement of the harness's "transition" and B3 scenarios (which needs
+  these seams) is not in this change. Both scenarios still assert the single-hop 0.8.0 refusal (65).

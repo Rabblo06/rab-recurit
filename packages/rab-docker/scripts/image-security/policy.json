@@ -53,7 +53,7 @@
     "sticky_world_writable_dirs": ["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/lock"],
     "ignore_prefixes": ["/proc/", "/sys/", "/dev/"],
     "test_dir_names": ["__tests__", "__mocks__", "__fixtures__"],
-    "test_file_pattern": "\\.(spec|test)\\.(c|m)?(js|ts)$|(^|/)test-helpers\\.(c|m)?js$|(^|/)jest-[^/]*\\.(c|m)?js$",
+    "test_file_pattern": "\\.(spec|test)\\.(c|m)?(js|ts)$|(^|/)test-helpers\\.(c|m)?js$|(^|/)jest-[^/]*\\.(c|m)?js$|(^|/)owner-login-lifecycle-check\\.(c|m)?(js|ts)$",
     "test_scan_roots": ["/app/packages", "/opt/crewflow-bundle"]
   },
   "packages": {
