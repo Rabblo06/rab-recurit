@@ -78,6 +78,10 @@ Boot fails if every provider is disabled, or if enabling a provider leaves its c
 
 `REALTIME_HEARTBEAT_INTERVAL_MS`, `REALTIME_MAX_CONNECTIONS_PER_USER`, `PUSH_PROVIDER`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `APNS_AUTH_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_ENVIRONMENT`, `PUSH_DELIVERY_MAX_ATTEMPTS`.
 
+## Health and posture checks
+
+`HEALTH_READYZ_CACHE_SECONDS` (15-30, default 20: how long one `/readyz` probe of the database, a fresh login and Redis is reused per API process), `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (whole minutes 1-60, default 30; above 30 is warned about at start, anything else refuses to start; below 15 keeps a scale-to-zero database awake: the running semantic posture check in the API and the Worker; the boot check is separate and unchanged). `/healthz` has no setting: it never touches the database or Redis, and turns 503 only on shutdown or posture drift (read from memory).
+
 ## AI
 
 | Variable | Default | Notes |

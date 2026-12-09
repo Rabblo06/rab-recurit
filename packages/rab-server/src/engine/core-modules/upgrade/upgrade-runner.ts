@@ -38,7 +38,7 @@
  * either, but it is no failure: with migrations pending an unforced start is refused the same way (66; the error carries
  * `deferred: true`; nothing applied, nothing recorded); a --force start records ONE forced marker for the step (a 'failed'
  * attempt, error `DeferredUnderForce: ...`; it keeps #240's forced trace, so the later retry on the schema this start moves
- * past the .0 is recorded forced too, and /healthz reads 'failed' meanwhile), applies the migrations and ends there: no patch
+ * past the .0 is recorded forced too, and /readyz reads 'failed' meanwhile), applies the migrations and ends there: no patch
  * migrations step, no workspace pass, outcome ok (exit 0, "schema current"; no command FAILED). With nothing pending a
  * deferral records nothing and stops the start the same way (exit 0). A .0 command left with its
  * migrations step incomplete refuses 65 ("Nothing was applied") unless --force: the hotfix case (a .0 migration failed and

@@ -12,7 +12,7 @@
  * Access (Crewflow addition, OWNER-DB-ULTIMATE §0.2: FORCE RLS stays): the table's policies admit a transaction only when it
  * set the transaction-local `rab.upgrade_scope` (UpgradeMigration1786721470000):
  *   - 'upgrade'         read + insert, no tenant bound, insert only while THIS session holds the migration advisory lock;
- *   - 'status'          read, no tenant bound (/healthz, the admin banner, `upgrade` command output);
+ *   - 'status'          read, no tenant bound (/readyz, the admin banner, `upgrade` command output);
  *   - 'workspace_init'  read + insert the bound organisation's workspace rows (workspace creation).
  * Ordinary request handlers never set it and see nothing. This is a code-path convention enforced by the database, NOT a
  * boundary against code that runs as the same login and sets the scope itself (see the SECURITY TRADE-OFF in

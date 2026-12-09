@@ -39,10 +39,10 @@ import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hid
  *   2. 0.7.0 (from 0.6.0, on its list): the cutover fails (attempt 1) → the workspace is BLOCKED (resolver 'upgrading');
  *   3. abuse: a READY workspace with no logbook row (a patch never adopts) → 0.7.1 still refuses 65, nothing written;
  *   4. 0.7.1, still no backup: resumes 0.7.0 (decision continue from 0.7.0), the cutover fails again under its 0.7.0 name
- *      (attempt 2, executed_by 0.7.1), 0.7.1_TypeOrmMigrations not recorded, the workspace stays BLOCKED; /healthz 'failed'
+ *      (attempt 2, executed_by 0.7.1), 0.7.1_TypeOrmMigrations not recorded, the workspace stays BLOCKED; /readyz 'failed'
  *      (and 'failed' too when the patch's own last step is completed but the .0 step's latest attempt failed);
  *   5. 0.7.1 again, backup present: the cutover completes (attempt 3, executed_by 0.7.1), then 0.7.1_TypeOrmMigrations; the
- *      workspace is UNBLOCKED (resolver → its schema); /healthz ok; a further start records nothing;
+ *      workspace is UNBLOCKED (resolver → its schema); /readyz ok; a further start records nothing;
  *   6. a failed 0.7.0 WORKSPACE step is retried by 0.7.1 under its 0.7.0 name too (the workspace pass walks from the cursor);
  *   7. ORDER (review R1 of #240), through the REAL locked start (runMigrateOnStart → runLockedMigrations) with a REAL
  *      patch-only migration (a test migration class added to this code's chain): the 0.7.0 cutover is retried BEFORE the
@@ -196,7 +196,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       await c.end();
     }
   };
-  /** The /healthz state for this file's state: another spec file's workspace issue turns ok / behind into failed (ignored here). */
+  /** The /readyz state for this file's state: another spec file's workspace issue turns ok / behind into failed (ignored here). */
   const ownState = async (version: string) => {
     const s = await statusOf(version);
     expect((s.workspaces ?? []).filter((x) => created.some((c) => c.id === x.workspaceId))).toEqual([]);
@@ -345,7 +345,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     expect(await ownState('0.7.1')).toBe('failed');
   });
 
-  it("4b. /healthz: the patch's own last step completed but a .0 step's latest attempt failed → 'failed' (not 'ok')", async () => {
+  it("4b. /readyz: the patch's own last step completed but a .0 step's latest attempt failed → 'failed' (not 'ok')", async () => {
     const seededRow = await admin.query(
       `INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial) VALUES ('0.7.1_TypeOrmMigrations', 'completed', 1, '0.7.1', false) RETURNING id`,
     );
@@ -357,7 +357,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
     }
   });
 
-  it('5. 0.7.1 with the backup: the cutover completes (attempt 3, by 0.7.1), then 0.7.1_TypeOrmMigrations; UNBLOCKED; /healthz ok', async () => {
+  it('5. 0.7.1 with the backup: the cutover completes (attempt 3, by 0.7.1), then 0.7.1_TypeOrmMigrations; UNBLOCKED; /readyz ok', async () => {
     backup = true;
     const r = run('0.7.1', [w.id]);
     // 0.7.1 was started (its failed retry row is executed_by 0.7.1): the repeated start continues as a retry of 0.7.1.
@@ -689,7 +689,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
       const [marker] = (await admin.query(`SELECT error_message FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [DEFER_STEP])).rows as Array<{ error_message: string }>;
       expect(marker?.error_message).toMatch(/^DeferredUnderForce: deferred under --force: probe: HWS runtime routing is OFF/);
       expect(await instanceRows('0.7.1_TypeOrmMigrations')).toEqual([]);
-      // /healthz: the .0 step's latest attempt is the forced marker, so 'failed' until a start completes it.
+      // /readyz: the .0 step's latest attempt is the forced marker, so 'failed' until a start completes it.
       expect((await status9()).state).toBe('failed');
     });
 
@@ -711,7 +711,7 @@ describeIfDb('cross-upgrade lists and patch resume of a failed .0 step (integrat
         { status: 'completed', attempt: 2, v: '0.7.1', forced: true },
       ]);
       expect(await instanceRows('0.7.1_TypeOrmMigrations')).toEqual([{ status: 'completed', attempt: 1, v: '0.7.1', forced: false }]);
-      // /healthz ok again (another spec file's workspace issue on the shared database would read 'failed'; ignored here, as in 5).
+      // /readyz ok again (another spec file's workspace issue on the shared database would read 'failed'; ignored here, as in 5).
       const s9 = await status9();
       const foreign = (s9.workspaces ?? []).filter((x) => !created.some((c) => c.id === x.workspaceId));
       expect((s9.workspaces ?? []).filter((x) => x.workspaceId === w.id)).toEqual([]);

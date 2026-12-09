@@ -1998,6 +1998,29 @@ export class EnvironmentVariables {
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   REALTIME_ENABLED: boolean = false;
 
+  /**
+   * Idle-quiet (perf/idle-health-readyz): how long one /readyz dependency probe (pooled `SELECT 1`, a fresh database login,
+   * a Redis PING) is reused by this process, in whole seconds, 15-30 (default 20). /healthz never probes anything.
+   * Read by health/readiness.service.ts (readyzCacheMsFromEnv), which refuses the same out-of-range values.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(15)
+  @Max(30)
+  HEALTH_READYZ_CACHE_SECONDS?: number;
+
+  /**
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
+
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */
   @IsOptional()
   @Type(() => Number)
