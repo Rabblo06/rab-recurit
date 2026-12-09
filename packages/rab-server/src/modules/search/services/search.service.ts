@@ -27,7 +27,8 @@ const MAX_LIMIT_PER_TYPE = 20;
  * M9 load test §4.4: the most candidates one match branch of the offer search may contribute before ranking. A term that
  * matches every record (every offer of the workspace: 119,581 in the test) was joined and ranked in full to return 20
  * (1.1-1.2 s, then the 5 s timeout under load). The branch stops after this many in-scope matches instead. A term with
- * fewer matches (any real name) is ranked exactly as before; a broader one is ranked over the first matches found.
+ * fewer matches (any real name) is ranked exactly as before; a broader one is ranked over an arbitrary 500 of them (no
+ * ORDER BY inside the branch: ordering would cost the full scan this cap exists to avoid).
  */
 export const OFFER_SEARCH_CANDIDATE_CAP = 500;
 
@@ -113,10 +114,6 @@ export class SearchService {
     const query = buildSearchQuery(dto.q);
     if (!query.tsquery) return [];
 
-    return this.runSearch(ctx, query, limit);
-  }
-
-  private runSearch(ctx: AuthContext, query: SearchQuery, limit: number): Promise<SearchResult[]> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Transaction-local (is_local = true): RLS policy functions inflate the planner's cost estimates far past
       // jit_above_cost, so JIT compilation (seconds) dwarfed the sub-second query itself in the 50k benchmark

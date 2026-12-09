@@ -13064,14 +13064,18 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
 - **Control:** a genuine statement timeout (57014 with PostgreSQL's "canceling statement due to statement timeout") raised by
   one of the per-type search statements is `SearchTooBroadException` (422, code `SEARCH_TOO_BROAD`, fixed message, never
   the term or a row), counted and logged (term length only). An administrator's `pg_cancel_backend` (57014 "due to user
-  request"), a timeout in the permission / scope lookups and every other error propagate unchanged (security review L). Each offer-search match branch now applies
+  request"), a timeout in the permission / scope lookups and every other error propagate unchanged. Each offer-search match branch now applies
   the SAME organisation / workspace pin and `offerReadScopeCondition` as the final query, then stops after
   `OFFER_SEARCH_CANDIDATE_CAP` (500) matches; the final query keeps its own scope. Scoping inside the branch is what makes
   the cap safe: out-of-scope rows (still RLS-visible in the tenant, e.g. another manager's offers) can never fill the cap
   and hide the caller's own matches, and nothing the caller could not list becomes searchable (search stays tighter than
   or equal to the list, SF-6).
 - **Assumption (product, not payroll/compliance):** for a term matching more than 500 in-scope offers through one branch,
-  ranking runs over the first 500 found, not over all matches; a real name matches far fewer and is ranked as before.
+  ranking runs over an arbitrary 500 of them (LIMIT without ORDER BY: an exact-name match is not guaranteed to be among
+  them), not over all matches; a real name matches far fewer and is ranked as before.
 - **Tests:** `search-load-bounds.spec.ts`: 57014 (pg error and QueryFailedError) -> 422 body; 42501 / pool timeout
   propagate; both branches carry the organisation pin, the owner and the venue scope and `LIMIT <cap>`; the final query
   keeps its scope and the per-type limit. Existing `sf6-search-scope` / `w5-search` integration suites cover the rows.
+- **Residual:** no real-database test seeds more than 500 out-of-scope matching offers (each offer needs its own
+  assignment); the scope-before-cap property is pinned on the generated SQL only. A timeout caused by database degradation
+  rather than a broad term is now a 422, not a 5xx: watch the `search statement timeout answered 422` warn log.
