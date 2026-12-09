@@ -42,7 +42,7 @@ The operational procedure (per-service environment variable names, migration pha
 
 1. **Back up the database before deploying 0.6.0.** Going back to an image older than 0.6.0 (for example R256) is only possible by restoring that backup. Take it as the runbook's mandatory pre-upgrade backup describes (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, section 3.3) and record where it is.
 2. Deploy as usual: `docker compose pull && docker compose up -d`.
-3. Check that `/healthz` returns 200 with `upgradeFailed: false`.
+3. Check that `/readyz` returns 200 with `upgradeFailed: false` (`/healthz` never shows it).
 
 Why restoring is the only way back: 0.6.0 adds the upgrade logbook (`core.upgrade_migration`, with its row-level security policies and grants). An older image's start-up security check compares the database with what that older code expects. It sees the logbook as unexpected security objects and refuses to start. This was measured with R256 on a 0.6.0 database. To go back, restore the backup from step 1, then start the previous release with its own compose files.
 
@@ -52,7 +52,7 @@ Why restoring is the only way back: 0.6.0 adds the upgrade logbook (`core.upgrad
 
 Set every required variable in the hosting platform's secret store. See [Environment configuration](/developers/environment-configuration). The API and the Worker need the same application settings, including the same `APP_SECRET`. Neither receives `PG_DATABASE_URL`: it goes to the one-shot `db-setup` service only. The Worker takes no provisioner URL: it provisions in-process on the same owner login (`CREWFLOW_PROVISIONER_*` is refused). There is no `rab-migrate` step and no `.env.migrate`: the API migrates on start under the migration lock.
 
-`CREWFLOW_PROVISIONER_ENABLED` and the other `CREWFLOW_PROVISIONER_*` names are refused on the Worker: provisioning always runs in-process. `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` sets how often it polls, as a whole number from 5 to 120 (default 60); production and QA pin 5. Any other value refuses to start.
+`CREWFLOW_PROVISIONER_ENABLED` and the other `CREWFLOW_PROVISIONER_*` names are refused on the Worker: provisioning always runs in-process. Provisioning is woken on demand by the API after each workspace commit; `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` sets the safety sweep that catches a lost wake, as a whole number from 5 to 3600 (default 300, doubling while empty up to four times that, at most 3600); production and QA set 300. Any other value refuses to start.
 
 ## CI
 

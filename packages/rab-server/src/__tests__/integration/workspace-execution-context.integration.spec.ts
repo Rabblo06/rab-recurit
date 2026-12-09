@@ -18,7 +18,7 @@
 import 'reflect-metadata';
 import { DataSource } from 'typeorm';
 
-import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { SEARCH_PATH_TRAP_VAR } from '../../engine/core-modules/tenant/business-tables';
@@ -31,7 +31,8 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
 // as before the Workspace Metadata Cache existed — caching itself is covered separately in
 // workspace-metadata-cache.integration.spec.ts.
 function noCacheStub(): WorkspaceMetadataCacheService {
-  return { resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => fetch() } as unknown as WorkspaceMetadataCacheService;
+  // invalidate: the resolver drops a cached value it does not trust (WorkspaceMetadataCacheService.invalidate); nothing is cached here.
+  return { resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => fetch(), invalidate: async () => undefined } as unknown as WorkspaceMetadataCacheService;
 }
 
 jest.setTimeout(120_000);
@@ -198,7 +199,7 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
     for (const [org, ws] of [[ORG_A, WS_A], [ORG_B, WS_B]] as const) {
       await owner.transaction(async (m) => {
         await m.query(`SELECT set_config('rab.organisation_id',$1,true)`, [org]);
-        await m.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [ws, LATEST_WORKSPACE_MODULE_VERSION]);
+        await m.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [ws, codeWorkspaceStructureLevel()]); // review C-1a: once the cutover is active, served only at the code level
       });
     }
     // A third, registered-but-not-provisioned workspace (PROVISIONING) for the not-ready test.

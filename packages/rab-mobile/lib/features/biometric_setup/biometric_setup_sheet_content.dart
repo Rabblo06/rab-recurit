@@ -32,7 +32,7 @@ class _BiometricSetupSheetContentState
       final capability = await auth.checkBiometricCapability();
       if (!mounted) return;
       if (!capability.isAvailable) {
-        await auth.completeBiometricSetup(enable: false);
+        await _respond(false);
         return;
       }
       setState(() => _enrolledTypes = capability.enrolledTypes);
@@ -117,7 +117,7 @@ class _BiometricSetupSheetContentState
             ),
             const SizedBox(height: 16),
             Text(
-              'Setup the passkey Login',
+              'Set up biometric login',
               textAlign: TextAlign.center,
               style: context.text.bodyMobile.copyWith(
                 fontSize: 12,
@@ -145,7 +145,7 @@ class _BiometricSetupSheetContentState
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: AuthPrimaryButton(
-                label: 'Enable Passkey',
+                label: 'Enable biometric login',
                 icon: icon,
                 radius: 10,
                 busy: _busy,

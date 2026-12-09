@@ -1,7 +1,8 @@
 /**
  * XR-12: the Worker's two daily in-process loops (workspace schema drift, workspace core orphans) run behind the cluster
- * lease — once per interval for the whole cluster, not at every Worker start and not on every replica. Provisioning keeps
- * its own 5 s tick (its bounded advisory lock already serialises replicas) and never touches the lease. No database: the
+ * lease — once per interval for the whole cluster, not at every Worker start and not on every replica. Provisioning runs on
+ * demand with its own safety sweep (idle-quiet G; its bounded advisory lock already serialises replicas) and never touches
+ * the lease. No database: the
  * connection, gate and cycle modules are replaced; only the loop registration is under test.
  */
 jest.mock('@rab/server/database/postgres/index', () => ({
@@ -9,9 +10,14 @@ jest.mock('@rab/server/database/postgres/index', () => ({
   pgClientConfig: jest.fn(() => ({})),
   probePgSessionAffinity: jest.fn(async () => undefined),
 }));
-jest.mock('@rab/server/database/boot-checks/database-boot-gates', () => ({ checkSchemaCompatibility: jest.fn(async () => undefined) }));
+jest.mock('@rab/server/database/boot-checks/database-boot-gates', () => ({
+  checkSchemaCompatibility: jest.fn(async () => undefined),
+  readSchemaCompatibilityFingerprint: jest.fn(async () => '1:aa:bb'),
+}));
 jest.mock('../../core/database/reconnecting-pg-client', () => ({
-  ReconnectingPgClient: jest.fn().mockImplementation(() => ({ acquire: jest.fn(async () => ({ query: jest.fn() })), invalidate: jest.fn(), close: jest.fn(async () => undefined) })),
+  ReconnectingPgClient: jest
+    .fn()
+    .mockImplementation(() => ({ acquire: jest.fn(async () => ({ query: jest.fn() })), invalidate: jest.fn(), release: jest.fn(async () => undefined), close: jest.fn(async () => undefined) })),
 }));
 jest.mock('./workspace-provisioning.job', () => ({ runWorkspaceProvisioningCycle: jest.fn(async () => ({ lockAcquired: true, attempted: 0, ready: 0, failed: 0 })) }));
 jest.mock('./workspace-schema-drift.job', () => ({ runWorkspaceSchemaDriftCycle: jest.fn(async () => ({ findings: [], checked: 2, ok: 2, notReady: 0 })) }));
@@ -37,7 +43,8 @@ async function register(dailyLease?: ClusterIntervalLease): Promise<Map<string, 
   await startWorkspaceProvisioningLoops({
     pg: {} as never,
     endpoint: 'primary',
-    runtime: { every: (def: Loop) => loops.set(def.name, def), isShuttingDown: false } as never,
+    // Idle-quiet G: the provisioning cycle goes through runOnce (on demand + safety sweep); captured here, not run.
+    runtime: { every: (def: Loop) => loops.set(def.name, def), runOnce: async (def: Loop) => (loops.set(def.name, def), 'idle'), isShuttingDown: false } as never,
     logger: { log: () => undefined, warn: () => undefined, error: () => undefined },
     intervalMs: 5_000,
     expectedMigrations: [],
@@ -78,7 +85,7 @@ describe('XR-12: daily provisioning-side loops behind the cluster lease', () => 
     expect(runWorkspaceCoreOrphanCycle).not.toHaveBeenCalled();
   });
 
-  it('provisioning keeps its own interval and never claims the lease', async () => {
+  it('provisioning keeps its own (sweep) interval and never claims the lease', async () => {
     const claim = jest.fn(async () => true);
     const loops = await register({ claim });
     const provisioning = loops.get('workspace provisioning')!;

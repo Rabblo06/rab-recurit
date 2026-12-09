@@ -6,6 +6,10 @@ import {
   ADMIN_AUDIT_VIA_ACTIONS_1786720100000,
   ADMIN_USER_ROLE_FILTERS_1786720100000,
 } from '../../../database/typeorm/core/migrations/1786720100000-AdminPanelReadFunctions';
+import {
+  ADMIN_AUDIT_ACTIONS_1786723600000,
+  ADMIN_AUDIT_VIA_ACTIONS_1786723600000,
+} from '../../../database/typeorm/core/migrations/1786723600000-AdminAuditSmtpActions';
 import { PlatformAdminGuard } from '../../guards/platform-admin.guard';
 import { MANAGER_APPLICATION } from '../auth/guards/manager-application.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -26,8 +30,13 @@ const keysDeep = (v: unknown): string[] =>
   Array.isArray(v) ? v.flatMap(keysDeep) : v && typeof v === 'object' ? Object.entries(v as object).flatMap(([k, x]) => [k, ...keysDeep(x)]) : [];
 
 describe('Admin Panel — unit', () => {
-  it('the service audit allowlist is identical to the SQL function allowlist (frozen in the migration)', () => {
-    expect([...ADMIN_TIMELINE_ACTIONS].sort()).toEqual([...ADMIN_AUDIT_ACTIONS_1786720100000, ...ADMIN_AUDIT_VIA_ACTIONS_1786720100000].sort());
+  it('the service audit allowlist is identical to the SQL function allowlist (frozen in the newest migration that sets it)', () => {
+    expect([...ADMIN_TIMELINE_ACTIONS].sort()).toEqual([...ADMIN_AUDIT_ACTIONS_1786723600000, ...ADMIN_AUDIT_VIA_ACTIONS_1786723600000].sort());
+    // Decision 105 N2 only ADDS the two SMTP actions from #373; nothing from 1786720100000 is dropped.
+    expect([...ADMIN_AUDIT_ACTIONS_1786723600000].sort()).toEqual(
+      [...ADMIN_AUDIT_ACTIONS_1786720100000, 'platform_config.smtp_tested', 'platform_config.smtp_stored_password_refused'].sort(),
+    );
+    expect(ADMIN_AUDIT_VIA_ACTIONS_1786723600000).toEqual(ADMIN_AUDIT_VIA_ACTIONS_1786720100000);
     expect([...ADMIN_USER_ROLE_FILTERS].sort()).toEqual([...ADMIN_USER_ROLE_FILTERS_1786720100000].sort());
   });
 
