@@ -1,6 +1,6 @@
 import type { WorkspaceUpgradeCommand, WorkspaceUpgradeCommandContext } from '../workspace-upgrade-command';
 import { syncStandardObjects } from '../../../../metadata/standard-objects/standard-object-sync';
-import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS } from '../../../../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions';
+import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6 } from '../../../../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions-0-6';
 
 /**
  * Release 0.6.0, workspace DATA command (metadata engine M1 / E2, OWNER-METADATA-ENGINE.md §1 E2 and §0.3): register the
@@ -19,8 +19,10 @@ import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS } from '../../../../../database/ty
  *   write stayed in this workspace (workspace-command-runner.ts, metadata write check).
  * - New workspaces get the same sync in ManagerWorkspaceService.createFor (they start at this release's last step and never run
  *   this command).
- * The command body is the CURRENT code's definitions (as Twenty's sync): a later release that changes a definition ships its
- * own sync command; this one never needs editing.
+ * The command body is 0.6.0's FROZEN definitions (standard-object-definitions-0-6.ts, pinned by hash; lead ruling on #353 item C,
+ * option (a)): a workspace running this step is at structure level 22, so a later level's tables and columns are not there yet.
+ * A later release that changes a definition ships its own sync command (0.8.0: upgrade-commands/0-8/sync-standard-objects.ts,
+ * after level 28); this one never needs editing.
  */
 export const SYNC_STANDARD_OBJECTS_TIMESTAMP = 1786721900000;
 
@@ -30,7 +32,7 @@ export const SYNC_STANDARD_OBJECTS: WorkspaceUpgradeCommand = Object.freeze({
   timestamp: SYNC_STANDARD_OBJECTS_TIMESTAMP,
   writesWorkspaceMetadata: true,
   run: async (ctx: WorkspaceUpgradeCommandContext) => {
-    const r = await syncStandardObjects(ctx.query, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, {
+    const r = await syncStandardObjects(ctx.query, CREWFLOW_STANDARD_OBJECT_DEFINITIONS_0_6, {
       workspaceId: ctx.workspaceId,
       organisationId: ctx.organisationId,
       schemaName: ctx.schemaName,

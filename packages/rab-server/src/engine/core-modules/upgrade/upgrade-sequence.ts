@@ -72,7 +72,7 @@ export function instanceVersionsOfStart(version: string): string[] {
   return isPatchRelease(version) ? [minorReleaseOf(version), version] : [version];
 }
 
-/** Every instance step one start of `version` runs, in order (instanceVersionsOfStart): what /healthz reads for the app version. */
+/** Every instance step one start of `version` runs, in order (instanceVersionsOfStart): what /readyz reads for the app version. */
 export function instanceStepsOfStart(version: string, registry: InstanceRegistry = UPGRADE_COMMANDS): string[] {
   return instanceVersionsOfStart(version).flatMap((v) => instanceStepsForVersion(v, registry));
 }

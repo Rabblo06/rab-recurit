@@ -131,6 +131,15 @@ class FakeCrewflowApi {
         return const _Status(204, null);
       case 'GET /rest/v1/auth/me':
         return _me();
+      case 'GET /rest/v1/profile': // the staff Profile tab reads the avatar from here (ProfileResponse)
+        return {
+          'id': userId,
+          'email': staffEmail,
+          'firstName': 'Sam',
+          'lastName': 'Shaker',
+          'jobTitle': null,
+          'avatarKey': null,
+        };
       case 'GET /rest/v1/auth/capabilities':
         return {'offer.respond': true, 'payslip.view_own': true, 'attendance.clock': true};
       case 'GET /rest/v1/offers/mine':

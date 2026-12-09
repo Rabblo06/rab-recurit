@@ -25,7 +25,8 @@ const FAMILIES = [
   ['framing', /^(begin|start transaction|commit|rollback|end|savepoint|release savepoint|reset role|set transaction|set local|set session)\b/i],
   ['framing', /^select (pg_catalog\.)?set_config\(/i],
   ['framing', /^select pg_catalog\.current_setting\(/i],
-  // The API's health check (Docker probes /healthz every few seconds: TypeORM pingCheck).
+  // The API's readiness check (/readyz: TypeORM pingCheck and the fresh-login probe, cached 15-30 s per process). /healthz runs
+  // no SQL since idle-quiet (perf/idle-health-readyz); the container health check uses it.
   ['api-health-ping', /^select (1|\$1)$/i],
   ['advisory-lock', /pg_(try_)?advisory_(xact_)?(un)?lock/i],
   // Phase D global claims (WORKER_CLAIM_MODE=global): one claim per dispatch kind across every scope, and its release.

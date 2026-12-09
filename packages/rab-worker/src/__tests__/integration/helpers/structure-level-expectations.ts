@@ -1,6 +1,8 @@
 import { codeWorkspaceStructureLevel } from '@rab/server/engine/core-modules/upgrade/workspace-structure-level';
 import { WORKSPACE_CORE_FOREIGN_KEYS } from '@rab/server/engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import { V1_EXPECTED } from '@rab/server/database/typeorm/workspace-schema/provision-workspace-schema';
+import { LEVEL_28_COUNTS } from '@rab/server/database/typeorm/workspace-schema/structure-level-28';
+import { expectedWorkspaceIndexCount } from '@rab/server/database/typeorm/workspace-schema/v1/server-path-template-archive-search';
 import { expectedWorkspacePolicyCount } from '@rab/server/database/typeorm/workspace-schema/v1/server-path-template-venue-team-admin';
 import { LATEST_WORKSPACE_MODULE_VERSION } from '@rab/server/database/typeorm/workspace-schema/workspace-schema-modules';
 
@@ -14,8 +16,25 @@ export const CODE_STRUCTURE_LEVEL = codeWorkspaceStructureLevel();
 /** Policies added by each structural level above 20 (level 21 StaffProfileMemberSelect: staff_profile_member_select). */
 const POLICIES_ADDED_BY_LEVEL: Readonly<Record<number, number>> = { 21: 1 };
 
-/** The workspace policy count at the code's structure level (41 at module 20, 42 from level 21). */
+/**
+ * Level 28 (WorkspaceAttendanceBreaksReceipts, 0.8.0) is the first level that adds workspace tables: from there on the code's
+ * counts are the level's own exact counts (structure-level-28.ts LEVEL_28_COUNTS, which its verify function enforces).
+ */
+const AT_LEVEL_28 = CODE_STRUCTURE_LEVEL >= 28;
+
+/** The workspace table count at the code's structure level (21 through level 27; 23 from level 28). */
+export function expectedTableCountAtCodeLevel(): number {
+  return AT_LEVEL_28 ? LEVEL_28_COUNTS.tables : V1_EXPECTED.tables;
+}
+
+/** The workspace index count at the code's structure level (the module-20 count through level 27; 114 from level 28). */
+export function expectedIndexCountAtCodeLevel(): number {
+  return AT_LEVEL_28 ? LEVEL_28_COUNTS.indexes : expectedWorkspaceIndexCount(LATEST_WORKSPACE_MODULE_VERSION);
+}
+
+/** The workspace policy count at the code's structure level (41 at module 20, 42 from level 21, 47 from level 28). */
 export function expectedPolicyCountAtCodeLevel(): number {
+  if (AT_LEVEL_28) return LEVEL_28_COUNTS.policies;
   let n = expectedWorkspacePolicyCount(LATEST_WORKSPACE_MODULE_VERSION);
   for (let level = LATEST_WORKSPACE_MODULE_VERSION + 1; level <= CODE_STRUCTURE_LEVEL; level++) n += POLICIES_ADDED_BY_LEVEL[level] ?? 0;
   return n;
@@ -26,6 +45,7 @@ export function expectedPolicyCountAtCodeLevel(): number {
  * (DropWorkspaceCoreForeignKeys, Part D 0a) drops the 72 workspace → core foreign keys, leaving the 56 inside the schema.
  */
 export function expectedForeignKeyCountAtCodeLevel(): number {
+  if (AT_LEVEL_28) return LEVEL_28_COUNTS.foreignKeys;
   if (CODE_STRUCTURE_LEVEL < 22) return V1_EXPECTED.foreignKeys;
   return V1_EXPECTED.foreignKeys - Object.values(WORKSPACE_CORE_FOREIGN_KEYS).reduce((n, list) => n + list.length, 0);
 }
