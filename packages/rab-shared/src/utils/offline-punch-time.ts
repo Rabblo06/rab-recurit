@@ -103,6 +103,11 @@ export type OfflinePunchDecision =
 const within = (t: number, from: Date, to: Date) => t >= from.getTime() && t <= to.getTime();
 
 export function applyOfflinePunchTime(event: OfflinePunchEvent, time: OfflinePunchTime, w: OfflinePunchWindow, receivedAt: Date): OfflinePunchDecision {
+  // Fail closed on a malformed window or arrival (an Invalid Date would make every comparison false and Math.min/max NaN).
+  if (![w.scheduledStart, w.scheduledEnd, w.opensAt, w.closesAt, receivedAt].every(valid) || (w.clockInAt != null && !valid(w.clockInAt))) {
+    return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
+  }
+  if (time.kind === 'anchored' && !valid(time.claimedAt)) return { outcome: 'reject', code: 'TIME_UNTRUSTED' };
   if (time.kind === 'too_late') return { outcome: 'reject', code: 'SYNC_TOO_LATE' };
   const S = w.scheduledStart.getTime();
   const E = w.scheduledEnd.getTime();
@@ -136,6 +141,9 @@ export function applyOfflinePunchTime(event: OfflinePunchEvent, time: OfflinePun
       if (!trusted) return { outcome: 'reject', code: 'TIME_UNTRUSTED' };
       if (!w.clockInAt) return { outcome: 'reject', code: 'NOT_CLOCKED_IN' };
       if (!within(t, w.clockInAt, w.closesAt)) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
+      // A clock-in already after the scheduled end (a live one in the grace) leaves no pay-safe offline clock-out: refused,
+      // never applied at the clock-in (the database guard's bound: an offline clock-out is at or before the end).
+      if (w.clockInAt.getTime() > E) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
       // Never later than the scheduled end (D3), never before the clock-in it closes.
       const at = Math.max(Math.min(t, E), w.clockInAt.getTime());
       return { outcome: 'apply', at: new Date(at), timeSource: source, clampedToSchedule: at !== t, claimedAt };

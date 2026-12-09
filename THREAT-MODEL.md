@@ -10559,6 +10559,10 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
   time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
   OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
 - **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
   (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
 - **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
@@ -10584,8 +10588,11 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Tests.** `env.validation.offline-attendance.spec.ts`: default false, strict parsing, production + true refused through
   `validate()`, no approval constant in env.validation.ts, looser limits refused, stricter ones accepted.
 - **Security review fix (2026-11-21).** The refusal also covers a production runtime that NODE_ENV does not announce:
-  `RAB_RUNTIME_ENV=production`, `DB_TARGET=production` or the database URL policy (`isProductionRuntime`, the same signals
-  as the rate-limit switch) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset.
+  `RAB_RUNTIME_ENV=production` or `DB_TARGET=production` (`isProductionRuntime`, the same signals as the rate-limit switch;
+  trimmed, any case) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset. There
+  is no database-URL signal: a production runtime that announces itself through none of NODE_ENV, RAB_RUNTIME_ENV and
+  DB_TARGET is treated as development (residual; every deploy sets NODE_ENV=production). Whatever gate reads the switch
+  later must read the validated EnvironmentService value, never `process.env`.
   `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` is capped at 300 (the design's 5 minutes is the loosest). Tests added for both signals.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.

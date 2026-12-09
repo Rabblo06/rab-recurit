@@ -122,6 +122,26 @@ describe('applyOfflinePunchTime (DESIGN §4.4, the pay-safe table)', () => {
     expect(applyOfflinePunchTime('clock_out', anchored('2026-11-21T08:59:59Z'), ww, R)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
   });
 
+  it('a clock-out after a clock-in that is already past the scheduled end is refused, never applied at the clock-in', () => {
+    const late = { ...w, clockInAt: new Date('2026-11-21T17:10:00Z') };
+    expect(applyOfflinePunchTime('clock_out', anchored('2026-11-21T17:20:00Z'), late, R)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+    const atEnd = { ...w, clockInAt: w.scheduledEnd };
+    expect(applyOfflinePunchTime('clock_out', anchored('2026-11-21T17:20:00Z'), atEnd, R)).toMatchObject({ outcome: 'apply', at: w.scheduledEnd });
+  });
+
+  it('fails closed on an invalid window, arrival, clock-in or claimed time (never an Invalid Date applied)', () => {
+    const bad = new Date(Number.NaN);
+    const ww = { ...w, clockInAt: w.scheduledStart };
+    for (const k of ['scheduledStart', 'scheduledEnd', 'opensAt', 'closesAt', 'clockInAt'] as const) {
+      for (const e of ['clock_in', 'clock_out'] as const) {
+        expect(applyOfflinePunchTime(e, anchored('2026-11-21T10:00:00Z'), { ...ww, [k]: bad }, R)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+      }
+    }
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, bad)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+    expect(applyOfflinePunchTime('clock_in', { kind: 'anchored', claimedAt: bad }, w, R)).toEqual({ outcome: 'reject', code: 'TIME_UNTRUSTED' });
+    expect(applyOfflinePunchTime('clock_out', { kind: 'anchored', claimedAt: bad }, ww, R)).toEqual({ outcome: 'reject', code: 'TIME_UNTRUSTED' });
+  });
+
   it('a clock-out with no trusted time is never applied (D4), and needs a clock-in', () => {
     expect(applyOfflinePunchTime('clock_out', untrusted, { ...w, clockInAt: w.scheduledStart }, R)).toEqual({ outcome: 'reject', code: 'TIME_UNTRUSTED' });
     expect(applyOfflinePunchTime('clock_out', anchored('2026-11-21T16:00:00Z'), w, R)).toEqual({ outcome: 'reject', code: 'NOT_CLOCKED_IN' });
