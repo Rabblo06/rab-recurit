@@ -260,9 +260,9 @@ services:
       DISABLE_DB_MIGRATIONS: 'true'
       DISABLE_CRON_JOBS_REGISTRATION: 'true'
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
-      # Production's in-process provisioner interval (the owner's 5 s onboarding pin; code default 60 s). O1: no
+      # Production's in-process provisioner safety sweep (idle-quiet G: 300 s, on-demand wakes in between). O1: no
       # CREWFLOW_PROVISIONER_* variable (the Worker refuses that prefix).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300'
       # What the retired launcher gave its jobs child (H1-M1), as in production.
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs
