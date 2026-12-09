@@ -13104,3 +13104,44 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## #334 L4: a Venue-Manager-created shift suggests that Venue Manager's team pool (branch fix/334-l4-venue-manager-team-pool, 2026-12-09; owner-approved SQL §72; core migration VenueManagerStaffWorkerScan1786724000000 + workspace structure level 30, WorkspaceVenueManagerStaffWorkerScan1786724010000, release 0.8.0)
+- **Gap closed (functional, with a data-access widening).** The replacement-suggestion job
+  (`rab-worker/src/queues/rab-offers/replacement-staff.job.ts`) only considered Staff whose `staff_profile.created_by` is
+  the shift's creator. A shift created by a Venue Manager therefore got no suggestions, since Venue Managers draw from
+  their saved team pool (`venue_manager_staff`), which is how the send path chooses staff. Owner-approved rule (§72): a
+  shift created by a Venue Manager draws suggestions from that Venue Manager's own team pool in the same workspace, as
+  well as the Staff that Venue Manager created.
+- **Another person's data: what the Worker can now read.** The Worker runs with `rab.actor_type = 'worker'` and no user.
+  No existing `venue_manager_staff` policy admitted it, so the policy `venue_manager_staff_worker_scan` (PERMISSIVE, FOR
+  SELECT, TO PUBLIC, `USING (current_setting('rab.actor_type', true) = 'worker' AND organisation_id = core.current_org()
+  AND workspace_id = core.current_workspace())`, no WITH CHECK because it is SELECT only) goes on `core.venue_manager_staff`
+  and on every `workspace_<hex>.venue_manager_staff` (structure level 30, folded into `core.provision_workspace`). The
+  Worker can read the pool rows (manager_profile_id, staff_profile_id) of every Venue Manager in the bound organisation
+  and workspace, and nothing else. The job's join narrows that to the shift creator's own manager_profile
+  (`mp.user_id = $7`, `mp.type = 'venue'`, the same organisation and workspace), and the API narrows what it returns to
+  the caller's scope (ReplacementRequestService), which is unchanged.
+- **Five layers.** (1) guard and (2) service: unchanged. The suggestion list is still read only through
+  ReplacementRequestService, which scopes it to the caller. (3) org-scope query: the EXISTS binds `vt.organisation_id = $3`,
+  `vt.workspace_id = $8`, `mp.organisation_id = $3`, `mp.workspace_id = $8`. (4) RLS: the new policy binds organisation
+  and workspace to the session's tenant context and admits only the worker actor, for SELECT only. Every write stays
+  under the existing `venue_manager_staff` policies. (5) the tighter predicate is the creator binding in the join.
+- **Residual (unchanged, BC-01).** `rab.actor_type` is a GUC that the runtime login role can set itself. A
+  session with a bug or under attacker control that sets `rab.actor_type = 'worker'` and keeps its tenant context could
+  read the pool membership of every Venue Manager in its own workspace. It could not read another workspace or
+  organisation, and it could not write. This is the same trust boundary that the other worker-only policies already
+  accept (worker_due_work, the staff write guard's Worker pass). It is not newly introduced, and it is not fixed here.
+- **New SQL beyond the approved policy text (owner review):** the DO block that creates the policy only if it is not in
+  `pg_policy` already (re-run safety); the `core.verify_workspace_schema_v1` policy-count line (47 below level 30, 48 at
+  and above, either one while `module_version` is unset); `core.provision_workspace` re-created at level 30; down:
+  `DROP POLICY IF EXISTS venue_manager_staff_worker_scan ON <schema>.venue_manager_staff`. The workspace down refuses
+  while any workspace still carries the policy.
+- **Tests.** `ws-venue-manager-staff-worker-scan.integration.spec.ts` covers both the core and the workspace copies. The
+  Worker reads only its own workspace's rows. Another workspace or organisation reads nothing. A session without the worker
+  actor reads 0 rows, a session with no tenant context reads 0 rows, and the Worker cannot write. It also checks the
+  runner's move from level 29 to 30, provisioning parity, the verify policy count, and the migration guards and down/up.
+  `structure-level-30.spec.ts` checks byte-identity with the approved text. In the worker's
+  `replacement-staff-workflow.integration.spec.ts`: C6 shows a VM-created shift lists that VM's pool and never another
+  VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
+  shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
+  with an empty org or workspace sees nothing.

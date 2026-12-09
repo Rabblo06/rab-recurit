@@ -30,5 +30,7 @@ export const PUBLISHED_VERSION_STEPS: Readonly<Record<string, readonly string[]>
     '0.8.0_SyncStandardObjects_1786723550000',
     // ATT-REF-01: workspace structure level 29, the staff write guard (0.8.0 still being prepared).
     '0.8.0_StaffWriteGuard_1786723620000',
+    // #334 L4: workspace structure level 30, the worker-only venue_manager_staff read (0.8.0 still being prepared).
+    '0.8.0_VenueManagerStaffWorkerScan_1786724010000',
   ]),
 });
