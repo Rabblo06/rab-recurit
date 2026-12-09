@@ -333,6 +333,13 @@ export async function probeRuntimeIdentity(
   let row: { db: string; sid: string; usr: string } | undefined;
   try {
     await client.connect();
+  } catch (error) {
+    await client.end().catch(() => undefined);
+    const code = (error as { code?: string }).code ?? 'unknown';
+    // driverCode only for the CONNECT phase (a 28P01 wait, the Worker's idle-quiet D retry of an unreachable database).
+    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (driver code ${code}). Refusing to start.`, code);
+  }
+  try {
     const result = await client.query<{ db: string; sid: string; usr: string }>(
       `SELECT pg_catalog.current_database() AS db, (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS sid, current_user AS usr`,
     );
@@ -341,7 +348,8 @@ export async function probeRuntimeIdentity(
   } catch (error) {
     await client.end().catch(() => undefined);
     const code = (error as { code?: string }).code ?? 'unknown';
-    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (driver code ${code}). Refusing to start.`, code);
+    // Once connected, a failed identity read is a decision (no driverCode: never waited for, never retried).
+    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (identity read failed, driver code ${code}). Refusing to start.`);
   }
   try {
     const base = { database: row.db, systemIdentifier: row.sid, currentUser: row.usr };

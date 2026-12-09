@@ -22,17 +22,20 @@ import { ManagerWorkspace } from '@rab/server/modules/manager-workspace/entities
 import { Organisation, Role, User, UserRole } from '@rab/server/modules/identity/entities/index';
 import {
   provisionWorkspaceSchema,
-  V1_EXPECTED,
   WORKSPACE_TABLES,
   workspaceSchemaName,
   WorkspaceSchemaProvisioningError,
 } from '@rab/server/database/typeorm/workspace-schema/provision-workspace-schema';
-import { expectedWorkspaceIndexCount } from '@rab/server/database/typeorm/workspace-schema/v1/server-path-template-archive-search';
-import { LATEST_WORKSPACE_MODULE_VERSION } from '@rab/server/database/typeorm/workspace-schema/workspace-schema-modules';
 import { runWorkspaceProvisioningCycle } from '../../queues/rab-maintenance/workspace-provisioning.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
-import { CODE_STRUCTURE_LEVEL, expectedForeignKeyCountAtCodeLevel, expectedPolicyCountAtCodeLevel } from './helpers/structure-level-expectations';
+import {
+  CODE_STRUCTURE_LEVEL,
+  expectedForeignKeyCountAtCodeLevel,
+  expectedIndexCountAtCodeLevel,
+  expectedPolicyCountAtCodeLevel,
+  expectedTableCountAtCodeLevel,
+} from './helpers/structure-level-expectations';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 
 const RUN = integrationTestDatabaseReady();
@@ -199,8 +202,8 @@ describeIfDb('workspace provisioning job (integration)', () => {
          FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = $1 AND c.relkind = 'r'`,
       [expectedSchemaName],
     );
-    expect(tableCount).toBe(V1_EXPECTED.tables);
-    expect(forced).toBe(V1_EXPECTED.tables); // every one of the 15 is FORCE RLS
+    expect(tableCount).toBe(expectedTableCountAtCodeLevel());
+    expect(forced).toBe(expectedTableCountAtCodeLevel()); // every one of the 15 is FORCE RLS
 
     const tableNames: Array<{ relname: string }> = await adminDataSource.query(
       `SELECT c.relname FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = $1 AND c.relkind = 'r' ORDER BY c.relname`,
@@ -215,12 +218,12 @@ describeIfDb('workspace provisioning job (integration)', () => {
         WHERE ns.nspname = $1 AND c.relkind = 'r' AND a.attname = 'workspace_id' AND a.attnotnull`,
       [expectedSchemaName],
     );
-    expect(notNullCount[0]!.n).toBe(V1_EXPECTED.tables);
+    expect(notNullCount[0]!.n).toBe(expectedTableCountAtCodeLevel());
 
     const indexCount: Array<{ n: number }> = await adminDataSource.query(`SELECT count(*)::int AS n FROM pg_indexes WHERE schemaname = $1`, [expectedSchemaName]);
     // Waves 4+5 (DB5 modules 16 archive-columns + 17 search-vectors): a new schema is provisioned at the LATEST module
     // version, whose index count is versioned (90 at v15, 94 at v16, 100 at v17); tables/FKs/policies are unchanged.
-    expect(indexCount[0]!.n).toBe(expectedWorkspaceIndexCount(LATEST_WORKSPACE_MODULE_VERSION));
+    expect(indexCount[0]!.n).toBe(expectedIndexCountAtCodeLevel()); // from level 28 the level's own count (114)
     const [recorded] = await adminDataSource.query(`SELECT module_version FROM core.workspace_schema_registry WHERE workspace_id = $1`, [fx.workspaceId]);
     // Part D: the registry records the code's structure level (21 = the 20 frozen modules + StaffProfileMemberSelect).
     expect(recorded.module_version).toBe(CODE_STRUCTURE_LEVEL);
@@ -243,7 +246,7 @@ describeIfDb('workspace provisioning job (integration)', () => {
         WHERE ns.nspname = $1 AND k.contype = 'c' AND k.conname LIKE '%\\_workspace\\_bound'`,
       [expectedSchemaName],
     );
-    expect(boundChecks).toHaveLength(V1_EXPECTED.tables);
+    expect(boundChecks).toHaveLength(expectedTableCountAtCodeLevel());
     expect(boundChecks.every((row) => row.def.includes(`'${fx.workspaceId}'::uuid`) && row.def.includes('workspace_id IS NOT NULL'))).toBe(true);
   });
 
@@ -318,8 +321,8 @@ describeIfDb('workspace provisioning job (integration)', () => {
          FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = $1 AND c.relkind = 'r'`,
       [expectedSchemaName],
     );
-    expect(finalTableCount).toBe(V1_EXPECTED.tables);
-    expect(finalForced).toBe(V1_EXPECTED.tables);
+    expect(finalTableCount).toBe(expectedTableCountAtCodeLevel());
+    expect(finalForced).toBe(expectedTableCountAtCodeLevel());
     const finalFkCount = await adminDataSource.query(
       `SELECT count(*)::int AS n FROM pg_constraint k JOIN pg_namespace ns ON ns.oid = k.connamespace WHERE ns.nspname = $1 AND k.contype = 'f'`,
       [expectedSchemaName],

@@ -2,9 +2,17 @@ import { createHash } from 'node:crypto';
 
 import { HWS_CUTOVER_EXPECTED_STATE, HWS_CUTOVER_FUNCTIONS, HWS_CUTOVER_TABLES, hwsCutoverStateProblems } from '../../../database/typeorm/workspace-schema/backfill/hws-cutover-sql';
 import { WORKSPACE_TABLE_COPY_ORDER } from '../../../database/typeorm/workspace-schema/backfill/fk-graph';
-import { WORKSPACE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
+import { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { CUTOVER_BACKUP_MARKER_ENV, parseCutoverBackupMarker, verifyCutoverBackup } from './upgrade-commands/0-7/hws-cutover-backup';
-import { createHwsCutoverCommand, HWS_CUTOVER_BLOCK_PREFIX, HWS_CUTOVER_NAME, hwsCutoverBlockMarker } from './upgrade-commands/0-7/hws-cutover';
+import {
+  createHwsCutoverCommand,
+  HWS_CUTOVER_BLOCK_PREFIX,
+  HWS_CUTOVER_NAME,
+  HWS_CUTOVER_PAYROLL_GUARD_SQL,
+  hwsCutoverBlockMarker,
+  payrollGuardGateProblems,
+} from './upgrade-commands/0-7/hws-cutover';
+import { workspacePayrollRunTransitionGuardSql } from './upgrade-commands/0-7/payroll-run-transition-guard';
 import { HWS_CUTOVER_COPY_ORDER, HWS_CUTOVER_TABLE_LIST } from './upgrade-commands/0-7/hws-cutover-tables';
 import { UPGRADE_COMMANDS_0_7 } from './upgrade-commands/0-7';
 import { UPGRADE_COMMANDS } from './upgrade-commands/registry';
@@ -18,8 +26,9 @@ import { join } from 'node:path';
 /** OWNER-DB-ULTIMATE Part C3 (option A′, pending owner choice): the pure parts of the HWS cutover command. */
 describe('C3 HWS cutover: frozen lists stay equal to their sources', () => {
   it('the command table list, the SQL closed list and WORKSPACE_TABLES are the same 21 tables', () => {
-    expect([...HWS_CUTOVER_TABLE_LIST]).toEqual([...WORKSPACE_TABLES]);
-    expect([...HWS_CUTOVER_TABLES]).toEqual([...WORKSPACE_TABLES]);
+    // Owner decision 44: the cutover copies the 21 template tables; tables added by a later structure level (28+) never are.
+    expect([...HWS_CUTOVER_TABLE_LIST]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
+    expect([...HWS_CUTOVER_TABLES]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
     expect(new Set(HWS_CUTOVER_TABLE_LIST).size).toBe(21);
   });
 
@@ -38,9 +47,9 @@ describe('C3 HWS cutover: frozen lists stay equal to their sources', () => {
     expect(hwsCutoverBlockMarker('bad class; DROP')).toBe(upgradeBlockMarker(HWS_CUTOVER_NAME, 'badclassDROP'));
   });
 
-  it('is provisional: in the 0-7 folder, NOT in the active registry (activation is a release decision)', () => {
+  it('is registered by release 0.7.0 (owner decision Q8: C3 switched on in its own release), as its only instance command', () => {
     expect(UPGRADE_COMMANDS_0_7.map((c) => c.name)).toEqual([HWS_CUTOVER_NAME]);
-    expect(Object.keys(UPGRADE_COMMANDS)).not.toContain('0-7');
+    expect(UPGRADE_COMMANDS['0-7']).toBe(UPGRADE_COMMANDS_0_7);
     expect(commandStepName('0.7.0', createHwsCutoverCommand())).toBe('0.7.0_HwsCutover_1786721540100');
   });
 
@@ -155,5 +164,37 @@ describe('C3 fail-closed routing gate (security review H-1b, re-check N-2)', () 
     for (const rel of ['../../../modules/manager-workspace/services/manager-workspace.service.ts', '../../../command/seed-ai-demo.command.ts']) {
       expect(readFileSync(join(__dirname, rel), 'utf8')).not.toMatch(/hws_cutover_mark_new_workspace|markNewWorkspaceCutoverVerified|hws_cutover_state/);
     }
+  });
+});
+
+describe('review C-1: the HWS cutover refuses without the payroll_run guard (release gate)', () => {
+  it('passes only when the core trigger AND the provision body are both confirmed; anything else (unreadable included) refuses', () => {
+    expect(payrollGuardGateProblems({ core_guard: true, provision_guard: true })).toEqual([]);
+    expect(payrollGuardGateProblems({ core_guard: false, provision_guard: true })).toHaveLength(1);
+    expect(payrollGuardGateProblems({ core_guard: true, provision_guard: false })).toHaveLength(1);
+    expect(payrollGuardGateProblems({ core_guard: null, provision_guard: null })).toHaveLength(2);
+    expect(payrollGuardGateProblems(undefined)).toHaveLength(2);
+  });
+
+  it('the gate reads the catalog only, and its provision probe matches the level-27 statement the body embeds', () => {
+    expect(HWS_CUTOVER_PAYROLL_GUARD_SQL).toMatch(/^SELECT /);
+    // Outside the one quoted probe literal, nothing but SELECT text.
+    expect(HWS_CUTOVER_PAYROLL_GUARD_SQL.replace(/'[^']*'/g, "''")).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT)\b/);
+    const probe = /strpos\(p\.prosrc, '([^']+)'\)/.exec(HWS_CUTOVER_PAYROLL_GUARD_SQL)![1]!;
+    expect(workspacePayrollRunTransitionGuardSql('workspace_0123456789abcdef0123456789abcdef')).toContain(probe);
+  });
+});
+
+/** #356 review A-2: HwsCutover and the backfill's cutover-copy route take ONE lock statement with ONE key derivation. */
+describe('C3 HWS cutover: the per-workspace lock key cannot drift (review A-2)', () => {
+  it('hws-cutover.ts builds no schema name and no advisory lock of its own: both come from tenant/workspace-schema-name.ts', () => {
+    const src = readFileSync(join(__dirname, 'upgrade-commands/0-7/hws-cutover.ts'), 'utf8');
+    expect(src).toContain("import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../tenant/workspace-schema-name';");
+    expect(src).toContain('await q(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(workspaceId)]);');
+    expect(src).not.toMatch(/pg_advisory/);
+    expect(src).not.toMatch(/`workspace_\$\{|'workspace_' \+|derivedSchema/);
+    const backfill = readFileSync(join(__dirname, '../../../database/typeorm/workspace-schema/backfill/hws-backfill.service.ts'), 'utf8');
+    expect(backfill).toContain("import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../../engine/core-modules/tenant/workspace-schema-name';");
+    expect(backfill).not.toMatch(/['`"]SELECT pg_catalog\.pg_advisory/); // comments may name it; no statement of its own
   });
 });

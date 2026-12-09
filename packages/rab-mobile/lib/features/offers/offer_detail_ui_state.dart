@@ -59,6 +59,7 @@ enum OfferDetailUiState {
         'live' => clockOut,
         'clockedOut' => clockedOut,
         'complete' => completed,
+        'expired' when projection.workedAndClosed => completed,
         'expired' => expired,
         'cancelled' => cancelled,
         'declined' => declined,

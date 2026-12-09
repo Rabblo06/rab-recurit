@@ -15,7 +15,7 @@ import { readUpgradeStatus } from '../../engine/core-modules/upgrade/upgrade-sta
 import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { WorkspaceCommandRunner } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hideInstanceRowsNewerThan, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, workspaceRegistryBefore } from './helpers/workspace-fixtures';
 
 /**
  * Patch releases (e.g. 0.6.1) through the upgrade runner on a real (disposable) database: UpgradeRun's beforeApply / afterApply
@@ -29,10 +29,10 @@ import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, reg
  * cases share the workspaces and the instance logbook):
  *   1. 0.6.0 → 0.6.1 with 0 workspaces: continue from 0.6.0, one instance row (0.6.1_TypeOrmMigrations), a repeat records nothing;
  *   2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: no workspace step, no workspace row, level and block unchanged;
- *      /healthz behind before, ok after;
+ *      /readyz behind before, ok after;
  *   3. a workspace created on 0.6.1 (fresh-install cursor 0.6.1_TypeOrmMigrations, current template) has nothing pending;
  *   4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule (decision rollback, nothing recorded, no workspace pass), also
- *      under --force; /healthz "ahead";
+ *      under --force; /readyz "ahead";
  *   5. 0.6.1 → 0.7.0 still runs the 0.7 instance command and, per workspace, the 0.7 workspace command;
  *   6. a registry with a patch key refuses before anything is written (PatchReleaseCommandsError);
  *   7. abuse: a patch cannot skip an incomplete 0.6.0 (a READY workspace that never finished it): 65, nothing written.
@@ -40,7 +40,7 @@ import { dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, provisionTypeScript, reg
  * the state the cases need (a completed `0.6.0_TypeOrmMigrations` instance row, added only when its latest attempt is not
  * completed) and verifies that no instance row is newer than 0.6.0 (its own 0.6.1 / 0.7.0 rows are removed first). afterAll
  * removes exactly the rows it seeded, every row and workspace written here, and the 0.6.1 / 0.7.0 instance rows (also when a
- * case fails), so later spec files see the logbook as it was. /healthz-state assertions allow for workspace issues another
+ * case fails), so later spec files see the logbook as it was. /readyz-state assertions allow for workspace issues another
  * spec file left behind (they turn behind / ok into failed, as the real status would); none may be one of this file's.
  */
 jest.setTimeout(300_000);
@@ -56,13 +56,24 @@ const PREV_070 = [...PREV_061, '0.6.1'];
 const UF_070 = { '0.7.0': ['0.6.0', '0.6.1'] };
 /** This code's real 0.6.0 workspace steps (an adopted workspace runs them right after its is_initial row). */
 const REAL = (WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? []).map((c) => `0.6.0_${c.name}_${c.timestamp}`);
-const LEVEL = codeWorkspaceStructureLevel();
+/**
+ * The 0.6 line's workspace registry: this code's registry without the 0.7 release's commands. A 0.6.x image never knows
+ * 0.7.0's structural workspace commands (level 23+), so the 0.6.0 / 0.6.1 runs, the "current template" workspace and LEVEL
+ * use this; the 0.7.0 cases pass their own registries.
+ */
+const W06 = workspaceRegistryBefore('0.7.0');
+/** The 0.7 line's workspace registry: a 0.7.x image never knows 0.8.0's structural workspace commands (level 28+). */
+const W07 = workspaceRegistryBefore('0.8.0');
+const LEVEL = codeWorkspaceStructureLevel(W06);
 
 describeIfDb('patch releases through the upgrade runner (integration)', () => {
   const { adminUrl, appUrl } = RUN ? integrationTestDatabase() : ({} as never);
   let admin: Client;
   let app: Client;
   let session: UpgradeSession;
+  let restoreInstanceRows: (() => Promise<void>) | undefined;
+  /** Release 0.8.0: the instance rows executed by a version newer than 0.6.1 (this CI database's 0.8.0 start), hidden for this file. */
+  let restoreNewerRows: (() => Promise<void>) | undefined;
   const created: SeededWorkspace[] = [];
   const lines: string[] = [];
   const done: SeededWorkspace[] = [];
@@ -75,7 +86,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     seq += 1;
     const ws = await seedWorkspace(admin, `pr-${n}-${SFX}-${String.fromCharCode(97 + seq)}`);
     created.push(ws);
-    expect(await provisionTypeScript(adminUrl, ws, provision === 'frozen' ? { workspaceRegistry: FROZEN_TEMPLATE_REGISTRY } : {})).toBe('READY');
+    expect(await provisionTypeScript(adminUrl, ws, provision === 'frozen' ? { workspaceRegistry: FROZEN_TEMPLATE_REGISTRY } : { workspaceRegistry: W06 })).toBe('READY');
     return ws;
   };
   const rows = async (ws: SeededWorkspace) =>
@@ -105,7 +116,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
   };
   /**
    * The status of `version`, asserting `want` for this file's state. A workspace issue another spec file left on the shared
-   * database (a failed cursor, a READY workspace without a row) turns behind / ok into failed, exactly as /healthz would;
+   * database (a failed cursor, a READY workspace without a row) turns behind / ok into failed, exactly as /readyz would;
    * none of the issues may be one of this file's workspaces.
    */
   const expectStatus = async (version: string, want: 'behind' | 'ok' | 'ahead') => {
@@ -117,7 +128,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     return s;
   };
   const run061 = (ids: string[], over: Partial<ConstructorParameters<typeof UpgradeRun>[0]> = {}) =>
-    new UpgradeRun({ codeVersion: '0.6.1', previousVersions: PREV_061, force: false, log: (l) => lines.push(l), workspaceRunner: { workspaceIds: ids }, ...over });
+    new UpgradeRun({ codeVersion: '0.6.1', previousVersions: PREV_061, force: false, log: (l) => lines.push(l), workspaceRegistry: W06, workspaceRunner: { workspaceIds: ids }, ...over });
   const start = async (run: UpgradeRun, fresh = false) => {
     const decision = await run.beforeApply(session, { fresh, attribution: null, unrestrictedTarget: true });
     await run.afterApply(session);
@@ -125,7 +136,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
   };
   /** Adoption on 0.6.0 + this code's real 0.6.0 workspace commands: the workspace has finished 0.6.0 (level LEVEL). */
   const finish060 = (ids: string[]) =>
-    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceIds: ids }).run(session);
+    new WorkspaceCommandRunner({ codeVersion: '0.6.0', versions: ['0.4.0', '0.5.0'], force: false, adopt: true, log: (l) => lines.push(l), workspaceRegistry: W06, workspaceIds: ids }).run(session);
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -135,7 +146,14 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
     await app.query('SELECT pg_advisory_lock($1::bigint)', [LOCK]);
     session = upgradeSessionOf(app);
+    // Every instance row this file deletes (to model an older database) is captured first and put back in afterAll, exactly
+    // (the CI database build's real 0.7.0 rows included: a later spec file must not see its HwsCutover row missing).
+    restoreInstanceRows = await captureInstanceRows(admin, ['0.6.1\\_%', '0.7.0\\_%']);
     await dropNewerInstanceRows();
+    // Release 0.8.0 (lead ruling on #353, test restatement): this CI database was built by the 0.8.0 start, whose instance rows
+    // (executed by 0.8.0: its own migrations step and the 0.7.0 steps its fresh install replayed) a 0.6.1 run reads as a
+    // rollback (nothing run). Hidden for this file, put back exactly in afterAll.
+    restoreNewerRows = await hideInstanceRowsNewerThan(admin, '0.6.1');
     // Seed: the database is a completed 0.6.0 (what a fresh 0.6.0 install records), whatever an earlier spec file left.
     const [latest] = (
       await admin.query(`SELECT status, attempt FROM core.upgrade_migration WHERE name = '0.6.0_TypeOrmMigrations' AND workspace_id IS NULL ORDER BY attempt DESC LIMIT 1`)
@@ -151,6 +169,8 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
 
   afterAll(async () => {
     await dropNewerInstanceRows().catch(() => undefined);
+    await restoreInstanceRows?.();
+    await restoreNewerRows?.();
     for (const id of seeded) await admin.query('DELETE FROM core.upgrade_migration WHERE id = $1', [id]).catch(() => undefined);
     await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
     for (const ws of created) {
@@ -193,7 +213,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     }
   });
 
-  it('2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: nothing pending, no workspace row, level and block unchanged; /healthz behind → ok', async () => {
+  it('2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: nothing pending, no workspace row, level and block unchanged; /readyz behind → ok', async () => {
     done.push(await make('w1'), await make('w2'), await make('w3'));
     const ids = done.map((w) => w.id);
     const at060 = await finish060(ids);
@@ -243,11 +263,12 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     expect((await registryOf(admin, fresh.id)).migration_error).toBeNull();
   });
 
-  it("4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule — nothing recorded, no workspace pass, also under --force; /healthz ahead", async () => {
+  it("4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule — nothing recorded, no workspace pass, also under --force; /readyz ahead", async () => {
     const ids = [fresh.id, ...done.map((w) => w.id)];
     const count = await allRowCount();
     for (const force of [false, true]) {
-      const run = new UpgradeRun({ codeVersion: '0.6.0', force, log: (l) => lines.push(l), workspaceRunner: { workspaceIds: ids } });
+      // The 0.6.0 image as published: its own previous-versions list (CREWFLOW_PREVIOUS_VERSIONS gained 0.6.0 with 0.7.0).
+      const run = new UpgradeRun({ codeVersion: '0.6.0', previousVersions: ['0.4.0', '0.5.0'], force, log: (l) => lines.push(l), workspaceRegistry: W06, workspaceRunner: { workspaceIds: ids } });
       const decision = await start(run);
       expect(decision).toMatchObject({ kind: 'rollback' });
       expect((decision as { newer: string[] }).newer).toContain('0.6.1');
@@ -279,7 +300,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
         force: false,
         log: (l) => lines.push(l),
         registry: { ...UPGRADE_COMMANDS, '0-7': [instance] },
-        workspaceRegistry: { ...WORKSPACE_UPGRADE_COMMANDS, '0-7': [workspace] },
+        workspaceRegistry: { ...W07, '0-7': [workspace] },
         workspaceRunner: { workspaceIds: ids },
       });
       expect(await start(run)).toMatchObject({ kind: 'continue', from: '0.6.0' });
@@ -351,7 +372,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
       },
     };
     // 0.6.0 as this code has it plus a last data command that fails until released: a workspace that never finished 0.6.0.
-    const registry = { ...WORKSPACE_UPGRADE_COMMANDS, '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? []), gate] };
+    const registry = { ...W07, '0-6': [...(WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? []), gate] };
     const gateName = `0.6.0_PatchSpecGate_${T0 + 10}`;
     const w = await make('gate');
     const at070 = () =>
