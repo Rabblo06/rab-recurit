@@ -13057,7 +13057,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
 
-## 2026-12-09 — Decision 101: a CEO profile with NULL workspace_id sees no workspace data (branch test/d101-ceo-no-workspace; tests only, no SQL)
+## 2026-12-09 — Decision 101: a CEO profile with NULL workspace_id sees no workspace data (branch test/d101-ceo-no-workspace; no SQL)
 
 - **Owner rule:** a CEO profile with `workspace_id IS NULL` is allowed, but sees NO workspace data until explicitly given a
   workspace or an organisation-admin role. Fail closed.
@@ -13070,16 +13070,22 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `ResourceScopeService.assertHasWorkspace` (403), `MembersService.directory` (403); 3-5 RLS: with `rab.workspace_id`
   unbound, `core.current_workspace()` is NULL and every workspace-table policy (the core copies and the `workspace_<hex>`
   schemas) returns zero rows, even with organisation and user bound.
-- **Organisation-admin exception (owner decision 0d, unchanged; flagged to the owner):** the CEO system role carries
-  organisation-wide `manager.manage` by default (VenueTeamOrgAdmin1786721090000), so a NEW workspace-less CEO is already an
-  organisation admin until a per-user `revoke`. Through it the CEO reads and writes across the organisation's workspaces:
-  `GET /managers/:id/venues`, the Manager list, search and timeline (`GET /managers/:id/timeline` returns audit rows whose
-  metadata can include pay amounts, e.g. `PAYROLL_RECORD_APPROVED`), and the org-admin Venue Manager paths — the team list,
-  `assignable-staff` (Staff name, email, phone), assigning and removing team Staff, and creating a Venue Manager. Whether
-  the default CEO role counts as "explicitly given an organisation-admin role" under decision 101 is an owner question.
-  A per-user `revoke` of `manager.manage` closes every one of these routes at the guard (tested for the venues, timeline,
-  team and assignable-staff reads); the `manager_profile` / `manager_workspace` RLS admin branches check `user_role` only
-  and do not honour the revoke (flagged as a follow-up, needs new SQL).
+- **Organisation-admin paths (owner ruling 2026-12-09):** the CEO system role carries organisation-wide `manager.manage` by
+  default (VenueTeamOrgAdmin1786721090000), but that default does NOT count as being given an organisation-admin role. A
+  caller with no workspace bound reaches the organisation-admin routes only with an EXPLICIT per-user `grant` of
+  `manager.manage` (`core.user_permission_override`); otherwise every one is 404 (never 403): `GET/POST/DELETE
+  /managers/:id/venues`, `GET /managers/:id/timeline` (audit rows that can carry pay amounts), the org-admin Venue
+  Manager team list, `assignable-staff` (Staff name, email, phone), team assign and remove, and `POST
+  /org-admin/venue-managers`. Layer 1 `OrgAdminScopeGuard` (stacked after `PermissionGuard(MANAGER_MANAGE)`); layer 2
+  `PermissionsService.assertOrgAdminScopeTx` / `assertOrgAdminScope` in `ManagerService` (listVenues, getTimeline,
+  assignVenue, unassignVenue) and `VenueManagerService` (the org-admin team scope, createForWorkspace), before any read.
+  A caller bound to a workspace is unchanged. The rest of `/managers` (the CEO's Initial Manager invitation, list, notes,
+  ...) is unchanged: a new organisation's CEO has no workspace and manages its Initial Manager there.
+- **Residual (flagged, needs new SQL, not done):** layers 3-5 do not carry this rule. The org-admin team flow binds the
+  TARGET workspace with `rab.admin_scope = 'venue_team'`, and the `venue_manager_staff_org_admin` /
+  `staff_profile_org_admin_picker` / `manager_profile` / `manager_workspace` admin branches accept role-granted
+  `manager.manage` (the latter two also ignore a per-user `revoke`). A service path that skipped the layer-2 check would
+  still pass RLS.
 - **Status codes (flagged):** per-record workspace routes refuse a workspace-less caller with 403 from
   `RequireWorkspaceGuard` before any lookup, so it is not an existence oracle (tested: a real record and a random id get the
   same status and body); the service-layer refusal is 404.
@@ -13093,5 +13099,8 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   404/403; search and dashboard leak nothing; `runInWorkspaceContext` refuses before the callback runs; as the runtime
   login with organisation + CEO bound and no workspace, every `WORKSPACE_TABLES` table in `core` and the workspace schema
   returns zero rows, with a control proving the owner does see the seeded rows; the owner gets the same records over HTTP;
-  a real record and a random id give the same answer; the organisation-admin paths work and a `manager.manage` revoke
-  closes every one).
+  a real record and a random id give the same answer; with only the CEO role every organisation-admin read and write is 404
+  over HTTP and in the services, nothing changed; an explicit grant opens the reads; a revoke refuses them).
+  `permissions.service.spec.ts` and `manager-list-venues.spec.ts` cover the rule in isolation; `venue-manager-creation`
+  adds the 404 for `POST /org-admin/venue-managers`; specs whose workspace-less CEO uses these paths now grant it
+  explicitly (`TestIdentityFactory.grantExplicitOrgAdmin`).
