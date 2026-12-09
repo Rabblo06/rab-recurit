@@ -1,5 +1,6 @@
 import { DataSource, EntityManager } from 'typeorm';
 
+import { JIT_OFF_SET_CONFIG } from '@rab/server/database/postgres/jit-off';
 import { SUPPORTED_WORKSPACE_SCHEMA_VERSIONS, workspaceSchemaName } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 import { bindMaintenanceSessionGucs } from '@rab/server/engine/worker-shared/maintenance-session-binder';
 import { shipAuditRowAfterCommit } from '@rab/server/engine/core-modules/audit-events/audit-event-shipping';
@@ -171,7 +172,7 @@ export async function runAccountInviteCleanupCycle(
   if (options.autoDeleteEnabled !== true) return { expired: 0, deleted: 0, retained: 0 };
 
   return dataSource.transaction(async (manager) => {
-    await manager.query(`SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup'))`);
+    await manager.query(`SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup')), ${JIT_OFF_SET_CONFIG}`);
 
     // Phase D F-1 (D8): automatic deletion is ENABLED here (owner approval required; refused in production by
     // resolveInviteAutoDeleteEnabled). When this login can EXECUTE all three narrow definers (migration 1786721340000),
