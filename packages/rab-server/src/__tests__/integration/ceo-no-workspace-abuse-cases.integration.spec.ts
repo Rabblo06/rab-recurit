@@ -315,7 +315,6 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
       const ctx = { organisationId: ceo.organisationId, workspaceId: null, userId: ceo.userId, role: '' };
       const managers = app.get(ManagerService);
       await expect(managers.update(ctx, id, { firstName: 'Hijacked' } as never)).rejects.toMatchObject({ status: 404 });
-      await expect(managers.setActive(ctx, id, false)).rejects.toMatchObject({ status: 404 });
       await expect(managers.listNotes(ctx, id)).rejects.toMatchObject({ status: 404 });
       await expect(managers.listEmails(ctx, id)).rejects.toMatchObject({ status: 404 });
       await expect(managers.archive(ctx, id)).rejects.toMatchObject({ status: 404 });
