@@ -5,6 +5,14 @@ import * as os from 'node:os';
 import type Redis from 'ioredis';
 
 import { WORKER_SCHEDULER_STATUS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
+import {
+  BusinessScanCadenceAdopter,
+  BusinessScanPlanner,
+  currentBusinessScanCadenceAdopter,
+  maxPreB2IntervalMs,
+  PlannedScanJobName,
+  plannedScanJob,
+} from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { ScanLock } from '../locking/scan-lock';
 import type { AdvisoryLockResult } from '../locking/advisory-lock';
 import { CycleOutcome, WorkerLoopOptions, WorkerRuntime } from '../runtime/worker-runtime';
@@ -136,6 +144,12 @@ export interface ScanJobProcessorDeps {
   /** The cross-replica scan lock (ScanLock.run). */
   lock: <T>(schedulerId: string, work: () => Promise<T>) => Promise<AdvisoryLockResult<T>>;
   recordOutcome: (def: ScanJobDefinition, outcome: ScanOutcome) => void;
+  /**
+   * Idle-quiet B2 review F2: this process's business-scan planner (default none). A planned scan whose run was SKIPPED
+   * (`skipped-running` / `skipped-locked`: another run of it holds the overlap guard or the scan lock) gets one retry
+   * at its pre-B2 interval, so a wake or plan that landed during the other run is never lost to the fallback tick.
+   */
+  planner?: () => Pick<BusinessScanPlanner, 'plans' | 'planAfterRun'> | null;
 }
 
 /**
@@ -156,8 +170,94 @@ export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: Pick<J
     const options = loopOptionsOf(def, deps.registry.scan(def), deps.intervalOf(def));
     const outcome = await deps.runtime.runOnce(options, (work) => deps.lock(schedulerIdOf(def), work));
     deps.recordOutcome(def, outcome);
+    if (outcome === 'skipped-running' || outcome === 'skipped-locked') await planRetryAfterSkip(deps, def);
     if (outcome === 'failed') throw scanFailure(def);
     return { outcome };
+  };
+}
+
+/**
+ * Review F2: one retry of a skipped planned scan at its pre-B2 interval (`planAfterRun` with an unknown next due time —
+ * the contract's retry rule). Never throws: a refused add leaves the fallback tick, exactly as a failed plan does.
+ */
+async function planRetryAfterSkip(deps: Pick<ScanJobProcessorDeps, 'planner'>, def: ScanJobDefinition): Promise<void> {
+  const planned = plannedScanJob(def.jobName);
+  if (!planned || !deps.planner) return;
+  try {
+    const planner = deps.planner();
+    if (!planner?.plans(planned.jobName)) return;
+    await planner.planAfterRun(planned.jobName, { dueInMs: undefined, didWork: false, failed: false });
+  } catch {
+    // The planner logs its own add failures; the fallback tick runs the scan.
+  }
+}
+
+/**
+ * Review F1: the registered `every` of each ENABLED planned scan's scheduler, by planned job name, from a scheduler
+ * listing (`VerifyReport.everyMs` / `ReconcileReport.everyMs`).
+ */
+export function registeredPlannedCadence(
+  jobs: readonly ScanJobDefinition[],
+  isEnabled: (def: ScanJobDefinition) => boolean,
+  everyMs: Readonly<Record<string, number>>,
+): Map<PlannedScanJobName, number> {
+  const registered = new Map<PlannedScanJobName, number>();
+  for (const def of jobs) {
+    const planned = plannedScanJob(def.jobName);
+    if (!planned || !isEnabled(def)) continue;
+    const every = everyMs[schedulerIdOf(def)];
+    if (every !== undefined) registered.set(planned.jobName, every);
+  }
+  return registered;
+}
+
+/**
+ * Review F1 (flag mismatch): the registered scheduler state in Redis is the truth. Hands the listed cadence of the planned
+ * scans to the planner after every listing; logs an ERROR when this process's switches and the registered schedulers
+ * disagree (once per change). At boot (`first`) a planner that must plan and cannot fails the start (fail closed: never a
+ * 30 min tick with nobody planning); later passes log it and keep going.
+ */
+export function createRegisteredCadenceCheck(
+  jobs: readonly ScanJobDefinition[],
+  isEnabled: (def: ScanJobDefinition) => boolean,
+  adopter: () => BusinessScanCadenceAdopter | null,
+  logger: Pick<Logger, 'error' | 'log'>,
+): (everyMs: Readonly<Record<string, number>>, first: boolean) => void {
+  let last = '';
+  return (everyMs, first) => {
+    const planner = adopter();
+    if (!planner) {
+      // Review F1 follow-up (fail closed): no planner in this process (BusinessScanWakeModule missing) while a planned scan
+      // is registered slower than any pre-B2 interval it may have — nobody would plan it and it would run only at that tick.
+      const unplanned = [...registeredPlannedCadence(jobs, isEnabled, everyMs)].filter(([jobName, every]) => every > maxPreB2IntervalMs(jobName));
+      if (unplanned.length === 0) return;
+      const message =
+        'business scan planning: no planner in this Worker, but the registered fallback scheduler of ' +
+        unplanned.map(([jobName, every]) => `${jobName} (every ${every} ms)`).join(', ') +
+        ' is slower than its interval: those scans would run only at that tick';
+      if (first) throw new Error(message);
+      logger.error(message);
+      return;
+    }
+    let disagreements: string[];
+    try {
+      disagreements = planner.adoptRegisteredCadence(registeredPlannedCadence(jobs, isEnabled, everyMs)).disagreements;
+    } catch (error) {
+      const message = `business scan planning: cannot plan the scans whose registered fallback scheduler is slower than their interval (${(error as Error)?.name ?? 'Error'}: ${(error as Error)?.message ?? ''})`;
+      if (first) throw new Error(message);
+      logger.error(`${message}; those scans run only at the registered fallback tick`);
+      return;
+    }
+    const signature = disagreements.join('; ');
+    if (signature && signature !== last) {
+      logger.error(
+        `business scan planning DISAGREES with the registered schedulers (the registered cadence wins): ${signature}. ` +
+          'Set WORKER_BUSINESS_SCAN_PLANNING / WORKER_BUSINESS_SCAN_FALLBACK_SECONDS identically on the API and the Worker.',
+      );
+    } else if (!signature && last) {
+      logger.log('business scan planning now agrees with the registered schedulers');
+    }
+    last = signature;
   };
 }
 
@@ -272,6 +372,11 @@ export interface BullmqSchedulerDeps {
    * them only after the last start-up gate passed. Default true: unchanged.
    */
   autorunScanWorkers?: boolean;
+  /**
+   * Idle-quiet B2 review F1/F2: the business-scan planner (default: the one this process registered —
+   * BusinessScanWakeService, through the contract's process registry; null: none). Test seam.
+   */
+  cadenceAdopter?: () => BusinessScanCadenceAdopter | null;
 }
 
 export interface BullmqScheduler {
@@ -378,9 +483,12 @@ async function startOnScanLock(
       .expire(WORKER_SCHEDULER_STATUS_KEY, Math.max(180, Math.ceil((deps.reconcileMs * 3) / 1000)))
       .exec()
       .catch(() => undefined);
+  const adopter = deps.cadenceAdopter ?? currentBusinessScanCadenceAdopter;
+  const checkRegisteredCadence = createRegisteredCadenceCheck(deps.jobs, isEnabled, adopter, logger);
   let lastMissing = '';
   function onVerified(report: VerifyReport, first: boolean): void {
     void writeVerifyStatus(report);
+    checkRegisteredCadence(report.everyMs, first);
     if (report.missing.length === 0) {
       runtime.markReconcileOk();
       if (first || lastMissing) {
@@ -399,6 +507,7 @@ async function startOnScanLock(
   const registers = deps.registerSchedulers !== false;
   if (registers) {
     const first = await manager.reconcile();
+    checkRegisteredCadence(first.everyMs, true);
     runtime.markReconcileOk();
     await writeStatus(first);
     logger.log(
@@ -434,6 +543,7 @@ async function startOnScanLock(
       runtime,
       lock: (schedulerId, work) => scanLock.run(schedulerId, work),
       recordOutcome,
+      planner: adopter,
     });
     const worker = new Worker(
       queue,
@@ -460,6 +570,7 @@ async function startOnScanLock(
   if (registers) {
     manager.startPeriodic(deps.reconcileMs, (result) => {
       if (result.ok) {
+        checkRegisteredCadence(result.report.everyMs, false);
         runtime.markReconcileOk();
         void writeStatus(result.report);
       } else {

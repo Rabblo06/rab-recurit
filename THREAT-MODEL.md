@@ -13132,3 +13132,80 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   a per-tenant size signal visible only to the operator running it; the output must not be shared with tenants.
 - **Residual:** the token step remains table-wide (system scope), as before; its window is fixed in SQL and it never touches
   a tenant-scoped table.
+
+## 2026-12-08 — Idle-quiet B2: business timers as BullMQ fallback schedulers + next-due delayed jobs (branch perf/idle-business-timers; no migration; new read-only SQL)
+
+- **Asset:** the nine business scans that act on attendance, offers, shifts and reports (offer expiry, manager confirmation
+  timeout, replacement staff, shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, pre-shift report
+  scheduler, final timesheet), and an idle PostgreSQL (Neon scale-to-zero).
+- **Change:** only WHEN a scan runs, never WHAT it checks. With WORKER_SCHEDULER=bullmq, WORKER_SHIFT_SCAN_MODE=separate and
+  WORKER_BUSINESS_SCAN_PLANNING=on (default), each scan keeps ONE scheduler, now an epoch-aligned fallback tick
+  (WORKER_BUSINESS_SCAN_FALLBACK_SECONDS, default 1800, bounds 900–3600), and after every run the Worker adds a delayed
+  one-shot run of the SAME job at the next due time found by a read-only query. A committed write that can bring a due time
+  nearer (its audit action, `BUSINESS_SCAN_WAKES`) adds a run at the end of the scan's pre-B2 interval bucket. A run that
+  failed, did work or found overdue rows retries one pre-B2 interval later. `off` is exactly the pre-B2 behaviour.
+- **Unchanged (by construction):** every planned/woken/boot run is the scan's own job: the queue registry's template (system
+  scope, registered job name, metadata-only payload `{ v: 1 }`, scan options), the same processor, overlap guard, scan lock,
+  `discoverInWorkspaces` walk, tenant binding (SET LOCAL), RLS and payroll lock. No organisation, record or user id reaches
+  Redis (deterministic ids are `crewflow-<plan|wake|boot>.<jobName>.<time bucket>`). The cycles, their SQL and their results
+  are byte-for-byte the same; `runPlannedScan` returns the cycle result unchanged and rethrows its error.
+- **New SQL (read only, worker context, inside the existing READ ONLY tenant transaction per workspace):** one `SELECT
+  EXTRACT(EPOCH FROM (min(<due>) - clock_timestamp())) * 1000 AS due_in_ms` per planned scan with a due time, defined next to
+  the scan's own discovery in its job file (offer-expiry.job.ts, late-clock-in.job.ts, shift-monitor.job.ts,
+  attendance-monitor.job.ts, shift-report-scheduler.job.ts). Values are bound parameters; tables come from businessTables.
+  No write, no new function, no migration, no grant.
+- **Fail closed:** a next-due query that fails, an unknown result, a failed cycle → a retry at the pre-B2 interval; a refused
+  Redis add → the fallback tick (≤ fallback). Malformed WORKER_BUSINESS_SCAN_* refuses to boot (validator + resolver). The
+  scheduler can never be planned to "never": the fallback scheduler always exists.
+- **Threats considered:** (1) a wake used to flood the Worker: wakes are bucketed to the pre-B2 interval and deduplicated
+  by id, so a burst of writes never runs a scan more often than the old tick; (2) a planned job id swallowed by BullMQ's
+  completed-job retention (1 h): the plan bucket is always after the bucket of the run that makes it; (3) payload injection:
+  the registry template is the only payload; (4) the hook failing an audited write: `wakeBusinessScansAfterCommit` never
+  throws and never awaits Redis, and publishes only after the outermost commit (never on rollback).
+- **Flag mismatch (review F1, closed):** the registered scheduler in Redis is the truth. At boot and after every
+  verify/reconcile pass the Worker reads the registered `every` of each enabled planned scan's scheduler (the same
+  read-only `getJobSchedulers` listing verify already does; reconcile reports what it just wrote) and hands it to the
+  planner (`adoptRegisteredCadence`, rule `registeredCadenceDecision`): a registered tick slower than the scan's own
+  WORKER_<JOB>_INTERVAL_SECONDS means the scan IS planned here whatever this Worker's switch says (the producer opens on
+  demand, and planning assumes the registered tick as its fallback, or the slower of the two); a registered tick at the
+  pre-B2 interval leaves the Worker's own switch in charge. Any disagreement is logged as an ERROR (once per change). A
+  planner that must plan and cannot (malformed interval) fails the Worker's boot; on a later pass it is logged and the
+  fallback tick keeps running. A Worker with NO planner at all (BusinessScanWakeModule missing from WorkerModule) while a
+  planned scan is registered slower than the longest interval that scan may be configured to is refused at boot the same
+  way, and logged as an ERROR on later passes. A scan this Worker starts planning gets one immediate run (the scheduler
+  manager's boot id for the registered slot, so replicas add it once), so planning starts at once, not at the next tick. A Worker with planning off behind an API with planning on therefore keeps the pre-B2
+  cadence (planned runs) instead of a 30 min tick. Both processes still read one shared compose block
+  (x-crewflow-optional-env in docker-compose.production.yml) so they normally agree.
+- **Skipped runs (review F2):** a run of a planned scan that is skipped (`skipped-running`: this process is already running
+  it; `skipped-locked`: another replica holds its scan lock) adds one retry at the pre-B2 interval, so a wake or plan that
+  landed during the other run is not lost to the fallback tick. Bounded: at most one add per skipped job, deduplicated by id.
+- **Not-yet-routable workspaces (flagged):** the next-due queries walk the same routable workspaces as the scans
+  (`discoverInWorkspaces`). A workspace that is not routable yet (schema still being provisioned) contributes no due time;
+  once it becomes routable its rows are seen at the next planned run of the scan or the next fallback tick, i.e. up to the
+  fallback (≤ 1800 s; was ≤ the pre-B2 interval). Writes in it that record a mapped audit action still wake the scans.
+- **No-show next-due filters must stay in step with the processor (flagged):** the shift monitor's provisional no-show
+  branch of `nextShiftMonitorDueInWorkspace` adds `NOT EXISTS attendance` and `NOT EXISTS core.worker_event 'no-show:<id>'`
+  to the discovery predicate, because the processor (`flagNoShowLoaded`) skips exactly those rows (an attendance row, or an
+  already claimed no-show). If the processor's skip conditions change, these filters must change with them: a filter the
+  processor does not apply would hide a row it would flag (it then waits for the fallback tick); a skip the filter misses
+  only keeps the scan on its pre-B2 retry cadence. The F3 parity spec pins discovery vs next-due for this branch.
+- **Residual (timing, flagged):** a due time is acted on ≈ 2 s + BullMQ latency after it passes (was: up to one pre-B2
+  interval); a write not mapped to a wake (or a lost wake) is seen at the next planned run or fallback tick (≤ 1800 s;
+  was ≤ the pre-B2 interval); an overdue provisional no-show older than 24 h that the scan still skips is re-checked at
+  the fallback tick; payroll period attention and staff document expiry move phase once (to their aligned slot, at most
+  one interval later); turning planning off again, or a rollback to a pre-B2 API, keeps each scan's already-planned
+  fallback run (≤ 1800 s away) before the pre-B2 interval resumes (a scheduler's next run is never pulled forward, the
+  rolling-deploy invariant).
+- **Tests:** business-scan-planning.contract.spec.ts (rule, bounds, ids, every wake key is a real audit action),
+  business-scan-wake.service.spec.ts (off = no Redis; after the outermost commit only, never on rollback; one task per
+  transaction; metadata-only payload; re-plan on write is earlier; plan id never reuses the running bucket; failing add
+  swallowed; malformed interval refuses), business-scan-planning.spec.ts (fallback 1800 s per planned job, off/interval/
+  combined unchanged; fake clock: zero queries between fallback ticks, fires at the due time, wake earlier, retry on work;
+  runPlannedScan returns/rethrows unchanged; SQL pins), scheduler-registration.spec.ts (aligned slot, one boot run, no
+  re-align on a second pass, shortened interval takes effect within one new interval), late-clock-in-correctness
+  integration (every next-due query runs on a real workspace schema; late clock-in due at start + grace, flagged once due;
+  review F3 parity: for six time-driven scans, at five clock offsets, the scan's own discovery is non-empty exactly when
+  due_in_ms <= 0). Review follow-ups: registered-cadence adoption (wake service spec: registered every=1800000 with the
+  Worker switch off enables the planner; contract spec: the decision table; scheduler spec: boot fails when it cannot
+  plan, disagreements logged once), skipped-run retry, a non-finite due time plans a retry, and every audit action
+  recorded by the wake-source services is mapped to the scans it feeds or listed as not waking (with a reason).
