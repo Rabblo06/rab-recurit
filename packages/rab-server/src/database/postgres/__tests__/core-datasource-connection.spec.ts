@@ -41,7 +41,7 @@ describe('core.datasource connection fields (factory)', () => {
       query_timeout: 30_000,
       connectionTimeoutMillis: 10_000,
       keepAlive: true,
-      options: '-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000',
+      options: '-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
       application_name: 'crewflow-api',
     });
     expect(o.migrationsTableName).toBe('core.migrations');
@@ -54,7 +54,7 @@ describe('core.datasource connection fields (factory)', () => {
     expect(legacy.username).toBe('crewflow');
     expect(legacy.extra).toMatchObject({
       query_timeout: 960_000,
-      options: '-c statement_timeout=900000 -c idle_in_transaction_session_timeout=60000',
+      options: '-c statement_timeout=900000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
       application_name: 'crewflow-migrate',
     });
     delete process.env.DATABASE_URL;
