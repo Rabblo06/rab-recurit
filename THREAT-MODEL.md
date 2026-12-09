@@ -13189,3 +13189,48 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     the check's NO_RLS list; crewflow_owner and crewflow see zero `core.organisation` / `core.role_permission` rows without
     context, `core.worker_list_organisations` lists the organisation; the check passes on the tree. Passed in the production
     owner-login layout (HWS off) and the post-HWS-cutover layout.
+
+## 2026-12-09 — role-wide CEO permission categories (branch feat/role-wide-ceo-categories; migration RoleWideCategories1786724250000 + 0.8.0 instance command FlagCeoRoleWideCategories_1786724260000; §76a revision-2 SQL, owner-approved)
+- **What changes.** A catalogue key may declare a role-wide category (`core.permission.role_wide_category`, `settings` or
+  `ai`, NULL by default), and the organisation's system CEO role holds categories (`core.role.role_wide_categories`). A
+  categorised key then reaches every flagged CEO without a per-organisation `role_permission` row. Today exactly three keys
+  are categorised: `settings.view`, `ai.use`, `ai.agents.manage`; all three are explicit CEO grants already, so no CEO's
+  effective permissions change. Effective permissions now have ONE definition, `core.effective_permission_keys(uuid)`
+  (SECURITY INVOKER, search_path pinned, EXECUTE for crewflow and crewflow_app only), called by PermissionsService (the
+  memoised set, the per-flag check, `assertPermissionTx`) and by the request security snapshot.
+- **Actor → action → consequence, and the controls (denial first).**
+  - A later migration categorises a money, pay, AI-spend or authority key (so every CEO silently gains it) → refused
+    (23514) by three CHECKs on `core.permission`: the prefix denylist (payroll, payslip, manager, venue_manager, user, role,
+    attendance, offer, venue, staff, staff_document, report, audit, schedule, staffing_request, review, dashboard), the
+    explicit list (`settings.edit`, `ai.settings`) and the money / AI-spend word patterns; the category must equal the key's
+    prefix. Proven over every catalogue key (role-wide-categories.integration.spec.ts T2: only the three approved keys can
+    be categorised).
+  - The runtime login (a request, a job, an AI tool; crewflow_owner in the owner-login layout, crewflow_app separated)
+    widens or narrows a CEO role's categories → refused (42501) by `core.role_wide_categories_guard()`: only
+    `current_user = 'crewflow'` (a migration or the upgrade command, which SET ROLE crewflow) may change the column, and
+    every change bumps `permission_version` by +1. An INSERT gets `{settings, ai}` for the organisation's system CEO role and
+    `{}` for every other role, whatever it asked for. Any role other than the organisation-level, non-agent, system `ceo`
+    role is refused categories by `role_wide_categories_ceo_only`.
+  - A per-user revoke must still win → a revoke of a key removes it; a revoke of any key of a category also switches that
+    category's role-wide expansion off for that user (owner decision Q4), never explicit grants and never the other
+    category (T5, T6).
+  - A stale cached grant after a catalogue change (no version counter moves when a key joins or leaves a category, or is
+    deleted) → the content fingerprint of the categorised catalogue rows (`ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL`) is a term of
+    the auth-context cache key, the realtime re-admission vector and the AI access fingerprint (T9: the key changes and the
+    CEO loses a key that left the category on the next read).
+  - Cross-tenant reach → the function reads under the caller's RLS; another organisation bound, or none, returns zero rows
+    (T10). Role-wide keys are guard/service checks only: no RLS policy or SQL function checks a categorised key by literal
+    (T12 scans every core and workspace policy and function; `manager.manage`, the one key checked by literal, can never be
+    categorised, so D101 / F1 are unchanged).
+  - The upgrade command run by the wrong session → it is an organisation command on Agent 4's runner (one transaction per
+    organisation as crewflow, organisation bound, writes limited to `core.role`); in any other role its UPDATE is refused by
+    the guard (42501) and nothing changes (T16). It only fills CEO roles with no category (never narrows a later decision),
+    with an explicit `organisation_id = $1` in every statement, per organisation (enumerated through
+    `core.worker_list_organisations`, so an organisation with no workspace is covered), checks its own post-condition
+    (`UNFLAGGED` refusal), and a failed organisation is rolled back and held back on its own by the runner
+    (`core.upgrade_organisation_step`) until a later start succeeds.
+- **Security trade-off (accepted by the owner, §76a §8).** A categorised catalogue row reaches every flagged CEO without a
+  reviewed per-key grant step. Residual: the CHECK patterns are a tripwire, not a classifier; a pay- or spend-related key
+  with an innocent name inside `ai.*` / `settings.*` would pass the CHECK and relies on review. In the owner-login layout
+  the runtime login is a member of crewflow and could `SET ROLE crewflow` explicitly, so there the guard stops accidental
+  writes by application code, at the same trust level as every other crewflow-only control in that layout.

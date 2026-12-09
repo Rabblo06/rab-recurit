@@ -250,6 +250,8 @@ execute|deployment_identity_bind(text,uuid,text,text,uuid,text[])|crewflow|false
 execute|deployment_identity_check()|PUBLIC|false
 execute|deployment_identity_check()|crewflow_app|true
 execute|deployment_identity_check()|crewflow|true
+execute|effective_permission_keys(uuid)|crewflow_app|true
+execute|effective_permission_keys(uuid)|crewflow|true
 execute|email_outbox_scrub_secret_body()|crewflow_app|false
 execute|email_outbox_scrub_secret_body()|crewflow|true
 execute|email_registered_in_another_organisation(text)|PUBLIC|false
@@ -506,6 +508,8 @@ execute|resolve_released_host_label(text)|crewflow|false
 execute|resolve_workspace_by_host_label(text)|PUBLIC|false
 execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
+execute|role_wide_categories_guard()|crewflow_app|false
+execute|role_wide_categories_guard()|crewflow|true
 execute|staff_document_guard()|crewflow_app|false
 execute|staff_document_guard()|crewflow|true
 execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
@@ -672,6 +676,7 @@ owner|function|current_uid()|rab_secure_owner|definer=false
 owner|function|current_workspace()|rab_secure_owner|definer=false
 owner|function|deployment_identity_bind(text,uuid,text,text,uuid,text[])|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|deployment_identity_check()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|effective_permission_keys(uuid)|crewflow|definer=false
 owner|function|email_outbox_scrub_secret_body()|crewflow|definer=false
 owner|function|email_registered_in_another_organisation(text)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|enforce_member_role_permission_allowlist()|crewflow|definer=false
@@ -769,6 +774,7 @@ owner|function|resolve_membership_for_session(uuid)|rab_secure_owner|definer=tru
 owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|role_wide_categories_guard()|crewflow|definer=false
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp

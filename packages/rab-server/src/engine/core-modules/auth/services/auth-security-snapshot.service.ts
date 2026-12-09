@@ -230,10 +230,9 @@ export class AuthSecuritySnapshotService {
    * ONE statement for every remaining security input: account status/must-reset (`core."user"`),
    * roles (`core.user_role`/`core.role`), platform-admin (the existing, unmodified
    * `core.is_active_platform_admin` SECURITY DEFINER function), maintenance mode
-   * (`core.platform_config`), and effective permissions (`core.user_role` → `core.role_permission`
-   * → `core.permission`, overridden by `core.user_permission_override` — the exact same
-   * override-then-role precedence `PermissionsService.userHasPermissionTx` already implements,
-   * generalised here to every permission key at once instead of one at a time).
+   * (`core.platform_config`), and effective permissions (`core.effective_permission_keys`, §76a: the
+   * one definition `PermissionsService` also calls — role grants, the CEO role's role-wide categories,
+   * per-user overrides — so the guard and the service can never disagree).
    *
    * CTEs purely for readability — this is one SQL statement, not several round trips. Kept as a
    * single query deliberately (P1C §8: "do not create an unreadable giant query simply to reach
@@ -261,27 +260,11 @@ export class AuthSecuritySnapshotService {
        org_suspension AS (
          SELECT suspended_at FROM core.organisation WHERE id = $2
        ),
-       role_perms AS (
-         SELECT DISTINCT p.key
-           FROM core.user_role ur
-           -- Only roles visible under RLS (G5): another workspace's custom role never contributes here.
-           JOIN core.role r ON r.id = ur.role_id
-           JOIN core.role_permission rp ON rp.role_id = ur.role_id
-           JOIN core.permission p ON p.id = rp.permission_id
-          WHERE ur.user_id = $1
-       ),
-       overrides AS (
-         SELECT p.key, upo.effect
-           FROM core.user_permission_override upo
-           JOIN core.permission p ON p.id = upo.permission_id
-          WHERE upo.user_id = $1
-       ),
        effective AS (
-         SELECT array_agg(DISTINCT key) AS keys FROM (
-           SELECT key FROM role_perms WHERE key NOT IN (SELECT key FROM overrides WHERE effect = 'revoke')
-           UNION
-           SELECT key FROM overrides WHERE effect = 'grant'
-         ) combined
+         -- §76a: THE single definition (core.effective_permission_keys, SECURITY INVOKER: this transaction's RLS applies):
+         -- role grants visible under RLS (G5) plus the CEO role's role-wide category keys, minus revokes (a revoke in a
+         -- category also switches that category's role-wide expansion off), plus grants.
+         SELECT array_agg(k) AS keys FROM core.effective_permission_keys($1) AS k
        )
        SELECT
          (SELECT status FROM user_row) AS status,

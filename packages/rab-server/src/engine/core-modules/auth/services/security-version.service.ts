@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { Organisation, PlatformAdmin, Role, User } from '../../identity/entities';
 import { forgetTxPermissions } from '../../permissions/tx-permission-memo';
+import { ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL } from '../../../../database/typeorm/core/role-wide-categories-sql';
 
 /**
  * P1D — the authoritative security-version bump/read primitives. See
@@ -81,6 +82,10 @@ export class SecurityVersionService {
    * override term, `ai-access.service.ts`). Any INSERT, UPDATE of `effect` or DELETE by any path (a future service, operator
    * SQL, a migration) changes it, with nothing to remember. Its format is `<count>-<md5 | 0>` (no `.` or `:`, so it
    * can sit in a cache key). Read under RLS like every other term.
+   *
+   * `roleWideCatalogueFingerprint` (§76a): the same content-derived idea for the role-wide categories: which catalogue keys
+   * are role-wide is not versioned anywhere, so the term is a hash of the categorised `core.permission` rows themselves
+   * (global reference data, no RLS). A key added to or removed from a category, or a deleted categorised key, is a new term.
    */
   async readVector(
     manager: EntityManager,
@@ -95,8 +100,10 @@ export class SecurityVersionService {
         platform_admin_version: string;
         organisation_version: string | null;
         permission_override_fingerprint: string | null;
+        role_wide_catalogue_fingerprint: string | null;
       }>
     >(
+      // sql-injection-reviewed: the only interpolation is ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL, a module constant; every request value is a bound $n parameter.
       `SELECT
          (SELECT security_version FROM core.user_session WHERE id = $1) AS session_version,
          (SELECT security_version FROM core."user" WHERE id = $2) AS user_version,
@@ -108,7 +115,8 @@ export class SecurityVersionService {
          COALESCE((SELECT security_version FROM core.platform_admin WHERE user_id = $2), 0) AS platform_admin_version,
          (SELECT security_version FROM core.organisation WHERE id = $3) AS organisation_version,
          (SELECT count(*)::text || '-' || coalesce(md5(string_agg(o.permission_id::text || o.effect, ',' ORDER BY o.permission_id)), '0')
-            FROM core.user_permission_override o WHERE o.user_id = $2) AS permission_override_fingerprint`,
+            FROM core.user_permission_override o WHERE o.user_id = $2) AS permission_override_fingerprint,
+         ${ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL} AS role_wide_catalogue_fingerprint`,
       [params.sessionId, params.userId, params.organisationId, params.workspaceId],
     );
     return {
@@ -126,6 +134,8 @@ export class SecurityVersionService {
       // readable override set. Two unreadable reads would both give 'x', so they could share a key only if every other
       // vector term matched as well.
       permissionOverrideFingerprint: row?.permission_override_fingerprint ?? 'x',
+      // §76a: same reasoning; 'x' never matches a readable catalogue.
+      roleWideCatalogueFingerprint: row?.role_wide_catalogue_fingerprint ?? 'x',
     };
   }
 }
@@ -144,4 +154,10 @@ export interface SecurityVersionVector {
   organisationVersion: number | null;
   /** SC-03: `<count>-<md5 of (permission_id, effect) | 0>` over the user's `user_permission_override` rows; 'x' = unreadable. */
   permissionOverrideFingerprint: string;
+  /**
+   * §76a role-wide categories: `<count>-<md5 of (permission id, category) | 0>` over the categorised `core.permission` rows;
+   * 'x' = unreadable. Adding a key to a category, removing one or deleting a categorised key changes CEOs' effective
+   * permissions without moving any version counter, so this content term makes every such change a new cache key.
+   */
+  roleWideCatalogueFingerprint: string;
 }

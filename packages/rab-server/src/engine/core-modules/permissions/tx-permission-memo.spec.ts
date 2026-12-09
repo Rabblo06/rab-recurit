@@ -93,9 +93,11 @@ describe('C5 transaction-local permission set', () => {
     for (const { svc, manager } of cases) {
       await svc.userHasPermissionTx(manager, ctx, 'staff.view');
       await svc.userHasPermissionTx(manager, ctx, 'staff.view');
-      // The original two-query path each time: no fill statement at all.
-      expect(manager.query).not.toHaveBeenCalled();
-      expect(manager.createQueryBuilder).toHaveBeenCalledTimes(4);
+      // The per-flag path each time (§76a: one EXISTS over core.effective_permission_keys): no fill statement at all.
+      expect(manager.query).toHaveBeenCalledTimes(2);
+      for (const [sql] of manager.query.mock.calls as Array<[string]>) {
+        expect(sql).toBe('SELECT EXISTS (SELECT 1 FROM core.effective_permission_keys($1) AS k WHERE k = $2) AS held');
+      }
     }
   });
 
