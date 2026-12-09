@@ -310,3 +310,57 @@ node check-thresholds.mjs results/<label>/load.json
 
 CI runs a two-minute smoke of the same mix on every server change (`.github/workflows/ci-perf-smoke.yaml`, not a required
 gate): 300 staff, 3,000 shifts, development mode, failing only on 5xx / refused flows or a p95 above 1.5 s.
+
+## 8. Local re-run with the fixes merged (2026-12-09; a laptop, not a capacity measurement)
+
+**Stack.** origin/main plus #322 (JIT off), #323, #324, #325, #312 (renumbered 1786723750000), #391 and this PR, all merged locally.
+- **Data:** 2,000 staff and 20,000 shifts; 35,912 attendance rows and 17,955 finalised reports in one workspace. HWS is off as in production; the cutover sentinel was removed on the disposable database (see ci-perf-smoke).
+- **Database:** PostgreSQL 16 in a container capped at 192 MB, with `shared_buffers=24MB`.
+- **API:** one process on ts-node (transpile-only), 512 MB heap, pool 10, on the same Windows laptop as the load generator and other work. No Worker ran.
+- **Phases:** `warmup:60:0.5, peak:420:1, spike:120:2, recovery:60:1`, at the §2 rates.
+
+**Peak (1.0x, 7 min), per endpoint**, in ms (p50 / p95 / p99). The error rate is 0 % on every endpoint except one:
+`POST /payroll/runs/prepare` (n=1) hit the client's 30 s timeout.
+
+| Endpoint | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| GET /payroll/period | 771 | 3,247 | 3,500 |
+| GET /attendance (page 1, 50) | 707 | 3,210 | 4,589 |
+| GET /search | 361 | 3,030 | 4,010 |
+| GET /offers (page 1, 50) | 776 | 2,634 | 4,380 |
+| GET /payroll/me/payslips | 241 | 2,134 | 3,247 |
+| POST /offers/:id/confirm | 134 | 1,630 | 3,891 |
+| GET /dashboard/summary | 76 | 1,514 | 3,472 |
+| GET /staff (page 1, 50) | 84 | 1,416 | 3,433 |
+| POST /offers/:id/accept | 112 | 1,331 | 2,983 |
+| GET /notifications/unread-count | 30 | 1,246 | 2,516 |
+| GET /shifts (page 1, 50) | 81 | 1,085 | 3,382 |
+| GET /payroll/records (pending) | 730 | 1,059 | 2,992 |
+| GET /attendance/me/history | 110 | 1,041 | 2,686 |
+| GET /payroll/me/statements | 130 | 1,040 | 2,616 |
+| GET /shifts (this week) | 61 | 1,029 | 3,373 |
+| GET /shifts/:id | 43 | 1,022 | 3,810 |
+| GET /staff?q= | 74 | 1,009 | 3,199 |
+| POST /attendance/clock-in | 203 | 977 | 2,826 |
+| POST /attendance/check-in | 130 | 907 | 2,174 |
+| GET /attendance/me/active | 72 | 902 | 2,531 |
+| POST /attendance/clock-out | 286 | 842 | 3,450 |
+| GET /offers/mine | 95 | 763 | 2,608 |
+| GET /attendance/report/shifts | 207 | 674 | 3,820 |
+| GET /notifications | 31 | 634 | 2,355 |
+| GET /auth/me | 33 | 542 | 2,419 |
+| POST /offers/:id/decline | 99 | 470 | 2,731 |
+| GET /payroll/runs | 99 | 227 | 3,272 |
+
+**Verdict against §3 (p95 < 500 ms, p99 < 1,000 ms): not met on this stack.** The medians are low, but the tails are not.
+- The database container averaged 251 % CPU during the peak and sat at 160 to 178 MB of its 192 MB.
+- The spike (2x) saturated it: p95 was 14 to 24 s on every group, with a 0.2 to 1.3 % timeout rate in the manager reads and writes.
+- On this hardware these numbers show where the queue forms. They do not show production capacity. The production-shaped measurement remains §1 to §5 on ibox2, and the re-run with the fixes belongs on that box or the DigitalOcean target.
+
+**Harness artefacts at this reduced scale. These are not server errors.**
+- `POST /auth/login` returned 401 for all 84 attempts, because the mix logs in as `perf4001` to `perf5000`, which exist only at 5,000 staff.
+- `POST /shifts/with-offers` returned 400 for all 63 attempts, because the mix reads staff ids from `/staff` pages 60 to 65, which are empty at 2,000 staff.
+
+**#312 index evidence on the same data**, `EXPLAIN ANALYZE` as the runtime login under RLS:
+- The #391 keys statement takes 3.4 ms with `attendance_workspace_clock_in_idx` and 432 ms without it.
+- The #325 shift-report list takes 161 ms with `email_outbox_attachment_file_idx` and 105.8 s without it (17,955 finalised reports, each with one sent e-mail).
