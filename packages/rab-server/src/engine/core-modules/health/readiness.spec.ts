@@ -17,6 +17,7 @@ import {
 } from './readiness.service';
 import { registerSecurityReadiness, resetSecurityReadinessForTests } from './security-readiness';
 import { UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
+import { applyGlobalValidationPipe } from '../../utils/global-validation-pipe';
 
 /**
  * Idle-quiet (perf/idle-health-readyz): /healthz is process-alive only (no Postgres, no Redis), /readyz carries every check
@@ -72,7 +73,7 @@ async function harness(opts: { upgrades?: UpgradeStatusService | null; redisDown
       ReadinessService,
     ],
   }).compile();
-  const app: INestApplication = moduleRef.createNestApplication({ logger: false });
+  const app: INestApplication = applyGlobalValidationPipe(moduleRef.createNestApplication({ logger: false }));
   await app.init();
   return { app, db, loginFactory, redisPing, upgrades };
 }
@@ -146,6 +147,9 @@ describe('/healthz is process-alive only; /readyz is cached readiness', () => {
   it('/readyz: concurrent requests on an expired window share one probe set (single flight)', async () => {
     const h = await harness();
     app = h.app;
+    // Listen once up front: handed an unbound server, supertest calls listen(0) per request, and twenty concurrent
+    // listen() calls on one server reset connections (ECONNRESET on a loaded CI runner).
+    await app.listen(0, '127.0.0.1');
     const statuses = await Promise.all(Array.from({ length: 20 }, async () => (await request(app!.getHttpServer()).get('/readyz')).status));
     expect(statuses.every((s) => s === 200)).toBe(true);
     expect(h.db.pingCheck).toHaveBeenCalledTimes(1);
