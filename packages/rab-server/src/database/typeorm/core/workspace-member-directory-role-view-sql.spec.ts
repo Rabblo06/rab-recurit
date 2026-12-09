@@ -72,7 +72,7 @@ describe('WorkspaceMemberDirectoryRoleView SQL (decision 103)', () => {
     const roleView = fn.indexOf("RAISE EXCEPTION 'role.view required' USING ERRCODE = '42501'");
     const paging = fn.indexOf("RAISE EXCEPTION 'Invalid pagination'");
     const on = fn.indexOf("PERFORM pg_catalog.set_config('rab.member_directory', 'on', true);");
-    const read = fn.indexOf('FROM core.workspace_membership m JOIN core."user" u');
+    const read = fn.lastIndexOf('FROM core.workspace_membership m JOIN core."user" u'); // the first occurrence is the membership check
     expect([membership, roleView, paging, on, read].every((i) => i > 0)).toBe(true);
     expect(membership < roleView && roleView < paging && paging < on && on < read).toBe(true);
     expect(fn.match(/role\.view required/g)).toHaveLength(1);
