@@ -53,17 +53,20 @@ runs:
         mkdir -p "${RUNNER_TEMP}/disposable-pg"
         printf '%s' "${su_pass}" > "${RUNNER_TEMP}/disposable-pg/su_pass"
         chmod 644 "${RUNNER_TEMP}/disposable-pg/su_pass"
-        pg_args=(--name disposable-postgres -p 127.0.0.1:5432:5432
-          -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro"
-          -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres
-          "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048)
+        # The same arguments in both branches, written out: tools/check-image-pins.cjs must see the image word itself.
         if [ -z "${RESTORE_ARCHIVE}" ]; then
-          docker run -d "${pg_args[@]}" > /dev/null
+          docker run -d --name disposable-postgres -p 127.0.0.1:5432:5432 \
+            -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
+            -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
+            "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
         else
           [ -f "${RESTORE_ARCHIVE}" ] || { echo "restore archive not found" >&2; exit 1; }
           # The data directory goes into the container's own volume before its first start; -a keeps the archive's
           # owner (the image's postgres user) and modes. The entrypoint finds PG_VERSION and skips initdb.
-          docker create "${pg_args[@]}" > /dev/null
+          docker create --name disposable-postgres -p 127.0.0.1:5432:5432 \
+            -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
+            -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
+            "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
           zstd -q -dc "${RESTORE_ARCHIVE}" | docker cp -a - disposable-postgres:/var/lib/postgresql/
           docker start disposable-postgres > /dev/null
         fi
