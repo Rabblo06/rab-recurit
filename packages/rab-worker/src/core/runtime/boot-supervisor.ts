@@ -298,7 +298,10 @@ export interface RefusalCloseOptions {
 }
 
 export interface RefusalHold {
-  /** Registers a resource to close if the start-up is refused after it was opened. Job stoppers first, the rest in reverse. */
+  /**
+   * Registers a resource to close if the start-up is refused after it was opened. Job stoppers first, the rest in reverse.
+   * Once the hold has begun, the resource is closed at once instead.
+   */
   onRefusal(close: () => unknown, options?: RefusalCloseOptions): void;
   /**
    * Logs `line` (once), closes every registered resource, removes the heartbeat file and stays up. Never resolves. With
@@ -344,8 +347,29 @@ export function createRefusalHold(deps: RefusalHoldDeps = {}): RefusalHold {
     return ok;
   };
 
+  // A resource registered after the hold began (a step that was still finishing when another refused) is closed at once,
+  // under the same bound, never parked in a list that already ran. If it cannot be closed: exit, as for the others.
+  const closeLate = async (close: () => unknown): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    const closed = await Promise.race([
+      attempt(close),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), releaseTimeoutMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!closed) {
+      log('[worker-boot] refused, and a resource opened during the refusal could not be closed: exiting so no job can run');
+      exit(1);
+    }
+  };
+
   return {
     onRefusal(close, options = {}) {
+      if (holding) {
+        void closeLate(close).catch(() => undefined);
+        return;
+      }
       (options.stopsJobs ? jobStoppers : closers).push(close);
     },
     get held() {

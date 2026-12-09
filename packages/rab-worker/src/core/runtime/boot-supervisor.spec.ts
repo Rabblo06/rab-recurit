@@ -374,6 +374,60 @@ describe('createRefusalHold', () => {
   });
 });
 
+describe('refusal hold: a resource registered after the hold began', () => {
+  it('is closed at once (a step that finished while another refused leaves nothing open)', async () => {
+    const lines: string[] = [];
+    const hold = createRefusalHold({ log: (l) => void lines.push(l), keepAlive: () => undefined, env: {} });
+    const closed: string[] = [];
+    hold.onRefusal(() => void closed.push('early'));
+    void hold.hold('[worker-boot] refused: identity mismatch');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toEqual(['early']);
+    hold.onRefusal(() => void closed.push('late consumer'), { stopsJobs: true });
+    hold.onRefusal(() => void closed.push('late pool'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toEqual(['early', 'late consumer', 'late pool']);
+    expect(lines).toEqual(['[worker-boot] refused: identity mismatch']);
+  });
+
+  it('registered while the hold is still closing the others: closed too, not lost', async () => {
+    const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
+    const closed: string[] = [];
+    let releaseSlow: () => void = () => undefined;
+    hold.onRefusal(() => new Promise<void>((resolve) => (releaseSlow = () => (closed.push('slow'), resolve()))));
+    void hold.hold(null);
+    await new Promise((resolve) => setImmediate(resolve));
+    hold.onRefusal(() => void closed.push('late'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toEqual(['late']);
+    releaseSlow();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toEqual(['late', 'slow']);
+  });
+
+  it('fail closed: a late resource that cannot be closed exits non-zero', async () => {
+    const exits: number[] = [];
+    const lines: string[] = [];
+    const hold = createRefusalHold({
+      log: (l) => void lines.push(l),
+      exit: (code: number): never => {
+        exits.push(code);
+        throw new ExitCalled(code);
+      },
+      keepAlive: () => undefined,
+      env: {},
+    });
+    void hold.hold(null);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(exits).toEqual([]);
+    hold.onRefusal(() => Promise.reject(new Error('close failed')));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(exits).toEqual([1]);
+    expect(lines).toHaveLength(1);
+  });
+});
+
 describe('refusal hold: job processors stop first (security review F2)', () => {
   const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -448,18 +502,18 @@ describe('gated start: no consumer runs before every gate passed (security revie
     const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
     const stopped = () => hold.held;
     await retryTransientBootStep(
-      'workspace provisioning',
-      async () => {
-        expect(runs).toEqual([]);
-        if (provisioningDown-- > 0) throw pgError('57P03');
-      },
-      { ...h.deps, stopped },
-    );
-    await retryTransientBootStep(
       'bullmq scheduler',
       async () => {
         expect(runs).toEqual([]);
         if (preflightDown-- > 0) throw new Error('Connection is closed.');
+      },
+      { ...h.deps, stopped },
+    );
+    await retryTransientBootStep(
+      'workspace provisioning',
+      async () => {
+        expect(runs).toEqual([]);
+        if (provisioningDown-- > 0) throw pgError('57P03');
       },
       { ...h.deps, stopped },
     );
@@ -483,6 +537,61 @@ describe('gated start: no consumer runs before every gate passed (security revie
     expect(startGatedWorkers(workers, { held: () => hold.held, onError: () => undefined })).toBe(0);
     expect(runs).toEqual([]);
     expect(closed).toBe(1);
+  });
+
+  it('no provisioning cycle (tenant DDL) runs while the Redis preflight or the wake listener is still waiting', async () => {
+    const h = retryHarness();
+    const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
+    const stopped = () => hold.held;
+    let provisioningCycles = 0;
+    // The loops' runtime.every runs the first cycle at once: registering them IS starting provisioning.
+    const registerProvisioningLoops = () => void (provisioningCycles += 1);
+    let preflightDown = 2;
+    let listenerDown = 2;
+    const order: string[] = [];
+    await retryTransientBootStep(
+      'bullmq scheduler',
+      async () => {
+        order.push('preflight');
+        expect(provisioningCycles).toBe(0);
+        if (preflightDown-- > 0) throw new Error('Connection is closed.');
+      },
+      { ...h.deps, stopped },
+    );
+    await retryTransientBootStep(
+      'wake listener',
+      async () => {
+        order.push('listener');
+        expect(provisioningCycles).toBe(0);
+        if (listenerDown-- > 0) throw pgError('57P01');
+      },
+      { ...h.deps, stopped },
+    );
+    expect(provisioningCycles).toBe(0);
+    await retryTransientBootStep(
+      'workspace provisioning',
+      async () => {
+        order.push('provisioning');
+        registerProvisioningLoops();
+      },
+      { ...h.deps, stopped },
+    );
+    expect(order).toEqual(['preflight', 'preflight', 'preflight', 'listener', 'listener', 'listener', 'provisioning']);
+    expect(provisioningCycles).toBe(1);
+  });
+
+  it('a refusal in the Redis preflight or the wake listener: the provisioning step never runs, so no cycle ever does', async () => {
+    const h = retryHarness();
+    const hold = createRefusalHold({ log: () => undefined, keepAlive: () => undefined, env: {} });
+    let provisioningCycles = 0;
+    await expect(
+      retryTransientBootStep('wake listener', async () => Promise.reject(named('RuntimeDbRoleError', 'identity mismatch')), { ...h.deps, stopped: () => hold.held }),
+    ).rejects.toMatchObject({ name: 'RuntimeDbRoleError' });
+    void hold.hold('[worker-boot] refused: identity mismatch');
+    await expect(
+      retryTransientBootStep('workspace provisioning', async () => void (provisioningCycles += 1), { ...h.deps, stopped: () => hold.held }),
+    ).rejects.toBeInstanceOf(BootRefusal);
+    expect(provisioningCycles).toBe(0);
   });
 
   it('a worker whose run() fails is reported, never thrown into the start-up', async () => {
