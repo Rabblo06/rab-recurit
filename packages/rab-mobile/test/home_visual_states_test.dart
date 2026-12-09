@@ -16,8 +16,8 @@ import 'package:rab_staff/core/models/offer.dart';
 import 'package:rab_staff/core/models/attendance.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
-import 'package:rab_staff/core/theme/schedule_tokens.dart';
 import 'package:rab_staff/core/theme/shift_visual_style.dart';
+import 'package:rab_staff/core/widgets/crew_spinner.dart';
 import 'package:rab_staff/features/home/schedule_clock_screen.dart';
 
 import 'package:rab_staff/features/offers/schedule_offer_detail_screen.dart';
@@ -33,11 +33,16 @@ import 'support/biometric_test_support.dart';
 // Test-only API responses exercise the production widgets and providers.
 // No alternate app entrypoint, production account, or backend data is changed.
 void main() {
+  // The space selector reads "Organization" or "organization" by state.
+  final organization = find.byWidgetPredicate(
+    (w) => w is Text && w.data?.toLowerCase() == 'organization',
+  );
   setUp(stubLocationStream);
   tearDown(clearLocationStream);
   const capture = bool.fromEnvironment('HOME_VISUAL_CAPTURE');
   final boundary = GlobalKey();
   setUpAll(() async {
+    await (FontLoader('CrewflowArial')..addFont(rootBundle.load('assets/fonts/Arimo.ttf'))).load();
     // Layout checks and captures use the same real glyph metrics. Flutter's
     // default square test font does not represent the app's typography.
     final fonts =
@@ -266,9 +271,24 @@ void main() {
     tester,
   ) async {
     await mount(tester, const Size(393, 852), completed: true);
-    expect(find.text('Completed'), findsOneWidget);
+    // The owner's December home has no inline Clock in / Clock out action:
+    // only a "Clock in/out" entry to the clock screen, which applies the
+    // server's attendance state. Home must still never offer either action.
+    expect(find.text('Clock in/out'), findsOneWidget);
     expect(find.text('Clock in'), findsNothing);
     expect(find.text('Clock out'), findsNothing);
+    // Today's shift is already clocked out: nothing left to clock.
+    expect(
+      tester
+          .widget<InkWell>(
+            find.ancestor(
+              of: find.text('Clock in/out'),
+              matching: find.byType(InkWell),
+            ).first,
+          )
+          .onTap,
+      isNull,
+    );
   });
 
   for (final count in [1, 5]) {
@@ -521,7 +541,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('Loading'), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(CrewSpinner), findsOneWidget);
     expect(find.text('Clock In'), findsNothing);
     gate.complete();
     await tester.pumpAndSettle();
@@ -762,21 +782,28 @@ void main() {
                     ? 'visual-shift-0'
                     : 'visual-shift-99'),
           );
-      expect(find.text(displayed.venueAddress!), findsNothing);
+      // The owner's December primary card shows the real venue address.
+      expect(find.text(displayed.venueAddress!), findsWidgets);
+      // December primary card: the shift's AM/PM time range (no date line).
       expect(
         find.text(
-          DateFormat('EEE dd/MM/yy').format(displayed.startsAt.toLocal()),
+          '${DateFormat('hh:mm a').format(displayed.startsAt.toLocal())} – '
+          '${DateFormat('hh:mm a').format(displayed.endsAt.toLocal())}',
         ),
-        findsOneWidget,
+        findsWidgets,
       );
       final upcomingCards = find.byType(UpcomingShiftCard).evaluate();
       if (upcomingCards.isNotEmpty) {
         final upcoming =
             (upcomingCards.first.widget as UpcomingShiftCard).offer;
+        // December home cards show the date and the time as separate lines.
+        expect(
+          find.text(DateFormat('EEE d MMM').format(upcoming.startsAt.toLocal())),
+          findsWidgets,
+        );
         expect(
           find.text(
-            '${DateFormat('EEE dd/MM/yy').format(upcoming.startsAt.toLocal())} \u00b7 '
-            '${DateFormat('HH:mm').format(upcoming.startsAt.toLocal())}\u2013${DateFormat('HH:mm').format(upcoming.endsAt.toLocal())}',
+            '${DateFormat('HH:mm').format(upcoming.startsAt.toLocal())}–${DateFormat('HH:mm').format(upcoming.endsAt.toLocal())}',
           ),
           findsWidgets,
         );
@@ -813,8 +840,10 @@ void main() {
       await tester.pumpAndSettle();
       for (var i = 0; i < 5; i++) {
         final visibleStyle = ShiftVisualStyle.forShift('visual-shift-$i');
+        // The December home itself scrolls too; the View all list is the
+        // route on top, so it is the last scroll view in the tree.
         final list = tester.widget<SingleChildScrollView>(
-          find.byType(SingleChildScrollView),
+          find.byType(SingleChildScrollView).last,
         );
         list.controller!.jumpTo(
           i *
@@ -831,9 +860,8 @@ void main() {
         expect(rendered.visualStyle, visibleStyle);
         expect(rendered.backgroundOverride, isNull);
         await shot(tester, 'style-${visibleStyle.name}-source');
-        await tester.tap(
-          find.descendant(of: card, matching: find.byType(TextButton)),
-        );
+        // December card: the whole card opens its details.
+        await tester.tap(card);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 180));
         final page = tester.widget<ScheduleOfferDetailScreen>(
@@ -1130,7 +1158,9 @@ void main() {
     testWidgets('Schedule Organization and My Space at $size', (tester) async {
       await mount(tester, size, pending: 2);
       expect(find.text('Offer Details'), findsOneWidget);
-      expect(find.text('2 offers – View'), findsOneWidget);
+      // December home: the right panel is "Open Shifts Confirmed"; pending
+      // offers are counted in My Space's Overview.
+      expect(find.text('Open Shifts\nConfirmed'), findsOneWidget);
       expect(find.text('Alice'), findsOneWidget);
       await shot(tester, 'schedule-organization-${size.width.toInt()}');
       await tester.tap(find.text('My Space'));
@@ -1163,7 +1193,7 @@ void main() {
         );
         expect(
           (selected.decoration as BoxDecoration).color,
-          ScheduleTokens.accent,
+          const Color(0xFF17161A), // owner's December navigation pill
         );
       }
       expect(shell.read<AuthProvider>(), same(auth));
@@ -1177,14 +1207,23 @@ void main() {
     tester,
   ) async {
     await mount(tester, const Size(393, 852), today: false, count: 0);
-    // Shown in both the left "Today's Shift" panel and the right clock
-    // action now that the clock action no longer says the vague/incorrect
-    // "Not available" for a genuinely empty day (§28/§40 #1).
-    expect(find.text('No Shift'), findsNWidgets(2));
-    expect(find.text('0 offers – View'), findsOneWidget);
-    await tester.tap(find.text('No Shift').last);
-    await tester.pumpAndSettle();
-    expect(find.byType(ScheduleClockScreen), findsNothing);
+    // December home: "No Shift" in the left panel; the clock entry is the
+    // neutral "Clock in/out" (never the old vague "Not available").
+    expect(find.text('No Shift'), findsOneWidget);
+    expect(find.text('Not available'), findsNothing);
+    expect(find.text('Clock in/out'), findsOneWidget);
+    // Nothing to clock today: the entry is disabled.
+    expect(
+      tester
+          .widget<InkWell>(
+            find.ancestor(
+              of: find.text('Clock in/out'),
+              matching: find.byType(InkWell),
+            ).first,
+          )
+          .onTap,
+      isNull,
+    );
     await shot(tester, 'schedule-empty');
     await tester.tap(find.text('My Space'));
     await tester.pumpAndSettle();
@@ -1213,12 +1252,18 @@ void main() {
     (tester) async {
       final requests = <String, int>{};
       await mount(tester, const Size(393, 852), pending: 2, requests: requests);
-      await tester.tap(find.text('2 offers – View'));
+      // December home: pending offers open from My Space's Overview row.
+      await tester.tap(find.text('My Space'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Offers'));
       await tester.pumpAndSettle();
       expect(find.byType(OffersScreen), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Clock in'));
+      await tester.tap(organization);
+      await tester.pumpAndSettle();
+      // The clock entry opens the clock screen and never clocks in by itself.
+      await tester.tap(find.text('Clock in/out'));
       await tester.pumpAndSettle();
       expect(find.byType(ScheduleClockScreen), findsOneWidget);
       expect(requests.keys.where((p) => p.contains('/clock-in')), isEmpty);
@@ -1250,7 +1295,9 @@ void main() {
       live: true,
     );
     expect(find.text('Live Shift'), findsOneWidget);
-    expect(find.text('Clock out'), findsOneWidget);
+    // December home: one "Clock in/out" entry; Clock out lives on the clock
+    // screen.
+    expect(find.text('Clock in/out'), findsOneWidget);
     await shot(tester, 'schedule-large-text');
     await tester.tap(find.text('My Space'));
     await tester.pumpAndSettle();
@@ -1287,8 +1334,8 @@ void main() {
       await tester.tap(find.text('My Space'));
       await tester.pumpAndSettle();
       await shot(tester, 'schedule-accessible-my-space');
-      await tester.ensureVisible(find.text('organization'));
-      await tester.tap(find.text('organization'));
+      await tester.ensureVisible(organization);
+      await tester.tap(organization);
       await tester.pumpAndSettle();
       final deck = find.byKey(const ValueKey('upcoming-deck'));
       await tester.ensureVisible(deck);
@@ -1310,7 +1357,7 @@ void main() {
   testWidgets('Long content and enlarged text remain usable', (tester) async {
     await mount(tester, const Size(360, 800), count: 1, long: true, scale: 1.5);
     await shot(tester, 'large-text');
-    await tester.drag(find.byType(ListView).first, const Offset(0, -360));
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, -360));
     await tester.pumpAndSettle();
     await shot(tester, 'large-text-scrolled');
   });

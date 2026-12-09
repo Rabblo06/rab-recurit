@@ -23,6 +23,19 @@ export class SchemaWaitConfigError extends Error {
   }
 }
 
+/**
+ * Migrations still pending when the bounded wait ended (CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS, 0 in production compose). Not a
+ * schema decision: the API's start or the release step has not finished migrating yet. The Worker's start-up (idle-quiet D,
+ * boot-supervisor.ts) keeps waiting for it in-process, at its 60 s backoff, instead of exiting into a restart loop; every
+ * other schema finding (ahead, interleaved, unknown, unreadable) stays a refusal.
+ */
+export class SchemaPendingTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SchemaPendingTimeoutError';
+  }
+}
+
 export function resolveSchemaWaitMs(env: Record<string, string | undefined>): number {
   const raw = env[SCHEMA_WAIT_SECONDS_ENV];
   if (raw === undefined || raw === '') return SCHEMA_WAIT_SECONDS_DEFAULT * 1000;
@@ -75,7 +88,7 @@ export async function waitForCompatibleSchema(options: SchemaWaitOptions): Promi
       const waited = now() - started;
       if (!isPendingOnly(error)) throw error;
       if (waited + pollMs > options.maxWaitMs) {
-        throw new Error(
+        throw new SchemaPendingTimeoutError(
           `[worker-schema-wait] refused: migrations are still pending after ${Math.round(waited / 1000)} s (${SCHEMA_WAIT_SECONDS_ENV} limit ${Math.round(options.maxWaitMs / 1000)} s). The Worker never migrates: check the API start / release migration step. ${(error as Error).message}`,
         );
       }

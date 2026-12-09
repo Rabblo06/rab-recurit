@@ -1,4 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { codeWorkspaceStructureLevel } from '../upgrade/workspace-structure-level';
+import { cutoverCopyRefused, cutoverStateRefused, HWS_CUTOVER_MARKER_STEP } from '../upgrade/hws-cutover-routing';
+import { HWS_CUTOVER_NAME } from '../upgrade/upgrade-commands/0-7/hws-cutover';
 import { Logger } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
@@ -6,7 +10,14 @@ import {
   LATEST_WORKSPACE_MODULE_VERSION,
   MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION,
 } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
-import { assertCompatibleModuleVersion, SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from './schema-resolver.service';
+import {
+  assertCompatibleModuleVersion,
+  assertHwsServingLevel,
+  hwsMinServingLevel,
+  SchemaResolverService,
+  WorkspaceRoutingError,
+  workspaceSchemaName,
+} from './schema-resolver.service';
 
 describe('workspaceSchemaName (Phase 1 SchemaResolver)', () => {
   const WS_A = '11111111-1111-4111-8111-111111111111';
@@ -71,12 +82,13 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
   const WS = '22222222-2222-4222-8222-222222222222';
   const SCHEMA = workspaceSchemaName(WS);
 
-  function setup(moduleVersion: number, cached?: Record<string, unknown>) {
+  // cutover_active: the routing read's one-way sentinel (false = HWS not yet activated, as before review C-1a).
+  function setup(moduleVersion: number, cached?: Record<string, unknown>, cutoverActive: boolean | null | undefined = false) {
     const queries: string[] = [];
     const manager = {
       query: async (sql: string) => {
         queries.push(sql);
-        return [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: moduleVersion }];
+        return [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: moduleVersion, cutover_active: cutoverActive }];
       },
     } as unknown as EntityManager;
     const invalidated: string[] = [];
@@ -126,7 +138,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
 
   it('Part D (owner D2/D3): a workspace carrying the upgrade block is refused with upgrading (503), never cached; another marker text is not a block', async () => {
     const blockedManager = {
-      query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'upgrade-blocked: 0.7.0_X_1786800000000 (FINGERPRINT_MISMATCH)' }],
+      query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'upgrade-blocked: 0.7.0_X_1786800000000 (FINGERPRINT_MISMATCH)', cutover_active: false }],
     } as unknown as EntityManager;
     const cached: string[] = [];
     const service = new SchemaResolverService({
@@ -139,7 +151,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
     } as never);
     expect(await codeOf(service.resolve(blockedManager, WS))).toBe('upgrading');
     expect(cached).toEqual([]);
-    const oldMessage = { query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'module v1.020 failed (SQLSTATE_55P03)' }] } as unknown as EntityManager;
+    const oldMessage = { query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'module v1.020 failed (SQLSTATE_55P03)', cutover_active: false }] } as unknown as EntityManager;
     expect(await codeOf(service.resolve(oldMessage, WS))).toBe('resolved');
   });
 
@@ -168,11 +180,105 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
     expect(fine.invalidated).toEqual([WS]);
   });
 
-  it('a cached value at or above the floor is served without touching Postgres', async () => {
-    const hit = setup(0, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: LATEST_WORKSPACE_MODULE_VERSION });
+  it('a cached value at or above the code structure level is served without touching Postgres', async () => {
+    // Review C-1a: the cache-hit bar is the structure level (hwsMinServingLevel), not only the module floor.
+    const hit = setup(0, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: codeWorkspaceStructureLevel() });
     await expect(hit.service.resolve(hit.manager, WS)).resolves.toBe(SCHEMA);
     expect(hit.queries).toHaveLength(0);
     expect(hit.invalidated).toEqual([]);
+  });
+
+  describe('review C-1a: once the HWS cutover is active, a workspace below the code structure level is refused (503)', () => {
+    const level = codeWorkspaceStructureLevel();
+    /** A cache that records every value it would store (resolveSchema caches only what fetch returns). */
+    function recordingSetup(moduleVersion: number, cutoverActive: boolean | null | undefined, cached?: Record<string, unknown>) {
+      const queries: string[] = [];
+      const stored: unknown[] = [];
+      const invalidated: string[] = [];
+      const manager = {
+        query: async (sql: string) => {
+          queries.push(sql);
+          return [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: moduleVersion, migration_error: null, cutover_state: 'verified', cutover_active: cutoverActive }];
+        },
+      } as unknown as EntityManager;
+      const service = new SchemaResolverService({
+        resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => {
+          if (cached) return cached;
+          const v = await fetch();
+          stored.push(v);
+          return v;
+        },
+        invalidate: async (id: string) => void invalidated.push(id),
+      } as never);
+      return { service, manager, queries, stored, invalidated };
+    }
+
+    it('the serving floor is exactly the code structure level (27 with PayrollRunTransitionGuard)', () => {
+      expect(hwsMinServingLevel()).toBe(level);
+      expect(level).toBeGreaterThanOrEqual(27);
+      expect(() => assertHwsServingLevel(level, true)).not.toThrow();
+      expect(() => assertHwsServingLevel(level + 1, true)).not.toThrow(); // ahead (image rollback): still served
+      expect(() => assertHwsServingLevel(level - 1, false)).not.toThrow(); // HWS not active: unchanged
+      for (const active of [true, null, undefined] as const) {
+        // fail closed: only an explicit false means "not active"
+        expect(() => assertHwsServingLevel(level - 1, active as boolean)).toThrow(WorkspaceRoutingError);
+      }
+      expect(() => assertHwsServingLevel(Number.NaN, true)).toThrow(WorkspaceRoutingError);
+    });
+
+    it('merge note (round 3, step 6): the floor is applied in resolve() only (serving), exactly once; never in a helper a copy route shares', () => {
+      const src = readFileSync(join(__dirname, 'schema-resolver.service.ts'), 'utf8');
+      const calls = [...src.matchAll(/assertHwsServingLevel\(/g)].map((m) => m.index!);
+      const definition = src.indexOf('export function assertHwsServingLevel(');
+      const resolveStart = src.indexOf('  async resolve(');
+      const resolveEnd = src.indexOf('\n  }\n', resolveStart);
+      const uses = calls.filter((i) => i !== definition + 'export function '.length);
+      expect(uses).toHaveLength(1);
+      expect(uses[0]).toBeGreaterThan(resolveStart);
+      expect(uses[0]).toBeLessThan(resolveEnd);
+    });
+
+    it.each([22, 26])('active, verified, READY at level %i: upgrading, and nothing is cached', async (v) => {
+      const s = recordingSetup(v, true);
+      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      expect(s.stored).toEqual([]);
+      // and again: still decided from Postgres every time (no cached success appeared)
+      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      expect(s.queries).toHaveLength(2);
+      expect(s.stored).toEqual([]);
+    });
+
+    it('active, at the code level: routed and cached', async () => {
+      const s = recordingSetup(level, true);
+      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+      expect(s.stored).toEqual([{ schemaName: SCHEMA, schemaVersion: 1, moduleVersion: level }]);
+    });
+
+    it('a cutover_active that is null or missing counts as active (fail closed)', async () => {
+      expect(await codeOf(recordingSetup(level - 1, null).service.resolve(recordingSetup(level - 1, null).manager, WS))).toBe('upgrading');
+      expect(await codeOf(recordingSetup(level - 1, undefined).service.resolve(recordingSetup(level - 1, undefined).manager, WS))).toBe('upgrading');
+    });
+
+    it('HWS not active: a READY workspace above the module floor but below the level is still routed (behaviour before C-1a)', async () => {
+      const s = recordingSetup(level - 1, false);
+      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+    });
+
+    it('HWS not active (cutover inactive, HWS off): a value cached below the level is re-read from Postgres and still routed', async () => {
+      for (const v of [MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, level - 1]) {
+        const s = recordingSetup(v, false, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: v });
+        await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+        expect(s.invalidated).toEqual([WS]);
+        expect(s.queries).toHaveLength(1);
+      }
+    });
+
+    it('a value cached below the level (before activation, or by an older image) is dropped and refused from Postgres once active', async () => {
+      const s = recordingSetup(level - 1, true, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: level - 1 });
+      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      expect(s.invalidated).toEqual([WS]);
+      expect(s.queries).toHaveLength(1);
+    });
   });
 
   // ST-07 (T-1): the cached name becomes search_path, so a name that is not exactly the derived one is never served.
@@ -197,7 +303,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       const manager = {
         query: async (sql: string) => {
           queries.push(sql);
-          return [{ schema_name: OTHER, status: 'READY', schema_version: 1, module_version: LATEST_WORKSPACE_MODULE_VERSION }];
+          return [{ schema_name: OTHER, status: 'READY', schema_version: 1, module_version: LATEST_WORKSPACE_MODULE_VERSION, cutover_active: false }];
         },
       } as unknown as EntityManager;
       const invalidated: string[] = [];
@@ -209,5 +315,94 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       expect(invalidated).toEqual([WS]);
       expect(queries).toHaveLength(1);
     });
+  });
+});
+
+describe('#356: the owner-login cutover copy resolves only a started cutover; serving routing still refuses it', () => {
+  const WS = '33333333-3333-4333-8333-333333333333';
+  const SCHEMA = workspaceSchemaName(WS);
+  const OWN_MARKER = `upgrade-blocked: ${HWS_CUTOVER_NAME} (HWS_CUTOVER_PENDING)`;
+  const OTHER_MARKER = 'upgrade-blocked: 0.7.0_X_1786800000000 (FINGERPRINT_MISMATCH)';
+
+  function setup(row: Record<string, unknown>) {
+    const manager = {
+      query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, migration_error: null, ...row }],
+    } as unknown as EntityManager;
+    const cacheCalls: string[] = [];
+    const cache = {
+      resolveSchema: async (id: string, fetch: () => Promise<unknown>) => {
+        cacheCalls.push(`resolveSchema:${id}`);
+        return fetch();
+      },
+      invalidate: async (id: string) => {
+        cacheCalls.push(`invalidate:${id}`);
+      },
+    };
+    return { service: new SchemaResolverService(cache as never), manager, cacheCalls };
+  }
+  const codeOf = (p: Promise<unknown>) => p.then((v) => `resolved:${String(v)}`, (e) => (e instanceof WorkspaceRoutingError ? e.code : `other: ${(e as Error).message}`));
+
+  it('the marker step name is the cutover command name', () => {
+    expect(HWS_CUTOVER_MARKER_STEP).toBe(HWS_CUTOVER_NAME);
+  });
+
+  it.each([
+    ['started, no marker', { cutover_state: 'started', cutover_active: false }],
+    ['started, the cutover\'s own block marker', { cutover_state: 'started', cutover_active: true, migration_error: OWN_MARKER }],
+  ])('%s: serving resolve() refuses (upgrading); resolveForCutoverCopy() returns the derived schema without touching the cache', async (_label, row) => {
+    const serving = setup(row);
+    expect(await codeOf(serving.service.resolve(serving.manager, WS))).toBe('upgrading');
+    const copy = setup(row);
+    expect(await codeOf(copy.service.resolveForCutoverCopy(copy.manager, WS))).toBe(`resolved:${SCHEMA}`);
+    expect(copy.cacheCalls).toEqual([]);
+  });
+
+  it.each([
+    ['no cutover row (not started)', { cutover_state: null, cutover_active: false }, 'resolved'],
+    ['no cutover row once the cutover is active', { cutover_state: null, cutover_active: true }, 'upgrading'],
+    ['verified (the schema is authoritative)', { cutover_state: 'verified', cutover_active: true }, 'resolved'],
+    ['an unknown state', { cutover_state: 'copying', cutover_active: true }, 'upgrading'],
+    ['started but blocked by ANOTHER upgrade step', { cutover_state: 'started', migration_error: OTHER_MARKER }, 'upgrading'],
+    ['started with an unparseable block marker', { cutover_state: 'started', migration_error: 'upgrade-blocked: broken' }, 'upgrading'],
+  ])('%s: resolveForCutoverCopy() refuses (upgrading), never caches', async (_label, row, servingCode) => {
+    const copy = setup(row);
+    expect(await codeOf(copy.service.resolveForCutoverCopy(copy.manager, WS))).toBe('upgrading');
+    expect(copy.cacheCalls).toEqual([]);
+    // Serving routing is unchanged by this path (what it served before, it still serves; what it refused, it still refuses).
+    // Review C-1a: serving also needs the code structure level once the cutover is active, so the serving half is checked at
+    // that level (the copy half above stays at the module floor: the copy route never applies the C-1a level rule).
+    const serving = setup({ ...row, module_version: codeWorkspaceStructureLevel() });
+    const got = await codeOf(serving.service.resolve(serving.manager, WS));
+    expect(servingCode === 'resolved' ? got.startsWith('resolved:') : got === servingCode).toBe(true);
+  });
+
+  it('keeps every other check of resolve(): missing row, name mismatch, not READY, unsupported version, module floor, missing id', async () => {
+    const started = { cutover_state: 'started' };
+    const empty = { service: new SchemaResolverService({} as never), manager: { query: async () => [] } as unknown as EntityManager };
+    expect(await codeOf(empty.service.resolveForCutoverCopy(empty.manager, WS))).toBe('registry-missing');
+    const other = setup({ ...started, schema_name: 'workspace_00000000000000000000000000000000' });
+    expect(await codeOf(other.service.resolveForCutoverCopy(other.manager, WS))).toBe('name-mismatch');
+    const notReady = setup({ ...started, status: 'PROVISIONING' });
+    expect(await codeOf(notReady.service.resolveForCutoverCopy(notReady.manager, WS))).toBe('not-ready');
+    const v2 = setup({ ...started, schema_version: 2 });
+    expect(await codeOf(v2.service.resolveForCutoverCopy(v2.manager, WS))).toBe('unsupported-version');
+    const old = setup({ ...started, module_version: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1 });
+    expect(await codeOf(old.service.resolveForCutoverCopy(old.manager, WS))).toBe('incompatible-module');
+    expect(await codeOf(setup(started).service.resolveForCutoverCopy(setup(started).manager, null))).toBe('missing-context');
+  });
+
+  it('the pure rule admits exactly started + (no marker | own marker)', () => {
+    expect(cutoverCopyRefused('started', null)).toBe(false);
+    expect(cutoverCopyRefused('started', undefined)).toBe(false);
+    expect(cutoverCopyRefused('started', OWN_MARKER)).toBe(false);
+    for (const s of [null, undefined, 'verified', 'STARTED', '']) expect(cutoverCopyRefused(s, null)).toBe(true);
+    expect(cutoverCopyRefused('started', OTHER_MARKER)).toBe(true);
+    expect(cutoverCopyRefused('started', 'upgrade-blocked: HwsCutoverX (C)')).toBe(true);
+    expect(cutoverCopyRefused('started', 'upgrade-blocked: broken')).toBe(true);
+    // Non-marker text is not a block, exactly as for serving routing (isUpgradeBlocked).
+    expect(cutoverCopyRefused('started', 'an old provisioning error')).toBe(false);
+    // Serving routing keeps refusing 'started' whatever the activation flag.
+    expect(cutoverStateRefused('started', false)).toBe(true);
+    expect(cutoverStateRefused('started', true)).toBe(true);
   });
 });

@@ -6,6 +6,7 @@ import { LoggerDriver } from './drivers/logger.driver';
 import { ResendDriver } from './drivers/resend.driver';
 import { SmtpDriver } from './drivers/smtp.driver';
 import { EmailDriver } from './enums/email-driver.enum';
+import { smtpTlsOptions } from './smtp-tls-options';
 
 /**
  * Resolved fresh per send() call — cheap (a switch), and env vars are
@@ -30,12 +31,12 @@ export class EmailDriverFactory {
         }
         const user = this.env.get('EMAIL_SMTP_USER');
         const pass = this.env.get('EMAIL_SMTP_PASSWORD');
-        const noTls = this.env.get('EMAIL_SMTP_NO_TLS');
+        const port = this.env.get('EMAIL_SMTP_PORT');
+        // SMTP-TLS-01: implicit TLS on 465, STARTTLS REQUIRED on every other port (never opportunistic).
         return new SmtpDriver({
           host,
-          port: this.env.get('EMAIL_SMTP_PORT'),
-          secure: !noTls && this.env.get('EMAIL_SMTP_PORT') === 465,
-          ignoreTLS: noTls,
+          port,
+          ...smtpTlsOptions(port, this.env.get('EMAIL_SMTP_NO_TLS')),
           auth: user && pass ? { user, pass } : undefined,
         });
       }

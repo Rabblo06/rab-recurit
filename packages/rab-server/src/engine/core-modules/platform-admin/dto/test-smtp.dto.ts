@@ -1,5 +1,5 @@
 import { SmtpEncryption, SmtpEncryptionType } from '@rab/shared';
-import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 /**
  * Tested against UNSAVED form values, so an admin can verify a connection
@@ -10,6 +10,8 @@ import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, Min, MinLength } from 
 export class TestSmtpDto {
   @IsString()
   @MinLength(1)
+  // SMTP-TLS-01 re-review N4: a DNS name is at most 253 characters.
+  @MaxLength(253)
   host!: string;
 
   @IsInt()

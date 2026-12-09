@@ -106,7 +106,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     await redis.quit();
   });
 
-  it('defaults (PUSH_ENABLED=false, REALTIME_ENABLED=false): 19 schedulers, never a push or realtime one', async () => {
+  it('defaults (PUSH_ENABLED=false, REALTIME_ENABLED=false): 22 schedulers, never a push or realtime one', async () => {
     const prefix = track(freshPrefix());
     const manager = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: SCAN_JOBS, intervalOf: intervalOfEnv(), isEnabled: ALL_OFF, logger: quietLogger });
     const report = await manager.reconcile();
@@ -115,7 +115,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const ids = [...(await schedulers(redis, prefix)).keys()].sort();
     expect(ids).toEqual(SEPARATE_MODE_SCAN_IDS.filter((id) => !GATED.includes(id)).sort());
     const jobs = await pending(redis, prefix);
-    expect(jobs).toHaveLength(20); // D-Q2: + ai-stale-turn-sweep (held ON)
+    expect(jobs).toHaveLength(22); // D-Q2: + ai-stale-turn-sweep (held ON); Lane D: + staff-document-expiry; decision 29: + report-export
     expect(jobs.some((j) => GATED.includes(String(j.scheduler)))).toBe(false);
     await manager.close();
   });
@@ -125,7 +125,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const intervalOf = intervalOfEnv();
     const on = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: SCAN_JOBS, intervalOf, isEnabled: ALL_ON, logger: quietLogger });
     await on.reconcile();
-    expect((await schedulers(redis, prefix)).size).toBe(22);
+    expect((await schedulers(redis, prefix)).size).toBe(24); // Lane D: + staff-document-expiry; decision 29: + report-export
     const before = await pending(redis, prefix);
     // A brand-new scheduler's first job is due immediately (wait), which removeJobScheduler alone would leave behind.
     expect(before.filter((j) => GATED.includes(String(j.scheduler))).map((j) => j.state)).toEqual(['wait', 'wait']);
@@ -137,7 +137,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     expect([...(await schedulers(redis, prefix)).keys()].some((id) => GATED.includes(id))).toBe(false);
     const after = await pending(redis, prefix);
     expect(after.some((j) => GATED.includes(String(j.scheduler)))).toBe(false); // stops firing: nothing left to run
-    // The 19 other schedulers keep their exact pending job (same id = same next-run time).
+    // The 22 other schedulers keep their exact pending job (same id = same next-run time).
     expect(after.map((j) => j.id).sort()).toEqual(before.filter((j) => !GATED.includes(String(j.scheduler))).map((j) => j.id).sort());
     // Idempotent: a second disabled pass removes nothing more.
     expect((await off.reconcile()).removedDisabled).toEqual([]);
@@ -147,7 +147,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     expect([...(await schedulers(redis, prefix)).keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const again = await pending(redis, prefix);
     expect([...perScheduler(again).values()].every((n) => n === 1)).toBe(true);
-    expect(again).toHaveLength(22);
+    expect(again).toHaveLength(24); // Lane D: + staff-document-expiry; decision 29: + report-export
     await on.close();
     await off.close();
   });
@@ -258,7 +258,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const all = await schedulers(redis, prefix);
     expect([...all.keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const jobsNow = await pending(redis, prefix);
-    expect(jobsNow).toHaveLength(22);
+    expect(jobsNow).toHaveLength(24); // Lane D: + staff-document-expiry; decision 29: + report-export
     expect([...perScheduler(jobsNow).values()].every((n) => n === 1)).toBe(true);
     // The 24 h sweep's next run never moved forward to "now" while the replicas flipped its interval.
     expect(jobsNow.find((j) => j.scheduler === schedulerIdOf(storage))!.id).toBe(storageFirst.id);
