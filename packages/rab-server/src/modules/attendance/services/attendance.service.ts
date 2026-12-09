@@ -279,6 +279,11 @@ export interface OfflinePunchInput {
   type: 'clock_in' | 'clock_out';
   shiftId: string;
   time: OfflinePunchTime;
+  /**
+   * The phone's own wall-clock reading at the press, UNVERIFIED. Never used to decide a time: recorded only as the claimed
+   * time of an untrusted clock-in (applied at arrival, D4), which the database guard requires to be present.
+   */
+  deviceClaimedAt?: Date | null;
   qrToken: string;
   lat?: number;
   lng?: number;
@@ -619,9 +624,15 @@ export class AttendanceService {
   private async applyClockIn(manager: EntityManager, ctx: AuthContext, dto: ClockInDto, offline: OfflinePunchInput | null): Promise<AttendanceSummary> {
     await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
     const staffProfile = await this.ownStaffProfile(manager, ctx);
-    // Offline: the finalise lock BEFORE the shift and booking rows (the on-behalf punches' order). The report is checked only
-    // once the booking is proven the caller's own, so REPORT_FINALISED is never an oracle for someone else's shift (404 first).
-    if (offline) await this.lockFinaliseForOffline(manager, dto.shiftId);
+    // Offline: the finalise lock BEFORE the shift and booking rows (the on-behalf punches' order), and only for a shift the
+    // caller has a booking on (an RLS-scoped read first: never a wait on, or a timing signal about, someone else's shift).
+    // The report is checked only once the booking is proven the caller's own: REPORT_FINALISED is never an oracle (404 first).
+    if (offline) {
+      if ((await manager.count(ShiftAssignment, { where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id } })) === 0) {
+        throw new NotFoundException('Shift not found.');
+      }
+      await this.lockFinaliseForOffline(manager, dto.shiftId);
+    }
 
     // Same parent-first lock order as offer confirmation/cancellation. Re-read assignment after the lock.
     await manager.findOne(Shift, { where: { id: dto.shiftId }, lock: { mode: 'pessimistic_write' } });
@@ -652,6 +663,14 @@ export class AttendanceService {
       await this.assertReportOpenForOffline(manager, shift.id);
       await this.assertOfflineSeatAndVenue(manager, assignment.id, shift.venueId);
       punch = this.offlinePunchTime(offline, scheduled, null);
+      // The guard requires a claimed time on every offline clock-in. An untrusted one is applied at arrival (D4); what it
+      // records as "claimed" is the phone's own unverified wall-clock reading, kept for the reviewer and never used for time.
+      if (punch.kind === 'offline' && punch.claimedAt === null) {
+        if (!(offline.deviceClaimedAt instanceof Date) || Number.isNaN(offline.deviceClaimedAt.getTime())) {
+          throw new OfflinePunchRejectedException('TIME_UNTRUSTED');
+        }
+        punch = { ...punch, claimedAt: offline.deviceClaimedAt };
+      }
     } else {
       this.assertClockWindow(scheduled);
     }
@@ -803,7 +822,14 @@ export class AttendanceService {
   private async applyClockOut(manager: EntityManager, ctx: AuthContext, dto: ClockOutDto, offline: OfflinePunchInput | null): Promise<AttendanceSummary> {
     await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
     const staffProfile = await this.ownStaffProfile(manager, ctx);
-    if (offline) await this.lockFinaliseForOffline(manager, offline.shiftId);
+    const openOnShift = { staffProfileId: staffProfile.id, status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]) };
+    if (offline) {
+      // Only for the caller's own open attendance on the entry's shift (RLS-scoped, before the lock), then re-read under it.
+      if ((await manager.count(Attendance, { where: { ...openOnShift, shiftId: offline.shiftId } })) === 0) {
+        throw new OfflinePunchRejectedException('NOT_CLOCKED_IN');
+      }
+      await this.lockFinaliseForOffline(manager, offline.shiftId);
+    }
 
     const attendance = await manager.findOne(Attendance, {
       where: {

@@ -44,6 +44,7 @@ const HOUR = 3_600_000;
 describeIfDb('Decision 106: offline punches through the AttendanceService path, offline locked off (integration)', () => {
   let app: INestApplication;
   let admin: DataSource;
+  let dataSource: DataSource;
   let tenantContext: TenantContextService;
   let attendance: AttendanceService;
   let env: EnvironmentService;
@@ -119,7 +120,8 @@ describeIfDb('Decision 106: offline punches through the AttendanceService path, 
     tenantContext = moduleRef.get(TenantContextService);
     attendance = moduleRef.get(AttendanceService);
     env = moduleRef.get(EnvironmentService);
-    factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
+    dataSource = moduleRef.get(DataSource);
+    factory = new TestIdentityFactory({ app, dataSource, adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
 
     const seeded = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'offpath' });
     orgId = seeded.organisation.id;
@@ -183,7 +185,8 @@ describeIfDb('Decision 106: offline punches through the AttendanceService path, 
 
   it('kill switch off (the default; production refuses to boot with it on): refused before any database work, for every kind of entry', async () => {
     expect(env.get('OFFLINE_ATTENDANCE_ENABLED')).not.toBe(true);
-    const tx = jest.spyOn(tenantContext, 'runInTenantContext');
+    // Every database path of the service goes through these: none may be reached.
+    const spies = [jest.spyOn(tenantContext, 'runInWorkspaceContext'), jest.spyOn(tenantContext, 'runInTenantContext'), jest.spyOn(dataSource, 'transaction')];
     try {
       for (const [input, who] of [
         [punch('clock_in', shiftOpen), staff[0]!],
@@ -194,9 +197,9 @@ describeIfDb('Decision 106: offline punches through the AttendanceService path, 
       ] as const) {
         await expectRefused(input, who, 'OFFLINE_NOT_ENABLED');
       }
-      expect(tx).not.toHaveBeenCalled();
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     } finally {
-      tx.mockRestore();
+      for (const spy of spies) spy.mockRestore();
     }
   });
 
