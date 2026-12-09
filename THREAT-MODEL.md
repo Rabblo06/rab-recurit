@@ -10678,6 +10678,29 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   ticket stored; > 72 h never sent; D3 notice; another user's queue never sent; single-flight; /me/active triggers
   sync; response parsing), `test/attendance_offline_queue_test.dart` (the real attendance is re-read only after the
   server acknowledges), `test/offline_ui_test.dart` (logout guard "Send now" success and failure).
+- **Security review fix (2026-12-09, M-1).** Logout no longer deletes a punch the server never received. Before: only
+  `pending` blocked logout, so a punch marked too old (72 h) or parked (refused as malformed even alone) was deleted
+  silently at logout and the pay it carried was lost with no trace. Now `clearIfNothingUnsent` / `clearForLogout` keep
+  the queue while any entry is pending, too old or parked (`QueuedPunch.isUnacknowledged`), and the guard asks ("could
+  not be sent. Tell your manager ... If you log out now it will be discarded"); only the explicit discard deletes them.
+  Server-refused results (the server has them) are still deleted without asking. `hasUnsent` (new punches saved after the
+  waiting ones) is unchanged. Tests: a too-old and a parked punch block logout until discardAll; refused-only clears.
+- **Residual (review L-1).** A Keystore reset (`resetOnError`) wipes secure storage, unsent punches included, without
+  warning; the logout guard then sees an empty queue. Tracked for the sync PR; the server never received them either way.
+- **Security review (2026-12-09, sync client).** L-2 fixed: a run that stops early (an entry left unanswered, or the
+  session belongs to another user) backs off like a failure instead of resetting the backoff. "Send now" in the logout
+  guard is offered only when something is waiting to send. M-2 (saved punches are still sent after the server switched
+  offline off) is **kept on purpose, a trade-off for the lead / owner**: holding them would block every online punch
+  behind them (an online punch never overtakes a saved one), so a staff member could not clock out at all. Each refusal
+  (`OFFLINE_NOT_ENABLED`) is kept on the phone as a visible refused result with its code until dismissed, never silently
+  dropped; the server's per-item result is its record. Stricter alternative: keep them pending while the server says off
+  and let online punches overtake them (an ordering change the design forbids). Tests: server off = sent once, kept as
+  refused results with the code, not blocking, shown; an incomplete run sets the next attempt 1 s later. Two tests that
+  used the real clock (sample punches turned "too old" 72 h after 2026-11-21) now pin it.
+- **Residual (review L-3).** The session check and the token read are two steps; an account switch between them could
+  send user A's signed entries under B's token. The server must refuse them (the ticket and device key are bound to A);
+  `/me/sync` (design PR 6) carries that check and its test. Also for PR 6: an online punch that timed out is queued under
+  the same idempotency key, which is safe only if the online routes and `/me/sync` share one idempotency store.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or

@@ -80,7 +80,8 @@ void main() {
         signer: FakeEntrySigner(),
         buildFlag: true,
         client: client,
-        deviceNow: deviceNow,
+        // Pinned to the sample punches' day: with the real clock they turn "too old" 72 h later and the tests rot.
+        deviceNow: deviceNow ?? () => DateTime.utc(2026, 11, 21, 10),
       );
 
   group('clock screen', () {

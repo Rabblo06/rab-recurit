@@ -9,8 +9,9 @@ enum _GuardChoice { stay, send, discard }
 /// D18: logout is blocked while punches saved on this phone have not been sent, until they sync or the staff member
 /// explicitly discards them. Discarded = never sent; the manager is not told.
 ///
-/// With nothing waiting, whatever is left (refused or too-old results, the ticket) is deleted before [logout], so
-/// nothing of this session stays at rest. Without an offline controller (every presentation but staff) this is just
+/// Punches that are too old to send, or could not be sent (parked), also ask first: the server never received them
+/// (security review M-1). With none of those left, whatever remains (server-refused results, the ticket) is deleted
+/// before [logout], so nothing of this session stays at rest. Without an offline controller (every presentation but staff) this is just
 /// [logout].
 Future<void> logoutWithOfflineGuard(
   BuildContext context,
@@ -22,13 +23,19 @@ Future<void> logoutWithOfflineGuard(
   if (await offline.clearForLogout()) return logout();
   if (!context.mounted) return;
   final count = offline.pendingCount;
+  final notSendable = offline.unacknowledgedCount - count;
   final choice = await showDialog<_GuardChoice>(
     context: context,
     builder: (dialog) => AlertDialog(
       key: const ValueKey('offline-logout-guard'),
       title: const Text('Actions not sent yet'),
       content: Text(
-        count == 0
+        count == 0 && notSendable > 0
+            ? '${notSendable == 1 ? '1 action' : '$notSendable actions'} saved on this phone could not be sent. '
+                  'Tell your manager about ${notSendable == 1 ? 'it' : 'them'} before you log out.\n\n'
+                  'If you log out now ${notSendable == 1 ? 'it' : 'they'} will be discarded, and your manager will '
+                  'not be told.'
+            : count == 0
             // The stored queue could not be read (security review L3): never cleared silently.
             ? 'Actions saved on this phone could not be read right now, so they may not have been sent. '
                   'Try again later, or tell your manager.\n\n'
@@ -44,11 +51,12 @@ Future<void> logoutWithOfflineGuard(
           onPressed: () => Navigator.pop(dialog, _GuardChoice.stay),
           child: const Text('Stay signed in'),
         ),
-        TextButton(
-          key: const ValueKey('offline-logout-send'),
-          onPressed: () => Navigator.pop(dialog, _GuardChoice.send),
-          child: const Text('Send now'),
-        ),
+        if (count > 0)
+          TextButton(
+            key: const ValueKey('offline-logout-send'),
+            onPressed: () => Navigator.pop(dialog, _GuardChoice.send),
+            child: const Text('Send now'),
+          ),
         TextButton(
           key: const ValueKey('offline-logout-discard'),
           onPressed: () => Navigator.pop(dialog, _GuardChoice.discard),

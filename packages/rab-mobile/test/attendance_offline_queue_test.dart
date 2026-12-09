@@ -549,6 +549,8 @@ void main() {
         signer: FakeEntrySigner(),
         buildFlag: false,
         client: OfflineSyncClient(api),
+        // The sample punch's day: with the real clock it turns "too old" 72 h later.
+        deviceNow: () => DateTime.utc(2026, 11, 21, 10),
       );
       final provider = AttendanceProvider(api, offline: offline);
       await provider.refreshActive();

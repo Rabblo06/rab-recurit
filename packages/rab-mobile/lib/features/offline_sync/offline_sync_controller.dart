@@ -133,8 +133,14 @@ class OfflineSyncController extends ChangeNotifier {
   Iterable<QueuedPunch> get pending => _entries.where((e) => e.isPending);
   int get pendingCount => pending.length;
 
-  /// D18: logout is blocked while this is true.
+  /// Punches waiting to send (new punches are saved after them, in order).
   bool get hasUnsent => pendingCount > 0;
+
+  /// D18: logout asks first while any entry is one the server never received: waiting, too old to send, or parked
+  /// (security review M-1: deleting those silently would lose a punch with no trace). Server-refused results are not
+  /// counted; the server has them.
+  int get unacknowledgedCount =>
+      _entries.where((e) => e.isUnacknowledged).length;
 
   /// Entries the staff member should look at (refused, too old, could not send) or an unreadable queue.
   bool get needsAttention => unreadable || _entries.any((e) => !e.isPending);
@@ -401,8 +407,8 @@ class OfflineSyncController extends ChangeNotifier {
     _notify();
   }
 
-  /// Logout once nothing is waiting to send: deletes what is left (refused / too old results, the ticket), so nothing
-  /// of this session stays at rest. Returns false (and deletes nothing) while punches are unsent.
+  /// Logout once nothing unacknowledged is left: deletes what is left (server-refused results, the ticket), so nothing
+  /// of this session stays at rest. Returns false (and deletes nothing) while any punch is waiting, too old or parked.
   ///
   /// The decision is made on the STORED queue, re-read under the store's lock, never on memory alone: memory can be empty
   /// because start-up could not read the store. An unreadable queue or a store that cannot be read is never cleared
@@ -410,7 +416,7 @@ class OfflineSyncController extends ChangeNotifier {
   /// review L3).
   Future<bool> clearForLogout() async {
     await ready;
-    if (hasUnsent) return false;
+    if (unacknowledgedCount > 0) return false;
     final OfflineQueueSnapshot? left;
     try {
       left = await _store.clearIfNothingUnsent(userId);
@@ -455,9 +461,10 @@ class OfflineSyncController extends ChangeNotifier {
 
   Future<void> _drain(bool userInitiated) async {
     final client = _client;
-    // Never while the server says offline is off (its kill switch or the venue flag; security review M-2): entries stay
-    // pending until it is on again, instead of being sent, refused OFFLINE_NOT_ENABLED and dropped from the sync path.
-    if (client == null || !_buildFlag || !_serverEnabled) return;
+    // Saved punches are still sent after the server switched offline off (security review M-2, kept on purpose): holding
+    // them would block every online punch behind them (an online punch never overtakes a saved one). A refusal
+    // (OFFLINE_NOT_ENABLED) is kept on the phone as a visible refused result with its code until dismissed.
+    if (client == null || !_buildFlag) return;
     await ready;
     if (_disposed || _unreadable) return;
     final now = _deviceNow();

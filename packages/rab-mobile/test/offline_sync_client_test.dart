@@ -117,28 +117,36 @@ void main() {
   }
 
   test(
-    'security review M-2: while the server says offline is off, nothing is sent and entries stay pending',
+    'security review M-2 (kept on purpose): with the server switched off, saved punches are still sent; a refusal stays visible with its code',
     () async {
       await seed(2);
       final s = server(
-        (entries, _) async => ok([for (final e in entries) applied(e)]),
+        (entries, _) async => ok([
+          for (final e in entries)
+            {
+              'idempotencyKey': e['idempotencyKey'],
+              'outcome': 'rejected',
+              'code': 'OFFLINE_NOT_ENABLED',
+            },
+        ]),
       );
       final c = await controller(s.api, serverOn: false);
-      await c.syncNow(userInitiated: true);
       await c.ingestActive({
         'offline': {'enabled': false},
       }, fetchDuration: Duration.zero);
       await c.syncNow(userInitiated: true);
-      expect(s.batches, isEmpty);
-      expect(c.entries.every((e) => e.state == QueuedPunchState.pending), isTrue);
-      expect(c.entries, hasLength(2));
-      // On again: the next read sends them.
-      await c.ingestActive({
-        'offline': {'enabled': true},
-      }, fetchDuration: Duration.zero);
-      await c.syncNow();
       expect(s.batches, hasLength(1));
-      expect(c.entries, isEmpty);
+      expect(c.entries, hasLength(2));
+      expect(
+        c.entries.every(
+          (e) =>
+              e.state == QueuedPunchState.rejected &&
+              e.code == 'OFFLINE_NOT_ENABLED',
+        ),
+        isTrue,
+      );
+      expect(c.hasUnsent, isFalse, reason: 'never blocks an online punch');
+      expect(c.needsAttention, isTrue, reason: 'shown until dismissed');
     },
   );
 
