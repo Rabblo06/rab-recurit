@@ -1,6 +1,7 @@
 import { DelayedError } from 'bullmq';
 import Redis from 'ioredis';
 
+import { WORKER_SCAN_INTERVAL_SETTINGS } from '@rab/server/engine/core-modules/environment/worker-scan-intervals';
 import { OUTBOX_DISPATCH_JOB_NAMES, outboxDispatchWakeDedupId } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake';
 import { WorkerRuntime } from '../runtime/worker-runtime';
 import { noteLegacyBatchLimitReached } from '../wake/legacy-batch-limit';
@@ -10,8 +11,11 @@ import {
   isOutboxDispatchScan,
   OUTBOX_SWEEP_BACKOFF_KEY,
   OUTBOX_SWEEP_MAX_DOUBLINGS,
+  OUTBOX_SWEEP_MAX_PERIOD_MS,
   OutboxSweepBackoff,
   outboxSweepBackoffKey,
+  outboxSweepDoublingsCap,
+  outboxSweepMaxPeriodMs,
   WAKE_REDELAY_MAX_AGE_MS,
   wakeRedelayMs,
 } from './outbox-sweep';
@@ -25,7 +29,7 @@ import { SCAN_JOBS, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
  * happens on the old 2 s / 5 s / 15 s / 30 s cadence.
  */
 
-/** An in-memory stand-in for the two Redis calls the backoff makes (HGET, MULTI HSET/HDEL/EXPIRE). */
+/** An in-memory stand-in for the Redis calls the backoff makes (HGET, HMGET, MULTI HSET/HDEL/HINCRBY/DEL/EXPIRE). */
 function memoryRedis(options: { failReads?: boolean } = {}) {
   const hash = new Map<string, string>();
   const ttl: Record<string, number> = {};
@@ -34,12 +38,17 @@ function memoryRedis(options: { failReads?: boolean } = {}) {
       if (options.failReads) throw new Error('redis down');
       return hash.get(`${key}|${field}`) ?? null;
     },
+    hmget: async (key: string, ...fields: string[]) => {
+      if (options.failReads) throw new Error('redis down');
+      return fields.map((field) => hash.get(`${key}|${field}`) ?? null);
+    },
     multi: () => {
       const ops: Array<() => void> = [];
       const chain = {
         hset: (key: string, field: string, value: number) => (ops.push(() => hash.set(`${key}|${field}`, String(value))), chain),
-        hdel: (key: string, field: string) => (ops.push(() => hash.delete(`${key}|${field}`)), chain),
-        hincrby: () => chain,
+        hdel: (key: string, ...fields: string[]) => (ops.push(() => fields.forEach((field) => hash.delete(`${key}|${field}`))), chain),
+        hincrby: (key: string, field: string, by: number) => (ops.push(() => hash.set(`${key}|${field}`, String(Number(hash.get(`${key}|${field}`) ?? 0) + by))), chain),
+        del: (key: string) => (ops.push(() => [...hash.keys()].filter((k) => k.startsWith(`${key}|`)).forEach((k) => hash.delete(k))), chain),
         expire: (key: string, seconds: number) => (ops.push(() => (ttl[key] = seconds)), chain),
         exec: async () => (ops.forEach((op) => op()), []),
       };
@@ -119,6 +128,80 @@ describe('idle-quiet B1: OutboxSweepBackoff', () => {
     // A corrupt value is no streak.
     const corrupt = new OutboxSweepBackoff({ hget: async () => 'abc', multi: () => ({}) } as never);
     expect(await corrupt.streakOf(def)).toBe(0);
+  });
+
+  it('L1: ticks that never land on an aligned slot (every 2× the assumed interval, from an odd slot) still run the sweep within 2^streak ticks', async () => {
+    const { redis } = memoryRedis();
+    const backoff = new OutboxSweepBackoff(redis as never);
+    await backoff.record(def, 'idle', 'sweep'); // streak 1: grid says "even slots only"
+    const due: number[] = [];
+    // The real scheduler ticks every 600 s while the Worker assumes 300 s: every tick is on an ODD 300-s slot.
+    for (let tick = 0; tick < 10; tick++) if (await backoff.isDue(def, SWEEP_MS, (2 * tick + 1) * SWEEP_MS)) due.push(tick);
+    expect(due).toEqual([1, 3, 5, 7, 9]); // never two misses in a row: at least once every 2^1 ticks
+  });
+
+  it('L1: whatever the tick cadence and phase, the gap between two sweeps is at most 2^streak ticks', async () => {
+    for (const streak of [1, 2, 3]) {
+      for (const stride of [1, 2, 3, 4, 5, 8]) {
+        for (const phase of [0, 1, 3]) {
+          const { redis, hash } = memoryRedis();
+          hash.set(F('email-dispatch'), String(streak));
+          const backoff = new OutboxSweepBackoff(redis as never);
+          let gap = 0;
+          let worst = 0;
+          for (let tick = 0; tick < 64; tick++) {
+            gap++;
+            if (await backoff.isDue(def, SWEEP_MS, (phase + stride * tick) * SWEEP_MS)) {
+              worst = Math.max(worst, gap);
+              gap = 0;
+            }
+          }
+          expect({ streak, stride, phase, worst: Math.max(worst, gap) <= 2 ** streak }).toEqual({ streak, stride, phase, worst: true });
+        }
+      }
+    }
+  });
+
+  it('L2: the effective period is capped at 1 h — at every outbox key\'s maximum, and at the 300 s default (40 min)', async () => {
+    expect(OUTBOX_SWEEP_MAX_PERIOD_MS).toBe(3_600_000);
+    const outboxKeys = Object.entries(WORKER_SCAN_INTERVAL_SETTINGS).filter(([, v]) => OUTBOX_DISPATCH_JOB_NAMES.has(v.jobName));
+    expect(outboxKeys.map(([k]) => k).sort()).toEqual([
+      'WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS', 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS',
+      'WORKER_REPORT_EXPORT_INTERVAL_SECONDS', 'WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS',
+    ]);
+    for (const [key, setting] of outboxKeys) {
+      for (const seconds of [setting.minSeconds, setting.defaultSeconds, 450, 900, 1_200, 1_800, 2_400, setting.maxSeconds]) {
+        expect([key, seconds, outboxSweepMaxPeriodMs(seconds * 1000) <= OUTBOX_SWEEP_MAX_PERIOD_MS]).toEqual([key, seconds, true]);
+      }
+      expect(outboxSweepMaxPeriodMs(setting.maxSeconds * 1000)).toBe(3_600_000); // at 3600 s: never backs off
+      expect(outboxSweepMaxPeriodMs(setting.defaultSeconds * 1000)).toBe(2_400_000); // 300 s × 8 = 40 min
+    }
+    expect([outboxSweepDoublingsCap(300_000), outboxSweepDoublingsCap(900_000), outboxSweepDoublingsCap(1_800_000), outboxSweepDoublingsCap(3_600_000)]).toEqual([3, 2, 1, 0]);
+    // Behaviour, not only arithmetic: a full streak at the 3600 s maximum still sweeps on every tick.
+    const { redis, hash } = memoryRedis();
+    hash.set(F('email-dispatch'), String(OUTBOX_SWEEP_MAX_DOUBLINGS));
+    const backoff = new OutboxSweepBackoff(redis as never);
+    for (let tick = 0; tick < 6; tick++) expect(await backoff.isDue(def, 3_600_000, tick * 3_600_000 + 1_000)).toBe(true);
+    // At 1800 s, every 2nd tick (1 h).
+    const due: number[] = [];
+    for (let tick = 0; tick < 6; tick++) if (await backoff.isDue(def, 1_800_000, tick * 1_800_000)) due.push(tick);
+    expect(due).toEqual([0, 2, 4]);
+  });
+
+  it('L2: a Redis (re)connect drops every streak (resetAll): the next sweeps run at the base interval', async () => {
+    const { redis, hash } = memoryRedis();
+    const backoff = new OutboxSweepBackoff(redis as never);
+    for (const d of OUTBOX_DEFS) for (let i = 0; i < 3; i++) await backoff.record(d, 'idle', 'sweep');
+    expect(await backoff.isDue(def, SWEEP_MS, SWEEP_MS)).toBe(false);
+    await backoff.resetAll();
+    expect([...hash.keys()].filter((k) => k.startsWith(`${OUTBOX_SWEEP_BACKOFF_KEY}|`))).toEqual([]);
+    for (const d of OUTBOX_DEFS) expect(await backoff.isDue(d, SWEEP_MS, SWEEP_MS)).toBe(true);
+    await expect(new OutboxSweepBackoff({ multi: () => { throw new Error('down'); } } as never).resetAll()).resolves.toBeUndefined();
+  });
+
+  it('a not-due tick whose count cannot be written runs the sweep (fail open)', async () => {
+    const backoff = new OutboxSweepBackoff({ hmget: async () => ['2', null], multi: () => { throw new Error('down'); } } as never);
+    expect(await backoff.isDue(def, SWEEP_MS, SWEEP_MS)).toBe(true);
   });
 
   it('per deployment: the streak lives under the scan prefix, so two deployments on one Redis never back off each other', async () => {
@@ -256,6 +339,34 @@ describe('idle-quiet B1: the scan processor for an outbox dispatcher', () => {
     expect(wake).toHaveBeenCalledTimes(1);
     await processor({ name: def.jobName }); // 1 row left: not a full batch
     expect(wake).toHaveBeenCalledTimes(1);
+    runtime.beginShutdown();
+  });
+
+  it('L1: the slot comes from the scheduler\'s real repeat `every` when the job carries it', async () => {
+    const { redis } = memoryRedis();
+    const outbox = fakeOutbox();
+    const { processor, runtime } = processorFor(def, { handler: outbox.handler, redis });
+    const tick = (at: number): ScanJobLike => ({ name: def.jobName, repeatJobKey: schedulerIdOf(def), opts: { prevMillis: at, repeat: { every: 2 * SWEEP_MS } } as never });
+    await expect(processor(tick(SWEEP_MS))).resolves.toEqual({ outcome: 'idle' }); // streak → 1
+    // 600-s ticks on odd 300-s slots: with every = 600 s, slot 3·300/600 = 1 (odd, skipped), 5·300/600 = 2 (aligned).
+    await expect(processor(tick(3 * SWEEP_MS))).resolves.toEqual({ outcome: 'backoff' });
+    await expect(processor(tick(5 * SWEEP_MS))).resolves.toEqual({ outcome: 'idle' });
+    runtime.beginShutdown();
+  });
+
+  it('a wake payload is ignored: an organisationId (or anything else) in job.data never reaches the dispatcher or its lock', async () => {
+    const handler = jest.fn(async () => false);
+    const { processor, runtime, lock } = processorFor(def, { handler });
+    const forged = { name: def.jobName, data: { v: 1, organisationId: '00000000-0000-0000-0000-00000000beef', workspaceId: 'ws-other', ids: ['row-1'] } } as ScanJobLike;
+    await expect(processor(forged)).resolves.toEqual({ outcome: 'idle' });
+    await expect(processor({ name: def.jobName, data: { v: 1 } } as ScanJobLike)).resolves.toEqual({ outcome: 'idle' });
+    expect(handler).toHaveBeenCalledTimes(2);
+    // The dispatcher only ever gets the runtime's stats context: no job data, so no tenant or row id from Redis.
+    for (const call of handler.mock.calls as unknown[][]) {
+      expect(call).toHaveLength(1);
+      expect(Object.keys(call[0] as object)).toEqual(['setStat']);
+    }
+    expect((lock.mock.calls as unknown[][]).map((c) => c[0])).toEqual([schedulerIdOf(def), schedulerIdOf(def)]);
     runtime.beginShutdown();
   });
 

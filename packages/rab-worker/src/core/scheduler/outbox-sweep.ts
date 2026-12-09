@@ -22,9 +22,16 @@ import type { ScanJobDefinition } from './scan-jobs';
  * every 2nd, 4th, then 8th tick (at most `OUTBOX_SWEEP_MAX_DOUBLINGS` doublings) — and resets to every tick as soon as a
  * run finds something. A tick that is not due returns BEFORE the scan lock, so it runs no SQL at all.
  *
- * Due ticks are aligned on the tick grid (`floor(tick / interval) % 2^streak === 0`), not counted from the last run: the
- * five sweeps share the default interval and so, when they are all idle, run on the SAME ticks — the database is woken
- * once for all five, not five times at five phases.
+ * Due ticks are aligned on the tick grid (`floor(tick / every) % 2^streak === 0`, `every` = the scheduler's real repeat
+ * interval when the job carries it), not counted from the last run: the five sweeps share the default interval and so,
+ * when they are all idle, run on the SAME ticks — the database is woken once for all five, not five times at five phases.
+ * The grid is only a preference: a counter of consecutive not-due ticks (`<jobName>#skipped`) makes the tick after
+ * 2^streak − 1 skipped ones due whatever its slot, so a tick cadence that never lands on an aligned slot (ticks every 2×
+ * the assumed interval, from an odd slot) can never stop the sweep — it runs at least once every 2^streak ticks.
+ *
+ * The effective period is capped: `every × 2^streak ≤ OUTBOX_SWEEP_MAX_PERIOD_MS` (1 h), whatever the configured interval
+ * (at the 3600 s maximum the sweep never backs off). The whole backoff hash is dropped when the Worker's Redis connection
+ * (re)connects, so a Redis outage — when wakes may have been lost — is followed by a sweep at the base interval.
  *
  * The streak lives in Redis (`<scan prefix>:outbox-sweep-backoff`, one field per scan, a small integer), shared by every
  * replica of ONE deployment (two deployments on one Redis use different scan prefixes, so one never backs off the other).
@@ -36,6 +43,22 @@ export const outboxSweepBackoffKey = (prefix: string): string => `${prefix}:outb
 export const OUTBOX_SWEEP_BACKOFF_TTL_SECONDS = 7 * 24 * 60 * 60;
 /** At most 2^3 = 8× the base interval between sweeps (default 300 s → 40 min). */
 export const OUTBOX_SWEEP_MAX_DOUBLINGS = 3;
+/** Never more than 1 h between two sweeps of one outbox, whatever the interval setting and the streak. */
+export const OUTBOX_SWEEP_MAX_PERIOD_MS = 3_600_000;
+/** The not-due-tick counter's field, next to the streak's (`<jobName>`) in the same hash. */
+export const outboxSweepSkippedField = (def: Pick<ScanJobDefinition, 'jobName'>): string => `${def.jobName}#skipped`;
+
+/** The doublings allowed at tick interval `everyMs`: at most `maxDoublings`, and `everyMs × 2^n ≤ OUTBOX_SWEEP_MAX_PERIOD_MS`. */
+export function outboxSweepDoublingsCap(everyMs: number, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number {
+  if (!(everyMs > 0) || !Number.isFinite(everyMs)) return 0;
+  let n = 0;
+  while (n < maxDoublings && everyMs * 2 ** (n + 1) <= OUTBOX_SWEEP_MAX_PERIOD_MS) n++;
+  return n;
+}
+
+/** The longest gap between two sweeps at tick interval `everyMs` (fully backed off). */
+export const outboxSweepMaxPeriodMs = (everyMs: number, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number =>
+  everyMs * 2 ** outboxSweepDoublingsCap(everyMs, maxDoublings);
 
 /** True for the five outbox dispatch scans (woken by an enqueue; scheduler = safety sweep). */
 export const isOutboxDispatchScan = (def: Pick<ScanJobDefinition, 'jobName'>): boolean => OUTBOX_DISPATCH_JOB_NAMES.has(def.jobName);
@@ -51,7 +74,7 @@ type RunOutcome = 'succeeded' | 'idle' | 'failed' | 'skipped-running' | 'skipped
 
 export class OutboxSweepBackoff {
   constructor(
-    private readonly redis: Pick<Redis, 'hget' | 'multi'>,
+    private readonly redis: Pick<Redis, 'hget' | 'hmget' | 'multi'>,
     private readonly key: string = OUTBOX_SWEEP_BACKOFF_KEY,
     private readonly maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS,
   ) {}
@@ -59,20 +82,61 @@ export class OutboxSweepBackoff {
   /** The streak (consecutive empty sweeps, capped). Fails open: unreadable → 0 (sweep every tick). */
   async streakOf(def: Pick<ScanJobDefinition, 'jobName'>): Promise<number> {
     try {
-      const raw = await this.redis.hget(this.key, def.jobName);
-      const n = raw === null || raw === undefined ? 0 : Number(raw);
-      return Number.isInteger(n) && n > 0 ? Math.min(n, this.maxDoublings) : 0;
+      return this.streakFrom(await this.redis.hget(this.key, def.jobName));
     } catch {
       return 0;
     }
   }
 
-  /** Whether the scheduler tick at `tickAtMs` (the tick's scheduled time) runs the sweep. Fails open. */
-  async isDue(def: Pick<ScanJobDefinition, 'jobName'>, intervalMs: number, tickAtMs: number): Promise<boolean> {
-    const streak = await this.streakOf(def);
-    if (streak === 0 || !(intervalMs > 0) || !Number.isFinite(tickAtMs)) return true;
-    const slot = Math.floor(tickAtMs / intervalMs);
-    return slot % 2 ** streak === 0;
+  private streakFrom(raw: string | null | undefined): number {
+    const n = raw === null || raw === undefined ? 0 : Number(raw);
+    return Number.isInteger(n) && n > 0 ? Math.min(n, this.maxDoublings) : 0;
+  }
+
+  /**
+   * Whether the scheduler tick at `tickAtMs` (the tick's scheduled time; ticks `everyMs` apart) runs the sweep. Due when
+   * there is no streak, when the tick is on the grid, or when 2^streak − 1 ticks in a row were not due. Fails open: an
+   * unreadable state, or a not-due tick whose count cannot be written, runs the sweep.
+   */
+  async isDue(def: Pick<ScanJobDefinition, 'jobName'>, everyMs: number, tickAtMs: number): Promise<boolean> {
+    const skippedField = outboxSweepSkippedField(def);
+    let streak: number;
+    let skipped: number;
+    try {
+      const [rawStreak, rawSkipped] = await this.redis.hmget(this.key, def.jobName, skippedField);
+      streak = Math.min(this.streakFrom(rawStreak), outboxSweepDoublingsCap(everyMs, this.maxDoublings));
+      const k = rawSkipped === null || rawSkipped === undefined ? 0 : Number(rawSkipped);
+      skipped = Number.isInteger(k) && k > 0 ? k : 0;
+    } catch {
+      return true;
+    }
+    if (streak === 0 || !Number.isFinite(tickAtMs)) return true;
+    const period = 2 ** streak;
+    if (Math.floor(tickAtMs / everyMs) % period === 0 || skipped >= period - 1) {
+      if (skipped > 0) {
+        try {
+          await this.redis.multi().hdel(this.key, skippedField).exec();
+        } catch {
+          // Best effort: a stale count only makes a later tick due sooner.
+        }
+      }
+      return true;
+    }
+    try {
+      await this.redis.multi().hincrby(this.key, skippedField, 1).expire(this.key, OUTBOX_SWEEP_BACKOFF_TTL_SECONDS).exec();
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  /** Back to the base interval for every outbox (a Redis (re)connect: wakes may have been lost meanwhile). Never throws. */
+  async resetAll(): Promise<void> {
+    try {
+      await this.redis.multi().del(this.key).exec();
+    } catch {
+      // Best effort.
+    }
   }
 
   /**
@@ -82,7 +146,7 @@ export class OutboxSweepBackoff {
   async record(def: Pick<ScanJobDefinition, 'jobName'>, outcome: RunOutcome, trigger: 'sweep' | 'wake'): Promise<void> {
     try {
       if (outcome === 'succeeded' || outcome === 'failed') {
-        await this.redis.multi().hdel(this.key, def.jobName).exec();
+        await this.redis.multi().hdel(this.key, def.jobName, outboxSweepSkippedField(def)).exec();
         return;
       }
       if (outcome !== 'idle' || trigger !== 'sweep') return;

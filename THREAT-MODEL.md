@@ -12764,13 +12764,20 @@ SQL review.
   transaction (`OutboxDispatchWakeService`, built on the existing `AfterCommitPublisher`); the wake is a BullMQ job added to
   the dispatcher's own scan queue only after the OUTERMOST commit, never inside the transaction, and discarded by any
   rollback. The dispatcher's job scheduler stays, as a safety sweep: 300 s by default (configurable up to 3600 s), doubling
-  up to 8x while consecutive sweeps find nothing, reset by any run that finds work. A sweep tick that is not due returns
-  before the scan lock, so it runs no SQL. Interval mode (development / tests) keeps the old short polls.
+  up to 8x while consecutive sweeps find nothing, reset by any run that finds work, and never more than 1 h between two
+  sweeps (`interval x 2^streak <= 3600 s`; at the 3600 s maximum it never backs off). Due ticks prefer the shared grid,
+  but a counter of consecutive not-due ticks makes the tick after `2^streak - 1` skipped ones due whatever its slot, so a
+  scheduler ticking at a cadence the Worker did not assume can never stop the sweep (security review L1). Every Redis
+  (re)connect of the Worker drops the backoff, so an outage that may have lost wakes is followed by sweeps at the base
+  interval. A sweep tick that is not due returns before the scan lock, so it runs no SQL. Interval mode (development /
+  tests) keeps the old short polls.
 - **Data in the wake (secrets / PII):** none. The job is the scan queue's metadata-only `{ v: 1 }`, validated by
   `scanJobTemplate` before Redis; the deduplication id is a constant per outbox (`wake.<jobName>`, or
   `wake.<jobName>.at.<epoch ms>` for a timed wake). No row id, no tenant id, no email body, no push token reaches Redis
-  through this path. The new Redis hash `<scan prefix>:outbox-sweep-backoff` holds one small integer (0-3) per dispatcher
-  name (scoped by the BullMQ prefix, so two deployments sharing a Redis never back off each other).
+  through this path. The new Redis hash `<scan prefix>:outbox-sweep-backoff` holds, per dispatcher name, one small integer
+  streak (0-3) and one not-due-tick count (`<jobName>#skipped`), scoped by the BullMQ prefix, so two deployments sharing a
+  Redis never back off each other. The scan processor never reads `job.data`: a wake carrying an `organisationId` (or any
+  other field) is ignored, and the dispatcher only receives the runtime's stats context (tested).
 - **Tenant scoping and RLS: unchanged.** A wake only triggers the SAME scan handler the scheduler already ran, through the
   same overlap guard and cross-replica scan lock; each dispatcher still claims rows per organisation / workspace under
   `runInTenantContext` / worker context exactly as before, under the same RLS policies. A wake cannot choose a tenant or a
@@ -12785,7 +12792,14 @@ SQL review.
   rolled-back write never wakes anything (tested); a wake without a committed row costs one empty dispatcher run. (c) Redis
   unavailable: the wake fails fast (`boundedPublish`, 3 s) and is swallowed, the request still succeeds, and the row waits
   for the safety sweep; a backoff read error fails OPEN (the sweep runs). (d) Someone able to write to Redis can at most set
-  the backoff streak (clamped to 3, i.e. 40 min between sweeps) or drop wakes; that actor can already delete every queue.
+  the backoff streak (clamped to 3, and capped at 1 h between sweeps) or drop wakes; that actor can already delete every
+  queue. (e) The ordinary wake's deduplication key (`wake.<jobName>`, keepLastIfActive) has NO TTL: BullMQ deletes it when
+  the job it points at completes, fails or is removed. A key orphaned by Redis evicting the job but not the key would
+  swallow every later wake of that outbox until the key is gone (delivery then falls back to the safety sweep, <= 1 h).
+  The existing BullMQ Redis preflight refuses to start unless `maxmemory-policy` is `noeviction`, which rules that
+  eviction out; timed wakes (`.at.<epoch ms>`) carry a TTL of their delay plus one bucket. (f) Clock skew: a follow-up wake
+  timed on the Worker's clock for a row whose `available_at` / back-off is measured from the database's now() carries a
+  5 s margin (realtime retry and shift-statement retry; security review L3), and timed wakes round UP to their bucket.
 - **Tests:** `outbox-dispatch-wake.service.spec.ts` (commit enqueues once, rollback never, burst dedups, metadata-only
   payload, interval mode inert), `outbox-dispatch-wake.producers.spec.ts` (email, push, realtime, report export: commit
   wakes, rollback and no-row writes do not), `outbox-sweep.spec.ts` (sweep picks up a row written with no wake; backoff while
@@ -12797,7 +12811,8 @@ SQL review.
   same SET, same RLS), so the consumer can schedule the retry wake.
 - **Residual / security trade-off (convenience over a stricter recovery bound):** recovery of rows whose wake or BullMQ
   job was LOST (Redis outage, crash between commit and enqueue, a stuck QUEUED / PROCESSING row) now waits for the safety
-  sweep: up to 5 min, or up to 40 min after a long idle period, instead of at most 30 s. Normal delivery is about 1 s after
+  sweep: up to 5 min, or up to 40 min after a long idle period at the 300 s default (hard cap 1 h at any setting, and back
+  to 5 min after any Redis reconnect), instead of at most 30 s. Normal delivery is about 1 s after
   commit (faster than before for email, statements and report exports). The report-export expired-file sweep runs only on
   runs that happen (a built export schedules a wake 24 h + 60 s later for its deletion). Owner may veto by lowering the
   `WORKER_*_INTERVAL_SECONDS` values (bounds 1-3600 s) in both compose files.

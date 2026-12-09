@@ -182,7 +182,11 @@ export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: ScanJo
     const trigger: 'sweep' | 'wake' = job.repeatJobKey ? 'sweep' : 'wake';
     if (outbox && trigger === 'sweep') {
       const tickAt = typeof job.opts?.prevMillis === 'number' ? job.opts.prevMillis : Date.now();
-      if (!(await outbox.backoff.isDue(def, intervalMs, tickAt))) {
+      // The scheduler's REAL repeat interval when the job carries it (a scheduler not yet reconciled to a changed setting
+      // still ticks at its old `every`); the backoff's skipped-tick counter keeps the sweep running whatever the cadence.
+      const every = job.opts?.repeat?.every;
+      const everyMs = typeof every === 'number' && every > 0 ? every : intervalMs;
+      if (!(await outbox.backoff.isDue(def, everyMs, tickAt))) {
         deps.runtime.noteTrigger?.(options);
         deps.recordOutcome(def, 'backoff');
         return { outcome: 'backoff' };
@@ -433,6 +437,9 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
   const recordOutcome = redisScanOutcomeRecorder(redis);
   // Idle-quiet B1: the outbox safety sweeps' backoff (shared by every replica, in Redis) and the Worker's own wakes.
   const outboxSweep = { backoff: new OutboxSweepBackoff(redis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(redis, deps.prefix) };
+  // A Redis outage may have lost wakes (the producers fail open): every reconnect drops the backoff, so the next sweeps run
+  // at the base interval. ioredis emits 'ready' after each (re)connect; the first one has already passed here.
+  redis.on('ready', () => void outboxSweep.backoff.resetAll());
   for (const queue of SCAN_QUEUE_NAMES) {
     const defs = byQueue.get(queue);
     if (!defs) continue;

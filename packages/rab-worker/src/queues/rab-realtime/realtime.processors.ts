@@ -6,8 +6,16 @@ import { SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import { DEFAULT_RETRY_BACKOFF_SECONDS, runRealtimeOutboxPublishCycle } from './publish-outbox.job';
 
-/** Idle-quiet B1: a retried row is due DEFAULT_RETRY_BACKOFF_SECONDS later; the follow-up wake lands just after that. */
-export const REALTIME_RETRY_WAKE_MARGIN_MS = 1_000;
+/**
+ * Idle-quiet B1: a retried row is due DEFAULT_RETRY_BACKOFF_SECONDS after the DATABASE's now() (markRealtimeEventRetry sets
+ * available_at), while the follow-up wake is timed on the Worker's clock. The margin absorbs a database-vs-Worker (or
+ * replica-vs-replica) clock skew of up to 5 s, the same margin as the shift-statement follow-up wake: a wake that landed
+ * before the row was due would claim nothing and leave it to the safety sweep.
+ */
+export const REALTIME_RETRY_WAKE_MARGIN_MS = 5_000;
+
+/** When the follow-up wake for rows retried by a run that ended at `nowMs` (Worker clock) should land. */
+export const realtimeRetryWakeAt = (nowMs: number): number => nowMs + DEFAULT_RETRY_BACKOFF_SECONDS * 1000 + REALTIME_RETRY_WAKE_MARGIN_MS;
 
 /**
  * Thin adapter — the pre-migration main.ts loop body, verbatim (see rab-email/email.processors.ts). Stage 2 Redis
@@ -36,7 +44,7 @@ export class RealtimeScanProcessor {
       logger.log(`realtime outbox publish: claimed=${result.claimed} published=${result.published} invalid=${result.invalid} retried=${result.retried} failed=${result.failed} lostLease=${result.lostLease}`);
     }
     // Same retry and back-off as before (the row's available_at, set by markRealtimeEventRetry): only the trigger changed.
-    if (result.retried) this.dispatchWake?.wakeAt('realtime', Date.now() + DEFAULT_RETRY_BACKOFF_SECONDS * 1000 + REALTIME_RETRY_WAKE_MARGIN_MS);
+    if (result.retried) this.dispatchWake?.wakeAt('realtime', realtimeRetryWakeAt(Date.now()));
     return Boolean(result.claimed);
   }
 }
