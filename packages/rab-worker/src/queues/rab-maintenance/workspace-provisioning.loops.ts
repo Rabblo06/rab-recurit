@@ -159,7 +159,14 @@ export async function startWorkspaceProvisioningLoops(options: ProvisioningLoops
   // W6-E2E-05: survives a database restart / failover / idle kill (bounded exponential backoff); the first connection
   // (and, under the owner login, its SET ROLE) must succeed at start-up.
   const provisioning = new ReconnectingPgClient(provisioningConfig, { label: 'provisioning', logger, initialBackoffMs: 1_000, maxBackoffMs: 30_000, onConnect });
-  await provisioning.acquire();
+  try {
+    await provisioning.acquire();
+  } catch (error) {
+    // Idle-quiet D (security review F3 of #383): the Worker retries this start in-process, so a failed first connection (or
+    // its SET ROLE) closes the client it opened before the error goes back; no loop is registered yet.
+    await provisioning.close().catch(() => undefined);
+    throw error;
+  }
 
   // Phase B: a release can migrate the database while this (older) code keeps running. Before every cycle the ledger and the
   // provision function are re-assessed; an incompatible database skips the cycle and is logged once per change.

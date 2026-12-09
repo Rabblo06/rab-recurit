@@ -12756,3 +12756,90 @@ SQL review.
 - **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
   fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
   bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.
+
+## 2026-12-08 — idle-quiet D: the Worker waits for PostgreSQL and Redis in-process and holds on a refusal instead of exiting (branch fix/worker-boot-retry; no SQL)
+
+- **Problem:** every start-up failure of `rab-worker` ended in `process.exit(1)` (main.ts `refuseStartup`, the bootstrap catch,
+  and Nest's own `abortOnError` default). The restart policy (`unless-stopped`) then started it again. Docker's restart backoff
+  (100 ms doubling, capped at 60 s) resets only after 10 s of uptime, so a Worker that fails within seconds settles at one
+  restart a minute, forever, and each restart re-ran the identity probe, schema wait, boot gates (semantic-posture read) and
+  session probe against the database. On the temporary OpenShip + Neon deployment that kept the database awake and spent its
+  free-plan quota.
+- **Control:** `core/runtime/boot-supervisor.ts`.
+  - Every start-up step that needs PostgreSQL or Redis runs through `bootStep`: a TRANSIENT failure (connection refused / reset /
+    timed out, DNS, 57P01/57P02/57P03, 53300, 08xxx, a Neon proxy quota or compute error, a Redis LOADING / closed connection,
+    migrations still pending because the API has not finished migrating) retries THAT step alone, in-process, 1 s doubling to
+    60 s, one log line per attempt, forever. Steps that already passed are not re-run. Redis is probed on a fail-fast client.
+  - Everything else is a REFUSAL (fail closed: an unrecognised error is a refusal). One line is logged; every job processor
+    (consumers, scan Workers, job runtimes) is stopped FIRST, in parallel, then the other resources (pools, Redis) in reverse
+    order; the per-instance heartbeat file is removed after that (no in-flight heartbeat can rewrite it), and the process
+    stays up, idle, without touching the database or Redis, until an operator restarts it. If the resources cannot all be
+    closed within 15 s it exits 1 instead, so a held Worker can never run a job.
+  - No job processor runs before every gate has passed (security review F1 of #383): consumers and scan Workers are created
+    with BullMQ `autorun: false` and started only after the LAST start-up step (identity, schema, boot gates and posture,
+    session probe, Redis, runtime role, HWS, Redis preflight, wake-listener identity, provisioning identity), and never once
+    held. The provisioning loops are registered in that last step, after the Redis preflight and the wake listener. A step that is still waiting stops at once when the Worker is held. Posture drift found while a later step is still
+    waiting holds the Worker (previously the drift handler referred to a shutdown function that did not exist yet).
+  - A retried step cleans up its own partial state (F3): a failed startBullmqScheduler closes its scan Workers, the manager's
+    queues and its scan-lock session; a failed provisioning start closes its connection; the wake listener is rebuilt per
+    attempt and a failed one is stopped. Nest's application context is NOT retried in-process (a failed attempt's providers
+    cannot be closed): a transient failure there holds the Worker and exits 1 after 5 min, so a fresh process starts and
+    waits in-process at the earlier steps; at most one restart per 5 min.
+  - The identity probe's driver code now covers the connect phase only; a failed identity read after connecting is a refusal.
+- **Refusals that stay refusals (unchanged):** deployment-identity mismatch or marker refusal, a forbidden environment variable,
+  any boot-gate decision (role, version, extensions, FORCE RLS, TLS, semantic posture, schema ahead / interleaved / unknown,
+  routine grants), the session-affinity finding, the runtime-role and HWS checks, Redis NOAUTH / WRONGPASS, the Redis
+  preflight, every configuration refusal. A wrapped connect error (RuntimeDbError, PgSessionProbeError,
+  DatabaseUnreachableBootGateError) is transient only when it carries a transient driver code; their decision instances have
+  no code. Posture drift at runtime still shuts the Worker down (exit 1); its restart meets the boot gate, which now holds.
+- **Unhealthy means idle:** in both states no heartbeat file is fresh, so `worker-bundle-health.cjs` reports unhealthy (no
+  compose change: Docker never restarts a container for being unhealthy). SIGTERM still exits at once (the early boot signal
+  guard is never released before the start-up completes).
+
+```
+SECURITY TRADE-OFF (IDLE-D-1): a refused Worker stays up instead of exiting
+Decision:   a boot refusal no longer exits; the process stays up, idle and unhealthy, with every opened resource closed.
+Reason:     owner's idle-quiet goal. Exiting made the restart policy re-run the full start-up and its database checks about
+            once a minute, forever, which is worse for the database and the logs and no safer.
+Risk:       a held Worker is a live process an operator might mistake for a working one; recovery after the cause is fixed
+            needs a restart (a recreate after an env change does that anyway).
+Mitigation: one refusal line naming the cause; the health check reports unhealthy at once; nothing can fetch a job (the
+            consumers and Redis clients are closed, else it exits 1).
+Reversal:   restore process.exit(1) in refuseStartup and in the bootstrap catch.
+```
+
+```
+SECURITY TRADE-OFF (IDLE-D-2): three waits that used to be exits
+Decision:   (a) a crewflow_owner 28P01 that outlasts the owner-password wait's 120 s bound (retried every 5 min, logged as a
+            refused login), (b) migrations still pending when CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS ends (0 in production
+            compose), and (c) a Neon proxy XX000 at connect time are waited for in-process (60 s cap) instead of exiting.
+Reason:     on a platform that ignores depends_on, db-setup or the API's migration may simply not have run yet; the old
+            restart loop retried these forever too, only louder. No work starts while waiting.
+Risk:       a genuinely wrong crewflow_owner password or a release whose API never migrates is retried once a minute instead
+            of being a refusal; the operator reads the per-attempt line instead of one refusal line.
+Mitigation: the owner-password wait still logs its expiry message once; each attempt logs the step and the code; a wrong
+            password grants nothing; every identity, posture, schema-ahead and configuration refusal stays final.
+Reversal:   drop isOwnerPasswordMismatch from the identity bootStep, drop SchemaPendingTimeoutError and the XX000 clause from
+            classifyBootFailure.
+```
+
+- **Residuals:** (1) CORRECTED after the security review of #383 and its re-check: no consumer, scan Worker or provisioning
+  cycle runs during any start-up wait now. The in-process provisioning loops (whose first cycle is tenant DDL) are
+  registered only after the Redis preflight and the wake-listener identity check, in the last gate step (their own session
+  probe and SET ROLE identity check run inside it, before any loop is registered); consumers and scan Workers start after
+  that. Only interval-mode scans (development and test only; refused in production) still start before the wake listener.
+  A resource registered after a refusal hold began is closed at once (exit 1 if it cannot be), never left open. (2) A failed
+  TypeORM DataSource.initialize leaves an empty pg Pool object with no connection. (3) An error shape this classifier does
+  not know is held as a refusal (availability, not security).
+- **Tests:** `boot-supervisor.spec.ts` (transient and refusal classification incl. identity mismatch, posture drift and
+  forbidden variable; DB down then up and Redis down then up with backoff 1→60 s and one line per attempt; 28P01 every 5 min
+  as a refused login; a refusal during a retry stops it; refusal: no retry, no job, one line, no exit, no hot loop; only the
+  failing step re-runs; job processors close first behind a slow closer; BootRestart exits once after its delay; gated start:
+  no run() while the preflight or provisioning step waits, none after a refusal; no provisioning cycle while the preflight
+  or wake listener waits, none after their refusal; a closer registered after the hold began is closed at once (exit 1 if
+  it fails); fail closed when a resource will not close;
+  heartbeat removed), `bullmq-scheduler.boot.spec.ts` (consumers and scan Workers created stopped; after N transient scheduler
+  failures sessions and managers opened = closed; a late failure closes the scan Workers already created),
+  `workspace-provisioning.loops.boot.spec.ts` (N transient failures: every failed client closed, loops registered once),
+  `schema-wait.spec.ts` (named pending timeout), `database-boot-gate-rules.spec.ts` (the unreachable gate refusal carries its
+  driver code; gate decisions carry none).
