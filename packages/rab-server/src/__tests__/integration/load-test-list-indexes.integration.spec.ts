@@ -32,6 +32,8 @@ const ORG = '1e000000-0000-4000-8000-000000000001';
 const WS_BIG = '1e000000-0000-4000-8000-0000000000b1';
 const WS_SMALL = '1e000000-0000-4000-8000-0000000000b2';
 const FILE = '1e000000-0000-4000-8000-0000000000f1';
+/** One internal manager per workspace (manager_profile.user_id is unique): attendance's RLS policy admits a non-venue manager of the bound workspace. */
+const MANAGER: Record<string, string> = { [WS_BIG]: '1e000000-0000-4000-8000-0000000000c1', [WS_SMALL]: '1e000000-0000-4000-8000-0000000000c2' };
 const ATTENDANCE = 40_000;
 const OUTBOX = 40_000;
 
@@ -56,15 +58,15 @@ describeIfDb('M9 load-test indexes: attendance list order and report delivery pr
     return plan;
   };
 
-  /** TenantContextService.bindGucs, as the runtime login (transaction-local); a manager user of the big workspace. */
+  /** TenantContextService.bindGucs, as the runtime login (transaction-local); the workspace's internal manager. */
   const asRuntime = async (workspaceId: string) => {
     await admin.query('SET LOCAL ROLE crewflow_owner');
     await admin.query(
-      `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', gen_random_uuid()::text, true),
+      `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true),
               set_config('rab.role', 'manager', true), set_config('rab.actor_type', 'user', true), set_config('rab.team_shift_id', '', true),
               set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true),
               set_config('search_path', 'core', true), set_config('jit', 'off', true)`,
-      [ORG, workspaceId],
+      [ORG, workspaceId, MANAGER[workspaceId]],
     );
   };
 
@@ -75,6 +77,9 @@ describeIfDb('M9 load-test indexes: attendance list order and report delivery pr
     // Synthetic rows only, never committed. Replica mode skips the FK / trigger checks of the synthetic parents (superuser).
     await admin.query(`SET LOCAL session_replication_role = replica`);
     await admin.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'idx-m9', 'idx-m9-load-test')`, [ORG]);
+    for (const [workspaceId, userId] of Object.entries(MANAGER)) {
+      await admin.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [ORG, userId, workspaceId]);
+    }
     // 90 % of the attendance in one workspace (the large agency of the load test), the rest in another; one clock-in a
     // minute going back in time, approved and clocked out (the shape history has).
     await admin.query(
