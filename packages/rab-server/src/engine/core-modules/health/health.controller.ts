@@ -1,49 +1,32 @@
-import { Controller, Get, Optional } from '@nestjs/common';
-import { HealthCheck, HealthCheckError, HealthCheckService, HealthIndicatorResult, TypeOrmHealthIndicator } from '@nestjs/terminus';
+import { Controller, Get } from '@nestjs/common';
+import { HealthCheck, HealthCheckService } from '@nestjs/terminus';
+import { SkipThrottle } from '@nestjs/throttler';
 
-import { DatabaseLoginHealthIndicator } from './database-login.health';
-import { securityReady } from './security-readiness';
-import { upgradeStatusIndicator } from './upgrade-status';
-import { UpgradeStatusService } from '../upgrade/upgrade-status.service';
+import { securityIndicator } from './readiness.service';
 
-/** Render's healthCheckPath (render.yaml) points here. */
+/**
+ * GET /healthz: process-alive plus the in-memory security flag (idle-quiet, perf/idle-health-readyz). No Postgres, no Redis:
+ * it answers 200 `{"status":"ok","info":{"security":{"status":"up"}},...}` whenever the HTTP server answers and the posture
+ * monitor has seen no drift; 503 with `security: {status:'down', reason:'security-posture-drift'}` after drift (memory only:
+ * securityReady(), set by the monitor's own timer, never a query here), and 503 `shutting_down` during a graceful stop. The
+ * HTTP server only listens after main.ts's boot gates passed (runtime identity, RLS, semantic posture, migrations), so
+ * "answers" already means "booted". The container health check uses it, so drift still turns the container unhealthy
+ * (security review F1 on #384: change when checks run, never what they protect).
+ *
+ * The dependency checks (database ping, fresh database login, Redis) and `upgradeFailed` are GET /readyz
+ * (readiness.controller.ts), which also repeats the security entry.
+ *
+ * @SkipThrottle: the global throttler keeps its counters in Redis, so a throttled /healthz would be one Redis round-trip
+ * per probe. This handler does no work worth limiting (no I/O, memory only); /readyz stays throttled.
+ */
 @Controller('healthz')
 export class HealthController {
-  constructor(
-    private readonly health: HealthCheckService,
-    private readonly db: TypeOrmHealthIndicator,
-    private readonly databaseLogin: DatabaseLoginHealthIndicator,
-    @Optional() private readonly upgrades?: UpgradeStatusService,
-  ) {}
+  constructor(private readonly health: HealthCheckService) {}
 
   @Get()
+  @SkipThrottle()
   @HealthCheck()
   check() {
-    // Terminus defaults to a 1000ms ping timeout — too tight for a managed
-    // Postgres (Neon) under normal latency variance (confirmed in production:
-    // spurious "down" readings with no real outage, which risk the
-    // deployment platform restarting a healthy container). 5s stays well
-    // under this endpoint's own request timeout while tolerating a slow
-    // moment without false-flagging.
-    // Owner-login architecture: also unready once the semantic posture monitor saw the database's security objects change
-    // since boot (security-readiness.ts). It stays unready until a restart passes the boot check again.
-    // OWNER-DB-ULTIMATE Part B (owner decision 2026-11-14): an informational `upgrade: { status: 'up', upgradeFailed: true|false }`
-    // entry says only whether the code version's upgrade failed (upgrade-status.ts): no version, step, state or error text
-    // publicly (the detail is on the platform-admin health report). Always `up`, so the status stays 200.
-    // `databaseLogin` (owner decision 2026-11-13): down when a NEW database connection cannot be opened (a changed or
-    // revoked runtime login), which the pooled `database` ping cannot see. Cached 5 s, single flight, 3 s deadline, fixed
-    // text only (database-login.health.ts).
-    return this.health.check([
-      () => this.db.pingCheck('database', { timeout: 5_000 }),
-      () => this.databaseLogin.isHealthy(),
-      () => this.securityPosture(),
-      // OWNER-DB-ULTIMATE Part B: a boolean only, derived from the upgrade logbook (upgrade-status.service.ts).
-      async () => upgradeStatusIndicator(this.upgrades ? (await this.upgrades.status()).state : undefined),
-    ]);
-  }
-
-  private securityPosture(): HealthIndicatorResult {
-    if (securityReady()) return { security: { status: 'up' } };
-    throw new HealthCheckError('security posture drift', { security: { status: 'down', reason: 'security-posture-drift' } });
+    return this.health.check([() => securityIndicator()]);
   }
 }

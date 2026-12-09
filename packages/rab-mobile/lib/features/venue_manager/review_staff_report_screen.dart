@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -338,26 +339,31 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
   Widget build(BuildContext context) {
     final r = _report, row = _row;
     final locked = r.isFinalised;
+    final eventName = context.watch<VenueManagerProvider>().partyNameForShift(
+      r.shiftId,
+    );
     return ReportPage(
       title: 'Review staff report',
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
         children: [
           ReportCard(
+            compact: true,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
               children: [
                 Container(
-                  width: 44,
-                  height: 44,
+                  width: 34,
+                  height: 34,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: const Color(0xFFE5E7EB),
-                    borderRadius: BorderRadius.circular(10),
+                    color: const Color(0xFFEDEEF3),
+                    borderRadius: BorderRadius.circular(17),
                   ),
                   child: Text(
                     _initials(row.staffName),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
                       color: ReportTokens.muted,
                     ),
                   ),
@@ -369,24 +375,27 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
                     children: [
                       Text(
                         row.staffName,
-                        style: const TextStyle(
-                          fontSize: 20,
+                        style: TextStyle(
+                          fontSize: 14,
                           fontWeight: FontWeight.w700,
                           color: ReportTokens.ink,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${r.venueName} · ${row.roleName}',
+                        [
+                          r.venueName,
+                          ?eventName,
+                        ].join(' \u00b7 '),
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 11,
                           color: ReportTokens.muted,
                         ),
                       ),
                       Text(
-                        '${reportDate(r.startsAt)} · ${reportTimeRange(r.startsAt, r.endsAt)}',
+                        '${reportDate(r.startsAt)} · ${reportTimeRange(row.scheduledStart ?? r.startsAt, row.scheduledEnd ?? r.endsAt, twelveHour: true)}',
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 11,
                           color: ReportTokens.muted,
                         ),
                       ),
@@ -925,7 +934,7 @@ class _ReviewTabState extends State<_ReviewTab> {
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.all(24),
-        child: Center(child: CircularProgressIndicator()),
+        child: Center(child: CrewSpinner()),
       );
     }
     return Column(
@@ -1022,28 +1031,43 @@ class _RecordedAttendance extends StatelessWidget {
         row.clockInAt != null &&
         row.clockOutAt == null;
     String at(DateTime? d) =>
-        d == null ? '—' : DateFormat('HH:mm').format(d.toLocal());
+        d == null ? '—' : DateFormat('h:mm a').format(d.toLocal());
     return ReportCard(
       key: const Key('recorded-attendance'),
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+      compact: true,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Badge on its own line: "Corrected · Awaiting review" must never be truncated on a small phone.
-          const Text(
-            'Recorded attendance',
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-              color: ReportTokens.ink,
-            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  'Recorded attendance',
+                  style: TextStyle(
+                    fontSize: 14,
+                    height: 1.4,
+                    fontWeight: FontWeight.w600,
+                    color: ReportTokens.ink,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  heightFactor: 1,
+                  child: ReportBadge(label, tone, compact: true),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-          ReportBadge(label, tone),
-          const SizedBox(height: 10),
-          ReportField('Clock in', at(row.clockInAt)),
+          const SizedBox(height: 7),
+          ReportField('Clock in', at(row.clockInAt), compact: true),
           ReportField(
             'Clock out',
+            compact: true,
             row.clockOutAt != null
                 ? at(row.clockOutAt)
                 : (missingOut ? 'Missing' : '—'),
@@ -1051,30 +1075,45 @@ class _RecordedAttendance extends StatelessWidget {
           ),
           ReportField(
             'Break',
-            '${row.breakMinutes ?? row.scheduledBreakMinutes} min',
+            compact: true,
+            '${row.breakMinutes ?? row.scheduledBreakMinutes} min${row.breakMinutes == null ? ' (scheduled)' : ''}',
           ),
-          ReportField('Worked', workedLabel(row)),
-          if (row.manuallyEntered)
-            const ReportField(
-              'Source',
-              'Entered by manager',
-              key: Key('manager-entered'),
-            ),
+          ReportField('Worked', workedLabel(row), compact: true),
+          ReportField(
+            'Source',
+            row.manuallyEntered
+                ? 'Entered by manager'
+                : row.corrected
+                ? 'Corrected by manager'
+                : switch (row.clockInMethod) {
+                    'staff' => 'Staff app',
+                    'manager_on_behalf' => 'Manager on behalf',
+                    'manager_correction' => 'Corrected by manager',
+                    _ => 'Not provided',
+                  },
+            compact: true,
+            key: row.manuallyEntered ? const Key('manager-entered') : null,
+          ),
           if (row.unusualClockInConfirmed)
             const ReportField(
               '',
               'Unusual time confirmed',
               key: Key('unusual-time-confirmed'),
               valueColor: ReportTokens.muted,
+              compact: true,
             ),
-          if (row.attendanceReviewed && !row.noShowConfirmed)
+          if (row.attendanceReviewed &&
+              !row.noShowConfirmed &&
+              row.attendanceReviewedByName != null)
             ReportField(
               'Reviewed by',
+              compact: true,
               row.attendanceReviewedByName ?? 'Manager',
             ),
           if (row.noShowConfirmed)
             ReportField(
               'Confirmed by',
+              compact: true,
               row.attendanceReviewedByName ?? 'Manager',
             ),
         ],

@@ -536,8 +536,10 @@ describeIfDb('server-path workspace provisioning — database layer (crewflow_ap
 
   it.each([
     // Part D level 21 (42 policies): during provisioning no registry version is visible, so the verify function accepts every
-    // KNOWN policy count (39, 41, 42); ONE missing policy (41) is then caught by the code level's v2 fingerprint instead, TWO by the count.
-    ['a missing RLS policy', (s: string) => `DROP POLICY staff_profile_shift_team_select ON ${s}.staff_profile`, new RegExp(`^verification failed: fingerprint [0-9a-f]{64} does not match the expected fingerprint \\(v2\\) for structure level ${codeWorkspaceStructureLevel()}$`)],
+    // KNOWN pre-28 policy count (39, 41, 42); ONE missing policy (41) is then caught by the code level's v2 fingerprint instead,
+    // TWO by the count. From structure level 28 (23 tables) a schema with no visible version must match the level-28 counts
+    // exactly (structure-level-28.ts), so ONE missing policy (46 of 47) is already refused by the count, before the fingerprint.
+    ['a missing RLS policy', (s: string) => `DROP POLICY staff_profile_shift_team_select ON ${s}.staff_profile`, codeWorkspaceStructureLevel() >= 28 ? 'verification failed: policy count' : new RegExp(`^verification failed: fingerprint [0-9a-f]{64} does not match the expected fingerprint \\(v2\\) for structure level ${codeWorkspaceStructureLevel()}$`)],
     ['two missing RLS policies', (s: string) => `DROP POLICY staff_profile_shift_team_select ON ${s}.staff_profile; DROP POLICY staff_profile_member_select ON ${s}.staff_profile`, 'verification failed: policy count'],
     ['an incomplete schema (a table missing)', (s: string) => `DROP TABLE ${s}.payslip_document`, 'verification failed: table count'],
     ['FORCE RLS removed from a table', (s: string) => `ALTER TABLE ${s}.shift NO FORCE ROW LEVEL SECURITY`, 'verification failed: FORCE RLS'],

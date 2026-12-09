@@ -27,6 +27,8 @@ CalendarStatus calendarStatus(
         offer.withdrawnAtDeadline
             ? CalendarStatus.withdrawn
             : CalendarStatus.rejected,
+      'expired' when offer.presentation!.workedAndClosed =>
+        CalendarStatus.complete,
       'expired' => CalendarStatus.expired,
       'cancelled' => CalendarStatus.cancelled,
       _ => CalendarStatus.other,

@@ -134,8 +134,18 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'payroll_run.finalised': c('payroll_approval', 'warning'),
   'payroll_run.late_carried_forward': c('payroll_approval'),
   'payroll_run.exported': c('payroll_approval', 'warning'),
+  // Owner decision 29: a report export can carry pay; asking for one and downloading it are shipped like the payroll CSV.
+  'report_export.requested': c('payroll_approval'),
+  'report_export.downloaded': c('payroll_approval', 'warning'),
   'payslip.net_recorded': c('payroll_approval', 'warning'),
   'payslip.marked_paid': c('payroll_approval', 'warning'),
+  // Payroll adjustments (owner decision 3): money added after approval, decided by a second person.
+  'payroll_adjustment.created': c('payroll_approval'),
+  'payroll_adjustment.approved': c('payroll_approval', 'warning'),
+  'payroll_adjustment.rejected': c('payroll_approval'),
+  'payroll_run.adjustments_included': c('payroll_approval'),
+  // Holiday pay (owner decision 4): how every later approval is paid.
+  'payroll_setting.holiday_pay_changed': c('payroll_approval', 'warning'),
   // ── account deletion ────────────────────────────────────────────────────────────────────────────────────────────
   'user.deleted': c('account_deletion', 'critical'),
   /** Owner 0g: GDPR erasure of a soft-deleted account's personal fields (the row stays, anonymised). */
@@ -153,6 +163,8 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'organisation.auth_providers_updated': c('security_configuration', 'critical'),
   'organisation.password_sessions_revoked': c('security_configuration', 'warning'),
   'platform_config.smtp_updated': c('security_configuration', 'critical'),
+  'platform_config.smtp_tested': c('security_configuration', 'warning'),
+  'platform_config.smtp_stored_password_refused': c('security_configuration', 'critical'),
   'platform_config.maintenance_mode_changed': c('security_configuration', 'warning'),
   'workspace.subdomain_changed': c('security_configuration', 'warning'),
   'manager_workspace.subdomain_changed': c('security_configuration', 'warning'),
@@ -160,6 +172,10 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   // Revoking an attendance credential (every printed Shift QR for one shift), same trust class as the venue geofence.
   'shift.qr_rotated': c('security_configuration', 'warning'),
   'report.integrity_failed': c('security_configuration', 'critical'),
+  // Lane D staff documents: a file refused by the virus scanner, and a change of the REQUIRED document types (it decides who
+  // can be offered work). Proposed classification, OWNER-visible.
+  'staff_document.upload_rejected': c('security_configuration', 'warning'),
+  'staff_document.requirements_changed': c('security_configuration', 'warning'),
 });
 
 /**
@@ -198,11 +214,20 @@ export const NOT_SHIPPED_AUDIT_ACTIONS: readonly string[] = Object.freeze([
   'payroll_record.shift_statement_retry_requested',
   'payroll_calendar.imported',
   'payslip.uploaded',
+  'staff_document.uploaded',
+  'staff_document.verified',
+  'staff_document.rejected',
+  'staff_document.revoked',
+  'report_export.ready',
+  'report_export.failed',
+  'report_export.link_issued',
+  'report_export.file_deleted',
   'shift_review.saved',
   'venue.archived',
   'venue.restored',
   'job_role.archived',
   'job_role.restored',
+  'job_role.created',
   'staff.archived',
   'staff.restored',
   'staff.note_added',
@@ -217,6 +242,14 @@ export const NOT_SHIPPED_AUDIT_ACTIONS: readonly string[] = Object.freeze([
   'venue_role_rate.created',
   'venue_role_rate.updated',
   'venue_role_rate.deleted',
+  'staff_time_off.requested',
+  'staff_time_off.entered',
+  'staff_time_off.approved',
+  'staff_time_off.declined',
+  'staff_time_off.cancelled',
+  'staff_role_rate.created',
+  'staff_role_rate.updated',
+  'staff_role_rate.deleted',
   'file.uploaded',
   'file.download_authorized',
   'file.access_denied',

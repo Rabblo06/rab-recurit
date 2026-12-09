@@ -14,6 +14,7 @@ import 'package:rab_staff/features/auth_flow/auth_flow_shell.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Regression test for a real bug from the old pushed-`LoginScreen`
 /// architecture: a successful login flipped `AuthProvider.phase`, but
@@ -21,9 +22,10 @@ import 'support/biometric_test_support.dart';
 /// the user stayed stuck looking at it. The rewritten `AuthFlowShell` has no
 /// such stack to get stuck on — it's one persistent widget that reacts to
 /// `phase` directly — so this now proves the equivalent property: a
-/// successful login (via Welcome -> Get Started -> the shell's own Login
+/// successful login (from the shell's own Login
 /// step) reaches `AppShell`, not a lingering auth screen.
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Map<String, String> secureStore;
@@ -37,7 +39,7 @@ void main() {
   }
 
   testWidgets(
-    'logging in via Welcome -> Get Started reaches the app, not stuck on the auth flow',
+    'logging in from the sign-in form reaches the app, not stuck on the auth flow',
     (tester) async {
       stubSecureStorageChannel(secureStore);
 
@@ -84,10 +86,9 @@ void main() {
       );
       await settle(tester);
       expect(find.byType(AuthFlowShell), findsOneWidget);
-      expect(find.text('Get Started'), findsOneWidget);
-
-      await tester.tap(find.text('Get Started'));
-      await settle(tester);
+      // No Welcome / Get Started step since the CF opening: the shell opens
+      // on the sign-in form.
+      expect(find.text('Get Started'), findsNothing);
       expect(find.byType(TextField), findsNWidgets(2));
 
       await tester.enterText(

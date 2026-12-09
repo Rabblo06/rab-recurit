@@ -1,3 +1,5 @@
+import 'package:intl/intl.dart';
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -250,7 +252,7 @@ class VmSectionHeader extends StatelessWidget {
 
 Widget _loadingCard() => const Padding(
   padding: EdgeInsets.symmetric(vertical: 24),
-  child: Center(child: CircularProgressIndicator()),
+  child: Center(child: CrewSpinner()),
 );
 
 Widget _errorCard(String message, VoidCallback retry) => ScheduleMessageCard(
@@ -351,7 +353,7 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
               ),
             ),
             Expanded(
-              child: RefreshIndicator(
+              child: CrewRefreshIndicator(
                 onRefresh: _load,
                 child: ListView(
                   key: const ValueKey('sent-shift-detail-list'),
@@ -391,6 +393,25 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
     final responses = r == null ? const <(String, String)>[] : _responses(p, r);
     return [
       _SentSummaryCard(shift: s),
+      if (s.requestedStaff.isNotEmpty) ...[
+        const SizedBox(height: 18),
+        const VmSectionHeader(title: 'Requested staff'),
+        for (final person in s.requestedStaff)
+          VmStaffRow(
+            name:
+                ('${person['firstName'] as String? ?? ''} ${person['lastName'] as String? ?? ''}')
+                    .trim(),
+            role: person['roleName'] as String? ?? s.role,
+            trailing: Text(
+              '${DateFormat('h:mm a').format(
+                    DateTime.parse(person['startsAt'] as String).toLocal(),
+                  )} - ${DateFormat('h:mm a').format(
+                    DateTime.parse(person['endsAt'] as String).toLocal(),
+                  )}',
+              style: const TextStyle(fontSize: 11),
+            ),
+          ),
+      ],
       const SizedBox(height: 12),
       Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -557,11 +578,13 @@ class _SentSummaryCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            shift.venue,
+            shift.title,
             style: ScheduleType.cardTitle.copyWith(fontSize: 19),
           ),
           const SizedBox(height: 2),
-          Text(displayRoleName(shift.role), style: ScheduleType.secondary),
+          Text(shift.venue, style: ScheduleType.secondary),
+          if (shift.title != shift.role)
+            Text(shift.role, style: ScheduleType.secondary),
           const SizedBox(height: 12),
           Wrap(
             spacing: 20,

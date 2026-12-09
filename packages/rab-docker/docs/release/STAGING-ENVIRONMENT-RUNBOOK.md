@@ -201,7 +201,7 @@ Upgrades: `OWNER-LOGIN-DEPLOYMENT.md` section 3 (back up first, then the same on
 | Phase D claims | Worker log `dispatch claim-count alert`; `claimsOver20` | Above 0 |
 | PostgreSQL | `pg_stat_activity` by role, long transactions, `pg_stat_database` (deadlocks, temp), disk | Connections above the declared budget; `idle in transaction` over 60 s; disk above 80 % |
 | Redis | `INFO memory` (`used_memory` against `maxmemory`), `INFO persistence` (`aof_last_write_status`) | Above 70 % of maxmemory; any AOF write error |
-| HTTP | edge 5xx rate, `/healthz` | 5xx above 1 % over 5 minutes |
+| HTTP | edge 5xx rate, `/readyz` | 5xx above 1 % over 5 minutes |
 | Backups | age of the newest encrypted dump in the off-provider bucket; the last restore rehearsal | Dump older than 26 h; rehearsal older than 30 days |
 
 The Infrastructure templates add Prometheus alert rules (`hosting/monitoring/`) when adopted.

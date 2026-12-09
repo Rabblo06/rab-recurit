@@ -170,3 +170,51 @@ abstract final class ScheduleType {
     color: ScheduleTokens.muted,
   );
 }
+
+/// Scoped to the approved staff home; other schedule screens retain their palette.
+abstract final class HomeAppearance {
+  static bool dark(BuildContext c) => Theme.of(c).brightness == Brightness.dark;
+  static Color header(BuildContext c) =>
+      dark(c) ? const Color(0xFF111113) : const Color(0xFF101011);
+  static Color base(BuildContext c) =>
+      dark(c) ? const Color(0xFF18181B) : Colors.white;
+  static Color ink(BuildContext c) =>
+      dark(c) ? const Color(0xFFEFEFF2) : const Color(0xFF171719);
+  static Color muted(BuildContext c) =>
+      dark(c) ? const Color(0xFFAAA9B2) : const Color(0xFF77777E);
+  static Color peach(BuildContext c) =>
+      dark(c) ? const Color(0xFF222225) : const Color(0xFFF8EDE2);
+  static Color neutral(BuildContext c) =>
+      dark(c) ? const Color(0xFF202023) : const Color(0xFFF6F6F8);
+  static Color upcoming(BuildContext c) =>
+      dark(c) ? const Color(0xFF35303F) : const Color(0xFFE5E1FF);
+  static Color middle(BuildContext c) =>
+      dark(c) ? const Color(0xFF64596F) : const Color(0xFFFFDA60);
+  static Color back(BuildContext c) =>
+      dark(c) ? const Color(0xFF3B3A40) : const Color(0xFF686C62);
+  static Color clock(BuildContext c) =>
+      dark(c) ? const Color(0xFFDED4ED) : const Color(0xFF101011);
+  static Color clockInk(BuildContext c) =>
+      dark(c) ? const Color(0xFF302638) : Colors.white;
+  static Color edge(BuildContext c) =>
+      dark(c) ? const Color(0x1FFFFFFF) : const Color(0xFFECEBED);
+  // Shared by the actual header and authentication curtain: no guessed landing height.
+  static double profileHeight(MediaQueryData m) =>
+      56 + (m.textScaler.scale(14) - 14).clamp(0, 28) * 2;
+  static bool compactHome(MediaQueryData m) => m.size.height < 900;
+  static double headerTopGap(MediaQueryData m) => compactHome(m) ? 12 : 18;
+  static double headerProfileGap(MediaQueryData m) => compactHome(m) ? 16 : 20;
+  static double headerHeadingGap(MediaQueryData m) => compactHome(m) ? 14 : 16;
+  static double headerBottomGap(MediaQueryData m) => compactHome(m) ? 8 : 22;
+  static double headerHeight(MediaQueryData m) =>
+      m.viewPadding.top +
+      headerTopGap(m) +
+      profileHeight(m) +
+      headerProfileGap(m) +
+      m.textScaler.scale(34) * 1.26 +
+      headerHeadingGap(m) +
+      42 +
+      (m.textScaler.scale(14) - 14).clamp(0, 28) * 2 +
+      headerBottomGap(m) +
+      1;
+}

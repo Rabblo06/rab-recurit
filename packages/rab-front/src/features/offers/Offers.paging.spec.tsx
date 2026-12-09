@@ -34,7 +34,7 @@ it('decision 60: page 1 shows the exact total; a later page answers total null, 
     if (url === '/job-roles') return { data: [] };
     if (url !== '/offers') return { data: { data: [], total: 0 } };
     const page = Number(config?.params?.page ?? 1);
-    const rows = Array.from({ length: page < 3 ? 50 : 7 }, (_, i) => ({ id: `o${page}-${i}`, status: 'pending', staffName: 'Casey', shiftId: 's', sentAt: new Date().toISOString(), expiresAt: new Date().toISOString() }));
+    const rows = Array.from({ length: page < 3 ? 50 : 7 }, (_, i) => ({ id: `o${page}-${i}`, status: 'pending', staffName: 'Casey', shiftId: 's', startsAt: new Date().toISOString(), endsAt: new Date().toISOString(), payRatePence: 1500, sentAt: new Date().toISOString(), expiresAt: new Date().toISOString() }));
     return { data: { data: rows, total: page === 1 ? 107 : null, hasMore: page < 3 } };
   });
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><Offers /></MemoryRouter></QueryClientProvider>);

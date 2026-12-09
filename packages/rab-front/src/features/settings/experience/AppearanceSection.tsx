@@ -1,3 +1,4 @@
+import { revealFrom } from '../../../shared/components/kokonut/SwitchButton';
 import { useState } from 'react';
 import { IconCheck } from '@tabler/icons-react';
 import { applyTheme, getTheme, type Theme } from '../../../shared/lib/theme';
@@ -26,7 +27,7 @@ export default function AppearanceSection() {
             key={opt.value}
             type="button"
             className={`theme-card${theme === opt.value ? ' selected' : ''}`}
-            onClick={() => select(opt.value)}
+            onClick={event => revealFrom(event.currentTarget, () => select(opt.value))}
           >
             <div className={`theme-card-preview theme-preview-${opt.value}`} />
             <span className="theme-card-label">

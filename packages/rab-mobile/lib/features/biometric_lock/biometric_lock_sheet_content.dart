@@ -107,12 +107,12 @@ class _BiometricLockSheetContentState extends State<BiometricLockSheetContent> {
         ),
         const SizedBox(height: 10),
         Text(
-          'Sign in with a passkey',
+          'Sign in with biometrics',
           textAlign: TextAlign.center,
           style: context.text.bodyMobile.copyWith(
             fontSize: 14,
             fontWeight: FontWeight.w700,
-            color: const Color(0xFF191D1A),
+            color: const Color(0xFF171B19),
           ),
         ),
         const SizedBox(height: 5),
@@ -154,8 +154,8 @@ class _BiometricLockSheetContentState extends State<BiometricLockSheetContent> {
                     vertical: 13,
                   ),
                   decoration: BoxDecoration(
-                    color: Colors.white,
-                    border: Border.all(color: const Color(0xFFE3E5E1)),
+                    color: const Color(0xFFFFFFFF),
+                    border: Border.all(color: const Color(0xFFE1E5DE)),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
@@ -173,7 +173,7 @@ class _BiometricLockSheetContentState extends State<BiometricLockSheetContent> {
                     ? 'Authenticating...'
                     : _failed
                     ? 'Try again'
-                    : 'Continue with passkey',
+                    : 'Continue with biometrics',
                 icon: icon,
                 busy: _authenticating,
                 onPressed: _unlock,
@@ -190,7 +190,7 @@ class _BiometricLockSheetContentState extends State<BiometricLockSheetContent> {
                     style: TextStyle(fontWeight: FontWeight.w400),
                   ),
                   style: TextButton.styleFrom(
-                    foregroundColor: const Color(0xFF191D1A),
+                    foregroundColor: const Color(0xFF171B19),
                     minimumSize: const Size(0, 48),
                   ),
                 ),
