@@ -6,6 +6,7 @@ import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
+import { OrgAdminScopeGuard } from '../../../engine/guards/org-admin-scope.guard';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
 import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
@@ -111,6 +112,7 @@ export class ManagerController {
   }
 
   @Get(':id/timeline')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   getTimeline(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.getTimeline(ctx, id);
   }
@@ -131,17 +133,20 @@ export class ManagerController {
   }
 
   @Get(':id/venues')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   listVenues(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.listVenues(ctx, id);
   }
 
   @Post(':id/venues')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
   assignVenue(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: AssignVenueDto) {
     return this.managerService.assignVenue(ctx, id, dto.venueId);
   }
 
   @Delete(':id/venues/:venueId')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
   unassignVenue(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Param('venueId') venueId: string) {
     return this.managerService.unassignVenue(ctx, id, venueId);

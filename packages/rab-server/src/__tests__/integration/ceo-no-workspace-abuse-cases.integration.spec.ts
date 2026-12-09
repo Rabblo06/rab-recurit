@@ -16,6 +16,8 @@ import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { ManagerService } from '../../modules/manager/services/manager.service';
+import { VenueManagerService } from '../../modules/manager/services/venue-manager.service';
 
 /**
  * Owner decision 101 (2026-12-09): a CEO profile with a NULL workspace_id is allowed, but that CEO sees NO workspace data
@@ -192,31 +194,79 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     expect(seen).toEqual({ venue: 1, staff: 1 });
   });
 
-  it('organisation-admin paths (decision 0d): the CEO reaches them only through organisation-wide manager.manage, and a per-user revoke closes every one', async () => {
-    const orgAdminPaths = [
+  describe('organisation-admin paths: the CEO role's default manager.manage does not count (owner, 2026-12-09)', () => {
+    const reads = () => [
       `/managers/${vm.profileId}/venues`,
       `/managers/${owner.profileId}/timeline`,
       `/org-admin/venue-managers/${vm.profileId}/staff`,
       `/org-admin/venue-managers/${vm.profileId}/assignable-staff`,
     ];
-    const get = async (path: string) => http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${await factory.login(ceo)}`);
-    const allowed = await get(orgAdminPaths[0]!);
-    expect(allowed.status).toBe(200);
-    expect((allowed.body as Array<{ id: string }>).map((v) => v.id)).toContain(venueId);
-    // These read the TARGET's workspace by design (0d); a workspace-less CEO holds them by default through the CEO role.
-    for (const path of orgAdminPaths.slice(1)) expect({ path, status: (await get(path)).status }).toEqual({ path, status: 200 });
-
-    await admin.query(
-      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = $3`,
-      [ceo.userId, ceo.organisationId, PermissionFlag.MANAGER_MANAGE],
-    );
-    try {
-      for (const path of orgAdminPaths) {
-        const refused = await get(path);
-        expect({ path, refused: [403, 404].includes(refused.status), leaks: leaks(refused.body) }).toEqual({ path, refused: true, leaks: [] });
-      }
-    } finally {
+    const writes = (): Array<[string, () => request.Test]> => [
+      ['assign team Staff', () => http().post(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff`).send({ staffProfileIds: [staff.profileId] })],
+      ['remove team Staff', () => http().delete(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff/${staff.profileId}`)],
+      ['create a Venue Manager', () => http().post('/rest/v1/org-admin/venue-managers').send({ targetWorkspaceId: owner.workspaceId })],
+      ['assign a venue', () => http().post(`/rest/v1/managers/${vm.profileId}/venues`).send({ venueId })],
+      ['unassign a venue', () => http().delete(`/rest/v1/managers/${vm.profileId}/venues/${venueId}`)],
+    ];
+    const setOverride = async (effect: 'grant' | 'revoke' | null) => {
       await admin.query(`DELETE FROM core.user_permission_override WHERE user_id = $1`, [ceo.userId]);
-    }
+      if (effect) {
+        await admin.query(
+          `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, $4 FROM core.permission WHERE key = $3`,
+          [ceo.userId, ceo.organisationId, PermissionFlag.MANAGER_MANAGE, effect],
+        );
+      }
+    };
+    afterAll(() => setOverride(null));
+
+    it('ABUSE: with only the CEO role, every read and every write is 404 (never 403), nothing of the other Manager returned, nothing changed', async () => {
+      await setOverride(null);
+      const token = await factory.login(ceo);
+      const venueLinksBefore = await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId]);
+      for (const path of reads()) {
+        const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
+        expect({ path, status: res.status, leaks: leaks(res.body) }).toEqual({ path, status: 404, leaks: [] });
+      }
+      for (const [name, call] of writes()) {
+        const res = await call().set('Authorization', `Bearer ${token}`);
+        expect({ name, status: res.status }).toEqual({ name, status: 404 });
+      }
+      expect(await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId])).toEqual(venueLinksBefore);
+    });
+
+    it('ABUSE (layer 2): the services refuse the same CEO directly (no guard), before any read', async () => {
+      await setOverride(null);
+      const ctx = { organisationId: ceo.organisationId, workspaceId: null, userId: ceo.userId, role: '' };
+      const managers = app.get(ManagerService);
+      const venueManagers = app.get(VenueManagerService);
+      await expect(managers.listVenues(ctx, vm.profileId!)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.getTimeline(ctx, owner.profileId!)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.assignVenue(ctx, vm.profileId!, venueId)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.unassignVenue(ctx, vm.profileId!, venueId)).rejects.toMatchObject({ status: 404 });
+      await expect(venueManagers.listTeamAsOrgAdmin(ctx, vm.profileId!)).rejects.toMatchObject({ status: 404 });
+      await expect(venueManagers.listAssignableStaffAsOrgAdmin(ctx, vm.profileId!, {})).rejects.toMatchObject({ status: 404 });
+      await expect(venueManagers.assignTeamStaffAsOrgAdmin(ctx, vm.profileId!, { staffProfileIds: [staff.profileId!] })).rejects.toMatchObject({ status: 404 });
+      await expect(venueManagers.removeTeamStaffAsOrgAdmin(ctx, vm.profileId!, staff.profileId!)).rejects.toMatchObject({ status: 404 });
+    });
+
+    it('an explicit per-user grant of manager.manage opens the reads (decision 0d paths)', async () => {
+      await setOverride('grant');
+      const token = await factory.login(ceo);
+      const venues = await http().get(`/rest/v1${reads()[0]}`).set('Authorization', `Bearer ${token}`);
+      expect(venues.status).toBe(200);
+      expect((venues.body as Array<{ id: string }>).map((v) => v.id)).toContain(venueId);
+      for (const path of reads().slice(1)) {
+        expect({ path, status: (await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`)).status }).toEqual({ path, status: 200 });
+      }
+    });
+
+    it('a per-user revoke refuses every read, with nothing of the other Manager in the body', async () => {
+      await setOverride('revoke');
+      const token = await factory.login(ceo);
+      for (const path of reads()) {
+        const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
+        expect({ path, refused: [403, 404].includes(res.status), leaks: leaks(res.body) }).toEqual({ path, refused: true, leaks: [] });
+      }
+    });
   });
 });
