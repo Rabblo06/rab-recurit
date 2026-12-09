@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import ToastHost from './ToastHost';
 import { defaultToastDuration, toast, TOAST_DURATION_MS, TOAST_MAX_VISIBLE } from '../shared/lib/toast';
 
@@ -31,6 +32,11 @@ function advance(ms: number) {
 
 beforeEach(() => {
   jest.useFakeTimers();
+  window.matchMedia = jest.fn().mockImplementation((media: string) => ({
+    matches: false, media, onchange: null,
+    addListener: jest.fn(), removeListener: jest.fn(),
+    addEventListener: jest.fn(), removeEventListener: jest.fn(), dispatchEvent: jest.fn(),
+  }));
 });
 
 afterEach(() => {
@@ -103,7 +109,7 @@ describe('dismissal', () => {
       toast.info('Draft saved.');
     });
     const [first] = screen.getAllByRole('button', { name: 'Dismiss notification' });
-    first!.focus();
+    act(() => first!.focus());
     expect(first).toHaveFocus();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(screen.queryByText('Staff member removed from this venue manager.')).toBeNull());
@@ -129,7 +135,7 @@ describe('dismissal', () => {
     const card = screen.getByRole('status');
     advance(1000);
     fireEvent.mouseEnter(card);
-    expect(card).toHaveClass('is-paused');
+    await waitFor(() => expect(screen.getByRole('status')).toHaveClass('is-paused'));
     advance(20000);
     expect(screen.getByText('Profile updated.')).toBeInTheDocument();
     fireEvent.mouseLeave(card);
@@ -172,7 +178,7 @@ describe('stacking and de-duplication', () => {
     expect(screen.queryByText('Message 4')).toBeNull();
     fireEvent.click(screen.getAllByRole('button', { name: 'Dismiss notification' })[0]!);
     await waitFor(() => expect(screen.getByText('Message 4')).toBeInTheDocument());
-    expect(screen.queryByText('Message 1')).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Message 1')).toBeNull());
     expect(screen.queryByText('Message 5')).toBeNull();
   });
 
@@ -209,6 +215,26 @@ describe('stacking and de-duplication', () => {
       toast.info('Saved.');
     });
     expect(screen.getAllByRole('status')).toHaveLength(2);
+  });
+
+  it('the id returned for a duplicate still dismisses the shared notification', async () => {
+    render(<ToastHost />);
+    let duplicate = 0;
+    act(() => { toast.info('Saved.'); duplicate = toast.info('Saved.'); });
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    act(() => toast.dismiss(duplicate));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  });
+
+  it('a refreshed duplicate uses the latest explicit reading duration', async () => {
+    render(<ToastHost />);
+    act(() => void toast.info('Saved.', { duration: 2000 }));
+    advance(1000);
+    act(() => void toast.info('Saved.', { duration: 7000 }));
+    advance(6000);
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    advance(1100);
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 });
 
@@ -281,6 +307,18 @@ describe('next-step actions, persistence and reading time (feedback pass 2026-10
     await waitFor(() => expect(screen.queryByText('Profile updated.')).toBeNull());
     expect(screen.getByRole('alert')).toBeInTheDocument();
     advance(errorMs);
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('StrictMode (dev effect re-run): the toast stays for its display time, not just the exit animation', async () => {
+    // Regression: the card dismissed its Sileo id on effect cleanup and re-showed it on the re-run; Sileo then removed
+    // the re-shown toast by id when the dismissed one's exit finished (~0.6 s), so in dev every toast vanished early.
+    render(<StrictMode><ToastHost /></StrictMode>);
+    act(() => void toast.error(NOT_READY));
+    await act(async () => { await Promise.resolve(); });
+    advance(1500);
+    expect(screen.getByRole('alert')).toHaveTextContent(NOT_READY);
+    advance(TOAST_DURATION_MS.error);
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 

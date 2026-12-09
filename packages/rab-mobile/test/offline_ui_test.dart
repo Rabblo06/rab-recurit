@@ -70,13 +70,17 @@ void main() {
     clearSecureStorageChannel();
   });
 
-  OfflineSyncController controller({OfflineSyncClient? client}) =>
+  OfflineSyncController controller({
+    OfflineSyncClient? client,
+    DateTime Function()? deviceNow,
+  }) =>
       OfflineSyncController(
         userId: 'user-a',
         bootClock: FakeBootClock(),
         signer: FakeEntrySigner(),
         buildFlag: true,
         client: client,
+        deviceNow: deviceNow,
       );
 
   group('clock screen', () {
@@ -458,7 +462,9 @@ void main() {
             state: QueuedPunchState.rejected,
           ),
         );
-        final c = controller();
+        // The sample punches were captured 2026-11-21 09:02 UTC: pin the phone clock just after, so the pending one is not
+        // marked too old (72 h, D5) by the real date the test happens to run on.
+        final c = controller(deviceNow: () => DateTime.utc(2026, 11, 21, 10));
         await c.ready;
         await pumpWith(tester, c, const OfflineQueueBanner());
         await tester.pumpAndSettle();

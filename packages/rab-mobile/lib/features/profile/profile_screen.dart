@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import '../../core/widgets/venue_photo.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -16,8 +18,74 @@ import 'security_screen.dart';
 
 /// Only entries with a real destination are listed. Availability editing and
 /// help/support have no staff-app screen yet, so they are not shown here.
-class ProfileScreen extends StatelessWidget {
-  const ProfileScreen({super.key});
+class ProfileScreen extends StatefulWidget {
+  const ProfileScreen({super.key, this.onHistory});
+  final VoidCallback? onHistory;
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  String? _photoUser;
+  Future<String?>? _photo;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final auth = context.read<AuthProvider>();
+    if (auth.user?.presentation == AppPresentation.staff &&
+        _photoUser != auth.user?.id) {
+      _photoUser = auth.user?.id;
+      _photo = auth.api
+          .get('/profile')
+          .then<String?>(
+            (data) => (data as Map<String, dynamic>)['avatarKey'] as String?,
+          )
+          .catchError((Object _) => null);
+    }
+  }
+
+  Future<void> _signOut() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Sign out?'),
+        content: const Text(
+          'You will need to sign in again to access Crewflow.',
+        ),
+        actions: [
+          OutlinedButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFC93636),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Sign out'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      // D18: blocked while punches saved on this phone are unsent (sync them or discard them explicitly first).
+      await logoutWithOfflineGuard(context, context.read<AuthProvider>().logout);
+    }
+  }
+
+  Widget _signOutButton() => OutlinedButton.icon(
+    onPressed: _signOut,
+    style: OutlinedButton.styleFrom(
+      foregroundColor: HomeAppearance.ink(context),
+      minimumSize: const Size(double.infinity, 48),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      side: BorderSide(color: HomeAppearance.edge(context)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
+    icon: const Icon(Icons.logout, size: 18),
+    label: const Text('Sign out'),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -43,6 +111,163 @@ class ProfileScreen extends StatelessWidget {
     void push(Widget page) => Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => page));
+
+    if (user?.presentation == AppPresentation.staff ||
+        user?.presentation == AppPresentation.venueManager) {
+      final dark = Theme.of(context).brightness == Brightness.dark;
+      final placeholder = CircleAvatar(
+        radius: 36,
+        backgroundColor: const Color(0xFFEEECE5),
+        child: Text(
+          initials.isEmpty ? 'C' : initials,
+          style: const TextStyle(fontSize: 26, color: ScheduleTokens.ink),
+        ),
+      );
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: Scaffold(
+          backgroundColor: dark ? const Color(0xFF18181B) : Colors.white,
+          body: ListView(
+            padding: EdgeInsets.zero,
+            children: [
+              Container(
+                key: const ValueKey('staff-profile-header'),
+                padding: EdgeInsets.fromLTRB(
+                  24,
+                  MediaQuery.paddingOf(context).top + 18,
+                  24,
+                  28,
+                ),
+                decoration: const BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.vertical(
+                    bottom: Radius.circular(32),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Profile',
+                      style: TextStyle(
+                        fontSize: 20,
+                        color: Colors.white,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: FutureBuilder<String?>(
+                          future: _photo,
+                          builder: (context, snapshot) => VenuePhoto(
+                            key: ValueKey(user?.id),
+                            fileId: snapshot.data,
+                            size: 72,
+                            circle: true,
+                            placeholder: placeholder,
+                            semanticLabel: 'Profile photo',
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Center(
+                      child: Text(
+                        fullName.isEmpty ? 'Crewflow member' : fullName,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 20,
+                          height: 1.3,
+                          fontWeight: FontWeight.w500,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Center(
+                      child: Text(
+                        user?.email ?? '',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.5,
+                          color: Color(0xFFAAA9B0),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  24,
+                  0,
+                  24,
+                  MediaQuery.viewPaddingOf(context).bottom + 110,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const _SectionLabel('Account'),
+                    _Group(
+                      children: [
+                        _Row(
+                          icon: Icons.shield_outlined,
+                          label: 'Security',
+                          onTap: () => Navigator.of(
+                            context,
+                          ).push(SecurityScreen.route()),
+                        ),
+                      ],
+                    ),
+                    const _SectionLabel('Your work'),
+                    _Group(
+                      children: [
+                        if (user?.presentation == AppPresentation.staff)
+                          _Row(
+                            icon: Icons.receipt_long_outlined,
+                            label: 'Payslips',
+                            onTap: () => push(const PayslipsScreen()),
+                          ),
+                        _Row(
+                          icon: Icons.history,
+                          label: 'History',
+                          onTap:
+                              widget.onHistory ??
+                              () => AppShell.of(context)?.goToTab(2),
+                        ),
+                        _Row(
+                          icon: Icons.mail_outline,
+                          label: 'Inbox',
+                          trailing: unread > 0
+                              ? Text(
+                                  '$unread',
+                                  semanticsLabel: '$unread unread',
+                                  style: TextStyle(
+                                    color: HomeAppearance.muted(context),
+                                  ),
+                                )
+                              : null,
+                          onTap: () => push(const NotificationsScreen()),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 24),
+                    _signOutButton(),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: ScheduleTokens.background,
@@ -188,27 +413,7 @@ class ProfileScreen extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 24),
-                  SizedBox(
-                    height: ScheduleTokens.actionHeight,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: ScheduleTokens.dangerSoft,
-                        foregroundColor: ScheduleTokens.errorText,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        textStyle: ScheduleType.button.copyWith(
-                          fontFamily: Theme.of(
-                            context,
-                          ).textTheme.labelLarge?.fontFamily,
-                        ),
-                      ),
-                      // D18: blocked while punches saved on this phone are unsent.
-                      onPressed: () =>
-                          logoutWithOfflineGuard(context, auth.logout),
-                      child: const Text('Log out'),
-                    ),
-                  ),
+                  _signOutButton(),
                 ],
               ),
             ),
@@ -237,9 +442,11 @@ class _Group extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: ScheduleTokens.border),
+      color: HomeAppearance.dark(context)
+          ? const Color(0xFF242227)
+          : Colors.white,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: HomeAppearance.edge(context)),
     ),
     clipBehavior: Clip.antiAlias,
     child: Column(
@@ -270,14 +477,22 @@ class _Row extends StatelessWidget {
   Widget build(BuildContext context) => InkWell(
     onTap: onTap,
     child: ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 60),
+      constraints: const BoxConstraints(minHeight: 52),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
         child: Row(
           children: [
-            Icon(icon, size: 22, color: ScheduleTokens.ink),
+            Icon(icon, size: 20, color: HomeAppearance.ink(context)),
             const SizedBox(width: 16),
-            Expanded(child: Text(label, style: ScheduleType.body)),
+            Expanded(
+              child: Text(
+                label,
+                style: ScheduleType.body.copyWith(
+                  fontSize: 14,
+                  color: HomeAppearance.ink(context),
+                ),
+              ),
+            ),
             ?trailing,
             const SizedBox(width: 6),
             const Icon(Icons.chevron_right, color: ScheduleTokens.muted),

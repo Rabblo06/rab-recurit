@@ -92,6 +92,22 @@ async function rename(page: Page, value: string) {
   await input.fill(value);
   await input.press('Enter');
 }
+// Invite | Add, Leadership role (two choices) and Workspace role are StaffSelect pickers: a trigger button that opens a
+// listbox of role=option buttons, not native <select>s. A single permitted leadership choice stays a read-only input.
+const pickerIds = { 'Invite or add': '#member-invite-mode', 'Leadership role': '#leadership-role', 'Workspace role': '#member-role' } as const;
+type PickerLabel = keyof typeof pickerIds;
+const picker = (page: Page, label: PickerLabel) => page.locator(pickerIds[label]);
+async function choose(page: Page, label: PickerLabel, option: string) {
+  await picker(page, label).click();
+  await page.getByRole('listbox', { name: label }).getByRole('option', { name: option, exact: true }).click();
+  await expect(picker(page, label)).toHaveText(option);
+}
+async function expectOptions(page: Page, label: PickerLabel, options: string[]) {
+  await picker(page, label).click();
+  await expect(page.getByRole('listbox', { name: label }).getByRole('option')).toHaveText(options);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('listbox', { name: label })).toHaveCount(0);
+}
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
@@ -108,16 +124,16 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 1366, height: 90
       await expect(page.getByRole('row').filter({ hasText: 'Example Member' })).toHaveCount(1);
       await noOverflow(page);
       await page.screenshot({ path: info.outputPath('team.png'), fullPage: true });
-      // 2ddda9fa (owner correction 2026-10-23): the Members tabs are Team | Add | Roles — the former Invite tab is Add.
-      await tab(page, 'Add').click();
-      await expect(page.getByLabel('Invite or add')).toHaveValue('invite');
+      // The owner's current Members UI labels the tabs Team | Invite | Roles (MembersPage.spec); Invite opens on member invitations.
+      await tab(page, 'Invite').click();
+      await expect(picker(page, 'Invite or add')).toHaveText('Invite');
       await expect(page.getByRole('heading', { name: 'Pending invitations' })).toBeVisible();
       await expect(page.getByLabel('Email address')).toBeVisible();
       await expect(page.getByLabel('Workspace role')).toBeVisible();
       await noOverflow(page);
       if (viewport.width === 390) expect((await page.getByLabel('Email address').boundingBox())!.x).toBeGreaterThanOrEqual(20);
       await page.screenshot({ path: info.outputPath('invite.png'), fullPage: true });
-      await page.getByLabel('Invite or add').selectOption('add');
+      await choose(page, 'Invite or add', 'Add');
       // A CEO's single permitted leadership choice is shown fixed (read-only), not as a selector (2ddda9fa).
       await expect(page.getByLabel('Leadership role')).toHaveValue('Initial Manager');
       await expect(page.getByLabel('Leadership role')).toHaveAttribute('readonly', '');
@@ -134,7 +150,11 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 1366, height: 90
       await expect(page.locator('.topbar').getByRole('navigation', { name: 'Breadcrumb' })).toContainText('Workspace/Members/Roles/Supervisor');
       await expect(page.locator('.role-editor-topbar').getByRole('navigation')).toHaveCount(0);
       await expect(page.locator('.topbar-actions')).toBeVisible();
-      await expect(page.getByRole('checkbox', { name: 'Edit Records on All Objects (not available)' })).toBeDisabled();
+      // The new role editor shows unsupported edit access inside the access menu, disabled, instead of a disabled checkbox.
+      await page.getByRole('button', { name: /^All objects access:/ }).click();
+      await expect(page.getByRole('group', { name: 'All objects access' }).getByRole('button', { name: 'Edit · unavailable' })).toBeDisabled();
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('group', { name: 'All objects access' })).toHaveCount(0);
       await noOverflow(page);
       await page.screenshot({ path: info.outputPath('role-permissions.png'), fullPage: true });
       await page.getByRole('navigation', { name: 'Role sections' }).getByRole('button', { name: 'Settings' }).click();
@@ -156,17 +176,16 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 1366, height: 90
       // A platform administrator with no workspace role has one permitted action, Add, so there is no Invite | Add
       // selector (2ddda9fa); Add opens on the email-only CEO invitation (owner correction, no organisation name field).
       await expect(page.getByLabel('Invite or add')).toHaveCount(0);
-      await expect(page.getByLabel('Leadership role').locator('option')).toHaveText(['CEO (Organisation)', 'Initial Manager']);
-      await expect(page.getByLabel('Leadership role')).toHaveValue('ceo');
+      await expect(picker(page, 'Leadership role')).toHaveText('CEO (Organisation)');
+      await expectOptions(page, 'Leadership role', ['CEO (Organisation)', 'Initial Manager']);
       await expect(page.getByLabel('CEO email', { exact: true })).toBeVisible();
       await expect(page.getByLabel('Organisation name', { exact: true })).toHaveCount(0);
-      // An empty CEO invitation cannot be sent.
-      await page.getByRole('button', { name: 'Send invitation', exact: true }).click();
-      await expect(page.getByRole('alert')).toHaveText('Enter the CEO’s email address.');
+      // An empty CEO invitation cannot be sent: the compact form keeps Send disabled until an email is entered.
+      await expect(page.getByRole('button', { name: 'Send invitation', exact: true })).toBeDisabled();
       expect(state.calls.some((call) => call.path === '/admin/organisation-invitations' && call.method === 'POST')).toBe(false);
       await noOverflow(page);
       await page.screenshot({ path: info.outputPath('add-ceo.png'), fullPage: true });
-      await page.getByLabel('Leadership role').selectOption('initial-manager');
+      await choose(page, 'Leadership role', 'Initial Manager');
       await expect(page.getByLabel('Organisation', { exact: true })).toHaveCount(0);
       await expect(page.getByLabel('Email', { exact: true })).toBeVisible();
       await noOverflow(page);
@@ -198,7 +217,7 @@ test('save confirms first, refreshes list and cached assignable roles, and survi
   await expect(tab(page, 'Roles')).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('.toast-success')).toBeVisible();
   await page.screenshot({ path: info.outputPath('saved-role.png'), fullPage: true });
-  await tab(page, 'Add').click();
+  await tab(page, 'Invite').click();
   await expect(page.getByLabel('Workspace role')).toContainText('Shift coordinator');
   await page.goBack();
   await expect(page).toHaveURL(`${base}?tab=roles`);
@@ -245,7 +264,7 @@ for (const kind of ['manager', 'missing', 'malformed', 'failed'] as const) {
   test(`${kind} capability response cannot expose leadership Add, including a direct Add URL`, async ({ page }) => {
     const state = await fixtures(page, kind);
     await page.goto(`${base}?tab=add&mode=add`);
-    await expect(page.getByRole('heading', { name: 'Invite your team' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Invite by email' })).toBeVisible();
     await expect(page.getByLabel('Workspace role')).toContainText('Supervisor');
     await expect(page.getByLabel('Invite or add')).toHaveCount(0);
     await expect(page.getByLabel('Leadership role')).toHaveCount(0);
@@ -257,34 +276,35 @@ for (const kind of ['manager', 'missing', 'malformed', 'failed'] as const) {
 test('Invite resets after tabs; explicit mode follows Back/Forward and reload; CEO scope is own only', async ({ page }) => {
   await fixtures(page);
   await page.goto(`${base}?tab=add`);
-  await page.getByLabel('Invite or add').selectOption('add');
+  await choose(page, 'Invite or add', 'Add');
   // CEO scope is own only: Initial Manager is the single choice, shown fixed rather than as a selector (2ddda9fa).
   await expect(page.getByLabel('Leadership role')).toHaveValue('Initial Manager');
   await expect(page.getByLabel('Leadership role')).toHaveAttribute('readonly', '');
   await expect(page.getByLabel('Leadership role').locator('option')).toHaveCount(0);
   await expect(page.getByLabel('Organisation', { exact: true })).toHaveCount(0);
   await page.goBack();
-  await expect(page.getByLabel('Invite or add')).toHaveValue('invite');
+  await expect(picker(page, 'Invite or add')).toHaveText('Invite');
   await page.goForward();
-  await expect(page.getByLabel('Invite or add')).toHaveValue('add');
+  await expect(picker(page, 'Invite or add')).toHaveText('Add');
   await page.reload();
-  await expect(page.getByLabel('Invite or add')).toHaveValue('add');
+  await expect(picker(page, 'Invite or add')).toHaveText('Add');
   await tab(page, 'Team').click();
-  await tab(page, 'Add').click();
-  await expect(page.getByLabel('Invite or add')).toHaveValue('invite');
+  await tab(page, 'Invite').click();
+  await expect(picker(page, 'Invite or add')).toHaveText('Invite');
   await expect(page).toHaveURL(`${base}?tab=add`);
 });
 
 test('custom role invitation, resend and revoke stay connected to the existing API', async ({ page }, info) => {
   const state = await fixtures(page);
   await page.goto(`${base}?tab=add`);
-  await expect(page.getByLabel('Workspace role').locator('option')).toHaveText(['Supervisor']);
+  await expectOptions(page, 'Workspace role', ['Supervisor']);
   await page.getByLabel('Email address').fill('invitee@example.test');
   await page.getByRole('button', { name: 'Send invitation', exact: true }).click();
   // ca44a0f1 (unified toasts) replaced the inline .member-notice with a success toast; its icon carries the green ink.
   await expect(page.locator('.toast-success .toast-text')).toHaveText('1 invitation queued for delivery.');
   await expect(page.locator('.toast-success')).toHaveAttribute('role', 'status');
-  await expect(page.locator('.toast-success .toast-icon')).toHaveCSS('color', 'rgb(24, 113, 59)');
+  // Sileo draws the visible badge; the controller's success ink (#18713b) is carried by the toast's display-time bar.
+  await expect(page.locator('.toast-success .toast-progress')).toHaveCSS('background-color', 'rgb(24, 113, 59)');
   await expect(page.getByRole('row').filter({ hasText: 'invitee@example.test' })).toHaveCount(1);
   expect(state.calls.find((call) => call.path === '/member-invitations' && call.method === 'POST')?.body).toEqual({ emails: ['invitee@example.test'], roleId: 'role-1' });
   await page.screenshot({ path: info.outputPath('invitation-queued.png'), fullPage: true });
@@ -304,7 +324,8 @@ test('custom role invitation, resend and revoke stay connected to the existing A
 test('owner correction: Add organisation takes the CEO email only and sends the invitation', async ({ page }) => {
   const state = await fixtures(page, 'platform');
   await page.goto(`${base}?tab=add&mode=add`);
-  await expect(page.getByRole('heading', { name: 'Add organisation' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Add organisation leadership' })).toBeVisible();
+  await expect(picker(page, 'Leadership role')).toHaveText('CEO (Organisation)');
   for (const label of ['Organisation name', 'CEO first name', 'CEO last name']) await expect(page.getByLabel(label, { exact: true })).toHaveCount(0);
   await page.getByLabel('CEO email').fill('ceo@example.test');
   await page.getByRole('button', { name: 'Send invitation', exact: true }).click();
@@ -317,13 +338,13 @@ for (const kind of ['ceo', 'platform'] as const) {
     const state = await fixtures(page, kind);
     await page.goto(`${base}?tab=add&mode=add`);
     if (kind === 'platform') {
-      await page.getByLabel('Leadership role').selectOption('initial-manager');
+      await choose(page, 'Leadership role', 'Initial Manager');
       await expect(page.getByLabel('Organisation', { exact: true })).toHaveCount(0);
     }
+    // Email-only: the Initial Manager enters their own name during profile setup (InitialManagerFormFields).
+    for (const label of ['First name', 'Last name']) await expect(page.getByLabel(label, { exact: true })).toHaveCount(0);
     const email = page.getByLabel('Email', { exact: true });
     await email.fill('invalid');
-    await page.getByLabel('First name').fill('Example');
-    await page.getByLabel('Last name').fill('Manager');
     await page.getByRole('button', { name: 'Send Invitation', exact: true }).click();
     expect(state.calls.filter((call) => call.method === 'POST')).toHaveLength(0);
     await expect(email).toBeFocused();
@@ -331,7 +352,7 @@ for (const kind of ['ceo', 'platform'] as const) {
     await email.press('Enter');
     // Both actors use the same own-organisation endpoint; no organisation id is ever sent.
     const endpoint = '/managers/initial-manager-invite';
-    await expect.poll(() => state.calls.find((call) => call.path === endpoint)?.body).toEqual({ email: 'initial@example.test', firstName: 'Example', lastName: 'Manager' });
+    await expect.poll(() => state.calls.find((call) => call.path === endpoint)?.body).toEqual({ email: 'initial@example.test' });
     expect(state.calls.some((call) => call.path.startsWith('/admin/organisations/') && call.path.includes('initial-manager'))).toBe(false);
   });
 }

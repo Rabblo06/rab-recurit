@@ -95,12 +95,14 @@ RUN set -eu; \
 # H1: any group/other write bit a package tarball shipped with is cleared here (only the offending entries are touched,
 # so this stage does not rewrite the whole tree); the final stage then re-verifies the whole of /app.
 # node-gyp: Yarn injects `node-gyp: npm:latest` into the lockfile entry of every package with a native build (argon2,
-# node-addon-api, msgpackr-extract, fsevents), and `focus --production` keeps it. It is install-time only (argon2 loads its
-# prebuilt addon through node-gyp-build; this image compiles nothing and has no toolchain), and it drags in tar,
-# tinyglobby, picomatch 4, undici 8, ... `runtime-deps.cjs prune` cuts the edges to its RUNTIME_PRUNE list (node-gyp) and
-# removes every package then unreachable from the named --root workspaces (explicit; a missing root refuses), keeping
-# anything a runtime package also reaches; it refuses if kept code loads a package it would remove. The final stage's
-# import scan, --forbid and the image gate's in-image native-addon smoke (argon2, msgpackr-extract) prove the result.
+# node-addon-api, msgpackr-extract, fsevents), and `focus --production` keeps it. The root package.json `resolutions`
+# pin it to node-gyp 13.0.1 with tar 8.1.4 and a local patch (.yarn/patches) that lets it run on tar 8. It is
+# install-time only (argon2 loads its prebuilt addon through node-gyp-build; this image compiles nothing and has no
+# toolchain), and it drags in tar, tinyglobby, picomatch 4, undici 8, ... `runtime-deps.cjs prune` cuts the edges to its
+# RUNTIME_PRUNE list (node-gyp) and removes every package then unreachable from the named --root workspaces (explicit; a
+# missing root refuses), keeping anything a runtime package also reaches; it refuses if kept code loads a package it
+# would remove. The final stage's import scan, --forbid and the image gate's in-image native-addon smoke (argon2,
+# msgpackr-extract) prove the result.
 FROM deps AS runtime-modules
 RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tmp/runtime-deps.cjs \
     set -eu; \

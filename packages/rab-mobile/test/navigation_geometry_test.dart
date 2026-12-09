@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
-import 'package:rab_staff/core/theme/schedule_tokens.dart';
 import 'package:rab_staff/navigation/moving_tab_bar.dart';
 
 void main() {
@@ -40,8 +39,9 @@ void main() {
         final shell = tester.getRect(
           find.byKey(const ValueKey('navigation-shell')),
         );
-        expect(shell.width, closeTo(width * .9, .01));
-        expect(shell.height, ScheduleTokens.navigationHeight);
+        // Owner's December pill: (width - 64) clamped to 208..252 on Android.
+        expect(shell.width, closeTo((width - 64).clamp(208.0, 252.0), .01));
+        expect(shell.height, MovingTabBar.height);
         expect(shell.center.dx, closeTo(width / 2, .01));
         expect(shell.bottom, lessThanOrEqualTo(852 - 24));
         final items = List.generate(
@@ -55,6 +55,7 @@ void main() {
           if (i > 0) expect(items[i].left, closeTo(items[i - 1].right, .01));
           await tester.tap(find.byTooltip(labels[i]));
           await tester.pump();
+          // The shell and the cells never move while the pill slides.
           for (final elapsed in [0, 16, 40, 100]) {
             await tester.pump(Duration(milliseconds: elapsed));
             expect(
@@ -67,26 +68,13 @@ void main() {
                 items[j],
               );
             }
-            final selectedCircle = tester.getRect(
-              find.byKey(const ValueKey('moving-tab-pill')),
-            );
-            expect(
-              selectedCircle.center.dx,
-              closeTo(items[i].center.dx, .0001),
-            );
-            expect(
-              selectedCircle.center.dy,
-              closeTo(items[i].center.dy, .0001),
-            );
-            expect(selectedCircle.width, closeTo(54, .0001));
-            expect(selectedCircle.height, closeTo(54, .0001));
           }
           await tester.pumpAndSettle();
           final circle = tester.getRect(
             find.byKey(const ValueKey('moving-tab-pill')),
           );
-          expect(circle.width, closeTo(54, .01));
-          expect(circle.height, closeTo(54, .01));
+          expect(circle.width, closeTo(44, .01));
+          expect(circle.height, closeTo(44, .01));
           expect(circle.center.dx, closeTo(items[i].center.dx, .01));
           expect(circle.center.dy, closeTo(items[i].center.dy, .01));
           expect(selected, i);
