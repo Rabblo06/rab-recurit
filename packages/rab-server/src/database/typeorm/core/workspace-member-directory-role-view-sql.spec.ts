@@ -2,7 +2,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { WORKSPACE_MEMBER_DIRECTORY_FUNCTION_SQL } from './admin-member-directory-sql';
-import { R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, R4_REVIEWED_LATER_ADDITIONS, secureOwnerInvariantViolations, R4_TABLES_SQL } from './secure-owner-invariants';
+import {
+  R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS,
+  R4_LATER_ADDITION_READERS_SQL,
+  R4_REVIEWED_LATER_ADDITION_PAIRS,
+  R4_REVIEWED_LATER_ADDITION_TABLES,
+  R4_TABLES_SQL,
+  secureOwnerInvariantViolations,
+} from './secure-owner-invariants';
 import {
   EXPECTED_MEMBER_DIRECTORY_ROLE_VIEW_FUNCTION,
   MEMBER_DIRECTORY_ROLE_VIEW_DOWN_SQL,
@@ -86,22 +93,37 @@ describe('WorkspaceMemberDirectoryRoleView SQL (decision 103)', () => {
     expect(block.indexOf("upo.effect = 'grant'")).toBeLessThan(block.indexOf('core.user_role ur'));
   });
 
-  it('R4: the three tables the block reads are reviewed later additions (allowed, not required); role and user_role stay frozen', () => {
-    expect(R4_REVIEWED_LATER_ADDITIONS).toEqual(['permission', 'role_permission', 'user_permission_override']);
-    for (const t of R4_REVIEWED_LATER_ADDITIONS) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).not.toContain(t);
+  it('R4: the three tables the block reads are reviewed later additions bound to this function only; role and user_role stay frozen', () => {
+    const fn = 'core.workspace_member_directory(pg_catalog.text, pg_catalog.int4, pg_catalog.int4)';
+    expect(R4_REVIEWED_LATER_ADDITION_PAIRS).toEqual([
+      { fn, table: 'permission' },
+      { fn, table: 'role_permission' },
+      { fn, table: 'user_permission_override' },
+    ]);
+    expect(R4_REVIEWED_LATER_ADDITION_TABLES).toEqual(['permission', 'role_permission', 'user_permission_override']);
+    for (const t of R4_REVIEWED_LATER_ADDITION_TABLES) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).not.toContain(t);
     for (const t of ['role', 'user_role']) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).toContain(t);
+    expect(R4_LATER_ADDITION_READERS_SQL).toContain("c.relname IN ('permission', 'role_permission', 'user_permission_override')");
+    expect(R4_LATER_ADDITION_READERS_SQL).toContain("p.proowner = 'rab_secure_owner'::regrole");
   });
 
-  it('R4 diff: before this migration (fresh install) and after it both pass; any other table still fails as added; a frozen table still fails as removed', async () => {
-    const run = (r4: string[]) =>
-      secureOwnerInvariantViolations(async (sql) => (sql === R4_TABLES_SQL ? r4.map((relname) => ({ relname })) : [])).then((lines) =>
-        lines.filter((l) => l.startsWith('r4-')),
-      );
+  it('R4 diff: before this migration (fresh install) and after it both pass; any other table, or another function naming a later addition, still fails', async () => {
+    const fn = R4_REVIEWED_LATER_ADDITION_PAIRS[0].fn;
+    const run = (r4: string[], readers: Array<{ fn: string; relname: string }> = []) =>
+      secureOwnerInvariantViolations(async (sql) =>
+        sql === R4_TABLES_SQL ? r4.map((relname) => ({ relname })) : sql === R4_LATER_ADDITION_READERS_SQL ? readers : [],
+      ).then((lines) => lines.filter((l) => l.startsWith('r4-')));
     const frozen = [...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS];
+    const reviewed = R4_REVIEWED_LATER_ADDITION_TABLES.map((relname) => ({ fn, relname }));
     expect(await run(frozen)).toEqual([]);
-    expect(await run([...frozen, ...R4_REVIEWED_LATER_ADDITIONS])).toEqual([]);
+    expect(await run([...frozen, ...R4_REVIEWED_LATER_ADDITION_TABLES], reviewed)).toEqual([]);
     expect(await run([...frozen, 'shift'])).toEqual(['r4-table-added|shift|not in the reviewed list']);
     expect(await run(frozen.filter((t) => t !== 'role'))).toEqual(['r4-table-removed|role|reviewed list is stale']);
+    // The allowance is per (function, table): a second rab_secure_owner function naming role_permission still fails.
+    const other = 'core.some_other_definer()';
+    expect(await run([...frozen, 'role_permission'], [{ fn, relname: 'role_permission' }, { fn: other, relname: 'role_permission' }])).toEqual([
+      `r4-table-added|role_permission|${other} names it; only its reviewed function may (R4_REVIEWED_LATER_ADDITION_PAIRS)`,
+    ]);
   });
 
   it('the pre-flight refuses missing objects, a re-run and an undo of nothing', () => {

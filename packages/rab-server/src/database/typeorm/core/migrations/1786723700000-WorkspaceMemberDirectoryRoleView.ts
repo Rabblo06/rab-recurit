@@ -21,8 +21,8 @@ import {
  * exist, the check not yet present); post-condition before commit (rolled back on any difference): the function's owner,
  * SECURITY DEFINER, volatility, search_path and ACL unchanged, the check present, rab_secure_owner's SELECT on
  * core.user_permission_override, then secureOwnerInvariantViolations() empty (permission, role_permission and
- * user_permission_override are R4_REVIEWED_LATER_ADDITIONS: allowed for a rab_secure_owner definer, not required, so every
- * migration before this one still passes on a fresh install). down() restores the previous body exactly and revokes the grant.
+ * user_permission_override are R4_REVIEWED_LATER_ADDITION_PAIRS: allowed for this function only, not required, so every
+ * migration before this one still passes on a fresh install; any other rab_secure_owner function naming them still fails). down() restores the previous body exactly and revokes the grant.
  */
 export class WorkspaceMemberDirectoryRoleView1786723700000 implements MigrationInterface {
   name = 'WorkspaceMemberDirectoryRoleView1786723700000';

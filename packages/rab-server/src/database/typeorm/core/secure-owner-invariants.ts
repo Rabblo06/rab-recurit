@@ -45,15 +45,22 @@ export const R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS: readonly string[] = 
 ];
 
 /**
- * R4 additions reviewed AFTER Phase 0b, each by the owner with its migration: a rab_secure_owner definer may read these
- * crewflow-owned tables (no `r4-table-added`). Unlike the frozen list they are not REQUIRED to be reached: every historical
- * migration runs secureOwnerInvariantViolations() with this code, and on a fresh install the migrations before the one that
- * introduces the read would otherwise fail with `r4-table-removed`. That migration's own post-condition proves the read is
- * in place. Any table not in either list still fails as `r4-table-added`.
+ * R4 additions reviewed AFTER Phase 0b, each by the owner with its migration, as EXACT (function, table) PAIRS — like
+ * R4_PHASE_D_TRIGGER_PAIRS, never by table name: only the reviewed rab_secure_owner function may name the table. Any other
+ * rab_secure_owner function naming it is `r4-table-added` (R4_LATER_ADDITION_READERS_SQL). Unlike the frozen list the pairs
+ * are not REQUIRED to be present: every historical migration runs secureOwnerInvariantViolations() with this code, and on a
+ * fresh install the migrations before the one that introduces the read would otherwise fail with `r4-table-removed`. That
+ * migration's own post-condition proves the read is in place. Any table in neither list still fails as `r4-table-added`.
+ * `fn` is the catalog label (fnLabel): schema-qualified name and argument types.
  *   - permission, role_permission, user_permission_override: owner decision 103 (2026-12-09, §62), the role.view check in
  *     core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786723700000).
  */
-export const R4_REVIEWED_LATER_ADDITIONS: readonly string[] = ['permission', 'role_permission', 'user_permission_override'];
+export const R4_REVIEWED_LATER_ADDITION_PAIRS: ReadonlyArray<{ fn: string; table: string }> = [
+  { fn: 'core.workspace_member_directory(pg_catalog.text, pg_catalog.int4, pg_catalog.int4)', table: 'permission' },
+  { fn: 'core.workspace_member_directory(pg_catalog.text, pg_catalog.int4, pg_catalog.int4)', table: 'role_permission' },
+  { fn: 'core.workspace_member_directory(pg_catalog.text, pg_catalog.int4, pg_catalog.int4)', table: 'user_permission_override' },
+];
+export const R4_REVIEWED_LATER_ADDITION_TABLES: readonly string[] = [...new Set(R4_REVIEWED_LATER_ADDITION_PAIRS.map((x) => x.table))].sort();
 
 /**
  * Phase D, review findings E-2 + N-1 (owner-approved 2026-11-01): each pointer trigger function binds itself to its
@@ -300,6 +307,19 @@ SELECT DISTINCT c.relname
  ORDER BY 1`;
 
 /**
+ * Decision 103: every rab_secure_owner function (any schema, definer or invoker helper) that names one of the reviewed later
+ * additions, with the same match as R4_TABLES_SQL. Each row must be a reviewed pair (R4_REVIEWED_LATER_ADDITION_PAIRS).
+ */
+export const R4_LATER_ADDITION_READERS_SQL = `
+SELECT ${fnLabel('p')} AS fn, c.relname
+  FROM pg_catalog.pg_proc p, pg_catalog.pg_class c
+ WHERE p.proowner = 'rab_secure_owner'::regrole
+   AND c.relnamespace = 'core'::regnamespace AND c.relkind = 'r' AND c.relowner <> 'rab_secure_owner'::regrole
+   AND c.relname IN (${R4_REVIEWED_LATER_ADDITION_TABLES.map((t) => `'${t}'`).join(', ')})
+   AND p.prosrc ~* ('\\m(core\\.)?"?' || c.relname || '"?\\M')
+ ORDER BY 1, 2`;
+
+/**
  * N-1: reviewed pairs whose function exists (rab_secure_owner, core, no arguments) with its LIVE body (it writes the pointer
  * table) but no longer names its own table — the TG_TABLE_NAME binding was lost. Zero rows = every live pair is bound.
  */
@@ -328,7 +348,13 @@ export async function secureOwnerInvariantViolations(query: Query): Promise<stri
     for (const a of actual) if (!frozen.includes(a) && !allowedLater.includes(a)) out.push(`${label}-added|${a}|not in the reviewed list`);
     for (const f of frozen) if (!actual.includes(f)) out.push(`${label}-removed|${f}|reviewed list is stale`);
   };
-  diff('r4-table', (await query(R4_TABLES_SQL)).map((r) => String(r.relname)), R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, R4_REVIEWED_LATER_ADDITIONS);
+  diff('r4-table', (await query(R4_TABLES_SQL)).map((r) => String(r.relname)), R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, R4_REVIEWED_LATER_ADDITION_TABLES);
+  for (const r of await query(R4_LATER_ADDITION_READERS_SQL)) {
+    const [fn, tbl] = [String(r.fn), String(r.relname)];
+    if (!R4_REVIEWED_LATER_ADDITION_PAIRS.some((x) => x.fn === fn && x.table === tbl)) {
+      out.push(`r4-table-added|${tbl}|${fn} names it; only its reviewed function may (R4_REVIEWED_LATER_ADDITION_PAIRS)`);
+    }
+  }
   for (const r of await query(R4_PHASE_D_MISSING_PAIRS_SQL)) {
     out.push(`r4-phase-d-pair-missing|core.${String(r.fn)}()|its live body no longer binds itself to ${String(r.tbl)} (TG_TABLE_NAME)`);
   }

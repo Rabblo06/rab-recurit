@@ -17,8 +17,9 @@ import { WORKSPACE_MEMBER_DIRECTORY_FUNCTION_SQL, WORKSPACE_MEMBER_DIRECTORY_SIG
  *   - GRANT SELECT ON core.user_permission_override TO rab_secure_owner: user_role, role_permission and permission are already
  *     readable by it (SecureOwnerRolePermissionSelectGrant1786710000000). The table's FORCE RLS select policy
  *     (organisation_id = core.current_org()) still applies to it.
- *   - permission, role_permission and user_permission_override become R4_REVIEWED_LATER_ADDITIONS (secure-owner-invariants.ts;
- *     allowed, not required, so a fresh install's earlier migrations still pass) (decision 103 a).
+ *   - (core.workspace_member_directory, permission | role_permission | user_permission_override) become
+ *     R4_REVIEWED_LATER_ADDITION_PAIRS (secure-owner-invariants.ts): allowed for this function only, not required, so a fresh
+ *     install's earlier migrations still pass (decision 103 a).
  *
  * down() restores the previous body exactly (CREATE OR REPLACE from the frozen AdminMemberDirectory SQL) and revokes the grant.
  */

@@ -6,6 +6,7 @@ import { withCrewflowCoreCreate } from '../../database/typeorm/core/core-schema-
 import { SecureOwnerCoreSchemaAndHelpers1786721100000 } from '../../database/typeorm/core/migrations/1786721100000-SecureOwnerCoreSchemaAndHelpers';
 import {
   R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS,
+  R4_REVIEWED_LATER_ADDITION_TABLES,
   R4_TABLES_SQL,
   secureOwnerInvariantViolations,
 } from '../../database/typeorm/core/secure-owner-invariants';
@@ -90,7 +91,8 @@ describeIfDb('Phase 0b: rab_secure_owner owns schema core and the helpers it exe
   it('every secure-owner invariant holds (R6), and the R4 residual set is exactly the frozen, reviewed list', async () => {
     expect(await secureOwnerInvariantViolations(async (sql) => (await admin.query(sql)).rows)).toEqual([]);
     const r4 = (await admin.query(R4_TABLES_SQL)).rows.map((r: { relname: string }) => r.relname);
-    expect(r4).toEqual([...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS]);
+    // Decision 103: plus the reviewed later additions (allowed, bound to their reviewed function, present once that migration ran).
+    expect(r4).toEqual([...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, ...R4_REVIEWED_LATER_ADDITION_TABLES].sort());
   });
 
   it('R1/R5: rab_secure_owner owns core; crewflow, crewflow_app and rab_secure_owner keep USAGE; crewflow has no CREATE', async () => {
