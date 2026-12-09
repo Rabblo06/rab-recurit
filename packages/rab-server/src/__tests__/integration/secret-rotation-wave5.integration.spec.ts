@@ -21,7 +21,7 @@ import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
- * Wave 5 lane OPS — `secret:rotate` coverage beyond SMTP: push tokens and the wave-4 TOTP secret, batched, resumable,
+ * Wave 5 lane OPS — `secret:rotate` coverage: push tokens and the wave-4 TOTP secret, batched, resumable,
  * interruption-safe, with the kid-retirement gate and tamper detection. Disposable database only (DB5's migrations
  * 1786719900000 MFA + 1786719960000 envelope CHECKs applied). Keys are throwaway test strings.
  *
@@ -84,8 +84,6 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
     (await adminDataSource.query('SELECT push_token_encrypted AS b FROM core.push_device WHERE id = $1', [id]))[0].b as Buffer;
   const rawTotp = async (userId: string): Promise<Buffer | null> =>
     (await adminDataSource.query('SELECT totp_secret_encrypted AS b FROM core."user" WHERE id = $1', [userId]))[0].b as Buffer | null;
-  const rawSmtp = async (orgId: string): Promise<Buffer> =>
-    (await adminDataSource.query('SELECT smtp_password_encrypted AS b FROM core.platform_config WHERE organisation_id = $1', [orgId]))[0].b as Buffer;
 
   const mine = (o: RowOutcome) => orgIds.includes(o.organisationId);
   const hideRotateFn = () => adminDataSource.query('ALTER FUNCTION core.mfa_rotate_totp_secret(uuid, bytea, bytea) RENAME TO mfa_rotate_totp_secret_hidden_by_test');
@@ -127,13 +125,6 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
     orgIds = [a.organisation.id, b.organisation.id];
     for (let i = 0; i < 5; i++) pushIds.push(await insertPush(a.organisation.id, manager.userId, `fcm-token-a-${i}`));
     for (let i = 0; i < 3; i++) pushIds.push(await insertPush(b.organisation.id, b.managers[0]!.userId, `fcm-token-b-${i}`));
-    for (const orgId of orgIds) {
-      await adminDataSource.query(
-        `INSERT INTO core.platform_config (organisation_id, smtp_password_encrypted) VALUES ($1, $2)
-         ON CONFLICT (organisation_id) DO UPDATE SET smtp_password_encrypted = EXCLUDED.smtp_password_encrypted`,
-        [orgId, oldEnc.encrypt(`smtp-${orgId}`)],
-      );
-    }
     // TOTP through DB5's own functions, in the user's organisation context (the only write path).
     await tenantContext.runInTenantContext({ organisationId: manager.organisationId, workspaceId: null, userId: manager.userId, role: '' }, async (m) => {
       const [staged] = await m.query('SELECT core.mfa_stage_totp_secret($1, $2) AS ok', [manager.userId, oldEnc.encrypt('JBSWY3DPEHPK3PXP')]);
@@ -153,9 +144,6 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
       const back = new SecretRotationService(dataSource, tenantContext, new SecretEncryptionService(envWith([OLD, NEW], 'legacy')));
       for await (const outcome of back.rotateAll({ dryRun: false })) void outcome;
       if (pushIds.length > 0) await adminDataSource.query(`DELETE FROM core.push_device WHERE id = ANY($1::uuid[])`, [pushIds]);
-      if (orgIds?.length) {
-        await adminDataSource.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = ANY($1::uuid[])`, [orgIds]);
-      }
       if (manager) {
         // Superuser: the only writer besides core.mfa_* that user_mfa_columns_guard admits. No live factor is left behind
         // (MfaTotpRecoveryCodes down() refuses while any exists).
@@ -175,7 +163,8 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
     const byTarget = (t: string) => outcomes.filter((o) => o.target === t);
     expect(byTarget('push_token')).toHaveLength(8);
     expect(byTarget('push_token').every((o) => o.action === 'would-rotate' && o.kid === OLD.kid)).toBe(true);
-    expect(byTarget('smtp_password').map((o) => o.action)).toEqual(['would-rotate', 'would-rotate']);
+    // Decision 105: the SMTP password column is dropped, so there is no smtp_password target any more.
+    expect([...new Set(outcomes.map((o) => o.target as string))].sort()).toEqual(['push_token', 'totp_secret']);
     expect(byTarget('totp_secret')).toEqual([expect.objectContaining({ rowId: manager.userId, action: 'would-rotate', kid: OLD.kid })]);
     const after = await Promise.all(pushIds.map(rawPush));
     after.forEach((b, i) => expect(b.equals(before[i]!)).toBe(true));
@@ -226,19 +215,34 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
     }
   });
 
-  it('an abort signal stops at a batch boundary with a checkpoint; the re-run completes (smtp)', async () => {
+  it('an abort signal stops at a batch boundary with a checkpoint; the re-run completes (push)', async () => {
     const checkpoint = new MemoryCheckpoint();
     const controller = new AbortController();
     controller.abort();
-    const aborted = await collect({ dryRun: false, targets: ['smtp_password'], checkpoint, signal: controller.signal });
+    const aborted = await collect({ dryRun: false, targets: ['push_token'], checkpoint, signal: controller.signal });
     expect(aborted).toHaveLength(0);
-    expect(checkpoint.value?.position?.target).toBe('smtp_password');
-    await collect({ dryRun: false, targets: ['smtp_password'], checkpoint });
-    for (const orgId of orgIds) {
-      const bytes = await rawSmtp(orgId);
+    expect(checkpoint.value?.position?.target).toBe('push_token');
+    await collect({ dryRun: false, targets: ['push_token'], checkpoint });
+    expect(checkpoint.value).toBeNull();
+    for (const [i, id] of pushIds.entries()) {
+      const bytes = await rawPush(id);
       expect(newEnc.inspectKid(bytes)).toBe(NEW.kid);
-      expect(onlyNewEnc.decrypt(bytes)).toBe(`smtp-${orgId}`);
+      expect(onlyNewEnc.decrypt(bytes)).toBe(i < 5 ? `fcm-token-a-${i}` : `fcm-token-b-${i - 5}`);
     }
+  });
+
+  it('Decision 105: a checkpoint saved at the removed smtp_password target resumes nothing (a full, idempotent pass)', async () => {
+    const checkpoint = new MemoryCheckpoint();
+    checkpoint.value = {
+      v: 1,
+      activeKid: NEW.kid,
+      targets: ['smtp_password', 'push_token'] as never,
+      position: { target: 'smtp_password' as never, organisationId: 'ffffffff-ffff-ffff-ffff-ffffffffffff', cursor: null },
+      updatedAt: new Date().toISOString(),
+    };
+    const outcomes = (await collect({ dryRun: false, targets: ['push_token'], checkpoint })).filter(mine);
+    expect(outcomes).toHaveLength(8);
+    expect(checkpoint.value).toBeNull();
   });
 
   it('a checkpoint written for a different active kid is ignored (a new rotation starts from the beginning)', async () => {
@@ -297,7 +301,6 @@ describeIfDb('secret:rotate wave 5 — every encrypted column, resumable, retire
       const bytes = await rawPush(id);
       expect(() => onlyNewEnc.decrypt(bytes)).not.toThrow();
     }
-    for (const orgId of orgIds) expect(onlyNewEnc.decrypt(await rawSmtp(orgId))).toBe(`smtp-${orgId}`);
     expect(onlyNewEnc.decrypt((await rawTotp(manager.userId))!)).toBe('JBSWY3DPEHPK3PXP');
   });
 });

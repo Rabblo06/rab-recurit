@@ -13056,3 +13056,58 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## Decision 105: the stored SMTP password is removed, code first, then the column dropped (branch agent4/drop-smtp-password, 2026-12-09; NEW SQL DropSmtpPasswordEncrypted1786723800000, owner review first; the owner takes a backup first)
+
+- **Asset:** the org's SMTP relay password, stored AES-GCM-encrypted in `core.platform_config.smtp_password_encrypted`.
+  It was never used to send mail (real sends use `EMAIL_SMTP_*`, and the admin test takes the password typed in each
+  request), but it was still a secret at rest, readable by whoever holds the keyring plus the database.
+- **Owner decision (2026-12-09):** "remove the code, then drop", in one change. This closes the follow-up N-c, which was
+  not done above.
+- **Code removed (every reader and writer listed under N-c):**
+  - `UpdateSmtpConfigDto` has no `password`, so a body carrying `password` (or any other undeclared field) is a 400
+    under the global `forbidNonWhitelisted` pipe.
+  - `AdminPanelService.updateSmtpConfig` writes only the settings columns. It no longer loads, keeps or re-encrypts a
+    ciphertext, and the stored-target refusal is gone, because there is no stored password to move. Its audit row keeps
+    host, port and encryption; `passwordChanged` is gone.
+  - `getConfig` reads with `findOne` and answers no `hasPassword`. No front end reads it (`rab-front` has no SMTP form;
+    `rab-mobile` and `rab-iphone` don't use this route).
+  - `SecretRotationService`: the `smtp_password` target and the SMTP-only legacy API (`scan`, `rotate`,
+    `countNeedingRotation`) are removed. `secret:rotate --target smtp_password` is refused as unknown. A checkpoint saved
+    at the old target resumes nothing: the pass is a full, idempotent pass, so correctness never depended on the
+    checkpoint.
+  - The `PlatformConfig` entity has no such column.
+- **Unchanged:** `testSmtp` (step-up, the production plain-text refusal, password required with an audited refusal,
+  audit before any socket, STARTTLS required). The `platform_config.smtp_stored_password_refused` action stays for the
+  test route and for historic rows.
+- **SQL (new migration, never an edited one):**
+  - `ALTER TABLE core.platform_config DROP CONSTRAINT IF EXISTS platform_config_smtp_password_envelope_check`
+  - `ALTER TABLE core.platform_config DROP COLUMN smtp_password_encrypted`
+  - an in-transaction self-check that both are gone.
+  - RLS on `core.platform_config` (ENABLE + FORCE, `platform_config_tenant`), grants and ownership are untouched, and the
+    posture goldens do not change.
+  - `down()` re-creates the column and its CHECK **empty**. Dropping destroys every stored ciphertext: the owner takes a
+    backup before the migration runs.
+- **Threat considered:** a client still sending `password`. It gets a 400, never a silently dropped field it might
+  believe was saved.
+- **Threat considered:** a direct caller (job, CLI) passing a password object to the service. It is never written,
+  encrypted or audited (unit test).
+- **Tests:**
+  - `admin-panel.smtp-test.spec.ts`:
+    - the DTO under `GLOBAL_VALIDATION_PIPE_OPTIONS` refuses `password`, `passwordEncrypted` and `smtpPasswordEncrypted`
+      (400);
+    - updates write exactly the settings columns and audit host, port and encryption;
+    - a smuggled password is never stored or audited;
+    - the step-up comes first;
+    - `getConfig` returns exactly the six settings keys;
+    - every `testSmtp` abuse case stays, plus a positive test that authenticates with the typed credentials.
+  - `lane-d-step-up-adoption.integration.spec.ts`:
+    - a PATCH with a password is a 400 and the row is unchanged;
+    - the settings alone save and read back with no password indicator, and the row has no password column;
+    - the test without a password is a 400, audited, and decrypts nothing.
+  - `secret-rotation-wave5.integration.spec.ts`: targets are exactly push and TOTP, and a stale SMTP checkpoint is
+    harmless.
+  - `w45-db5-schema.integration.spec.ts`: two envelope CHECKs remain.
+  - `smtp-password-column-removed.spec.ts`: a repo-wide source scan (server, Worker, front, shared, mobile) finds no
+    reference outside the migration history and the frozen envelope list. `secret-rotation.integration.spec.ts`
+    (SMTP-only legacy API) is deleted with that API.

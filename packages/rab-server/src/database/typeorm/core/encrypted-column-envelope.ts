@@ -9,6 +9,10 @@
  * instead of failing the CHECK). Plaintext, a truncated value, or a pre-RAB2 "legacy" ciphertext (iv || tag || ct, no
  * magic) is refused with 23514. RAB3 (AAD-bound) is deferred; a future envelope version needs a new migration that widens
  * this predicate BEFORE the code starts writing it.
+ *
+ * Decision 105: the platform_config entry stays (this list is frozen with 1786719960000, which still adds that CHECK on a
+ * fresh install), but DropSmtpPasswordEncrypted1786723800000 drops the column and its CHECK. Nothing else reads this list
+ * at runtime.
  */
 export const ENCRYPTED_COLUMNS = [
   { table: 'core."user"', column: 'totp_secret_encrypted', constraint: 'user_totp_secret_envelope_check' },

@@ -9,10 +9,9 @@ import { User } from './user.entity';
  * Maintenance Mode). Typed/validated columns rather than jsonb because the
  * SMTP values feed directly into nodemailer's transport options, where a
  * malformed value is a send-time failure, not a display bug.
- * `smtpPasswordEncrypted` is AES-256-GCM via SecretEncryptionService (same
- * primitive already used for bank details/NI number/TOTP secret) and is
- * `select: false` — never returned to the client, only a derived
- * `hasPassword` boolean is.
+ * No SMTP password is stored (Decision 105, 2026-12-09: the former
+ * encrypted SMTP password column is dropped by
+ * DropSmtpPasswordEncrypted1786723800000).
  */
 @Entity({ name: 'platform_config', schema: 'core' })
 export class PlatformConfig {
@@ -34,9 +33,6 @@ export class PlatformConfig {
 
   @Column({ name: 'smtp_username', nullable: true })
   smtpUsername?: string;
-
-  @Column({ name: 'smtp_password_encrypted', type: 'bytea', nullable: true, select: false })
-  smtpPasswordEncrypted?: Buffer;
 
   @Column({ name: 'smtp_from_name', nullable: true })
   smtpFromName?: string;
