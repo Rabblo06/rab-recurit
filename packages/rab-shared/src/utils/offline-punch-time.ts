@@ -16,13 +16,16 @@
  *    R − C beyond the sync delay is `too_late` (SYNC_TOO_LATE). Anything else is `untrusted`.
  * 2. applyOfflinePunchTime (§4.4, the pay-safe table): never more pay than the schedule.
  *    - check_in   trusted: C in [O, X] -> C;              untrusted: R in [O, X] -> R;            else OUTSIDE_WINDOW
- *    - clock_in   trusted: C in [O, X] -> max(C, S) (D3); untrusted: R in [O, X] -> max(R, S) (D4); else OUTSIDE_WINDOW
+ *    - clock_in   trusted: C in [O, X] and max(C, S) <= E -> max(C, S) (D3); untrusted: R in [S, E] -> R (D4); else OUTSIDE_WINDOW
  *    - break_*    trusted: C in [clockInAt, R] -> C;      untrusted: TIME_UNTRUSTED
  *    - clock_out  trusted: C in [clockInAt, X] -> min(C, E) (D3); untrusted: TIME_UNTRUSTED (never applied, D4)
  *    where [S, E] is the seat's scheduled window and [O, X] the attendance window (S − early allowance, E + grace).
- *    ASSUMPTION (flagged for the owner): an UNTRUSTED clock-in is also raised to S. §4.4 says "R if R is in [O, X]"; raising
- *    it to the scheduled start keeps D3's "an offline clock-in is never earlier than the scheduled start" for both trust
- *    levels and can only lower pay.
+ *    Decision 106 (refined 2026-12-08, owner 2026-12-09: "as in the approved M4 design"): an offline clock-in is clamped to
+ *    the schedule with no early or late allowance, exactly as the database's staff punch guard
+ *    (AttendanceStaffPunchGuardOffline1786723540000) checks it: the applied clock-in is never before S nor after E. A trusted
+ *    claim after E (inside the grace) is therefore OUTSIDE_WINDOW, and an untrusted clock-in is applied at the arrival time
+ *    R only when R is inside [S, E] (it is never raised to S: the guard requires it within ±120 s of the server time, so
+ *    the time it was received is the only one it can carry). Both directions can only lower pay.
  * 3. offlinePunchFlags (§4.5): clock_skew, clock_changed, late_sync, clamped_to_schedule. Flags never change the time.
  */
 
@@ -113,8 +116,14 @@ export function applyOfflinePunchTime(event: OfflinePunchEvent, time: OfflinePun
       if (!within(t, w.opensAt, w.closesAt)) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
       return { outcome: 'apply', at: new Date(t), timeSource: source, clampedToSchedule: false, claimedAt };
     case 'clock_in': {
+      // Decision 106: the applied clock-in lies in [S, E]. Untrusted: the arrival time itself, never raised.
+      if (!trusted) {
+        if (!within(t, w.scheduledStart, w.scheduledEnd)) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
+        return { outcome: 'apply', at: new Date(t), timeSource: source, clampedToSchedule: false, claimedAt };
+      }
       if (!within(t, w.opensAt, w.closesAt)) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
       const at = Math.max(t, S);
+      if (at > E) return { outcome: 'reject', code: 'OUTSIDE_WINDOW' };
       return { outcome: 'apply', at: new Date(at), timeSource: source, clampedToSchedule: at !== t, claimedAt };
     }
     case 'break_start':

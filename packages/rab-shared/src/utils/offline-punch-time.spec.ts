@@ -80,16 +80,38 @@ describe('applyOfflinePunchTime (DESIGN §4.4, the pay-safe table)', () => {
     expect(applyOfflinePunchTime('clock_in', anchored('2026-11-21T09:02:00Z'), w, R)).toMatchObject({ at: new Date('2026-11-21T09:02:00Z'), clampedToSchedule: false });
   });
 
-  it('an untrusted clock-in is applied at the arrival time only inside the window (later = less pay), else refused (D4)', () => {
-    const early = new Date('2026-11-21T08:50:00Z');
-    expect(applyOfflinePunchTime('clock_in', untrusted, w, early)).toMatchObject({
+  it('an untrusted clock-in is applied at the arrival time only inside the schedule [S, E], never raised to S (D4, Decision 106)', () => {
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T10:00:00Z'))).toEqual({
       outcome: 'apply',
-      at: new Date('2026-11-21T09:00:00Z'),
+      at: new Date('2026-11-21T10:00:00Z'),
       timeSource: 'offline_untrusted',
+      clampedToSchedule: false,
       claimedAt: null,
     });
-    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T10:00:00Z'))).toMatchObject({ at: new Date('2026-11-21T10:00:00Z') });
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T09:00:00Z'))).toMatchObject({ at: new Date('2026-11-21T09:00:00Z') });
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T17:00:00Z'))).toMatchObject({ at: new Date('2026-11-21T17:00:00Z') });
+    // Before the start (even inside the early allowance), or after the end (even inside the grace): refused.
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T08:50:00Z'))).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+    expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T17:00:00.001Z'))).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
     expect(applyOfflinePunchTime('clock_in', untrusted, w, new Date('2026-11-21T19:00:01Z'))).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+  });
+
+  it('a trusted clock-in claimed after the scheduled end (inside the grace) is refused: the applied clock-in never passes E (Decision 106)', () => {
+    expect(applyOfflinePunchTime('clock_in', anchored('2026-11-21T17:00:00Z'), w, R)).toMatchObject({ outcome: 'apply', at: new Date('2026-11-21T17:00:00Z') });
+    expect(applyOfflinePunchTime('clock_in', anchored('2026-11-21T17:00:00.001Z'), w, R)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+    expect(applyOfflinePunchTime('clock_in', anchored('2026-11-21T18:30:00Z'), w, R)).toEqual({ outcome: 'reject', code: 'OUTSIDE_WINDOW' });
+  });
+
+  it('every applied clock-in, trusted or not, lies in [S, E] (the database guard\'s bound)', () => {
+    for (let min = -30; min <= 600; min += 5) {
+      const at = new Date(w.scheduledStart.getTime() + min * M);
+      for (const time of [anchored(at.toISOString()), untrusted]) {
+        const d = applyOfflinePunchTime('clock_in', time, w, time.kind === 'untrusted' ? at : R);
+        if (d.outcome !== 'apply') continue;
+        expect(d.at.getTime()).toBeGreaterThanOrEqual(w.scheduledStart.getTime());
+        expect(d.at.getTime()).toBeLessThanOrEqual(w.scheduledEnd.getTime());
+      }
+    }
   });
 
   it('clock-out 30 min after the scheduled end (inside grace) is applied at the scheduled end, flagged (D3)', () => {
