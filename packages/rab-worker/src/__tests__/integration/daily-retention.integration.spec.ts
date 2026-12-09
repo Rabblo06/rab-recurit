@@ -203,7 +203,8 @@ describe('daily retention job (idle-quiet E)', () => {
       // Review 3d: the body parse below only sees static statements, so dynamic SQL is refused outright, and an UPDATE may
       // only touch an allow-listed table (today none of these functions updates anything).
       expect([t.fn, /\bEXECUTE\b/i.test(def)]).toEqual([t.fn, false]);
-      const updated = [...String(def).matchAll(/\bUPDATE\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      // `FOR UPDATE [SKIP LOCKED]` is a row lock, not a write: excluded.
+      const updated = [...String(def).matchAll(/(?<!FOR\s+)\bUPDATE\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       for (const table of updated) expect([t.fn, table, t.tables.includes(table)]).toEqual([t.fn, table, true]);
       const deleted = [...String(def).matchAll(/\bDELETE\s+FROM\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       expect(deleted.length).toBeGreaterThan(0);
@@ -251,9 +252,11 @@ describe('daily retention job (idle-quiet E)', () => {
       [closureTables],
     );
     for (const { tbl, def } of triggers) {
-      const writes = [...def.matchAll(/\b(?:DELETE\s+FROM|UPDATE)\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      const writes = [...def.matchAll(/\b(?:DELETE\s+FROM|(?<!FOR\s+)UPDATE)\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       for (const w of writes) expect([tbl, w, isNeverDeleteTable(w)]).toEqual([tbl, w, false]);
-      expect([tbl, /\bTRUNCATE\b/i.test(def)]).toEqual([tbl, false]);
+      // A guard trigger names TRUNCATE in its refusal text / TG_OP check; only a TRUNCATE statement of a protected table counts.
+      const truncated = [...def.matchAll(/\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      for (const t of truncated) expect([tbl, t, isNeverDeleteTable(t)]).toEqual([tbl, t, false]);
     }
   });
 

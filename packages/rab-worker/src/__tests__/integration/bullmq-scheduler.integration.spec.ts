@@ -96,9 +96,12 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     const s = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:daily-retention');
     expect(s).toMatchObject({ every: 24 * 60 * 60 * 1000, name: 'daily-retention' });
     expect(after.filter((j) => j.scheduler === 'crewflow:crewflow-scan-maintenance:daily-retention')).toHaveLength(1);
+    // The three folded scans have no scheduler any more (getJobScheduler returns a stub for an unknown id, so list them).
+    const maintenanceIds = (await token.getJobSchedulers(0, -1, true)).map((x) => x.key);
     for (const folded of ['token-cleanup', 'outbox-retention', 'ai-retention']) {
-      expect(await token.getJobScheduler(`crewflow:crewflow-scan-maintenance:${folded}`)).toBeUndefined();
+      expect(maintenanceIds).not.toContain(`crewflow:crewflow-scan-maintenance:${folded}`);
     }
+    expect(maintenanceIds).toContain('crewflow:crewflow-scan-maintenance:daily-retention');
     await token.close();
     await manager.close();
   });
