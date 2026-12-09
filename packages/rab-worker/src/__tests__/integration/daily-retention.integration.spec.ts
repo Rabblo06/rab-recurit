@@ -42,6 +42,8 @@ integrationTestDatabaseReady();
 
 const DAY = 24 * 60 * 60 * 1000;
 const ago = (days: number) => new Date(Date.now() - days * DAY);
+// A function body without its SQL comments (line comments and block comments).
+const sqlCode = (body: string) => body.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ');
 const hashOf = (token: string) => createHash('sha256').update(token).digest('hex');
 
 describe('daily retention job (idle-quiet E)', () => {
@@ -198,7 +200,9 @@ describe('daily retention job (idle-quiet E)', () => {
 
   it('catalog: every allow-listed function deletes only from allow-listed tables (no TRUNCATE)', async () => {
     for (const t of DAILY_RETENTION_TARGETS) {
-      const [{ def }] = await adminDataSource.query(`SELECT pg_get_functiondef($1::regprocedure) AS def`, [t.fn]);
+      const [{ def: rawDef }] = await adminDataSource.query(`SELECT pg_get_functiondef($1::regprocedure) AS def`, [t.fn]);
+      // SQL comments describe statements ("No FOR UPDATE ... needs an UPDATE policy"): parse the code only.
+      const def = sqlCode(String(rawDef));
       expect([t.fn, /\bTRUNCATE\b/i.test(def)]).toEqual([t.fn, false]);
       // Review 3d: the body parse below only sees static statements, so dynamic SQL is refused outright, and an UPDATE may
       // only touch an allow-listed table (today none of these functions updates anything).
@@ -251,7 +255,8 @@ describe('daily retention job (idle-quiet E)', () => {
         WHERE NOT t.tgisinternal AND (t.tgtype & 8) <> 0 AND t.tgrelid = ANY($1::text[]::regclass[])`,
       [closureTables],
     );
-    for (const { tbl, def } of triggers) {
+    for (const { tbl, def: rawDef } of triggers) {
+      const def = sqlCode(rawDef);
       const writes = [...def.matchAll(/\b(?:DELETE\s+FROM|(?<!FOR\s+)UPDATE)\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       for (const w of writes) expect([tbl, w, isNeverDeleteTable(w)]).toEqual([tbl, w, false]);
       // A guard trigger names TRUNCATE in its refusal text / TG_OP check; only a TRUNCATE statement of a protected table counts.
