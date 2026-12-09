@@ -13067,9 +13067,13 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   ci-migration-security. The guard spec in `workspace-command-runner.spec.ts` now names both files and checks
   `testUpgrade` too (before, it checked only `testWorkspace`). Both allow-list entries must name a real file, so a
   renamed file leaves no dangling entry that a new file could later match.
-- **Control (runtime, unchanged):** `testWorkspace` is refused unless NODE_ENV=test. `testUpgrade` is refused unless
-  NODE_ENV=test on a disposable test database (`crewflow.disposable_test_database`) that is not production
-  (TestSeamRefusal, exit 64). No environment variable maps to either seam.
+- **Control (runtime, tightened by the owner, 2026-12-09):** both seams now have the same gate. `testWorkspace` and
+  `testUpgrade` are refused unless NODE_ENV=test on a disposable test database (`crewflow.disposable_test_database`)
+  that is not production (TestSeamRefusal, exit 64). Before this change, `testWorkspace` needed NODE_ENV=test only.
+  - NODE_ENV is still checked before anything connects.
+  - The marker and production check (`assertTestWorkspaceSeam`) runs right after the marker is read, before the seam is
+    used.
+  - No environment variable maps to either seam.
 - **Control (image, new):** tsc compiles the harness into dist, because it is not a `*.spec.ts`. Three layers keep it out
   of the runtime image:
   - the Dockerfile build stage deletes `owner-login-lifecycle-check.*` from the dist folders, proves none is left, and
@@ -13079,8 +13083,13 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     file.
 - **Threat considered:** the harness reaching production and being run there with a seam. It is absent from the image. If
   it were present, the runtime gate would still refuse a seam under NODE_ENV=production or on a non-disposable database.
+- **Threat considered:** a process run with NODE_ENV=test against a real (non-disposable) or production database. Both
+  seams refuse: the database lacks the marker, or the target is production.
 - **Tests:**
-  - `workspace-command-runner.spec.ts`: no other non-spec file mentions either seam, and the allow-list entries exist.
+  - `workspace-command-runner.spec.ts`:
+    - no other non-spec file mentions either seam, and the allow-list entries exist;
+    - ABUSE: `testWorkspace` with NODE_ENV=test but no disposable marker, or with a production target, is refused (64);
+    - the gate sits after the marker read and before the seam's use.
   - `test_image_gate.py` `LifecycleHarnessNotShipped`, run by the image-security-gate static job: the source still lives
     where the checks look; the policy pattern matches the compiled harness but not migrate-on-start.js, the bootstrap or
     main.js; the Dockerfile deletes it, re-checks it, and asserts it absent in the final stage.

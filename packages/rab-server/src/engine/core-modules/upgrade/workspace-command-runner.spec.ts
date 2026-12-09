@@ -443,6 +443,41 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
     expect(lines.join('\n')).toMatch(/testWorkspace hook is a test seam/);
   });
 
+  it('Decision 108: ABUSE deps.testWorkspace with NODE_ENV=test but no disposable-database marker (or a production target) is refused (64), like testUpgrade', async () => {
+    const { assertTestWorkspaceSeam, outcomeOf } = await import('../../../database/typeorm/scripts/migrate/owner-login/migrate-on-start');
+    const seam = { registry: {}, workspaceIds: [] };
+    const ok = { production: false, disposableTestDatabase: true };
+    expect(() => assertTestWorkspaceSeam(seam, { NODE_ENV: 'test' }, ok)).not.toThrow();
+    expect(() => assertTestWorkspaceSeam(undefined, { NODE_ENV: 'production' }, { production: true, disposableTestDatabase: false })).not.toThrow();
+    for (const [env, ctx] of [
+      [{ NODE_ENV: 'test' }, { production: false, disposableTestDatabase: false }], // NODE_ENV=test, no marker
+      [{ NODE_ENV: 'test' }, { production: true, disposableTestDatabase: true }],
+      [{ NODE_ENV: 'test' }, { production: true, disposableTestDatabase: false }],
+      [{ NODE_ENV: 'production' }, ok],
+      [{}, ok],
+    ] as const) {
+      let error: unknown;
+      try {
+        assertTestWorkspaceSeam(seam, env, ctx);
+      } catch (e) {
+        error = e;
+      }
+      expect((error as Error | undefined)?.name).toBe('TestSeamRefusal');
+      expect((error as Error).message).toMatch(/testWorkspace hook is a test seam: only NODE_ENV=test on a disposable test database/);
+      expect(outcomeOf(error)).toBe('config');
+    }
+  });
+
+  it('Decision 108: the start checks the testWorkspace gate right after reading the database marker, next to the testUpgrade gate', () => {
+    const src = readFileSync(join(__dirname, '..', '..', '..', 'database', 'typeorm', 'scripts', 'migrate', 'owner-login', 'migrate-on-start.ts'), 'utf8');
+    const marker = src.indexOf('const pre = await readMarkerState(env);');
+    const gate = src.indexOf('assertTestWorkspaceSeam(deps.testWorkspace, env, seamCtx);');
+    const use = src.indexOf('const tw = deps.testWorkspace;');
+    expect(marker).toBeGreaterThan(0);
+    expect(gate).toBeGreaterThan(marker);
+    expect(use).toBeGreaterThan(gate);
+  });
+
   it('the TypeScript provisioner refuses options.workspaceRegistry unless NODE_ENV=test, before touching the database', async () => {
     const { provisionWorkspaceSchema, WorkspaceSchemaProvisioningError } = await import('../../../database/typeorm/workspace-schema/provision-workspace-schema');
     const before = process.env.NODE_ENV;
