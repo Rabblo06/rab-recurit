@@ -13,11 +13,12 @@ import {
   reportIsPayOnly,
   reportTakesPeriod,
 } from '@rab/shared';
-import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { OutboxDispatchWakeService } from '../../../engine/worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { ResourceScope, ResourceScopeService } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -116,6 +117,8 @@ export class ReportExportService {
     private readonly resourceScope: ResourceScopeService,
     private readonly fieldPolicy: FieldPolicyService,
     private readonly audit: AuditService,
+    /** Idle-quiet B1: wakes the Worker's report-export builder after the request commits (optional: else the safety sweep). */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
   ) {}
 
   async request(ctx: AuthContext, dto: CreateReportExportDto): Promise<ReportExportSummary> {
@@ -180,6 +183,8 @@ export class ReportExportService {
           payrollRunId: params.payrollRunId, includePay: columns.includePay, includeHours: columns.includeHours, scope: scope.kind,
         },
       });
+      // After the outermost commit only (a refused audit or any rollback wakes nothing); the Worker builds the export.
+      this.dispatchWake?.afterCommit(m, 'report-export');
       return toSummary(row!);
     });
   }

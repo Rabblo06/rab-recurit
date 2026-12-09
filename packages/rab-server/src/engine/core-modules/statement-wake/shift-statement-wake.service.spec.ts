@@ -90,11 +90,12 @@ describe('ShiftStatementWakeService (Phase X J1b)', () => {
     expect(name).toBe('shift-statement-dispatch');
     // The scheduler's own metadata-only payload: no organisation, record or user id reaches Redis.
     expect(data).toEqual({ v: 1 });
-    expect(opts).toEqual(bullmqJobOptionsOf(SCAN_QUEUES.reports));
+    // Idle-quiet B1: the registry's scan options plus the shared wake's coalescing delay and deduplication.
+    expect(opts).toEqual({ ...bullmqJobOptionsOf(SCAN_QUEUES.reports), delay: 500, deduplication: { id: 'wake.shift-statement-dispatch', keepLastIfActive: true } });
     await h.destroy();
   });
 
-  it('NO jobId on any wake: two commits give two independent adds (a fixed id would be swallowed for 1 h)', async () => {
+  it('NO jobId on any wake: two commits give two adds (BullMQ deduplication, not a jobId, collapses them)', async () => {
     const h = make(BULLMQ);
     h.service.afterCommit(h.manager);
     h.commit();

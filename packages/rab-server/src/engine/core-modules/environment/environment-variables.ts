@@ -706,6 +706,30 @@ export class EnvironmentVariables {
   WORKER_SCHEDULER_RECONCILE_SECONDS: number = 60;
 
   /**
+   * Idle-quiet B2 (business-scan-planning.contract.ts): `on` (default) — with WORKER_SCHEDULER=bullmq and
+   * WORKER_SHIFT_SCAN_MODE=separate, the nine business scans (offer expiry, manager confirmation deadline, replacement staff,
+   * shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, shift report scheduler, final timesheet)
+   * run at their next due time, after a write that can bring it nearer, and on a long aligned fallback tick, instead of a
+   * fixed short poll; each keeps its WORKER_<JOB>_INTERVAL_SECONDS as the cadence while work is due. `off` is exactly the
+   * pre-B2 behaviour. Must be identical on the API (registers the schedulers) and the Worker. Exactly on or off.
+   */
+  @IsOptional()
+  @IsIn(['on', 'off'], { message: 'WORKER_BUSINESS_SCAN_PLANNING must be exactly on or off' })
+  WORKER_BUSINESS_SCAN_PLANNING: 'on' | 'off' = 'on';
+
+  /**
+   * Idle-quiet B2: the planned business scans' safety-net tick while WORKER_BUSINESS_SCAN_PLANNING is on — the longest a
+   * change that no write woke (lost wake, Redis outage) waits before a scan sees it. Aligned to itself on the epoch so every
+   * planned scan wakes the database at the same instant. 900–3600 s; default 1800. Identical on the API and the Worker.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(900)
+  @Max(3600)
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: number = 1800;
+
+  /**
    * XR-10 (Phase X2.5): how long the Worker's SIGTERM drain waits for active jobs and in-flight cycles before it exits
    * anyway (rab-worker main.ts; engine/worker-shared/worker-shutdown-timeout.contract.ts). Unset (or empty) → 30000, the
    * unchanged default; a plain integer from 1000 to 34000 ms; anything else (NaN, a sign, spaces, an exponent, > 34000)
@@ -850,7 +874,9 @@ export class EnvironmentVariables {
   // ───────────────────────── Phase A pa-intervals — worker scan intervals (seconds) ─────────────────────────
   // One key per periodic Worker scan. Defaults = the pre-existing hard-coded cadences (unset ⇒ no behaviour change);
   // bounds and their rationale live in worker-scan-intervals.ts (the single table the Worker also reads). Out of bounds,
-  // non-integer or non-numeric refuses to boot. Read by rab-worker only.
+  // non-integer or non-numeric refuses to boot. Read by rab-worker only. Idle-quiet B1: the five outbox dispatchers (email,
+  // push, realtime, shift statement, report export) are woken by an enqueue after commit; their key is the long safety
+  // sweep (default 300 s, up to 3600 s), and interval mode keeps their old short poll (worker-scan-intervals.ts).
 
   @IsOptional()
   @Type(() => Number)

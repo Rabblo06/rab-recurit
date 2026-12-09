@@ -12,6 +12,13 @@ import {
   ShiftScanMode,
 } from './scan-jobs';
 import { DispatchConfig, dispatchIntervalOf, resolveDispatchConfig } from '../wake/dispatch-config';
+import {
+  ALIGNED_SCAN_JOB_NAMES,
+  BusinessScanPlanningSettings,
+  plannedScanJob,
+  resolveBusinessScanPlanning,
+} from '@rab/server/engine/worker-shared/business-scan-planning.contract';
+import { intervalModeOutboxPollMs } from './outbox-sweep';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the ONE place that turns the validated configuration into the
@@ -34,11 +41,33 @@ export interface SchedulerPlan {
   prefix: string;
   dispatchConfig: DispatchConfig;
   shiftScanMode: ShiftScanMode;
+  /**
+   * Idle-quiet B2 (business-scan-planning.contract.ts): when enabled, the nine planned business scans tick at the fallback
+   * interval (their WORKER_<JOB>_INTERVAL_SECONDS becomes the cadence while work is due, applied by the planner), and
+   * `alignOf` marks the schedulers whose first run is aligned to their interval on the epoch.
+   */
+  planning: BusinessScanPlanningSettings;
+  alignOf: (def: ScanJobDefinition) => boolean;
 }
 
 export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: DispatchConfig = resolveDispatchConfig(env)): SchedulerPlan {
+  // Idle-quiet B2: off (interval mode, combined shift scans, WORKER_BUSINESS_SCAN_PLANNING=off) leaves every interval as before.
+  const planning = resolveBusinessScanPlanning(env);
   // event mode: the four dispatch scans tick at WORKER_DISPATCH_BACKSTOP_SECONDS (the backstop); every other interval as before.
-  const intervalOf = (def: ScanJobDefinition) => dispatchIntervalOf(def, resolveIntervalMs(def, env as { get(key: IntervalSourceEnvKey): number }), dispatchConfig);
+  // Idle-quiet B1: in interval mode (development / test) nothing consumes the outbox wakes, so the five outbox dispatchers
+  // keep their old short poll there (min(configured, old default)); bullmq uses the configured long safety sweep. Applied
+  // before the event-mode backstop, which still wins in event mode.
+  const intervalMode = isIntervalSchedulerMode(env);
+  const baseIntervalOf = (def: ScanJobDefinition) => {
+    const configured = resolveIntervalMs(def, env as { get(key: IntervalSourceEnvKey): number });
+    return dispatchIntervalOf(def, intervalMode ? intervalModeOutboxPollMs(def, configured) : configured, dispatchConfig);
+  };
+  // B2: a planned scan's scheduler is its fallback tick (its own interval is still resolved above: fail closed on a bad value).
+  const intervalOf = (def: ScanJobDefinition) => {
+    const own = baseIntervalOf(def);
+    return planning.enabled && plannedScanJob(def.jobName) ? planning.fallbackSeconds * 1000 : own;
+  };
+  const alignOf = (def: ScanJobDefinition) => planning.enabled && ALIGNED_SCAN_JOB_NAMES.includes(def.jobName);
   // Phase A pa-intervals: push-dispatch only with PUSH_ENABLED=true, realtime-outbox-publish only with REALTIME_ENABLED=true.
   const isEnabled = (def: ScanJobDefinition) => isScanJobEnabled(def, env as { get(key: ScanEnableKey | 'WORKER_SHIFT_SCAN_MODE'): unknown });
   // Fail closed before anything is scheduled: every scan interval must resolve (validated env + bounds).
@@ -53,7 +82,17 @@ export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: Dispat
   const nodeEnv = env.get('NODE_ENV');
   const configuredPrefix = env.get('BULLMQ_PREFIX');
   const prefix = resolveScanPrefix(typeof nodeEnv === 'string' ? nodeEnv : 'development', typeof configuredPrefix === 'string' ? configuredPrefix : undefined);
-  return { jobs: SCAN_JOBS, intervalOf, isEnabled, prefix, dispatchConfig, shiftScanMode };
+  return { jobs: SCAN_JOBS, intervalOf, isEnabled, prefix, dispatchConfig, shiftScanMode, planning, alignOf };
+}
+
+/**
+ * Idle-quiet B1: whether the scans run on per-process timers (WORKER_SCHEDULER=interval, or unset outside production — the
+ * same default env.validation.ts / resolveWorkerSchedulerRole apply). Never true in production.
+ */
+function isIntervalSchedulerMode(env: SchedulerPlanEnv): boolean {
+  const raw = env.get('WORKER_SCHEDULER');
+  if (raw === undefined || raw === null || raw === '') return env.get('NODE_ENV') !== 'production';
+  return raw === 'interval';
 }
 
 /** The fixed scheduler ids of every ENABLED scan under `plan` (what the API registers and the consume-only Worker expects). */

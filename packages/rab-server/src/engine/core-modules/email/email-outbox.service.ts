@@ -1,9 +1,10 @@
 import { EmailOutboxJobType, EmailOutboxJobTypeType, EmailOutboxStatus } from '@rab/shared';
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { EmailOutbox } from '../identity/entities';
 import { AfterCommitPublisher } from '../after-commit/after-commit-publisher';
+import { OutboxDispatchWakeService } from '../../worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 
 /** Bound on fast publishes held for ONE transaction (account emails write one row each; beyond it the dispatcher publishes). */
 export const EMAIL_FAST_PUBLISH_MAX_PER_TRANSACTION = 200;
@@ -92,6 +93,13 @@ export class EmailOutboxService {
     logger: this.logger,
   });
 
+  /**
+   * Idle-quiet B1: every PENDING row written here wakes the email dispatcher after the caller's transaction commits (never
+   * inside it; a rollback wakes nothing). Optional: without it (a context that does not import OutboxDispatchWakeModule)
+   * the row waits for the dispatcher's safety sweep.
+   */
+  constructor(@Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService) {}
+
   async enqueue(manager: EntityManager, params: EnqueueEmailParams): Promise<EmailOutbox> {
     const row = manager.create(EmailOutbox, {
       organisationId: params.organisationId,
@@ -111,7 +119,9 @@ export class EmailOutboxService {
       workspaceId: params.workspaceId ?? undefined,
       attachmentFilename: params.attachment?.filename,
     });
-    return manager.save(row);
+    const saved = await manager.save(row);
+    this.dispatchWake?.afterCommit(manager, 'email');
+    return saved;
   }
 
   /**
