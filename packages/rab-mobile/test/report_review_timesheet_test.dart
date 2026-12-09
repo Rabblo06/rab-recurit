@@ -382,6 +382,9 @@ Future<VenueManagerProvider> mount(
   Size size = const Size(1080, 4600),
   double ratio = 2.6,
   double textScale = 1,
+  Brightness brightness = Brightness.light,
+  TargetPlatform platform = TargetPlatform.android,
+  bool reducedMotion = false,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = ratio;
@@ -392,10 +395,17 @@ Future<VenueManagerProvider> mount(
     ChangeNotifierProvider.value(
       value: p,
       child: MaterialApp(
+        theme: ThemeData(
+          brightness: brightness,
+          platform: platform,
+          fontFamily: 'Roboto',
+          fontFamilyFallback: const ['Roboto'],
+        ),
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(
-            context,
-          ).copyWith(textScaler: TextScaler.linear(textScale)),
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(textScale),
+            disableAnimations: reducedMotion,
+          ),
           child: RepaintBoundary(key: _boundary, child: child!),
         ),
         home: page,
@@ -421,6 +431,25 @@ void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   setUpAll(() async {
     if (!_capture) return;
+    await (FontLoader('Arimo')..addFont(
+          File(
+            'assets/fonts/Arimo.ttf',
+          ).readAsBytes().then((b) => ByteData.sublistView(b)),
+        ))
+        .load();
+    for (final family in [
+      'Ahem',
+      '.SF UI Text',
+      '.SF UI Display',
+      'CrewflowArial',
+    ]) {
+      await (FontLoader(family)..addFont(
+            File(
+              'assets/fonts/Arimo.ttf',
+            ).readAsBytes().then((b) => ByteData.sublistView(b)),
+          ))
+          .load();
+    }
     final fonts =
         '${File(Platform.resolvedExecutable).parent.parent.parent.path}/material_fonts';
     for (final entry in {
@@ -437,6 +466,81 @@ void main() {
     }
   });
 
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    for (final dark in [false, true]) {
+      for (final scale in [1.0, 2.0]) {
+        testWidgets(
+          'grouped report layout ${platform.name} dark=$dark scale=$scale',
+          (tester) async {
+            final f = Fake(
+              report(
+                staff: [
+                  row(
+                    name: 'A staff member with a long name',
+                    inAt: clockIn,
+                    outAt: end,
+                    status: 'clocked_out',
+                    reviewed: true,
+                  ),
+                  row(
+                    id: 'staff-2',
+                    name: 'Second staff member',
+                    inAt: clockIn,
+                  ),
+                ],
+              ),
+            );
+            await mount(
+              tester,
+              f,
+              const ShiftReportScreen(shiftId: 'shift-1'),
+              size: Size(
+                scale == 2
+                    ? 320
+                    : platform == TargetPlatform.iOS
+                    ? 393
+                    : 360,
+                852,
+              ),
+              ratio: 1,
+              textScale: scale,
+              brightness: dark ? Brightness.dark : Brightness.light,
+              platform: platform,
+              reducedMotion: true,
+            );
+            expect(tester.takeException(), isNull);
+            expect(enabled(tester, 'finalise-and-send'), isFalse);
+            await shot(
+              tester,
+              'grouped-${platform.name}-$dark-$scale',
+            );
+            await tester.scrollUntilVisible(
+              find.byKey(const Key('review-hours-staff-1')),
+              160,
+              scrollable: find.byType(Scrollable).first,
+            );
+            await tester.pumpAndSettle();
+            await tester.ensureVisible(
+              find.byKey(const Key('review-hours-staff-1')),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.byKey(const Key('review-hours-staff-1')));
+            await tester.pumpAndSettle();
+            expect(find.byType(ReviewStaffReportScreen), findsOneWidget);
+            expect(tester.takeException(), isNull);
+            await shot(
+              tester,
+              'attendance-${platform.name}-$dark-$scale',
+            );
+            await tester.pageBack();
+            await tester.pumpAndSettle();
+            expect(find.byType(ShiftReportScreen), findsOneWidget);
+            expect(f.writes(), isEmpty);
+          },
+        );
+      }
+    }
+  }
   group('Shift report', () {
     testWidgets(
       'missing clock-outs: amber notice, Needs review badges, Missing in amber, Finalise disabled',
@@ -451,8 +555,8 @@ void main() {
         );
         await mount(tester, f, const ShiftReportScreen(shiftId: 'shift-1'));
         expect(find.text('2 clock-out times need checking'), findsOneWidget);
-        expect(find.text('Needs review'), findsNWidgets(2));
-        expect(find.text('Missing'), findsNWidgets(2));
+        expect(find.text('Not Reviewed'), findsNWidgets(2));
+        expect(find.byKey(const Key('review-hours-staff-1')), findsOneWidget);
         expect(find.text('0 of 2 reviewed'), findsOneWidget);
         final finalise = tester.widget<TextButton>(
           find.descendant(
@@ -476,7 +580,7 @@ void main() {
         );
         await mount(tester, f, const ShiftReportScreen(shiftId: 'shift-1'));
         expect(find.text('Waiting staff to Clock-in'), findsOneWidget);
-        expect(find.text('Waiting'), findsOneWidget);
+        expect(find.text('Not Reviewed'), findsOneWidget);
         expect(find.byKey(const Key('finalise-and-send')), findsNothing);
         expect(find.byKey(const Key('open-timesheet')), findsOneWidget);
       },
@@ -508,7 +612,7 @@ void main() {
         );
         await mount(tester, f, const ShiftReportScreen(shiftId: 'shift-1'));
         expect(find.text('Reviewed'), findsOneWidget);
-        expect(find.text('Awaiting review'), findsOneWidget);
+        expect(find.text('Not Reviewed'), findsOneWidget);
         expect(find.text('1 of 2 reviewed'), findsOneWidget);
         expect(enabled(tester, 'finalise-and-send'), isFalse);
         expect(find.text('1 attendance review remaining'), findsOneWidget);
@@ -558,11 +662,11 @@ void main() {
         expect(find.text('5 of 5 reviewed'), findsOneWidget);
         await shot(tester, '07-five-of-five-reviewed');
         await tester.scrollUntilVisible(
-          find.text('No-show · Confirmed'),
+          find.byKey(const Key('review-hours-staff-5')),
           300,
           scrollable: find.byType(Scrollable).first,
         );
-        expect(find.text('No-show · Confirmed'), findsOneWidget);
+        expect(find.text('Reviewed'), findsNWidgets(6));
         expect(enabled(tester, 'finalise-and-send'), isTrue);
         expect(finaliseColor(tester), ReportTokens.navy);
         expect(find.byKey(const Key('finalise-blocked-reason')), findsNothing);
@@ -836,7 +940,7 @@ void main() {
           displayStatus: 'ready_to_finalise',
         );
         await mount(tester, f, const ShiftReportScreen(shiftId: 'shift-1'));
-        expect(find.text('Needs review'), findsOneWidget);
+        expect(find.text('Not Reviewed'), findsOneWidget);
         expect(find.text('1 clock-out time missing'), findsOneWidget);
         expect(enabled(tester, 'finalise-and-send'), isFalse);
         await shot(tester, '01-report-missing-clock-out');
@@ -876,7 +980,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Corrected · Awaiting review'), findsOneWidget);
-        expect(find.text('22:45'), findsOneWidget);
+        expect(find.text('10:45 PM'), findsOneWidget);
         expect(find.text('Reviewed'), findsNothing);
         expect(enabled(tester, 'mark-attendance-reviewed'), isTrue);
         await shot(tester, '03-correction-saved-awaiting-review');
@@ -898,7 +1002,7 @@ void main() {
         // Back on the reloaded report.
         expect(find.byType(ShiftReportScreen), findsOneWidget);
         expect(find.byType(ReviewStaffReportScreen), findsNothing);
-        expect(find.text('Reviewed'), findsOneWidget);
+        expect(find.text('Reviewed'), findsNWidgets(2));
         expect(find.text('1 of 1 reviewed'), findsOneWidget);
         expect(enabled(tester, 'finalise-and-send'), isTrue);
         expect(finaliseColor(tester), ReportTokens.navy);
@@ -1550,8 +1654,7 @@ void main() {
       'Confirm no-show asks first; Cancel sends nothing; Confirm shows the final state from the server, no success toast',
       (tester) async {
         final f = Fake(report(staff: [provisional()], ready: true))
-          ..afterNoShow = () =>
-              report(staff: [confirmedNoShow()], ready: true);
+          ..afterNoShow = () => report(staff: [confirmedNoShow()], ready: true);
         await openReview(tester, f);
         await tester.tap(find.byKey(const Key('confirm-no-show')));
         await tester.pumpAndSettle();
@@ -1648,10 +1751,7 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(
-          find.text('Venue Test 1 · Test Role 1'),
-          findsWidgets,
-        );
+        expect(find.text('Venue Test 1 · Test Role 1'), findsWidgets);
         expect(find.textContaining('Scheduled 15:45–22:45'), findsOneWidget);
         // Never pre-filled with the scheduled times.
         expect(find.text('Select date and time'), findsNWidgets(2));
@@ -1780,11 +1880,11 @@ void main() {
         expect(find.text('Corrected · Awaiting review'), findsOneWidget);
         final card = find.byKey(const Key('recorded-attendance'));
         expect(
-          find.descendant(of: card, matching: find.text('16:05')),
+          find.descendant(of: card, matching: find.text('4:05 PM')),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: card, matching: find.text('22:40')),
+          find.descendant(of: card, matching: find.text('10:40 PM')),
           findsOneWidget,
         );
         expect(find.byKey(const Key('record-attendance')), findsNothing);
@@ -1856,7 +1956,7 @@ void main() {
       (tester) async {
         final f = Fake(report(staff: [row(inAt: clockIn)]));
         await openReview(tester, f);
-        expect(find.text('16:00'), findsOneWidget);
+        expect(find.text('4:00 PM'), findsOneWidget);
         expect(find.text('Clock-out time is missing'), findsOneWidget);
         expect(find.byKey(const Key('confirm-no-show')), findsNothing);
         expect(find.byKey(const Key('record-attendance')), findsNothing);
@@ -1909,7 +2009,10 @@ void main() {
           ),
         );
         expect(find.text('Staff performance'), findsOneWidget);
-        expect(find.byKey(const Key('save-performance-review')), findsOneWidget);
+        expect(
+          find.byKey(const Key('save-performance-review')),
+          findsOneWidget,
+        );
         expect(find.byKey(const Key('record-attendance')), findsNothing);
         expect(find.byKey(const Key('confirm-no-show')), findsNothing);
       },

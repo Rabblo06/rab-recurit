@@ -4,13 +4,14 @@ import 'package:intl/intl.dart';
 import 'sent_shift.dart';
 import 'shift_report.dart';
 
-/// One Reports / History card: lifecycle pill (server `displayLabel`) + open arrow, role, venue, date/time, then the
-/// confirmed/open footer. A secondary marker shows unresolved attendance or an outstanding obligation; the whole card
+/// One Reports / History card: lifecycle pill (server `displayLabel`) + open arrow, event name, venue, date/time, then the
+/// recorded clock-out footer. A secondary marker shows unresolved attendance or an outstanding obligation; the whole card
 /// opens the shift report ([onTap]); the arrow is a visual cue.
 class ReportEventCard extends StatelessWidget {
-  ReportEventCard({required this.report, required this.onTap})
+  ReportEventCard({required this.report, required this.onTap, this.eventName})
     : super(key: ValueKey('report-event-card-${report.shiftId}'));
   final ReportSummary report;
+  final String? eventName;
   final VoidCallback onTap;
 
   static const _ink = Color(0xFF0F172A);
@@ -22,7 +23,7 @@ class ReportEventCard extends StatelessWidget {
         start.year != end.year ||
         start.month != end.month ||
         start.day != end.day;
-    final f = DateFormat('HH:mm');
+    final f = DateFormat('h:mm a');
     return '${f.format(start)}–${f.format(end)}${overnight ? ' (+1)' : ''}';
   }
 
@@ -36,7 +37,7 @@ class ReportEventCard extends StatelessWidget {
         ? 'Needs attention'
         : null;
     final start = report.startsAt.toLocal(), end = report.endsAt.toLocal();
-    final radius = BorderRadius.circular(24);
+    final radius = BorderRadius.circular(27);
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Material(
@@ -53,16 +54,19 @@ class ReportEventCard extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
+                      child: Row(
                         children: [
-                          _pill(look.label, look.pill, look.pillText),
+                          Flexible(
+                            child: _pill(look.label, look.pill, look.pillText),
+                          ),
+                          if (marker != null) const SizedBox(width: 8),
                           if (marker != null)
-                            _pill(
-                              marker,
-                              const Color(0xFFFFE4D6),
-                              const Color(0xFFB45309),
+                            Flexible(
+                              child: _pill(
+                                marker,
+                                const Color(0xFFFFE4D6),
+                                const Color(0xFFB45309),
+                              ),
                             ),
                         ],
                       ),
@@ -94,7 +98,9 @@ class ReportEventCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  report.roleName,
+                  eventName?.trim().isNotEmpty == true
+                      ? eventName!
+                      : report.roleName,
                   style: const TextStyle(
                     fontSize: 22,
                     height: 1.2,
@@ -106,8 +112,8 @@ class ReportEventCard extends StatelessWidget {
                 Text(
                   report.venueName,
                   style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w400,
                     color: _muted,
                   ),
                 ),
@@ -132,7 +138,7 @@ class ReportEventCard extends StatelessWidget {
                     const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        '${report.filledCount} / ${report.requiredCount} confirmed · ${report.open} open',
+                        '${report.clockedOut} / ${report.staffCount} Clocked Out',
                         style: const TextStyle(fontSize: 15, color: _muted),
                       ),
                     ),
@@ -147,14 +153,14 @@ class ReportEventCard extends StatelessWidget {
   }
 
   static Widget _pill(String text, Color bg, Color fg) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
     decoration: BoxDecoration(
       color: bg,
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(6),
     ),
     child: Text(
       text,
-      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: fg),
+      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: fg),
     ),
   );
 
@@ -163,7 +169,9 @@ class ReportEventCard extends StatelessWidget {
     children: [
       Icon(icon, size: 17, color: _muted),
       const SizedBox(width: 8),
-      Text(text, style: const TextStyle(fontSize: 15, color: _muted)),
+      Flexible(
+        child: Text(text, style: const TextStyle(fontSize: 13, color: _muted)),
+      ),
     ],
   );
 }

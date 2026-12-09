@@ -6,7 +6,8 @@ import { provisionWorkspaceSchema, ProvisionOptions, WorkspaceSchemaProvisioning
 // structural verification) inside its own pair of transactions — this is NOT a cheap row scan like the other
 // maintenance jobs in this directory. A handful per tick is plenty for what is, in practice, a low-volume event
 // (one per Manager who creates a Workspace), and keeps one tick from monopolising the owner connection.
-const BATCH_SIZE = 10;
+export const PROVISIONING_BATCH_SIZE = 10;
+const BATCH_SIZE = PROVISIONING_BATCH_SIZE;
 
 export interface WorkspaceProvisioningResult {
   attempted: number;

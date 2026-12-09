@@ -22,6 +22,8 @@ class UpcomingShiftCard extends StatelessWidget {
     this.backgroundOverride,
     this.visualStyle,
     this.homeLayout = false,
+    this.homeTreatment = false,
+    this.homeDetails = false,
   });
   final OfferSummary offer;
   final VoidCallback? onOpen;
@@ -29,9 +31,105 @@ class UpcomingShiftCard extends StatelessWidget {
   final double materialDepth;
   final bool schedule;
   final bool homeLayout;
-  // Sized for the staff type scale (ScheduleType) at 320dp.
-  static double homeHeightFor(BuildContext context) =>
-      184 + (MediaQuery.textScalerOf(context).scale(16) - 16).clamp(0, 32) * 16;
+  final bool homeTreatment;
+  final bool homeDetails;
+  // Measure with the same font, scale and available width as the shared card.
+  // The deck needs a bounded height for its existing gestures and transitions.
+  static double homeHeightFor(
+    BuildContext context, {
+    List<OfferSummary> offers = const [],
+    double? cardWidth,
+  }) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final outerWidth = cardWidth ?? MediaQuery.sizeOf(context).width - 32;
+    final width = outerWidth - 28;
+    final stacked = outerWidth / scaler.scale(1) < 250;
+    double measure(
+      String value,
+      double size,
+      double available, {
+      FontWeight weight = FontWeight.normal,
+      double lineHeight = 1.35,
+    }) {
+      if (value.trim().isEmpty) return 0;
+      final painter = TextPainter(
+        text: TextSpan(
+          text: value,
+          style: TextStyle(
+            fontFamily: 'CrewflowArial',
+            letterSpacing: 0,
+            fontSize: size,
+            height: lineHeight,
+            fontWeight: weight,
+          ),
+        ),
+        textScaler: scaler,
+        textDirection: Directionality.of(context),
+      )..layout(maxWidth: available.clamp(1, double.infinity));
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    var height = 162.0;
+    for (final offer in offers) {
+      final title = measure(
+        offer.roleName,
+        16,
+        width - 83,
+        weight: FontWeight.w700,
+        lineHeight: 1.2,
+      ).clamp(48, double.infinity);
+      final venueWidth = stacked ? width : (width - 10) * .75;
+      final location =
+          measure(offer.venueName, 12, venueWidth, weight: FontWeight.w600) +
+          measure(offer.venueAddress ?? '', 10, venueWidth);
+      final metric =
+          measure('Pay rate', 10, stacked ? width : (width - 10) / 4) +
+          measure(
+            payRateLabel(offer.payRatePence),
+            11,
+            stacked ? width : (width - 10) / 4,
+          );
+      final info = stacked
+          ? location + 6 + metric
+          : (location > metric ? location : metric);
+      final date = DateFormat('EEE d MMM').format(offer.startsAt.toLocal());
+      final time =
+          '${DateFormat('HH:mm').format(offer.startsAt.toLocal())}–${DateFormat('HH:mm').format(offer.endsAt.toLocal())}';
+      double labelWidth(String value) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: value,
+            style: const TextStyle(
+              fontFamily: 'CrewflowArial',
+              fontSize: 11,
+              height: 1.35,
+            ),
+          ),
+          textScaler: scaler,
+          textDirection: Directionality.of(context),
+        )..layout();
+        final result = painter.width;
+        painter.dispose();
+        return result;
+      }
+
+      final dateHeight = measure(date, 11, width - 17);
+      final timeHeight = measure(time, 11, width - 17);
+      final metadata = labelWidth(date) + labelWidth(time) + 44 <= width
+          ? (dateHeight > timeHeight ? dateHeight : timeHeight)
+          : dateHeight + timeHeight + 2;
+      final team = measure(
+        'Team Member',
+        11,
+        width - 40,
+      ).clamp(26, double.infinity);
+      final needed = 20 + title + info + metadata + 2 + team + 8;
+      if (needed > height) height = needed;
+    }
+    return height;
+  }
 
   /// Optional surface override for presentation previews.
   final Color? backgroundOverride;
@@ -142,7 +240,10 @@ class UpcomingShiftCard extends StatelessWidget {
         backgroundOverride ??
         visualStyle?.card ??
         ShiftVisualStyle.forShift(offer.shiftId).card;
-    if (homeLayout) return _homeCard(color);
+    if (homeLayout) {
+      final identity = visualStyle ?? ShiftVisualStyle.forShift(offer.shiftId);
+      return _homeCard(backgroundOverride ?? identity.homeCard);
+    }
     return RepaintBoundary(
       child: Container(
         padding: const EdgeInsets.fromLTRB(16, 8, 10, 18),
@@ -207,6 +308,13 @@ class UpcomingShiftCard extends StatelessWidget {
 
   Widget _homeCard(Color color) => RepaintBoundary(
     child: ScheduleRecordCard(
+      homeTreatment: homeTreatment,
+      homeDetails: homeDetails,
+      venuePhotoFileId: offer.venuePhotoFileId,
+      address: homeDetails ? offer.venueAddress : null,
+      dateLabel: DateFormat('EEE d MMM').format(offer.startsAt.toLocal()),
+      timeLabel:
+          '${DateFormat('HH:mm').format(offer.startsAt.toLocal())}\u2013${DateFormat('HH:mm').format(offer.endsAt.toLocal())}',
       title: offer.roleName,
       openLabel: 'Open shift at ${offer.venueName}',
       venue: offer.venueName,
