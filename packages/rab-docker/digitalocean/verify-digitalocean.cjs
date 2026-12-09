@@ -73,7 +73,7 @@ const DO_PLAN_CONNECTIONS = 47;
 /**
  * The connection budget of connection-budget.ts (planConnectionBudget), per instance, for the owner login in poll mode.
  * Kept in step with packages/rab-server/src/database/runtime/connection-budget.ts (WORKER_DIRECT_POOL_MAX_BUDGET 6, scan +
- * storage locks 2, provisioner 2, API /healthz probe 1, BOOT_PROBE_ALLOWANCE 3, defaults 10 / 12 / 5); the test file reads
+ * storage locks 2, provisioner 2, API /readyz probe 1, BOOT_PROBE_ALLOWANCE 3, defaults 10 / 12 / 5); the test file reads
  * those constants from the TypeScript source and fails if they drift.
  */
 const BUDGET = Object.freeze({ workerDirect: 6, workerLocks: 2, workerProvisioner: 2, apiHealthProbe: 1, bootProbes: 3, apiPoolDefault: 10, workerPoolDefault: 12, migrateDefault: 5 });

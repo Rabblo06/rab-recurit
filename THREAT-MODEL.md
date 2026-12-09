@@ -53,6 +53,11 @@ Heading levels: every feature entry is `##`, and its sub-threats are `###`. The 
 
 ## Health check (`GET /healthz`)
 
+> Since 2026-12-08 (idle-quiet, branch perf/idle-health-readyz; entry at the end of this file): `/healthz` is
+> process-alive plus the in-memory posture-drift flag (no database, no Redis; 503 on drift). The database, fresh-login,
+> Redis and `upgradeFailed` signals are on `GET /readyz` (which repeats the posture flag). Earlier entries that say
+> `/healthz` for those signals now mean `/readyz`.
+
 Who can call this? — Anyone; unauthenticated, unauthenticated by design
 (Railway's healthcheck has no session). Whose data is involved? — None; it
 reports DB connectivity only. What if it's malicious? — Read-only,
@@ -12756,6 +12761,301 @@ SQL review.
 - **Residual (pinned by test, review L3):** the bind commits in its own transaction before afterApply. If afterApply then
   fails (exit 68, a failed post-check or the replay's AFTER proof; or exit 70, a failed instance command), the marker stays
   bound, exactly as on the EMPTY path; the next start sees a bound marker and checks the declaration against it.
+
+## 2026-12-08 — idle-quiet D: the Worker waits for PostgreSQL and Redis in-process and holds on a refusal instead of exiting (branch fix/worker-boot-retry; no SQL)
+
+- **Problem:** every start-up failure of `rab-worker` ended in `process.exit(1)` (main.ts `refuseStartup`, the bootstrap catch,
+  and Nest's own `abortOnError` default). The restart policy (`unless-stopped`) then started it again. Docker's restart backoff
+  (100 ms doubling, capped at 60 s) resets only after 10 s of uptime, so a Worker that fails within seconds settles at one
+  restart a minute, forever, and each restart re-ran the identity probe, schema wait, boot gates (semantic-posture read) and
+  session probe against the database. On the temporary OpenShip + Neon deployment that kept the database awake and spent its
+  free-plan quota.
+- **Control:** `core/runtime/boot-supervisor.ts`.
+  - Every start-up step that needs PostgreSQL or Redis runs through `bootStep`: a TRANSIENT failure (connection refused / reset /
+    timed out, DNS, 57P01/57P02/57P03, 53300, 08xxx, a Neon proxy quota or compute error, a Redis LOADING / closed connection,
+    migrations still pending because the API has not finished migrating) retries THAT step alone, in-process, 1 s doubling to
+    60 s, one log line per attempt, forever. Steps that already passed are not re-run. Redis is probed on a fail-fast client.
+  - Everything else is a REFUSAL (fail closed: an unrecognised error is a refusal). One line is logged; every job processor
+    (consumers, scan Workers, job runtimes) is stopped FIRST, in parallel, then the other resources (pools, Redis) in reverse
+    order; the per-instance heartbeat file is removed after that (no in-flight heartbeat can rewrite it), and the process
+    stays up, idle, without touching the database or Redis, until an operator restarts it. If the resources cannot all be
+    closed within 15 s it exits 1 instead, so a held Worker can never run a job.
+  - No job processor runs before every gate has passed (security review F1 of #383): consumers and scan Workers are created
+    with BullMQ `autorun: false` and started only after the LAST start-up step (identity, schema, boot gates and posture,
+    session probe, Redis, runtime role, HWS, Redis preflight, wake-listener identity, provisioning identity), and never once
+    held. The provisioning loops are registered in that last step, after the Redis preflight and the wake listener. A step that is still waiting stops at once when the Worker is held. Posture drift found while a later step is still
+    waiting holds the Worker (previously the drift handler referred to a shutdown function that did not exist yet).
+  - A retried step cleans up its own partial state (F3): a failed startBullmqScheduler closes its scan Workers, the manager's
+    queues and its scan-lock session; a failed provisioning start closes its connection; the wake listener is rebuilt per
+    attempt and a failed one is stopped. Nest's application context is NOT retried in-process (a failed attempt's providers
+    cannot be closed): a transient failure there holds the Worker and exits 1 after 5 min, so a fresh process starts and
+    waits in-process at the earlier steps; at most one restart per 5 min.
+  - The identity probe's driver code now covers the connect phase only; a failed identity read after connecting is a refusal.
+- **Refusals that stay refusals (unchanged):** deployment-identity mismatch or marker refusal, a forbidden environment variable,
+  any boot-gate decision (role, version, extensions, FORCE RLS, TLS, semantic posture, schema ahead / interleaved / unknown,
+  routine grants), the session-affinity finding, the runtime-role and HWS checks, Redis NOAUTH / WRONGPASS, the Redis
+  preflight, every configuration refusal. A wrapped connect error (RuntimeDbError, PgSessionProbeError,
+  DatabaseUnreachableBootGateError) is transient only when it carries a transient driver code; their decision instances have
+  no code. Posture drift at runtime still shuts the Worker down (exit 1); its restart meets the boot gate, which now holds.
+- **Unhealthy means idle:** in both states no heartbeat file is fresh, so `worker-bundle-health.cjs` reports unhealthy (no
+  compose change: Docker never restarts a container for being unhealthy). SIGTERM still exits at once (the early boot signal
+  guard is never released before the start-up completes).
+
+```
+SECURITY TRADE-OFF (IDLE-D-1): a refused Worker stays up instead of exiting
+Decision:   a boot refusal no longer exits; the process stays up, idle and unhealthy, with every opened resource closed.
+Reason:     owner's idle-quiet goal. Exiting made the restart policy re-run the full start-up and its database checks about
+            once a minute, forever, which is worse for the database and the logs and no safer.
+Risk:       a held Worker is a live process an operator might mistake for a working one; recovery after the cause is fixed
+            needs a restart (a recreate after an env change does that anyway).
+Mitigation: one refusal line naming the cause; the health check reports unhealthy at once; nothing can fetch a job (the
+            consumers and Redis clients are closed, else it exits 1).
+Reversal:   restore process.exit(1) in refuseStartup and in the bootstrap catch.
+```
+
+```
+SECURITY TRADE-OFF (IDLE-D-2): three waits that used to be exits
+Decision:   (a) a crewflow_owner 28P01 that outlasts the owner-password wait's 120 s bound (retried every 5 min, logged as a
+            refused login), (b) migrations still pending when CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS ends (0 in production
+            compose), and (c) a Neon proxy XX000 at connect time are waited for in-process (60 s cap) instead of exiting.
+Reason:     on a platform that ignores depends_on, db-setup or the API's migration may simply not have run yet; the old
+            restart loop retried these forever too, only louder. No work starts while waiting.
+Risk:       a genuinely wrong crewflow_owner password or a release whose API never migrates is retried once a minute instead
+            of being a refusal; the operator reads the per-attempt line instead of one refusal line.
+Mitigation: the owner-password wait still logs its expiry message once; each attempt logs the step and the code; a wrong
+            password grants nothing; every identity, posture, schema-ahead and configuration refusal stays final.
+Reversal:   drop isOwnerPasswordMismatch from the identity bootStep, drop SchemaPendingTimeoutError and the XX000 clause from
+            classifyBootFailure.
+```
+
+- **Residuals:** (1) CORRECTED after the security review of #383 and its re-check: no consumer, scan Worker or provisioning
+  cycle runs during any start-up wait now. The in-process provisioning loops (whose first cycle is tenant DDL) are
+  registered only after the Redis preflight and the wake-listener identity check, in the last gate step (their own session
+  probe and SET ROLE identity check run inside it, before any loop is registered); consumers and scan Workers start after
+  that. Only interval-mode scans (development and test only; refused in production) still start before the wake listener.
+  A resource registered after a refusal hold began is closed at once (exit 1 if it cannot be), never left open. (2) A failed
+  TypeORM DataSource.initialize leaves an empty pg Pool object with no connection. (3) An error shape this classifier does
+  not know is held as a refusal (availability, not security).
+- **Tests:** `boot-supervisor.spec.ts` (transient and refusal classification incl. identity mismatch, posture drift and
+  forbidden variable; DB down then up and Redis down then up with backoff 1→60 s and one line per attempt; 28P01 every 5 min
+  as a refused login; a refusal during a retry stops it; refusal: no retry, no job, one line, no exit, no hot loop; only the
+  failing step re-runs; job processors close first behind a slow closer; BootRestart exits once after its delay; gated start:
+  no run() while the preflight or provisioning step waits, none after a refusal; no provisioning cycle while the preflight
+  or wake listener waits, none after their refusal; a closer registered after the hold began is closed at once (exit 1 if
+  it fails); fail closed when a resource will not close;
+  heartbeat removed), `bullmq-scheduler.boot.spec.ts` (consumers and scan Workers created stopped; after N transient scheduler
+  failures sessions and managers opened = closed; a late failure closes the scan Workers already created),
+  `workspace-provisioning.loops.boot.spec.ts` (N transient failures: every failed client closed, loops registered once),
+  `schema-wait.spec.ts` (named pending timeout), `database-boot-gate-rules.spec.ts` (the unreachable gate refusal carries its
+  driver code; gate decisions carry none).
+
+## 2026-12-08 — idle-quiet G: on-demand workspace provisioning, a cached schema-compatibility check, no idle provisioning session (branch perf/idle-provisioner-loop, stacked on fix/worker-boot-retry #383; NEW SQL: one read-only statement, owner review first)
+
+- **Problem:** the Worker's in-process provisioner polled every 5 s (production pin). Every cycle ran the provisioner-strict
+  schema check: it read every name in `core.migrations` (295 rows) and the whole 164,891-byte body of
+  `core.provision_workspace(uuid)`, about 180 KB a cycle, about 130 MB and 4,300 statements an hour, on a session held open
+  for the life of the process. Neon could never scale to zero.
+- **Control 1, on-demand wake (ids only, a hint):** after the transaction that creates a workspace (`createFor`) or replays a
+  CREATING / FAILED one (`create` idempotent replay) COMMITS, `WorkspaceProvisioningWakeService` (engine/core-modules) enqueues
+  one `workspace-provisioning-wake` job on the new `crewflow-workspace-provisioning` consumer queue through
+  `AfterCommitPublisher` (a rollback publishes nothing; at most one per transaction, 16 in flight, fail-fast producer, a
+  publish failure is logged and never fails the request). The payload is exactly `{organisationId, workspaceId}` (registry:
+  organisation scope, legacy prefix, `attempts: 1`, no backoff, 10 s delay so the API's own server-path build normally wins).
+  The organisationId is the verified context's, never a client value.
+  - The Worker consumer validates the payload (exactly those two keys, both UUIDs; anything else is an UnrecoverableError and
+    wakes nothing) and then only WAKES the provisioning cycle. It passes no id on: the cycle re-reads every pending
+    workspace from the registry under the advisory lock, with the unchanged identity assertion (`current_user = crewflow`)
+    and the unchanged schema check, exactly as a timed cycle did. The ids select nothing and authorise nothing.
+  - **Forged or replayed job:** anyone who can write to the BullMQ Redis can already enqueue any job. A forged wake can only
+    cause an extra provisioning cycle (about 8 statements); cycles never overlap (one cycle, at most one queued follow-up,
+    consumer concurrency 1), so a flood costs database wake time, not integrity. It cannot pick a workspace, a schema name, a
+    status or an organisation.
+- **Wake retry (security review of #388, L1):** a woken cycle that cannot run discovery (lock busy for the whole bounded
+  wait, a failed cycle, a reconnect still in backoff, a compatibility refusal) is followed up after min(30 s, sweep
+  interval), at most 6 times (3 minutes), then the safety sweep owns the request. A wake that arrives during a cycle stays
+  owed after that cycle and gets its own follow-up. **Wake dedup (I3):** the job id is per workspace per 10 s bucket
+  (`workspace-provisioning.<workspace>.<epoch ms / 10 000>`), so repeated requests within a bucket enqueue one wake; the
+  bucket is no wider than the 10 s delay, so the one job runs after every request of its bucket committed.
+- **Control 2, safety sweep:** a lost wake (Redis down at commit, a Worker restart) is picked up by the sweep:
+  `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` now 5..3600, default 300, production and QA 300 (image, production, local-build,
+  QA compose; DigitalOcean inherits image.yml), doubling while sweeps find nothing up to 4x (at most 3600 s); any work, wake,
+  failure or refusal returns to the base interval. A full batch (10 attempted with progress) runs the next cycle at once.
+- **Control 3, cached schema check (same protection, fewer runs):** the FULL `checkSchemaCompatibility` (process
+  'provisioner', unchanged) runs at the first cycle after start and whenever a server-side fingerprint changes:
+  `count(core.migrations)`, SHA-256 of the migration names sorted with COLLATE "C" and joined with a newline (review I2:
+  a ',' could let two different name sets aggregate to the same text; no ledger name contains a newline), SHA-256 of the `provision_workspace`
+  body. Its verdict, pass OR refusal, is cached against that fingerprint and reused only while the fingerprint is unchanged.
+  A verdict is cached only when the fingerprint read before and after the full check agree (a migration landing during the
+  check is re-checked next cycle). An unreadable fingerprint, a failed full check that is not a SchemaCompatibilityError, or
+  a missing function (`'missing'` in the fingerprint) fails the cycle or keeps the refusal: fail closed. The ledger ahead /
+  pending / interleaved and unknown / behind / ahead function refusals are the full check's own and unchanged. SHA-256 (not
+  md5) so a FIPS-mode server cannot disable it. The fingerprint covers exactly the two inputs the per-cycle check read
+  before; nothing that check did not cover is now uncovered.
+- **Control 4, no idle provisioning session:** `ReconnectingPgClient.release()` ends the provisioning connection after every
+  cycle (in `finally`, also after a refusal or failure). The next cycle reconnects and re-applies `SET ROLE crewflow` through
+  the same `onConnect`, then re-asserts identity, so a fresh session can never skip the identity check. Session-level
+  advisory locks die with the session, so a release can never leave the provisioning lock held. Between sweeps the loop
+  runs zero statements and holds zero sessions.
+- **Unchanged:** the provisioner identity check (`assertProvisioningIdentity`, `actAsProvisioningRole`), the start-up session
+  probe, the deployment identity, the advisory lock, the bounded lock wait, the daily drift and orphan loops, the server
+  path (`createFor` still builds the schema inline when it can).
+
+New SQL (read-only, one statement, run by the provisioning session as `crewflow`; replaces the per-cycle ledger and
+function-body reads except at start and on a fingerprint change):
+
+```sql
+SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, E'\n' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"
+```
+
+```
+SECURITY TRADE-OFF (IDLE-G-1): the schema check is reused while a fingerprint is unchanged
+Decision:   the full provisioner-strict check runs at start and on a fingerprint change, not every cycle.
+Reason:     owner's idle-quiet goal: the per-cycle check shipped ~180 KB and kept Neon awake.
+Risk:       a change to core.migrations or the provision function that kept the same count and both SHA-256 values would be
+            missed; this needs a SHA-256 collision.
+Mitigation: both verdicts are cached (a refusal stays a refusal); before/after fingerprints must agree to cache; any read
+            error fails the cycle; a restart always re-runs the full check.
+Reversal:   call checkSchemaCompatibility directly in compatibleForThisCycle (drop ProvisioningCompatibilityCache).
+```
+
+```
+SECURITY TRADE-OFF (IDLE-G-2): a lost wake waits for the safety sweep
+Decision:   a DEFERRED or FAILED-retry workspace is built about 10 s after commit when the wake arrives (was within 5 s), and
+            within the sweep (5 to 20 min in production) when the wake is lost.
+Reason:     a 5 s poll is the idle cost this change removes.
+Risk:       availability only: a manager whose wake was lost waits longer for a non-READY workspace. Nothing is skipped.
+Mitigation: the server path still builds READY inline in the request; a Worker restart runs a cycle at once; the sweep base
+            is configurable down to 5 s.
+Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep then backs off only to 20 s).
+```
+
+- **Operator note (review I1, docs only; gating unchanged):** a migration applied out of band while the Worker runs (the
+  ledger moves ahead of this image) used to be logged as `workspace provisioning: skipped, ...` within 5 s. It is now
+  logged at the next provisioning cycle: the next wake, or the safety sweep, up to 20 minutes when idle. Provisioning was,
+  and is, refused before any lock or discovery on every cycle until the database is compatible again; a restart still runs
+  the full check at once.
+- **Residuals:** (1) the BullMQ scan lock still holds its own session-lock connection and pool between scans (about 3 idle
+  sessions, 2 statements per scan); not changed here, noted as the next idle-quiet opportunity. (2) A wake enqueued while the
+  Worker is down is consumed when it starts; that cycle and the start-up cycle may run back to back (harmless).
+- **Tests:** `manager-workspace.provisioning-wake.spec.ts` (one wake after commit with ids only and the exact job id and
+  delay; nothing before commit; a rollback publishes nothing; replay of CREATING / FAILED wakes, READY does not; refused
+  scope / no transaction publishes nothing), `queue-registry.spec.ts` (new queue: organisation scope, payload keys,
+  attempts 1, abuse cases), `workspace-provisioning.loops.idle.spec.ts` (fake timers plus a statement spy: boot runs the full
+  check once and closes the session; zero statements and no session between sweeps; backoff 300→600→1200 s; an idle sweep
+  reads only the fingerprint; a wake builds a pending workspace; coalesced wakes run one follow-up; the sweep picks up a
+  missed request; a ledger-ahead database is refused before any lock or discovery and stays refused on the fingerprint
+  alone; a changed provision_workspace body re-runs the full check and an unknown literal is refused; a missing migration is
+  refused and provisioning resumes when it is restored; shutdown leaves no timer or session),
+  `provisioning-compatibility-cache.spec.ts` (fingerprint moved during the full check: nothing cached; read errors throw),
+  `workspace-provisioning-wake.processors.spec.ts` (malformed payloads fail closed and wake nothing), idle spec additions
+  for the review (a wake while the lock is busy is followed up after 30 s, well before the sweep; the follow-ups are
+  bounded; a well-formed wake naming a READY workspace of another organisation builds only what discovery returns),
+  `schema-compatibility.spec.ts` (newline separator, row formatting, read failures throw), `queue-registry.spec.ts`
+  (10 s jobId bucket),
+  `reconnecting-pg-client.spec.ts` (release: fresh session, no backoff, no reconnect line, no-op after close).
+
+## 2026-12-08 — idle-quiet A: `/healthz` process-alive + posture flag, `/readyz` cached, posture and upgrade state in memory (branch perf/idle-health-readyz; no new SQL)
+
+- **Why:** a managed Postgres that scales to zero (Neon) never slept: the container health check hit `/healthz` every
+  10 s and each call ran a pooled `SELECT 1`, a fresh-login `SELECT 1` (5 s cache) and the upgrade-status read (30 s
+  cache); the posture monitor re-read the full semantic posture every 5 min; the optional replica probe queried both
+  databases every 250 ms-5 s. Each kept the database awake with no user traffic.
+- **What changed (WHEN and HOW OFTEN only; WHAT each check protects is unchanged):**
+  - `GET /healthz`: process-alive plus the posture monitor's in-memory flag: 200 `{"status":"ok","info":{"security":
+    {"status":"up"}},...}` whenever the HTTP server answers and no drift was seen; 503 `security: {status:'down', reason:
+    'security-posture-drift'}` after drift (security review F1 on #384: the container must still turn unhealthy on
+    drift); 503 `shutting_down` while stopping. No database, no Redis, no version. `@SkipThrottle()` (see trade-off T1). The container health check uses it, every 30 s (was 10 s) in docker-compose.production.yml and
+    docker-compose.image.yml (the DigitalOcean overlay inherits it). The HTTP server still listens only after main.ts's
+    boot gates (runtime identity, FORCE RLS, semantic posture golden, pending migrations), so a healthy container still
+    means "booted past the gates", and the Worker's `depends_on: rab-api: service_healthy` keeps its meaning.
+  - `GET /readyz` (new, public, throttled like any route): the pooled ping, the fresh-login probe (owner decision
+    2026-11-13, unchanged code) and a Redis PING, probed together, single flight, the result reused for
+    `HEALTH_READYZ_CACHE_SECONDS` (15-30 s, default 20; out of range refuses to start); plus `security` (the posture
+    monitor's in-memory flag) and `upgrade` (`upgradeFailed`, from the held upgrade status). 503 when any is down. Fixed
+    texts only (`redis unavailable`, the existing `database login failed`), never a driver message, address, login,
+    SQLSTATE, version or step.
+  - Upgrade status: read once at boot (ReadinessService.onApplicationBootstrap, bounded 10 s wait), then held; re-read at
+    most once every 5 min and only when something asks (in the background for `/readyz`; awaited by the admin Health
+    card). Never on a timer, never per request. Upgrades only run in another process before this one starts
+    (api-prestart.sh / the `upgrade` command), so the boot read is the "after an upgrade" read for every deploy.
+  - Posture monitor (API and Worker; both start it through startSecurityPostureMonitoring and pass no interval): the boot
+    check is unchanged (refuses to start on any difference from the golden). The running check is the same full comparison
+    (objects, workspaces, roles, owner-login role rules), now every 30 min by default (was a hard-coded 5 min, floor 30 s),
+    `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` read inside semantic-posture-monitor.ts (whole minutes 1-60 honoured as
+    given, so an always-on deployment may choose 1-15; 31-60 log a WARNING at start; 61+, 0 and junk refuse to start;
+    unset or blank = 30, never raised). On drift: API `/healthz` and `/readyz` 503 / the Worker exits (unchanged), one
+    SECURITY ALERT line, one `security.posture.drift` audit-sink event, unready until restart (unchanged). Never per
+    request or per health check.
+  - Idle measurement (agent M) confirmed the old cost: every 10 s container probe opened a NEW database connection (the
+    login probe's 5 s cache never covered a 10 s interval: ~360 logins/hour, each a TLS handshake on Neon; a 2.2 s local
+    stall once turned /healthz 503), and each upgrade-status read ran ~19 statements (~2,200/hour behind the 30 s cache).
+    Both are gone at idle. The pool checkout's `RESET ROLE` only runs when a query runs, so removing the idle queries
+    removes it too; unchanged.
+  - Read replica (opt-in; refused under the owner-login architecture today): the probe timer only probes while reads are
+    asking for the replica (a routeRead() in the last 60 s). Freshness only comes from a probe sample and expires after
+    maxLag, so the first replica-eligible read after a pause runs on the primary (`stale`) and wakes the probe; a
+    validation older than 60 s is redone before the replica is used again. No read can reach an unvalidated or stale
+    replica because of the pause.
+- **Fail closed:** `/readyz` is 503 (`ready: starting`) until the boot upgrade-status read has finished, whatever its
+  result; a probe that throws is a fixed-text `down`; a throwing security provider is not ready (unchanged); invalid
+  `HEALTH_READYZ_CACHE_SECONDS` / `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` refuse to start (env validation and the
+  parsers). The `upgradeFailed` boolean keeps the owner's 2026-11-14 semantics exactly: informational, always `up`, so a
+  start that served after a failed upgrade COMMAND (exit 70) stays 200 on `/readyz` (a failed MIGRATION still never
+  serves at all). FLAG for the owner: the idle-quiet brief asked for "503 when the upgrade is blocked"; no existing
+  health signal returned 503 for an upgrade state, so none was invented. Making `upgradeFailed: true` a 503 would stop a
+  traffic gate routing to the degraded-but-serving API, which contradicts decision C3; it needs an owner decision.
+- **What used to depend on `/healthz` and where it points now:** the compose `rab-api` health checks (stay on
+  `/healthz`, now liveness plus the posture flag, so drift still marks the container unhealthy; nothing in compose gates traffic on API health: Caddy / the OpenShip proxy route to the
+  container, and Compose never restarts an unhealthy container); the Worker's `depends_on: service_healthy` (unchanged
+  meaning, see above); the external uptime monitor (runbook 3.5a, DIGITALOCEAN.md §4.10b) → `/readyz`, including its
+  `"upgradeFailed":true` rule; the deploy-order / upgrade-with-data / upgrade-ledger harnesses that read `upgradeFailed`
+  → `/readyz`; the integration specs that asserted the database / login / upgrade entries (healthz-database-login,
+  ledger-http LH-1/LH-2, rate-limiting, client-ip-trust, attendance-storage-outage) → `/readyz`. No OpenShip routing
+  health path exists in the repo (OPENSHIP-COMPATIBILITY.md: only the compose `healthcheck` is honoured).
+- **Security trade-off T1 (veto point):** `/healthz` skips the global throttler. Chosen: the throttler's counter lives in
+  Redis, so a throttled `/healthz` is one Redis round-trip per probe (the brief: zero Redis calls). Stricter alternative:
+  keep it throttled. Risk accepted: an unthrottled endpoint that does no I/O (one in-memory flag read); a flood costs
+  only CPU, which the throttler (it still answers 429 after its own Redis call) did not prevent either. `/readyz` stays
+  throttled.
+- **Security trade-off T2 (veto point):** posture drift is detected up to 30 min after the change by default (was
+  5 min), in the API and the Worker. Once detected it reaches the container health check exactly as before (`/healthz`
+  503, read from memory; compose marks rab-api unhealthy after 15 x 30 s). Chosen: idle-quiet; the boot check, RLS,
+  FORCE RLS, the payroll lock and every per-request control are untouched (the monitor detects, it never enforces).
+  Stricter alternative: keep 5 min (the database never sleeps). Mitigation: `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`
+  down to 1 on an always-on database; the maximum is 60, and above 30 warns.
+- **Security trade-off T3 (veto point; owner decision, security review F2 on #384):** the fresh-login probe (owner
+  decision 2026-11-13: a revoked or changed runtime login while pooled connections still work) now runs only when
+  something polls `/readyz`, not on the container health check. Before: the compose probe hit `/healthz` every 10 s and
+  the probe's 5 s cache never covered that, so a broken login was reported within about 10 s and the container turned
+  unhealthy after 15 failed probes (about 2.5 min). Now: nothing polls it at idle; with an uptime monitor on `/readyz`
+  it is reported within the monitor interval plus at most 15-30 s (`HEALTH_READYZ_CACHE_SECONDS`), and with no monitor it
+  is not reported until a new pooled connection fails on a real request (requests themselves fail at once). The same
+  applies to a database or Redis outage. The upgrade status can be up to 5 min old after an out-of-process `upgrade`
+  command while the API keeps running (every deploy restarts the API and reads it at boot). Stricter alternative: keep
+  the login probe on `/healthz` (a new database login every 10 s, about 360 an hour; the database never sleeps).
+  Mitigation: the runbooks require an external `/readyz` monitor (3.5a, §4.10b).
+- **Residual:** an uptime monitor polling `/readyz` wakes the database at its own interval (at most once per 15-30 s per
+  API process); the runbooks say so. Idle pool connections are still held for `PG_POOL_IDLE_TIMEOUT_MS` (default
+  10 min) after the last request (TCP keepalive sends no SQL); that is pool configuration, not a timer query, and is left
+  to the measurement work. An open realtime SSE connection re-checks its session every `REALTIME_HEARTBEAT_INTERVAL_MS`
+  and an AI turn ticks every 2 s: both run only while a client holds a request open.
+- **SQL:** no new or changed SQL statement. `/readyz` runs the same statements `/healthz` ran (TypeORM's `SELECT 1` and the
+  fresh-login probe's `SELECT 1`), the same upgrade-status reads, the same posture reads, the same replica probe reads;
+  only their timing changed. No migration, no RLS change.
+- **Tests:** `health/readiness.spec.ts` (`/healthz`: zero database, login and Redis calls across 25 requests and every
+  cache window, 200 with Redis down; drift = 503 `security-posture-drift`, still zero database, login and Redis calls;
+  `/readyz`: a database down result = 503; `@SkipThrottle` only on `/healthz`; `/readyz`: two calls
+  inside the window = one `SELECT 1` / one login / one PING, a fresh set after it, 20 concurrent = one set; Redis down =
+  503 with fixed text; drift = 503 and stays 503 from memory; `upgradeFailed:true` reported, still 200, no detail, never
+  the awaiting read; 503 `starting` until the boot read finished, past the 10 s bounded wait too; upgrade status: one boot
+  read, none for 30 requests over 150 s, one background re-read after 5 min; the cache setting's range),
+  `security-readiness.spec.ts` (drift → `/readyz` 503 through the real controller; a bad interval setting refuses to
+  start even with no baseline),
+  `semantic-posture-monitor.spec.ts` (default 30 min for unset or blank, an explicit 1 honoured, a passed value kept within
+  1-60 min, one unref-ed timer, start() with no interval reads the env setting in the monitor module, 31 warns, 61 and
+  junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
+  recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
+  unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
 
 ## 2026-12-08 — One daily retention job with per-type windows; read-only size report (branch feat/daily-retention, idle-quiet E; no new SQL function, no grant change)
 

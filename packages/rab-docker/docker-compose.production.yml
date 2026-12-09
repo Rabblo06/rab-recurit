@@ -917,7 +917,7 @@ services:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 15
       start_period: 900s
@@ -984,8 +984,8 @@ services:
       # also bumps the production digest to the published 0.7.0 image (the release that runs the HWS cutover), and
       # staging/verify-image-compose.cjs refuses "true" on an image older than 0.7.0. Runbook: MIGRATION-AND-ROLLBACK-PLAN.md §4.7.
       HWS_RUNTIME_ENABLED: "false"
-      # The owner's "feel instant" onboarding pin, read by the in-process provisioner (Agent 2 interface).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "5"
+      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the API wakes it on demand after each workspace commit).
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

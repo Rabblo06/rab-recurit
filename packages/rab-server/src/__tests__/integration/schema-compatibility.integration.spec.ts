@@ -3,7 +3,9 @@ import { ArgumentsHost, HttpStatus } from '@nestjs/common';
 import { Client } from 'pg';
 import { DataSource, EntityManager } from 'typeorm';
 
-import { checkSchemaCompatibility, DatabaseBootGateError, runDatabaseBootGates, RunBootGatesOptions } from '../../database/boot-checks/database-boot-gates';
+import { createHash } from 'node:crypto';
+
+import { checkSchemaCompatibility, DatabaseBootGateError, runDatabaseBootGates, RunBootGatesOptions, readSchemaCompatibilityFingerprint } from '../../database/boot-checks/database-boot-gates';
 import { coreDataSourceOptions } from '../../database/typeorm/core/core.datasource';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { schemaCompatibilityPostCheckProblems } from '../../database/typeorm/scripts/migrate/deploy-post-checks';
@@ -235,6 +237,36 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
     await withLedgerRow(INTERLEAVED, 1786000000001, async () => {
       expect((await refusal(runDatabaseBootGates('provisioner', gateOptions(CREWFLOW_URL!)))).gate).toBe('schema-compatibility');
     });
+  });
+
+  // Idle-quiet G: the provisioner reuses its full check's verdict while this server-side fingerprint is unchanged.
+  it('idle-quiet G: the schema fingerprint is the ledger count + SHA-256 of the sorted names (newline-joined) + SHA-256 of the provision_workspace body, and a new ledger row changes it', async () => {
+    const urls = [appUrl, ...(CREWFLOW_URL ? [CREWFLOW_URL] : [])];
+    const sha = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+    const expected = async () => {
+      const names = (await admin.query('SELECT name FROM core.migrations')).rows.map((r) => r.name as string).sort((a, b) => (Buffer.from(a) < Buffer.from(b) ? -1 : Buffer.from(a) > Buffer.from(b) ? 1 : 0));
+      const [{ prosrc }] = (await admin.query("SELECT prosrc FROM pg_catalog.pg_proc WHERE oid = to_regprocedure('core.provision_workspace(uuid)')")).rows;
+      return `${names.length}:${sha(names.join('\n'))}:${sha(prosrc as string)}`;
+    };
+    const read = async (url: string) => {
+      const c = new Client({ connectionString: url });
+      await c.connect();
+      try {
+        return await readSchemaCompatibilityFingerprint(async (sql, params) => (await c.query(sql, params as unknown[])).rows);
+      } finally {
+        await c.end();
+      }
+    };
+    const before = await expected();
+    expect(before).toMatch(/^\d+:[0-9a-f]{64}:[0-9a-f]{64}$/);
+    for (const url of urls) expect(await read(url)).toBe(before);
+    await withLedgerRow(FUTURE, 9999999999999, async () => {
+      const during = await read(appUrl);
+      expect(during).not.toBe(before);
+      expect(during).toBe(await expected());
+      expect(during.split(':')[2]).toBe(before.split(':')[2]); // the function body did not change
+    });
+    expect(await read(appUrl)).toBe(before);
   });
 
   describe('workspace module version (c1 / c2)', () => {

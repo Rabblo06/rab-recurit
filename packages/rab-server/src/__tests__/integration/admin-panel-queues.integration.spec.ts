@@ -225,7 +225,7 @@ describeIfDb('admin panel queues (integration, real BullMQ)', () => {
     service.schedulerStatus.mockResolvedValueOnce(null);
     const overview = await http().get('/rest/v1/admin/queues').set(bearer(adminToken));
     expect(overview.body.mode).toBe('interval');
-    expect(overview.body.queues.map((q: { name: string }) => q.name)).toEqual(['rab-email', 'rab-push', 'rab-shift-statements', 'rab-ai', 'crewflow-timer-triggers', 'crewflow-audit-events']);
+    expect(overview.body.queues.map((q: { name: string }) => q.name)).toEqual(['rab-email', 'rab-push', 'rab-shift-statements', 'rab-ai', 'crewflow-timer-triggers', 'crewflow-audit-events', 'crewflow-workspace-provisioning']);
     service.schedulerStatus.mockResolvedValueOnce(null);
     expect((await http().get('/rest/v1/admin/queues/crewflow-scan-offers/jobs?state=failed').set(bearer(adminToken))).status).toBe(404);
   });

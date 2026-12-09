@@ -29,10 +29,10 @@ import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hid
  * cases share the workspaces and the instance logbook):
  *   1. 0.6.0 → 0.6.1 with 0 workspaces: continue from 0.6.0, one instance row (0.6.1_TypeOrmMigrations), a repeat records nothing;
  *   2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: no workspace step, no workspace row, level and block unchanged;
- *      /healthz behind before, ok after;
+ *      /readyz behind before, ok after;
  *   3. a workspace created on 0.6.1 (fresh-install cursor 0.6.1_TypeOrmMigrations, current template) has nothing pending;
  *   4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule (decision rollback, nothing recorded, no workspace pass), also
- *      under --force; /healthz "ahead";
+ *      under --force; /readyz "ahead";
  *   5. 0.6.1 → 0.7.0 still runs the 0.7 instance command and, per workspace, the 0.7 workspace command;
  *   6. a registry with a patch key refuses before anything is written (PatchReleaseCommandsError);
  *   7. abuse: a patch cannot skip an incomplete 0.6.0 (a READY workspace that never finished it): 65, nothing written.
@@ -40,7 +40,7 @@ import { captureInstanceRows, dropWorkspaceSchema, FROZEN_TEMPLATE_REGISTRY, hid
  * the state the cases need (a completed `0.6.0_TypeOrmMigrations` instance row, added only when its latest attempt is not
  * completed) and verifies that no instance row is newer than 0.6.0 (its own 0.6.1 / 0.7.0 rows are removed first). afterAll
  * removes exactly the rows it seeded, every row and workspace written here, and the 0.6.1 / 0.7.0 instance rows (also when a
- * case fails), so later spec files see the logbook as it was. /healthz-state assertions allow for workspace issues another
+ * case fails), so later spec files see the logbook as it was. /readyz-state assertions allow for workspace issues another
  * spec file left behind (they turn behind / ok into failed, as the real status would); none may be one of this file's.
  */
 jest.setTimeout(300_000);
@@ -116,7 +116,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
   };
   /**
    * The status of `version`, asserting `want` for this file's state. A workspace issue another spec file left on the shared
-   * database (a failed cursor, a READY workspace without a row) turns behind / ok into failed, exactly as /healthz would;
+   * database (a failed cursor, a READY workspace without a row) turns behind / ok into failed, exactly as /readyz would;
    * none of the issues may be one of this file's workspaces.
    */
   const expectStatus = async (version: string, want: 'behind' | 'ok' | 'ahead') => {
@@ -213,7 +213,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     }
   });
 
-  it('2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: nothing pending, no workspace row, level and block unchanged; /healthz behind → ok', async () => {
+  it('2. 0.6.0 → 0.6.1 with N workspaces that finished 0.6.0: nothing pending, no workspace row, level and block unchanged; /readyz behind → ok', async () => {
     done.push(await make('w1'), await make('w2'), await make('w3'));
     const ids = done.map((w) => w.id);
     const at060 = await finish060(ids);
@@ -263,7 +263,7 @@ describeIfDb('patch releases through the upgrade runner (integration)', () => {
     expect((await registryOf(admin, fresh.id)).migration_error).toBeNull();
   });
 
-  it("4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule — nothing recorded, no workspace pass, also under --force; /healthz ahead", async () => {
+  it("4. downgrade 0.6.1 → 0.6.0: today's image-rollback rule — nothing recorded, no workspace pass, also under --force; /readyz ahead", async () => {
     const ids = [fresh.id, ...done.map((w) => w.id)];
     const count = await allRowCount();
     for (const force of [false, true]) {

@@ -162,7 +162,7 @@ describe('in-process provisioning configuration (opt-in 3a / 3b / 4 equivalents)
   });
 
   it('4: an invalid WORKSPACE_PROVISIONER_INTERVAL_SECONDS refuses (ProvisionerConfigError), names the variable only', () => {
-    for (const value of ['4', '121', '5s', '1e1', 'S3cret']) {
+    for (const value of ['4', '3601', '5s', '1e1', 'S3cret']) {
       let message = '';
       try {
         resolveInProcessProvisioningInterval({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value });
@@ -170,11 +170,11 @@ describe('in-process provisioning configuration (opt-in 3a / 3b / 4 equivalents)
         expect(error).toBeInstanceOf(ProvisionerConfigError);
         message = (error as Error).message;
       }
-      expect(message).toMatch(/^WORKSPACE_PROVISIONER_INTERVAL_SECONDS must be a whole number of seconds from 5 to 120/);
+      expect(message).toMatch(/^WORKSPACE_PROVISIONER_INTERVAL_SECONDS must be a whole number of seconds from 5 to 3600/);
       expect(message).not.toContain('S3cret');
     }
-    expect(resolveInProcessProvisioningInterval({})).toEqual({ intervalSeconds: 60, intervalMs: 60_000 });
-    expect(resolveInProcessProvisioningInterval({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5' })).toEqual({ intervalSeconds: 5, intervalMs: 5_000 });
+    expect(resolveInProcessProvisioningInterval({})).toEqual({ intervalSeconds: 300, intervalMs: 300_000, maxIntervalMs: 1_200_000 });
+    expect(resolveInProcessProvisioningInterval({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5' })).toEqual({ intervalSeconds: 5, intervalMs: 5_000, maxIntervalMs: 20_000 });
   });
 });
 

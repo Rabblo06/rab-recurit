@@ -26,6 +26,7 @@ import {
 import { registeredJob, registeredSystemScopedJob, QueueEnqueueRefusedError, scanJobTemplate } from './queue-enqueue';
 import { TIMER_TRIGGER_QUEUE_NAME } from './timer-trigger.contract';
 import { AUDIT_EVENT_QUEUE_NAME } from './audit-event.contract';
+import { WORKSPACE_PROVISIONING_QUEUE_NAME, WORKSPACE_PROVISIONING_WAKE_BUCKET_MS, WORKSPACE_PROVISIONING_WAKE_DELAY_MS, workspaceProvisioningWakeJobId } from './workspace-provisioning-wake.contract';
 
 /**
  * Phase D-Q1 "queue registry": every queue's options are explicit, complete at compile time, and EXACTLY the values in
@@ -41,7 +42,7 @@ import { AUDIT_EVENT_QUEUE_NAME } from './audit-event.contract';
  */
 const DAY = 86_400;
 /** The queues that existed before D-Q4b (the pre-D-Q1 tables below cover exactly these; D-Q4b's queue is pinned on its own). */
-type PreDq4bQueueName = Exclude<QueueName, typeof TIMER_TRIGGER_QUEUE_NAME | typeof AUDIT_EVENT_QUEUE_NAME>;
+type PreDq4bQueueName = Exclude<QueueName, typeof TIMER_TRIGGER_QUEUE_NAME | typeof AUDIT_EVENT_QUEUE_NAME | typeof WORKSPACE_PROVISIONING_QUEUE_NAME>;
 const PRE_DQ1_WORKER_OPTIONS: Record<PreDq4bQueueName, { concurrency: number; lockDuration: number; maxStalledCount: number; stalledInterval: number }> = {
   'rab-email': { concurrency: 5, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
   'rab-push': { concurrency: 10, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
@@ -72,6 +73,8 @@ const EXPECTED_WORKER_OPTIONS: Record<QueueName, { concurrency: number; lockDura
   'crewflow-timer-triggers': { concurrency: 2, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
   // Phase X Part 2, X1.1: a NEW consumer, concurrency 2 like D-Q4b's; stall settings are BullMQ's defaults, written out.
   'crewflow-audit-events': { concurrency: 2, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
+  // Idle-quiet G: a NEW consumer, concurrency 1 (its handler only wakes the provisioning cycle); BullMQ's stall defaults.
+  'crewflow-workspace-provisioning': { concurrency: 1, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
 };
 const OUTBOX = {
   attempts: 5,
@@ -100,7 +103,7 @@ const PRE_DQ1_JOB_OPTIONS: Record<PreDq4bQueueName, object> = {
 };
 
 describe('queue registry (Phase D-Q1)', () => {
-  it('lists exactly the thirteen BullMQ queues Crewflow uses (the eleven pre-D-Q4b names unchanged + crewflow-timer-triggers + X1.1 crewflow-audit-events)', () => {
+  it('lists exactly the fourteen BullMQ queues Crewflow uses (the eleven pre-D-Q4b names unchanged + crewflow-timer-triggers + X1.1 crewflow-audit-events + idle-quiet G crewflow-workspace-provisioning)', () => {
     expect([...QUEUE_NAMES].sort()).toEqual(
       [
         'rab-email',
@@ -116,6 +119,7 @@ describe('queue registry (Phase D-Q1)', () => {
         'crewflow-scan-realtime',
         'crewflow-timer-triggers',
         'crewflow-audit-events',
+        'crewflow-workspace-provisioning',
       ].sort(),
     );
     expect(Object.values(CONSUMER_QUEUES).map((q) => [q.name, q.jobName, q.prefix])).toEqual([
@@ -125,6 +129,7 @@ describe('queue registry (Phase D-Q1)', () => {
       ['rab-ai', 'ai-turn', 'bull'],
       ['crewflow-timer-triggers', 'offer-expiry-trigger', 'bull'],
       ['crewflow-audit-events', 'audit-event-ship', 'bull'],
+      ['crewflow-workspace-provisioning', 'workspace-provisioning-wake', 'bull'],
     ]);
   });
 
@@ -134,7 +139,7 @@ describe('queue registry (Phase D-Q1)', () => {
 
   it('Phase D-Q2 + Lane D + decision 29 + idle-quiet E: the only Worker-option changes are on crewflow-scan-maintenance (+ai-stale-turn-sweep, then three retention scans folded into daily-retention) and two on crewflow-scan-reports (staff-document-expiry, report-export)', () => {
     const changed = (Object.keys(PRE_DQ1_WORKER_OPTIONS) as PreDq4bQueueName[]).filter((n) => JSON.stringify(bullmqWorkerOptionsOf(n)) !== JSON.stringify(PRE_DQ1_WORKER_OPTIONS[n]));
-    expect(QUEUE_NAMES.filter((n) => !(n in PRE_DQ1_WORKER_OPTIONS))).toEqual(['crewflow-timer-triggers', 'crewflow-audit-events']);
+    expect(QUEUE_NAMES.filter((n) => !(n in PRE_DQ1_WORKER_OPTIONS))).toEqual(['crewflow-timer-triggers', 'crewflow-audit-events', 'crewflow-workspace-provisioning']);
     // Lane D's staff-document-expiry and decision 29's report-export slots on crewflow-scan-reports are the one other change (4 -> 6).
     expect(changed).toEqual(['crewflow-scan-reports', 'crewflow-scan-maintenance']);
     expect(acceptsJobName('crewflow-scan-reports', 'report-export')).toBe(true);
@@ -167,6 +172,7 @@ describe('queue registry (Phase D-Q1)', () => {
       ['ai', 4, 60_000, 'ai turn'],
       ['timerTriggers', 2, 30_000, 'timer trigger'],
       ['auditEvents', 2, 30_000, 'audit event'],
+      ['workspaceProvisioning', 1, 30_000, 'workspace provisioning wake'],
     ]);
   });
 
@@ -196,6 +202,7 @@ describe('queue registry (Phase D-Q1)', () => {
       'rab-ai': ['organisation', ['v', 'kind', 'turnId', 'conversationId', 'organisationId', 'workspaceId', 'userId', 'pausedTurnId', 'cause', 'refId']],
       'crewflow-timer-triggers': ['organisation', ['organisationId', 'workspaceId', 'subjectId', 'dueAtEpochMs']],
       'crewflow-audit-events': ['organisation', ['organisationId', 'auditLogId']],
+      'crewflow-workspace-provisioning': ['organisation', ['organisationId', 'workspaceId']],
       ...Object.fromEntries(SCAN_QUEUE_NAMES.map((n) => [n, ['system', ['v']]])),
     });
   });
@@ -208,6 +215,7 @@ describe('queue registry (Phase D-Q1)', () => {
       ['rab-ai', ['ai-turn', 'ai-title']],
       ['crewflow-timer-triggers', ['offer-expiry-trigger', 'manager-confirmation-trigger', 'no-show-trigger', 'late-clock-in-trigger']],
       ['crewflow-audit-events', ['audit-event-ship', 'audit-preauth-login-failed']],
+      ['crewflow-workspace-provisioning', ['workspace-provisioning-wake']],
     ]);
     expect(acceptsJobName('rab-email', 'send-push')).toBe(false);
     expect(acceptsJobName('rab-ai', 'ai-agent' + '-run')).toBe(false); // EX-3 not approved: never accepted
@@ -275,6 +283,53 @@ describe('queue registry (Phase D-Q1)', () => {
     it('an unknown job name is not accepted by the consumer (fail closed)', () => {
       expect(acceptsJobName(TIMER_TRIGGER_QUEUE_NAME, 'shift-monitor')).toBe(false);
       expect(acceptsJobName(TIMER_TRIGGER_QUEUE_NAME, 'offer-expiry-trigger')).toBe(true);
+    });
+  });
+
+  describe('Idle-quiet G: crewflow-workspace-provisioning (the provisioning wake)', () => {
+    it('the wake jobId dedups one workspace per 10 s bucket (review I3), never wider than the delay, so no request is swallowed', () => {
+      const A = '33333333-3333-4333-8333-333333333333';
+      const B = '44444444-4444-4444-8444-444444444444';
+      const t = 1_800_000_000_000; // a bucket boundary
+      expect(WORKSPACE_PROVISIONING_WAKE_BUCKET_MS).toBeLessThanOrEqual(WORKSPACE_PROVISIONING_WAKE_DELAY_MS);
+      expect(workspaceProvisioningWakeJobId(A, t)).toBe(`workspace-provisioning.${A}.180000000`);
+      expect(workspaceProvisioningWakeJobId(A, t + 9_999)).toBe(workspaceProvisioningWakeJobId(A, t)); // same bucket: one job
+      expect(workspaceProvisioningWakeJobId(A, t + 10_000)).not.toBe(workspaceProvisioningWakeJobId(A, t)); // next bucket: a new job
+      expect(workspaceProvisioningWakeJobId(B, t)).not.toBe(workspaceProvisioningWakeJobId(A, t)); // per workspace
+      expect(workspaceProvisioningWakeJobId(A, t)).not.toContain(':'); // BullMQ refuses ':' in a custom id
+    });
+
+    const ORG = '11111111-1111-4111-8111-111111111111';
+    const OTHER = '22222222-2222-4222-8222-222222222222';
+    const WS = '33333333-3333-4333-8333-333333333333';
+    const data = { organisationId: ORG, workspaceId: WS };
+    const job = (d: object, scope: object | undefined = { kind: 'organisation', organisationId: ORG }, name = 'workspace-provisioning-wake') =>
+      registeredJob(WORKSPACE_PROVISIONING_QUEUE_NAME, name as 'workspace-provisioning-wake', scope as never, d, { jobId: `workspace-provisioning.${WS}.1800000000000`, delayMs: 10_000 });
+
+    it('legacy `bull` prefix, a consumer queue, organisation-scoped, ids-only {organisationId, workspaceId}; one attempt (the sweep retries)', () => {
+      expect(prefixOf(WORKSPACE_PROVISIONING_QUEUE_NAME, resolveScanPrefix('production', undefined))).toBe(LEGACY_BULL_PREFIX);
+      expect(QUEUE_SETTINGS[WORKSPACE_PROVISIONING_QUEUE_NAME]).toMatchObject({ kind: 'consumer', prefix: 'legacy-bull', tenantScope: 'organisation', payloadKeys: ['organisationId', 'workspaceId'] });
+      expect(bullmqJobOptionsOf(WORKSPACE_PROVISIONING_QUEUE_NAME)).toEqual({ attempts: 1, ...X34_RETENTION });
+    });
+
+    it('a valid wake: ids-only payload, the caller jobId, the delay and the registry options', () => {
+      expect(job(data)).toEqual({
+        queue: WORKSPACE_PROVISIONING_QUEUE_NAME,
+        name: 'workspace-provisioning-wake',
+        data,
+        opts: { jobId: `workspace-provisioning.${WS}.1800000000000`, delay: 10_000, ...bullmqJobOptionsOf(WORKSPACE_PROVISIONING_QUEUE_NAME) },
+      });
+    });
+
+    it.each<[string, () => unknown]>([
+      ['no scope', () => job(data, null as never)],
+      ['a system scope', () => job(data, { kind: 'system' })],
+      ['a scope organisation different from the payload organisation (cross-tenant)', () => job(data, { kind: 'organisation', organisationId: OTHER })],
+      ['an extra payload key (a status, a schema name)', () => job({ ...data, schemaStatus: 'READY' })],
+      ['a nested object', () => job({ ...data, workspaceId: { id: WS } })],
+      ['an unknown job name', () => job(data, undefined, 'provision-workspace')],
+    ])('ABUSE: %s is refused before Redis (QueueEnqueueRefusedError)', (_label, build) => {
+      expect(build).toThrow(QueueEnqueueRefusedError);
     });
   });
 

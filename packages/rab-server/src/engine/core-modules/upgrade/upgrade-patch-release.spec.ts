@@ -190,7 +190,7 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
     expect(cursorHasCompleted(sequence, '0.6.1', cursor, LAST_060)).toBe(true);
   });
 
-  it('downgrade 0.6.1 → 0.6.0: today\'s image-rollback rule (nothing recorded, serves), also under --force; /healthz says "ahead"', () => {
+  it('downgrade 0.6.1 → 0.6.0: today\'s image-rollback rule (nothing recorded, serves), also under --force; /readyz says "ahead"', () => {
     const at060 = (force: boolean) =>
       decideUpgradeStart({ ...facts({ codeVersion: '0.6.0', previousVersions: ['0.4.0', '0.5.0'], complete: { '0.6.0': true } }), newerVersions: ['0.6.1'], force });
     expect(at060(false).kind).toBe('rollback');
@@ -202,7 +202,7 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
     expect(cursorHasCompleted(seq060, '0.6.0', { name: '0.6.1_TypeOrmMigrations', status: 'completed' }, LAST_060)).toBe(true);
   });
 
-  it('/healthz on a patch: ok once 0.6.1_TypeOrmMigrations completed, behind before, failed when it failed', () => {
+  it('/readyz on a patch: ok once 0.6.1_TypeOrmMigrations completed, behind before, failed when it failed', () => {
     const state = (over: Partial<Parameters<typeof upgradeStateOf>[0]>) =>
       upgradeStateOf({ ledgerExists: true, anyRow: true, newer: false, appComplete: false, appStepFailed: false, workspaceStepFailed: false, ...over });
     expect(state({ appComplete: true })).toBe('ok');

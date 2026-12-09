@@ -453,7 +453,7 @@ corepack enable && yarn install --immutable && npx nx build rab-front
    `sudo node $R/digitalocean/verify-digitalocean.cjs --lint-caddyfile /etc/caddy/Caddyfile` (refuses a missing
    `strict_sni_host on`, any mode but `require_and_verify`, a trust pool named like or issued by Cloudflare, a non-CA
    trust pool, a non-loopback upstream), and `sudo systemctl reload caddy`.
-5. Check from your laptop after the cutover: `curl -sI https://api.<your-domain>/healthz` → 200 through
+5. Check from your laptop after the cutover: `curl -sI https://api.<your-domain>/readyz` → 200 through
    Cloudflare; and directly against the droplet IP (`curl -k --resolve api.<your-domain>:443:<droplet-ip> ...`)
    → refused by the firewall (and, if the firewall were open, by the TLS client-certificate check).
 
@@ -472,8 +472,8 @@ cluster before any real data:
    becomes healthy; `api-prestart: runtime isolation as declared: ... mode=enforce` and
    `[worker-isolation] runtime isolation as declared: ... mode=enforce`; `db-harden` exits 0 after the ledger is
    complete (CREATEROLE removed). `$C ps -a`, `$C logs db-setup db-harden rab-api rab-worker | less`.
-4. A green posture: the API starts only if the semantic-posture and RLS boot gates pass, so a healthy `/healthz` is the
-   posture check. **To confirm:** `/healthz` shows no `upgradeFailed`.
+4. A green posture: the API starts (and `/healthz` answers at all) only if the semantic-posture and RLS boot gates pass;
+   `/readyz` 200 then also says no posture drift since boot. **To confirm:** `/readyz` shows `"upgradeFailed":false`.
 5. **To confirm:** the peer address rab-api logs for a request through Caddy is `172.16.30.1` (so
    `TRUSTED_PROXY_CIDRS=172.16.30.1/32` is right, and a sign-in rate limit applies per real client, not to everyone).
 6. **To confirm:** the budget check passes (the API logs its connection budget; 40 of 47 expected).
@@ -549,16 +549,23 @@ Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the
 
 | What | How | Healthy means |
 |---|---|---|
-| rab-api (compose) | `wget -qO- http://localhost:3000/healthz` every 10 s, 15 retries, `start_period` 900 s | the database ping, a NEW `crewflow_owner` login, the security posture unchanged since boot, and the upgrade status (always `up`; `upgradeFailed` true or false) |
+| rab-api (compose) | `wget -qO- http://localhost:3000/healthz` every 30 s, 15 retries, `start_period` 900 s | the process answers HTTP and the posture monitor has seen no drift (memory only: no database, no Redis; it only listens after the boot gates passed); 503 `security-posture-drift` after drift |
+| rab-api readiness | `GET /readyz` (not a container check) | the database ping, a NEW `crewflow_owner` login, Redis PING (all three cached 15-30 s per process, `HEALTH_READYZ_CACHE_SECONDS`), the security posture unchanged since boot, and the upgrade status (always `up`; `upgradeFailed` true or false); 503 otherwise |
 | rab-worker (compose) | `worker-bundle-health.cjs` every 30 s, 3 retries, `start_period` 120 s | the Worker's own health probe |
 | rab-redis (compose) | PING as the PING-only `healthcheck` ACL user | Redis answers |
-| on the droplet | `$C ps -a` (db-setup and db-harden `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/healthz` | HTTP 200, `"status":"ok"` |
-| through Cloudflare | `curl -sI https://<api-host>/healthz` | 200 (and the direct-to-IP and other-zone requests of §4.9 step 5 and §4.10 step 7 fail) |
+| on the droplet | `$C ps -a` (db-setup and db-harden `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/readyz` | HTTP 200, `"status":"ok"` |
+| through Cloudflare | `curl -sI https://<api-host>/readyz` | 200 (and the direct-to-IP and other-zone requests of §4.9 step 5 and §4.10 step 7 fail) |
 | web console | `curl -sI https://<console-host>/` and a deep link such as `https://<console-host>/login` | 200 with the security headers (§4.8a) |
-| outside monitoring | an uptime check on `https://<api-host>/healthz` (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
+| outside monitoring | an uptime check on `https://<api-host>/readyz` (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
 
-A `/healthz` that turns unready after boot because of `security-posture-drift` stays unready until a restart passes
-the boot checks again: treat it as an incident (someone changed database security objects), not a flake.
+A `/readyz` that turns unready after boot because of `security-posture-drift` stays unready until a restart passes
+the boot checks again: treat it as an incident (someone changed database security objects), not a flake. The running
+posture check runs every 30 minutes by default (`SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES`, 1-60; above 30 is warned
+about at start; below 15 keeps the database awake), so a change is seen within that interval. The container check
+(`/healthz`) turns unhealthy on drift too (from memory, no query), so compose marks rab-api unhealthy after 15 failed
+probes (about 7.5 minutes).
+Each `/readyz` request can wake the database (at most once per 15-30 s per API process); poll it no more often than the
+alerting needs if the database should be able to sleep.
 
 ### 4.11 First production deploy
 
@@ -690,7 +697,7 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
    - **without** the DigitalOcean override (its fixed subnet would collide with production's network; the drill stack
      gets its own Docker subnet; compose.env's `CREWFLOW_BUNDLED_DB=0` keeps the bundled db off):
      `sudo docker compose -p crewflow-drill --env-file /etc/crewflow-drill/compose.env -f $R/docker-compose.image.yml up -d rab-redis db-setup rab-api`
-     (no rab-worker, no db-harden). Check it with `curl -s http://127.0.0.1:3900/healthz` on the droplet.
+     (no rab-worker, no db-harden). Check it with `curl -s http://127.0.0.1:3900/readyz` on the droplet.
 3. **Verify** (`RESTORE-DRILL.md` §2 step 5 and plan §5.2 step 3): rab-api reaches healthy (that means the
    semantic-posture and RLS boot gates passed on the copy), the migration ledger count and the newest timestamp equal
    production's, and the row counts of a few business tables are within the hour's writes. Stop the clock: that is the
@@ -840,7 +847,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 **Rehearsal and first deploy (§4.10-4.12)**
 - [ ] db-setup and db-harden `Exited (0)`; rab-api and rab-worker healthy; both log `mode=enforce`.
 - [ ] The role check of §4.3a matches; the connection budget check passes (40 of 47 on 2 GiB).
-- [ ] `/healthz` 200 through Cloudflare; direct-to-IP refused; the other-zone request fails (§4.10 step 7).
+- [ ] `/readyz` 200 through Cloudflare; direct-to-IP refused; the other-zone request fails (§4.10 step 7).
 - [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
 - [ ] An email arrives (§4.10 step 9).
 - [ ] First restore drill done, RTO and RPO recorded (§5.2).
