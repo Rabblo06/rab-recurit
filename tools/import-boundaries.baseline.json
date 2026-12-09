@@ -6,10 +6,6 @@
     "rows in the same PR. Never raise a count; import through the owning surface instead."
   ],
   "rules": {
-    "engine-to-modules": {
-      "packages/rab-server/src/engine/core-modules/entity-cache/core-entity-cache.service.ts": 3,
-      "packages/rab-server/src/engine/core-modules/resource-scope/resource-scope.service.ts": 1
-    },
     "worker-deep-import": {
       "packages/rab-worker/src/core/database/scoped-job.ts": 1,
       "packages/rab-worker/src/core/database/workspace-discovery.ts": 1,
@@ -101,7 +97,7 @@
       "packages/rab-front/src/features/settings/workspace/InitialManagerPage.tsx": 1
     },
     "mobile-feature-to-feature": {
-      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 6,
+      "packages/rab-mobile/lib/features/auth_flow/auth_flow_shell.dart": 4,
       "packages/rab-mobile/lib/features/auth_flow/matched_auth_layout.dart": 2,
       "packages/rab-mobile/lib/features/calendar/calendar_screen.dart": 3,
       "packages/rab-mobile/lib/features/history/history_screen.dart": 3,

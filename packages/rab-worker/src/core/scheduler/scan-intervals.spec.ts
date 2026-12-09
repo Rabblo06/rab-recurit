@@ -22,21 +22,22 @@ const HISTORICAL_SECONDS: Record<string, number> = {
   'late-clock-in': 120, 'shift-cancellation-followup': 60, 'offer-expiry': 60, 'manager-confirmation-timeout': 60,
   'replacement-staff': 120, 'token-cleanup': 86_400, 'storage-cleanup': 86_400, 'shift-report-scheduler': 300,
   'final-timesheet': 300, 'shift-statement-dispatch': 5, 'payroll-period-attention': 1_800, 'realtime-outbox-publish': 2,
+  'staff-document-expiry': 3_600, // Lane D: new scan (not a former constant)
   // Owner decision 29 (new scan, not a former constant): the report export cadence.
   'report-export': 15,
 };
 
 describe('Phase A scan interval settings', () => {
-  it('maps the 17 former constants (plus the decision-29 report export scan) one-to-one onto WORKER_<JOB>_INTERVAL_SECONDS keys; the 3 minutes keys are unchanged', () => {
+  it('maps the 17 former constants (plus Lane D staff-document-expiry and the decision-29 report export scan) one-to-one onto WORKER_<JOB>_INTERVAL_SECONDS keys; the 3 minutes keys are unchanged', () => {
     const secondsDefs = SCAN_JOBS.filter((d) => d.interval.kind === 'env-seconds');
-    expect(secondsDefs).toHaveLength(18);
+    expect(secondsDefs).toHaveLength(19);
     // Phase B P8 (owner decision C): the one constant is the daily counts-only provisioning health alert. Making it an env
     // setting needs a WORKER_*_INTERVAL_SECONDS key in the environment layer (coordinator-owned; flagged, not done here).
     expect(SCAN_JOBS.filter((d) => d.interval.kind === 'constant').map((d) => [d.jobName, d.interval])).toEqual([
       ['workspace-provisioning-health', { kind: 'constant', ms: 86_400_000 }],
     ]);
     const keys = secondsDefs.map((d) => (d.interval as { key: string }).key);
-    expect(new Set(keys).size).toBe(18);
+    expect(new Set(keys).size).toBe(19);
     expect([...keys].sort()).toEqual([...WORKER_SCAN_INTERVAL_KEYS].sort());
     for (const def of secondsDefs) {
       const key = (def.interval as { key: keyof typeof WORKER_SCAN_INTERVAL_SETTINGS }).key;
@@ -129,7 +130,7 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     return { calls, runtime: { every: (o: WorkerLoopOptions) => void calls.push(o) } };
   };
 
-  it('defaults: the 18 enabled scans, in registry order, once each, with their resolved intervals; push/realtime (and, Phase D, the off-by-default retention scans) absent', () => {
+  it('defaults: the 19 enabled scans, in registry order, once each, with their resolved intervals; push/realtime (and, Phase D, the off-by-default retention scans) absent', () => {
     const env = envOf();
     const { calls, runtime } = fakeRuntime();
     const result = registerIntervalScans(runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env), (d) => isScanJobEnabled(d, env));
@@ -137,13 +138,13 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     expect(result.disabled).toEqual(['push-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention', 'ai-stale-turn-sweep', 'shift-scan-combined']);
     const expected = SCAN_JOBS.filter((d) => !gated.includes(d.jobName));
     expect(calls.map((c) => c.metricKey)).toEqual(expected.map((d) => d.jobName));
-    expect(new Set(calls.map((c) => c.name)).size).toBe(18);
+    expect(new Set(calls.map((c) => c.name)).size).toBe(19);
     calls.forEach((c, i) => expect(c.intervalMs).toBe(resolveIntervalMs(expected[i]!, env)));
     // Phase D (D3): only the three daily scans start one interval late.
     expect(calls.filter((c) => c.firstRunAfterInterval).map((c) => c.metricKey)).toEqual(['token-cleanup', 'storage-cleanup', 'workspace-provisioning-health']);
   });
 
-  it('re-enabled (PUSH_ENABLED / REALTIME_ENABLED true, Phase D: retention switches on): all 21, in the historical order', () => {
+  it('re-enabled (PUSH_ENABLED / REALTIME_ENABLED true, Phase D: retention switches on): all 24 (every scan but the combined one), in the historical order', () => {
     const env = envOf({ PUSH_ENABLED: 'true', PUSH_PROVIDER: 'FAKE', REALTIME_ENABLED: 'true', OUTBOX_RETENTION_ENABLED: 'true', AI_RETENTION_MODE: 'report', AI_STALE_TURN_SWEEP: 'true' });
     const { calls, runtime } = fakeRuntime();
     registerIntervalScans(runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env), (d) => isScanJobEnabled(d, env));
@@ -170,7 +171,7 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     expect(bad.calls).toHaveLength(0);
     // ...and the refused runtime was not marked registered, so a corrected boot path could still register once.
     registerIntervalScans(bad.runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env));
-    expect(bad.calls).toHaveLength(24); // no enable predicate given: every scan, the D-Q4a combined one and decision 29 report-export included
+    expect(bad.calls).toHaveLength(25); // no enable predicate given: every scan, the D-Q4a combined one, Lane D staff-document-expiry and decision 29 report-export included
   });
 
   it('loopOptionsOf carries firstRunAfterInterval only when the scan opts in (default shape unchanged)', () => {

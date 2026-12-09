@@ -7,6 +7,7 @@ import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import { runFinalTimesheetCycle } from './final-timesheet.job';
 import { runPayrollPeriodAttentionCycle } from './payroll-period-attention.job';
 import { runReportExportCycle } from './report-export.job';
+import { runStaffDocumentExpiryCycle } from './staff-document-expiry.job';
 
 /** The expired-file sweep (a write transaction per workspace) runs at most this often per Worker process. */
 const REPORT_FILE_SWEEP_EVERY_MS = 60 * 60 * 1000;
@@ -70,6 +71,13 @@ export class ReportScanProcessor {
     const { runtimeDataSource, tenantContext, notificationService, logger } = this.deps.get();
     const result = await runPayrollPeriodAttentionCycle(runtimeDataSource, tenantContext, notificationService);
     if (result.notified) logger.log(`payroll period attention: notified=${result.notified}`);
+  }
+
+  @Process('staff-document-expiry')
+  async staffDocumentExpiry(): Promise<void> {
+    const { runtimeDataSource, tenantContext, notificationService, logger } = this.deps.get();
+    const result = await runStaffDocumentExpiryCycle(runtimeDataSource, tenantContext, notificationService);
+    if (result.notified) logger.log(`staff document expiry: notified=${result.notified}`);
   }
 
   // Owner decision 29: build pending report exports and delete files 24 h after they were ready.

@@ -22,8 +22,18 @@ import {
 } from '../../../workspace-schema/v1/expected-fingerprints';
 import { approvalDecision, selectFingerprintsForRun } from '../locked-migration-runner';
 import { BOOTSTRAP_ROLES, isRoleRace, OWNER_LOGIN, RoleFacts, roleShapeProblems } from './bootstrap';
-import { CatalogFacts, classifyDatabase, decideFreshInstall } from './fresh-install';
-import { blockingPostCheckProblems, codeMigrationNames, deriveOwnerLoginGuardEnv, migrateChildConfigRefusal, outcomeOf, readTestSeams, synthesiseGuardEnv } from './migrate-on-start';
+import { CatalogFacts, Classification, classifyDatabase, decideFreshInstall, FreshInstallProof } from './fresh-install';
+import {
+  autoBindFreshInstall,
+  blockingPostCheckProblems,
+  classifiedFreshInstall,
+  codeMigrationNames,
+  deriveOwnerLoginGuardEnv,
+  migrateChildConfigRefusal,
+  outcomeOf,
+  readTestSeams,
+  synthesiseGuardEnv,
+} from './migrate-on-start';
 import { deployPrepareFailureExitCode } from '../../deploy-prepare';
 import { Migration } from 'typeorm/migration/Migration';
 
@@ -363,6 +373,9 @@ describe('migrate-on-start child: guard environment, post-check tolerance, outco
     expect(outcomeOf(named('MigrationLockError'))).toBe('lockTimeout');
     for (const n of ['OwnerLoginIdentityError', 'DatabaseStateError', 'BootstrapRefusal', 'DeploymentIdentityError', 'DbTargetError']) expect(outcomeOf(named(n))).toBe('identity');
     expect(outcomeOf(named('UnapprovedProductionMigrationError'))).toBe('behind');
+    // Fresh-install replay rule (lead ruling on #353): refused before the migrations = behind (65); after them = postCheck (68).
+    expect(outcomeOf(named('FreshInstallReplayRefusedError'))).toBe('behind');
+    expect(outcomeOf(named('FreshInstallReplayPostCheckError'))).toBe('postCheck');
     expect(outcomeOf(named('PostCheckFailure'))).toBe('postCheck');
     expect(outcomeOf(named('QueryFailedError'))).toBe('migrationFailed');
     expect(outcomeOf(named('RowCopyShimRefusal'))).toBe('migrationFailed');
@@ -542,6 +555,118 @@ describe('Agent 5 finding 1: a fresh NON-production install with a declared iden
     expect(synthesiseGuardEnv(declared, 'bound', 'crewflow', 'x').guardEnv).toMatchObject(declared);
     const prod = synthesiseGuardEnv({ CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: ID }, 'absent', 'crewflow', 'x').guardEnv;
     expect(prod).toMatchObject({ CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: ID, CREWFLOW_DEPLOYMENT_IDENTITY_BOOTSTRAP: 'unbound-production-database' });
+  });
+});
+
+describe('D6 after deploy-prepare: the first API start auto-binds on exactly the FR-8 proven-fresh condition, never otherwise', () => {
+  const ID = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+  const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: ID };
+  const HOST = '127.0.0.1';
+  const classified = (state: Classification['state']): Classification => ({ state, reason: state, pending: [], newer: [], interleaved: [], applied: [] });
+  const NOT_FRESH: FreshInstallProof = { fresh: false, reasons: ['state CURRENT is not an install in progress'] };
+  /** An in-memory marker: unbound until core.deployment_identity_bind(...) runs, then bound to what it was given. */
+  const markerDb = (initial: 'unbound' | 'bound') => {
+    const sql: string[] = [];
+    let bound: Record<string, unknown> | null =
+      initial === 'bound' ? { environment: 'test', deployment_id: ID, bound_database: 'crewflow', bound_hosts: [HOST], bound_system_identifier: null, current_system_identifier: null } : null;
+    const query = async (text: string, params?: unknown[]) => {
+      sql.push(text);
+      if (text === MARKER_PRESENT_SQL) return [{ present: true, database: 'crewflow', disposable_test: false }];
+      if (text === MARKER_READ_SQL) return bound ? [bound] : [];
+      if (text.startsWith('SELECT core.deployment_identity_bind(')) {
+        const [environment, deploymentId, , , , hosts] = params as [string, string, string, string, string | null, string[]];
+        bound = { environment, deployment_id: deploymentId, bound_database: 'crewflow', bound_hosts: hosts, bound_system_identifier: null, current_system_identifier: null };
+      }
+      return [];
+    };
+    return { sql, query, binds: () => sql.filter((t) => t.startsWith('SELECT core.deployment_identity_bind(')).length, isBound: () => bound !== null };
+  };
+  const bind = (db: ReturnType<typeof markerDb>, over: Partial<Parameters<typeof autoBindFreshInstall>[0]> = {}) => {
+    const lines: string[] = [];
+    const done = autoBindFreshInstall({
+      query: db.query as never,
+      env: declared,
+      guardEnv: {},
+      guarded: { target: 'local', app: { database: 'crewflow', host: HOST } },
+      classification: classified('CURRENT'),
+      proof: NOT_FRESH,
+      log: (l) => lines.push(l),
+      ...over,
+    });
+    return { done, lines };
+  };
+  const NOT_BOUND = 'deployment identity marker is unbound on an existing database: NOT auto-bound (fresh install only); bind it with db:bind-identity';
+
+  it('classifiedFreshInstall is unchanged: EMPTY, BOOTSTRAP-PARTIAL or a proven CHAIN-PARTIAL; never CURRENT / AHEAD on their own', () => {
+    expect(classifiedFreshInstall(classified('EMPTY'), NOT_FRESH)).toBe(true);
+    expect(classifiedFreshInstall(classified('BOOTSTRAP-PARTIAL'), NOT_FRESH)).toBe(true);
+    expect(classifiedFreshInstall(classified('CHAIN-PARTIAL'), { fresh: true, reasons: [] })).toBe(true);
+    expect(classifiedFreshInstall(classified('CHAIN-PARTIAL'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(classified('CURRENT'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(classified('AHEAD'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(null, null)).toBe(false);
+  });
+
+  it('a CURRENT chain whose FR-8 proof holds (deploy-prepare on an empty database) binds the declared identity, as a fresh install does', async () => {
+    const db = markerDb('unbound');
+    const proven = jest.fn(async () => true);
+    const { done, lines } = bind(db, { migrationsOnlyFreshInstall: proven });
+    await done;
+    expect(proven).toHaveBeenCalledTimes(1);
+    expect(db.binds()).toBe(1);
+    expect(db.isBound()).toBe(true);
+    expect(lines.some((l) => l.includes('FR-8 proof holds'))).toBe(true);
+    expect(lines).not.toContain(NOT_BOUND);
+  });
+
+  it('a CURRENT chain whose FR-8 proof does NOT hold (populated, or any logbook row) is NOT auto-bound', async () => {
+    const db = markerDb('unbound');
+    const { done, lines } = bind(db, { migrationsOnlyFreshInstall: async () => false });
+    await done;
+    expect(db.binds()).toBe(0);
+    expect(lines).toContain(NOT_BOUND);
+  });
+
+  it('fail closed: no FR-8 decision supplied means not fresh; a throwing proof refuses with nothing bound', async () => {
+    const absent = markerDb('unbound');
+    const a = bind(absent);
+    await a.done;
+    expect(absent.binds()).toBe(0);
+    expect(a.lines).toContain(NOT_BOUND);
+    const throwing = markerDb('unbound');
+    const t = bind(throwing, {
+      migrationsOnlyFreshInstall: async () => {
+        throw Object.assign(new Error('fresh-install replay: cannot read the fresh-install evidence after the migrations (fail closed)'), { name: 'FreshInstallReplayPostCheckError' });
+      },
+    });
+    await expect(t.done).rejects.toMatchObject({ name: 'FreshInstallReplayPostCheckError' });
+    expect(throwing.binds()).toBe(0);
+    // Only an explicit true counts.
+    const truthy = markerDb('unbound');
+    const y = bind(truthy, { migrationsOnlyFreshInstall: (async () => 'yes') as never });
+    await y.done;
+    expect(truthy.binds()).toBe(0);
+  });
+
+  it('the FR-8 decision is consulted only when it can matter: never for a classified fresh install, never for a bound marker', async () => {
+    const fresh = markerDb('unbound');
+    const notAsked = jest.fn(async () => false);
+    await bind(fresh, { classification: classified('EMPTY'), migrationsOnlyFreshInstall: notAsked }).done;
+    expect(notAsked).not.toHaveBeenCalled();
+    expect(fresh.binds()).toBe(1);
+    const bound = markerDb('bound');
+    const alsoNotAsked = jest.fn(async () => true);
+    await bind(bound, { migrationsOnlyFreshInstall: alsoNotAsked }).done;
+    expect(alsoNotAsked).not.toHaveBeenCalled();
+    expect(bound.binds()).toBe(0);
+  });
+
+  it('the FR-8 path keeps every other D6 rule: an undeclared environment stays unbound (BC-11)', async () => {
+    const db = markerDb('unbound');
+    const { done, lines } = bind(db, { env: {}, migrationsOnlyFreshInstall: async () => true });
+    await done;
+    expect(db.binds()).toBe(0);
+    expect(lines.some((l) => l.startsWith('fresh install without CREWFLOW_DEPLOYMENT_ENVIRONMENT'))).toBe(true);
   });
 });
 

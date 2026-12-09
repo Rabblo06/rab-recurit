@@ -85,6 +85,7 @@ function withinRows<T>(rows: T[]): T[] {
   return rows;
 }
 
+// sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
 const LIMIT = `LIMIT ${REPORT_MAX_ROWS + 1}`;
 
 /**
@@ -126,6 +127,7 @@ function shiftScope(job: ReportExportJob, q: Sql): string {
 function periodAndVenue(job: ReportExportJob, q: Sql, startSql: string): string {
   const parts = [`(${startSql} AT TIME ZONE ${LONDON})::date BETWEEN ${q.p(job.period_from)}::date AND ${q.p(job.period_to)}::date`];
   if (job.venue_id) parts.push(`s.venue_id = ${q.p(job.venue_id)}`);
+  // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n placeholders (values pushed to params); identifiers come from literals/regex-checked aliases.
   return parts.join(' AND ');
 }
 

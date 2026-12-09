@@ -103,8 +103,9 @@ describeIfDb('report export Worker cycle (integration)', () => {
     const row = await rowOf(created.id);
     expect(row.status).toBe('ready');
     expect(row.csv_content.split('\n')).toEqual([
-      'Venue,Period start,Period end,Shifts,Positions,Filled,Unfilled,Fill rate (%)',
-      expect.stringMatching(/^Report Venue .{6},2026-11-01,2026-11-30,2,5,4,1,80\.0$/),
+      // Every cell is quoted (the formula-neutralising csvCell of the payroll CSV, see report-builders.spec.ts).
+      '"Venue","Period start","Period end","Shifts","Positions","Filled","Unfilled","Fill rate (%)"',
+      expect.stringMatching(/^"Report Venue .{6}","2026-11-01","2026-11-30","2","5","4","1","80\.0"$/),
     ]);
     expect(row.row_count).toBe(1);
     expect(new Date(row.file_expires_at).getTime() - new Date(row.ready_at).getTime()).toBe(24 * 3600 * 1000);
@@ -121,7 +122,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect(await adminDataSource.query(`SELECT count(*)::int AS n FROM core.notification WHERE related_entity_id = $1`, [created.id])).toEqual([{ n: 1 }]);
   });
 
-  it('one export's failing side effect neither undoes its build nor blocks the next export', async () => {
+  it("one export's failing side effect neither undoes its build nor blocks the next export", async () => {
     const first = await exportsService.request(ctxOf(a), { reportKey: ReportKey.FILL_RATE_BY_VENUE, periodFrom: '2026-11-01', periodTo: '2026-11-02' });
     const second = await exportsService.request(ctxOf(a), { reportKey: ReportKey.FILL_RATE_BY_VENUE, periodFrom: '2026-11-03', periodTo: '2026-11-04' });
     const failing = { notify: jest.fn(async () => { throw new Error('notice down'); }) };
@@ -130,8 +131,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect((await rowOf(first.id)).status).toBe('ready');
     expect((await rowOf(second.id)).status).toBe('ready');
     expect(logged.some((l) => /side effect report_export_notice failed: Error/.test(l))).toBe(true);
-    expect(logged.join('
-')).not.toContain('notice down');
+    expect(logged.join('\n')).not.toContain('notice down');
   });
 
   it('a failing audit write is never dropped: that export rolls back to pending, the error name is logged, the next export still builds', async () => {
@@ -152,8 +152,7 @@ describeIfDb('report export Worker cycle (integration)', () => {
     expect(await rowOf(victim.id)).toMatchObject({ status: 'pending', csv_content: null });
     expect((await rowOf(fine.id)).status).toBe('ready');
     expect(logged.some((l) => l.includes(victim.id) && l.includes('AuditDown'))).toBe(true);
-    expect(logged.join('
-')).not.toContain('audit storage unavailable');
+    expect(logged.join('\n')).not.toContain('audit storage unavailable');
     // With audit back, the export builds on the next cycle.
     await cycle();
     expect((await rowOf(victim.id)).status).toBe('ready');

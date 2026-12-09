@@ -125,6 +125,9 @@ execute|admin_list_platform_admins()|crewflow|false
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|PUBLIC|false
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|crewflow_app|true
 execute|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|crewflow|false
+execute|admin_member_directory(text,integer,integer)|PUBLIC|false
+execute|admin_member_directory(text,integer,integer)|crewflow_app|true
+execute|admin_member_directory(text,integer,integer)|crewflow|false
 execute|admin_platform_overview()|PUBLIC|false
 execute|admin_platform_overview()|crewflow_app|true
 execute|admin_platform_overview()|crewflow|false
@@ -167,6 +170,12 @@ execute|ai_skill_limit_guard()|crewflow|true
 execute|ai_usage_purge_expired(interval)|PUBLIC|false
 execute|ai_usage_purge_expired(interval)|crewflow_app|true
 execute|ai_usage_purge_expired(interval)|crewflow|true
+execute|attendance_break_write_guard()|crewflow_app|false
+execute|attendance_break_write_guard()|crewflow|true
+execute|attendance_device_key_revoked_guard()|crewflow_app|false
+execute|attendance_device_key_revoked_guard()|crewflow|true
+execute|attendance_staff_punch_guard()|crewflow_app|false
+execute|attendance_staff_punch_guard()|crewflow|true
 execute|audit_existing_user_ids(uuid[])|PUBLIC|false
 execute|audit_existing_user_ids(uuid[])|crewflow_app|true
 execute|audit_existing_user_ids(uuid[])|crewflow|true
@@ -351,6 +360,9 @@ execute|login_handoff_create(uuid,text,integer)|crewflow|false
 execute|login_handoff_peek(text,text)|PUBLIC|false
 execute|login_handoff_peek(text,text)|crewflow_app|true
 execute|login_handoff_peek(text,text)|crewflow|false
+execute|mark_shift_rate_resolved(uuid)|PUBLIC|false
+execute|mark_shift_rate_resolved(uuid)|crewflow_app|true
+execute|mark_shift_rate_resolved(uuid)|crewflow|true
 execute|mark_workspace_schema_failed(uuid,text)|PUBLIC|false
 execute|mark_workspace_schema_failed(uuid,text)|crewflow_app|false
 execute|mark_workspace_schema_failed(uuid,text)|crewflow|true
@@ -421,8 +433,18 @@ execute|organisation_slug_taken(citext,uuid)|crewflow_app|true
 execute|organisation_slug_taken(citext,uuid)|crewflow|true
 execute|owner_login_grant_parity_guard()|crewflow_app|false
 execute|owner_login_grant_parity_guard()|crewflow|true
+execute|payroll_adjustment_guard()|crewflow_app|true
+execute|payroll_adjustment_guard()|crewflow|true
+execute|payroll_adjustment_insert_guard()|crewflow_app|true
+execute|payroll_adjustment_insert_guard()|crewflow|true
 execute|payroll_record_guard()|crewflow_app|true
 execute|payroll_record_guard()|crewflow|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow_app|true
+execute|payroll_record_holiday_pay_insert_guard()|crewflow|true
+execute|payroll_run_event_insert_guard()|crewflow_app|true
+execute|payroll_run_event_insert_guard()|crewflow|true
+execute|payroll_run_transition_guard()|crewflow_app|false
+execute|payroll_run_transition_guard()|crewflow|true
 execute|provision_workspace(uuid)|PUBLIC|false
 execute|provision_workspace(uuid)|crewflow_app|true
 execute|provision_workspace(uuid)|crewflow|true
@@ -484,6 +506,18 @@ execute|resolve_released_host_label(text)|crewflow|false
 execute|resolve_workspace_by_host_label(text)|PUBLIC|false
 execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
+execute|staff_document_guard()|crewflow_app|false
+execute|staff_document_guard()|crewflow|true
+execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
+execute|staff_document_offer_block(uuid,text[],date)|crewflow_app|true
+execute|staff_document_offer_block(uuid,text[],date)|crewflow|true
+execute|staff_document_record_scan(uuid,text)|PUBLIC|false
+execute|staff_document_record_scan(uuid,text)|crewflow_app|true
+execute|staff_document_record_scan(uuid,text)|crewflow|true
+execute|staff_time_off_guard()|crewflow_app|false
+execute|staff_time_off_guard()|crewflow|true
+execute|staff_write_guard()|crewflow_app|false
+execute|staff_write_guard()|crewflow|true
 execute|suspend_workspace_membership(uuid)|PUBLIC|false
 execute|suspend_workspace_membership(uuid)|crewflow_app|true
 execute|suspend_workspace_membership(uuid)|crewflow|true
@@ -565,6 +599,9 @@ execute|worker_resolve_workspace_organisation(uuid)|crewflow|true
 execute|worker_workspace_provisioning_health()|PUBLIC|false
 execute|worker_workspace_provisioning_health()|crewflow_app|true
 execute|worker_workspace_provisioning_health()|crewflow|false
+execute|workspace_member_directory(text,integer,integer)|PUBLIC|false
+execute|workspace_member_directory(text,integer,integer)|crewflow_app|true
+execute|workspace_member_directory(text,integer,integer)|crewflow|false
 execute|workspace_metadata_state_guard()|crewflow_app|false
 execute|workspace_metadata_state_guard()|crewflow|true
 execute|workspace_schema_fingerprint(uuid)|crewflow_app|false
@@ -588,6 +625,7 @@ execute|workspace_subdomain_taken(citext,uuid)|crewflow|true
 owner|function|admin_list_audit_events(text[],uuid,timestamp with time zone,uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_list_platform_admins()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_list_workspace_schemas(text,uuid,timestamp with time zone,uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|admin_member_directory(text,integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_platform_overview()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_search_users(text,text,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|admin_workspace_in_org(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -605,6 +643,9 @@ owner|function|ai_purge_expired_conversations(interval,integer,boolean)|crewflow
 owner|function|ai_settings_writer()|crewflow|definer=false
 owner|function|ai_skill_limit_guard()|crewflow|definer=false
 owner|function|ai_usage_purge_expired(interval)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|attendance_break_write_guard()|crewflow|definer=false
+owner|function|attendance_device_key_revoked_guard()|crewflow|definer=false
+owner|function|attendance_staff_punch_guard()|crewflow|definer=false
 owner|function|audit_existing_user_ids(uuid[])|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|audit_identity_violations(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|audit_identity_violations_in(uuid,uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -674,6 +715,7 @@ owner|function|login_handoff_cleanup(integer)|rab_secure_owner|definer=true|sear
 owner|function|login_handoff_consume(text,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|login_handoff_create(uuid,text,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|login_handoff_peek(text,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|mark_shift_rate_resolved(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_failed(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_ready(uuid,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|mark_workspace_schema_superseded(uuid,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -699,7 +741,12 @@ owner|function|organisation_invitation_state(uuid)|rab_secure_owner|definer=true
 owner|function|organisation_is_suspended(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|organisation_slug_taken(citext,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|owner_login_grant_parity_guard()|crewflow|definer=false
+owner|function|payroll_adjustment_guard()|crewflow|definer=false
+owner|function|payroll_adjustment_insert_guard()|crewflow|definer=false
 owner|function|payroll_record_guard()|crewflow|definer=false
+owner|function|payroll_record_holiday_pay_insert_guard()|crewflow|definer=false
+owner|function|payroll_run_event_insert_guard()|crewflow|definer=false
+owner|function|payroll_run_transition_guard()|crewflow|definer=false
 owner|function|provision_workspace(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|provision_workspace_schema(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|purge_terminal_email_outbox(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -722,6 +769,11 @@ owner|function|resolve_membership_for_session(uuid)|rab_secure_owner|definer=tru
 owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_document_guard()|crewflow|definer=false
+owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
+owner|function|staff_time_off_guard()|crewflow|definer=false
+owner|function|staff_write_guard()|crewflow|definer=false
 owner|function|suspend_workspace_membership(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|unlink_provider_identities_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|user_owns_manager_workspace(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
@@ -750,6 +802,7 @@ owner|function|worker_release_dispatch_claim(text,uuid,uuid,integer)|rab_secure_
 owner|function|worker_reschedule_due_work(uuid,uuid,timestamp with time zone)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_resolve_workspace_organisation(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_workspace_provisioning_health()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|workspace_member_directory(text,integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|workspace_metadata_state_guard()|crewflow|definer=false
 owner|function|workspace_schema_fingerprint(uuid)|crewflow|definer=false
 owner|function|workspace_schema_fingerprint_lines(uuid)|crewflow|definer=false
@@ -772,7 +825,10 @@ owner|table|ai_message|crewflow
 owner|table|ai_skill|crewflow
 owner|table|ai_usage_daily|crewflow
 owner|table|ai_usage|crewflow
+owner|table|attendance_break|crewflow
 owner|table|attendance_correction|crewflow
+owner|table|attendance_device_key|crewflow
+owner|table|attendance_sync_receipt|crewflow
 owner|table|attendance|crewflow
 owner|table|audit_log|crewflow
 owner|table|deployment_identity_history|rab_secure_owner
@@ -809,11 +865,15 @@ owner|table|organisation_ai_model_preference|crewflow
 owner|table|organisation_ai_setting|crewflow
 owner|table|organisation_invitation|rab_secure_owner
 owner|table|organisation_member|crewflow
+owner|table|organisation_payroll_setting|crewflow
 owner|table|organisation|rab_secure_owner
 owner|table|password_reset_token|rab_secure_owner
+owner|table|payroll_adjustment|crewflow
 owner|table|payroll_calendar_period|crewflow
 owner|table|payroll_calendar|crewflow
+owner|table|payroll_record_holiday_pay|crewflow
 owner|table|payroll_record|crewflow
+owner|table|payroll_run_event|crewflow
 owner|table|payroll_run_line|crewflow
 owner|table|payroll_run|crewflow
 owner|table|payslip_document|crewflow
@@ -835,11 +895,18 @@ owner|table|role_object_permission|crewflow
 owner|table|role_permission|crewflow
 owner|table|role|crewflow
 owner|table|shift_assignment|crewflow
+owner|table|shift_party|crewflow
 owner|table|shift_report|crewflow
 owner|table|shift_request_staff|crewflow
+owner|table|shift_resolved_rate|crewflow
 owner|table|shift_staff_review|crewflow
+owner|table|shift_staff_role|crewflow
 owner|table|shift|crewflow
+owner|table|staff_document_requirement|crewflow
+owner|table|staff_document|crewflow
 owner|table|staff_profile|crewflow
+owner|table|staff_role_rate|crewflow
+owner|table|staff_time_off|crewflow
 owner|table|stored_file|crewflow
 owner|table|upgrade_migration|rab_secure_owner
 owner|table|user_auth_identity|rab_secure_owner
@@ -872,7 +939,10 @@ rls|ai_message|enable=true|force=true
 rls|ai_skill|enable=true|force=true
 rls|ai_usage_daily|enable=true|force=true
 rls|ai_usage|enable=true|force=true
+rls|attendance_break|enable=true|force=true
 rls|attendance_correction|enable=true|force=true
+rls|attendance_device_key|enable=true|force=true
+rls|attendance_sync_receipt|enable=true|force=true
 rls|attendance|enable=true|force=true
 rls|audit_log|enable=true|force=true
 rls|deployment_identity_history|enable=true|force=true
@@ -908,11 +978,15 @@ rls|organisation_ai_model_preference|enable=true|force=true
 rls|organisation_ai_setting|enable=true|force=true
 rls|organisation_invitation|enable=true|force=true
 rls|organisation_member|enable=true|force=true
+rls|organisation_payroll_setting|enable=true|force=true
 rls|organisation|enable=true|force=true
 rls|password_reset_token|enable=true|force=true
+rls|payroll_adjustment|enable=true|force=true
 rls|payroll_calendar_period|enable=true|force=true
 rls|payroll_calendar|enable=true|force=true
+rls|payroll_record_holiday_pay|enable=true|force=true
 rls|payroll_record|enable=true|force=true
+rls|payroll_run_event|enable=true|force=true
 rls|payroll_run_line|enable=true|force=true
 rls|payroll_run|enable=true|force=true
 rls|payslip_document|enable=true|force=true
@@ -934,11 +1008,18 @@ rls|role_object_permission|enable=true|force=true
 rls|role_permission|enable=true|force=true
 rls|role|enable=true|force=true
 rls|shift_assignment|enable=true|force=true
+rls|shift_party|enable=true|force=true
 rls|shift_report|enable=true|force=true
 rls|shift_request_staff|enable=true|force=true
+rls|shift_resolved_rate|enable=true|force=true
 rls|shift_staff_review|enable=true|force=true
+rls|shift_staff_role|enable=true|force=true
 rls|shift|enable=true|force=true
+rls|staff_document_requirement|enable=true|force=true
+rls|staff_document|enable=true|force=true
 rls|staff_profile|enable=true|force=true
+rls|staff_role_rate|enable=true|force=true
+rls|staff_time_off|enable=true|force=true
 rls|stored_file|enable=true|force=true
 rls|upgrade_migration|enable=true|force=true
 rls|user_auth_identity|enable=true|force=true
@@ -989,8 +1070,14 @@ table|ai_usage_daily|crewflow_app|S,I
 table|ai_usage_daily|crewflow|S,I,U,D,T,R,G
 table|ai_usage|crewflow_app|S
 table|ai_usage|crewflow|S,I,U,D,T,R,G
-table|attendance_correction|crewflow_app|S,I,U,D
+table|attendance_break|crewflow_app|S,I
+table|attendance_break|crewflow|S,I,U,D,T,R,G
+table|attendance_correction|crewflow_app|S,I
 table|attendance_correction|crewflow|S,I,U,D,T,R,G
+table|attendance_device_key|crewflow_app|S,I
+table|attendance_device_key|crewflow|S,I,U,D,T,R,G
+table|attendance_sync_receipt|crewflow_app|S,I
+table|attendance_sync_receipt|crewflow|S,I,U,D,T,R,G
 table|attendance|crewflow_app|S,I,U,D
 table|attendance|crewflow|S,I,U,D,T,R,G
 table|audit_log|crewflow_app|S,I
@@ -1063,16 +1150,24 @@ table|organisation_invitation|crewflow_app|
 table|organisation_invitation|crewflow|
 table|organisation_member|crewflow_app|S,I,U,D
 table|organisation_member|crewflow|S,I,U,D,T,R,G
+table|organisation_payroll_setting|crewflow_app|S,I
+table|organisation_payroll_setting|crewflow|S,I,U,D,T,R,G
 table|organisation|crewflow_app|S,I,U,D
 table|organisation|crewflow|S,I,U,D,R
 table|password_reset_token|crewflow_app|S,I,U,D
 table|password_reset_token|crewflow|S,I,U,D
+table|payroll_adjustment|crewflow_app|S,I
+table|payroll_adjustment|crewflow|S,I,U,D,T,R,G
 table|payroll_calendar_period|crewflow_app|S,I
 table|payroll_calendar_period|crewflow|S,I,U,D,T,R,G
 table|payroll_calendar|crewflow_app|S,I
 table|payroll_calendar|crewflow|S,I,U,D,T,R,G
+table|payroll_record_holiday_pay|crewflow_app|S,I
+table|payroll_record_holiday_pay|crewflow|S,I,U,D,T,R,G
 table|payroll_record|crewflow_app|S,I
 table|payroll_record|crewflow|S,I,U,D,T,R,G
+table|payroll_run_event|crewflow_app|S,I
+table|payroll_run_event|crewflow|S,I,U,D,T,R,G
 table|payroll_run_line|crewflow_app|S,I
 table|payroll_run_line|crewflow|S,I,U,D,T,R,G
 table|payroll_run|crewflow_app|S,I
@@ -1115,16 +1210,30 @@ table|role|crewflow_app|S,I,U,D
 table|role|crewflow|S,I,U,D,T,R,G
 table|shift_assignment|crewflow_app|S,I,U,D
 table|shift_assignment|crewflow|S,I,U,D,T,R,G
+table|shift_party|crewflow_app|S,I
+table|shift_party|crewflow|S,I,U,D,T,R,G
 table|shift_report|crewflow_app|S,I,U,D
 table|shift_report|crewflow|S,I,U,D,T,R,G
 table|shift_request_staff|crewflow_app|S,I,U,D
 table|shift_request_staff|crewflow|S,I,U,D,T,R,G
+table|shift_resolved_rate|crewflow_app|S
+table|shift_resolved_rate|crewflow|S,I,U,D,T,R,G
 table|shift_staff_review|crewflow_app|S,I,U
 table|shift_staff_review|crewflow|S,I,U,D,T,R,G
+table|shift_staff_role|crewflow_app|S,I,D
+table|shift_staff_role|crewflow|S,I,U,D,T,R,G
 table|shift|crewflow_app|S,I,U,D
 table|shift|crewflow|S,I,U,D,T,R,G
+table|staff_document_requirement|crewflow_app|S,I,D
+table|staff_document_requirement|crewflow|S,I,U,D,T,R,G
+table|staff_document|crewflow_app|S,I
+table|staff_document|crewflow|S,I,U,D,T,R,G
 table|staff_profile|crewflow_app|S,I,U,D
 table|staff_profile|crewflow|S,I,U,D,T,R,G
+table|staff_role_rate|crewflow_app|S,I,D
+table|staff_role_rate|crewflow|S,I,U,D,T,R,G
+table|staff_time_off|crewflow_app|S,I
+table|staff_time_off|crewflow|S,I,U,D,T,R,G
 table|stored_file|crewflow_app|S,I,U
 table|stored_file|crewflow|S,I,U,D,T,R,G
 table|upgrade_migration|crewflow_app|
@@ -1189,8 +1298,12 @@ worker-delta|execute|worker_claim_statement_dispatch(integer)|true
 worker-delta|execute|worker_delete_expired_invited_user(uuid)|true
 worker-delta|execute|worker_expire_account_invites(integer)|true
 worker-delta|execute|worker_release_dispatch_claim(text,uuid,uuid,integer)|true
-ws|acl|attendance_correction|crewflow_app|DELETE,INSERT,SELECT,UPDATE
+ws|acl|attendance_break|crewflow_app|INSERT,SELECT
+ws|acl|attendance_break|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
+ws|acl|attendance_correction|crewflow_app|INSERT,SELECT
 ws|acl|attendance_correction|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
+ws|acl|attendance_sync_receipt|crewflow_app|INSERT,SELECT
+ws|acl|attendance_sync_receipt|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
 ws|acl|attendance|crewflow_app|DELETE,INSERT,SELECT,UPDATE
 ws|acl|attendance|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
 ws|acl|job_offer|crewflow_app|DELETE,INSERT,SELECT,UPDATE
@@ -1231,7 +1344,9 @@ ws|acl|venue_role_rate|crewflow_app|DELETE,INSERT,SELECT,UPDATE
 ws|acl|venue_role_rate|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
 ws|acl|venue|crewflow_app|DELETE,INSERT,SELECT,UPDATE
 ws|acl|venue|crewflow|DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE
+ws|bound|attendance_break|attendance_break_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|attendance_correction|attendance_correction_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
+ws|bound|attendance_sync_receipt|attendance_sync_receipt_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|attendance|attendance_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|job_offer|job_offer_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|job_role|job_role_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
@@ -1252,6 +1367,9 @@ ws|bound|user_note|user_note_workspace_bound|CHECK (((workspace_id IS NOT NULL) 
 ws|bound|venue_manager_staff|venue_manager_staff_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|venue_role_rate|venue_role_rate_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
 ws|bound|venue|venue_workspace_bound|CHECK (((workspace_id IS NOT NULL) AND (workspace_id = '<workspace_id>'::uuid)))|validated=true
+ws|column|attendance_break.end_source|crewflow_app|UPDATE
+ws|column|attendance_break.ended_at|crewflow_app|UPDATE
+ws|column|attendance_break.updated_at|crewflow_app|UPDATE
 ws|column|payroll_record.approved_at|crewflow_app|UPDATE
 ws|column|payroll_record.approved_by|crewflow_app|UPDATE
 ws|column|payroll_record.rejected_at|crewflow_app|UPDATE
@@ -1281,7 +1399,13 @@ ws|column|payslip.paid_by|crewflow_app|UPDATE
 ws|column|payslip.payment_reference|crewflow_app|UPDATE
 ws|column|payslip.updated_at|crewflow_app|UPDATE
 ws|column|payslip.version|crewflow_app|UPDATE
-ws|fk|attendance_correction|attendance_correction_attendance_id_fkey|FOREIGN KEY (attendance_id) REFERENCES workspace_*.attendance(id) ON DELETE CASCADE
+ws|fk|attendance_break|attendance_break_attendance_id_fkey|FOREIGN KEY (attendance_id) REFERENCES workspace_*.attendance(id) ON DELETE RESTRICT
+ws|fk|attendance_break|attendance_break_staff_workspace_fkey|FOREIGN KEY (staff_profile_id, workspace_id) REFERENCES workspace_*.staff_profile(id, workspace_id)
+ws|fk|attendance_correction|attendance_correction_attendance_id_fkey|FOREIGN KEY (attendance_id) REFERENCES workspace_*.attendance(id) ON DELETE RESTRICT
+ws|fk|attendance_sync_receipt|attendance_sync_receipt_attendance_id_fkey|FOREIGN KEY (attendance_id) REFERENCES workspace_*.attendance(id) ON DELETE RESTRICT
+ws|fk|attendance_sync_receipt|attendance_sync_receipt_break_id_fkey|FOREIGN KEY (break_id) REFERENCES workspace_*.attendance_break(id) ON DELETE RESTRICT
+ws|fk|attendance_sync_receipt|attendance_sync_receipt_shift_workspace_fkey|FOREIGN KEY (shift_id, workspace_id) REFERENCES workspace_*.shift(id, workspace_id) ON DELETE RESTRICT
+ws|fk|attendance_sync_receipt|attendance_sync_receipt_staff_workspace_fkey|FOREIGN KEY (staff_profile_id, workspace_id) REFERENCES workspace_*.staff_profile(id, workspace_id) ON DELETE RESTRICT
 ws|fk|attendance|attendance_shift_assignment_id_fkey|FOREIGN KEY (shift_assignment_id) REFERENCES workspace_*.shift_assignment(id) ON DELETE CASCADE
 ws|fk|attendance|attendance_shift_assignment_workspace_fkey|FOREIGN KEY (shift_assignment_id, workspace_id) REFERENCES workspace_*.shift_assignment(id, workspace_id)
 ws|fk|attendance|attendance_shift_id_fkey|FOREIGN KEY (shift_id) REFERENCES workspace_*.shift(id) ON DELETE CASCADE
@@ -1337,14 +1461,28 @@ ws|fk|venue_role_rate|venue_role_rate_job_role_id_fkey|FOREIGN KEY (job_role_id)
 ws|fk|venue_role_rate|venue_role_rate_venue_id_fkey|FOREIGN KEY (venue_id) REFERENCES workspace_*.venue(id) ON DELETE CASCADE
 ws|fk|venue_role_rate|venue_role_rate_venue_workspace_fkey|FOREIGN KEY (venue_id, workspace_id) REFERENCES workspace_*.venue(id, workspace_id)
 ws|fk|venue|venue_photo_file_id_fkey|FOREIGN KEY (photo_file_id) REFERENCES core.stored_file(id) ON DELETE SET NULL
+ws|owner|i|attendance_break_attendance_idx|crewflow
+ws|owner|i|attendance_break_no_overlap_excl|crewflow
+ws|owner|i|attendance_break_one_open_uidx|crewflow
+ws|owner|i|attendance_break_pkey|crewflow
+ws|owner|i|attendance_break_staff_workspace_idx|crewflow
+ws|owner|i|attendance_break_workspace_id_idx|crewflow
 ws|owner|i|attendance_correction_attendance_idx|crewflow
 ws|owner|i|attendance_correction_pkey|crewflow
+ws|owner|i|attendance_offline_idx|crewflow
 ws|owner|i|attendance_one_active_per_staff|crewflow
 ws|owner|i|attendance_pkey|crewflow
 ws|owner|i|attendance_post_shift_due|crewflow
 ws|owner|i|attendance_shift_assignment_id_key|crewflow
 ws|owner|i|attendance_shift_idx|crewflow
 ws|owner|i|attendance_staff_history_idx|crewflow
+ws|owner|i|attendance_sync_receipt_attendance_idx|crewflow
+ws|owner|i|attendance_sync_receipt_break_idx|crewflow
+ws|owner|i|attendance_sync_receipt_key|crewflow
+ws|owner|i|attendance_sync_receipt_pkey|crewflow
+ws|owner|i|attendance_sync_receipt_shift_idx|crewflow
+ws|owner|i|attendance_sync_receipt_staff_idx|crewflow
+ws|owner|i|attendance_sync_receipt_workspace_id_idx|crewflow
 ws|owner|i|attendance_workspace_id_idx|crewflow
 ws|owner|i|job_offer_batch_idx|crewflow
 ws|owner|i|job_offer_created_by_sent_at_idx|crewflow
@@ -1437,7 +1575,9 @@ ws|owner|i|venue_role_rate_venue_role_idx|crewflow
 ws|owner|i|venue_role_rate_workspace_id_idx|crewflow
 ws|owner|i|venue_search_vector_idx|crewflow
 ws|owner|i|venue_workspace_id_idx|crewflow
+ws|owner|r|attendance_break|crewflow
 ws|owner|r|attendance_correction|crewflow
+ws|owner|r|attendance_sync_receipt|crewflow
 ws|owner|r|attendance|crewflow
 ws|owner|r|job_offer|crewflow
 ws|owner|r|job_role|crewflow
@@ -1458,8 +1598,13 @@ ws|owner|r|user_note|crewflow
 ws|owner|r|venue_manager_staff|crewflow
 ws|owner|r|venue_role_rate|crewflow
 ws|owner|r|venue|crewflow
-ws|policy|attendance_correction|attendance_correction_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
-ws|policy|attendance|attendance_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
+ws|policy|attendance_break|attendance_break_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance_break.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) AND (EXISTS ( SELECT 1 FROM workspace_*.attendance a WHERE ((a.id = attendance_break.attendance_id) AND (a.staff_profile_id = attendance_break.staff_profile_id) AND (a.organisation_id = attendance_break.organisation_id) AND (a.workspace_id = attendance_break.workspace_id) AND (a.status = ANY (ARRAY['clocked_in'::text, 'on_break'::text]))))))
+ws|policy|attendance_break|attendance_break_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((current_setting('rab.actor_type'::text, true) = 'worker'::text) OR (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance_break.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) OR (EXISTS ( SELECT 1 FROM (((workspace_*.attendance a JOIN workspace_*.shift s ON ((s.id = a.shift_id))) JOIN workspace_*.manager_venue mv ON ((mv.venue_id = s.venue_id))) JOIN core.manager_profile mp ON ((mp.id = mv.manager_profile_id))) WHERE ((a.id = attendance_break.attendance_id) AND (s.organisation_id = core.current_org()) AND (s.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()))))))|check=<none>
+ws|policy|attendance_break|attendance_break_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM workspace_*.attendance a WHERE ((a.id = attendance_break.attendance_id) AND (a.status = ANY (ARRAY['clocked_in'::text, 'on_break'::text, 'missing_clock_out'::text]))))) AND ((EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance_break.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) OR (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM (((workspace_*.attendance a JOIN workspace_*.shift s ON ((s.id = a.shift_id))) JOIN workspace_*.manager_venue mv ON ((mv.venue_id = s.venue_id))) JOIN core.manager_profile mp ON ((mp.id = mv.manager_profile_id))) WHERE ((a.id = attendance_break.attendance_id) AND (s.organisation_id = core.current_org()) AND (s.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()))))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
+ws|policy|attendance_correction|attendance_correction_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM workspace_*.attendance a WHERE (a.id = attendance_correction.attendance_id))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM workspace_*.attendance a WHERE (a.id = attendance_correction.attendance_id))))
+ws|policy|attendance_sync_receipt|attendance_sync_receipt_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (user_id = core.current_uid()) AND (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance_sync_receipt.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) AND ((attendance_id IS NULL) OR (EXISTS ( SELECT 1 FROM workspace_*.attendance a WHERE ((a.id = attendance_sync_receipt.attendance_id) AND (a.staff_profile_id = attendance_sync_receipt.staff_profile_id))))) AND ((break_id IS NULL) OR (EXISTS ( SELECT 1 FROM workspace_*.attendance_break b WHERE ((b.id = attendance_sync_receipt.break_id) AND (b.staff_profile_id = attendance_sync_receipt.staff_profile_id))))) AND ((shift_id IS NULL) OR (EXISTS ( SELECT 1 FROM workspace_*.shift_assignment sa WHERE ((sa.shift_id = attendance_sync_receipt.shift_id) AND (sa.staff_profile_id = attendance_sync_receipt.staff_profile_id))))))
+ws|policy|attendance_sync_receipt|attendance_sync_receipt_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((current_setting('rab.actor_type'::text, true) = 'worker'::text) OR (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance_sync_receipt.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) OR (EXISTS ( SELECT 1 FROM ((workspace_*.shift s JOIN workspace_*.manager_venue mv ON ((mv.venue_id = s.venue_id))) JOIN core.manager_profile mp ON ((mp.id = mv.manager_profile_id))) WHERE ((s.id = attendance_sync_receipt.shift_id) AND (s.organisation_id = core.current_org()) AND (s.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()))))))|check=<none>
+ws|policy|attendance|attendance_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((current_setting('rab.actor_type'::text, true) = 'worker'::text) OR (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) OR (EXISTS ( SELECT 1 FROM ((workspace_*.shift s JOIN workspace_*.manager_venue mv ON ((mv.venue_id = s.venue_id))) JOIN core.manager_profile mp ON ((mp.id = mv.manager_profile_id))) WHERE ((s.id = attendance.shift_id) AND (s.organisation_id = core.current_org()) AND (s.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()))))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((current_setting('rab.actor_type'::text, true) = 'worker'::text) OR (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = attendance.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))) OR (EXISTS ( SELECT 1 FROM ((workspace_*.shift s JOIN workspace_*.manager_venue mv ON ((mv.venue_id = s.venue_id))) JOIN core.manager_profile mp ON ((mp.id = mv.manager_profile_id))) WHERE ((s.id = attendance.shift_id) AND (s.organisation_id = core.current_org()) AND (s.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()))))))
 ws|policy|job_offer|job_offer_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|job_role|job_role_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|manager_venue|manager_venue_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
@@ -1473,11 +1618,11 @@ ws|policy|payroll_run_line|payroll_run_line_select|PERMISSIVE|{public}|SELECT|us
 ws|policy|payroll_run|payroll_run_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND (status = 'prepared'::text) AND (prepared_by = core.current_uid()))
 ws|policy|payroll_run|payroll_run_select|PERMISSIVE|{public}|SELECT|using=(((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))))) OR ((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace())))|check=<none>
 ws|policy|payroll_run|payroll_run_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))))
-ws|policy|payslip_document|payslip_document_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND (uploaded_by = core.current_uid()))
+ws|policy|payslip_document|payslip_document_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND (uploaded_by = core.current_uid()) AND (NOT (EXISTS ( SELECT 1 FROM (workspace_*.payslip ps JOIN workspace_*.staff_profile sp ON ((sp.id = ps.staff_profile_id))) WHERE ((ps.id = payslip_document.payslip_id) AND (sp.user_id = core.current_uid()))))))
 ws|policy|payslip_document|payslip_document_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM (workspace_*.payslip ps JOIN workspace_*.staff_profile sp ON ((sp.id = ps.staff_profile_id))) WHERE ((ps.id = payslip_document.payslip_id) AND (sp.user_id = core.current_uid()) AND (sp.workspace_id = core.current_workspace()))))))|check=<none>
 ws|policy|payslip|payslip_insert|PERMISSIVE|{public}|INSERT|using=<none>|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND (EXISTS ( SELECT 1 FROM workspace_*.payroll_run r WHERE ((r.id = payslip.run_id) AND (r.status = 'finalised'::text) AND (r.organisation_id = core.current_org()) AND (r.workspace_id = core.current_workspace())))))
 ws|policy|payslip|payslip_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) OR (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = payslip.staff_profile_id) AND (sp.user_id = core.current_uid()) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace()))))))|check=<none>
-ws|policy|payslip|payslip_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND ((paid_by IS NULL) OR (NOT (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = payslip.staff_profile_id) AND (sp.user_id = payslip.paid_by) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))))))
+ws|policy|payslip|payslip_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.workspace_id = core.current_workspace()) AND (mp.type <> 'venue'::text)))) AND ((paid_by IS NULL) OR (NOT (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = payslip.staff_profile_id) AND (sp.user_id = payslip.paid_by) AND (sp.organisation_id = core.current_org()) AND (sp.workspace_id = core.current_workspace())))))) AND (NOT (EXISTS ( SELECT 1 FROM workspace_*.staff_profile sp WHERE ((sp.id = payslip.staff_profile_id) AND (sp.user_id = core.current_uid()))))))
 ws|policy|replacement_request|replacement_request_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|shift_assignment|shift_assignment_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|shift_report|shift_report_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
@@ -1490,7 +1635,7 @@ ws|policy|staff_profile|staff_profile_insert|PERMISSIVE|{public}|INSERT|using=<n
 ws|policy|staff_profile|staff_profile_member_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND core.member_holds_workspace_permission(workspace_id, 'staff.view'::text))|check=<none>
 ws|policy|staff_profile|staff_profile_org_admin_picker|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (current_setting('rab.admin_scope'::text, true) = 'venue_team'::text) AND (NOT (EXISTS ( SELECT 1 FROM (core.user_permission_override upo JOIN core.permission op ON ((op.id = upo.permission_id))) WHERE ((upo.user_id = core.current_uid()) AND (upo.organisation_id = core.current_org()) AND (op.key = 'manager.manage'::text) AND (upo.effect = 'revoke'::text))))) AND ((EXISTS ( SELECT 1 FROM (core.user_permission_override upo JOIN core.permission op ON ((op.id = upo.permission_id))) WHERE ((upo.user_id = core.current_uid()) AND (upo.organisation_id = core.current_org()) AND (op.key = 'manager.manage'::text) AND (upo.effect = 'grant'::text)))) OR (EXISTS ( SELECT 1 FROM (((core.user_role ur JOIN core.role r ON ((r.id = ur.role_id))) JOIN core.role_permission rp ON ((rp.role_id = ur.role_id))) JOIN core.permission p ON ((p.id = rp.permission_id))) WHERE ((ur.user_id = core.current_uid()) AND (ur.organisation_id = core.current_org()) AND (p.key = 'manager.manage'::text))))))|check=<none>
 ws|policy|staff_profile|staff_profile_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((user_id = core.current_uid()) OR (workspace_id IN ( SELECT mp.workspace_id FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()))))))|check=<none>
-ws|policy|staff_profile|staff_profile_shift_team_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (current_setting('rab.role'::text, true) = 'staff'::text) AND (EXISTS ( SELECT 1 FROM ((workspace_*.shift_assignment peer JOIN workspace_*.shift_assignment own ON (((own.shift_id = peer.shift_id) AND (own.organisation_id = peer.organisation_id) AND (own.workspace_id = peer.workspace_id)))) JOIN workspace_*.shift s ON (((s.id = peer.shift_id) AND (s.organisation_id = peer.organisation_id) AND (s.workspace_id = peer.workspace_id)))) WHERE ((peer.staff_profile_id = staff_profile.id) AND (peer.organisation_id = core.current_org()) AND (peer.workspace_id = core.current_workspace()) AND (peer.shift_id = (NULLIF(current_setting('rab.team_shift_id'::text, true), ''::text))::uuid) AND (own.staff_profile_id = (NULLIF(current_setting('rab.team_staff_id'::text, true), ''::text))::uuid) AND (own.status = 'confirmed'::text) AND (peer.status = 'confirmed'::text) AND (s.status <> ALL (ARRAY['cancelled'::text, 'completed'::text]))))))|check=<none>
+ws|policy|staff_profile|staff_profile_shift_team_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ('staff'::text = ANY (string_to_array(current_setting('rab.role'::text, true), ','::text))) AND (EXISTS ( SELECT 1 FROM ((workspace_*.shift_assignment peer JOIN workspace_*.shift_assignment own ON (((own.shift_id = peer.shift_id) AND (own.organisation_id = peer.organisation_id) AND (own.workspace_id = peer.workspace_id)))) JOIN workspace_*.shift s ON (((s.id = peer.shift_id) AND (s.organisation_id = peer.organisation_id) AND (s.workspace_id = peer.workspace_id)))) WHERE ((peer.staff_profile_id = staff_profile.id) AND (peer.organisation_id = core.current_org()) AND (peer.workspace_id = core.current_workspace()) AND (peer.shift_id = (NULLIF(current_setting('rab.team_shift_id'::text, true), ''::text))::uuid) AND (own.staff_profile_id = (NULLIF(current_setting('rab.team_staff_id'::text, true), ''::text))::uuid) AND (own.status = 'confirmed'::text) AND (peer.status = 'confirmed'::text) AND (s.status <> ALL (ARRAY['cancelled'::text, 'completed'::text]))))))|check=<none>
 ws|policy|staff_profile|staff_profile_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((user_id = core.current_uid()) OR (workspace_id IN ( SELECT mp.workspace_id FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.type <> 'venue'::text))))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND ((user_id = core.current_uid()) OR (workspace_id IN ( SELECT mp.workspace_id FROM core.manager_profile mp WHERE ((mp.user_id = core.current_uid()) AND (mp.organisation_id = core.current_org()) AND (mp.type <> 'venue'::text))))))
 ws|policy|staff_profile|staff_profile_worker_scan|PERMISSIVE|{public}|SELECT|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=<none>
 ws|policy|user_note|user_note_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
@@ -1500,7 +1645,9 @@ ws|policy|venue_manager_staff|venue_manager_staff_vm_select|PERMISSIVE|{public}|
 ws|policy|venue_manager_staff|venue_manager_staff_vm_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM ((core.manager_profile mp JOIN workspace_*.manager_venue mv ON ((mv.manager_profile_id = mp.id))) JOIN workspace_*.venue v ON ((v.id = mv.venue_id))) WHERE ((mp.id = venue_manager_staff.manager_profile_id) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.workspace_id = core.current_workspace()) AND (mp.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (v.workspace_id = core.current_workspace()) AND (v.organisation_id = core.current_org())))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM ((core.manager_profile mp JOIN workspace_*.manager_venue mv ON ((mv.manager_profile_id = mp.id))) JOIN workspace_*.venue v ON ((v.id = mv.venue_id))) WHERE ((mp.id = venue_manager_staff.manager_profile_id) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.workspace_id = core.current_workspace()) AND (mp.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (v.workspace_id = core.current_workspace()) AND (v.organisation_id = core.current_org())))))
 ws|policy|venue_role_rate|venue_role_rate_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|venue|venue_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
+ws|rls|attendance_break|enable=true|force=true
 ws|rls|attendance_correction|enable=true|force=true
+ws|rls|attendance_sync_receipt|enable=true|force=true
 ws|rls|attendance|enable=true|force=true
 ws|rls|job_offer|enable=true|force=true
 ws|rls|job_role|enable=true|force=true
@@ -1527,8 +1674,12 @@ ws|schema|acl|rab_secure_owner|CREATE,USAGE
 ws|schema|crewflow_app|usage=true|create=false
 ws|schema|crewflow|usage=true|create=true
 ws|schema|owner|rab_secure_owner
-ws|table|attendance_correction|crewflow_app|S,I,U,D
+ws|table|attendance_break|crewflow_app|S,I
+ws|table|attendance_break|crewflow|S,I,U,D,T,R,G
+ws|table|attendance_correction|crewflow_app|S,I
 ws|table|attendance_correction|crewflow|S,I,U,D,T,R,G
+ws|table|attendance_sync_receipt|crewflow_app|S,I
+ws|table|attendance_sync_receipt|crewflow|S,I,U,D,T,R,G
 ws|table|attendance|crewflow_app|S,I,U,D
 ws|table|attendance|crewflow|S,I,U,D,T,R,G
 ws|table|job_offer|crewflow_app|S,I,U,D
@@ -1569,7 +1720,18 @@ ws|table|venue_role_rate|crewflow_app|S,I,U,D
 ws|table|venue_role_rate|crewflow|S,I,U,D,T,R,G
 ws|table|venue|crewflow_app|S,I,U,D
 ws|table|venue|crewflow|S,I,U,D,T,R,G
+ws|trigger|attendance_break|attendance_break_guard_delete|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_break|attendance_break_guard_truncate|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_break|attendance_break_guard_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_break|attendance_break_write_guard|enabled=O|core.attendance_break_write_guard()
+ws|trigger|attendance_correction|attendance_correction_insert_only_delete|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_correction|attendance_correction_insert_only_truncate|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_correction|attendance_correction_insert_only_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_sync_receipt|attendance_sync_receipt_insert_only_delete|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_sync_receipt|attendance_sync_receipt_insert_only_truncate|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|attendance_sync_receipt|attendance_sync_receipt_insert_only_update|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|attendance|attendance_post_shift_reset|enabled=O|core.reset_attendance_post_shift()
+ws|trigger|attendance|attendance_staff_punch_guard|enabled=O|core.attendance_staff_punch_guard()
 ws|trigger|payroll_record|_payroll_record_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_record|_payroll_record_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_record|_payroll_record_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
@@ -1584,10 +1746,15 @@ ws|trigger|payroll_run_line|_payroll_run_line_grant_parity_update|enabled=O|core
 ws|trigger|payroll_run|_payroll_run_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payroll_run|_payroll_run_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|payroll_run|payroll_run_transition_guard|enabled=O|core.payroll_run_transition_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip_document|_payslip_document_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip|_payslip_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip|_payslip_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()
 ws|trigger|payslip|_payslip_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|shift_assignment|staff_write_guard|enabled=O|core.staff_write_guard()
+ws|trigger|shift_report|staff_write_guard|enabled=O|core.staff_write_guard()
 ws|trigger|shift_staff_review|_shift_staff_review_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()
+ws|trigger|shift|staff_write_guard|enabled=O|core.staff_write_guard()
+ws|trigger|venue|staff_write_guard|enabled=O|core.staff_write_guard()

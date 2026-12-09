@@ -45,7 +45,10 @@ COPY . .
 # dependency graph builds those first automatically, no explicit ordering
 # needed here (verified: rab-worker's package.json declares the dependency,
 # Nx infers the build-order edge from it).
-RUN npx nx run-many -t build -p rab-server,rab-worker,rab-shared,rab-ui
+# @rab/ui is not built (Phase X XM-07): no runtime package depends on it (it is a front-end library) and the runtime stage
+# does not copy it. Its package.json is still copied into deps/worker-modules above: `yarn install --immutable` needs every
+# workspace manifest to match the lockfile.
+RUN npx nx run-many -t build -p rab-server,rab-worker,rab-shared
 # OWNER-DB-ULTIMATE Part B3: the release version (root package.json, MAJOR.MINOR.PATCH) is baked into the image as
 # CREWFLOW_APP_VERSION. A build argument that differs from package.json fails the build (one source of truth).
 ARG CREWFLOW_APP_VERSION
@@ -92,12 +95,14 @@ RUN set -eu; \
 # H1: any group/other write bit a package tarball shipped with is cleared here (only the offending entries are touched,
 # so this stage does not rewrite the whole tree); the final stage then re-verifies the whole of /app.
 # node-gyp: Yarn injects `node-gyp: npm:latest` into the lockfile entry of every package with a native build (argon2,
-# node-addon-api, msgpackr-extract, fsevents), and `focus --production` keeps it. It is install-time only (argon2 loads its
-# prebuilt addon through node-gyp-build; this image compiles nothing and has no toolchain), and it drags in tar,
-# tinyglobby, picomatch 4, undici 8, ... `runtime-deps.cjs prune` cuts the edges to its RUNTIME_PRUNE list (node-gyp) and
-# removes every package then unreachable from the named --root workspaces (explicit; a missing root refuses), keeping
-# anything a runtime package also reaches; it refuses if kept code loads a package it would remove. The final stage's
-# import scan, --forbid and the image gate's in-image native-addon smoke (argon2, msgpackr-extract) prove the result.
+# node-addon-api, msgpackr-extract, fsevents), and `focus --production` keeps it. The root package.json `resolutions`
+# pin it to node-gyp 13.0.1 with tar 8.1.4 and a local patch (.yarn/patches) that lets it run on tar 8. It is
+# install-time only (argon2 loads its prebuilt addon through node-gyp-build; this image compiles nothing and has no
+# toolchain), and it drags in tar, tinyglobby, picomatch 4, undici 8, ... `runtime-deps.cjs prune` cuts the edges to its
+# RUNTIME_PRUNE list (node-gyp) and removes every package then unreachable from the named --root workspaces (explicit; a
+# missing root refuses), keeping anything a runtime package also reaches; it refuses if kept code loads a package it
+# would remove. The final stage's import scan, --forbid and the image gate's in-image native-addon smoke (argon2,
+# msgpackr-extract) prove the result.
 FROM deps AS runtime-modules
 RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tmp/runtime-deps.cjs \
     set -eu; \
