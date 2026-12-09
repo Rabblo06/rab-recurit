@@ -48,38 +48,45 @@ export class ManagerController {
   }
 
   @Post('bulk-email')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   bulkEmail(@AuthUser() ctx: AuthContext, @Body() dto: BulkEmailDto) {
     return this.managerService.bulkEmail(ctx, dto);
   }
 
   @Patch(':id')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   update(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: UpdateManagerDto) {
     return this.managerService.update(ctx, id, dto);
   }
 
   @Post(':id/deactivate')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   deactivate(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.setActive(ctx, id, false);
   }
 
   @Post(':id/reactivate')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   reactivate(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.setActive(ctx, id, true);
   }
 
   /** Wave 5 — named action archiveManagerProfile (deactivate first; never self / current Initial Manager). */
   @Post(':id/archive')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   archive(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
     return this.managerService.archive(ctx, id);
   }
 
   /** Wave 5 — named action restoreManagerProfile. */
   @Post(':id/restore')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   restore(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
     return this.managerService.restore(ctx, id);
   }
 
   @Post(':id/reset-password')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
   @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
   resetPassword(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
@@ -93,6 +100,7 @@ export class ManagerController {
   }
 
   @Patch(':id/pending-email')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
   changePendingEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangePendingEmailDto) {
     return this.managerService.changePendingEmail(ctx, id, dto);
@@ -107,6 +115,7 @@ export class ManagerController {
 
   /** General "change email" — active or pending, one mutation either way. */
   @Patch(':id/email')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   changeEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangeEmailDto) {
     return this.managerService.changeEmail(ctx, id, dto);
   }
@@ -118,16 +127,19 @@ export class ManagerController {
   }
 
   @Get(':id/notes')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   listNotes(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.listNotes(ctx, id);
   }
 
   @Post(':id/notes')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   addNote(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: AddNoteDto) {
     return this.managerService.addNote(ctx, id, dto);
   }
 
   @Get(':id/emails')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   listEmails(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.listEmails(ctx, id);
   }
@@ -154,6 +166,7 @@ export class ManagerController {
 
   /** P2.8 — step-up reauth: `currentPassword` is required and verified before anything else runs. */
   @Delete(':id')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
   deleteUser(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: StepUpReauthDto) {
     return this.managerService.deleteUser(ctx, id, dto.currentPassword);
@@ -164,6 +177,7 @@ export class ManagerController {
    * reauth: `currentPassword` is required; the service re-checks MANAGER_MANAGE and the CEO carve-out.
    */
   @Post(':id/erase-personal-data')
+  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
   erasePersonalData(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: StepUpReauthDto) {
     return this.managerService.erasePersonalData(ctx, id, dto.currentPassword);

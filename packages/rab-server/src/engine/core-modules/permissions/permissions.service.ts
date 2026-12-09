@@ -62,7 +62,12 @@ export class PermissionsService {
     const effective: ReadonlySet<string> = snapshotIsThisIdentity
       ? snapshot.effectivePermissions
       : await this.tenantContext.runInTenantContext(ctx, (manager) => this.effectivePermissionsTx(manager, ctx));
-    return Object.fromEntries(flags.map((flag) => [flag, effective.has(flag)])) as Record<F, boolean>;
+    const hints = Object.fromEntries(flags.map((flag) => [flag, effective.has(flag)])) as Record<F, boolean>;
+    // Decision 101 (F5): `manager.manage` is reported as its EFFECTIVE scope — a workspace-less caller without an explicit
+    // grant cannot use the organisation-admin routes it opens, so the console must not offer them.
+    const manage = PermissionFlag.MANAGER_MANAGE as F;
+    if (hints[manage] === true && !(await this.orgAdminScopeAllowed(ctx))) hints[manage] = false;
+    return hints;
   }
 
   /**

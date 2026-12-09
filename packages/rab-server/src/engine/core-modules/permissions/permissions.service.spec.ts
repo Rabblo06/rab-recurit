@@ -125,6 +125,24 @@ describe('PermissionsService org-admin scope (owner decision 101)', () => {
   });
 });
 
+describe('PermissionsService.displayHints: manager.manage reports its effective scope (decision 101, F5)', () => {
+  const snap = (workspaceId: string | null) => ({ userId: 'user-1', organisationId: 'org-1', workspaceId, effectivePermissions: new Set(['manager.manage']) });
+
+  it('a workspace-less caller holding manager.manage only through a role sees it as false', async () => {
+    const service = buildService(undefined, 1);
+    const hints = await service.displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const);
+    expect(hints).toEqual({ 'manager.manage': false });
+  });
+
+  it('an explicit grant keeps it true; a workspace-bound caller is unchanged with no extra query', async () => {
+    expect(await buildService('grant', 0).displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    const tenantContext = { runInTenantContext: jest.fn() } as unknown as TenantContextService;
+    const bound = new PermissionsService(tenantContext);
+    expect(await bound.displayHints({ ...ctx, workspaceId: 'ws-1', security: snap('ws-1') } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    expect(tenantContext.runInTenantContext).not.toHaveBeenCalled();
+  });
+});
+
 describe('PermissionsService.displayHints (SC-05, GET /auth/capabilities)', () => {
   const flags = ['staff.view', 'payroll.approve', 'offer.send'] as const;
   const snapshot = (over: Partial<{ userId: string; organisationId: string; workspaceId: string | null }> = {}) => ({
