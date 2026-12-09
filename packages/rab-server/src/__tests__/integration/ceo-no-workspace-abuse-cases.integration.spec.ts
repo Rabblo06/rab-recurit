@@ -106,6 +106,30 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     expect(seen.filter((s) => strict.has(s.path) && s.status !== 404 && s.status !== 403)).toEqual([]);
   });
 
+  it('control: the owning Manager gets the same records over HTTP (the sweep above is not vacuous for them)', async () => {
+    const token = await factory.login(owner);
+    for (const path of ['/staff', `/staff/${staff.profileId}`, '/venues', `/venues/${venueId}`]) {
+      const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
+      expect({ path, status: res.status, leaked: leaks(res.body).length > 0 }).toEqual({ path, status: 200, leaked: true });
+    }
+  });
+
+  it('ABUSE (no existence oracle): a real record of the other Manager and a random id get the same status and body', async () => {
+    const token = await factory.login(ceo);
+    const missing = '00000000-0000-4000-8000-00000000d101';
+    for (const [real, fake] of [
+      [`/staff/${staff.profileId}`, `/staff/${missing}`],
+      [`/venues/${venueId}`, `/venues/${missing}`],
+    ]) {
+      const a = await http().get(`/rest/v1${real}`).set('Authorization', `Bearer ${token}`);
+      const b = await http().get(`/rest/v1${fake}`).set('Authorization', `Bearer ${token}`);
+      expect({ status: a.status, body: JSON.stringify(a.body).split(real).join('<id>') }).toEqual({
+        status: b.status,
+        body: JSON.stringify(b.body).split(fake).join('<id>'),
+      });
+    }
+  });
+
   it('ABUSE: global search and the dashboard return nothing of the other Manager', async () => {
     const token = await factory.login(ceo);
     for (const path of ['/search?q=D101', `/search?q=${encodeURIComponent(staff.email)}`, '/dashboard/summary']) {
@@ -168,20 +192,29 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     expect(seen).toEqual({ venue: 1, staff: 1 });
   });
 
-  it('organisation-admin path (decision 0d): the CEO reads another Manager\'s venues only through organisation-wide manager.manage, and a revoke closes it', async () => {
-    const venuesOfVm = async () => http().get(`/rest/v1/managers/${vm.profileId}/venues`).set('Authorization', `Bearer ${await factory.login(ceo)}`);
-    const allowed = await venuesOfVm();
+  it('organisation-admin paths (decision 0d): the CEO reaches them only through organisation-wide manager.manage, and a per-user revoke closes every one', async () => {
+    const orgAdminPaths = [
+      `/managers/${vm.profileId}/venues`,
+      `/managers/${owner.profileId}/timeline`,
+      `/org-admin/venue-managers/${vm.profileId}/staff`,
+      `/org-admin/venue-managers/${vm.profileId}/assignable-staff`,
+    ];
+    const get = async (path: string) => http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${await factory.login(ceo)}`);
+    const allowed = await get(orgAdminPaths[0]!);
     expect(allowed.status).toBe(200);
     expect((allowed.body as Array<{ id: string }>).map((v) => v.id)).toContain(venueId);
+    // These read the TARGET's workspace by design (0d); a workspace-less CEO holds them by default through the CEO role.
+    for (const path of orgAdminPaths.slice(1)) expect({ path, status: (await get(path)).status }).toEqual({ path, status: 200 });
 
     await admin.query(
       `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = $3`,
       [ceo.userId, ceo.organisationId, PermissionFlag.MANAGER_MANAGE],
     );
     try {
-      const refused = await venuesOfVm();
-      expect([403, 404]).toContain(refused.status);
-      expect(leaks(refused.body)).toEqual([]);
+      for (const path of orgAdminPaths) {
+        const refused = await get(path);
+        expect({ path, refused: [403, 404].includes(refused.status), leaks: leaks(refused.body) }).toEqual({ path, refused: true, leaks: [] });
+      }
     } finally {
       await admin.query(`DELETE FROM core.user_permission_override WHERE user_id = $1`, [ceo.userId]);
     }
