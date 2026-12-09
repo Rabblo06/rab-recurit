@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { WORKSPACE_MEMBER_DIRECTORY_FUNCTION_SQL } from './admin-member-directory-sql';
-import { R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS } from './secure-owner-invariants';
+import { R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, R4_REVIEWED_LATER_ADDITIONS, secureOwnerInvariantViolations, R4_TABLES_SQL } from './secure-owner-invariants';
 import {
   EXPECTED_MEMBER_DIRECTORY_ROLE_VIEW_FUNCTION,
   MEMBER_DIRECTORY_ROLE_VIEW_DOWN_SQL,
@@ -86,11 +86,22 @@ describe('WorkspaceMemberDirectoryRoleView SQL (decision 103)', () => {
     expect(block.indexOf("upo.effect = 'grant'")).toBeLessThan(block.indexOf('core.user_role ur'));
   });
 
-  it('R4 lists the three tables the block reads that rab_secure_owner does not own', () => {
-    for (const t of ['permission', 'role_permission', 'user_permission_override', 'role', 'user_role']) {
-      expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).toContain(t);
-    }
-    expect([...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS].sort()).toEqual([...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS]);
+  it('R4: the three tables the block reads are reviewed later additions (allowed, not required); role and user_role stay frozen', () => {
+    expect(R4_REVIEWED_LATER_ADDITIONS).toEqual(['permission', 'role_permission', 'user_permission_override']);
+    for (const t of R4_REVIEWED_LATER_ADDITIONS) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).not.toContain(t);
+    for (const t of ['role', 'user_role']) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).toContain(t);
+  });
+
+  it('R4 diff: before this migration (fresh install) and after it both pass; any other table still fails as added; a frozen table still fails as removed', async () => {
+    const run = (r4: string[]) =>
+      secureOwnerInvariantViolations(async (sql) => (sql === R4_TABLES_SQL ? r4.map((relname) => ({ relname })) : [])).then((lines) =>
+        lines.filter((l) => l.startsWith('r4-')),
+      );
+    const frozen = [...R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS];
+    expect(await run(frozen)).toEqual([]);
+    expect(await run([...frozen, ...R4_REVIEWED_LATER_ADDITIONS])).toEqual([]);
+    expect(await run([...frozen, 'shift'])).toEqual(['r4-table-added|shift|not in the reviewed list']);
+    expect(await run(frozen.filter((t) => t !== 'role'))).toEqual(['r4-table-removed|role|reviewed list is stale']);
   });
 
   it('the pre-flight refuses missing objects, a re-run and an undo of nothing', () => {

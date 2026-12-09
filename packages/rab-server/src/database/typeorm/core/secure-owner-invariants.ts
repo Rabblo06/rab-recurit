@@ -29,27 +29,31 @@
  * functions and operators the definers call.
  */
 
-/**
- * R4 — frozen 2026-10-28 (Phase 0b). Any difference, addition or removal, fails until reviewed.
- * Owner decision 103 (2026-12-09, §62): + permission, role_permission, user_permission_override, read by the role.view check in
- * core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786723700000).
- */
+/** R4 — frozen 2026-10-28 (Phase 0b). Any difference, addition or removal, fails until reviewed. */
 export const R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS: readonly string[] = [
   'ai_usage_daily',
   'audit_log',
   'host_label_claim',
   'manager_profile',
   'organisation_ai_setting',
-  'permission',
   'platform_config',
   'reserved_host_label',
   'role',
-  'role_permission',
-  'user_permission_override',
   'user_role',
   'workspace_membership',
   'workspace_schema_registry',
 ];
+
+/**
+ * R4 additions reviewed AFTER Phase 0b, each by the owner with its migration: a rab_secure_owner definer may read these
+ * crewflow-owned tables (no `r4-table-added`). Unlike the frozen list they are not REQUIRED to be reached: every historical
+ * migration runs secureOwnerInvariantViolations() with this code, and on a fresh install the migrations before the one that
+ * introduces the read would otherwise fail with `r4-table-removed`. That migration's own post-condition proves the read is
+ * in place. Any table not in either list still fails as `r4-table-added`.
+ *   - permission, role_permission, user_permission_override: owner decision 103 (2026-12-09, §62), the role.view check in
+ *     core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786723700000).
+ */
+export const R4_REVIEWED_LATER_ADDITIONS: readonly string[] = ['permission', 'role_permission', 'user_permission_override'];
 
 /**
  * Phase D, review findings E-2 + N-1 (owner-approved 2026-11-01): each pointer trigger function binds itself to its
@@ -320,11 +324,11 @@ type Query = (sql: string) => Promise<Array<Record<string, unknown>>>;
 /** All violations, including drift of the two frozen lists. Empty array = all invariants hold. */
 export async function secureOwnerInvariantViolations(query: Query): Promise<string[]> {
   const out = (await query(SECURE_OWNER_INVARIANT_VIOLATIONS_SQL)).map((r) => String(r.line));
-  const diff = (label: string, actual: string[], frozen: readonly string[]) => {
-    for (const a of actual) if (!frozen.includes(a)) out.push(`${label}-added|${a}|not in the reviewed list`);
+  const diff = (label: string, actual: string[], frozen: readonly string[], allowedLater: readonly string[] = []) => {
+    for (const a of actual) if (!frozen.includes(a) && !allowedLater.includes(a)) out.push(`${label}-added|${a}|not in the reviewed list`);
     for (const f of frozen) if (!actual.includes(f)) out.push(`${label}-removed|${f}|reviewed list is stale`);
   };
-  diff('r4-table', (await query(R4_TABLES_SQL)).map((r) => String(r.relname)), R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS);
+  diff('r4-table', (await query(R4_TABLES_SQL)).map((r) => String(r.relname)), R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS, R4_REVIEWED_LATER_ADDITIONS);
   for (const r of await query(R4_PHASE_D_MISSING_PAIRS_SQL)) {
     out.push(`r4-phase-d-pair-missing|core.${String(r.fn)}()|its live body no longer binds itself to ${String(r.tbl)} (TG_TABLE_NAME)`);
   }

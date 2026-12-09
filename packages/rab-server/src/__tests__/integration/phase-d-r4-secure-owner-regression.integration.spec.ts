@@ -51,8 +51,11 @@ describe('Phase D R4: the exemption is exactly the four reviewed (function, own 
 
   it('no table-wide exemption exists: none of the four tables is in the frozen R4 list, and no other R4 export exists', () => {
     for (const p of PAIRS) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).not.toContain(p.table);
+    // Decision 103: the reviewed later additions never include a Phase D pair table either.
+    for (const p of PAIRS) expect(invariants.R4_REVIEWED_LATER_ADDITIONS).not.toContain(p.table);
+    expect(invariants.R4_REVIEWED_LATER_ADDITIONS).toEqual(['permission', 'role_permission', 'user_permission_override']);
     expect(Object.keys(invariants).filter((k) => /R4/.test(k)).sort()).toEqual(
-      ['R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS', 'R4_PHASE_D_MISSING_PAIRS_SQL', 'R4_PHASE_D_TRIGGER_PAIRS', 'R4_TABLES_SQL'].sort(),
+      ['R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS', 'R4_PHASE_D_MISSING_PAIRS_SQL', 'R4_PHASE_D_TRIGGER_PAIRS', 'R4_REVIEWED_LATER_ADDITIONS', 'R4_TABLES_SQL'].sort(),
     );
     expect(REVIEWED_DYNAMIC_SQL_SECURE_DEFINERS).toEqual(['core.provision_workspace_schema(pg_catalog.uuid)']);
   });

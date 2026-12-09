@@ -13073,8 +13073,10 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `workspace_directory_definer_select` policy still limits the read to the bound organisation and workspace.
 - **Privilege change (reviewed):** `GRANT SELECT ON core.user_permission_override TO rab_secure_owner` (NOLOGIN; reached only
   through its own definers). The table keeps FORCE RLS; its tenant SELECT policy (`organisation_id = core.current_org()`)
-  applies to rab_secure_owner too. R4 (`secure-owner-invariants.ts`) grows by `permission`, `role_permission` and
-  `user_permission_override` — crewflow-owned tables a rab_secure_owner definer now reads (decision 103 a). This widens the
+  applies to rab_secure_owner too. `permission`, `role_permission` and `user_permission_override` — crewflow-owned tables a
+  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITIONS` in `secure-owner-invariants.ts`:
+  allowed (no `r4-table-added`) but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
+  this one still pass their invariant check on a fresh install; any other table still fails). This widens the
   accepted R4 residual (crewflow can attach expressions to these tables that would run as rab_secure_owner when the definer
   reads them) until `crewflow` stops being a runtime login (E6 / Phase B), exactly as for the tables already listed.
   No runtime login gains a privilege; owner, SECURITY DEFINER, VOLATILE, `search_path = pg_catalog, pg_temp` and the ACL
@@ -13083,7 +13085,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   or whose override row names another organisation, is refused (both predicates pin `core.current_org()`).
 - **Tests:** `workspace-member-directory-role-view-sql.spec.ts` (the block is byte-for-byte the approved SQL; the new body
   is the previous body plus that block only; down() restores the previous body exactly; ordering membership → role.view →
-  pagination → setting → read; pre-flight and post-condition report every drift; R4 lists the three tables),
+  pagination → setting → read; pre-flight and post-condition report every drift; the three tables are allowed-not-required R4 additions, fresh install and upgrade both pass, any other table still fails),
   `member-directory.integration.spec.ts` (ABUSE: Staff gets 403 on the route and from the service and 42501 from the
   definer itself; custom members with and without `staff.view` get 42501; a `revoke` override on the workspace owner is
   refused by the definer and the service; a `grant` override lets a member without the role in, in both; an override or
