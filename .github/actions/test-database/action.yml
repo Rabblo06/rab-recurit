@@ -1,0 +1,107 @@
+name: Owner-login test database (build once, restore per shard)
+description: >-
+  CI audit 2026-12-09 (D). mode=build (one job per workflow run): starts the disposable cluster, builds the test database
+  the owner-login way with ALL of its checks (twenty-mode-check.ts ci-db: the real provider SQL, the migrate child as
+  crewflow_owner, ledger = chain, 1786721330000 absent, B3, reachability, BC-17, golden posture), stops the cluster
+  cleanly and uploads its data directory as the artifact <name>, with a manifest (image reference, HWS mode, commit, the
+  archive's SHA-256). mode=restore (each test shard): downloads <name>, checks the manifest against this job (same
+  commit, same pinned image, same HWS mode, same archive hash), starts the same image on that data directory with NEW
+  passwords (.github/actions/disposable-postgres restore-archive), and re-runs the head-state checks plus a login of
+  crewflow_owner as itself (twenty-mode-check.ts ci-db-verify) before any suite runs. Either mode writes
+  ${RUNNER_TEMP}/test-database.env (OWNER_DB=<name>) exactly as the inline build did. Needs the workspace libraries built
+  (the harness imports @rab/shared) and runs in the job's environment, so HWS_RUNTIME_ENABLED is the job's.
+
+inputs:
+  mode:
+    description: build | restore
+    required: true
+  name:
+    description: Artifact name (one per HWS mode per run)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Refuse an unknown mode
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        NAME: ${{ inputs.name }}
+      run: |
+        case "$MODE" in build|restore) ;; *) echo "test-database: mode must be build or restore" >&2; exit 1 ;; esac
+        [[ "$NAME" =~ ^test-db-[a-z0-9-]+$ ]] || { echo "test-database: bad artifact name" >&2; exit 1; }
+
+    # ---------------------------------------------------------------------------------------------------------- build
+    - if: inputs.mode == 'build'
+      uses: ./.github/actions/disposable-postgres
+    - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
+      if: inputs.mode == 'build'
+      shell: bash
+      env:
+        TWENTY_PG_CONTAINER: disposable-postgres
+        TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+    - name: Snapshot the stopped cluster
+      if: inputs.mode == 'build'
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="${RUNNER_TEMP}/test-db-artifact"
+        mkdir -p "$out"
+        # A clean shutdown (the image's stop signal is a fast shutdown: checkpoint, then exit), so the copy needs no
+        # crash recovery and holds exactly the committed state the checks above passed on.
+        docker stop -t 120 disposable-postgres > /dev/null
+        [ "$(docker inspect -f '{{.State.ExitCode}}' disposable-postgres)" = 0 ] || { echo "the cluster did not shut down cleanly" >&2; exit 1; }
+        docker logs disposable-postgres 2>&1 | tail -n 5 | grep -q 'database system is shut down' || { echo "no clean-shutdown line in the cluster log" >&2; exit 1; }
+        docker cp disposable-postgres:/var/lib/postgresql/data - | zstd -q -T0 -3 -o "$out/pgdata.tar.zst"
+        cp "${RUNNER_TEMP}/test-database.env" "$out/test-database.env"
+        {
+          echo "commit=${GITHUB_SHA}"
+          echo "image=$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" postgres-16)"
+          echo "hws=${HWS_RUNTIME_ENABLED:-unset}"
+          echo "sha256=$(sha256sum "$out/pgdata.tar.zst" | cut -d' ' -f1)"
+        } > "$out/manifest"
+        cat "$out/manifest" "$out/test-database.env"
+        ls -l "$out"
+        docker rm -f disposable-postgres > /dev/null
+    - if: inputs.mode == 'build'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}/test-db-artifact/
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+
+    # -------------------------------------------------------------------------------------------------------- restore
+    - if: inputs.mode == 'restore'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}/test-db-artifact
+    - name: Check the snapshot belongs to this run, image and HWS mode
+      if: inputs.mode == 'restore'
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="${RUNNER_TEMP}/test-db-artifact"
+        m() { sed -n "s/^$1=//p" "$dir/manifest"; }
+        want_image="$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" postgres-16)"
+        [ "$(m commit)" = "${GITHUB_SHA}" ] || { echo "snapshot built from another commit" >&2; exit 1; }
+        [ "$(m image)" = "${want_image}" ] || { echo "snapshot built on another PostgreSQL image" >&2; exit 1; }
+        [ "$(m hws)" = "${HWS_RUNTIME_ENABLED:-unset}" ] || { echo "snapshot built in HWS mode $(m hws), this job runs ${HWS_RUNTIME_ENABLED:-unset}" >&2; exit 1; }
+        [ "$(sha256sum "$dir/pgdata.tar.zst" | cut -d' ' -f1)" = "$(m sha256)" ] || { echo "snapshot archive hash mismatch" >&2; exit 1; }
+        grep -Eq '^OWNER_DB=[a-z0-9_]+$' "$dir/test-database.env" || { echo "snapshot has no database name" >&2; exit 1; }
+        cp "$dir/test-database.env" "${RUNNER_TEMP}/test-database.env"
+        cat "$dir/manifest"
+    - if: inputs.mode == 'restore'
+      uses: ./.github/actions/disposable-postgres
+      with:
+        restore-archive: ${{ runner.temp }}/test-db-artifact/pgdata.tar.zst
+    - name: Re-verify the restored test database (head-state checks, crewflow_owner logs in as itself)
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        TWENTY_PG_CONTAINER: disposable-postgres
+        TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db-verify

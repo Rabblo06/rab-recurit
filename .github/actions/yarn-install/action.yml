@@ -1,10 +1,17 @@
 name: Yarn install
-description: Sets up Node + Corepack and runs a cached, immutable Yarn install
+description: >-
+  Sets up Node + Corepack and installs the workspace dependencies. CI audit 2026-12-09 (E): node_modules and
+  .yarn/install-state.gz are cached under a key of the OS, the exact Node version, yarn.lock and every input that can
+  change what `yarn install` links (the Yarn release, patches, .yarnrc.yml, the root and workspace manifests). On an EXACT
+  hit the install is skipped: the restored tree is byte-for-byte what `yarn install --immutable` produced for the same
+  inputs. Anything else (a partial hit or a miss) runs `yarn install --immutable` as before and then saves the fresh tree
+  right after the install, before any build or test step can write into node_modules.
 
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      id: node
       with:
         node-version-file: .nvmrc
 
@@ -12,12 +19,37 @@ runs:
       shell: bash
       run: corepack enable
 
+    - name: node_modules cache key
+      id: key
+      shell: bash
+      env:
+        NODE_VERSION: ${{ steps.node.outputs.node-version }}
+        INPUTS_HASH: ${{ hashFiles('yarn.lock', '.yarnrc.yml', '.yarn/releases/**', '.yarn/patches/**', 'package.json', 'packages/*/package.json') }}
+      run: |
+        set -euo pipefail
+        # Fail closed: without a Node version or an input hash the key could match a tree built for something else.
+        [ -n "${NODE_VERSION}" ] && [ -n "${INPUTS_HASH}" ] || { echo "cannot compute the node_modules cache key" >&2; exit 1; }
+        echo "prefix=node-modules-v1-${RUNNER_OS}-${RUNNER_ARCH}-node${NODE_VERSION}-" >> "$GITHUB_OUTPUT"
+        echo "key=node-modules-v1-${RUNNER_OS}-${RUNNER_ARCH}-node${NODE_VERSION}-${INPUTS_HASH}" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: modules
+      with:
+        path: |
+          node_modules
+          .yarn/install-state.gz
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}
+
     - name: Get Yarn cache directory
+      if: steps.modules.outputs.cache-hit != 'true'
       id: yarn-cache-dir
       shell: bash
       run: echo "dir=$(yarn config get cacheFolder)" >> "$GITHUB_OUTPUT"
 
-    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.modules.outputs.cache-hit != 'true'
       with:
         path: ${{ steps.yarn-cache-dir.outputs.dir }}
         key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
@@ -25,5 +57,21 @@ runs:
           yarn-${{ runner.os }}-
 
     - name: Install dependencies
+      if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
       run: yarn install --immutable
+
+    - name: Reuse the cached install (exact key)
+      if: steps.modules.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        KEY: ${{ steps.key.outputs.key }}
+      run: echo "node_modules restored for ${KEY}; yarn install skipped"
+
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.modules.outputs.cache-hit != 'true'
+      with:
+        path: |
+          node_modules
+          .yarn/install-state.gz
+        key: ${{ steps.key.outputs.key }}

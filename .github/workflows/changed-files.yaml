@@ -26,18 +26,27 @@ permissions:
 jobs:
   filter:
     runs-on: ubuntu-latest
+    # A scheduled or manual run has no change to compare: it runs every suite (CI audit 2026-12-09, owner decision 5:
+    # main and nightly run everything). The `all` step answers 'true' for every output; the filter does not run.
     outputs:
-      server: ${{ steps.filter.outputs.server }}
-      worker: ${{ steps.filter.outputs.worker }}
-      front: ${{ steps.filter.outputs.front }}
-      mobile: ${{ steps.filter.outputs.mobile }}
-      shared: ${{ steps.filter.outputs.shared }}
-      ui: ${{ steps.filter.outputs.ui }}
-      docker: ${{ steps.filter.outputs.docker }}
-      e2e: ${{ steps.filter.outputs.e2e }}
+      server: ${{ steps.all.outputs.server || steps.filter.outputs.server }}
+      worker: ${{ steps.all.outputs.worker || steps.filter.outputs.worker }}
+      front: ${{ steps.all.outputs.front || steps.filter.outputs.front }}
+      mobile: ${{ steps.all.outputs.mobile || steps.filter.outputs.mobile }}
+      shared: ${{ steps.all.outputs.shared || steps.filter.outputs.shared }}
+      ui: ${{ steps.all.outputs.ui || steps.filter.outputs.ui }}
+      docker: ${{ steps.all.outputs.docker || steps.filter.outputs.docker }}
+      e2e: ${{ steps.all.outputs.e2e || steps.filter.outputs.e2e }}
     steps:
+      - name: Scheduled or manual run, every suite
+        id: all
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          for k in server worker front mobile shared ui docker e2e; do echo "$k=true"; done >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         id: filter
         with:
           filters: |
@@ -64,6 +73,11 @@ jobs:
               - '.github/actions/**'
               # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
               - '.github/ci-images/**'
+              # CI audit 2026-12-09: the shard sequencer, its timings refresher and the affected-test selection (and their
+              # tests) decide which server tests run where; a change to them must run the suites they drive.
+              - 'tools/jest-duration-sequencer*'
+              - 'tools/jest-shard-timings.cjs'
+              - 'tools/ci-affected-tests*'
             # Source of each package plus everything it imports (the Nx project graph: server -> shared, emails;
             # worker -> server; front -> shared, ui). The *-lib keys are anchors; the outputs below add the triggers that
             # must not spread to other packages (root manifests, CI wiring, the package's own workflow file).
@@ -150,6 +164,11 @@ jobs:
               - '.github/actions/**'
               # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
               - '.github/ci-images/**'
+              # CI audit 2026-12-09: the shard sequencer, its timings refresher and the affected-test selection (and their
+              # tests) decide which server tests run where; a change to them must run the suites they drive.
+              - 'tools/jest-duration-sequencer*'
+              - 'tools/jest-shard-timings.cjs'
+              - 'tools/ci-affected-tests*'
               - 'package.json'
               - 'yarn.lock'
               - 'nx.json'

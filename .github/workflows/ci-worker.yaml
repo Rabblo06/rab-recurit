@@ -1,12 +1,22 @@
 name: ci-worker
 
+# CI audit 2026-12-09 (owner decisions D, 6): pull requests run `test` and `phase-d`; push to main, the nightly schedule
+# and a manual run also run the HWS-off and search_path-trap variants. The HWS-on test database is built once per run
+# (`prepare`, every owner-login check included) and restored, re-verified, in `test`, `phase-d` and
+# `test-search-path-trap` (.github/actions/test-database). `test-hws-off` is the only user of an HWS-off database, so it
+# still builds its own. "ci-worker gate" is the one required check; it always reports.
+
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '41 2 * * *' # nightly 02:41 UTC: every variant on main
+  workflow_dispatch:
 
 concurrency:
-  group: ci-worker-${{ github.ref }}
+  # The event is part of the group: the nightly run on main must not cancel (or be cancelled by) a push run on main.
+  group: ci-worker-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -16,8 +26,33 @@ jobs:
   changed:
     uses: ./.github/workflows/changed-files.yaml
 
-  test:
+  # The HWS-on test database for `test`, `phase-d` and `test-search-path-trap`.
+  prepare:
     needs: changed
+    if: needs.changed.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries (the migration harness imports them)
+        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - uses: ./.github/actions/test-database
+        with:
+          mode: build
+          name: test-db-hws-on
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
+
+  test:
+    needs: [changed, prepare]
     if: needs.changed.outputs.worker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -61,18 +96,16 @@ jobs:
       # depends on ^build, and rab-server's build is `tsc -p tsconfig.app.json`); its full lint (app + spec configs) runs in
       # ci-server, whose filter includes every path that can change rab-server (a subset of this workflow's worker filter).
       - run: npx nx run-many -t lint -p rab-worker,rab-shared
-      - uses: ./.github/actions/disposable-postgres
       # Owner-login architecture (owner decision 2026-11-04): the suites run on a database built the way every install is
       # now built: the provider SQL (01-crewflow-owner.sql, psql as the cluster superuser) and Agent 1's migrate child as
       # crewflow_owner, followed by the head-state checks (ledger = chain, 1786721330000 absent, B3, reachability, golden
-      # posture). The legacy restricted-migrator build (CF-41) keeps its own job in ci-migration-security.yaml until
-      # the separated-mode retirement, Phase X X5.1 / LEGACY-NAMES-PLAN PR F.
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      # posture). Built once in `prepare`; restored here with new passwords and the head-state checks re-run before the
+      # suites (CI audit D). The legacy restricted-migrator build (CF-41) keeps its own job in ci-migration-security.yaml
+      # until the separated-mode retirement, Phase X X5.1 / LEGACY-NAMES-PLAN PR F.
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
       # P5: no browser install. The Worker renders report PDFs natively (queues/rab-reports/render-pdf.util.ts); a test
       # that needed Chromium here would fail, which is the point (check-no-browser-in-worker.cjs above also refuses one).
       - name: Worker tests
@@ -120,7 +153,7 @@ jobs:
   # ledger does not contain it and phase-d-ci-suite-check.cjs refuses any other PHASE_D_D5 value. That checker also proves
   # the required suites actually ran (passed > 0) rather than skipped, from jest's JSON result.
   phase-d:
-    needs: changed
+    needs: [changed, prepare]
     if: needs.changed.outputs.worker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -148,19 +181,17 @@ jobs:
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries (the database build imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/disposable-postgres
       # Owner-login architecture: E5's gated Phase D suites now run "Phase D under one login" (M0-H F2). The in-place gates
       # accept only crewflow_owner, so the separated crewflow_worker login is refused at Worker boot (deploy 852c8991:
       # "connects as crewflow_worker, a schema role ... Every process connects as crewflow_owner"). The database is the
-      # owner-login install (ci-db) and TEST_DATABASE_WORKER_URL is the owner URL (twenty-test-env.cjs
-      # --worker-login-is-owner). Suites that assert the separated crewflow_worker identity or its exclusive privileges are
-      # I/P-class differences: they are migrated through the behaviour-change catalogue (BC-08/BC-10), never flipped.
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      # owner-login install (ci-db, built once in `prepare` and re-verified here) and TEST_DATABASE_WORKER_URL is the owner
+      # URL (twenty-test-env.cjs --worker-login-is-owner). Suites that assert the separated crewflow_worker identity or its
+      # exclusive privileges are I/P-class differences: they are migrated through the behaviour-change catalogue
+      # (BC-08/BC-10), never flipped.
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
       - name: The gated migration 1786721330000 is NOT in the ledger (PHASE_D_D5=before is the real state)
         run: |
           set -euo pipefail
@@ -208,9 +239,11 @@ jobs:
         run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
 
   # Part C1: the legacy HWS OFF mode for the Worker suites, until C4 (see ci-server.yaml test-hws-off).
+  # Owner decision 2026-12-09 (6): push to main and the nightly schedule only. The only job on an HWS-off database, so it
+  # builds its own (a shared build would cost one more runner for no reuse).
   test-hws-off:
     needs: changed
-    if: needs.changed.outputs.worker == 'true'
+    if: needs.changed.outputs.worker == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
@@ -259,11 +292,11 @@ jobs:
 
   # Part C2 (HWS-AUDIT-C2-SIZING.md §7 layer 2): the worker suites with every binder binding search_path = '' (the test-only
   # trap CREWFLOW_TEST_SEARCH_PATH_TRAP, refused outside NODE_ENV=test). Any unqualified table then fails with 42P01.
-  # REQUIRED since C2-7 (the ratchet baseline is empty and every suite passes under the trap): a failure fails the workflow.
-  # The owner adds "test-search-path-trap" (ci-worker) to branch protection.
+  # A failure fails the workflow (and the gate) wherever it runs. Owner decision 2026-12-09 (6): push to main and the
+  # nightly schedule only, not pull requests.
   test-search-path-trap:
-    needs: changed
-    if: needs.changed.outputs.worker == 'true'
+    needs: [changed, prepare]
+    if: needs.changed.outputs.worker == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
@@ -288,13 +321,10 @@ jobs:
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/disposable-postgres
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
       - name: Worker tests under the search_path trap
         run: |
           set -euo pipefail
@@ -313,24 +343,31 @@ jobs:
   # One always-reporting status for branch protection. A skipped matrix job never reports its expanded names
   # ("test (1)", ...), so a PR the change filter skips could never satisfy those required checks. This job always runs:
   # it fails if a required job failed or was cancelled, and accepts "skipped" only when `changed` succeeded and its
-  # filter output(s) (worker) said there was nothing to run; when the filter said run, every job must succeed.
+  # filter output(s) (worker) said there was nothing to run; when the filter said run, every job must succeed, EXCEPT
+  # the main/nightly-only jobs on a pull request, which are skipped there (owner decision 2026-12-09, 6); if one does
+  # run on a pull request it must still succeed.
   ci-worker-gate:
     name: ci-worker gate
-    needs: [changed, test, test-hws-off, phase-d, test-search-path-trap]
+    needs: [changed, prepare, test, test-hws-off, phase-d, test-search-path-trap]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every required ci-worker job succeeded, or was skipped by the change filter
+      - name: Every required ci-worker job succeeded, or was skipped by the change filter or the event
         env:
           RESULTS: ${{ toJSON(needs) }}
           # The changed-files outputs this workflow's `if:` conditions read: the suites run when any of them is 'true'.
           FILTER_OUTPUTS: worker
+          EVENT: ${{ github.event_name }}
+          # Jobs that run on push to main and on the nightly schedule only: on a pull request they are skipped by design.
+          NOT_ON_PULL_REQUESTS: test-hws-off test-search-path-trap
         run: |
           python3 - <<'EOF'
           import json, os, sys
           needs = json.loads(os.environ['RESULTS'])
           keys = os.environ['FILTER_OUTPUTS'].split()
+          event = os.environ['EVENT']
+          not_on_pr = set(os.environ['NOT_ON_PULL_REQUESTS'].split())
           for k, v in sorted(needs.items()):
               print(f"{k}: {v['result']}")
           changed = needs.get('changed') or {}
@@ -339,16 +376,36 @@ jobs:
               sys.exit(1)
           outputs = changed.get('outputs') or {}
           flags = {k: outputs.get(k) for k in keys}
-          print(f"change filter outputs: {flags}")
+          print(f"event: {event}; change filter outputs: {flags}")
           if not flags or any(v not in ('true', 'false') for v in flags.values()):
               print(f"::error::change filter outputs are missing or not 'true'/'false': {flags}")
               sys.exit(1)
-          should_run = 'true' in flags.values()
-          allowed = ('success',) if should_run else ('success', 'skipped')
-          jobs = {k: v['result'] for k, v in needs.items() if k != 'changed'}
-          bad = {k: r for k, r in jobs.items() if r not in allowed}
-          if not jobs or bad:
-              print(f"::error::required jobs did not {'succeed' if should_run else 'succeed or skip'}: {bad}")
+          missing = not_on_pr - set(needs)
+          if missing:
+              print(f"::error::the gate does not depend on {sorted(missing)}")
               sys.exit(1)
-          print('the change filter ' + ('ran the suites and every one succeeded' if should_run else 'skipped the suites (no relevant change)'))
+          should_run = 'true' in flags.values()
+          if event in ('schedule', 'workflow_dispatch') and not should_run:
+              print(f"::error::a {event} run must run every suite, but the filter said nothing to run")
+              sys.exit(1)
+          jobs = {k: v['result'] for k, v in needs.items() if k != 'changed'}
+          bad = {}
+          for k, r in jobs.items():
+              if not should_run:
+                  allowed = ('success', 'skipped')
+              elif event == 'pull_request' and k in not_on_pr:
+                  allowed = ('skipped', 'success')
+              else:
+                  allowed = ('success',)
+              if r not in allowed:
+                  bad[k] = r
+          if not jobs or bad:
+              print(f"::error::required jobs did not end as required for this event: {bad}")
+              sys.exit(1)
+          if not should_run:
+              print('the change filter skipped the suites (no relevant change)')
+          elif event == 'pull_request':
+              print('every pull-request job succeeded; the HWS-off and search_path-trap variants run on main and nightly')
+          else:
+              print('every job, including the HWS-off and search_path-trap variants, succeeded')
           EOF
