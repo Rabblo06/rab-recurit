@@ -52,7 +52,7 @@ Why restoring is the only way back: 0.6.0 adds the upgrade logbook (`core.upgrad
 
 Set every required variable in the hosting platform's secret store. See [Environment configuration](/developers/environment-configuration). The API and the Worker need the same application settings, including the same `APP_SECRET`. Neither receives `PG_DATABASE_URL`: it goes to the one-shot `db-setup` service only. The Worker takes no provisioner URL: it provisions in-process on the same owner login (`CREWFLOW_PROVISIONER_*` is refused). There is no `rab-migrate` step and no `.env.migrate`: the API migrates on start under the migration lock.
 
-`CREWFLOW_PROVISIONER_ENABLED` and the other `CREWFLOW_PROVISIONER_*` names are refused on the Worker: provisioning always runs in-process. `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` sets how often it polls, as a whole number from 5 to 120 (default 60); production and QA pin 5. Any other value refuses to start.
+`CREWFLOW_PROVISIONER_ENABLED` and the other `CREWFLOW_PROVISIONER_*` names are refused on the Worker: provisioning always runs in-process. Provisioning is woken on demand by the API after each workspace commit; `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` sets the safety sweep that catches a lost wake, as a whole number from 5 to 3600 (default 300, doubling while empty up to four times that, at most 3600); production and QA set 300. Any other value refuses to start.
 
 ## CI
 

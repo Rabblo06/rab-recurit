@@ -208,9 +208,9 @@ test('Part F2 (security review L3): dev and QA size db-setup and the Worker exac
   }
 });
 
-test('production and image compose: the Worker provisions in-process at the pinned 5 s', { skip }, () => {
+test('production and image compose: the Worker provisions in-process, woken on demand, with the 300 s safety sweep', { skip }, () => {
   for (const rel of ['packages/rab-docker/docker-compose.production.yml', 'packages/rab-docker/docker-compose.image.yml']) {
-    assert.equal(serviceEnv(rel, 'rab-worker').env.WORKSPACE_PROVISIONER_INTERVAL_SECONDS, '5', rel);
+    assert.equal(serviceEnv(rel, 'rab-worker').env.WORKSPACE_PROVISIONER_INTERVAL_SECONDS, '300', rel);
   }
 });
 

@@ -448,6 +448,9 @@ async function bootstrap(): Promise<void> {
     createQueueProducerConnection(redisUrl),
     'shift-statement publish',
   );
+  // Idle-quiet G: the crewflow-workspace-provisioning consumer wakes the in-process provisioning cycle through this target;
+  // it is pointed at the loops once they exist (below). Consumers only run after the last start-up gate, after that.
+  const workspaceProvisioningWake: { wake(): void } = { wake: () => undefined };
   appContext.get(WorkerDependencies).provide({
     logger,
     runtimeDataSource,
@@ -473,6 +476,7 @@ async function bootstrap(): Promise<void> {
     // Phase D-Q4b: trigger outcome counters on the fail-fast client (a Redis outage rejects at once, never queues).
     timerTriggerOutcomes: redisTimerTriggerOutcomeRecorder(scanTicksRedis),
     timerTriggers: appContext.get(TimerTriggerQueueService),
+    workspaceProvisioningWake,
   });
 
   // Processor discovery (BullMQ migration M2): every scan and consumer handler is a `@Process` method on a `@Processor`
@@ -838,14 +842,16 @@ async function bootstrap(): Promise<void> {
   }
 
   // Workspace provisioning (T4, set up above): its loops are registered only now, after every other start-up gate (Redis
-  // preflight, wake-listener identity) — `runtime.every` runs the first cycle, tenant DDL, at once. Its own identity check
-  // (session probe + SET ROLE crewflow) is still a gate: it runs inside this step, before any loop is registered.
+  // preflight, wake-listener identity) — their first cycle, tenant DDL, runs at once (then on demand and on the safety
+  // sweep, idle-quiet G). Its own identity check (session probe + SET ROLE crewflow) is still a gate: it runs inside this
+  // step, before any loop is registered.
   const provisioningLoops: WorkspaceProvisioningLoopsHandle = await bootStep('workspace provisioning', () => startWorkspaceProvisioningLoops({
     pg,
     endpoint: 'primary',
     runtime: provisioningRuntime,
     logger,
     intervalMs: provisioningInterval.intervalMs,
+    maxSweepIntervalMs: provisioningInterval.maxIntervalMs,
     expectedMigrations: gateReport.expectedMigrations ?? [],
     production: isProductionProcess('worker', process.env),
     actAsCrewflow: true,
@@ -853,7 +859,13 @@ async function bootstrap(): Promise<void> {
     dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
   }));
   refusalHold.onRefusal(() => provisioningLoops.close());
-  logger.log(`workspace provisioning: in-process on the owner login (interval ${provisioningInterval.intervalSeconds}s)`);
+  // Idle-quiet G: the API's wake jobs reach the loops from here on (before this, a wake is a no-op: the loops' own first
+  // cycle, which runs as soon as they start, covers anything committed earlier).
+  workspaceProvisioningWake.wake = () => provisioningLoops.wake();
+  logger.log(
+    `workspace provisioning: in-process on the owner login, on demand (API wake) with a safety sweep every ${provisioningInterval.intervalSeconds}s ` +
+      `(backing off to ${provisioningInterval.maxIntervalMs / 1000}s while nothing is pending); no session held between cycles`,
+  );
 
   // Phase D wave 2 — OD-2: event mode only (poll mode constructs nothing and never queries it). Samples
   // pg_notification_queue_usage() at the backstop cadence on the existing runtime pool (cluster-wide value; no new
