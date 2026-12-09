@@ -23,6 +23,8 @@ const mockDb = {
   statements: [] as string[],
   created: 0,
   ended: 0,
+  /** Another provisioner (a second replica) holds the provisioning advisory lock. */
+  lockBusy: false,
   /** Resolves a hold placed on the next provisionWorkspaceSchema call (to test wakes arriving mid-cycle). */
   hold: null as Promise<void> | null,
 };
@@ -47,7 +49,7 @@ jest.mock('pg', () => {
           rows: [
             {
               migrationCount: names.length,
-              migrationsSha256: names.length ? sha(names.join(',')) : null,
+              migrationsSha256: names.length ? sha(names.join('\n')) : null,
               provisionFunctionSha256: mockDb.prosrc === null ? null : sha(mockDb.prosrc),
             },
           ],
@@ -55,7 +57,7 @@ jest.mock('pg', () => {
       }
       if (text === 'SELECT name FROM core.migrations') return { rows: mockDb.ledger.map((name) => ({ name })) };
       if (text.includes('p.prosrc AS "prosrc"')) return { rows: mockDb.prosrc === null ? [] : [{ prosrc: mockDb.prosrc }] };
-      if (text.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+      if (text.includes('pg_try_advisory_lock')) return { rows: [{ locked: !mockDb.lockBusy }] };
       if (text.includes('worker_list_pending_workspace_schemas')) return { rows: mockDb.pending.slice(0, 10).map((workspace_id) => ({ workspace_id })) };
       if (text.includes('pg_advisory_unlock')) return { rows: [{ pg_advisory_unlock: true }] };
       throw new Error(`unexpected statement in the fake database: ${text.slice(0, 80)}`);
@@ -88,7 +90,9 @@ import { provisionWorkspaceSchema } from '@rab/server/database/typeorm/workspace
 import { PROVISION_FUNCTION_MODULE_VERSIONS } from '@rab/server/database/typeorm/workspace-schema/provision-function-versions';
 import { codeWorkspaceStructureLevel, declaredProvisionLiterals } from '@rab/server/engine/core-modules/upgrade/workspace-structure-level';
 import { WorkerRuntime } from '../../core/runtime/worker-runtime';
-import { nextSweepDelayMs, startWorkspaceProvisioningLoops, WorkspaceProvisioningLoopsHandle } from './workspace-provisioning.loops';
+import { PROVISIONING_LOCK_WAIT_MS } from './workspace-provisioning.job';
+import { WorkspaceProvisioningWakeConsumer } from './workspace-provisioning-wake.processors';
+import { nextSweepDelayMs, PROVISIONING_WAKE_RETRY_LIMIT, PROVISIONING_WAKE_RETRY_MS, startWorkspaceProvisioningLoops, WorkspaceProvisioningLoopsHandle } from './workspace-provisioning.loops';
 
 const EXPECTED = ['CoreSchema1786000000000', 'Identity1786000000100', 'Workspaces1786000000200'];
 const LATEST_LITERAL = Object.entries({ ...PROVISION_FUNCTION_MODULE_VERSIONS, ...declaredProvisionLiterals() }).find(([, level]) => level === codeWorkspaceStructureLevel())![0];
@@ -138,7 +142,7 @@ describe('Idle-quiet G: on-demand workspace provisioning, quiet at idle', () => 
 
   beforeEach(() => {
     jest.useFakeTimers();
-    Object.assign(mockDb, { ledger: [...EXPECTED], prosrc: BODY, pending: [], statements: [], created: 0, ended: 0, hold: null });
+    Object.assign(mockDb, { ledger: [...EXPECTED], prosrc: BODY, pending: [], statements: [], created: 0, ended: 0, hold: null, lockBusy: false });
     errors.length = 0;
     (provisionWorkspaceSchema as jest.Mock).mockClear();
   });
@@ -213,6 +217,50 @@ describe('Idle-quiet G: on-demand workspace provisioning, quiet at idle', () => 
     await tick(0);
     expect(discoveries()).toBe(during + 1); // exactly one follow-up cycle for three wakes
     expect((provisionWorkspaceSchema as jest.Mock).mock.calls.map((c) => c[1])).toEqual([WS_A, WS_B]);
+  });
+
+  it('review L1: a wake whose cycle finds the lock busy (another replica) gets a follow-up after 30 s, well before the 300 s sweep', async () => {
+    await start();
+    mockDb.lockBusy = true; // another provisioner holds the lock for the whole bounded wait
+    mockDb.pending = [WS_A];
+    handle!.wake();
+    await tick(PROVISIONING_LOCK_WAIT_MS + 1_000); // the woken cycle skips: lock busy, nothing built, the wake job is gone
+    expect(provisionWorkspaceSchema).not.toHaveBeenCalled();
+    mockDb.lockBusy = false; // the other replica finished
+    await tick(PROVISIONING_WAKE_RETRY_MS);
+    expect(provisionWorkspaceSchema).toHaveBeenCalledWith(expect.anything(), WS_A, undefined);
+    expect(PROVISIONING_LOCK_WAIT_MS + 1_000 + PROVISIONING_WAKE_RETRY_MS).toBeLessThan(SWEEP / 4);
+    expect(open()).toBe(0);
+  });
+
+  it('review L1: the follow-ups are bounded; a lock that stays busy hands the request back to the safety sweep (no 30 s loop forever)', async () => {
+    await start();
+    mockDb.lockBusy = true;
+    mockDb.pending = [WS_A];
+    const identityChecks = () => mockDb.statements.filter((t) => t === 'SELECT current_user::text AS who').length;
+    const before = identityChecks();
+    handle!.wake();
+    const perCycle = PROVISIONING_LOCK_WAIT_MS + PROVISIONING_WAKE_RETRY_MS;
+    await tick(perCycle * (PROVISIONING_WAKE_RETRY_LIMIT + 1) + 1_000);
+    expect(identityChecks() - before).toBe(1 + PROVISIONING_WAKE_RETRY_LIMIT); // the woken cycle + the bounded follow-ups
+    await tick(SWEEP - perCycle); // nothing more until the safety sweep is due
+    expect(identityChecks() - before).toBe(1 + PROVISIONING_WAKE_RETRY_LIMIT);
+    mockDb.lockBusy = false;
+    await tick(perCycle * 2);
+    expect(provisionWorkspaceSchema).toHaveBeenCalledWith(expect.anything(), WS_A, undefined); // the sweep owns it
+  });
+
+  it('review: a well-formed wake naming a READY workspace of another organisation builds only what discovery returns', async () => {
+    await start();
+    const FOREIGN_ORG = '99999999-9999-4999-8999-999999999999';
+    const READY_ELSEWHERE = '00000000-0000-4000-8000-0000000000ee'; // READY, not pending: discovery never returns it
+    mockDb.pending = [WS_A];
+    const consumer = new WorkspaceProvisioningWakeConsumer({ get: () => ({ workspaceProvisioningWake: handle! }) } as never);
+    await expect(consumer.wake({ data: { organisationId: FOREIGN_ORG, workspaceId: READY_ELSEWHERE } } as never)).resolves.toEqual({ outcome: 'woken' });
+    await tick(0);
+    expect((provisionWorkspaceSchema as jest.Mock).mock.calls.map((c) => c[1])).toEqual([WS_A]); // never the named id
+    expect(mockDb.statements.join(' ')).not.toContain(READY_ELSEWHERE);
+    expect(mockDb.statements.join(' ')).not.toContain(FOREIGN_ORG);
   });
 
   it('the safety sweep picks up a request whose wake was lost', async () => {

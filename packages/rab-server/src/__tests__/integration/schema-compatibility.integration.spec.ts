@@ -240,13 +240,13 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
   });
 
   // Idle-quiet G: the provisioner reuses its full check's verdict while this server-side fingerprint is unchanged.
-  it('idle-quiet G: the schema fingerprint is the ledger count + SHA-256 of the sorted names + SHA-256 of the provision_workspace body, and a new ledger row changes it', async () => {
+  it('idle-quiet G: the schema fingerprint is the ledger count + SHA-256 of the sorted names (newline-joined) + SHA-256 of the provision_workspace body, and a new ledger row changes it', async () => {
     const urls = [appUrl, ...(CREWFLOW_URL ? [CREWFLOW_URL] : [])];
     const sha = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
     const expected = async () => {
       const names = (await admin.query('SELECT name FROM core.migrations')).rows.map((r) => r.name as string).sort((a, b) => (Buffer.from(a) < Buffer.from(b) ? -1 : Buffer.from(a) > Buffer.from(b) ? 1 : 0));
       const [{ prosrc }] = (await admin.query("SELECT prosrc FROM pg_catalog.pg_proc WHERE oid = to_regprocedure('core.provision_workspace(uuid)')")).rows;
-      return `${names.length}:${sha(names.join(','))}:${sha(prosrc as string)}`;
+      return `${names.length}:${sha(names.join('\n'))}:${sha(prosrc as string)}`;
     };
     const read = async (url: string) => {
       const c = new Client({ connectionString: url });

@@ -26,7 +26,7 @@ import {
 import { registeredJob, registeredSystemScopedJob, QueueEnqueueRefusedError, scanJobTemplate } from './queue-enqueue';
 import { TIMER_TRIGGER_QUEUE_NAME } from './timer-trigger.contract';
 import { AUDIT_EVENT_QUEUE_NAME } from './audit-event.contract';
-import { WORKSPACE_PROVISIONING_QUEUE_NAME } from './workspace-provisioning-wake.contract';
+import { WORKSPACE_PROVISIONING_QUEUE_NAME, WORKSPACE_PROVISIONING_WAKE_BUCKET_MS, WORKSPACE_PROVISIONING_WAKE_DELAY_MS, workspaceProvisioningWakeJobId } from './workspace-provisioning-wake.contract';
 
 /**
  * Phase D-Q1 "queue registry": every queue's options are explicit, complete at compile time, and EXACTLY the values in
@@ -283,6 +283,18 @@ describe('queue registry (Phase D-Q1)', () => {
   });
 
   describe('Idle-quiet G: crewflow-workspace-provisioning (the provisioning wake)', () => {
+    it('the wake jobId dedups one workspace per 10 s bucket (review I3), never wider than the delay, so no request is swallowed', () => {
+      const A = '33333333-3333-4333-8333-333333333333';
+      const B = '44444444-4444-4444-8444-444444444444';
+      const t = 1_800_000_000_000; // a bucket boundary
+      expect(WORKSPACE_PROVISIONING_WAKE_BUCKET_MS).toBeLessThanOrEqual(WORKSPACE_PROVISIONING_WAKE_DELAY_MS);
+      expect(workspaceProvisioningWakeJobId(A, t)).toBe(`workspace-provisioning.${A}.180000000`);
+      expect(workspaceProvisioningWakeJobId(A, t + 9_999)).toBe(workspaceProvisioningWakeJobId(A, t)); // same bucket: one job
+      expect(workspaceProvisioningWakeJobId(A, t + 10_000)).not.toBe(workspaceProvisioningWakeJobId(A, t)); // next bucket: a new job
+      expect(workspaceProvisioningWakeJobId(B, t)).not.toBe(workspaceProvisioningWakeJobId(A, t)); // per workspace
+      expect(workspaceProvisioningWakeJobId(A, t)).not.toContain(':'); // BullMQ refuses ':' in a custom id
+    });
+
     const ORG = '11111111-1111-4111-8111-111111111111';
     const OTHER = '22222222-2222-4222-8222-222222222222';
     const WS = '33333333-3333-4333-8333-333333333333';

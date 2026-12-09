@@ -12865,13 +12865,20 @@ Reversal:   drop isOwnerPasswordMismatch from the identity bootStep, drop Schema
     cause an extra provisioning cycle (about 8 statements); cycles never overlap (one cycle, at most one queued follow-up,
     consumer concurrency 1), so a flood costs database wake time, not integrity. It cannot pick a workspace, a schema name, a
     status or an organisation.
+- **Wake retry (security review of #388, L1):** a woken cycle that cannot run discovery (lock busy for the whole bounded
+  wait, a failed cycle, a reconnect still in backoff, a compatibility refusal) is followed up after min(30 s, sweep
+  interval), at most 6 times (3 minutes), then the safety sweep owns the request. A wake that arrives during a cycle stays
+  owed after that cycle and gets its own follow-up. **Wake dedup (I3):** the job id is per workspace per 10 s bucket
+  (`workspace-provisioning.<workspace>.<epoch ms / 10 000>`), so repeated requests within a bucket enqueue one wake; the
+  bucket is no wider than the 10 s delay, so the one job runs after every request of its bucket committed.
 - **Control 2, safety sweep:** a lost wake (Redis down at commit, a Worker restart) is picked up by the sweep:
   `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` now 5..3600, default 300, production and QA 300 (image, production, local-build,
   QA compose; DigitalOcean inherits image.yml), doubling while sweeps find nothing up to 4x (at most 3600 s); any work, wake,
   failure or refusal returns to the base interval. A full batch (10 attempted with progress) runs the next cycle at once.
 - **Control 3, cached schema check (same protection, fewer runs):** the FULL `checkSchemaCompatibility` (process
   'provisioner', unchanged) runs at the first cycle after start and whenever a server-side fingerprint changes:
-  `count(core.migrations)`, SHA-256 of the migration names sorted with COLLATE "C", SHA-256 of the `provision_workspace`
+  `count(core.migrations)`, SHA-256 of the migration names sorted with COLLATE "C" and joined with a newline (review I2:
+  a ',' could let two different name sets aggregate to the same text; no ledger name contains a newline), SHA-256 of the `provision_workspace`
   body. Its verdict, pass OR refusal, is cached against that fingerprint and reused only while the fingerprint is unchanged.
   A verdict is cached only when the fingerprint read before and after the full check agree (a migration landing during the
   check is re-checked next cycle). An unreadable fingerprint, a failed full check that is not a SchemaCompatibilityError, or
@@ -12892,7 +12899,7 @@ New SQL (read-only, one statement, run by the provisioning session as `crewflow`
 function-body reads except at start and on a fingerprint change):
 
 ```sql
-SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, ',' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"
+SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, E'\n' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"
 ```
 
 ```
@@ -12917,6 +12924,11 @@ Mitigation: the server path still builds READY inline in the request; a Worker r
 Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep then backs off only to 20 s).
 ```
 
+- **Operator note (review I1, docs only; gating unchanged):** a migration applied out of band while the Worker runs (the
+  ledger moves ahead of this image) used to be logged as `workspace provisioning: skipped, ...` within 5 s. It is now
+  logged at the next provisioning cycle: the next wake, or the safety sweep, up to 20 minutes when idle. Provisioning was,
+  and is, refused before any lock or discovery on every cycle until the database is compatible again; a restart still runs
+  the full check at once.
 - **Residuals:** (1) the BullMQ scan lock still holds its own session-lock connection and pool between scans (about 3 idle
   sessions, 2 statements per scan); not changed here, noted as the next idle-quiet opportunity. (2) A wake enqueued while the
   Worker is down is consumed when it starts; that cycle and the start-up cycle may run back to back (harmless).
@@ -12930,5 +12942,9 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   alone; a changed provision_workspace body re-runs the full check and an unknown literal is refused; a missing migration is
   refused and provisioning resumes when it is restored; shutdown leaves no timer or session),
   `provisioning-compatibility-cache.spec.ts` (fingerprint moved during the full check: nothing cached; read errors throw),
-  `workspace-provisioning-wake.processors.spec.ts` (malformed payloads fail closed and wake nothing),
+  `workspace-provisioning-wake.processors.spec.ts` (malformed payloads fail closed and wake nothing), idle spec additions
+  for the review (a wake while the lock is busy is followed up after 30 s, well before the sweep; the follow-ups are
+  bounded; a well-formed wake naming a READY workspace of another organisation builds only what discovery returns),
+  `schema-compatibility.spec.ts` (newline separator, row formatting, read failures throw), `queue-registry.spec.ts`
+  (10 s jobId bucket),
   `reconnecting-pg-client.spec.ts` (release: fresh session, no backoff, no reconnect line, no-op after close).

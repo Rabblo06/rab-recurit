@@ -46,11 +46,18 @@ export interface WorkspaceProvisioningWakeJobData {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** The width of a wake's dedup bucket. Never wider than the wake's delay (see workspaceProvisioningWakeJobId). */
+export const WORKSPACE_PROVISIONING_WAKE_BUCKET_MS = 10_000;
+
 /**
- * One job per request (the epoch milliseconds keep a later request for the same workspace from being swallowed by an
- * earlier job BullMQ still retains; the queue keeps completed jobs for 4 h). `.` separators only: BullMQ refuses `:`.
+ * One job per workspace per 10 s bucket (security review of #388, I3): BullMQ ignores an add whose jobId it already holds,
+ * so repeated requests for one workspace within a bucket enqueue one wake. Nothing is lost: the bucket is no wider than
+ * the wake's delay, so the first job of a bucket runs at least WORKSPACE_PROVISIONING_WAKE_DELAY_MS after its own request,
+ * i.e. after every later request of the same bucket committed. A later bucket gets a new id (the queue keeps completed jobs
+ * for 4 h, so a reused id would swallow a later request). `.` separators only: BullMQ refuses `:`.
  */
-export const workspaceProvisioningWakeJobId = (workspaceId: string, atEpochMs: number): string => `workspace-provisioning.${workspaceId}.${Math.trunc(atEpochMs)}`;
+export const workspaceProvisioningWakeJobId = (workspaceId: string, atEpochMs: number): string =>
+  `workspace-provisioning.${workspaceId}.${Math.floor(Math.trunc(atEpochMs) / WORKSPACE_PROVISIONING_WAKE_BUCKET_MS)}`;
 
 /**
  * The consumer's payload check: exactly the two keys, each a UUID. Null for anything else (the consumer fails such a job

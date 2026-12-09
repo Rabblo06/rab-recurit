@@ -168,6 +168,13 @@ export interface WorkspaceProvisioningLoopsHandle {
   close(): Promise<void>;
 }
 
+/**
+ * Security review of #388, L1: a wake whose cycle could not run discovery is retried after min(30 s, sweep interval), at
+ * most 6 times (3 minutes), before the safety sweep owns it again.
+ */
+export const PROVISIONING_WAKE_RETRY_MS = 30_000;
+export const PROVISIONING_WAKE_RETRY_LIMIT = 6;
+
 /** Idle-quiet G: the delay before the next safety sweep after `emptySweeps` consecutive sweeps that found nothing pending. */
 export function nextSweepDelayMs(intervalMs: number, maxIntervalMs: number, emptySweeps: number): number {
   const ceiling = Math.max(intervalMs, maxIntervalMs);
@@ -231,6 +238,13 @@ export async function startWorkspaceProvisioningLoops(options: ProvisioningLoops
   let cycleActive = false;
   let wakePending = false;
   let emptySweeps = 0;
+  // Security review of #388, L1: a wake whose cycle did not get to run discovery (lock busy for the whole bounded wait, a
+  // failed cycle, a reconnect still in backoff, a compatibility refusal) is retried after a short bounded delay instead of
+  // waiting for the safety sweep (the wake job itself has attempts: 1). At most PROVISIONING_WAKE_RETRY_LIMIT retries, then
+  // the sweep owns it again.
+  let wakeOwed = false;
+  let wakeRetries = 0;
+  const wakeRetryMs = Math.min(PROVISIONING_WAKE_RETRY_MS, options.intervalMs);
   let sweepTimer: NodeJS.Timeout | null = null;
   let lastResult: WorkspaceProvisioningResult | null = null;
   const sweepMs = options.intervalMs;
@@ -301,10 +315,26 @@ export async function startWorkspaceProvisioningLoops(options: ProvisioningLoops
       cycleActive = false;
     }
     if (closed || runtime.isShuttingDown) return;
+    if (outcome === 'succeeded' && !wakePending) {
+      // Discovery ran under the lock: every workspace committed before this cycle began was seen. A wake that arrived
+      // DURING it stays owed and gets its own follow-up cycle below.
+      wakeOwed = false;
+      wakeRetries = 0;
+    }
     if (wakePending) {
       emptySweeps = 0;
       void runCycle();
       return;
+    }
+    if (wakeOwed) {
+      if (wakeRetries < PROVISIONING_WAKE_RETRY_LIMIT) {
+        wakeRetries += 1;
+        emptySweeps = 0;
+        scheduleSweep(wakeRetryMs);
+        return;
+      }
+      wakeOwed = false; // bounded: the safety sweep picks it up from here
+      wakeRetries = 0;
     }
     const result = lastResult as WorkspaceProvisioningResult | null;
     const foundNothing = outcome === 'succeeded' && result !== null && result.attempted === 0;
@@ -355,6 +385,8 @@ export async function startWorkspaceProvisioningLoops(options: ProvisioningLoops
     wake: () => {
       if (closed || runtime.isShuttingDown) return;
       emptySweeps = 0;
+      wakeOwed = true;
+      wakeRetries = 0;
       void runCycle();
     },
     close: async () => {

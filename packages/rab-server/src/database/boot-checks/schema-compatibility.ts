@@ -401,11 +401,13 @@ export async function checkSchemaCompatibility(query: CompatibilityQuery, option
  * It never decides compatibility on its own: it only says "nothing changed since the full check whose verdict is cached"
  * (rab-worker provisioning-compatibility-cache.ts). sha256 (pg_catalog, PostgreSQL 11+), not md5, so a FIPS-mode server
  * that disables md5() does not break it. Ordered by name with the "C" collation, so the aggregate never depends on the
- * database's locale. A missing function hashes to NULL ("missing" below), a distinct value.
+ * database's locale, and joined with a newline (security review of #388, I2): a ledger name never contains one (they are
+ * TypeORM class names), so two different name sets can never aggregate to the same text, which a ',' separator could
+ * not promise. A missing function hashes to NULL ("missing" below), a distinct value.
  */
 export const SCHEMA_COMPATIBILITY_FINGERPRINT_SQL =
   `SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", ` +
-  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, ',' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", ` +
+  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, E'\\n' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", ` +
   `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"`;
 
 /** The fingerprint as one comparable string: `<ledger count>:<ledger sha256 | empty>:<function sha256 | missing>`. Throws on a read failure. */
