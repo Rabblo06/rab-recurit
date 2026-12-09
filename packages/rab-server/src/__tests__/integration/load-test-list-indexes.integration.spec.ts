@@ -6,7 +6,7 @@ import { Client } from 'pg';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
- * M9 load-test index fix (LoadTestListIndexes1786722700000; packages/rab-docker/docs/hardening/LOAD-TEST.md §5): EXPLAIN
+ * M9 load-test index fix (LoadTestListIndexes1786723750000; packages/rab-docker/docs/hardening/LOAD-TEST.md §5): EXPLAIN
  * regression tests for the two statements it serves, planned as the RUNTIME LOGIN.
  *
  *  - GET /attendance (AttendanceService.list): `ORDER BY a.clock_in_at DESC, a.id DESC LIMIT 50` inside the workspace must be
@@ -105,10 +105,13 @@ describeIfDb('M9 load-test indexes: attendance list order and report delivery pr
   it('the list order and the delivery join the indexes serve still occur verbatim in the services', () => {
     const attendance = source('modules/attendance/services/attendance.service.ts');
     expect(attendance).toContain(squash(`clockInAt: 'a.clock_in_at',`));
-    expect(attendance).toContain(squash('ORDER BY ${sortColumn} ${direction}, a.id ${direction} LIMIT ${takeIdx} OFFSET ${skipIdx}'));
+    // The page order (inline in list(), or passed to attendanceListKeysSql once the keys-then-hydrate list lands): the
+    // sort column, then the id, in one direction.
+    expect(attendance).toContain(squash('${sortColumn} ${direction}, a.id ${direction}'));
     expect(attendance).toContain(squash(`ATTENDANCE_SORT_COLUMNS[sortKey ?? 'clockInAt']`));
     expect(attendance).toContain(squash(`const direction = (dto.direction ?? 'desc').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';`));
-    expect(source('modules/attendance/services/shift-report.service.ts')).toContain(squash('eo.attachment_file_id = b.final_file_id'));
+    // The per-report delivery LATERAL (the alias of the report row differs between the one-statement and the page-first list).
+    expect(source('modules/attendance/services/shift-report.service.ts')).toMatch(/eo\.attachment_file_id = [a-z]+\.final_file_id/);
   });
 
   it('both indexes exist and are VALID', async () => {

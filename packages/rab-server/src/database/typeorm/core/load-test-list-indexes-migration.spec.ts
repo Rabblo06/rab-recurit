@@ -1,9 +1,9 @@
 import { QueryRunner } from 'typeorm';
 
-import { LoadTestListIndexes1786722700000 } from './migrations/1786722700000-LoadTestListIndexes';
+import { LoadTestListIndexes1786723750000 } from './migrations/1786723750000-LoadTestListIndexes';
 
 /**
- * LoadTestListIndexes1786722700000 builds its indexes CONCURRENTLY only. Inside a forced transaction (a CLI run with
+ * LoadTestListIndexes1786723750000 builds its indexes CONCURRENTLY only. Inside a forced transaction (a CLI run with
  * `-t all`) a plain CREATE INDEX would hold a SHARE lock on core.attendance for the whole build and block every clock-in /
  * clock-out, so up() must refuse there before it sends a single statement; down() keeps the plain DROP for
  * migration:revert. Unit test with a recording QueryRunner (no database).
@@ -22,8 +22,8 @@ function runner(isTransactionActive: boolean, indexState: 'ABSENT' | 'VALID' = '
   return { qr: { isTransactionActive, query } as unknown as QueryRunner, sql };
 }
 
-describe('LoadTestListIndexes1786722700000', () => {
-  const migration = new LoadTestListIndexes1786722700000();
+describe('LoadTestListIndexes1786723750000', () => {
+  const migration = new LoadTestListIndexes1786723750000();
 
   it('is a transaction = false migration', () => {
     expect(migration.transaction).toBe(false);

@@ -22,6 +22,9 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *    per-shift aggregation, a query change proposed separately (attendance module).
  *
  * Both measured as crewflow_owner (NOBYPASSRLS, FORCE RLS) with the production tenant GUCs, PostgreSQL 16.16.
+ * Renumbered 2026-12-09 from the never-merged 1786722700000 (main had moved past it to 1786723620000; a migration older
+ * than the newest applied one would run out of order), same statements; the index-hygiene baseline entry
+ * `core.email_outbox(attachment_file_id) -> core.stored_file` is removed with it (the partial index serves that key).
  * core only: with HWS on, business tables live in the workspace schemas, whose template is not changed here (no other
  * core-only business-table index is mirrored there either, e.g. payroll_record_workspace_status_idx); the workspace copy
  * is a follow-up for the HWS switch-on.
@@ -40,8 +43,8 @@ const INDEXES: ReadonlyArray<{ name: string; definition: string }> = Object.free
 /** Owner of core.attendance / core.email_outbox. */
 const TABLE_OWNER = 'crewflow';
 
-export class LoadTestListIndexes1786722700000 implements MigrationInterface {
-  name = 'LoadTestListIndexes1786722700000';
+export class LoadTestListIndexes1786723750000 implements MigrationInterface {
+  name = 'LoadTestListIndexes1786723750000';
   transaction = false;
 
   public async up(queryRunner: QueryRunner): Promise<void> {

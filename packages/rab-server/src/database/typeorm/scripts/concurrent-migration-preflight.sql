@@ -36,7 +36,7 @@ SELECT blocked.pid AS blocked_pid, left(blocked.query, 120) AS blocked_query,
 \echo '== 4. Locks held or awaited on the tables the concurrent-index migrations touch'
 -- venue_manager_staff composite-FK migrations: staff_profile, manager_profile, venue_manager_staff.
 -- Index fix (OutboxClaimIndexes1786721440000, RefreshTokenReplacedByIndex1786721450000): email_outbox, push_delivery,
--- refresh_token, login_history. M9 load-test index fix (LoadTestListIndexes1786722700000): attendance, email_outbox.
+-- refresh_token, login_history. M9 load-test index fix (LoadTestListIndexes1786723750000): attendance, email_outbox.
 -- A long transaction holding ANY lock on one of these makes the concurrent
 -- build wait (sections 1 and 2 show it).
 SELECT a.pid, a.state, l.relation::regclass AS relation, l.mode, l.granted,
