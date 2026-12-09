@@ -79,6 +79,20 @@ export class DatabaseBootGateError extends Error {
   }
 }
 
+/**
+ * The 'connect' gate refusal `withDatabaseRetry` throws when the database stayed unreachable for every attempt. It carries
+ * the last driver code, so a caller with its own unbounded wait (the Worker's start-up, idle-quiet D) can tell "not
+ * reachable yet" from every other gate decision, which has no code. Same name and gate as before for everyone else.
+ */
+export class DatabaseUnreachableBootGateError extends DatabaseBootGateError {
+  constructor(
+    message: string,
+    readonly driverCode: string,
+  ) {
+    super('connect', message);
+  }
+}
+
 export interface BootGateFacts {
   who: string;
   login: string;
@@ -776,9 +790,9 @@ export async function withDatabaseRetry<T>(label: string, fn: () => Promise<T>, 
       if (!isDatabaseUnreachable(error)) throw error;
       const code = (error as { code?: string })?.code ?? 'no-code';
       if (attempt >= attempts) {
-        throw new DatabaseBootGateError(
-          'connect',
+        throw new DatabaseUnreachableBootGateError(
           `the database stayed unreachable for the ${label} after ${attempts} attempt(s) (last driver code ${code}). Check that it is running and reachable from this container, then restart.`,
+          code,
         );
       }
       const delay = Math.min(max, base * 2 ** (attempt - 1));

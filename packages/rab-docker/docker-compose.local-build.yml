@@ -159,8 +159,8 @@ services:
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://rab-redis:6379
       HWS_RUNTIME_ENABLED: "false"
-      # The owner's "feel instant" onboarding pin, read by the in-process provisioner (Agent 2 interface).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "5"
+      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the API wakes it on demand after each workspace commit).
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

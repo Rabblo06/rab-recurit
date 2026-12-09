@@ -184,8 +184,9 @@ class Project {
     }
     return out.sort();
   }
-  healthz() {
-    const r = run('docker', ['exec', this.container('rab-api'), 'wget', '-qO-', 'http://localhost:3000/healthz'], { timeout: 30_000 });
+  /** GET /readyz (idle-quiet: the upgradeFailed boolean and every dependency check moved off /healthz, now process-alive plus the posture flag). */
+  readyz() {
+    const r = run('docker', ['exec', this.container('rab-api'), 'wget', '-qO-', 'http://localhost:3000/readyz'], { timeout: 30_000 });
     return { code: r.code, body: r.stdout.trim() };
   }
   logs(service) {
@@ -359,8 +360,8 @@ async function main() {
     for (const s of ['rab-api', 'rab-worker']) check(after[s].image === imageRef(PREV), `${s} runs ${after[s].image}`);
     const pg = main.psql('SHOW server_version_num');
     check(pg.startsWith(MAJOR), `PostgreSQL major ${MAJOR} (server_version_num ${pg})`);
-    const hz = main.healthz();
-    check(hz.code === 0 && /"upgradeFailed":\s*false/.test(hz.body), `/healthz answers with upgradeFailed:false (${hz.body.slice(0, 160)})`);
+    const hz = main.readyz();
+    check(hz.code === 0 && /"upgradeFailed":\s*false/.test(hz.body), `/readyz answers with upgradeFailed:false (${hz.body.slice(0, 160)})`);
     state.prevLedger = main.psql('SELECT count(*) FROM core.migrations');
     n(`ledger after the fresh install: ${state.prevLedger} migrations`);
     const scheds = main.schedulers();
@@ -451,8 +452,8 @@ async function main() {
     evidence('T3-worker.log', main.logs('rab-worker'));
     const ahead = (al.match(/.*\bAHEAD\b.*/i) || al.match(/.*schema.*ahead.*/i) || [''])[0];
     check(Boolean(ahead), `the old API warned that the schema is ahead: ${ahead.trim().slice(0, 240)}`);
-    const hz = main.healthz();
-    check(hz.code === 0, `the old API serves: /healthz ${hz.body.slice(0, 160)}`);
+    const hz = main.readyz();
+    check(hz.code === 0, `the old API serves: /readyz ${hz.body.slice(0, 160)}`);
   }, main);
 
   if (!KEEP) {

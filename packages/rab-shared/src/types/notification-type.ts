@@ -60,7 +60,12 @@ export const NotificationType = {
   PAYSLIP_AVAILABLE: 'payslip_available',
   // ...and a calendar period ended with records still waiting for a timesheet or approval (workspace owner).
   PAYROLL_PERIOD_ATTENTION: 'payroll_period_attention',
-  // Owner decision 6 (PayrollRejectionNotificationTypes1786723010000 widens the preference CHECK): a payroll record was
+  // StaffDocumentSchema1786722300000 (widens the preference CHECK): a staff document expires in 30 / 7 days or today
+  // (worker, once per document and threshold) — to the staff member and to the workspace owner.
+  STAFF_DOCUMENT_EXPIRING: 'staff_document_expiring',
+  // ReportExport1786723410000 (owner decision 29, widens the preference CHECK): the Worker built a requested report export.
+  REPORT_EXPORT_READY: 'report_export_ready',
+  // Owner decision 6 (PayrollRejectionNotificationTypes1786723720000 widens the preference CHECK): a payroll record was
   // rejected. The manager who finalised those hours is told why (in-app + email); the staff member gets a neutral notice
   // that their hours are being re-checked (in-app, never the reason, which may mention other people).
   PAYROLL_RECORD_REJECTED: 'payroll_record_rejected',

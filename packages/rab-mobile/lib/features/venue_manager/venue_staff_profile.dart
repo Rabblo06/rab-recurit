@@ -1,8 +1,8 @@
-import 'dart:math' as math;
+import '../../core/widgets/crew_spinner.dart';
+import '../../core/motion/shift_motion.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/api/api_client.dart';
-import '../../core/theme/schedule_tokens.dart';
 import '../../core/widgets/schedule_feedback.dart';
 import '../../core/widgets/schedule_toast.dart';
 import 'send_shift_screen.dart';
@@ -13,7 +13,7 @@ const staffNavy = Color(0xFF0F172A);
 const staffAvatarBackground = Color(0xFFEDEBE6);
 const staffMuted = Color(0xFF6B7280);
 const _sectionGrey = Color(0xFF9CA3AF);
-const _chipGrey = Color(0xFFF1F0EC);
+
 const _dayOff = Color(0xFFF1F1F3);
 
 const notAssignedMessage = 'This staff member is no longer assigned to you';
@@ -92,15 +92,15 @@ class _SectionHeader extends StatelessWidget {
   final String text;
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(top: 22, bottom: 10),
+    padding: const EdgeInsets.only(top: 14, bottom: 5),
     child: Semantics(
       header: true,
       child: Text(
         text,
         style: const TextStyle(
-          fontSize: 11.5,
+          fontSize: 10,
           fontWeight: FontWeight.w700,
-          letterSpacing: 1.4,
+          letterSpacing: .7,
           color: _sectionGrey,
         ),
       ),
@@ -113,29 +113,41 @@ class _KeyValue extends StatelessWidget {
   final String label, value;
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 7),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(fontSize: 14.5, color: staffMuted),
+    padding: const EdgeInsets.symmetric(vertical: 10),
+    child: LayoutBuilder(
+      builder: (context, bounds) {
+        final labelWidget = Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Text(
-            value,
-            textAlign: TextAlign.right,
-            style: const TextStyle(
-              fontSize: 14.5,
-              fontWeight: FontWeight.w600,
-              color: staffNavy,
+        );
+        final valueWidget = Text(
+          value,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
+        );
+        if (MediaQuery.textScalerOf(context).scale(1) >= 1.5) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [labelWidget, const SizedBox(height: 4), valueWidget],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: labelWidget),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Align(alignment: Alignment.topRight, child: valueWidget),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     ),
   );
 }
@@ -147,30 +159,6 @@ const _notProvided = Padding(
     style: TextStyle(fontSize: 14, color: _sectionGrey),
   ),
 );
-
-/// WORK PROFILE key rows — only the values the server returned.
-class StaffWorkProfile extends StatelessWidget {
-  const StaffWorkProfile({super.key, required this.profile});
-  final VenueStaffProfile profile;
-  @override
-  Widget build(BuildContext context) {
-    final rows = [
-      if (profile.jobRoleName != null)
-        _KeyValue('Primary role', profile.jobRoleName!),
-      if (profile.employmentType != null)
-        _KeyValue('Employment type', humanizeToken(profile.employmentType!)),
-      if (profile.yearsExperience != null)
-        _KeyValue('Experience', yearsLabel(profile.yearsExperience!)),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const _SectionHeader('WORK PROFILE'),
-        if (rows.isEmpty) _notProvided else ...rows,
-      ],
-    );
-  }
-}
 
 const _week = [
   'Monday',
@@ -198,8 +186,10 @@ class _Days extends StatelessWidget {
                 label:
                     '$day: ${lower.contains(day.toLowerCase()) ? 'available' : 'not listed'}',
                 child: ExcludeSemantics(
-                  child: AspectRatio(
-                    aspectRatio: 1,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: 33 * MediaQuery.textScalerOf(context).scale(1),
+                    ),
                     child: Container(
                       key: ValueKey(
                         'vm-staff-day-$day-${lower.contains(day.toLowerCase()) ? 'on' : 'off'}',
@@ -213,7 +203,6 @@ class _Days extends StatelessWidget {
                       ),
                       child: Text(
                         day[0],
-                        textScaler: TextScaler.noScaling,
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w700,
@@ -295,14 +284,15 @@ class _VenueStaffProfileScreenState extends State<VenueStaffProfileScreen> {
     widget.onGone?.call();
   }
 
-  Future<void> _toggleFavourite() async {
+  Future<void> _toggleTag({bool emergency = false}) async {
     final current = profile;
     if (current == null || busy) return;
     setState(() => busy = true);
     try {
       final tags = await context.read<VenueManagerProvider>().setStaffTags(
         current.id,
-        favourite: !current.isFavourite,
+        favourite: emergency ? null : !current.isFavourite,
+        emergency: emergency ? !current.isEmergency : null,
       );
       if (!mounted) return;
       setState(() {
@@ -341,236 +331,196 @@ class _VenueStaffProfileScreenState extends State<VenueStaffProfileScreen> {
     );
   }
 
+  Color get _surface => Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF292C34)
+      : Colors.white;
+  Widget _group(List<Widget> children) => Container(
+    decoration: BoxDecoration(
+      color: _surface,
+      borderRadius: BorderRadius.circular(18),
+    ),
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < children.length; i++) ...[
+          if (i > 0)
+            Divider(
+              height: 1,
+              color: Theme.of(context).dividerColor.withValues(alpha: .15),
+            ),
+          children[i],
+        ],
+      ],
+    ),
+  );
   @override
   Widget build(BuildContext context) {
     final p = context.watch<VenueManagerProvider>();
     final current = profile;
     final canSend = p.allows('staffing_request.create');
-    final favourite = current?.isFavourite ?? user.isFavourite;
-    final emergency = current?.isEmergency ?? user.isEmergency;
     final gone = error != null && isNotAssigned(error!);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final ios = Theme.of(context).platform == TargetPlatform.iOS;
+    final ink = dark ? const Color(0xFFF0F1F5) : const Color(0xFF192237);
+    final bg = dark ? const Color(0xFF1B1C21) : const Color(0xFFF2F3F8);
     return Scaffold(
       key: const ValueKey('vm-staff-profile'),
-      backgroundColor: ScheduleTokens.homeBackground,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 6, 12, 0),
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: 'Back',
-                    onPressed: () => Navigator.maybePop(context),
-                    icon: const Icon(Icons.arrow_back, color: staffNavy),
-                  ),
-                  const SizedBox(width: 4),
-                  const Expanded(
-                    child: Text(
-                      'Staff Profile',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                        color: staffNavy,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: const ValueKey('vm-staff-profile-favourite'),
-                    tooltip: favourite
-                        ? 'Remove from favourite'
-                        : 'Add to favourite',
-                    onPressed: current == null || busy
-                        ? null
-                        : _toggleFavourite,
-                    icon: Icon(
-                      favourite ? Icons.favorite : Icons.favorite_border,
-                      color: favourite ? const Color(0xFFE11D48) : staffNavy,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  final square = math.min(180.0, box.maxWidth * .4);
-                  final scale = MediaQuery.textScalerOf(context).scale(1);
-                  final hero = math.max(
-                    square + 40,
-                    40 + (2 * 38 + 24 + 2 * 22) * scale,
-                  );
-                  final initial = ((box.maxHeight - hero) / box.maxHeight)
-                      .clamp(.3, .85);
-                  return Stack(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 12, 20, 0),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    user.name.toUpperCase(),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 34,
-                                      height: 1.05,
-                                      fontWeight: FontWeight.w900,
-                                      color: staffNavy,
-                                    ),
-                                  ),
-                                  if ((current?.jobRoleName ??
-                                          user.jobRoleName) !=
-                                      null) ...[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      (current?.jobRoleName ??
-                                          user.jobRoleName)!,
-                                      style: const TextStyle(
-                                        fontSize: 16,
-                                        color: staffMuted,
-                                      ),
-                                    ),
-                                  ],
-                                  const SizedBox(height: 12),
-                                  if (favourite)
-                                    const _Tag(
-                                      icon: Icons.favorite,
-                                      color: Color(0xFFE11D48),
-                                      text: 'Favourited',
-                                    ),
-                                  if (emergency)
-                                    const _Tag(
-                                      icon: Icons.warning_amber_rounded,
-                                      color: Color(0xFFB45309),
-                                      text: 'Emergency cover',
-                                    ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            StaffInitialsSquare(
-                              name: user.name,
-                              size: square,
-                              radius: square * .27,
-                            ),
-                          ],
-                        ),
-                      ),
-                      DraggableScrollableSheet(
-                        initialChildSize: initial,
-                        minChildSize: initial,
-                        maxChildSize: .95,
-                        builder: (context, controller) => DecoratedBox(
-                          decoration: const BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.vertical(
-                              top: Radius.circular(ScheduleTokens.sheetRadius),
-                            ),
-                            boxShadow: ScheduleTokens.shadows,
-                          ),
-                          child: SingleChildScrollView(
-                            controller: controller,
-                            padding: const EdgeInsets.fromLTRB(24, 10, 24, 24),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Center(
-                                  child: Container(
-                                    width: 40,
-                                    height: 4,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFD9D9DE),
-                                      borderRadius: BorderRadius.circular(2),
-                                    ),
-                                  ),
-                                ),
-                                if (error != null)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 24),
-                                    child: ScheduleMessageCard(
-                                      title: staffErrorMessage(
-                                        error!,
-                                        action: 'view',
-                                      ),
-                                      kind: ScheduleMessageKind.error,
-                                      actionLabel:
-                                          gone ||
-                                              (error is ApiException &&
-                                                  (error as ApiException)
-                                                          .statusCode ==
-                                                      403)
-                                          ? null
-                                          : 'Retry',
-                                      onAction: _load,
-                                    ),
-                                  )
-                                else if (current == null)
-                                  const Padding(
-                                    padding: EdgeInsets.all(32),
-                                    child: Center(
-                                      child: CircularProgressIndicator(),
-                                    ),
-                                  )
-                                else
-                                  ..._sections(current),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ],
+      backgroundColor: bg,
+      extendBody: ios,
+      appBar: AppBar(
+        backgroundColor: bg,
+        foregroundColor: ink,
+        surfaceTintColor: Colors.transparent,
+        title: Text(
+          'Staff profile',
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: ink,
+          ),
         ),
+        centerTitle: true,
+        leading: IconButton(
+          tooltip: 'Back',
+          icon: const Icon(Icons.chevron_left),
+          onPressed: () => Navigator.maybePop(context),
+        ),
+        actions: [
+          PopupMenuButton<bool>(
+            key: const ValueKey('vm-staff-profile-more'),
+            tooltip: 'More staff actions',
+            enabled: current != null && !busy && !gone,
+            icon: const Icon(Icons.more_horiz),
+            position: PopupMenuPosition.under,
+            color: _surface,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(15),
+            ),
+            popUpAnimationStyle: AnimationStyle(
+              duration: ShiftMotion.reduced(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 160),
+            ),
+            onSelected: (emergency) => _toggleTag(emergency: emergency),
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: false,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        current!.isFavourite
+                            ? 'Remove from favourite'
+                            : 'Add to favourite',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Icon(Icons.favorite_border, size: 18),
+                  ],
+                ),
+              ),
+              const PopupMenuDivider(height: 1),
+              PopupMenuItem(
+                value: true,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        current.isEmergency
+                            ? 'Remove from emergency'
+                            : 'Add to emergency',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Icon(Icons.bolt_outlined, size: 18),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: ListView(
+        padding: EdgeInsets.fromLTRB(20, 8, 20, ios ? 110 : 24),
+        children: [
+          Center(
+            child: StaffInitialsSquare(name: user.name, size: 64, radius: 32),
+          ),
+          const SizedBox(height: 9),
+          Text(
+            user.name.toUpperCase(),
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 23,
+              height: 1.22,
+              fontWeight: FontWeight.w700,
+              color: ink,
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (error != null)
+            ScheduleMessageCard(
+              title: staffErrorMessage(error!, action: 'view'),
+              kind: ScheduleMessageKind.error,
+              actionLabel:
+                  gone ||
+                      (error is ApiException &&
+                          (error as ApiException).statusCode == 403)
+                  ? null
+                  : 'Retry',
+              onAction: _load,
+            )
+          else if (current == null)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Center(child: CrewSpinner()),
+            )
+          else
+            ..._sections(current),
+        ],
       ),
       bottomNavigationBar: ColoredBox(
-        color: Colors.white,
+        color: ios ? Colors.transparent : _surface,
         child: SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 8, 24, 12),
+            padding: EdgeInsets.fromLTRB(ios ? 24 : 20, 10, ios ? 24 : 20, 12),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (!widget.selectionContext && !canSend && !p.loading)
                   const Padding(
                     padding: EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      'Your account cannot send shift offers.',
-                      style: ScheduleTokens.label,
-                    ),
+                    child: Text('Your account cannot send shift offers.'),
                   ),
                 SizedBox(
                   width: double.infinity,
-                  height: 56,
-                  child: FilledButton(
+                  child: FilledButton.icon(
                     key: const ValueKey('vm-staff-profile-primary'),
                     style: FilledButton.styleFrom(
-                      backgroundColor: staffNavy,
-                      foregroundColor: Colors.white,
+                      minimumSize: Size.fromHeight(ios ? 52 : 48),
+                      backgroundColor: dark
+                          ? const Color(0xFFF3F4F8)
+                          : Colors.black,
+                      foregroundColor: dark ? staffNavy : Colors.white,
+                      elevation: ios ? 5 : 0,
                       shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      textStyle: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+                        borderRadius: BorderRadius.circular(ios ? 28 : 12),
                       ),
                     ),
-                    onPressed: gone || (!widget.selectionContext && !canSend)
+                    onPressed:
+                        current == null ||
+                            error != null ||
+                            (!widget.selectionContext && !canSend)
                         ? null
                         : _primary,
-                    child: Text(
+                    icon: const Icon(Icons.send_outlined, size: 17),
+                    label: Text(
                       widget.selectionContext ? 'Select Staff' : 'Send Offer',
                     ),
                   ),
@@ -583,75 +533,80 @@ class _VenueStaffProfileScreenState extends State<VenueStaffProfileScreen> {
     );
   }
 
-  List<Widget> _sections(VenueStaffProfile profile) {
-    final hasAvailability =
-        profile.availableDays.isNotEmpty ||
-        profile.preferredShiftTimes != null ||
-        profile.maxHoursPerWeek != null;
-    return [
-      StaffWorkProfile(profile: profile),
-      if (profile.skills.isNotEmpty) ...[
-        const _SectionHeader('SKILLS'),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
+  List<Widget> _sections(VenueStaffProfile profile) => [
+    _group(const [
+      Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final skill in profile.skills)
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: _chipGrey,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  skill,
-                  style: const TextStyle(fontSize: 13.5, color: staffNavy),
-                ),
-              ),
+            Text(
+              'Staff reviews',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            SizedBox(height: 6),
+            Text(
+              'Review summary is not available for this profile.',
+              style: TextStyle(fontSize: 12, color: staffMuted),
+            ),
           ],
         ),
-      ],
-      const _SectionHeader('AVAILABILITY'),
-      if (!hasAvailability) _notProvided,
-      if (profile.availableDays.isNotEmpty) _Days(profile.availableDays),
-      if (hasAvailability && profile.availableDays.isEmpty)
-        const _KeyValue('Days', 'Not provided'),
-      if (profile.preferredShiftTimes != null) ...[
-        const SizedBox(height: 8),
-        _KeyValue('Preferred shift', profile.preferredShiftTimes!),
-      ],
-      if (profile.maxHoursPerWeek != null)
-        _KeyValue('Maximum hours', '${profile.maxHoursPerWeek} hrs/week'),
-    ];
-  }
-}
-
-class _Tag extends StatelessWidget {
-  const _Tag({required this.icon, required this.color, required this.text});
-  final IconData icon;
-  final Color color;
-  final String text;
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: 6),
-    child: Row(
+      ),
+    ]),
+    const _SectionHeader('WORK PROFILE'),
+    _group([
+      _KeyValue('Primary role', profile.jobRoleName ?? 'Not provided'),
+      _KeyValue(
+        'Employment type',
+        profile.employmentType == null
+            ? 'Not provided'
+            : humanizeToken(profile.employmentType!),
+      ),
+      _KeyValue(
+        'Experience',
+        profile.yearsExperience == null
+            ? 'Not provided'
+            : yearsLabel(profile.yearsExperience!),
+      ),
+    ]),
+    const _SectionHeader('SKILLS'),
+    Wrap(
+      spacing: 5,
+      runSpacing: 5,
       children: [
-        Icon(icon, size: 16, color: color),
-        const SizedBox(width: 6),
-        Flexible(
-          child: Text(
-            text,
-            style: const TextStyle(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w600,
-              color: staffNavy,
+        for (final skill
+            in profile.skills.isEmpty ? ['Not provided'] : profile.skills)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: _surface,
+              borderRadius: BorderRadius.circular(24),
+            ),
+            child: Text(
+              skill,
+              style: const TextStyle(fontSize: 11, height: 1.45),
             ),
           ),
-        ),
       ],
     ),
-  );
+    const _SectionHeader('AVAILABILITY'),
+    _group([
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: profile.availableDays.isEmpty
+            ? _notProvided
+            : _Days(profile.availableDays),
+      ),
+      _KeyValue(
+        'Preferred shift',
+        profile.preferredShiftTimes ?? 'Not provided',
+      ),
+      _KeyValue(
+        'Maximum hours',
+        profile.maxHoursPerWeek == null
+            ? 'Not provided'
+            : '${profile.maxHoursPerWeek} hrs/week',
+      ),
+    ]),
+  ];
 }
