@@ -194,7 +194,7 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     expect(seen).toEqual({ venue: 1, staff: 1 });
   });
 
-  describe('organisation-admin paths: the CEO role's default manager.manage does not count (owner, 2026-12-09)', () => {
+  describe("organisation-admin paths: the CEO role's default manager.manage does not count (owner, 2026-12-09)", () => {
     const reads = () => [
       `/managers/${vm.profileId}/venues`,
       `/managers/${owner.profileId}/timeline`,

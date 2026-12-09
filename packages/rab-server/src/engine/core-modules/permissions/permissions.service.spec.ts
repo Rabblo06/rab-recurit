@@ -115,7 +115,7 @@ describe('PermissionsService org-admin scope (owner decision 101)', () => {
     expect(qb.andWhere).toHaveBeenCalledWith('p.key = :permission', { permission: 'manager.manage' });
   });
 
-  it('the standalone form runs in the caller's tenant context, and a failing lookup propagates (never a default allow)', async () => {
+  it("the standalone form runs in the caller's tenant context, and a failing lookup propagates (never a default allow)", async () => {
     const service = buildService('grant', 0);
     await expect(service.assertOrgAdminScope(ctx)).resolves.toBeUndefined();
     const failing = new PermissionsService({
