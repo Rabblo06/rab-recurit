@@ -10852,9 +10852,12 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   it is (tested through the API and the DB guard).
 - **Notices (same transaction as the decision):**
   - the manager who finalised (approved) those hours, `shift_report.finalised_by` (`payroll_record_rejected`): in-app with
-    the staff member's name, venue, date and the reason when that manager is a payroll (non-venue) manager; a Venue Manager
-    (or a finaliser whose role cannot be read: fail closed) gets only "<name>'s hours at <venue> on <date> need
-    re-checking", never the reason; by email only "a payroll record for hours you approved needs
+    the staff member's name, venue, date and the reason only when that manager could read the record in payroll: an active
+    (not archived) manager profile in the organisation AND the same layer-2 check the payroll routes use, resolved
+    server-side for that user (`PayrollService.canAccessPayroll`: `payroll.view` with overrides, never a venue scope;
+    review of #338, LOW). Anyone else (a Venue Manager, a manager without `payroll.view`, an archived profile, a role this
+    tenant binding cannot read: fail closed) gets only "<name>'s hours at <venue> on <date> need re-checking", never the
+    reason; by email only "a payroll record for hours you approved needs
     re-checking, sign in" (never the reason, name or hours: the finaliser can be a Venue Manager, who must never see pay
     data, and mailboxes keep copies). Not sent when that is the rejecting manager. Recipient comes from the record's own
     report row, never from the request.
@@ -10873,7 +10876,10 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   (never payable) and corrections go through adjustments (decision 3).
 - **Tests:** payroll-approval (12): draft + reason kept, both audit rows, finaliser (Venue Manager) notified in-app and by email,
   neither with the reason, staff notice neutral and not emailed, rejecter not notified, re-reject 409, DB guard refuses
-  draft → approved, staff History shows draft, period view stage "rejected"; (4) and (8) follow the new status.
+  draft → approved, staff History shows draft, period view stage "rejected"; (4) and (8) follow the new status. (12b): an
+  internal finaliser with `payroll.view` sees the reason in-app but never by email; with `payroll.view` revoked, or the
+  profile archived, no reason; the AI approval-queue count (`payroll-assistant.service.ts`) still counts a draft with a
+  rejection as rejected (it read `status = 'rejected'` only, which is now always 0; review of #338, LOW).
 
 ## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786723520000 + structure level 28 WorkspaceAttendanceBreaksReceipts1786723530000, release 0.8.0 on top of 0.7.0's level 27 (lead decision (e), review E-2); DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #370)
 - **What:** M4 design §13 PR 2 (Appendix A with the owner's A.7 changes). Schema only: no route, service or job writes these

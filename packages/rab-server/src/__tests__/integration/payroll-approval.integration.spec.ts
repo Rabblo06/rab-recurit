@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
+import { PayrollAssistantService } from '../../modules/payroll/services/payroll-assistant.service';
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
@@ -63,6 +64,7 @@ describeIfDb('payroll approval (integration)', () => {
   // Owner decision 5 (maker-checker): C is a second Internal Manager of A's workspace, the approver of what A prepared.
   let c: TestIdentity;
   let tokenC: string;
+  let assistant: PayrollAssistantService;
   let redis: AuthCacheRedisClientProvider;
   /** A fresh step-up of the session right before approving (decision 5); returns the token. */
   /** Approvers must have 2FA (decision 5): each is enrolled once, on the session the suite uses. */
@@ -92,6 +94,7 @@ describeIfDb('payroll approval (integration)', () => {
     await app.init();
     dataSource = moduleRef.get(DataSource);
     tenantContext = moduleRef.get(TenantContextService);
+    assistant = moduleRef.get(PayrollAssistantService);
     attendanceQr = moduleRef.get(AttendanceQrService);
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
@@ -587,6 +590,72 @@ describeIfDb('payroll approval (integration)', () => {
     const month = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
     const period = await http().get(`/rest/v1/payroll/period?month=${month}`).set(auth(tokenA));
     expect(period.body.rows.find((r: { attendanceId: string }) => r.attendanceId === w.attendanceId)).toMatchObject({ stage: 'rejected', payrollStatus: 'draft' });
+  });
+
+  it('(12b) decision 6, review of #338: an internal finaliser with payroll.view sees the reason in-app (never by email); without payroll.view, or archived, no reason; the assistant still counts the draft as rejected', async () => {
+    const addStaff = async (label: string): Promise<number> => {
+      const s = await factory.createStaff({ id: orgId }, { owner: a, label });
+      await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = $1`, [s.profileId]);
+      staff.push(s);
+      staffTokens.push(await factory.login(s));
+      return staff.length - 1;
+    };
+    const rejectedNotes = async () => (await adminDataSource.query(
+      `SELECT title, message FROM core.notification WHERE user_id = $1 AND type = 'payroll_record_rejected' ORDER BY created_at, id`, [c.userId])) as Array<{ title: string; message: string }>;
+    const queueBefore = (await assistant.assistantApprovalQueue(managerCtx(a), null, 'Europe/London')).rejected;
+
+    // (a) C (a workspace manager holding payroll.view) finalised; A rejects: C sees the reason in-app, the email never has it.
+    const i1 = await addStaff('payroll-rej-c1');
+    const w1 = await workShift(i1);
+    await reviewAndFinalise(w1, i1, tokenC);
+    const id1 = (await recordFor(w1.attendanceId))!.id as string;
+    const REASON1 = 'Overtime not agreed with Bob at the venue';
+    expect((await http().post(`/rest/v1/payroll/records/${id1}/reject`).set(auth(tokenA)).send({ reason: REASON1 })).status).toBe(200);
+    let notes = await rejectedNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ title: 'Payroll record rejected', message: expect.stringContaining(REASON1) });
+    const mail = await adminDataSource.query(`SELECT rendered_text FROM core.email_outbox WHERE target_user_id = $1 AND rendered_subject = 'Payroll record rejected'`, [c.userId]);
+    expect(mail).toHaveLength(1);
+    for (const leak of [REASON1, 'Bob', staff[i1]!.email.split('@')[0]!]) expect(mail[0].rendered_text).not.toContain(leak);
+    // The approval queue the assistant reads still counts it as rejected (it is a draft with a rejection).
+    expect((await assistant.assistantApprovalQueue(managerCtx(a), null, 'Europe/London')).rejected).toBe(queueBefore + 1);
+
+    // (b) payroll.view revoked for C (a per-user override, resolved server-side): no reason, in-app or by email.
+    const i2 = await addStaff('payroll-rej-c2');
+    const w2 = await workShift(i2);
+    await reviewAndFinalise(w2, i2, tokenC);
+    const id2 = (await recordFor(w2.attendanceId))!.id as string;
+    await adminDataSource.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = 'payroll.view'`,
+      [c.userId, orgId]);
+    const REASON2 = 'Second shift disputed by Carol';
+    try {
+      expect((await http().post(`/rest/v1/payroll/records/${id2}/reject`).set(auth(tokenA)).send({ reason: REASON2 })).status).toBe(200);
+    } finally {
+      await adminDataSource.query(
+        `DELETE FROM core.user_permission_override WHERE user_id = $1 AND permission_id = (SELECT id FROM core.permission WHERE key = 'payroll.view')`, [c.userId]);
+    }
+    notes = await rejectedNotes();
+    expect(notes).toHaveLength(2);
+    expect(notes[1]).toMatchObject({ title: 'Hours need re-checking' });
+    for (const leak of [REASON2, 'Carol']) expect(notes[1]!.message).not.toContain(leak);
+
+    // (c) C's manager profile archived: no reason either.
+    const i3 = await addStaff('payroll-rej-c3');
+    const w3 = await workShift(i3);
+    await reviewAndFinalise(w3, i3, tokenC);
+    const id3 = (await recordFor(w3.attendanceId))!.id as string;
+    await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
+    const REASON3 = 'Third shift disputed by Dave';
+    try {
+      expect((await http().post(`/rest/v1/payroll/records/${id3}/reject`).set(auth(tokenA)).send({ reason: REASON3 })).status).toBe(200);
+    } finally {
+      await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = NULL WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
+    }
+    notes = await rejectedNotes();
+    expect(notes).toHaveLength(3);
+    expect(notes[2]).toMatchObject({ title: 'Hours need re-checking' });
+    for (const leak of [REASON3, 'Dave']) expect(notes[2]!.message).not.toContain(leak);
   });
 
   it('humans can never record a generated statement or a notification (RLS)', async () => {

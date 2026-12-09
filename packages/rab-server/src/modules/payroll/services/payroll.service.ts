@@ -745,14 +745,22 @@ export class PayrollService {
     });
   }
 
+  /** canAccessPayroll for ANOTHER user of this same session's organisation and workspace (the tenant binding is unchanged). */
+  private async finaliserSeesPayroll(manager: EntityManager, ctx: AuthContext, finaliserUserId: string): Promise<boolean> {
+    // Same organisation and workspace binding; no session or inspect identity carried over from the rejecting manager.
+    // An error here propagates (inside a transaction a failed statement aborts it anyway): the whole rejection rolls back.
+    const finaliser: AuthContext = { ...ctx, userId: finaliserUserId, sessionId: undefined, inspectedBy: undefined };
+    return this.canAccessPayroll(manager, finaliser, PermissionFlag.PAYROLL_VIEW);
+  }
+
   /** Decision 6: the two rejection notices. Every value comes from rows of THIS workspace, read in this transaction. */
   private async notifyRejection(manager: EntityManager, ctx: AuthContext, record: LockedRecord, reason: string): Promise<void> {
     const t = businessTables(manager);
     const [row] = await manager.query(
       // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
       `SELECT sr.finalised_by, u.first_name, u.last_name, v.name AS venue_name,
-              COALESCE((SELECT bool_or(mp.type <> 'venue') FROM core.manager_profile mp
-                         WHERE mp.user_id = sr.finalised_by AND mp.organisation_id = pr.organisation_id), false) AS finaliser_sees_payroll,
+              EXISTS (SELECT 1 FROM core.manager_profile mp
+                       WHERE mp.user_id = sr.finalised_by AND mp.organisation_id = pr.organisation_id AND mp.archived_at IS NULL) AS finaliser_active,
               to_char((${assignmentTimeSql().start}) AT TIME ZONE COALESCE(NULLIF(o.timezone, ''), 'Europe/London'), 'YYYY-MM-DD') AS work_date
          FROM ${t.payroll_record} pr
          JOIN ${t.attendance} a ON a.id = pr.attendance_id
@@ -768,9 +776,12 @@ export class PayrollService {
     if (!row) return;
     const what = `${row.first_name} ${row.last_name}'s hours at ${row.venue_name} on ${row.work_date}`;
     if (row.finalised_by && row.finalised_by !== ctx.userId) {
-      // Review of #338: a Venue Manager (or anyone whose role cannot be read here: fail closed) must never see payroll
-      // content, so they get "needs re-checking" without the reason, in-app too; payroll managers see the reason in-app.
-      const seesPayroll = row.finaliser_sees_payroll === true;
+      // Review of #338: only a finaliser who could read this record in payroll sees the reason in-app: an active
+      // (not archived) manager profile here, AND the same layer-2 check the payroll routes use for that user
+      // (canAccessPayroll: payroll.view resolved server-side, never a venue scope). Anyone else — a Venue Manager, a
+      // manager without payroll.view, an archived profile, a role this tenant binding cannot read (fail closed) — gets
+      // "needs re-checking" without the reason, in-app too.
+      const seesPayroll = row.finaliser_active === true && (await this.finaliserSeesPayroll(manager, ctx, row.finalised_by as string));
       await this.notifications.notify(manager, {
         organisationId: ctx.organisationId!, userId: row.finalised_by as string, type: NotificationType.PAYROLL_RECORD_REJECTED,
         title: seesPayroll ? 'Payroll record rejected' : 'Hours need re-checking',
