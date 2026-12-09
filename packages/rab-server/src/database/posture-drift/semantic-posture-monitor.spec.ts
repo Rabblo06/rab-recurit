@@ -7,7 +7,14 @@
 import type { SecurityAuditSink } from '../../engine/core-modules/audit-sink/security-audit-sink';
 import { ownerLoginPostureAnswer } from '../../__tests__/helpers/owner-login-posture-fake';
 import { OWNER_LOGIN_CREATEROLE_MARK_SQL } from '../boot-checks/owner-login-posture';
-import { SemanticPostureMonitor } from './semantic-posture-monitor';
+import {
+  postureMonitorIntervalMsFromEnv,
+  SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS,
+  SEMANTIC_MONITOR_MAX_INTERVAL_MS,
+  SEMANTIC_MONITOR_MIN_INTERVAL_MS,
+  SemanticPostureMonitor,
+  semanticMonitorIntervalMs,
+} from './semantic-posture-monitor';
 import { isCreateRoleHardeningOnly, readSemanticPosture, SEMANTIC_OBJECT_SQL, SEMANTIC_ROLE_SQL, SemanticDrift } from './semantic-posture';
 
 const ownerLine = (createrole: boolean) =>
@@ -141,5 +148,79 @@ describe('re-review R3: an expired CREATEROLE grace period is reported by the ru
     const { monitor, events } = await monitorOn(db);
     expect((await monitor.checkOnce()).ready).toBe(true);
     expect(events).toHaveLength(0);
+  });
+});
+
+describe('running check interval (idle-quiet): default 30 min, an explicit 1-60 min, above 30 warned', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('semanticMonitorIntervalMs: unset = 30 min (never raised); a passed value is kept within 1-60 min', () => {
+    expect(SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS).toBe(30 * 60_000);
+    expect(SEMANTIC_MONITOR_MIN_INTERVAL_MS).toBe(60_000);
+    expect(SEMANTIC_MONITOR_MAX_INTERVAL_MS).toBe(60 * 60_000);
+    expect(semanticMonitorIntervalMs()).toBe(30 * 60_000);
+    expect(semanticMonitorIntervalMs(Number.NaN)).toBe(30 * 60_000);
+    for (const tooOften of [0, 1, 30_000, 59_999, -5]) expect(semanticMonitorIntervalMs(tooOften)).toBe(60_000);
+    expect(semanticMonitorIntervalMs(5 * 60_000)).toBe(5 * 60_000);
+    expect(semanticMonitorIntervalMs(60 * 60_000)).toBe(60 * 60_000);
+    expect(semanticMonitorIntervalMs(24 * 60 * 60_000)).toBe(60 * 60_000);
+  });
+
+  it('start() schedules exactly one timer at the bounded interval, unref-ed', async () => {
+    const db = fakeDb({ roles: [ownerLine(false)] });
+    const baseline = await readSemanticPosture(db.query);
+    const unref = jest.fn();
+    const spy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref })) as never);
+    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined);
+    for (const [asked, used] of [[30_000, 60_000], [undefined, 30 * 60_000], [45 * 60_000, 45 * 60_000], [2 * 60 * 60_000, 60 * 60_000]] as const) {
+      spy.mockClear();
+      const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'api process', intervalMs: asked });
+      monitor.start();
+      monitor.start(); // idempotent
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]![1]).toBe(used);
+      monitor.stop();
+    }
+    expect(unref).toHaveBeenCalled();
+  });
+
+  it('no interval passed (the API and the Worker pass none): start() reads SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES in the monitor module', async () => {
+    const db = fakeDb({ roles: [ownerLine(false)] });
+    const baseline = await readSemanticPosture(db.query);
+    const spy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref: () => undefined })) as never);
+    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined);
+    const before = process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+    try {
+      for (const [setting, used] of [['45', 45 * 60_000], ['5', 5 * 60_000], ['1', 60_000], [undefined, 30 * 60_000], ['', 30 * 60_000]] as const) {
+        if (setting === undefined) delete process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+        else process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES = setting;
+        spy.mockClear();
+        const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'worker process', log: () => undefined });
+        monitor.start();
+        expect(spy.mock.calls[0]![1]).toBe(used);
+        monitor.stop();
+      }
+    } finally {
+      if (before === undefined) delete process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+      else process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES = before;
+    }
+  });
+
+  it('SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: whole minutes 1-60; an explicit 1 is honoured; 31-60 warn; 61 and junk refuse to start', () => {
+    const lines: string[] = [];
+    const log = (l: string) => lines.push(l);
+    expect(postureMonitorIntervalMsFromEnv({})).toBeUndefined();
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '  ' })).toBeUndefined();
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '1' }, log)).toBe(60_000);
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '5' }, log)).toBe(5 * 60_000);
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '30' }, log)).toBe(30 * 60_000);
+    expect(lines).toEqual([]); // 1-30: no warning
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '31' }, log)).toBe(31 * 60_000);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/WARNING SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES=31/);
+    expect(postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: '60' }, log)).toBe(60 * 60_000);
+    for (const bad of ['0', '61', '1440', '-1', '1.5', '30m', 'abc']) {
+      expect(() => postureMonitorIntervalMsFromEnv({ SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES: bad })).toThrow(/whole number of minutes between 1 and 60/);
+    }
   });
 });

@@ -15,6 +15,7 @@ import {
   manifestDigest,
   manifestProblems,
   ReleaseManifest,
+  RELEASE_0_7_0_NEW_MIGRATIONS,
   RELEASE_MANIFESTS,
   SUPPORTED_UPGRADE_FROM,
   supportedListProblems,
@@ -47,10 +48,14 @@ describe('the frozen release manifests', () => {
     expect(R254.some((n) => n.endsWith('1786721330000'))).toBe(false); // the gated migration never shipped
   });
 
-  it("every release is an ordered prefix of this code's migrations directory (this branch: the newest release equals it)", () => {
-    for (const m of RELEASE_MANIFESTS) expect(CODE.slice(0, m.count)).toEqual([...m.names]);
-    // Today (Phase X U-1) main has exactly R256. A later migration keeps this prefix test green; it does not need a manifest
-    // until it is published in a release.
+  it("every release is inside this code's migrations directory; R254 / R256 are ordered prefixes of it", () => {
+    // Up to R256 a release's order is also TypeORM's run order. From R276 (lead decision 100) a manifest is release-history
+    // order (the previous release, then the release's new names): 0.7.0 adds migrations OLDER than some of main's, so R276
+    // is not a run-order prefix of this chain. attributeLedger reads manifests as sets only, so that order never matters.
+    for (const m of RELEASE_MANIFESTS.filter((r) => r.count <= 256)) expect(CODE.slice(0, m.count)).toEqual([...m.names]);
+    for (const m of RELEASE_MANIFESTS) expect(m.names.filter((n) => !CODE.includes(n))).toEqual([]);
+    // A migration added after the newest release keeps this green; it needs a manifest only when it is published in a
+    // release (the 0.7.0 describe below pins main-head and 0.7.0 themselves).
     expect(RELEASE_MANIFESTS[RELEASE_MANIFESTS.length - 1]!.names.length).toBeLessThanOrEqual(CODE.length);
   });
 
@@ -62,12 +67,12 @@ describe('the frozen release manifests', () => {
     const r258: ReleaseManifest = { ...byId('R256'), id: 'R258' };
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], SUPPORTED_UPGRADE_FROM)).toEqual(['R258 is newer than the floor but not supported']);
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], [...SUPPORTED_UPGRADE_FROM, 'R258'])).toEqual([]);
-    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256'])).toEqual([]); // moving the floor up (owner decision) stays consistent
+    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256', 'R276', 'R284'])).toEqual([]); // moving the floor up (owner decision) stays consistent
     expect(supportedListProblems(RELEASE_MANIFESTS, ['R999'])).toEqual(['the floor R999 is not a recorded release']);
   });
 
   it('the supported upgrade window is R254 and later (owner decision P1-2) and names only recorded releases', () => {
-    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256']);
+    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256', 'R276', 'R284']);
     for (const id of SUPPORTED_UPGRADE_FROM) expect(byId(id)).toBeDefined();
   });
 
@@ -174,6 +179,79 @@ describe('assertSupportedUpgradeStart: the decision table', () => {
     }
     refuses({ ...prod, target: undefined, state: 'CHAIN-PARTIAL', applied: R254.slice(0, 3) }, /DB_TARGET=<unknown>/);
     refuses({ ...prod, target: 'staging' as never, state: 'CHAIN-PARTIAL', applied: R254.slice(0, 3) }, /older/);
+  });
+});
+
+describe('release 0.7.0: a main-head database upgrades on production (lead decision 100; REQUIRED, ci-server unit suite)', () => {
+  // "main-head" = this code's chain minus the migrations the 0.7.0 chain adds (an explicit list in release-floor.ts).
+  const NEW = RELEASE_0_7_0_NEW_MIGRATIONS;
+  const ts = (n: string) => Number(n.slice(-13));
+  // The 0.7.0 manifest is the one ending in the 0.7.0-new list; the main manifest is the one before it (found, not
+  // positional, so a later release's manifest appended after them changes nothing here).
+  const releaseAt = RELEASE_MANIFESTS.findIndex((m) => m.names.length > NEW.length && m.names.slice(-NEW.length).join('|') === NEW.join('|'));
+  const RELEASE = RELEASE_MANIFESTS[releaseAt]!;
+  const MAIN = RELEASE_MANIFESTS[releaseAt - 1]!;
+  const RELEASE_LAST = Math.max(...RELEASE.names.map(ts));
+  // main-head = this chain minus the 0.7.0-new migrations, up to 0.7.0's newest timestamp. A migration main gains below
+  // that (e.g. a queued PR that sorts inside the 0.7.0 range) is part of main-head and must be in the main manifest; one
+  // added later, above it, is a later release's business.
+  const MAIN_HEAD = CODE.filter((n) => !NEW.includes(n) && ts(n) <= RELEASE_LAST);
+  const toApply = CODE.filter((n) => !MAIN.names.includes(n)).length;
+  const runOrder = (names: readonly string[]) => [...names].sort((a, b) => Number(a.slice(-13)) - Number(b.slice(-13)));
+  const checked = ['production', 'staging'] as const;
+
+  it('MERGE CONDITION: the main manifest equals main-head as a set (regenerate R276 / R284 from current main before merge)', () => {
+    expect(releaseAt).toBeGreaterThan(0);
+    // Fails when main gains a migration (merged into this chain) that the main manifest does not hold, or when an
+    // out-of-order migration is added to the 0.7.0 chain without being listed in RELEASE_0_7_0_NEW_MIGRATIONS.
+    expect({ missingFromMainManifest: MAIN_HEAD.filter((n) => !MAIN.names.includes(n)), notInMainHead: MAIN.names.filter((n) => !MAIN_HEAD.includes(n)) }).toEqual({
+      missingFromMainManifest: [],
+      notInMainHead: [],
+    });
+    expect(RELEASE.names).toEqual([...MAIN.names, ...NEW]);
+    expect(NEW.every((n) => CODE.includes(n))).toBe(true);
+    expect([...NEW]).toEqual(runOrder(NEW));
+    expect(SUPPORTED_UPGRADE_FROM.slice(-2)).toEqual([MAIN.id, RELEASE.id]);
+  });
+
+  it('the 0.7.0 chain really is out of order against main (why the main manifest exists)', () => {
+    const newestOnMain = Math.max(...MAIN_HEAD.map((n) => Number(n.slice(-13))));
+    expect(NEW.filter((n) => Number(n.slice(-13)) < newestOnMain).length).toBeGreaterThan(0);
+  });
+
+  it.each(checked)('a main-head ledger is allowed on target %s: attributed to the main manifest, every 0.7.0 migration still to apply', (target) => {
+    for (const applied of [MAIN_HEAD, [...MAIN_HEAD].reverse()]) {
+      const d = assertSupportedUpgradeStart({ target: target as never, state: 'CHAIN-PARTIAL', fresh: false, applied, code: CODE });
+      expect(d).toMatchObject({ allowed: true, release: MAIN.id });
+      expect(d.reason).toContain(`contains ${MAIN.id}; ${toApply} migration(s) to apply`);
+    }
+  });
+
+  it.each(checked)('a partial 0.7.0 upgrade resumes on target %s (main-head plus a contiguous run of the new migrations, in run order)', (target) => {
+    for (let k = 1; k < NEW.length; k += 1) {
+      const d = assertSupportedUpgradeStart({ target: target as never, state: 'CHAIN-PARTIAL', fresh: false, applied: [...MAIN_HEAD, ...NEW.slice(0, k)], code: CODE });
+      expect(d).toMatchObject({ allowed: true, release: MAIN.id });
+      expect(d.reason).toMatch(/resuming a partial upgrade/);
+    }
+  });
+
+  it.each(checked)('a ledger with a hole refuses on target %s (the contiguity rule is unchanged)', (target) => {
+    const refusesWith = (applied: string[]) => {
+      expect(() => assertSupportedUpgradeStart({ target: target as never, state: 'CHAIN-PARTIAL', fresh: false, applied, code: CODE })).toThrow(UnsupportedUpgradeStartError);
+    };
+    // a 0.7.0 migration applied without the one before it
+    refusesWith([...MAIN_HEAD, NEW[1]!]);
+    // main-head with one of main's own post-R256 migrations missing (what the chain looked like with no main manifest)
+    const mainOnly = MAIN.names.filter((n) => !RELEASE_MANIFESTS[1]!.names.includes(n));
+    refusesWith(MAIN_HEAD.filter((n) => n !== mainOnly[0]));
+    // the very case of review round 4 step 6: without the main manifest a main-head ledger refuses
+    expect(() =>
+      assertSupportedUpgradeStart({ target: target as never, state: 'CHAIN-PARTIAL', fresh: false, applied: MAIN_HEAD, code: CODE, manifests: RELEASE_MANIFESTS.slice(0, 2), supported: ['R254', 'R256'] }),
+    ).toThrow(/not contiguously/);
+  });
+
+  it('an R256 database (no main migrations) still upgrades straight to 0.7.0', () => {
+    expect(assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied: R256 })).toMatchObject({ allowed: true, release: 'R256' });
   });
 });
 

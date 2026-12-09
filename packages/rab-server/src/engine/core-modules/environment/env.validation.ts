@@ -14,6 +14,7 @@ import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-d
 import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
+import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -76,6 +77,24 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
   if (validated.CLOCK_IN_CONFIRM_FLOOR_HOURS * 60 <= validated.CLOCK_IN_EARLY_MINUTES) {
     throw new Error(
       'Invalid environment configuration:\nCLOCK_IN_CONFIRM_FLOOR_HOURS x 60 must be greater than CLOCK_IN_EARLY_MINUTES (the hard floor for a manager-entered clock-in must lie before the normal clock-in allowance).',
+    );
+  }
+
+  // ATT-GUARD (#368 review, FLAGGED for the owner): the database refuses a staff member's own clock-in earlier than their
+  // booking's start minus ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES (core.attendance_staff_punch_guard). A larger allowance here
+  // would let the API admit clock-ins the database then refuses, so it refuses to boot instead (fail closed). Raising the
+  // allowance needs a migration that replaces the guard function first. Refused in every environment.
+  if (validated.CLOCK_IN_EARLY_MINUTES > ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES) {
+    throw new Error(
+      `Invalid environment configuration:\nCLOCK_IN_EARLY_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES} (the database's staff clock-in guard opens clock-in no earlier than that; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
+    );
+  }
+  // ATT-GUARD (#368 round-2 review, FLAGGED for the owner): the same guard refuses a staff member's own clock-out later than
+  // their booking's effective end plus ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES. A larger grace here would let the API admit
+  // clock-outs the database then refuses, so it refuses to boot instead (fail closed). Refused in every environment.
+  if (validated.QR_POST_SHIFT_GRACE_MINUTES > ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES) {
+    throw new Error(
+      `Invalid environment configuration:\nQR_POST_SHIFT_GRACE_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES} (the database's staff clock-out guard closes a staff member's own clock-out no later than that after their end; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
     );
   }
 
@@ -337,6 +356,11 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
     }
   }
   if (env.EMAIL_DRIVER === 'LOGGER') problems.push('EMAIL_DRIVER=LOGGER writes live reset and invitation links to the logs. Configure a real email driver.');
+  // SMTP-TLS-01 (THREAT-MODEL.md): plain-text SMTP sends the SMTP password and every reset / invitation link readable on
+  // the network. Refused whatever EMAIL_DRIVER says, so switching the driver later can never bring it back silently.
+  if (env.EMAIL_SMTP_NO_TLS === true) {
+    problems.push('EMAIL_SMTP_NO_TLS=true sends the SMTP password and every reset and invitation link in clear text. Remove it (TLS is implicit on port 465 and STARTTLS is required on any other port).');
+  }
   if (env.STORAGE_DRIVER === 'LOCAL') problems.push('STORAGE_DRIVER=LOCAL keeps uploads on one container disk. Configure S3-compatible storage.');
   if (env.PUSH_ENABLED && env.PUSH_PROVIDER === 'FAKE') problems.push('PUSH_ENABLED=true with PUSH_PROVIDER=FAKE sends nothing. Configure a real push provider or disable push.');
   for (const [name, value] of [['APP_URL', env.APP_URL], ['ACCOUNTS_URL', env.ACCOUNTS_URL]] as const) {

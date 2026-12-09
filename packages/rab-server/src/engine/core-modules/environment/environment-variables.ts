@@ -950,6 +950,20 @@ export class EnvironmentVariables {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.maxSeconds)
+  WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.maxSeconds)
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
   @Min(SCAN_INTERVALS.WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS.minSeconds)
   @Max(SCAN_INTERVALS.WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS.maxSeconds)
   WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS.defaultSeconds;
@@ -1697,6 +1711,30 @@ export class EnvironmentVariables {
   @IsString()
   STORAGE_LOCAL_ROOT: string = './storage';
 
+  /**
+   * Virus scanning of uploaded staff documents (Lane D). Host of a ClamAV `clamd` daemon reachable over TCP (INSTREAM).
+   * Unset = no scanner: every upload stays `not_scanned` and stays HIDDEN (no download, no verification) — never marked
+   * clean without a real scan. Which scanner and where it runs is an OWNER DECISION (recommended: ClamAV on our own server).
+   */
+  @IsOptional()
+  @IsString()
+  CLAMAV_HOST?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  CLAMAV_PORT: number = 3310;
+
+  /** Whole-scan deadline (connect + stream + verdict). A timeout is "scanner unavailable", never "clean". */
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  CLAMAV_TIMEOUT_MS: number = 30000;
+
   /** First path segment of every object key (e.g. `prod`, `staging`) so environments can share one bucket safely. Never authorization. */
   @IsOptional()
   @IsString()
@@ -2009,6 +2047,29 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   REALTIME_ENABLED: boolean = false;
+
+  /**
+   * Idle-quiet (perf/idle-health-readyz): how long one /readyz dependency probe (pooled `SELECT 1`, a fresh database login,
+   * a Redis PING) is reused by this process, in whole seconds, 15-30 (default 20). /healthz never probes anything.
+   * Read by health/readiness.service.ts (readyzCacheMsFromEnv), which refuses the same out-of-range values.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(15)
+  @Max(30)
+  HEALTH_READYZ_CACHE_SECONDS?: number;
+
+  /**
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
 
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */
   @IsOptional()

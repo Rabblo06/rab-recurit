@@ -22,8 +22,10 @@ import { OWNER_LOGIN_CREATEROLE_MARK_SQL, ownerLoginCreateRoleExpiryProblems, ow
  *   - no golden for this major: refused in production (fail closed, D4: unsupported major), a WARNING elsewhere;
  *   - returns the snapshot, the baseline for the monitor.
  * Monitor (`SemanticPostureMonitor`, started by the API / Worker after boot):
- *   - every `intervalMs` (default 5 min, minimum 30 s): the full posture (objects, workspaces, roles) is compared with the
- *     boot baseline, and the owner-login role rules (backdoor logins, reachability, inventory) are re-run;
+ *   - every `intervalMs` (default 30 min; an explicit 1-60 min: SEMANTIC_MONITOR_*_INTERVAL_MS; idle-quiet,
+ *     perf/idle-health-readyz — it was 5 min / 30 s, which kept a scale-to-zero database awake): the full posture (objects,
+ *     workspaces, roles) is compared with the boot baseline, and the owner-login role rules (backdoor logins, reachability,
+ *     inventory) are re-run. Never per request and never per health check: /readyz reads only `ready()` (memory);
  *   - on drift: `ready()` turns false (the readiness endpoint reports unready, so an orchestrator stops routing / restarts
  *     into the boot refusal), one sanitised alert line is logged and a `security.posture.drift` event goes to the external
  *     audit sink. It stays unready until the process restarts and passes the boot check again (no auto-clear).
@@ -70,6 +72,44 @@ export async function assertSemanticPostureAtBoot(
   return { posture, warnings };
 }
 
+/** Default time between two running checks (the boot check is separate and unchanged). */
+export const SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS = 30 * 60_000;
+/** The shortest interval an operator may choose explicitly (always-on deployments that want drift seen sooner). */
+export const SEMANTIC_MONITOR_MIN_INTERVAL_MS = 60_000;
+/** The longest: drift is never left unseen for more than an hour. Above 30 min is allowed but warned about. */
+export const SEMANTIC_MONITOR_MAX_INTERVAL_MS = 60 * 60_000;
+const SEMANTIC_MONITOR_WARN_ABOVE_MS = 30 * 60_000;
+
+export const POSTURE_MONITOR_INTERVAL_ENV = 'SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES';
+
+/**
+ * The running check's interval from SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES (whole minutes; unset or blank = the
+ * 30-minute default, never raised). Read here, in the monitor module, so the API and the Worker (both start the monitor
+ * through startSecurityPostureMonitoring, neither passes an interval) follow the same setting. Anything that is not a whole
+ * number of minutes from 1 to 60 throws: the caller refuses to start (fail closed). An explicit value below 15 is honoured
+ * (it keeps the database awake: always-on deployments only); above 30 is honoured with a warning.
+ */
+export function postureMonitorIntervalMsFromEnv(env: Record<string, string | undefined>, log?: (line: string) => void): number | undefined {
+  const raw = env[POSTURE_MONITOR_INTERVAL_ENV]?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d{1,2}$/.test(raw) || Number(raw) < 1 || Number(raw) * 60_000 > SEMANTIC_MONITOR_MAX_INTERVAL_MS) {
+    throw new Error(`${POSTURE_MONITOR_INTERVAL_ENV} must be a whole number of minutes between 1 and 60`);
+  }
+  const ms = Number(raw) * 60_000;
+  if (ms > SEMANTIC_MONITOR_WARN_ABOVE_MS) {
+    (log ?? ((line: string) => console.error(line)))( // eslint-disable-line no-console
+      `[posture-monitor] WARNING ${POSTURE_MONITOR_INTERVAL_ENV}=${raw}: posture drift can go unseen for up to ${raw} minutes (the default is 30)`,
+    );
+  }
+  return ms;
+}
+
+/** The interval the monitor actually uses: the 30-minute default when none is given, otherwise kept within 1-60 minutes. */
+export function semanticMonitorIntervalMs(intervalMs?: number): number {
+  const wanted = intervalMs === undefined || !Number.isFinite(intervalMs) ? SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS : intervalMs;
+  return Math.min(SEMANTIC_MONITOR_MAX_INTERVAL_MS, Math.max(SEMANTIC_MONITOR_MIN_INTERVAL_MS, wanted));
+}
+
 export interface SemanticMonitorOptions {
   /** Opens a session for one check (the process's own login) and returns it with its release function. */
   session: () => Promise<{ query: SemanticQuery; release: () => Promise<void> }>;
@@ -112,7 +152,8 @@ export class SemanticPostureMonitor {
 
   start(): void {
     if (this.timer) return;
-    const interval = Math.max(30_000, this.options.intervalMs ?? 300_000);
+    // No interval passed (the API and the Worker pass none): the environment setting, else the 30-minute default.
+    const interval = semanticMonitorIntervalMs(this.options.intervalMs ?? postureMonitorIntervalMsFromEnv(process.env, this.options.log));
     this.timer = setInterval(() => void this.checkOnce(), interval);
     this.timer.unref();
   }
