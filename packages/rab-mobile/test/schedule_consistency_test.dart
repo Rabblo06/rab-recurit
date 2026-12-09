@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/intl.dart';
 import 'package:rab_staff/core/widgets/schedule_calendar.dart';
 import 'package:rab_staff/core/widgets/schedule_feedback.dart';
 import 'package:rab_staff/core/widgets/schedule_record_card.dart';
@@ -147,12 +148,23 @@ void main() {
       expect(find.text('Bartender'), findsOneWidget);
       await tester.ensureVisible(find.byTooltip('Open Bartender at Hotel'));
       await tester.tap(find.byTooltip('Open Bartender at Hotel'));
-      await tester.drag(find.byType(ListView), const Offset(0, 800));
+      await tester.drag(
+        find.byType(SingleChildScrollView).first,
+        const Offset(0, 800),
+      );
       await tester.pumpAndSettle();
       expect(opened, 1);
       await tester.tap(find.byTooltip('Next month'));
       await tester.pumpAndSettle();
-      expect(find.text('Bartender'), findsNothing);
+      // The owner's December calendar: stepping the month only moves the
+      // month grid; the selected day (and its records) stays put.
+      expect(
+        find.text(
+          DateFormat('MMMM yyyy').format(DateTime(now.year, now.month + 1)),
+        ),
+        findsWidgets,
+      );
+      expect(find.text('Bartender'), findsOneWidget);
       await tester.tap(find.text('Today'));
       await tester.pumpAndSettle();
       expect(find.text('Bartender'), findsOneWidget);

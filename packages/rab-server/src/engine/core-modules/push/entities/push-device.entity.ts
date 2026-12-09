@@ -39,7 +39,7 @@ export class PushDevice {
    * C1 review F2: keyed HMAC-SHA256 of the provider token under the active encryption kid's fingerprint key
    * (SecretEncryptionService.pushTokenFingerprint, purpose `push-token-fingerprint`), so a registration finds another
    * active row carrying the same token without decrypting every row. `select: false`, never returned or logged. NULL on
-   * rows registered before PushDeviceTokenFingerprint1786722800000 until their device registers again.
+   * rows registered before PushDeviceTokenFingerprint1786723800000 until their device registers again.
    */
   @Column({ name: 'token_fingerprint', type: 'bytea', nullable: true, select: false })
   tokenFingerprint?: Buffer | null;

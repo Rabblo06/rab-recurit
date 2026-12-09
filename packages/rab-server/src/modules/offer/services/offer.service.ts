@@ -23,7 +23,8 @@ import {
   POST_SHIFT_EXPIRED_MS,
   assertSafePence,
 } from '@rab/shared';
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Inject, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { ExpensiveActionRateLimitService } from '../../../engine/core-modules/rate-limit/expensive-action-rate-limit.service';
 import { randomUUID } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
@@ -35,6 +36,7 @@ import { Shift } from '../../scheduling/entities/shift.entity';
 import { ShiftAssignment } from '../../scheduling/entities/shift-assignment.entity';
 import { ShiftRequestStaff } from '../../scheduling/entities/shift-request-staff.entity';
 import { toTstzRange } from '../../scheduling/utils/tstzrange';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
@@ -54,6 +56,8 @@ import { ListOffersDto } from '../dto/list-offers.dto';
 import { ListMyOffersDto } from '../dto/list-my-offers.dto';
 import { RejectOfferDto } from '../dto/reject-offer.dto';
 import { SendBulkOfferDto } from '../dto/send-bulk-offer.dto';
+import { MULTI_SHIFT_SEND_MAX_OFFERS, MULTI_SHIFT_SEND_MAX_SHIFTS, SendOffersToShiftsDto } from '../dto/send-offers-to-shifts.dto';
+import { overlappingWithinBatch } from './multi-shift-send-plan';
 import { SendOfferDto } from '../dto/send-offer.dto';
 import { JobOffer } from '../entities/job-offer.entity';
 import { applyOfferConfirmation, ConfirmationDeadlinePassedException } from './apply-offer-confirmation';
@@ -61,11 +65,13 @@ import { withdrawUnconfirmedOffer } from './withdraw-unconfirmed-offer';
 import { completeShiftIfSettled, lockShiftRow } from '../../scheduling/utils/complete-shift-if-settled';
 import { claimExpiredOffer } from './claim-expired-offer';
 import { resolveStaffShiftPresentation } from './staff-shift-presentation';
+import { assertPayRateSet } from '../../scheduling/utils/pay-rate-rules';
 import { schedulePointer } from '../../../engine/core-modules/due-work/schedule-due-work';
 import { TimerTriggerQueueService } from '../../../engine/core-modules/timer-trigger/timer-trigger-queue.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { OfferKind, OfferKindType } from '../constants/offer-kind';
 import { loadShiftVacancy, ShiftVacancy } from './shift-vacancy';
+import { resolveSeatPayRate } from '../../staff/services/staff-role-rate-resolution';
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. Raw SQL column expressions, never a client-supplied string. */
@@ -87,6 +93,14 @@ const OFFER_SORT_COLUMNS: Record<string, string> = {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong.';
+}
+
+/** The stable `code` of a coded HttpException body (`{ code, message }`), else undefined; never internal detail. */
+function errorCode(error: unknown): { code: string } | Record<string, never> {
+  if (!(error instanceof HttpException)) return {};
+  const response = error.getResponse();
+  const code = typeof response === 'object' && response !== null ? (response as { code?: unknown }).code : undefined;
+  return typeof code === 'string' ? { code } : {};
 }
 
 export interface OfferSummary {
@@ -147,7 +161,20 @@ export interface OfferSummary {
 
 export interface BulkOfferResult {
   batchId: string;
-  results: Array<{ staffProfileId: string; ok: boolean; offerId?: string; message?: string }>;
+  /** `code`: the refusal's stable code when it has one (e.g. REQUEST_ROLE_UNPRICED on a Venue Manager request approval). */
+  results: Array<{ staffProfileId: string; ok: boolean; offerId?: string; message?: string; code?: string }>;
+}
+
+/** The 409 code of a refused multi-shift send: nothing was sent; the body's `results` says why, row by row. */
+export const BULK_OFFER_REJECTED = 'BULK_OFFER_REJECTED';
+/** A row that would have been fine, rolled back because another row of the batch failed. */
+const NOT_SENT_BATCH_FAILED = 'Not sent: another offer in this batch failed.';
+
+/** `POST /offers/send-to-shifts` success: every row sent (otherwise the call is a 409 and nothing is sent). */
+export interface MultiShiftOfferResult {
+  /** shiftId -> the offer_batch_id of that shift's offers. */
+  batches: Record<string, string>;
+  results: Array<{ shiftId: string; staffProfileId: string; ok: boolean; offerId?: string; message?: string }>;
 }
 
 /** `GET /offers/mine` when any paging parameter is sent (Phase C1, contract §3). */
@@ -216,7 +243,7 @@ function offerSummarySelect(manager: EntityManager): string {
   SELECT
     o.id, o.status, o.sent_at, o.expires_at, o.responded_at, o.decline_reason, o.estimated_pay_pence,
     o.staff_accepted_at, o.manager_confirmed_at, o.manager_rejected_at, o.rejection_reason, o.offer_batch_id,
-    s.id AS shift_id, ${assignmentTimeSql().start} AS starts_at, ${assignmentTimeSql().end} AS ends_at, s.pay_rate_pence, s.address AS shift_address, s.notes AS shift_notes,
+    s.id AS shift_id, ${assignmentTimeSql().start} AS starts_at, ${assignmentTimeSql().end} AS ends_at, sa.pay_rate_snapshot_pence AS pay_rate_pence, s.address AS shift_address, s.notes AS shift_notes,
     o.offer_kind, COALESCE(s.default_starts_at, s.starts_at) AS original_starts_at, COALESCE(s.default_ends_at, s.ends_at) AS original_ends_at,
     v.name AS venue_name, v.photo_file_id AS venue_photo_file_id, jr.name AS role_name,
     sp.id AS staff_profile_id, u.first_name, u.last_name,
@@ -229,7 +256,8 @@ function offerSummarySelect(manager: EntityManager): string {
   JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
   JOIN ${t.shift} s ON s.id = sa.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   JOIN core.organisation org ON org.id = o.organisation_id
@@ -267,7 +295,9 @@ function toOfferSummary(r: Record<string, unknown>, audience: { kind: 'manager';
     roleName: r.role_name as string,
     staffProfileId: r.staff_profile_id as string,
     staffName: `${r.first_name} ${r.last_name}`,
-    payRatePence: assertSafePence(Number(r.pay_rate_pence), 'shift.pay_rate_pence'),
+    // Lane C: the SEAT's rate (send-time snapshot, re-taken at confirmation), so the hourly rate shown next to
+    // estimatedPayPence is the one it was computed from (a staff role rate may differ from the shift's rate).
+    payRatePence: assertSafePence(Number(r.pay_rate_pence), 'shift_assignment.pay_rate_snapshot_pence'),
     venueAddress: (r.shift_address as string) ?? null,
     shiftNotes: (r.shift_notes as string) ?? null,
     venuePhotoFileId: (r.venue_photo_file_id as string) ?? null,
@@ -308,8 +338,39 @@ function throwIfEveryRecipientPastDeadline(results: BulkOfferResult['results']):
   }
 }
 
+/**
+ * Per-recipient windows on the Manager send paths (sendBulk, createShiftAndSend) must sit INSIDE the shift's own window
+ * (its original bounds): a window starting before it or ending after it is a 400, and the shift is never extended by
+ * them — scheduled hours and the estimated pay can only shrink, never grow, from an individual time. FLAGGED pay
+ * assumption for the owner (security review, 2026-11-24). The Venue-Manager request path keeps its own, wider rule
+ * (venue-manager-scoping.integration.spec.ts), so this is not in the shared validateAssignmentTime helper.
+ */
+function assertWindowInsideShift(shift: Shift, window: ScheduledWindow): ScheduledWindow {
+  const bounds = defaultAssignmentTime(shift);
+  if (window.startsAt.getTime() < bounds.startsAt.getTime() || window.endsAt.getTime() > bounds.endsAt.getTime()) {
+    throw new BadRequestException('Each staff member’s time must be within the shift.');
+  }
+  return window;
+}
+
+/**
+ * Per-person job roles exist only on a Venue Manager's request (`POST /shifts/request`, core.shift_staff_role). The manager
+ * offer routes (`/shifts/:id/offers/bulk`, `/shifts/with-offers`) never record one, so a `jobRoleId` on their assignment rows
+ * is refused (400) rather than silently ignored — also for internal callers that bypass the DTO's forbidNonWhitelisted.
+ */
+function assertNoAssignmentRoles(rows: ReadonlyArray<object> | undefined): void {
+  if ((rows ?? []).some((row) => row && typeof row === 'object' && 'jobRoleId' in row)) {
+    throw new BadRequestException('A job role per person can only be set on a Venue Manager request.');
+  }
+}
+
 @Injectable()
 export class OfferService {
+  /** §5.5 EXPENSIVE limiter for the multi-shift send (property-injected, so the constructor signature is unchanged). */
+  @Inject(ExpensiveActionRateLimitService)
+  private readonly expensiveLimit!: ExpensiveActionRateLimitService;
+  private readonly logger = new Logger(OfferService.name);
+
   constructor(
     private readonly tenantContext: TenantContextService,
     private readonly auditService: AuditService,
@@ -370,7 +431,7 @@ export class OfferService {
       if (dto.status) conditions.push(`o.status = ${nextParam(dto.status)}`);
       if (dto.staffProfileId) conditions.push(`o.staff_profile_id = ${nextParam(dto.staffProfileId)}`);
       if (dto.venueId) conditions.push(`s.venue_id = ${nextParam(dto.venueId)}`);
-      if (dto.jobRoleId) conditions.push(`s.job_role_id = ${nextParam(dto.jobRoleId)}`);
+      if (dto.jobRoleId) conditions.push(`${effectiveRoleSql('s')} = ${nextParam(dto.jobRoleId)}`);
       if (dto.shiftDateFrom) conditions.push(`${assignmentTimeSql().start} >= ${nextParam(new Date(dto.shiftDateFrom))}`);
       if (dto.shiftDateTo) {
         const exclusive = new Date(dto.shiftDateTo);
@@ -396,7 +457,8 @@ export class OfferService {
            JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
            JOIN ${t.shift} s ON s.id = sa.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
            JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
            JOIN core."user" u ON u.id = sp.user_id
          ${where}`,
@@ -588,6 +650,9 @@ export class OfferService {
     offerKind: OfferKindType = OfferKind.STANDARD,
   ): Promise<JobOffer> {
     await assertShiftActionWindowOpen(manager, shift.id, 'send');
+    // Owner decision 39: never offer a seat at £0 (a shift priced before the rule), on every send path including
+    // replacement and standby offers — refused before the seat or the offer exists.
+    assertPayRateSet(shift.payRatePence);
     const scheduledBreak = effectiveAssignmentBreakMinutes(proposedTime ?? null, shift);
     const time = validateAssignmentTime(shift, proposedTime ?? defaultAssignmentTime(shift), scheduledBreak);
     await assertVenueTeamSelection(manager, ctx, [staffProfileId], shift.workspaceId);
@@ -614,6 +679,23 @@ export class OfferService {
     // second evaluation is the authoritative one and is what gets audited.
     const [acknowledgedConflict] = await assertStaffAvailabilityAcknowledged(manager, [{ staffProfileId, ...time }], availabilityAcknowledgements);
 
+    // THE seat rate lookup, the same call confirmation makes (applyOfferConfirmation is the authority and re-reads it):
+    //   - a person the Venue Manager requested in a role other than the shift's (core.shift_staff_role, recorded on the
+    //     request; every send path reaches here, so a re-offer to the same person on the same shift keeps it) takes that
+    //     role's rate for THIS window (owner decision 98 a; venue role rate in force on the window's organisation-local start,
+    //     inclusive, decision 40 → role default), never a per-staff rate (decision 97). An unpriced role — one a Venue
+    //     Manager created from the app starts with a 0 default — refuses the send, 409 REQUEST_ROLE_UNPRICED (decision 39),
+    //     instead of offering £0 work; the manager sets a venue rate or the role's default rate, then approves again;
+    //   - every other seat: the staff role rate in force on this seat's start, else the shift's rate (Lane C), never £0.
+    // The offer's estimate therefore matches what the staff member is confirmed at.
+    const seatRate = await resolveSeatPayRate(manager, {
+      shiftId: shift.id,
+      venueId: shift.venueId,
+      staffProfileId,
+      jobRoleId: shift.jobRoleId,
+      startsAt: time.startsAt,
+      fallbackPence: shift.payRatePence,
+    });
     const assignment = manager.create(ShiftAssignment, {
       organisationId: ctx.organisationId!,
       // Inherited from the parent Shift — keeps ShiftAssignment.workspaceId
@@ -622,7 +704,7 @@ export class OfferService {
       shiftId: shift.id,
       staffProfileId,
       status: ShiftAssignmentStatus.OFFERED,
-      payRateSnapshotPence: shift.payRatePence,
+      payRateSnapshotPence: seatRate.payRatePence,
       assignedBy: ctx.userId,
       period: toTstzRange(time.startsAt, time.endsAt),
       breakMinutes: proposedTime?.breakMinutes ?? null,
@@ -640,7 +722,7 @@ export class OfferService {
       clockOutAt: time.endsAt,
       scheduledBreakMinutes: scheduledBreak,
     });
-    const estimatedPayPence = payForMinutes(shift.payRatePence, workedMinutes);
+    const estimatedPayPence = payForMinutes(seatRate.payRatePence, workedMinutes);
     const expiresAt = new Date(Date.now() + (expiresInHours ?? 48) * 60 * 60 * 1000);
 
     const offer = manager.create(JobOffer, {
@@ -676,9 +758,13 @@ export class OfferService {
     await this.auditService.record(manager, ctx, AuditAction.OFFER_SENT, {
       entityType: 'offer',
       entityId: offer.id,
-      metadata: offerKind === OfferKind.STANDARD
-        ? { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId }
-        : { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId, offerKind },
+      metadata: {
+        ...(offerKind === OfferKind.STANDARD
+          ? { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId }
+          : { name: shiftLabel, shiftId: shift.id, staffProfileId, offerBatchId: batchId, offerKind }),
+        // A Venue Manager's per-person role chose this seat's price (security review F2 of #364): record which role and rate.
+        ...(seatRate.source === 'request_role' ? { effectiveJobRoleId: seatRate.effectiveJobRoleId, payRateSnapshotPence: seatRate.payRatePence } : {}),
+      },
     });
     if (acknowledgedConflict) {
       await this.auditService.record(manager, ctx, AuditAction.OFFER_AVAILABILITY_CONFLICT_ACKNOWLEDGED, {
@@ -801,9 +887,13 @@ export class OfferService {
    * recipient can't poison a batch-mate's successful insert.
    */
   async sendBulk(ctx: AuthContext, shiftId: string, dto: SendBulkOfferDto): Promise<BulkOfferResult> {
+    assertNoAssignmentRoles(dto.staffAssignments);
+    const resizing = dto.requiredCount !== undefined || dto.expectedRequiredCount !== undefined;
+    if (resizing && dto.mode === 'replacement') throw new BadRequestException('Headcount changes cannot be combined with replacement offers.');
     if (dto.mode === 'replacement') return this.sendReplacementBulk(ctx, shiftId, dto); // re-checks offer.send itself
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.OFFER_SEND);
+      if (resizing) await this.increaseHeadcountTx(manager, ctx, shiftId, dto);
       const shift = await this.loadSendableShift(manager, ctx, shiftId);
       const shiftLabel = await this.getShiftLabel(manager, shiftId);
       const batchId = randomUUID();
@@ -811,7 +901,7 @@ export class OfferService {
       const windows = new Map<string, ScheduledWindow & { breakMinutes?: number | null }>();
       for (const row of dto.staffAssignments ?? []) {
         if (!dto.staffProfileIds.includes(row.staffProfileId) || windows.has(row.staffProfileId)) throw new BadRequestException('Invalid or duplicate staff assignment.');
-        windows.set(row.staffProfileId, { ...validateAssignmentTime(shift, { startsAt: new Date(row.startsAt), endsAt: new Date(row.endsAt) }, effectiveAssignmentBreakMinutes(row, shift)), breakMinutes: row.breakMinutes });
+        windows.set(row.staffProfileId, { ...assertWindowInsideShift(shift, validateAssignmentTime(shift, { startsAt: new Date(row.startsAt), endsAt: new Date(row.endsAt) }, effectiveAssignmentBreakMinutes(row, shift))), breakMinutes: row.breakMinutes });
       }
       // Whole-batch availability pre-check BEFORE any recipient is processed: an unacknowledged conflict returns one 409
       // listing every affected recipient, and nothing is sent — never a silently thinned batch.
@@ -833,6 +923,9 @@ export class OfferService {
         }
       }
 
+      // Throwing rolls back the headcount change and its audit row too when no offer was sent.
+      if (resizing && !results.some((r) => r.ok)) throw new ConflictException('No offers were sent; headcount was not changed. Check staff eligibility and try again.');
+
       if (shift.status === ShiftStatus.OPEN && results.some((r) => r.ok)) {
         assertTransition(SHIFT_TRANSITIONS, shift.status, ShiftStatus.OFFERED);
         await manager.update(Shift, shiftId, { status: ShiftStatus.OFFERED });
@@ -840,6 +933,157 @@ export class OfferService {
 
       return { batchId, results };
     });
+  }
+
+  /**
+   * Named action `sendOffersToShifts` (`POST /offers/send-to-shifts`): many shifts, each with its own recipients, in ONE
+   * all-or-nothing transaction. Every offer goes through the same `sendOne` as a single send (venue-team scope, the
+   * DOM-01 eligibility check incl. the confirmed-overlap read of the GiST double-booking rule, the confirmation deadline,
+   * availability, the pay rate snapshot from the shift, audit, notification and realtime outbox, all in this transaction).
+   *
+   * Layers: route PermissionGuard(OFFER_SEND) -> OFFER_SEND re-checked here first (403 before any row is read) -> each
+   * shift loaded under `loadSendableShift` (own shift only; anything else reads as "Shift not found."; published and
+   * not full; row-locked in id order so two batches never deadlock) -> workspace RLS.
+   *
+   * All or nothing: when any row fails, nothing is sent and the 409 body (`code: BULK_OFFER_REJECTED`) lists every row
+   * with `ok` and the reason, so the manager can fix the batch and resend. The whole-batch availability pre-check keeps
+   * the existing contract: one 409 `STAFF_AVAILABILITY_CONFLICT` listing every affected recipient, nothing sent.
+   * Each shift keeps its own `offer_batch_id` (one send action per shift, as the batch summary reads it).
+   */
+  async sendOffersToShifts(ctx: AuthContext, dto: SendOffersToShiftsDto): Promise<MultiShiftOfferResult> {
+    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.OFFER_SEND))) {
+        throw new ForbiddenException('Sending offers is not permitted.');
+      }
+      // §5.5 EXPENSIVE class (bulk scheduling): 10/min per user, 30/min per organisation; 429, or 503 if the limiter is down.
+      await this.expensiveLimit.admit('bulk-offer-send', { userId: ctx.userId, organisationId: ctx.organisationId! });
+      const items = Array.isArray(dto?.items) ? dto.items : [];
+      const shiftIds = items.map((item) => item?.shiftId);
+      const total = items.reduce((sum, item) => sum + (Array.isArray(item?.staffProfileIds) ? item.staffProfileIds.length : 0), 0);
+      if (items.length === 0 || items.length > MULTI_SHIFT_SEND_MAX_SHIFTS || new Set(shiftIds).size !== shiftIds.length) {
+        throw new BadRequestException(`Name 1 to ${MULTI_SHIFT_SEND_MAX_SHIFTS} different shifts.`);
+      }
+      if (total === 0 || total > MULTI_SHIFT_SEND_MAX_OFFERS || items.some((item) => new Set(item.staffProfileIds).size !== item.staffProfileIds.length)) {
+        throw new BadRequestException(`Send 1 to ${MULTI_SHIFT_SEND_MAX_OFFERS} offers, each staff member once per shift.`);
+      }
+
+      const rows = items.flatMap((item) => item.staffProfileIds.map((staffProfileId) => ({ shiftId: item.shiftId, staffProfileId })));
+      const report = new Map<string, MultiShiftOfferResult['results'][number]>();
+      const rowKey = (shiftId: string, staffProfileId: string) => `${shiftId}|${staffProfileId}`;
+      const fail = (shiftId: string, staffProfileId: string, message: string) => report.set(rowKey(shiftId, staffProfileId), { shiftId, staffProfileId, ok: false, message });
+      const rejectIfAnyFailed = () => {
+        if (![...report.values()].some((r) => !r.ok)) return;
+        const results = rows.map(({ shiftId, staffProfileId }) => {
+          const row = report.get(rowKey(shiftId, staffProfileId));
+          return { shiftId, staffProfileId, ok: false, message: row && !row.ok ? row.message! : NOT_SENT_BATCH_FAILED };
+        });
+        const failed = [...report.values()].filter((r) => !r.ok).length;
+        throw new ConflictException({ statusCode: 409, code: BULK_OFFER_REJECTED, message: `Nothing was sent: ${failed} of ${rows.length} offers could not be sent.`, results });
+      };
+
+      // Shifts, locked in id order (a deterministic lock order: two concurrent batches never deadlock).
+      const shifts = new Map<string, Shift>();
+      for (const shiftId of [...shiftIds].sort()) {
+        try {
+          shifts.set(shiftId, await this.loadSendableShift(manager, ctx, shiftId));
+        } catch (error) {
+          for (const row of rows.filter((r) => r.shiftId === shiftId)) fail(row.shiftId, row.staffProfileId, this.safeRowMessage(error));
+        }
+      }
+      rejectIfAnyFailed();
+
+      const planned = rows.map((row) => ({ ...row, ...defaultAssignmentTime(shifts.get(row.shiftId)!) }));
+      for (const clash of overlappingWithinBatch(planned)) fail(clash.shiftId, clash.staffProfileId, clash.message);
+      rejectIfAnyFailed();
+
+      const acknowledgements = dto.acknowledgedAvailabilityConflicts ?? [];
+      await assertStaffAvailabilityAcknowledged(
+        manager,
+        planned.map(({ staffProfileId, startsAt, endsAt }) => ({ staffProfileId, startsAt, endsAt })),
+        acknowledgements,
+      );
+
+      const batches: Record<string, string> = {};
+      for (const shiftId of shiftIds) {
+        const shift = shifts.get(shiftId)!;
+        const shiftLabel = await this.getShiftLabel(manager, shiftId);
+        const batchId = randomUUID();
+        batches[shiftId] = batchId;
+        for (const row of rows.filter((r) => r.shiftId === shiftId)) {
+          // A savepoint per row only so EVERY failure can be reported; any failure still rolls the whole batch back below.
+          await manager.query('SAVEPOINT sp_multi_shift_send');
+          try {
+            const offer = await this.sendOne(manager, ctx, shift, shiftLabel, row.staffProfileId, dto.expiresInHours, batchId, acknowledgements);
+            report.set(rowKey(shiftId, row.staffProfileId), { ...row, ok: true, offerId: offer.id });
+          } catch (error) {
+            await manager.query('ROLLBACK TO SAVEPOINT sp_multi_shift_send');
+            fail(shiftId, row.staffProfileId, this.safeRowMessage(error));
+          }
+        }
+      }
+      rejectIfAnyFailed();
+
+      for (const shift of shifts.values()) {
+        if (shift.status === ShiftStatus.OPEN) {
+          assertTransition(SHIFT_TRANSITIONS, shift.status, ShiftStatus.OFFERED);
+          await manager.update(Shift, shift.id, { status: ShiftStatus.OFFERED });
+        }
+      }
+      return { batches, results: rows.map((r) => report.get(rowKey(r.shiftId, r.staffProfileId))!) };
+    });
+  }
+
+  /**
+   * Adds places to an existing shift as part of one send action (never an increment: an absolute `requiredCount` paired
+   * with the `expectedRequiredCount` the client last saw, so a retry or a concurrent edit is a 409, not a double resize).
+   * Layer 2 re-checks offer.send AND schedule.create; the shift must be the caller's own in the caller's workspace (404
+   * otherwise), active, published and not yet ended. A full shift reopens to partially_filled through assertTransition.
+   * Runs in the caller's transaction, so a send with no successful offer rolls the resize back.
+   */
+  private async increaseHeadcountTx(manager: EntityManager, ctx: AuthContext, shiftId: string, dto: SendBulkOfferDto): Promise<void> {
+    if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.OFFER_SEND)) || !(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.SCHEDULE_CREATE))) {
+      throw new ForbiddenException('Permission required.');
+    }
+    const current = await manager.findOne(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } });
+    if (!current || current.organisationId !== ctx.organisationId || !ctx.workspaceId || current.workspaceId !== ctx.workspaceId || current.createdBy !== ctx.userId) {
+      throw new NotFoundException('Shift not found.');
+    }
+    const requiredCount = dto.requiredCount;
+    if (requiredCount === undefined || dto.expectedRequiredCount === undefined || !Number.isInteger(requiredCount) || requiredCount < 1 || requiredCount > 1000 || requiredCount <= current.requiredCount) {
+      throw new BadRequestException('The new headcount must be greater than the current headcount.');
+    }
+    if (current.requiredCount !== dto.expectedRequiredCount) throw new ConflictException('Headcount changed. Reload the shift before adding staff.');
+    const [{ now }] = await manager.query('SELECT clock_timestamp() AS now');
+    const resizable: string[] = [ShiftStatus.OPEN, ShiftStatus.OFFERED, ShiftStatus.PARTIALLY_FILLED, ShiftStatus.FULLY_FILLED, ShiftStatus.CONFIRMED];
+    if (current.archivedAt || new Date(current.endsAt).getTime() <= new Date(now).getTime() || !resizable.includes(current.status)) {
+      throw new ConflictException('Only an active, published shift can accept additional places.');
+    }
+    const full: string[] = [ShiftStatus.FULLY_FILLED, ShiftStatus.CONFIRMED];
+    const nextStatus = full.includes(current.status) ? ShiftStatus.PARTIALLY_FILLED : current.status;
+    if (nextStatus !== current.status) assertTransition(SHIFT_TRANSITIONS, current.status, nextStatus);
+    await manager.update(Shift, shiftId, { requiredCount, status: nextStatus });
+    await this.auditService.record(manager, ctx, AuditAction.SHIFT_HEADCOUNT_INCREASED, {
+      entityType: 'shift',
+      entityId: shiftId,
+      metadata: { previousRequiredCount: current.requiredCount, requiredCount },
+    });
+  }
+
+  /**
+   * A per-row reason that is safe to show: the message of an HttpException this code threw on purpose (all plain,
+   * user-facing text). Anything else (a database error naming a constraint, a driver error) is logged server-side
+   * with a correlation id and shown only as a generic line carrying that id, so no schema detail leaves the server.
+   */
+  private safeRowMessage(error: unknown): string {
+    if (error instanceof HttpException) {
+      const response = error.getResponse();
+      const message = typeof response === 'object' && response !== null ? (response as { message?: unknown }).message : response;
+      if (typeof message === 'string' && message) return message;
+      if (Array.isArray(message) && typeof message[0] === 'string') return message[0];
+    }
+    const reference = randomUUID();
+    this.logger.error(`multi-shift send: unexpected per-row error (reference ${reference}): ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`);
+    return `This offer could not be sent (reference ${reference}).`;
   }
 
   /**
@@ -1002,6 +1246,7 @@ export class OfferService {
     ctx: AuthContext,
     dto: CreateShiftAndSendDto,
   ): Promise<BulkOfferResult & { shiftId: string }> {
+    assertNoAssignmentRoles(dto.staffAssignments);
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // Layer 2: the route's PermissionGuard(OFFER_SEND), re-checked here (jobs / other services never pass the guard).
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.OFFER_SEND))) {
@@ -1034,18 +1279,24 @@ export class OfferService {
       const shiftLabel = await this.getShiftLabel(manager, shift.id);
       const batchId = randomUUID();
 
+      // Per-recipient windows, validated exactly like sendBulk's (inside the parent shift, one row per selected recipient).
+      const windows = new Map<string, ScheduledWindow & { breakMinutes?: number | null }>();
+      for (const row of dto.staffAssignments ?? []) {
+        if (!dto.staffProfileIds.includes(row.staffProfileId) || windows.has(row.staffProfileId)) throw new BadRequestException('Invalid or duplicate staff assignment.');
+        windows.set(row.staffProfileId, { ...assertWindowInsideShift(shift, validateAssignmentTime(shift, { startsAt: new Date(row.startsAt), endsAt: new Date(row.endsAt) }, effectiveAssignmentBreakMinutes(row, shift))), breakMinutes: row.breakMinutes });
+      }
       // Same whole-batch pre-check as sendBulk; a 409 here also rolls back the just-inserted shift row.
       const acknowledgements = dto.acknowledgedAvailabilityConflicts ?? [];
       await assertStaffAvailabilityAcknowledged(
         manager,
-        dto.staffProfileIds.map((staffProfileId) => ({ staffProfileId, ...defaultAssignmentTime(shift) })),
+        dto.staffProfileIds.map((staffProfileId) => ({ staffProfileId, ...(windows.get(staffProfileId) ?? defaultAssignmentTime(shift)) })),
         acknowledgements,
       );
       const results: BulkOfferResult['results'] = [];
       for (const staffProfileId of dto.staffProfileIds) {
         await manager.query('SAVEPOINT sp_create_and_send');
         try {
-          const offer = await this.sendOne(manager, ctx, shift, shiftLabel, staffProfileId, dto.expiresInHours, batchId, acknowledgements);
+          const offer = await this.sendOne(manager, ctx, shift, shiftLabel, staffProfileId, dto.expiresInHours, batchId, acknowledgements, windows.get(staffProfileId));
           results.push({ staffProfileId, ok: true, offerId: offer.id });
         } catch (error) {
           await manager.query('ROLLBACK TO SAVEPOINT sp_create_and_send');
@@ -1109,6 +1360,8 @@ export class OfferService {
       if (shift.status !== ShiftStatus.PENDING_MANAGER_APPROVAL) {
         throw new NotFoundException('Shift not found.');
       }
+      // Owner decision 39: approving opens the shift (publishes it); a request priced at £0 is refused, never opened.
+      assertPayRateSet(shift.payRatePence);
 
       // The recipient list is re-derived from `shift_request_staff` here,
       // never taken from `dto.staffProfileIds` — the Venue Offers detail
@@ -1157,7 +1410,7 @@ export class OfferService {
           results.push({ staffProfileId, ok: true, offerId: offer.id });
         } catch (error) {
           await manager.query('ROLLBACK TO SAVEPOINT sp_approve_and_send');
-          results.push({ staffProfileId, ok: false, message: errorMessage(error) });
+          results.push({ staffProfileId, ok: false, message: errorMessage(error), ...errorCode(error) });
         }
       }
 
