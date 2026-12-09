@@ -603,10 +603,15 @@ describeIfDb('payroll approval (integration)', () => {
     const rejectedNotes = async () => (await adminDataSource.query(
       `SELECT title, message FROM core.notification WHERE user_id = $1 AND type = 'payroll_record_rejected' ORDER BY created_at, id`, [c.userId])) as Array<{ title: string; message: string }>;
     const queueBefore = (await assistant.assistantApprovalQueue(managerCtx(a), null, 'Europe/London')).rejected;
+    // A Manager reviews and finalises only the shifts they created (canReadShift): FIXTURE step, the worked shift is handed
+    // to C as its creator so C can be the finaliser. Payroll itself is workspace-wide, so A still rejects the record.
+    const ownedByC = (w: Worked) =>
+      adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'shift')} SET created_by = $2 WHERE id = $1`, [w.shiftId, c.userId]);
 
     // (a) C (a workspace manager holding payroll.view) finalised; A rejects: C sees the reason in-app, the email never has it.
     const i1 = await addStaff('payroll-rej-c1');
     const w1 = await workShift(i1);
+    await ownedByC(w1);
     await reviewAndFinalise(w1, i1, tokenC);
     const id1 = (await recordFor(w1.attendanceId))!.id as string;
     const REASON1 = 'Overtime not agreed with Bob at the venue';
@@ -623,6 +628,7 @@ describeIfDb('payroll approval (integration)', () => {
     // (b) payroll.view revoked for C (a per-user override, resolved server-side): no reason, in-app or by email.
     const i2 = await addStaff('payroll-rej-c2');
     const w2 = await workShift(i2);
+    await ownedByC(w2);
     await reviewAndFinalise(w2, i2, tokenC);
     const id2 = (await recordFor(w2.attendanceId))!.id as string;
     await adminDataSource.query(
@@ -643,6 +649,7 @@ describeIfDb('payroll approval (integration)', () => {
     // (c) C's manager profile archived: no reason either.
     const i3 = await addStaff('payroll-rej-c3');
     const w3 = await workShift(i3);
+    await ownedByC(w3);
     await reviewAndFinalise(w3, i3, tokenC);
     const id3 = (await recordFor(w3.attendanceId))!.id as string;
     await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
