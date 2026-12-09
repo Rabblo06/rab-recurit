@@ -187,7 +187,7 @@ describe('review F3: every wake-triggering service path records a MAPPED audit a
     for (const action of Object.keys(BUSINESS_SCAN_WAKES)) {
       const name = nameOf.get(action);
       expect({ action, name: name ?? null }).toEqual({ action, name: expect.any(String) });
-      expect({ action, recorded: new RegExp(`AuditAction\.${name}(?![A-Z0-9_])`).test(sources) }).toEqual({ action, recorded: true });
+      expect({ action, recorded: new RegExp(`AuditAction[.]${name}(?![A-Z0-9_])`).test(sources) }).toEqual({ action, recorded: true });
     }
   });
 
