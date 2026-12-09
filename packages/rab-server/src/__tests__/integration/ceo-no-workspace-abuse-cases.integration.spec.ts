@@ -284,6 +284,59 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
       expect(await usersCreated()).toBe(0);
     });
 
+    it('ABUSE (F3): every other /managers action on another Manager is 404 without a grant; nothing changes', async () => {
+      await setOverride(null);
+      const token = await factory.login(ceo);
+      const id = vm.profileId!;
+      const before = await admin.query(`SELECT status, email FROM core."user" WHERE id = $1`, [vm.userId]);
+      const calls: Array<[string, () => request.Test]> = [
+        ['PATCH', () => http().patch(`/rest/v1/managers/${id}`).send({ firstName: 'Hijacked' })],
+        ['deactivate', () => http().post(`/rest/v1/managers/${id}/deactivate`)],
+        ['reactivate', () => http().post(`/rest/v1/managers/${id}/reactivate`)],
+        ['archive', () => http().post(`/rest/v1/managers/${id}/archive`)],
+        ['restore', () => http().post(`/rest/v1/managers/${id}/restore`)],
+        ['reset-password', () => http().post(`/rest/v1/managers/${id}/reset-password`)],
+        ['pending-email', () => http().patch(`/rest/v1/managers/${id}/pending-email`).send({ email: 'taken-over@example.test' })],
+        ['email', () => http().patch(`/rest/v1/managers/${id}/email`).send({ email: 'taken-over@example.test' })],
+        ['notes', () => http().get(`/rest/v1/managers/${id}/notes`)],
+        ['add note', () => http().post(`/rest/v1/managers/${id}/notes`).send({ body: 'x' })],
+        ['emails', () => http().get(`/rest/v1/managers/${id}/emails`)],
+        ['bulk-email', () => http().post('/rest/v1/managers/bulk-email').send({ userIds: [id], subject: 's', body: 'b' })],
+        ['DELETE', () => http().delete(`/rest/v1/managers/${id}`).send({ currentPassword: 'x' })],
+        ['erase', () => http().post(`/rest/v1/managers/${id}/erase-personal-data`).send({ currentPassword: 'x' })],
+      ];
+      for (const [name, call] of calls) {
+        const res = await call().set('Authorization', `Bearer ${token}`);
+        expect({ name, status: res.status, leaks: leaks(res.body) }).toEqual({ name, status: 404, leaks: [] });
+      }
+      expect(await admin.query(`SELECT status, email FROM core."user" WHERE id = $1`, [vm.userId])).toEqual(before);
+
+      // Layer 2: the services refuse the same caller directly.
+      const ctx = { organisationId: ceo.organisationId, workspaceId: null, userId: ceo.userId, role: '' };
+      const managers = app.get(ManagerService);
+      await expect(managers.update(ctx, id, { firstName: 'Hijacked' } as never)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.setActive(ctx, id, false)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.listNotes(ctx, id)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.listEmails(ctx, id)).rejects.toMatchObject({ status: 404 });
+      await expect(managers.archive(ctx, id)).rejects.toMatchObject({ status: 404 });
+    });
+
+    it('the Initial Manager invitation routes stay open (no organisation-admin 404 from the new gate)', async () => {
+      await setOverride(null);
+      const res = await http().post('/rest/v1/managers/initial-manager-invite/resend').set('Authorization', `Bearer ${await factory.login(ceo)}`);
+      expect((res.body as { message?: string }).message).not.toBe('Not found.');
+    });
+
+    it('F5: /auth/capabilities reports manager.manage as its effective scope (false without a grant, true with one)', async () => {
+      await setOverride(null);
+      const without = await http().get('/rest/v1/auth/capabilities').set('Authorization', `Bearer ${await factory.login(ceo)}`);
+      expect(without.body['manager.manage']).toBe(false);
+      await setOverride('grant');
+      const withGrant = await http().get('/rest/v1/auth/capabilities').set('Authorization', `Bearer ${await factory.login(ceo)}`);
+      expect(withGrant.body['manager.manage']).toBe(true);
+      await setOverride(null);
+    });
+
     it('an explicit per-user grant of manager.manage opens the reads (decision 0d paths)', async () => {
       await setOverride('grant');
       const token = await factory.login(ceo);
