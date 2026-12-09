@@ -404,6 +404,9 @@ class LifecycleHarnessNotShipped(unittest.TestCase):
         delete = [ln for ln in prune[0].split(';') if '-type f' in ln and '-delete' in ln and "'*.spec.*'" in ln]
         self.assertEqual(len(delete), 1)
         self.assertIn("-name 'owner-login-lifecycle-check.*'", delete[0])
+        scan = [ln for ln in prune[0].split(';') if 'grep -rlE' in ln]
+        self.assertEqual(len(scan), 1, 'the build stage has one runtime-import scan')
+        self.assertIn('/owner-login-lifecycle-check(', scan[0])
         left = [ln for ln in prune[0].split(';') if 'left=' in ln]
         self.assertEqual(len(left), 1)
         self.assertIn("-name 'owner-login-lifecycle-check.*'", left[0])
