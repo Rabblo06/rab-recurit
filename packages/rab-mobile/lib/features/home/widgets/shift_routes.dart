@@ -34,6 +34,8 @@ Route<void> shiftDetailRoute(
         offer: offer,
         schedule: true,
         homeLayout: homeLayout,
+        homeDetails: homeLayout,
+        homeTreatment: homeLayout,
         visualStyle: selectedStyle,
       ),
     );
@@ -289,6 +291,7 @@ class _ExpandedShiftsState extends State<_ExpandedShifts> {
       offer,
       rect,
       schedule: widget.schedule,
+      homeLayout: widget.schedule,
       visualStyle: visualStyle,
     );
     await Navigator.of(context).push(route);
@@ -302,7 +305,9 @@ class _ExpandedShiftsState extends State<_ExpandedShifts> {
     builder: (context, _) {
       final size = MediaQuery.sizeOf(context);
       final top = MediaQuery.paddingOf(context).top + 64;
-      final h = UpcomingShiftCard.heightFor(context, schedule: widget.schedule);
+      final h = widget.schedule
+          ? UpcomingShiftCard.homeHeightFor(context, offers: widget.offers)
+          : UpcomingShiftCard.heightFor(context, schedule: false);
       final offset = _scroll.hasClients ? _scroll.offset : 0.0;
       final p = widget.reduced ? 1.0 : widget.animation.value;
       final ready = widget.animation.status == AnimationStatus.completed;
@@ -400,6 +405,9 @@ class _ExpandedShiftsState extends State<_ExpandedShifts> {
                                 );
                                 return UpcomingShiftCard(
                                   schedule: widget.schedule,
+                                  homeLayout: widget.schedule,
+                                  homeDetails: widget.schedule,
+                                  homeTreatment: widget.schedule,
                                   visualStyle: widget.schedule
                                       ? visibleStyle
                                       : null,

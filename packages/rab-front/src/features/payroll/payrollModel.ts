@@ -62,7 +62,7 @@ export interface PayrollPeriod {
 
 export interface BulkApproveResult {
   approved: Array<{ id: string; staffName: string; statement: ShiftStatementRef | null }>;
-  blocked: Array<{ id: string; reason: 'not_found' | 'not_ready' | 'own_hours'; message: string }>;
+  blocked: Array<{ id: string; reason: 'not_found' | 'not_ready' | 'own_hours' | 'prepared_by_you'; message: string }>;
 }
 
 /** Labels for the real stages (no invented statuses). `ready` = payroll record pending approval. */
@@ -76,7 +76,7 @@ export const STAGE: Record<PayrollStage, { label: string; tone: 'peach' | 'amber
 export const EM_DASH = '—';
 
 /** A row can be approved only when it is a real payroll record waiting for approval and not the viewer's own hours. */
-export const isApprovable = (row: PayrollPeriodRow): boolean => row.stage === 'ready' && !!row.payrollRecordId && !row.ownHours;
+export const isApprovable = (row: Pick<PayrollPeriodRow, 'stage' | 'payrollRecordId' | 'ownHours'>): boolean => row.stage === 'ready' && !!row.payrollRecordId && !row.ownHours;
 
 /** "In progress" in the owner's wording = not completed and not rejected yet (no record, or waiting for approval). */
 export const isOpenStage = (stage: PayrollStage): boolean => stage === 'in_progress' || stage === 'ready';

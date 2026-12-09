@@ -11,6 +11,7 @@ import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guard
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { CancelShiftDto } from '../dto/cancel-shift.dto';
 import { CreateJobRoleDto } from '../dto/create-job-role.dto';
+import { CreateRequestRoleDto } from '../dto/create-request-role.dto';
 import { CreateShiftDto } from '../dto/create-shift.dto';
 import { DeclineShiftRequestDto } from '../dto/decline-shift-request.dto';
 import { ListSelectableStaffDto } from '../dto/list-selectable-staff.dto';
@@ -20,12 +21,18 @@ import { SubmitShiftRequestDto } from '../dto/submit-shift-request.dto';
 import { SetRequestedStaffDto } from '../dto/set-requested-staff.dto';
 import { UpdateDraftShiftDto } from '../dto/update-draft-shift.dto';
 import { SchedulingService } from '../services/scheduling.service';
+import { DraftShiftBatchService } from '../services/draft-shift-batch.service';
+import { CopyPreviousWeekDto } from '../dto/copy-previous-week.dto';
+import { ShiftPatternDto } from '../dto/shift-pattern.dto';
 import { MobileApplication } from '../../../engine/core-modules/auth/guards/mobile-application.decorator';
 
 @Controller('rest/v1')
 @UseGuards(JwtAuthGuard)
 export class SchedulingController {
-  constructor(private readonly schedulingService: SchedulingService) {}
+  constructor(
+    private readonly schedulingService: SchedulingService,
+    private readonly draftBatch: DraftShiftBatchService,
+  ) {}
 
   @MobileApplication('venue_manager_app')
 
@@ -71,6 +78,16 @@ export class SchedulingController {
     return this.schedulingService.listVenueOffers(ctx, dto);
   }
 
+  // Venue Manager request-role creation (owner authorization 2026-12-03): Venue Manager app only, STAFFING_REQUEST_CREATE at
+  // the guard AND re-checked in SchedulingService.createRequestRole with the assigned-venue scope. Declared before every
+  // `shifts/:id` route (static path first).
+  @MobileApplication('venue_manager_app')
+  @Post('shifts/request/roles')
+  @UseGuards(PermissionGuard(PermissionFlag.STAFFING_REQUEST_CREATE), RequireWorkspaceGuard)
+  createRequestRole(@AuthUser() ctx: AuthContext, @Body() dto: CreateRequestRoleDto) {
+    return this.schedulingService.createRequestRole(ctx, dto);
+  }
+
   @MobileApplication('venue_manager_app')
 
   @Post('shifts/request')
@@ -93,9 +110,8 @@ export class SchedulingController {
 
   @Get('shifts/sent/:id')
   @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_VIEW))
-  async getSentShift(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
-    const result = await this.schedulingService.listSentShifts(ctx, {}, id);
-    return result.data[0];
+  getSentShift(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.schedulingService.getSentShift(ctx, id);
   }
 
   @MobileApplication('venue_manager_app')
@@ -145,6 +161,35 @@ export class SchedulingController {
   @UseGuards(PermissionGuard(PermissionFlag.STAFFING_REQUEST_APPROVE))
   removeRequestedStaff(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Param('staffProfileId') staffProfileId: string) {
     return this.schedulingService.removeRequestedStaff(ctx, id, staffProfileId);
+  }
+
+  // Static paths before `shifts/:id/...`. Named actions (never a status): preview writes nothing; confirm creates DRAFTs.
+  @Post('shifts/copy-previous-week/preview')
+  @ManagerApplication()
+  @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_CREATE), PermissionGuard(PermissionFlag.SCHEDULE_BULK), RequireWorkspaceGuard)
+  previewCopyPreviousWeek(@AuthUser() ctx: AuthContext, @Body() dto: CopyPreviousWeekDto) {
+    return this.draftBatch.previewCopyPreviousWeek(ctx, dto);
+  }
+
+  @Post('shifts/copy-previous-week')
+  @ManagerApplication()
+  @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_CREATE), PermissionGuard(PermissionFlag.SCHEDULE_BULK), RequireWorkspaceGuard)
+  copyPreviousWeek(@AuthUser() ctx: AuthContext, @Body() dto: CopyPreviousWeekDto) {
+    return this.draftBatch.copyPreviousWeek(ctx, dto);
+  }
+
+  @Post('shifts/pattern/preview')
+  @ManagerApplication()
+  @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_CREATE), PermissionGuard(PermissionFlag.SCHEDULE_BULK), RequireWorkspaceGuard)
+  previewShiftPattern(@AuthUser() ctx: AuthContext, @Body() dto: ShiftPatternDto) {
+    return this.draftBatch.previewShiftPattern(ctx, dto);
+  }
+
+  @Post('shifts/pattern')
+  @ManagerApplication()
+  @UseGuards(PermissionGuard(PermissionFlag.SCHEDULE_CREATE), PermissionGuard(PermissionFlag.SCHEDULE_BULK), RequireWorkspaceGuard)
+  generateShiftPattern(@AuthUser() ctx: AuthContext, @Body() dto: ShiftPatternDto) {
+    return this.draftBatch.generateShiftPattern(ctx, dto);
   }
 
   @Post('shifts')

@@ -44,6 +44,8 @@ const wsc = (name: string, timestamp: number, extra: Partial<WorkspaceUpgradeCom
 /** The published list as the 0.6.1 release PR will set it (this PR does not register 0.6.1: CREWFLOW_PREVIOUS_VERSIONS is unchanged). */
 const PREV_061 = ['0.4.0', '0.5.0', '0.6.0'];
 const PREV_070 = ['0.4.0', '0.5.0', '0.6.0', '0.6.1'];
+/** 0.7.0's reviewed upgrade-from list as its release PR will set it (every published 0.6.x). */
+const UF_070 = { '0.7.0': ['0.6.0', '0.6.1'] };
 const REAL_06 = WORKSPACE_UPGRADE_COMMANDS['0-6'] ?? [];
 const LAST_060 = lastStepOfVersion('0.6.0');
 const names = (steps: readonly { name: string }[] | null) => steps?.map((s) => s.name) ?? null;
@@ -113,7 +115,10 @@ describe('patch releases carry no upgrade commands and no structure levels', () 
     expect(sequence.filter((s) => s.version === '0.6.1').map((s) => [s.name, s.kind])).toEqual([['0.6.1_TypeOrmMigrations', 'instance']]);
     expect(sequence.filter((s) => s.kind === 'workspace').every((s) => s.version === '0.6.0')).toBe(true);
     // The code structure level does not depend on the version: a 0.6.1 image provisions and expects level 22, as 0.6.0 does.
-    expect(codeWorkspaceStructureLevel()).toBe(22);
+    // A 0.6.x image knows only the 0.6 line's commands: this code's registry without the 0.7 release (which adds level 23)
+    // or any later one (0.8.0 adds level 28).
+    const line06 = Object.fromEntries(Object.entries(WORKSPACE_UPGRADE_COMMANDS).filter(([key]) => key === '0-6'));
+    expect(codeWorkspaceStructureLevel(line06)).toBe(22);
   });
 
   it('release guard: the next patch of the SHIPPED version validates and leaves nothing pending for a workspace that finished it', () => {
@@ -139,10 +144,10 @@ describe('patch releases: which versions they upgrade from', () => {
     expect(versionsToCheck('0.6.1', PREV_061)).toEqual(['0.6.0', '0.6.1']);
   });
 
-  it('the minor releases keep the existing rule (0.6.0 adoption; 0.7.0 strict: the last published version)', () => {
+  it('the minor releases read their reviewed list (0.6.0 adoption; 0.7.0 every published 0.6.x it lists)', () => {
     expect(upgradeFromVersions('0.6.0', ['0.4.0', '0.5.0'])).toEqual(['0.4.0', '0.5.0']);
-    expect(upgradeFromVersions('0.7.0', PREV_061)).toEqual(['0.6.0']);
-    expect(upgradeFromVersions('0.7.0', PREV_070)).toEqual(['0.6.1']);
+    expect(upgradeFromVersions('0.7.0', PREV_061, { '0.7.0': ['0.6.0'] })).toEqual(['0.6.0']);
+    expect(upgradeFromVersions('0.7.0', PREV_070, UF_070)).toEqual(['0.6.0', '0.6.1']);
   });
 
   it("fail closed: a patch whose minor .0 is not a published previous version refuses (config, 64), also on a fresh install", () => {
@@ -185,7 +190,7 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
     expect(cursorHasCompleted(sequence, '0.6.1', cursor, LAST_060)).toBe(true);
   });
 
-  it('downgrade 0.6.1 → 0.6.0: today\'s image-rollback rule (nothing recorded, serves), also under --force; /healthz says "ahead"', () => {
+  it('downgrade 0.6.1 → 0.6.0: today\'s image-rollback rule (nothing recorded, serves), also under --force; /readyz says "ahead"', () => {
     const at060 = (force: boolean) =>
       decideUpgradeStart({ ...facts({ codeVersion: '0.6.0', previousVersions: ['0.4.0', '0.5.0'], complete: { '0.6.0': true } }), newerVersions: ['0.6.1'], force });
     expect(at060(false).kind).toBe('rollback');
@@ -197,7 +202,7 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
     expect(cursorHasCompleted(seq060, '0.6.0', { name: '0.6.1_TypeOrmMigrations', status: 'completed' }, LAST_060)).toBe(true);
   });
 
-  it('/healthz on a patch: ok once 0.6.1_TypeOrmMigrations completed, behind before, failed when it failed', () => {
+  it('/readyz on a patch: ok once 0.6.1_TypeOrmMigrations completed, behind before, failed when it failed', () => {
     const state = (over: Partial<Parameters<typeof upgradeStateOf>[0]>) =>
       upgradeStateOf({ ledgerExists: true, anyRow: true, newer: false, appComplete: false, appStepFailed: false, workspaceStepFailed: false, ...over });
     expect(state({ appComplete: true })).toBe('ok');
@@ -208,7 +213,8 @@ describe('patch releases: the start decision (decideUpgradeStart)', () => {
 
 describe('0.6.1 → 0.7.0 still runs the 0.7 commands', () => {
   const INSTANCE = { ...UPGRADE_COMMANDS, '0-7': [inst('HwsProbe', 1786900000000)] };
-  const WORKSPACE = { ...WORKSPACE_UPGRADE_COMMANDS, '0-7': [wsc('Ws07Structural', 1786900000100, { sql: () => 'SELECT 1', run: undefined, structure: { level: 23, fingerprints: {} } }), wsc('Ws07Data', 1786900000200)] };
+  // The 0.6 line plus probe 0.7 commands (a later release's levels, e.g. 0.8.0's 28, are not part of this 0.6.1 -> 0.7.0 case).
+  const WORKSPACE = { '0-6': WORKSPACE_UPGRADE_COMMANDS['0-6']!, '0-7': [wsc('Ws07Structural', 1786900000100, { sql: () => 'SELECT 1', run: undefined, structure: { level: 23, fingerprints: {} } }), wsc('Ws07Data', 1786900000200)] };
   const sequence = sequenceForVersions([...PREV_070, '0.7.0'], INSTANCE, WORKSPACE);
 
   it('the sequence holds 0.7.0 migrations, its instance command, then its workspace commands; levels 21, 22, 23', () => {
@@ -224,7 +230,7 @@ describe('0.6.1 → 0.7.0 still runs the 0.7 commands', () => {
   });
 
   it('accepted from 0.6.1; a workspace that finished 0.6.0, or was created on 0.6.1, runs exactly the 0.7.0 workspace commands', () => {
-    expect(decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, complete: { '0.6.1': true, '0.6.0': true } }))).toMatchObject({ kind: 'continue', from: '0.6.1' });
+    expect(decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, upgradeFrom: UF_070, complete: { '0.6.1': true, '0.6.0': true } }))).toMatchObject({ kind: 'continue', from: '0.6.0' });
     const want = ['0.7.0_Ws07Structural_1786900000100', '0.7.0_Ws07Data_1786900000200'];
     expect(names(pendingWorkspaceSteps(sequence, '0.7.0', { name: LAST_060, status: 'completed' }))).toEqual(want);
     expect(names(pendingWorkspaceSteps(sequence, '0.7.0', { name: '0.6.1_TypeOrmMigrations', status: 'completed' }))).toEqual(want);
@@ -302,12 +308,12 @@ describe('registering commands for a patch release fails (typed)', () => {
 describe('security review of #219: M-1, L-2, I-2', () => {
   it('M-1: a previous patch counts as complete only with its minor .0; 0.7.0 after a --force 0.6.1 that left 0.6.0 unfinished: 65', () => {
     // The caller reads the .0 too (its instance step and every workspace's last 0.6.0 workspace command).
-    expect(versionsToCheck('0.7.0', PREV_070)).toEqual(['0.6.1', '0.6.0', '0.7.0']);
+    expect(versionsToCheck('0.7.0', PREV_070, UF_070)).toEqual(['0.6.0', '0.6.1', '0.7.0']);
     expect(versionsToCheck('0.6.2', [...PREV_070])).toEqual(['0.6.0', '0.6.1', '0.6.2']);
-    const at070 = (complete: Record<string, boolean>, force = false) => decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, complete, force }));
+    const at070 = (complete: Record<string, boolean>, force = false) => decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, upgradeFrom: UF_070, complete, force }));
     expect(() => at070({ '0.6.1': true, '0.6.0': false })).toThrow(UpgradeVersionTooOldError);
     expect(() => at070({ '0.6.1': true })).toThrow(UpgradeVersionTooOldError); // the .0 not read = not complete
-    expect(at070({ '0.6.1': true, '0.6.0': true })).toMatchObject({ kind: 'continue', from: '0.6.1' });
+    expect(at070({ '0.6.1': true, '0.6.0': true })).toMatchObject({ kind: 'continue', from: '0.6.0' });
     expect(at070({ '0.6.1': true, '0.6.0': false }, true).kind).toBe('forced');
     // 0.6.2 (accepts 0.6.0 and 0.6.1): the folded 0.6.1 no longer stands in for an unfinished 0.6.0.
     expect(() => decideUpgradeStart(facts({ codeVersion: '0.6.2', previousVersions: PREV_070, complete: { '0.6.1': true, '0.6.0': false } }))).toThrow(UpgradeVersionTooOldError);
@@ -317,7 +323,7 @@ describe('security review of #219: M-1, L-2, I-2', () => {
     expect(effectiveComplete('0.6.1', { '0.6.1': true, '0.6.0': false })).toEqual({ '0.6.1': true, '0.6.0': false });
     expect(effectiveComplete('0.7.0', { '0.6.1': true, '0.6.0': false, '0.7.0': true })).toEqual({ '0.6.1': false, '0.6.0': false, '0.7.0': true });
     expect(decideUpgradeStart(facts({ complete: { '0.6.0': false, '0.6.1': true } }))).toMatchObject({ kind: 'continue', from: '0.6.1' });
-    expect(decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, complete: { '0.6.1': false, '0.6.0': false, '0.7.0': true } }))).toMatchObject({
+    expect(decideUpgradeStart(facts({ codeVersion: '0.7.0', previousVersions: PREV_070, upgradeFrom: UF_070, complete: { '0.6.1': false, '0.6.0': false, '0.7.0': true } }))).toMatchObject({
       kind: 'continue',
       from: '0.7.0',
     });

@@ -25,8 +25,9 @@ export const ADMIN_PANEL_AUDIT_ACTION = {
 export type AdminPanelAuditAction = (typeof ADMIN_PANEL_AUDIT_ACTION)[keyof typeof ADMIN_PANEL_AUDIT_ACTION];
 
 /**
- * The Audit tab's allowlist — MUST equal `ADMIN_AUDIT_ACTIONS_1786720100000` + `ADMIN_AUDIT_VIA_ACTIONS_1786720100000`
- * (the SQL function refuses anything else; `admin-panel-audit-actions.spec.ts` asserts the two lists are identical).
+ * The Audit tab's allowlist — MUST equal `ADMIN_AUDIT_ACTIONS_1786723600000` + `ADMIN_AUDIT_VIA_ACTIONS_1786723600000`
+ * (the SQL function refuses anything else; `admin-panel.spec.ts` asserts the two lists are identical). The function was
+ * created by AdminPanelReadFunctions1786720100000 and its allowlist widened by AdminAuditSmtpActions1786723600000.
  */
 export const ADMIN_TIMELINE_ACTIONS: readonly string[] = [
   'platform_admin.granted',
@@ -44,6 +45,9 @@ export const ADMIN_TIMELINE_ACTIONS: readonly string[] = [
   'user.mfa_reset_refused',
   'platform_config.smtp_updated',
   'platform_config.maintenance_mode_changed',
+  // SMTP-TLS-01 (#373) / Decision 105 N2: an admin SMTP test, and a request that relied on the stored SMTP password refused.
+  'platform_config.smtp_tested',
+  'platform_config.smtp_stored_password_refused',
   'email.replay_requested',
   ADMIN_PANEL_AUDIT_ACTION.SESSIONS_REVOKED,
   ADMIN_PANEL_AUDIT_ACTION.QUEUE_JOBS_RETRIED,

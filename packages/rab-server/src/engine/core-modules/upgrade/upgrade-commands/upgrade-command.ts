@@ -3,7 +3,15 @@
  * `upgrade-command-registry.service.ts:209-215` names it `<version>_<Class>_<timestamp>`). Re-implemented, not copied.
  *
  * Rules every command must follow (B3 / C2):
- *   - IDEMPOTENT: a crash leaves no logbook row, so the next start runs the command again (test: run it twice);
+ *   - IDEMPOTENT, and safe to run again after it FAILED part-way: a crash leaves no logbook row, so the next start runs the
+ *     command again; a failed attempt is retried by the next start of the same release AND by its patch releases, under this
+ *     release's step name (owner decision 2026-11-18, upgrade-runner.ts). It keeps its progress in the database and re-checks
+ *     it (test: run it twice, and once more after a failure). When a patch retries it, the retry happens never after that
+ *     start's migrations (review R1 of #240): on its own release's schema, unless an earlier --force or fresh patch start
+ *     applied later ones (exceptions that run it after every migration: a start with no instance row, and a --force start
+ *     whose release's migrations step is incomplete). Audit 2026-11-18: 0.6.0 has no instance command; 0.7.0's
+ *     HwsCutover (not registered yet) is resumable by design (state table started → verified, ON CONFLICT DO NOTHING copies,
+ *     already-verified workspaces skipped, the activation sentinel inserted ON CONFLICT DO NOTHING; hws-c3-cutover spec);
  *   - tenant data only inside its tenant context (FORCE RLS stays on; the command binds the tenant itself);
  *   - it never touches core.upgrade_migration (the runner records the result).
  */
@@ -48,10 +56,24 @@ export interface UpgradeCommandContext {
   flushBlockCache?: () => Promise<void>;
 }
 
+/**
+ * Release 0.7.0 (C3 no-op fix; security review L1): what a command may return instead of completing. `deferred` = the command
+ * could not do its job in THIS deployment's configuration yet and wrote nothing. The runner then records NO logbook row (like
+ * a crash) and STOPS the release: no later instance command and no workspace pass of the version run, so nothing after it can
+ * be recorded and the version stays incomplete (its last instance step is never completed while this one is deferred). The
+ * next start runs it again. Never a way to skip work: the runner logs it, reports it (`UpgradeRunReport.deferred`), and the
+ * next release's strict previous-version check refuses (65), without --force, until it has completed.
+ */
+export interface UpgradeCommandResult {
+  /** Operator-facing reason (no secret, no row data). */
+  deferred: string;
+}
+
 export interface UpgradeCommand {
   /** Class-like name: [A-Za-z][A-Za-z0-9]*. */
   name: string;
   /** 13-digit creation timestamp: the order inside its release. */
   timestamp: number;
-  run(ctx: UpgradeCommandContext): Promise<void>;
+  /** Resolves (completed), resolves with `{ deferred }` (not recorded; runs again next start), or throws (failed). */
+  run(ctx: UpgradeCommandContext): Promise<void | UpgradeCommandResult>;
 }
