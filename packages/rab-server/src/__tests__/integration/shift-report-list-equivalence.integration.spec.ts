@@ -137,9 +137,9 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
       );
       for (const seat of seats) {
         const [sa] = await sql<{ id: string }>(
-          `INSERT INTO ${businessTable(ws, 'shift_assignment')} (organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, period, workspace_id, attendance_reviewed_at)
-           VALUES ($1, $2, $3, $4, 1500, tstzrange($5, $6, '[)'), $7, $8) RETURNING id`,
-          [orgId, shift!.id, seat.staff, seat.status, startsAt, endsAt, ws, seat.reviewed ? new Date(now) : null],
+          `INSERT INTO ${businessTable(ws, 'shift_assignment')} (organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, period, workspace_id, attendance_reviewed_at, attendance_reviewed_by)
+           VALUES ($1, $2, $3, $4, 1500, tstzrange($5, $6, '[)'), $7, $8, $9) RETURNING id`,
+          [orgId, shift!.id, seat.staff, seat.status, startsAt, endsAt, ws, seat.reviewed ? new Date(now) : null, seat.reviewed ? manager.userId : null],
         );
         if (seat.attendance) {
           await sql(
@@ -251,7 +251,7 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     if (who === 'venue manager') expect(all.every((r) => String(r.venue_name).startsWith('SRL A'))).toBe(true);
   });
 
-  it('abuse: rows outside the caller's scope or tenant are never listed, counted or totalled', async () => {
+  it('abuse: rows outside the scope or tenant of the caller are never listed, counted or totalled', async () => {
     const { bucketSql, order } = bucketOf('history');
     const run = (who: TestIdentity, scopeSql: string, params: unknown[]) =>
       tenantContext.runInWorkspaceContext(ctxOf(who), (m) => m.query(REPORT_PAGE_SQL(m, scopeSql, bucketSql, order, '$3', '$4'), params)) as Promise<
