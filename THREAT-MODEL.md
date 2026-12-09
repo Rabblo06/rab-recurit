@@ -13111,3 +13111,56 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## Offline punches go through the one AttendanceService clock-in / clock-out path, locked off (branch feat/d106-offline-punch-service-path, 2026-12-09; Decision 106; stacked on feat/m4-shared-duration-bounds and feat/m4-offline-kill-switch; no route, no migration)
+- **What changed.** `AttendanceService.applyOfflinePunch(ctx, entry)` is the only way an offline punch can reach
+  attendance. No controller calls it yet; `POST /attendance/me/sync` (design PR 6) will, after verifying the device-key
+  signature and the server-signed ticket. The live `clockIn` / `clockOut` and the offline entry now share one code path
+  (`applyClockIn` / `applyClockOut`), so a rule can never be on one path and missing from the other. Same checks in the same
+  order: `attendance.clock` permission, the caller's own staff profile, their own confirmed booking (404 for anyone else's
+  shift and for an unknown one, indistinguishable), shift open, no attendance yet, Check In, the Shift QR, the geofence, the
+  worked minutes from `@rab/shared` `computeWorkedMinutes`, the seat's rate snapshot (never recalculated), the audit row, the
+  realtime event. Only the time differs.
+- **Offline only, in this order (fail closed):**
+  - The global kill switch `OFFLINE_ATTENDANCE_ENABLED` is checked first, before any database work: off refuses
+    `OFFLINE_NOT_ENABLED`. It defaults to false and the API refuses to boot in production with it on (#308).
+  - The shift's finalise lock (`pg_advisory_xact_lock(hashtextextended('finalise:' || shift, 0))`, the key finalise,
+    review and the on-behalf punches already take) is taken before the shift and booking rows and held to commit.
+  - Once the booking (clock-in) or the open attendance of the entry's own shift (clock-out) is proven the caller's own: a
+    finalised report refuses `REPORT_FINALISED`, a reviewed seat refuses `ATTENDANCE_ALREADY_REVIEWED`, a venue whose offline
+    flag is off refuses `OFFLINE_NOT_ENABLED`. Checking the report only after ownership means `REPORT_FINALISED` is never an
+    oracle for another staff member's shift.
+  - The applied time comes from `@rab/shared` `applyOfflinePunchTime` (#307), the one place the rule lives: a trusted
+    clock-in at greatest(claim, start), inside [start, end]; an untrusted clock-in only at arrival, inside [start, end]; a
+    clock-out only from a trusted claim, never after the effective end; an anchored claim after its own arrival is refused
+    `TIME_UNTRUSTED` (a caller that skipped `boundOfflinePunchTime`). An offline clock-out closes only the open attendance of
+    the entry's own shift, never "any open row".
+  - The row records `offline_recorded = true`, the time source and the claimed time (`clock_in_*` on insert; on clock-out the
+    UPDATE sets `clock_out_time_source` / `clock_out_claimed_at` via COALESCE and `offline_recorded = offline_recorded OR
+    $16`, so a live clock-out leaves all three exactly as before). Audit metadata adds `source: 'offline_sync'`, the time
+    source, claimed vs applied time and whether it was clamped; no coordinates.
+  - The database guard (AttendanceStaffPunchGuardOffline1786723540000 and its level-28 trigger) re-checks the same bounds for
+    the runtime role; staff can never write the 'manager' source.
+- **Offline stays impossible to enable until M5.** Three independent locks, each tested: the env switch (refuses production
+  boot, `env.validation.offline-attendance.spec.ts`), every venue's flag held false by the database CHECK
+  `venue_offline_attendance_disabled` (not even the bootstrap owner can set it), and no route. Lifting the CHECK needs a new,
+  owner-approved migration, planned only with M5 payroll adjustments and a pen test of `/me/sync`.
+- **Residuals.**
+  - The Shift QR and the location fix are judged as of now, not as of the punch, which is stricter: an offline fix will
+    usually be refused as stale until design PR 6 adds instant-aware evidence checks.
+  - An attendance already flagged `missing_clock_out` is not reopened by an offline clock-out (stricter than design §9;
+    design PR 6).
+  - The finalised-report check reads `shift_report` under the staff caller's RLS, as the database guard does (see the
+    staff-punch guard entry above): a report the caller cannot see reads as not finalised. The seat-review gate still
+    applies, and ATT-REF-01 stops staff writing either.
+- **SQL:** no migration, no DDL, no policy or grant. New runtime statements, all as the runtime role under the caller's RLS:
+  the advisory lock above (the existing key), `SELECT attendance_reviewed_at IS NOT NULL AS reviewed FROM <shift_assignment>
+  WHERE id = $1`, `SELECT offline_attendance_enabled FROM <venue> WHERE id = $1`, the ShiftReport count, and the three new
+  SET terms of the staff clock-out UPDATE quoted above.
+- **Tests:** `attendance-offline-punch-path.integration.spec.ts` (real Postgres, RLS, production roles): kill switch off
+  refuses every kind of entry with no transaction opened and nothing written; with the switch turned on in-process, the
+  locked venue refuses clock-in and clock-out and the open row is untouched; a finalised report (clock-in and clock-out), a
+  reviewed seat, a clock-out with no open attendance and a clock-out naming another shift are refused with their own codes
+  and write nothing; another staff member's shift (even a finalised one) and an unknown shift are the same 404; the venue
+  CHECK refuses the bootstrap owner. The live paths are covered unchanged by `attendance-check-in`, `attendance-abuse-cases`
+  and `sf2-layer2-offer-scheduling-attendance`.
