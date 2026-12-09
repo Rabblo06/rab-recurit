@@ -231,6 +231,13 @@ let vm = null;
 let readers = [];
 let refData = { venueIds: [], jobRoleId: null, staffIds: [], shiftIds: [], periodId: null, month: null };
 let loginCursor = 0;
+// Scale-aware (the seed's own staff count): logins use the top fifth of the seeded staff, which live bookings and pending
+// offers (taken from the bottom) leave idle: perf4001-5000 at 5,000 staff, as before; perf241-300 in the CI smoke.
+const SEEDED_STAFF = Number(WORK.volumes?.STAFF ?? 5000);
+const LOGIN_FROM = Math.floor(SEEDED_STAFF * 0.8) + 1;
+const LOGIN_COUNT = Math.max(1, SEEDED_STAFF - LOGIN_FROM + 1);
+// The staff pages read for reference ids start at 60 % of the list (page 60 at 5,000 staff, as before).
+const STAFF_PAGE_FROM = Math.max(1, Math.floor((SEEDED_STAFF * 0.6) / 50));
 
 const STAFF_READS = [
   ['GET /auth/me', '/auth/me', 2],
@@ -351,7 +358,7 @@ async function payrollReadOnce(at) {
   await webCall(pick(managers), 'payroll', name, 'GET', path, undefined, at);
 }
 async function loginOnce(at) {
-  const n = 4001 + (loginCursor++ % 1000);
+  const n = LOGIN_FROM + (loginCursor++ % LOGIN_COUNT);
   await staffLogin(`perf${n}@perf-lanef.test`, 'login', at);
 }
 async function payrollRun() {
@@ -418,7 +425,7 @@ async function prepare() {
   refData.shiftIds = (shifts.json?.data ?? []).map((x) => x.id);
   refData.venueIds = [...new Set((shifts.json?.data ?? []).map((x) => x.venueId))];
   refData.jobRoleId = shifts.json?.data?.[0]?.jobRoleId;
-  for (let page = 60; page < 66; page++) {
+  for (let page = STAFF_PAGE_FROM; page < STAFF_PAGE_FROM + 6; page++) {
     const st = await request('GET', `/staff?limit=50&page=${page}`, { ip: m.ip, origin: ORIGIN, cookie: m.cookie });
     refData.staffIds.push(...(st.json?.data ?? []).map((x) => x.id));
   }
