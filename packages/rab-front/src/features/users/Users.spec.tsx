@@ -567,7 +567,7 @@ describe('Users — a Manager sees and adds only their own Venue Managers', () =
     expect(screen.queryByRole('tab', { name: /^Notes$/ })).toBeNull();
     expect(screen.getAllByText('Venue').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Venue Test 3').length).toBeGreaterThan(0);
-    expect(screen.getByRole('button', { name: /Upload photo|Change photo|photo/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Change photo' })).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: /Send Email/ }).length).toBeGreaterThan(0);
     await user.click(screen.getByRole('tab', { name: /Timeline/ }));
     await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/venue-managers/vm1/timeline'));
@@ -687,7 +687,10 @@ describe('Users — Phase C1 invitation settling (pending rows only, bounded bac
     await tick(300); // ≈ 29.2 s: the fourth poll answers "pending"
     expect(calls('/staff/s1')).toBe(4);
     await tick(50); // the in-place row update is published on the next notify tick
-    expect(screen.getByText('Pending invite (1/3)')).toBeInTheDocument();
+    // The status pill reads "Pending" once the invitation is out (the n/3 counter left the list in the new UI).
+    const aliceRow = screen.getByText('alice@example.test').closest('tr') as HTMLElement;
+    expect(within(aliceRow).getByText('Pending')).toBeInTheDocument();
+    expect(within(aliceRow).queryByText('Invitation queued')).toBeNull();
     await tick(120_000);
     expect(calls('/staff/s1')).toBe(4); // settled: polling stops
     expect(calls('/staff')).toBe(listCalls); // the page itself was never re-polled

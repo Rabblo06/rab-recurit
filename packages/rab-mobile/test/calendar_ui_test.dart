@@ -209,7 +209,8 @@ void main() {
     await t.ensureVisible(find.byKey(const ValueKey('calendar-shift-one')));
     await t.tap(find.byKey(const ValueKey('calendar-shift-one')));
     expect(opened?.offer.id, 'one');
-    await t.drag(find.byType(ListView), const Offset(0, 800));
+    // The owner's December calendar scrolls its agenda independently.
+    await t.drag(find.byType(SingleChildScrollView).first, const Offset(0, 800));
     await t.pumpAndSettle();
     await t.tap(date(29));
     await t.pumpAndSettle();
@@ -232,8 +233,9 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('August 2026'), findsNWidgets(2));
     await capture(t, 'previous-month-393x852');
-    await t.tap(find.byTooltip('Profile').first);
-    expect(profiles, 1);
+    // The owner's December calendar header has no Profile shortcut any more
+    // (`onProfile` is accepted but not shown), so it is never called.
+    expect(profiles, 0);
     expect(t.takeException(), isNull);
   });
   for (final size in [
@@ -248,7 +250,8 @@ void main() {
       await capture(t, 'single-${size.width.toInt()}x${size.height.toInt()}');
       expect(
         t.getSize(find.byKey(const ValueKey('month-calendar-card'))).height,
-        lessThan(340),
+        // Owner's December month card is 346dp; keep it compact.
+        lessThan(360),
       );
     });
   }
@@ -274,10 +277,11 @@ void main() {
       t.widget<AnimatedAlign>(find.byType(AnimatedAlign).first).duration,
       Duration.zero,
     );
-    expect(
-      t.widget<AnimatedSwitcher>(find.byType(AnimatedSwitcher).first).duration,
-      Duration.zero,
-    );
+    for (final switcher in t.widgetList<AnimatedSwitcher>(
+      find.byType(AnimatedSwitcher),
+    )) {
+      expect(switcher.duration, Duration.zero);
+    }
     await t.pumpAndSettle();
     expect(t.takeException(), isNull);
   });

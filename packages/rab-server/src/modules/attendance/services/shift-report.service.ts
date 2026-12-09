@@ -1,5 +1,6 @@
 import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignment-time';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { STAFF_ROLE_ALIAS, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { isReportFinalisable, isReportReady } from './report-readiness';
 import { ReportActions, reportActions } from './report-actions';
 import { DeliveryCounts, REPORT_IN_HISTORY_SQL, REPORT_NEEDS_ATTENTION_SQL, ReportLifecycle, reportLifecycle } from './report-lifecycle';
@@ -26,6 +27,8 @@ import { PayrollService } from '../../payroll/services/payroll.service';
 import { FieldPolicyService } from '../../identity/member-access/field-policy.service';
 import { NO_SHOW_GRACE_MINUTES } from './no-show-policy';
 import { loadShiftVacancy } from '../../offer/services/shift-vacancy';
+import { OwnAttendanceReviewException } from '../exceptions/attendance.exceptions';
+import { mapAttendanceGuardError } from './attendance-guard-errors';
 
 /** Opaque optimistic-concurrency token of one attendance row (microsecond `updated_at`), exposed as `attendanceVersion`. */
 export const ATTENDANCE_VERSION_SQL = (alias: string) =>
@@ -293,12 +296,14 @@ export class ShiftReportService {
       sa.check_in_location_verified AS "checkInLocationVerified", a.clock_in_method AS "clockInMethod",
       a.clock_in_reason AS "clockInReason", a.clock_out_reason AS "clockOutReason",
       (SELECT cu.first_name || ' ' || cu.last_name FROM core."user" cu WHERE cu.id = a.clock_in_by) AS "clockInByName",
-      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName"
+      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName",
+      prj.name AS "personRoleName"
       FROM ${t.shift_assignment} sa JOIN ${t.shift} s ON s.id=sa.shift_id JOIN ${t.staff_profile} sp ON sp.id=sa.staff_profile_id JOIN core."user" u ON u.id=sp.user_id
       LEFT JOIN ${t.attendance} a ON a.shift_assignment_id=sa.id
+      ${staffRoleJoinSql('sa')} LEFT JOIN ${t.job_role} prj ON prj.id = ${STAFF_ROLE_ALIAS}.job_role_id
       WHERE sa.shift_id=$1 AND sa.status IN ('confirmed','completed','no_show') ORDER BY u.first_name,u.last_name,sa.id`, [shiftId]);
     const seatFields = await this.fieldPolicy.resolveTx(manager, ctx, 'attendance');
-    const staff: ShiftReportStaffRow[] = rows.map((r: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
+    const staff: ShiftReportStaffRow[] = rows.map(({ personRoleName, ...r }: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: personRoleName ?? summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
       clockInAt: r.clockInAt ? new Date(r.clockInAt).toISOString() : null, clockOutAt: r.clockOutAt ? new Date(r.clockOutAt).toISOString() : null,
       earnedPence: r.earnedPence == null ? null : assertSafePence(Number(r.earnedPence), 'attendance.earned_pence'), locationVerified: !!r.locationVerified, performanceReviewed: !!r.performanceReviewed,
       attendanceReviewed: !!r.attendanceReviewedAt, attendanceReviewedAt: r.attendanceReviewedAt ? new Date(r.attendanceReviewedAt).toISOString() : null,
@@ -504,6 +509,13 @@ export class ShiftReportService {
     return new Map(rows.map((r) => [r.id, { fileId: r.id, filename: r.original_filename }]));
   }
 
+  /** finalise's transaction: a refusal by core.attendance_staff_punch_guard becomes a 409 (mapAttendanceGuardError). */
+  private finaliseTx(ctx: AuthContext, fn: (manager: EntityManager) => Promise<void>): Promise<void> {
+    return this.tenantContext.runInWorkspaceContext(ctx, fn).catch((error: unknown) => {
+      throw mapAttendanceGuardError(error);
+    });
+  }
+
   /**
    * Fast/synchronous — flips `Attendance` rows to `APPROVED` and marks the
    * `ShiftReport` finalised, but never renders or sends anything. The
@@ -517,7 +529,8 @@ export class ShiftReportService {
     }
     const signedOffName = signOff.signedOffName?.trim();
     if (signOff.signedOffName !== undefined && (!signedOffName || signedOffName.length < 2)) throw new BadRequestException('Enter your full name to sign off.');
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    // ATT-GUARD (#368 review): a refusal by the database's attendance guard is a 409, never a 500.
+    return this.finaliseTx(ctx, async (manager) => {
       // SF-2 layer 2: the route's report.export, before the shift is read or the finalise lock is taken.
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.REPORT_EXPORT);
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
@@ -542,6 +555,16 @@ export class ShiftReportService {
       // entry — so a double-click or a retried request can never re-stamp who/when, or trigger a second delivery.
       const existingReport = await manager.findOne(ShiftReport, { where: { shiftId }, lock: { mode: 'pessimistic_write' } });
       if (existingReport?.status === 'finalised') return;
+
+      // ATT-GUARD (#368 review, owner trade-off: nobody approves their own hours): when the approver is also a staff member on
+      // this shift with attendance still to approve, a SECOND approver finalises it (409 before anything is written). Nothing
+      // is skipped: skipping the approver's own row would leave it unapprovable once the report is finalised (no reopen flow).
+      const [{ own }] = await manager.query(
+        `SELECT EXISTS (SELECT 1 FROM ${t.attendance} a JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
+                         WHERE a.shift_id = $1 AND sp.user_id = $2 AND a.status <> 'approved') AS own`,
+        [shiftId, ctx.userId],
+      );
+      if (own) throw new OwnAttendanceReviewException('Another manager must finalise this report: it includes your own attendance.');
 
       const attendances = await manager.find(Attendance, {
         where: { shiftAssignmentId: In(assignments.map((a) => a.id)) },

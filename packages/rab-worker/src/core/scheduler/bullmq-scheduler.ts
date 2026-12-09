@@ -209,6 +209,11 @@ export function createConsumerWorkers(
    * queue when WORKER_TIMER_TRIGGERS=off, so `off` creates no extra BullMQ Worker and no extra Redis polling — today exactly.
    */
   isEnabled: (def: ConsumerQueueDefinition) => boolean = () => true,
+  /**
+   * Idle-quiet D (security review F1 of #383): false creates every consumer STOPPED (BullMQ `autorun: false`); main.ts calls
+   * `run()` only after the last start-up gate passed (boot-supervisor.ts startGatedWorkers). Default true: unchanged.
+   */
+  autorun = true,
 ): Map<ConsumerQueueDefinition['key'], Worker> {
   const workers = new Map<ConsumerQueueDefinition['key'], Worker>();
   for (const def of Object.values(CONSUMER_QUEUES)) {
@@ -219,6 +224,7 @@ export function createConsumerWorkers(
       connection,
       ...bullmqWorkerOptionsOf(def.name),
       metrics: WORKER_METRICS,
+      autorun,
     });
     if (def.key !== 'shiftStatements') {
       worker.on('failed', (job, err) => {
@@ -261,6 +267,11 @@ export interface BullmqSchedulerDeps {
    * and the reconcile-health timestamp is not refreshed, so the Worker's health check turns unhealthy).
    */
   registerSchedulers?: boolean;
+  /**
+   * Idle-quiet D (security review F1 of #383): false creates the scan Workers STOPPED (BullMQ `autorun: false`); main.ts runs
+   * them only after the last start-up gate passed. Default true: unchanged.
+   */
+  autorunScanWorkers?: boolean;
 }
 
 export interface BullmqScheduler {
@@ -307,7 +318,7 @@ export function assertScanQueueSettings(jobs: readonly ScanJobDefinition[] = SCA
 }
 
 export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<BullmqScheduler> {
-  const { redis, runtime, registry, logger } = deps;
+  const { redis, runtime, logger } = deps;
   assertScanQueueSettings();
   assertSupportedBullmqApi();
   const preflight = await assertRedisReadyForBullmq(redis, deps.redisUrl, logger);
@@ -315,9 +326,35 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
   runtime.enableSchedulerProgress();
 
   const scanLock = await ScanLock.open(deps.lockConnection, logger);
+  // Idle-quiet D (security review F3 of #383): from here on, a failure closes everything this call opened (scan Workers, the
+  // manager's queues, the scan-lock session) before it is rethrown, so the Worker's in-process retry never leaks one.
+  let manager: CrewflowSchedulerManager | null = null;
+  const scanWorkers: Worker[] = [];
+  try {
+    return await startOnScanLock(deps, scanLock, scanWorkers, (m) => (manager = m));
+  } catch (error) {
+    await Promise.allSettled(scanWorkers.map((worker) => worker.close(true)));
+    const opened = manager as CrewflowSchedulerManager | null;
+    if (opened) {
+      opened.stop();
+      await opened.close().catch(() => undefined);
+    }
+    await scanLock.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function startOnScanLock(
+  deps: BullmqSchedulerDeps,
+  scanLock: ScanLock,
+  scanWorkers: Worker[],
+  onManager: (manager: CrewflowSchedulerManager) => void,
+): Promise<BullmqScheduler> {
+  const { redis, runtime, registry, logger } = deps;
   deps.onScanLock?.(scanLock);
   const isEnabled = deps.isEnabled ?? (() => true);
   const manager = new CrewflowSchedulerManager({ connection: redis, prefix: deps.prefix, jobs: deps.jobs, intervalOf: deps.intervalOf, isEnabled, logger });
+  onManager(manager);
   const instance = `${os.hostname()}:${process.pid}`;
   const writeStatus = (report: ReconcileReport) =>
     redis
@@ -383,7 +420,6 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
     byQueue.get(def.queue)!.set(def.jobName, def);
   }
 
-  const scanWorkers: Worker[] = [];
   const recordOutcome = redisScanOutcomeRecorder(redis);
   for (const queue of SCAN_QUEUE_NAMES) {
     const defs = byQueue.get(queue);
@@ -413,6 +449,7 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
         metrics: WORKER_METRICS,
         // Recorded by BullMQ on each job (`processedBy`) — which replica ran which tick (host name + pid, no config).
         name: instance.replace(/[^A-Za-z0-9:._-]/g, '_'),
+        autorun: deps.autorunScanWorkers ?? true,
       },
     );
     // Throttled: during a Redis outage every reconnect attempt re-emits on every Worker sharing the connection.

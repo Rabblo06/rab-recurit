@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../motion/shift_motion.dart';
 
 import '../theme/schedule_tokens.dart';
 import 'venue_photo.dart';
@@ -17,7 +18,14 @@ String _two(int value) => value.toString().padLeft(2, '0');
 /// Label rule (owner): before the start "Your shift starts in" on a red tint;
 /// once started an elapsed label ("Shift in progress", "Time on shift") on
 /// mint — never "started in" for a time still in the future.
-enum ShiftCountdownPhase { beforeStart, inProgress, onShift, worked, ended }
+enum ShiftCountdownPhase {
+  beforeStart,
+  overdue,
+  inProgress,
+  onShift,
+  worked,
+  ended,
+}
 
 /// Presentational HOURS / MINUTES / SECONDS panel. [seconds] is computed by
 /// the caller from a server-anchored clock; null renders "—" (no device-clock
@@ -40,12 +48,15 @@ class ShiftCountdownPanel extends StatelessWidget {
     heading: switch (phase) {
       ShiftCountdownPhase.beforeStart => 'Your shift starts in',
       ShiftCountdownPhase.inProgress => 'Shift in progress',
+      ShiftCountdownPhase.overdue => 'Clock-in overdue',
       ShiftCountdownPhase.onShift => 'Time on shift',
       ShiftCountdownPhase.worked => 'Time worked',
       ShiftCountdownPhase.ended => 'Shift ended',
     },
     seconds: phase == ShiftCountdownPhase.ended ? null : seconds,
-    warning: phase == ShiftCountdownPhase.beforeStart,
+    warning:
+        phase == ShiftCountdownPhase.beforeStart ||
+        phase == ShiftCountdownPhase.overdue,
   );
 
   final String heading;
@@ -59,19 +70,38 @@ class ShiftCountdownPanel extends StatelessWidget {
     final m = value == null ? null : value ~/ 60 % 60;
     final s = value == null ? null : value % 60;
     final digits = warning ? CountdownPalette.red : CountdownPalette.green;
+    Widget number(String text) => Text(
+      text,
+      key: ValueKey(text),
+      style: ScheduleType.timer.copyWith(
+        fontSize: 44,
+        fontWeight: FontWeight.w600,
+        color: digits,
+      ),
+    );
     Widget cell(String text, String unit) => Expanded(
       child: Column(
         children: [
           FittedBox(
             fit: BoxFit.scaleDown,
-            child: Text(
-              text,
-              style: ScheduleType.timer.copyWith(
-                fontSize: 44,
-                fontWeight: FontWeight.w600,
-                color: digits,
-              ),
-            ),
+            child: ShiftMotion.reduced(context)
+                ? number(text)
+                : AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, .18),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                    ),
+                    child: number(text),
+                  ),
           ),
           const SizedBox(height: 2),
           FittedBox(
