@@ -204,7 +204,7 @@ describeIfDb('CEO role abuse cases (integration)', () => {
   });
 
   it('a CEO (non-platform-admin) cannot edit, deactivate, or reset-password an existing CEO', async () => {
-    const { managerToken } = await seedOrgWithManager();
+    const { managerToken, managerUserId, organisation } = await seedOrgWithManager();
     const ceoAEmail = `ceoA-${randomUUID()}@example.test`;
     const createA = await request(app.getHttpServer())
       .post('/rest/v1/managers')
@@ -262,7 +262,10 @@ describeIfDb('CEO role abuse cases (integration)', () => {
       .set('Authorization', `Bearer ${ceoBToken}`);
     expect(resetRes.status).toBe(403);
 
-    // The platform admin (the seeded Manager) still can.
+    // The platform admin (the seeded Manager) still can, once granted: it has no workspace, so owner decision 101 asks it for
+    // the explicit manager.manage grant like any other workspace-less caller (without it: 404).
+    expect((await request(app.getHttpServer()).patch(`/rest/v1/managers/${ceoAId}`).set('Authorization', `Bearer ${managerToken}`).send({ jobTitle: 'Legit Update' })).status).toBe(404);
+    await grantExplicit(managerUserId, organisation.id);
     const editByAdmin = await request(app.getHttpServer())
       .patch(`/rest/v1/managers/${ceoAId}`)
       .set('Authorization', `Bearer ${managerToken}`)
