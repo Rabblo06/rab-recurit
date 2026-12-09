@@ -333,6 +333,7 @@ export class OrganisationOnboardingService {
     const { firstName, lastName, organisationName, slug, passwordHash } = input;
     // The inviter's authority, re-verified NOW (not as it was when the email was sent). CF-13: core.create_organisation()
     // itself requires the bound user to be an active platform administrator.
+    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (database/postgres/jit-off.ts); every value is a bound $n parameter.
     await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [found.invitedBy]);
     if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.invitedBy }))) {
       throw new BadRequestException(INVALID_ORGANISATION_INVITATION_MESSAGE);
@@ -460,6 +461,7 @@ export class OrganisationOnboardingService {
   async listOrganisations(actorCtx: Pick<AuthContext, 'userId'>): Promise<OrganisationListItem[]> {
     await this.assertActorIsPlatformAdmin(actorCtx);
     const rows = await this.dataSource.transaction(async (manager) => {
+      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (database/postgres/jit-off.ts); every value is a bound $n parameter.
       await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [actorCtx.userId]);
       return manager.query<
         Array<{
