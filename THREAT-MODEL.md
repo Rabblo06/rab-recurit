@@ -10559,6 +10559,10 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
   time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
   OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
 - **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
   (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
 - **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
