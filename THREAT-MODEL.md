@@ -12777,8 +12777,8 @@ SQL review.
     closed within 15 s it exits 1 instead, so a held Worker can never run a job.
   - No job processor runs before every gate has passed (security review F1 of #383): consumers and scan Workers are created
     with BullMQ `autorun: false` and started only after the LAST start-up step (identity, schema, boot gates and posture,
-    session probe, Redis, runtime role, HWS, provisioning identity, Redis preflight, wake-listener identity), and never once
-    held. A step that is still waiting stops at once when the Worker is held. Posture drift found while a later step is still
+    session probe, Redis, runtime role, HWS, Redis preflight, wake-listener identity, provisioning identity), and never once
+    held. The provisioning loops are registered in that last step, after the Redis preflight and the wake listener. A step that is still waiting stops at once when the Worker is held. Posture drift found while a later step is still
     waiting holds the Worker (previously the drift handler referred to a shutdown function that did not exist yet).
   - A retried step cleans up its own partial state (F3): a failed startBullmqScheduler closes its scan Workers, the manager's
     queues and its scan-lock session; a failed provisioning start closes its connection; the wake listener is rebuilt per
@@ -12823,17 +12823,21 @@ Reversal:   drop isOwnerPasswordMismatch from the identity bootStep, drop Schema
             classifyBootFailure.
 ```
 
-- **Residuals:** (1) CORRECTED after the security review of #383: no consumer or scan Worker runs during any start-up wait
-  now; but the in-process provisioning loops start inside their own step (after their own session probe and SET ROLE
-  identity check) and keep running while the later scheduler / wake-listener steps wait; interval-mode scans (development
-  and test only) likewise start before the wake listener. A refusal in a later step stops them first. (2) A failed
+- **Residuals:** (1) CORRECTED after the security review of #383 and its re-check: no consumer, scan Worker or provisioning
+  cycle runs during any start-up wait now. The in-process provisioning loops (whose first cycle is tenant DDL) are
+  registered only after the Redis preflight and the wake-listener identity check, in the last gate step (their own session
+  probe and SET ROLE identity check run inside it, before any loop is registered); consumers and scan Workers start after
+  that. Only interval-mode scans (development and test only; refused in production) still start before the wake listener.
+  A resource registered after a refusal hold began is closed at once (exit 1 if it cannot be), never left open. (2) A failed
   TypeORM DataSource.initialize leaves an empty pg Pool object with no connection. (3) An error shape this classifier does
   not know is held as a refusal (availability, not security).
 - **Tests:** `boot-supervisor.spec.ts` (transient and refusal classification incl. identity mismatch, posture drift and
   forbidden variable; DB down then up and Redis down then up with backoff 1→60 s and one line per attempt; 28P01 every 5 min
   as a refused login; a refusal during a retry stops it; refusal: no retry, no job, one line, no exit, no hot loop; only the
   failing step re-runs; job processors close first behind a slow closer; BootRestart exits once after its delay; gated start:
-  no run() while the preflight or provisioning step waits, none after a refusal; fail closed when a resource will not close;
+  no run() while the preflight or provisioning step waits, none after a refusal; no provisioning cycle while the preflight
+  or wake listener waits, none after their refusal; a closer registered after the hold began is closed at once (exit 1 if
+  it fails); fail closed when a resource will not close;
   heartbeat removed), `bullmq-scheduler.boot.spec.ts` (consumers and scan Workers created stopped; after N transient scheduler
   failures sessions and managers opened = closed; a late failure closes the scan Workers already created),
   `workspace-provisioning.loops.boot.spec.ts` (N transient failures: every failed client closed, loops registered once),

@@ -737,20 +737,8 @@ async function bootstrap(): Promise<void> {
   };
   provisioningBeat();
   provisioningRuntime.interval(provisioningBeat, 15_000);
-  const provisioningLoops: WorkspaceProvisioningLoopsHandle = await bootStep('workspace provisioning', () => startWorkspaceProvisioningLoops({
-    pg,
-    endpoint: 'primary',
-    runtime: provisioningRuntime,
-    logger,
-    intervalMs: provisioningInterval.intervalMs,
-    expectedMigrations: gateReport.expectedMigrations ?? [],
-    production: isProductionProcess('worker', process.env),
-    actAsCrewflow: true,
-    // XR-12: the daily drift and orphan checks run once per interval for the whole cluster (not at every start, not per replica).
-    dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
-  }));
-  refusalHold.onRefusal(() => provisioningLoops.close());
-  logger.log(`workspace provisioning: in-process on the owner login (interval ${provisioningInterval.intervalSeconds}s)`);
+  // The provisioning loops themselves start after the scheduler and wake-listener gates (below): their first cycle is
+  // tenant DDL and runs as soon as they are registered (security review of #383, LOW 1).
   // ---- end T4 ----
 
   if (schedulerRole !== 'interval') {
@@ -849,6 +837,24 @@ async function bootstrap(): Promise<void> {
     refusalHold.onRefusal(() => listener.stop());
   }
 
+  // Workspace provisioning (T4, set up above): its loops are registered only now, after every other start-up gate (Redis
+  // preflight, wake-listener identity) — `runtime.every` runs the first cycle, tenant DDL, at once. Its own identity check
+  // (session probe + SET ROLE crewflow) is still a gate: it runs inside this step, before any loop is registered.
+  const provisioningLoops: WorkspaceProvisioningLoopsHandle = await bootStep('workspace provisioning', () => startWorkspaceProvisioningLoops({
+    pg,
+    endpoint: 'primary',
+    runtime: provisioningRuntime,
+    logger,
+    intervalMs: provisioningInterval.intervalMs,
+    expectedMigrations: gateReport.expectedMigrations ?? [],
+    production: isProductionProcess('worker', process.env),
+    actAsCrewflow: true,
+    // XR-12: the daily drift and orphan checks run once per interval for the whole cluster (not at every start, not per replica).
+    dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
+  }));
+  refusalHold.onRefusal(() => provisioningLoops.close());
+  logger.log(`workspace provisioning: in-process on the owner login (interval ${provisioningInterval.intervalSeconds}s)`);
+
   // Phase D wave 2 — OD-2: event mode only (poll mode constructs nothing and never queries it). Samples
   // pg_notification_queue_usage() at the backstop cadence on the existing runtime pool (cluster-wide value; no new
   // connection), reports it in the stats hash (Admin Health) + the instance heartbeat file, warns > 0.1, errors > 0.5.
@@ -868,7 +874,7 @@ async function bootstrap(): Promise<void> {
   }
 
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
-  // runtime role, HWS, provisioning identity, Redis preflight, wake-listener identity). Only now does any consumer or scan
+  // runtime role, HWS, Redis preflight, wake-listener identity, provisioning identity). Only now does any consumer or scan
   // Worker take a job. Never when held.
   if (refusalHold.held) throw new BootRefusal(null);
   startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
