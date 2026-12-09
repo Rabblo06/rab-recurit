@@ -570,6 +570,9 @@ export class ManagerService {
       // SF-2 layer 2: `POST /managers`'s manager.manage. `createWithin` stays check-free: its other callers (Venue
       // Manager creation, Initial Manager and CEO invitation flows) each authorise with their own rule first.
       await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      // Decision 101 (owner, 2026-12-09): Venue Manager creation is an organisation-admin capability; a workspace-less
+      // caller needs an explicit manager.manage grant (404 otherwise), the same rule as POST /org-admin/venue-managers.
+      if (dto.type === ManagerType.VENUE) await this.permissions.assertOrgAdminScopeTx(manager, ctx);
       return this.createWithin(manager, ctx, dto);
     });
   }

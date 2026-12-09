@@ -207,7 +207,16 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
       ['create a Venue Manager', () => http().post('/rest/v1/org-admin/venue-managers').send({ targetWorkspaceId: owner.workspaceId })],
       ['assign a venue', () => http().post(`/rest/v1/managers/${vm.profileId}/venues`).send({ venueId })],
       ['unassign a venue', () => http().delete(`/rest/v1/managers/${vm.profileId}/venues/${venueId}`)],
+      ['create a Venue Manager through /managers', () => http().post('/rest/v1/managers').send({ ...newPerson(), type: 'venue' })],
     ];
+    const createdEmails: string[] = [];
+    const newPerson = () => {
+      const email = `d101-vm-${Math.random().toString(36).slice(2, 10)}@example.test`;
+      createdEmails.push(email);
+      return { email, firstName: 'D101', lastName: 'Venue' };
+    };
+    const usersCreated = async () =>
+      createdEmails.length ? (await admin.query(`SELECT id FROM core."user" WHERE email = ANY($1::text[])`, [createdEmails])).length : 0;
     const setOverride = async (effect: 'grant' | 'revoke' | null) => {
       await admin.query(`DELETE FROM core.user_permission_override WHERE user_id = $1`, [ceo.userId]);
       if (effect) {
@@ -232,6 +241,29 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
         expect({ name, status: res.status }).toEqual({ name, status: 404 });
       }
       expect(await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId])).toEqual(venueLinksBefore);
+      expect(await usersCreated()).toBe(0);
+    });
+
+    it('ABUSE: removing a REAL team member is refused (404) and the team row stays', async () => {
+      // Seed through the API with an explicit grant, then take the grant away.
+      await setOverride('grant');
+      const granted = await factory.login(ceo);
+      const added = await http()
+        .post(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff`)
+        .set('Authorization', `Bearer ${granted}`)
+        .send({ staffProfileIds: [staff.profileId] });
+      expect(added.status).toBeLessThan(300);
+      const listed = await http().get(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff`).set('Authorization', `Bearer ${granted}`);
+      expect(JSON.stringify(listed.body)).toContain(staff.profileId!);
+
+      await setOverride(null);
+      const token = await factory.login(ceo);
+      const removed = await http().delete(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff/${staff.profileId}`).set('Authorization', `Bearer ${token}`);
+      expect(removed.status).toBe(404);
+      await setOverride('grant');
+      const still = await http().get(`/rest/v1/org-admin/venue-managers/${vm.profileId}/staff`).set('Authorization', `Bearer ${await factory.login(ceo)}`);
+      expect(JSON.stringify(still.body)).toContain(staff.profileId!);
+      await setOverride(null);
     });
 
     it('ABUSE (layer 2): the services refuse the same CEO directly (no guard), before any read', async () => {
@@ -247,6 +279,9 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
       await expect(venueManagers.listAssignableStaffAsOrgAdmin(ctx, vm.profileId!, {})).rejects.toMatchObject({ status: 404 });
       await expect(venueManagers.assignTeamStaffAsOrgAdmin(ctx, vm.profileId!, { staffProfileIds: [staff.profileId!] })).rejects.toMatchObject({ status: 404 });
       await expect(venueManagers.removeTeamStaffAsOrgAdmin(ctx, vm.profileId!, staff.profileId!)).rejects.toMatchObject({ status: 404 });
+      await expect(venueManagers.createForWorkspace(ctx, { ...newPerson(), targetWorkspaceId: owner.workspaceId! })).rejects.toMatchObject({ status: 404 });
+      await expect(managers.create(ctx, { ...newPerson(), type: 'venue' })).rejects.toMatchObject({ status: 404 });
+      expect(await usersCreated()).toBe(0);
     });
 
     it('an explicit per-user grant of manager.manage opens the reads (decision 0d paths)', async () => {
