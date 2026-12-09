@@ -13147,8 +13147,9 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     the entry's own shift, never "any open row".
   - The database guard requires a claimed time on every offline clock-in. For an untrusted clock-in (applied at arrival) the
     recorded claimed time is the phone's own unverified wall-clock reading (`deviceClaimedAt`), kept for the reviewer and
-    never used to decide a time; without one the entry is refused `TIME_UNTRUSTED`. **ASSUMPTION for the owner:** that the
-    "claimed" column of an untrusted clock-in holds the device reading (the alternative is the arrival time itself).
+    never used to decide a time; without one the entry is refused `TIME_UNTRUSTED`. **Owner-confirmed 2026-12-09:** the
+    "claimed" column of an untrusted clock-in holds the phone's own reading, is shown to the reviewer, and is never used for
+    pay.
   - The row records `offline_recorded = true`, the time source and the claimed time (`clock_in_*` on insert; on clock-out the
     UPDATE sets `clock_out_time_source` / `clock_out_claimed_at` via COALESCE and `offline_recorded = offline_recorded OR
     $16`, so a live clock-out leaves all three exactly as before). Audit metadata adds `source: 'offline_sync'`, the time
