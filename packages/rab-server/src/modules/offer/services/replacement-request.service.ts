@@ -91,8 +91,10 @@ export class ReplacementRequestService {
             [ctx.organisationId, ctx.userId, ctx.workspaceId, [...ids]],
           )
         : await manager.query(
-            `SELECT sp.id FROM ${t.staff_profile} sp WHERE sp.organisation_id = $1 AND sp.created_by = $2 AND sp.id = ANY($3::uuid[])`,
-            [ctx.organisationId, scope.ownerUserId, [...ids]],
+            // #334 review L3 (layer 5, defence in depth): pinned to the bound workspace too, not only by RLS.
+            `SELECT sp.id FROM ${t.staff_profile} sp
+              WHERE sp.organisation_id = $1 AND sp.created_by = $2 AND sp.workspace_id = $3 AND sp.id = ANY($4::uuid[])`,
+            [ctx.organisationId, scope.ownerUserId, ctx.workspaceId, [...ids]],
           );
     return new Set(rows.map((r) => r.id));
   }

@@ -146,8 +146,11 @@ export async function runReplacementStaffCycle(
           -- Security review: the shift owner's own staff only (the staff list's rule), never another manager's staff in
           -- the organisation. A Venue Manager additionally sees only their team pool of these (ReplacementRequestService).
           AND sp.created_by = $7
+          -- #334 review L3 (layer 5, defence in depth): the shift's own workspace, not only the bound RLS context. A shift
+          -- without a workspace matches nobody (fails closed).
+          AND sp.workspace_id = $8
         `,
-        [candidate.shift_id, toTstzRange(shift.startsAt, shift.endsAt), candidate.organisation_id, EmploymentStatus.ACTIVE, UserStatus.ACTIVE, declinedAssignment.staffProfileId, shift.createdBy],
+        [candidate.shift_id, toTstzRange(shift.startsAt, shift.endsAt), candidate.organisation_id, EmploymentStatus.ACTIVE, UserStatus.ACTIVE, declinedAssignment.staffProfileId, shift.createdBy, candidate.workspace_id],
       );
 
       // Decision 8: everyone in the population is listed, eligible first, each group in NAME order. No score, no cut.

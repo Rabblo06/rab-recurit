@@ -700,17 +700,22 @@ describeIfDb('replacement-staff workflow (integration)', () => {
       expect(entryFor(row, foreign.staffProfileId)).toBeUndefined();
     });
 
-    it('C4: a legacy row with a stored score is shown without it, in its stored order, and stays approvable', async () => {
+    it('C4: a legacy row with stored scores is shown without them, in NAME order (never the stored score order), and stays approvable', async () => {
       const fx = await seedOrgFixture('rankC4');
       const declining = await seedStaff(fx, 'declining');
       const candidate = await seedStaff(fx, 'legacy');
+      const second = await seedStaff(fx, 'legacy2');
       const fixture = await seedDeclinedOfferShift(fx, declining);
       const requestId = await seedReplacementRequest(fx, fixture, [
+        { staffProfileId: second.staffProfileId, firstName: 'Top', lastName: 'Zulu', score: 99, reasons: ['Exact job-role match'] },
         { staffProfileId: candidate.staffProfileId, firstName: 'Leg', lastName: 'Acy', score: 80, reasons: ['Exact job-role match'] },
       ]);
       const listed = await replacementRequestService.list(authCtx(fx));
       const shown = listed.find((r) => r.id === requestId)!;
-      expect(shown.candidatesSnapshot).toEqual([{ staffProfileId: candidate.staffProfileId, firstName: 'Leg', lastName: 'Acy', reasons: ['Exact job-role match'] }]);
+      expect(shown.candidatesSnapshot).toEqual([
+        { staffProfileId: candidate.staffProfileId, firstName: 'Leg', lastName: 'Acy', reasons: ['Exact job-role match'] },
+        { staffProfileId: second.staffProfileId, firstName: 'Top', lastName: 'Zulu', reasons: ['Exact job-role match'] },
+      ]);
       const approved = await replacementRequestService.approve(authCtx(fx), requestId, { staffProfileId: candidate.staffProfileId });
       expect(approved.status).toBe(ReplacementRequestStatus.OFFER_SENT);
       expect(approved.candidatesSnapshot[0]).not.toHaveProperty('score');

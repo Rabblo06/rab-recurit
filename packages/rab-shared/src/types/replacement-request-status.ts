@@ -56,12 +56,34 @@ export interface ReplacementCandidateSnapshot {
   score?: number;
 }
 
-/** Approvable = eligible. A row written before decision 8 has no `eligible` field and held eligible people only. */
+/**
+ * Approvable = eligible, and only when the flag is exactly `true`, or ABSENT on a row written before decision 8 (which held
+ * eligible people only). Any other value (`false`, `null`, a string) is not approvable: fail closed (#334 review L2).
+ */
 export function isEligibleReplacementCandidate(c: Pick<ReplacementCandidateSnapshot, 'eligible'>): boolean {
-  return c.eligible !== false;
+  if (c.eligible === true) return true;
+  return !Object.prototype.hasOwnProperty.call(c, 'eligible');
 }
 
-/** The candidate list as the API returns it: any pre-decision-8 `score` removed, order unchanged. */
+/** Name order (last, first, then id), the only order the API shows people in: never a stored or computed rank. */
+export function compareReplacementCandidatesByName(
+  a: Pick<ReplacementCandidateSnapshot, 'staffProfileId' | 'firstName' | 'lastName'>,
+  b: Pick<ReplacementCandidateSnapshot, 'staffProfileId' | 'firstName' | 'lastName'>,
+): number {
+  return (
+    String(a.lastName ?? '').localeCompare(String(b.lastName ?? ''), 'en-GB', { sensitivity: 'base' }) ||
+    String(a.firstName ?? '').localeCompare(String(b.firstName ?? ''), 'en-GB', { sensitivity: 'base' }) ||
+    (a.staffProfileId < b.staffProfileId ? -1 : a.staffProfileId > b.staffProfileId ? 1 : 0)
+  );
+}
+
+/**
+ * The candidate list as the API returns it: any pre-decision-8 `score` removed AND re-sorted by name, eligible first
+ * (#334 review M1): a legacy row's stored order was the old score ranking, so it is never passed through.
+ */
 export function withoutCandidateScores(list: readonly ReplacementCandidateSnapshot[] | null | undefined): ReplacementCandidateSnapshot[] {
-  return (list ?? []).map(({ score: _score, ...rest }) => rest);
+  const shown = (list ?? []).map(({ score: _score, ...rest }) => rest);
+  const eligible = shown.filter(isEligibleReplacementCandidate).sort(compareReplacementCandidatesByName);
+  const notEligible = shown.filter((c) => !isEligibleReplacementCandidate(c)).sort(compareReplacementCandidatesByName);
+  return [...eligible, ...notEligible];
 }

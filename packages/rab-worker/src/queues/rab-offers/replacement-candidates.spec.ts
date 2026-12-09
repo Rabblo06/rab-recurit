@@ -114,19 +114,24 @@ describe('buildReplacementCandidates (decision 8: no score, no ranking)', () => 
 });
 
 describe('shared candidate helpers', () => {
-  it('a row written before decision 8 (no eligible field) stays approvable; eligible:false never is', () => {
+  it('a row written before decision 8 (no eligible field) stays approvable; eligible:false never is; any other value fails closed', () => {
     expect(isEligibleReplacementCandidate({})).toBe(true);
     expect(isEligibleReplacementCandidate({ eligible: true })).toBe(true);
     expect(isEligibleReplacementCandidate({ eligible: false })).toBe(false);
+    for (const bad of [null, undefined, 'true', 'false', 1, 0]) {
+      expect(isEligibleReplacementCandidate({ eligible: bad } as unknown as { eligible?: boolean })).toBe(false);
+    }
   });
 
-  it('the API view drops a legacy score and keeps the stored order', () => {
+  it('the API view drops a legacy score and never keeps the stored (score) order: name order, eligible first', () => {
     const legacy = [
-      { staffProfileId: 'b', firstName: 'B', lastName: 'B', score: 80, reasons: ['Exact job-role match'] },
-      { staffProfileId: 'a', firstName: 'A', lastName: 'A', score: 9, reasons: [] },
+      { staffProfileId: 'b', firstName: 'B', lastName: 'Zed', score: 80, reasons: ['Exact job-role match'] },
+      { staffProfileId: 'a', firstName: 'A', lastName: 'Able', score: 9, reasons: [] },
+      { staffProfileId: 'c', firstName: 'C', lastName: 'Aaron', eligible: false, reasons: ['Not available on Tuesday'] },
+      { staffProfileId: 'd', firstName: 'D', lastName: 'able', eligible: true, reasons: [] },
     ];
     const shown = withoutCandidateScores(legacy);
-    expect(shown.map((c) => c.staffProfileId)).toEqual(['b', 'a']);
+    expect(shown.map((c) => c.staffProfileId)).toEqual(['a', 'd', 'b', 'c']);
     for (const c of shown) expect(c).not.toHaveProperty('score');
     expect(withoutCandidateScores(null)).toEqual([]);
   });

@@ -10766,6 +10766,12 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   not eligible; approving them is refused 409, claim released, zero offers), C2 (the old +20 fact favours the
   alphabetically last person, who still comes last; no score in DB or API), C3 (all 7 eligible listed), C4 (legacy
   scored row shown without the score and still approvable).
+- **Review 2026-12-09 (#334, after merging main):** (M1) a row written before decision 8 kept its stored score ORDER after the
+  score field was dropped, a hidden ranking: the API view (`withoutCandidateScores`) now always re-sorts by name, eligible
+  first. (L2) `eligible` must be exactly `true`, or absent on a pre-decision-8 row; any other value is not approvable.
+  (L3) the owner path in `ReplacementRequestService.visibleStaffIds` and the Worker's population query are pinned to the
+  workspace too (layer 5), not only by RLS. Open, flagged to the lead: a shift created by a Venue Manager gets an empty
+  list (population = staff created by the shift's creator), which fails closed but reads as "no candidates".
 
 ## Replacement suggestions — candidates limited to the shift owner's staff and the caller's scope (security review of decision 8, branch feat/replacement-eligible-with-reasons, 2026-11-22; no SQL)
 - **Finding (High, review of #334):** the Worker loaded the suggestion population by organisation only, so a request (and,
