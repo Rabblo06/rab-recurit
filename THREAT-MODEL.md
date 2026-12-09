@@ -13131,8 +13131,11 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
 - **Offline only, in this order (fail closed):**
   - The global kill switch `OFFLINE_ATTENDANCE_ENABLED` is checked first, before any database work: off refuses
     `OFFLINE_NOT_ENABLED`. It defaults to false and the API refuses to boot in production with it on (#308).
-  - The shift's finalise lock (`pg_advisory_xact_lock(hashtextextended('finalise:' || shift, 0))`, the key finalise,
-    review and the on-behalf punches already take) is taken before the shift and booking rows and held to commit.
+  - An RLS-scoped read first proves the caller has a booking on the entry's shift (clock-in; 404 otherwise) or an open
+    attendance on it (clock-out; NOT_CLOCKED_IN otherwise). Only then is the shift's finalise lock
+    (`pg_advisory_xact_lock(hashtextextended('finalise:' || shift, 0))`, the key finalise, review and the on-behalf punches
+    already take) taken, before the shift and booking rows, and held to commit. A staff member can never wait on, or time,
+    another shift's finalise lock (the advisory lock is not tenant-scoped).
   - Once the booking (clock-in) or the open attendance of the entry's own shift (clock-out) is proven the caller's own: a
     finalised report refuses `REPORT_FINALISED`, a reviewed seat refuses `ATTENDANCE_ALREADY_REVIEWED`, a venue whose offline
     flag is off refuses `OFFLINE_NOT_ENABLED`. Checking the report only after ownership means `REPORT_FINALISED` is never an
@@ -13142,6 +13145,10 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     clock-out only from a trusted claim, never after the effective end; an anchored claim after its own arrival is refused
     `TIME_UNTRUSTED` (a caller that skipped `boundOfflinePunchTime`). An offline clock-out closes only the open attendance of
     the entry's own shift, never "any open row".
+  - The database guard requires a claimed time on every offline clock-in. For an untrusted clock-in (applied at arrival) the
+    recorded claimed time is the phone's own unverified wall-clock reading (`deviceClaimedAt`), kept for the reviewer and
+    never used to decide a time; without one the entry is refused `TIME_UNTRUSTED`. **ASSUMPTION for the owner:** that the
+    "claimed" column of an untrusted clock-in holds the device reading (the alternative is the arrival time itself).
   - The row records `offline_recorded = true`, the time source and the claimed time (`clock_in_*` on insert; on clock-out the
     UPDATE sets `clock_out_time_source` / `clock_out_claimed_at` via COALESCE and `offline_recorded = offline_recorded OR
     $16`, so a live clock-out leaves all three exactly as before). Audit metadata adds `source: 'offline_sync'`, the time
@@ -13161,7 +13168,8 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     staff-punch guard entry above): a report the caller cannot see reads as not finalised. The seat-review gate still
     applies, and ATT-REF-01 stops staff writing either.
 - **SQL:** no migration, no DDL, no policy or grant. New runtime statements, all as the runtime role under the caller's RLS:
-  the advisory lock above (the existing key), `SELECT attendance_reviewed_at IS NOT NULL AS reviewed FROM <shift_assignment>
+  the two ownership reads (TypeORM counts of the caller's seat / open attendance on the shift), the advisory lock above (the
+  existing key), `SELECT attendance_reviewed_at IS NOT NULL AS reviewed FROM <shift_assignment>
   WHERE id = $1`, `SELECT offline_attendance_enabled FROM <venue> WHERE id = $1`, the ShiftReport count, and the three new
   SET terms of the staff clock-out UPDATE quoted above.
 - **Tests:** `attendance-offline-punch-path.integration.spec.ts` (real Postgres, RLS, production roles): kill switch off
