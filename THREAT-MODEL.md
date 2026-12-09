@@ -13069,7 +13069,10 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
 - **Tests:** `shift-report-list-page-first.spec.ts` (scope, bucket, order and LIMIT / OFFSET precede every
   shift_assignment / attendance read; total computed before LIMIT; final rows keep the page order); the bucket boundaries
   and Venue Manager scoping run against real rows in `venue-manager-scoping` / `sf2-layer2-venue-reports-workspace`;
-  `shift-report-list-equivalence.integration.spec.ts` (security review L) runs the previous and the new statement in one
-  transaction as the runtime role for both buckets, both scopes and every page and requires identical rows and totals.
+  `shift-report-list-equivalence.integration.spec.ts` runs the previous and the new statement in one
+  transaction as the runtime role for both buckets, both scopes and every page and requires identical rows and totals;
+  its abuse case requires that another creator's shift never reaches a Manager's page or total, that another tenant's
+  outbox row naming this tenant's final timesheet never changes its delivery counts, and that a forged organisation
+  parameter under another tenant's context returns nothing.
 - **Residual:** the final-timesheet delivery counts (email_outbox) are still read for every finalised report in scope
   (index of #312); removing that needs the persisted delivery time proposed in LOAD-TEST.md §4.4 (migration, owner review).

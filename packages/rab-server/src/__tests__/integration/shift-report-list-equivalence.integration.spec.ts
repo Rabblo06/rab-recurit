@@ -20,7 +20,7 @@ import { businessTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
- * M9 load test §4.4 (PR #325, security review L): the shift-report list now pages the shifts BEFORE aggregating staff and
+ * M9 load test §4.4 (PR #325): the shift-report list now pages the shifts BEFORE aggregating staff and
  * attendance. This runs the PREVIOUS statement (copied verbatim from main before #325, below) and the new REPORT_PAGE_SQL
  * in the SAME transaction (same now(), same tenant context, RLS on as the runtime role) and requires identical rows,
  * order and totals for both buckets, both scopes (Manager: shifts they created; Venue Manager: assigned venues) and
@@ -90,6 +90,10 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
   let manager: TestIdentity;
   let venueManager: TestIdentity;
   let venueA: string;
+  let orgB: string;
+  let managerB: TestIdentity;
+  let deliveredShift: string;
+  let otherCreatorShift: string;
   const sql = <T = Record<string, unknown>>(text: string, params: unknown[] = []) => admin.query(text, params) as Promise<T[]>;
 
   beforeAll(async () => {
@@ -121,14 +125,15 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     type Report = { finalised: boolean; outbox: Array<{ status: 'SENT' | 'FAILED' | 'PENDING' | 'CANCELLED'; sentAgoH?: number }> | null };
     const now = Date.now();
     // Every shift is one hour long and ends at `endH` hours from now; windows never overlap, so no double-booking.
-    const seed = async (endH: number, venueId: string, status: string, seats: Seat[], report?: Report) => {
+    const seed = async (endH: number, venueId: string, status: string, seats: Seat[], report?: Report, createdBy = manager.userId) => {
+      let fileId: string | null = null;
       const startsAt = new Date(now + (endH - 1) * HOUR);
       const endsAt = new Date(now + endH * HOUR);
       const filled = seats.filter((x) => x.status !== 'no_show').length;
       const [shift] = await sql<{ id: string }>(
         `INSERT INTO ${businessTable(ws, 'shift')} (organisation_id, venue_id, job_role_id, starts_at, ends_at, required_count, filled_count, pay_rate_pence, created_by, workspace_id, status)
          VALUES ($1, $2, $3, $4, $5, 3, $6, 1500, $7, $8, $9) RETURNING id`,
-        [orgId, venueId, role!.id, startsAt, endsAt, filled, manager.userId, ws, status],
+        [orgId, venueId, role!.id, startsAt, endsAt, filled, createdBy, ws, status],
       );
       for (const seat of seats) {
         const [sa] = await sql<{ id: string }>(
@@ -159,6 +164,7 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
             [orgId, ws, `test/${randomUUID()}.pdf`, r!.id],
           );
           await sql(`UPDATE ${businessTable(ws, 'shift_report')} SET final_file_id = $2 WHERE id = $1`, [r!.id, file!.id]);
+          fileId = file!.id;
           for (const o of report.outbox) {
             await sql(
               `INSERT INTO core.email_outbox (organisation_id, workspace_id, job_type, recipient_email, rendered_subject, attachment_file_id, status, sent_at, failed_at)
@@ -168,13 +174,15 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
           }
         }
       }
+      return { shiftId: shift!.id, fileId };
     };
 
     await seed(5, venueA, ShiftStatus.CONFIRMED, [{ staff: s1, status: 'confirmed' }]);
     await seed(0.5, venueB, ShiftStatus.IN_PROGRESS, [{ staff: s2, status: 'confirmed' }, { staff: s1, status: 'no_show' }]);
     await seed(-4.5, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }]);
     await seed(-6.5, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true }]);
-    await seed(-30, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 20 }, { status: 'CANCELLED' }] });
+    const delivered = await seed(-30, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 20 }, { status: 'CANCELLED' }] });
+    deliveredShift = delivered.shiftId;
     await seed(-33, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 2 }] });
     await seed(-36, venueA, ShiftStatus.COMPLETED, [], { finalised: true, outbox: [{ status: 'FAILED' }] });
     await seed(-39, venueB, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true }], { finalised: true, outbox: [{ status: 'PENDING' }] });
@@ -184,6 +192,19 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     await seed(-48, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }], { finalised: false, outbox: null });
     await seed(20, venueB, ShiftStatus.OPEN, []);
     await seed(-51, venueA, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 4.5 }] });
+    // Abuse-case fixtures. A shift at venue A that another user of the workspace created: outside the Manager's own scope,
+    // inside the Venue Manager's.
+    otherCreatorShift = (await seed(-54, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }], undefined, venueManager.userId)).shiftId;
+    // Another tenant: its own manager, and an outbox row of ITS organisation that names org A's delivered final timesheet
+    // (written as the cluster admin; the foreign key is to the file id only). Org A's delivery counts must never see it.
+    const otherOrg = await factory.createOrganisation('srleqb');
+    orgB = otherOrg.id;
+    managerB = await factory.createInternalManager(otherOrg, { permissions: 'production' });
+    await sql(
+      `INSERT INTO core.email_outbox (organisation_id, workspace_id, job_type, recipient_email, rendered_subject, attachment_file_id, status, sent_at)
+       VALUES ($1, $2, 'NOTIFICATION', 'srl-b@example.test', 'Final Timesheet', $3, 'SENT', now())`,
+      [orgB, managerB.workspaceId, delivered.fileId],
+    );
   });
 
   afterAll(async () => {
@@ -228,6 +249,35 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     const all = pages.flatMap((p) => p.paged);
     expect(all.every((r) => r.shift_status !== 'draft')).toBe(true);
     if (who === 'venue manager') expect(all.every((r) => String(r.venue_name).startsWith('SRL A'))).toBe(true);
+  });
+
+  it('abuse: rows outside the caller's scope or tenant are never listed, counted or totalled', async () => {
+    const { bucketSql, order } = bucketOf('history');
+    const run = (who: TestIdentity, scopeSql: string, params: unknown[]) =>
+      tenantContext.runInWorkspaceContext(ctxOf(who), (m) => m.query(REPORT_PAGE_SQL(m, scopeSql, bucketSql, order, '$3', '$4'), params)) as Promise<
+        Array<Record<string, unknown>>
+      >;
+
+    // Manager: their own shifts only; the other creator's shift at their venue is neither on a page nor in the total.
+    const mine = await run(manager, 's.created_by = $2', [orgId, manager.userId, 50, 0]);
+    expect(mine.map((r) => r.shift_id)).not.toContain(otherCreatorShift);
+    expect(mine.length).toBe(Number(mine[0]!.total));
+    // Venue Manager: venue A only, the other creator's shift there included.
+    const venue = await run(venueManager, 's.venue_id = ANY($2::uuid[])', [orgId, [venueA], 50, 0]);
+    expect(venue.map((r) => r.shift_id)).toContain(otherCreatorShift);
+    expect(venue.every((r) => String(r.venue_name).startsWith('SRL A'))).toBe(true);
+
+    // Org B's SENT row naming org A's file is invisible to org A: the delivered report still counts its one SENT e-mail
+    // (the CANCELLED one never counts), and its last-sent time is org A's, 20 hours ago, not org B's now().
+    const delivered = mine.find((r) => r.shift_id === deliveredShift)!;
+    expect(delivered).toBeDefined();
+    expect(Number(delivered.d_sent)).toBe(1);
+    expect(Date.now() - new Date(delivered.d_last_sent_at as string).getTime()).toBeGreaterThan(19 * HOUR);
+
+    // Org B's manager naming org A in the statement's own organisation parameter (a forged value; the service only ever
+    // passes the session's): RLS binds org B, so nothing of org A comes back.
+    const forged = await run(managerB, 's.created_by = $2', [orgId, manager.userId, 50, 0]);
+    expect(forged).toEqual([]);
   });
 
   it('the fixture exercises the counts: some page row has staff, no-shows, clocked-out and unreviewed seats', async () => {
