@@ -110,3 +110,35 @@ describe('ReconnectingPgClient (W6-E2E-05)', () => {
     await expect(holder.acquire()).rejects.toThrow(/closed/);
   });
 });
+
+describe('ReconnectingPgClient.release (idle-quiet G: no session held between provisioning cycles)', () => {
+  it('ends the held session; the next acquire opens a fresh one at once (no backoff, no "re-established" line); close still closes for good', async () => {
+    const { holder, created, logs } = setup([]);
+    const first = await holder.acquire();
+    expect(holder.holdsConnection).toBe(true);
+    await holder.release();
+    expect(created[0]!.ended).toBe(1);
+    expect(holder.holdsConnection).toBe(false);
+    expect(holder.healthy).toBe(false);
+    const second = await holder.acquire(); // no DatabaseReconnectDeferredError: a release is not a failure
+    expect(second).not.toBe(first);
+    expect(created).toHaveLength(2);
+    expect(logs.filter((l) => l.includes('re-established'))).toEqual([]);
+    await holder.release();
+    await holder.release(); // idempotent with nothing held
+    expect(created[1]!.ended).toBe(1);
+    await holder.close();
+    await holder.release(); // a no-op after close
+    await expect(holder.acquire()).rejects.toThrow(/closed/);
+  });
+
+  it('a real loss after a release still logs the reconnect (only the deliberate release is silent)', async () => {
+    const { holder, created, logs } = setup([]);
+    await holder.acquire();
+    await holder.release();
+    await holder.acquire();
+    created[1]!.emit('error', terminated);
+    await holder.acquire();
+    expect(logs.filter((l) => l.includes('re-established'))).toHaveLength(1);
+  });
+});

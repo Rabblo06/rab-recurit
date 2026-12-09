@@ -27,7 +27,7 @@
  * Boot probes are short-lived and sequential (runtime guard, boot gates, session probe); BOOT_PROBE_ALLOWANCE covers
  * the probes of one starting process plus one operator session.
  *
- * Per API instance, on top of its pool: the /healthz `databaseLogin` probe (engine/core-modules/health/database-login.health.ts)
+ * Per API instance, on top of its pool: the /readyz `databaseLogin` probe (engine/core-modules/health/database-login.health.ts)
  * opens ONE dedicated connection on the runtime login at a time (single flight, at most one login per 5 s, closed at once):
  * API_HEALTH_LOGIN_PROBE_CONNECTIONS, counted against the runtime login like the pool.
  *
@@ -50,7 +50,7 @@ export const WORKER_SCAN_LOCK_CONNECTIONS = 1;
 export const WORKER_STORAGE_LOCK_CONNECTIONS = 1;
 export const WORKER_PROVISIONER_CONNECTIONS = 2;
 export const BOOT_PROBE_ALLOWANCE = 3;
-/** The /healthz fresh-login probe of one API instance: single flight, so never more than one connection at once. */
+/** The /readyz fresh-login probe of one API instance: single flight, so never more than one connection at once. */
 export const API_HEALTH_LOGIN_PROBE_CONNECTIONS = 1;
 /** Phase D (D2): the LISTEN crewflow_worker_wake connection of one Worker replica in WORKER_DISPATCH_MODE=event. */
 export const WORKER_DISPATCH_LISTENER_CONNECTIONS = 1;
@@ -215,7 +215,7 @@ export function planConnectionBudget(shape: DeploymentShape): BudgetPlan {
       workerLogin: true,
     },
     // The migrate child runs in an API container BEFORE that container's main.js opens its pool (api-prestart.sh), so
-    // while it runs it uses slots its own instance's pool and /healthz probe do not. Counting it once on top of every
+    // while it runs it uses slots its own instance's pool and /readyz probe do not. Counting it once on top of every
     // pool is therefore enough ONLY while migrateConnections <= apiPoolMax + 1: then every API instance's child (several
     // can start at once in a rolling deploy; one migrates under the lock, the others wait) fits inside its own
     // instance's unused slots, and this row is headroom. Defaults: 5 <= 10 + 1; the runtime.env template: 5 <= 9 + 1.

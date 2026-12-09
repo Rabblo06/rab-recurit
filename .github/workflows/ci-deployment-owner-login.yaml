@@ -31,6 +31,7 @@ on:
       - packages/rab-docker/docker-compose*.yml
       - packages/rab-docker/staging/docker-compose.staging.yml
       - packages/rab-docker/staging/rehearsal/docker-compose.image-rehearsal.yml
+      - packages/rab-docker/digitalocean/**
       - packages/rab-docker/env/**
       - packages/rab-docker/local-db/**
       - packages/rab-docker/postgres-init/owner-login/**
@@ -50,6 +51,7 @@ on:
       - packages/rab-docker/docker-compose*.yml
       - packages/rab-docker/staging/docker-compose.staging.yml
       - packages/rab-docker/staging/rehearsal/docker-compose.image-rehearsal.yml
+      - packages/rab-docker/digitalocean/**
       - packages/rab-docker/env/**
       - packages/rab-docker/local-db/**
       - packages/rab-docker/postgres-init/owner-login/**
@@ -78,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -125,6 +127,10 @@ jobs:
             echo "docker compose config: $I ($e, no PG_DATABASE_PASSWORD / PG_DATABASE_APP_PASSWORD)"
             docker compose --env-file "$t/$e" --project-directory "$t/project" -f "$I" config -q
           done
+          # Owner decisions 24 / 25 (2026-11-21): the DigitalOcean shape is mode (b) with the bundled db off.
+          DO="$D/digitalocean/docker-compose.digitalocean.yml"
+          echo "docker compose config: $I $DO (compose-own-admin.env)"
+          docker compose --env-file "$t/compose-own-admin.env" --project-directory "$t/project" -f "$I" -f "$DO" config -q
           # Fail closed: a missing required interpolation value must refuse to render. PG_DATABASE_PASSWORD is no longer a
           # compose `:?` (it is required only while the bundled db runs): the db entrypoint, db-setup and the compose.env lint
           # refuse it instead, and the lint is checked here on a bundled compose.env without it.
@@ -169,7 +175,7 @@ jobs:
           - { major: 17, image: 'postgres@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f' }
           - { major: 18, image: 'postgres@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42' }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install

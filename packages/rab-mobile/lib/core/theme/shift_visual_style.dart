@@ -5,11 +5,12 @@ import 'schedule_tokens.dart';
 enum ShiftVisualStyle {
   mint,
   peach,
-  lavender;
+  lavender,
+  yellow;
 
-  /// The three approved shift identity pastels (owner Offers reference), in
+  /// The four approved shift identity pastels (owner Offers reference), in
   /// reference order. Fixed order is a visual contract. Never reorder.
-  static const palette = [mint, peach, lavender];
+  static const palette = [mint, peach, lavender, yellow];
 
   /// One application-session registry, shared across screens and roles.
   static final registry = ShiftColourRegistry();
@@ -33,13 +34,18 @@ enum ShiftVisualStyle {
     lavender => ScheduleTokens.lavender,
     peach => ScheduleTokens.peach,
     mint => ScheduleTokens.mint,
+    yellow => const Color(0xFFFFF4CB),
   };
+
+  /// Approved home-stack palette; the saved identity is shared with offer lists.
+  Color get homeCard => Color.lerp(strongBackground, softBackground, .5)!;
 
   /// Status pill on a shift card (e.g. "New Offer", "Confirmed").
   Color get badgeSurface => switch (this) {
     mint => const Color(0xFFCDF3E1),
     peach => const Color(0xFFFFDDC6),
     lavender => const Color(0xFFC8CDFF),
+    yellow => const Color(0xFFFFE79C),
   };
 
   /// Badge text; at least 4.5:1 on [badgeSurface].
@@ -47,6 +53,7 @@ enum ShiftVisualStyle {
     mint => const Color(0xFF0B6B47),
     peach => const Color(0xFF9A4310),
     lavender => const Color(0xFF3B41A8),
+    yellow => const Color(0xFF715000),
   };
 
   /// Hairline around a pastel card, matching the reference cards.
@@ -68,6 +75,7 @@ enum ShiftVisualStyle {
     lavender => const Color(0xFFC5CAFF),
     peach => const Color(0xFFFFD2B5),
     mint => const Color(0xFFB4E6CF),
+    yellow => ScheduleTokens.yellow,
   };
   Color get neutralBackground => const Color(0xFFF7F3E8);
   Color get softBackground =>
@@ -147,6 +155,7 @@ class ShiftColourRegistry {
   final _usage = List<int>.filled(ShiftVisualStyle.palette.length, 0);
   final _restored = <String, int>{};
   int? _last;
+  bool _upgradeYellow = false;
 
   /// Called with (persistence key, slot) for every new assignment.
   void Function(String key, int slot)? onAssigned;
@@ -164,7 +173,8 @@ class ShiftColourRegistry {
 
   /// Restores assignments saved by a previous process. Out-of-range slots are
   /// ignored; ids already known in this process are never recoloured.
-  void restore(Map<String, int> saved) {
+  void restore(Map<String, int> saved, {bool upgradeYellow = false}) {
+    _upgradeYellow = upgradeYellow;
     saved.forEach((key, slot) {
       if (slot >= 0 && slot < _usage.length) _restored[key] = slot;
     });
@@ -196,6 +206,27 @@ class ShiftColourRegistry {
     for (final id in ids) {
       final slot = _known(id);
       if (slot != null) usage[slot]++;
+    }
+    // One-time upgrade of the old three-colour cache: replace one repeated
+    // colour with yellow, then persist it like every other shift identity.
+    final yellowSlot = ShiftVisualStyle.palette.indexOf(
+      ShiftVisualStyle.yellow,
+    );
+    if (_upgradeYellow && ids.length >= 4 && usage[yellowSlot] == 0) {
+      for (final id in ids.reversed) {
+        final slot = _known(id);
+        if (slot != null && usage[slot] > 1) {
+          _assigned[id] = yellowSlot;
+          _restored[persistenceKey(id)] = yellowSlot;
+          _usage[slot]--;
+          _usage[yellowSlot]++;
+          usage[slot]--;
+          usage[yellowSlot]++;
+          _upgradeYellow = false;
+          onAssigned?.call(persistenceKey(id), yellowSlot);
+          break;
+        }
+      }
     }
     int? previous;
     for (final id in ids) {

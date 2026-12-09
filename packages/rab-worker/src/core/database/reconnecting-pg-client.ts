@@ -55,6 +55,8 @@ export class ReconnectingPgClient {
   private failures = 0;
   private nextAttemptAt = 0;
   private everConnected = false;
+  /** Idle-quiet G: the held connection was ended on purpose (`release()`), so the next connect is not a "re-established". */
+  private releasedOnPurpose = false;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly now: () => number;
@@ -118,13 +120,30 @@ export class ReconnectingPgClient {
       );
       throw error;
     }
-    if (this.everConnected) this.options.logger.log(`${this.options.label} database connection re-established`);
+    if (this.everConnected && !this.releasedOnPurpose) this.options.logger.log(`${this.options.label} database connection re-established`);
     this.everConnected = true;
+    this.releasedOnPurpose = false;
     this.failures = 0;
     this.nextAttemptAt = 0;
     this.client = client;
     this.broken = false;
     return client;
+  }
+
+  /**
+   * Idle-quiet G: ends the held connection WITHOUT closing this holder: the next `acquire()` opens a fresh session (running
+   * `onConnect` again), with no backoff, since this is not a failure. Used between provisioning cycles so no PostgreSQL session
+   * stays open while the Worker is idle. Never throws; a no-op after `close()` or when nothing is held.
+   */
+  async release(): Promise<void> {
+    if (this.closed || !this.client) return;
+    this.releasedOnPurpose = true;
+    await this.discard();
+  }
+
+  /** True while a connection is held (connected or broken, not yet discarded). No I/O. */
+  get holdsConnection(): boolean {
+    return this.client !== null;
   }
 
   /** Closes the current client (shutdown). Idempotent; never throws. */
