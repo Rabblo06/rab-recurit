@@ -1,5 +1,5 @@
 import { SCAN_QUEUES } from './queue-registry';
-import type { WorkerScanIntervalKey } from '../core-modules/environment/worker-scan-intervals';
+import { WORKER_SCAN_INTERVAL_SETTINGS, WorkerScanIntervalKey } from '../core-modules/environment/worker-scan-intervals';
 
 /**
  * Idle-quiet B2: next-due planning for the business scans (pure constants and pure functions — no Nest, no Redis, no
@@ -180,6 +180,16 @@ export function registeredCadenceDecision(
     fallbackMs: ownFallbackMs,
     disagreement: ownPlanning ? `${jobName}: registered every ${registeredEveryMs} ms is its pre-B2 interval but planning is on here` : null,
   };
+}
+
+/**
+ * The longest pre-B2 interval `jobName` may be configured to (its WORKER_<JOB>_INTERVAL_SECONDS upper bound), in ms. A
+ * registered scheduler slower than this can only be a planning fallback tick: somebody must plan that scan (review F1).
+ */
+export function maxPreB2IntervalMs(jobName: PlannedScanJobName): number {
+  const job = plannedScanJob(jobName);
+  if (!job) throw new Error(`${jobName} is not a planned scan`);
+  return WORKER_SCAN_INTERVAL_SETTINGS[job.retryKey].maxSeconds * 1000;
 }
 
 let processCadenceAdopter: BusinessScanCadenceAdopter | null = null;

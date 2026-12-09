@@ -9,6 +9,7 @@ import {
   BusinessScanCadenceAdopter,
   BusinessScanPlanner,
   currentBusinessScanCadenceAdopter,
+  maxPreB2IntervalMs,
   PlannedScanJobName,
   plannedScanJob,
 } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
@@ -225,7 +226,19 @@ export function createRegisteredCadenceCheck(
   let last = '';
   return (everyMs, first) => {
     const planner = adopter();
-    if (!planner) return;
+    if (!planner) {
+      // Review F1 follow-up (fail closed): no planner in this process (BusinessScanWakeModule missing) while a planned scan
+      // is registered slower than any pre-B2 interval it may have — nobody would plan it and it would run only at that tick.
+      const unplanned = [...registeredPlannedCadence(jobs, isEnabled, everyMs)].filter(([jobName, every]) => every > maxPreB2IntervalMs(jobName));
+      if (unplanned.length === 0) return;
+      const message =
+        'business scan planning: no planner in this Worker, but the registered fallback scheduler of ' +
+        unplanned.map(([jobName, every]) => `${jobName} (every ${every} ms)`).join(', ') +
+        ' is slower than its interval: those scans would run only at that tick';
+      if (first) throw new Error(message);
+      logger.error(message);
+      return;
+    }
     let disagreements: string[];
     try {
       disagreements = planner.adoptRegisteredCadence(registeredPlannedCadence(jobs, isEnabled, everyMs)).disagreements;

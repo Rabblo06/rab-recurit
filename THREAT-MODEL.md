@@ -12794,7 +12794,10 @@ SQL review.
   demand, and planning assumes the registered tick as its fallback, or the slower of the two); a registered tick at the
   pre-B2 interval leaves the Worker's own switch in charge. Any disagreement is logged as an ERROR (once per change). A
   planner that must plan and cannot (malformed interval) fails the Worker's boot; on a later pass it is logged and the
-  fallback tick keeps running. A Worker with planning off behind an API with planning on therefore keeps the pre-B2
+  fallback tick keeps running. A Worker with NO planner at all (BusinessScanWakeModule missing from WorkerModule) while a
+  planned scan is registered slower than the longest interval that scan may be configured to is refused at boot the same
+  way, and logged as an ERROR on later passes. A scan this Worker starts planning gets one immediate run (the scheduler
+  manager's boot id for the registered slot, so replicas add it once), so planning starts at once, not at the next tick. A Worker with planning off behind an API with planning on therefore keeps the pre-B2
   cadence (planned runs) instead of a 30 min tick. Both processes still read one shared compose block
   (x-crewflow-optional-env in docker-compose.production.yml) so they normally agree.
 - **Skipped runs (review F2):** a run of a planned scan that is skipped (`skipped-running`: this process is already running

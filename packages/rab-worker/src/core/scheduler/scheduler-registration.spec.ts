@@ -299,6 +299,8 @@ describe('the consume-only Worker never registers (DISABLE_CRON_JOBS_REGISTRATIO
       isEnabled: p.isEnabled,
       logger: logger as never,
       registerSchedulers: false,
+      // The planned scans are registered at the planning fallback; this Worker has its planner (as WorkerModule provides).
+      cadenceAdopter: () => ({ plans: () => true, planAfterRun: async () => null, adoptRegisteredCadence: () => ({ planned: [], disagreements: [] }) }),
     });
   };
 

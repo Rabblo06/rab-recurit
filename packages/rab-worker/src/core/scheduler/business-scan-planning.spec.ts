@@ -377,6 +377,18 @@ describe('review F1/F2: the Worker scheduler side of planning', () => {
     expect(logger.error).toHaveBeenLastCalledWith(expect.stringMatching(/run only at the registered fallback tick/));
   });
 
+  it('F1 follow-up: NO planner in this Worker while a planned scheduler is registered slower than any pre-B2 interval → boot refused, later passes log', () => {
+    const logger = { error: jest.fn(), log: jest.fn() };
+    const check = createRegisteredCadenceCheck(SCAN_JOBS, () => true, () => null, logger);
+    const slow = { [schedulerIdOf(def('offer-expiry'))]: 1_800_000 };
+    expect(() => check(slow, true)).toThrow(/no planner in this Worker.*offer-expiry \(every 1800000 ms\)/);
+    expect(() => check(slow, false)).not.toThrow();
+    expect(logger.error).toHaveBeenCalledWith(expect.stringMatching(/no planner in this Worker/));
+    // Registered at a pre-B2 cadence (or nothing listed): nothing to plan, nothing refused.
+    expect(() => check({ [schedulerIdOf(def('offer-expiry'))]: 60_000 }, true)).not.toThrow();
+    expect(() => check({}, true)).not.toThrow();
+  });
+
   describe('F2: a skipped run of a planned scan is re-planned once at its pre-B2 interval', () => {
     const setup = (jobName: string, outcome: string, planner: ReturnType<typeof fakeAdopter> | null) => {
       const d = def(jobName);

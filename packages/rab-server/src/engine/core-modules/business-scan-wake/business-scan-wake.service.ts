@@ -12,6 +12,7 @@ import {
   BusinessScanCadenceAdopter,
   BusinessScanPlanningSettings,
   nextPlannedRunAt,
+  alignUp,
   PLAN_BUCKET_MS,
   PLANNED_SCAN_JOBS,
   plannedJobId,
@@ -152,8 +153,9 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanCad
    * when a scan must now be planned. Throws when it must plan and cannot (malformed interval); the caller reports it and
    * fails the boot.
    */
-  adoptRegisteredCadence(registeredEveryMs: ReadonlyMap<PlannedScanJobName, number>): RegisteredCadenceReport {
+  adoptRegisteredCadence(registeredEveryMs: ReadonlyMap<PlannedScanJobName, number>, nowMs: number = Date.now()): RegisteredCadenceReport {
     this.loadRetryIntervals();
+    const plannedBefore = new Set(PLANNED_SCAN_JOBS.filter((job) => this.plans(job.jobName)).map((job) => job.jobName));
     for (const [jobName, every] of registeredEveryMs) {
       if (plannedScanJob(jobName) && Number.isFinite(every) && every > 0) this.registeredEveryMs.set(jobName, every);
     }
@@ -165,6 +167,16 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanCad
       if (decision.disagreement) disagreements.push(decision.disagreement);
     }
     if (planned.length) this.start();
+    // Review F1 follow-up: a scan this process starts planning now gets ONE immediate run (the scheduler manager's boot id
+    // for the current slot of the registered tick, so replicas adopting together add it once), so planning starts now
+    // instead of at the next registered tick. Never throws: a refused add leaves that tick.
+    for (const jobName of planned) {
+      if (plannedBefore.has(jobName)) continue;
+      const slot = alignUp(nowMs, this.fallbackMsOf(jobName));
+      void this.add(plannedScanJob(jobName)!, 'boot', slot, 0).catch((error: unknown) =>
+        this.logger.warn(`business scan ${jobName}: first planned run not added (${(error as Error)?.name ?? 'Error'}); the fallback tick runs it`),
+      );
+    }
     return { planned, disagreements };
   }
 
@@ -231,7 +243,7 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanCad
     }
   }
 
-  private async add(job: PlannedScanJob, kind: 'plan' | 'wake', bucket: number, delayMs: number): Promise<void> {
+  private async add(job: PlannedScanJob, kind: 'plan' | 'wake' | 'boot', bucket: number, delayMs: number): Promise<void> {
     const queue = this.queues.get(job.queue)!;
     // Validated against the queue registry before Redis: system scope, a registered scan job name, metadata-only payload.
     const template = scanJobTemplate(job.queue, job.jobName as JobNameOf<typeof job.queue>, { kind: 'system' }, { ...SCAN_JOB_DATA });

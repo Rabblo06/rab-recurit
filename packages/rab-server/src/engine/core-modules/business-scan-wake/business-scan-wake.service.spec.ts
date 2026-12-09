@@ -1,5 +1,6 @@
+import { Queue } from 'bullmq';
 import { bullmqJobOptionsOf, SCAN_QUEUES } from '../../worker-shared/queue-registry';
-import { PLAN_BUCKET_MS, PLAN_MARGIN_MS, PlannedScanJobName, alignUp, currentBusinessScanCadenceAdopter } from '../../worker-shared/business-scan-planning.contract';
+import { PLAN_BUCKET_MS, PLAN_MARGIN_MS, PlannedScanJobName, alignUp, currentBusinessScanCadenceAdopter, plannedJobId } from '../../worker-shared/business-scan-planning.contract';
 import { currentBusinessScanWakerForTests, wakeBusinessScansAfterCommit } from './business-scan-wake-hook';
 import { BusinessScanWakeService, planBucketOf } from './business-scan-wake.service';
 
@@ -269,6 +270,27 @@ describe('BusinessScanWakeService (idle-quiet B2)', () => {
       expect(jobsOf(h.adds)).toEqual(['late-clock-in', 'offer-expiry']);
       await destroy();
       expect(currentBusinessScanCadenceAdopter()).toBeNull();
+    });
+
+    it('a scan that starts being planned gets exactly ONE immediate boot run (boot id of the registered slot), not one per pass', async () => {
+      const add = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as never);
+      try {
+        const h = make({ ...BULLMQ, WORKER_BUSINESS_SCAN_PLANNING: 'off' });
+        h.service.adoptRegisteredCadence(registered(1_800_000, ['offer-expiry']), NOW);
+        await flush();
+        expect(add).toHaveBeenCalledTimes(1);
+        const [name, data, opts] = add.mock.calls[0]! as unknown as [string, object, { jobId: string; delay: number }];
+        expect(name).toBe('offer-expiry');
+        expect(data).toEqual({ v: 1 });
+        expect(opts.jobId).toBe(plannedJobId('boot', 'offer-expiry', alignUp(NOW, 1_800_000)));
+        expect(opts.delay).toBe(0);
+        h.service.adoptRegisteredCadence(registered(1_800_000, ['offer-expiry']), NOW + 60_000); // already planned: no new run
+        await flush();
+        expect(add).toHaveBeenCalledTimes(1);
+        await h.service.onModuleDestroy();
+      } finally {
+        add.mockRestore();
+      }
     });
 
     it('a registered tick at the pre-B2 interval leaves a switched-off Worker exactly pre-B2 (no connection, nothing planned)', async () => {
