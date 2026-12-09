@@ -13074,8 +13074,9 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
 - **Privilege change (reviewed):** `GRANT SELECT ON core.user_permission_override TO rab_secure_owner` (NOLOGIN; reached only
   through its own definers). The table keeps FORCE RLS; its tenant SELECT policy (`organisation_id = core.current_org()`)
   applies to rab_secure_owner too. `permission`, `role_permission` and `user_permission_override` — crewflow-owned tables a
-  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITIONS` in `secure-owner-invariants.ts`:
-  allowed (no `r4-table-added`) but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
+  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITION_PAIRS` in `secure-owner-invariants.ts`:
+  allowed for exactly (`core.workspace_member_directory(text, int4, int4)`, table) — any other rab_secure_owner function
+  naming one of them, an overload included, is still `r4-table-added` — but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
   this one still pass their invariant check on a fresh install; any other table still fails). This widens the
   accepted R4 residual (crewflow can attach expressions to these tables that would run as rab_secure_owner when the definer
   reads them) until `crewflow` stops being a runtime login (E6 / Phase B), exactly as for the tables already listed.
