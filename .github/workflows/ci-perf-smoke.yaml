@@ -65,6 +65,11 @@ jobs:
           eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
           unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
           mkdir -p "$WORK"
+          # Production runs with HWS off and has never activated the cutover. ci-db started this database with HWS on, which
+          # wrote the one-way activation sentinel and made the core copies read-only, so the HWS-off seed below would be
+          # refused. Remove it here, on this disposable database only (test-only: the integration suites do the same through
+          # withCutoverInactive in hws-fixtures.ts; production never removes it).
+          node -e "const pg=require('pg');(async()=>{const c=new pg.Client({connectionString:process.env.TEST_DATABASE_ADMIN_URL});await c.connect();const r=await c.query('DELETE FROM core.hws_cutover_activation');console.log('[perf-smoke] cutover sentinel rows removed:',r.rowCount);await c.end()})().catch((e)=>{console.error(e.message);process.exit(1)})"
           NODE_ENV=test HWS_RUNTIME_ENABLED=false REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
             node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
             || { tail -40 "$WORK/seed-live.log"; exit 1; }
