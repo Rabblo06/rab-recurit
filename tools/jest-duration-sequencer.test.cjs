@@ -72,6 +72,26 @@ test('the Jest sequencer: shards of the real API objects reunite into the whole 
   }
 });
 
+test('RUN_LAST files run after every other file of their shard, in RUN_LAST order; nothing else moves', () => {
+  const { runLastAtEnd, RUN_LAST } = Sequencer;
+  const id = (k) => k;
+  assert.deepEqual(runLastAtEnd(['x', 'last2', 'y', 'last1', 'z'], id, ['last1', 'last2']), ['x', 'y', 'z', 'last1', 'last2']);
+  assert.deepEqual(runLastAtEnd(['x', 'y'], id, ['last1']), ['x', 'y'], 'no RUN_LAST file in this shard: unchanged');
+  assert.ok(RUN_LAST.includes('src/__tests__/integration/containment-suspend-test-accounts.integration.spec.ts'));
+  for (const k of RUN_LAST) assert.ok(fs.existsSync(path.join(__dirname, '..', 'packages', 'rab-server', k)), `${k} exists (a renamed file would silently stop running last)`);
+});
+
+test("the Jest sequencer sort keeps Jest's order and moves a RUN_LAST file to the end", () => {
+  const root = path.join(__dirname, '..', 'packages', 'rab-server');
+  const mk = (rel, size) => ({ path: path.join(root, rel), context: { config: { rootDir: root }, hasteFS: { getSize: () => size } } });
+  const last = mk(Sequencer.RUN_LAST[0], 10_000_000);
+  const tests = [mk('src/a.spec.ts', 3), last, mk('src/b.spec.ts', 2)];
+  const seq = new Sequencer({ contexts: [], globalConfig: {} });
+  const sorted = seq.sort(tests);
+  assert.equal(sorted[sorted.length - 1], last, 'the biggest file, which Jest alone would run first, runs last');
+  assert.deepEqual(sorted.slice(0, 2).map((t) => path.basename(t.path)), ['a.spec.ts', 'b.spec.ts']);
+});
+
 test('the committed rab-server timings file parses and the sequencer splits its own list evenly', () => {
   const file = path.join(__dirname, '..', 'packages', 'rab-server', 'jest-shard-timings.json');
   const files = JSON.parse(fs.readFileSync(file, 'utf8')).files;

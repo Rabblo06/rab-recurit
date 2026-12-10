@@ -16,7 +16,8 @@
  *
  * Every shard computes the SAME partition from the same inputs (the full test list and the committed timings file), so
  * the union of the shards is the whole suite and no file runs twice. tools/jest-duration-sequencer.test.cjs checks this.
- * Only `shard()` changes. The order inside a shard (`sort()`) stays Jest's default.
+ * `shard()` changes the split. The order inside a shard (`sort()`) stays Jest's default, except that the files in RUN_LAST
+ * run after every other file of their shard (see RUN_LAST).
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -70,7 +71,34 @@ function partition(items, shardCount) {
   return shards.map((s) => s.keys);
 }
 
+/**
+ * Files whose setup wipes state the whole in-band database shares, so no other file of the same run may come after them.
+ * containment-suspend-test-accounts and ops-owner-login run `TRUNCATE core.organisation CASCADE` (each needs "nothing else
+ * exists yet"); the cascade also empties core.manager_workspace and with it core.upgrade_migration, instance rows included, so a later file
+ * that runs the real start (workspace-command-runner-start) found a logbook with workspace rows and no instance row and was
+ * refused (refused-prior-upgrade-rows). Jest's hash split happened to keep the two apart; a duration split does not.
+ * Project-relative paths (relKey). Order among RUN_LAST files: this list's order.
+ */
+const RUN_LAST = Object.freeze([
+  'src/__tests__/integration/containment-suspend-test-accounts.integration.spec.ts',
+  'src/__tests__/integration/ops-owner-login.integration.spec.ts',
+]);
+
+/** Pure: `ordered` keeps its order, with the RUN_LAST keys moved to the end in RUN_LAST order. Exported for the unit test. */
+function runLastAtEnd(ordered, keyOf, runLast = RUN_LAST) {
+  const rank = new Map(runLast.map((k, i) => [k, i]));
+  const head = ordered.filter((t) => !rank.has(keyOf(t)));
+  const tail = ordered.filter((t) => rank.has(keyOf(t))).sort((a, b) => rank.get(keyOf(a)) - rank.get(keyOf(b)));
+  return [...head, ...tail];
+}
+
 class DurationSequencer extends Sequencer {
+  sort(tests) {
+    const sorted = super.sort(tests);
+    const keyOf = (t) => relKey(t.context.config.rootDir, t.path);
+    return sorted && typeof sorted.then === 'function' ? sorted.then((s) => runLastAtEnd(s, keyOf)) : runLastAtEnd(sorted, keyOf);
+  }
+
   shard(tests, { shardIndex, shardCount }) {
     if (!tests.length) return [];
     const rootDir = tests[0].context.config.rootDir;
@@ -86,6 +114,8 @@ class DurationSequencer extends Sequencer {
 module.exports = DurationSequencer;
 module.exports.default = DurationSequencer;
 module.exports.partition = partition;
+module.exports.runLastAtEnd = runLastAtEnd;
+module.exports.RUN_LAST = RUN_LAST;
 module.exports.relKey = relKey;
 module.exports.readTimings = readTimings;
 module.exports.TIMINGS_FILE = TIMINGS_FILE;
