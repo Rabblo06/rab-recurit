@@ -22,7 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A fresh `yarn install --immutable`, exactly as on main: the suite crashed mid-run on PR #400 (no FAIL line, no jest
+      # summary) with the restored node_modules tree, the only thing that PR changed for this job.
       - uses: ./.github/actions/yarn-install
+        with:
+          node-modules-cache: 'false'
       - uses: ./.github/actions/restore-cache
       # No library pre-build: nx.json gives lint and test `dependsOn: ["^build"]`, so Nx builds rab-shared and rab-ui first.
       - run: npx nx run-many -t lint -p rab-front
