@@ -96,7 +96,7 @@ export async function runSchedulerRegistration(deps: RegistrationDeps): Promise<
     await (deps.preflight ?? assertRedisReadyForBullmq)(redis, redisUrl, logger);
     manager = deps.createManager
       ? deps.createManager(redis, plan, logger)
-      : new CrewflowSchedulerManager({ connection: redis, prefix: plan.prefix, jobs: plan.jobs, intervalOf: plan.intervalOf, isEnabled: plan.isEnabled, logger });
+      : new CrewflowSchedulerManager({ connection: redis, prefix: plan.prefix, jobs: plan.jobs, intervalOf: plan.intervalOf, isEnabled: plan.isEnabled, logger, alignOf: plan.alignOf });
     const report = await manager.reconcile();
     logger.log(
       `register-schedulers: ${report.upserted.length} Crewflow job scheduler(s) registered under prefix ${plan.prefix}: ${report.upserted.join(', ')}` +
@@ -104,6 +104,7 @@ export async function runSchedulerRegistration(deps: RegistrationDeps): Promise<
         (report.removedDisabled.length ? `; removed disabled: ${report.removedDisabled.join(', ')}` : '') +
         (report.removedStale.length ? `; removed stale: ${report.removedStale.join(', ')}` : '') +
         (report.intervalChanged.length ? `; interval changed (ms): ${report.intervalChanged.join(', ')}` : '') +
+        (report.aligned?.length ? `; aligned to their interval: ${report.aligned.join(', ')}` : '') +
         (report.foreignUntouched.length ? `; ${report.foreignUntouched.length} foreign scheduler(s) left untouched` : ''),
     );
     return { exitCode: REGISTER_SCHEDULERS_EXIT.ok, report };

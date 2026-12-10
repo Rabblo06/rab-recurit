@@ -108,20 +108,7 @@ export async function processAttendanceMonitorScopes(
   if (!Number.isInteger(grace) || grace < 0) throw new Error('clockOutGraceMinutes must be a non-negative integer.');
   const candidates: ScanCandidate[] = [];
   for (const scope of scopes) {
-    const due = await runScopedForOrg(tenantContext, scope.organisation_id, scope.workspace_id, (manager) => {
-      const t = businessTables(manager);
-      // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
-      return manager.query<ScanCandidate[]>(`
-        SELECT a.id AS attendance_id, a.organisation_id, a.workspace_id
-        FROM ${t.attendance} a
-        JOIN ${t.shift} s ON s.id=a.shift_id
-        JOIN ${t.shift_assignment} sa ON sa.id=a.shift_assignment_id
-        WHERE a.status='clocked_in' AND a.clock_out_at IS NULL
-          AND s.status!='cancelled'
-          AND ${assignmentTimeSql().end} < now() - make_interval(mins => $1::int)
-        ORDER BY ${assignmentTimeSql().end}, a.id LIMIT 500
-      `, [grace]);
-    });
+    const due = await runScopedForOrg(tenantContext, scope.organisation_id, scope.workspace_id, (manager) => discoverMissingClockOutInWorkspace(manager, grace));
     candidates.push(...due);
   }
 
@@ -134,6 +121,22 @@ export async function processAttendanceMonitorScopes(
   }
 
   return { flagged };
+}
+
+/** Per scope, the overdue missing-clock-out candidates (LIMIT 500), on the caller's RLS-bound manager (exported for the B2 parity spec). */
+export function discoverMissingClockOutInWorkspace(manager: EntityManager, grace: number): Promise<ScanCandidate[]> {
+  const t = businessTables(manager);
+  // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+  return manager.query<ScanCandidate[]>(`
+        SELECT a.id AS attendance_id, a.organisation_id, a.workspace_id
+        FROM ${t.attendance} a
+        JOIN ${t.shift} s ON s.id=a.shift_id
+        JOIN ${t.shift_assignment} sa ON sa.id=a.shift_assignment_id
+        WHERE a.status='clocked_in' AND a.clock_out_at IS NULL
+          AND s.status!='cancelled'
+          AND ${assignmentTimeSql().end} < now() - make_interval(mins => $1::int)
+        ORDER BY ${assignmentTimeSql().end}, a.id LIMIT 500
+      `, [grace]);
 }
 
 /** One overdue attendance row, inside the caller's scoped transaction (re-check, claim, status label, notify, audit). */
@@ -214,4 +217,24 @@ export async function flagMissingClockOutCandidate(manager: EntityManager, deps:
   });
   await completeWorkerEvent(manager, eventId);
   return true;
+}
+
+/**
+ * Idle-quiet B2 — missing clock-out: clocked in, not clocked out, shift not cancelled; due at end + grace.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextAttendanceMonitorDueInWorkspace(manager: EntityManager, clockOutGraceMinutes: number): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+    `SELECT EXTRACT(EPOCH FROM (min(${assignmentTimeSql().end}) + make_interval(mins => $1::int) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM ${t.attendance} a
+         JOIN ${t.shift} s ON s.id = a.shift_id
+         JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
+        WHERE a.status = 'clocked_in' AND a.clock_out_at IS NULL
+          AND s.status != 'cancelled'`,
+    [clockOutGraceMinutes],
+  );
 }
