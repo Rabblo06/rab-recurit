@@ -10,6 +10,15 @@ description: >-
   build or test step can write into node_modules. packages/rab-website is not a Yarn workspace (it has its own npm
   lockfile), so its node_modules is excluded.
 
+inputs:
+  node-modules-cache:
+    description: >-
+      'true' (default): restore and save the node_modules cache described above. 'false': always run
+      `yarn install --immutable`, as before the cache existed (a job that must match main's install exactly, e.g. ci-front's
+      jsdom suite while its crash on PR #400 is unexplained).
+    required: false
+    default: 'true'
+
 runs:
   using: composite
   steps:
@@ -35,6 +44,7 @@ runs:
         echo "key=node-modules-v2-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS:-noimage}-node${NODE_VERSION}-${INPUTS_HASH}" >> "$GITHUB_OUTPUT"
 
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.node-modules-cache == 'true'
       id: modules
       with:
         path: |
@@ -71,7 +81,7 @@ runs:
       run: echo "node_modules restored for ${KEY}; yarn install skipped"
 
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: steps.modules.outputs.cache-hit != 'true'
+      if: inputs.node-modules-cache == 'true' && steps.modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules
