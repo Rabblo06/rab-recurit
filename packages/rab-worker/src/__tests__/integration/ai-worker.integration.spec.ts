@@ -50,11 +50,12 @@ describeIfDb('rab-ai consumer in the WorkerModule (integration)', () => {
     await moduleRef?.close();
   });
 
-  it('registers rab-ai/ai-turn and maintenance/ai-retention exactly once; the full handler registry validates', () => {
+  it('registers rab-ai/ai-turn and maintenance/daily-retention (whose AI step needs AiRetentionService) exactly once; the full handler registry validates', () => {
     const registry = moduleRef.get(ProcessorExplorer).explore();
     expect(() => validateHandlerRegistry(registry)).not.toThrow();
     expect(registry.get(AI_QUEUE_NAME, AI_TURN_JOB_NAME)?.source).toBe('AiTurnConsumer.turn');
-    expect(registry.get('crewflow-scan-maintenance', 'ai-retention')?.source).toBe('AiMaintenanceProcessor.aiRetention');
+    expect(registry.get('crewflow-scan-maintenance', 'daily-retention')?.source).toBe('AiMaintenanceProcessor.dailyRetention');
+    expect(registry.get('crewflow-scan-maintenance', 'ai-retention')).toBeUndefined();
     expect(CONSUMER_QUEUES.ai).toMatchObject({ name: 'rab-ai', prefix: 'bull', concurrency: 4, lockDurationMs: 60_000 });
   });
 
