@@ -381,7 +381,7 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   // golden posture snapshot and the migration's own post-condition; no runtime login gains a privilege. Measured on PG16.
   '1786724210000-UpgradeOrganisationStep': [
     "+ policy|upgrade_organisation_step|upgrade_organisation_step_insert|a|permissive=true|roles=public|using=|check=((current_setting('rab.upgrade_scope'::text, true) = 'upgrade'::text) AND (organisation_id = core.current_org()) AND (EXISTS ( SELECT 1 FROM pg_locks l WHERE ((l.locktype = 'advisory'::text) AND l.granted AND (l.pid = pg_backend_pid()) AND (l.database = ( SELECT d.oid FROM pg_database d WHERE (d.datname = current_database()))) AND (l.classid = (1668441463)::oid) AND (l.objid = (1835624306)::oid) AND (l.objsubid = 1)))))",
-    '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app|using=false|check=false',
+    '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow_app|using=false|check=false',
     "+ policy|upgrade_organisation_step|upgrade_organisation_step_select|r|permissive=true|roles=public|using=((current_setting('rab.upgrade_scope'::text, true) = ANY (ARRAY['upgrade'::text, 'status'::text])) AND ((core.current_org() IS NULL) OR (organisation_id = core.current_org())))|check=",
   ],
 };

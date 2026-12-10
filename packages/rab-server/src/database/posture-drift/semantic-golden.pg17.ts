@@ -541,7 +541,7 @@ export const SEMANTIC_GOLDEN_PG17: readonly string[] = Object.freeze([
   "policy|upgrade_migration|upgrade_migration_workspace_insert|PERMISSIVE|public|a|using=-|check=ac398720cf23e54e2afdd1bbb0af796a",
   "policy|upgrade_migration|upgrade_migration_workspace_select|PERMISSIVE|public|r|using=1d701b54a737f48ad37e250b1bd9e81d|check=-",
   "policy|upgrade_organisation_step|upgrade_organisation_step_insert|PERMISSIVE|public|a|using=-|check=b2564944a2ad7cfa5689c5138ba0f797",
-  "policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|RESTRICTIVE|crewflow,crewflow_app|*|using=68934a3e9455fa72420237eb05902327|check=68934a3e9455fa72420237eb05902327",
+  "policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|RESTRICTIVE|crewflow_app|*|using=68934a3e9455fa72420237eb05902327|check=68934a3e9455fa72420237eb05902327",
   "policy|upgrade_organisation_step|upgrade_organisation_step_select|PERMISSIVE|public|r|using=137ad74cbf661c57fe846b9dd4137f1d|check=-",
   "policy|user_auth_identity|user_auth_identity_insert|PERMISSIVE|public|a|using=-|check=3a8d32e5fdabae04b9540d06e72b4336",
   "policy|user_auth_identity|user_auth_identity_secure_owner_definer|PERMISSIVE|rab_secure_owner|*|using=ff380729f4cc508971cb4724ed93233d|check=ff380729f4cc508971cb4724ed93233d",

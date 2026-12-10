@@ -62,6 +62,12 @@ describeIfDb('§75 the migration tenant-context check, against the live catalogu
   });
 
   it.each(['crewflow_owner', 'crewflow'])('%s sees no organisation and no grant without a tenant context; worker_list_organisations lists them', async (identity) => {
+    // The separated layout (migration-security harness) has no crewflow_owner: its migration identity is crewflow alone.
+    if (!(await admin.query(`SELECT 1 FROM pg_roles WHERE rolname = $1`, [identity])).rowCount) {
+      // eslint-disable-next-line no-console
+      console.log(`[§75 check] ${identity} does not exist in this layout (separated); not applicable`);
+      return;
+    }
     await admin.query('BEGIN');
     try {
       const [{ id: org }] = (await admin.query(`INSERT INTO core.organisation (name, slug) VALUES ('tc-check', 'tc-check-' || substr(md5(random()::text), 1, 10)) RETURNING id`)).rows;

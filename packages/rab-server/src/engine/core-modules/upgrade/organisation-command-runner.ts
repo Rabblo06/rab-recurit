@@ -92,8 +92,13 @@ export const ORG_TRIPWIRE_SQL = `SELECT current_user::text AS who,
        COALESCE(pg_catalog.current_setting('rab.organisation_id', true), '') AS org,
        COALESCE(pg_catalog.current_setting('rab.workspace_id', true), '') AS ws,
        COALESCE(pg_catalog.current_setting('rab.user_id', true), '') AS uid`;
-/** Every table written in this transaction (triggers included), by its counters. */
-export const ORG_WRITES_SQL = `SELECT s.schemaname::text || '.' || s.relname::text AS t
+/**
+ * §78a (owner-approved 2026-12-10): the backend's pending write counters per table (triggers included). They also hold earlier,
+ * already committed transactions of this session that the statistics system has not flushed yet (it flushes only while idle,
+ * outside a transaction, every few seconds), so the runner reads them twice inside the organisation's transaction, before and
+ * after the body, and compares (writesDuring): nothing is flushed inside a transaction, so the growth is this transaction's own.
+ */
+export const ORG_WRITES_SQL = `SELECT s.schemaname::text || '.' || s.relname::text AS t, (s.n_tup_ins + s.n_tup_upd + s.n_tup_del)::text AS n
   FROM pg_catalog.pg_stat_xact_user_tables s
  WHERE s.n_tup_ins + s.n_tup_upd + s.n_tup_del > 0
  ORDER BY 1`;
@@ -157,6 +162,21 @@ export function sessionLost(error: unknown): boolean {
   if (typeof code === 'string' && (code.startsWith('08') || code === '57P01' || code === '57P02' || code === '57P03')) return true;
   const message = error instanceof Error ? error.message : '';
   return /Connection terminated|Client has encountered a connection error|not queryable|ECONNRESET/i.test(message);
+}
+
+/**
+ * Pure: the rows of a statement, whatever session ran it. TypeORM's QueryRunner (the locked start's session) returns
+ * `[rows, rowCount]` for an UPDATE or DELETE and the rows for everything else; a pg client always returns the rows. A row is
+ * an object, never an array, so the pair is unambiguous. Organisation bodies always get plain rows.
+ */
+export function statementRows(result: unknown[]): unknown[] {
+  return result.length === 2 && Array.isArray(result[0]) && typeof result[1] === 'number' ? (result[0] as unknown[]) : result;
+}
+
+/** Pure (§78a): the tables whose pending write counter grew between two ORG_WRITES_SQL reads of one transaction. */
+export function writesDuring(before: ReadonlyArray<{ t: string; n: string | number }>, after: ReadonlyArray<{ t: string; n: string | number }>): string[] {
+  const was = new Map(before.map((r) => [r.t, BigInt(r.n)]));
+  return after.filter((r) => BigInt(r.n) > (was.get(r.t) ?? 0n)).map((r) => r.t);
 }
 
 /** Pure: why the tables written by an organisation's transaction are not all declared (empty = they are). */
@@ -264,7 +284,9 @@ async function orgTransaction(session: UpgradeSession, command: OrganisationUpgr
       throw new OrganisationStepRefused('NO_MIGRATION_ROLE', 'the organisation step must run as crewflow (NOSUPERUSER NOBYPASSRLS)');
     }
     await q(ORG_BIND_SQL, [organisationId]);
-    const result = await command.runOnOrganisation({ query: q, organisationId, dryRun: opts.dryRun, stepName: opts.stepName });
+    const pending = (await q(ORG_WRITES_SQL)) as Array<{ t: string; n: string }>;
+    const bodyQuery: Query = async (sql, parameters) => statementRows(await q(sql, parameters));
+    const result = await command.runOnOrganisation({ query: bodyQuery, organisationId, dryRun: opts.dryRun, stepName: opts.stepName });
     if (!result || !Number.isInteger(result.changed) || result.changed < 0 || typeof result.summary !== 'string') {
       throw new OrganisationStepRefused('BAD_RESULT', 'the organisation step returned no { changed, summary }');
     }
@@ -272,7 +294,7 @@ async function orgTransaction(session: UpgradeSession, command: OrganisationUpgr
     if (after?.who !== 'crewflow' || after.org !== organisationId || after.ws !== '' || after.uid !== '') {
       throw new OrganisationStepRefused('TRANSACTION_ESCAPED', 'the organisation step changed its role or binding (or ended the transaction)');
     }
-    const written = ((await q(ORG_WRITES_SQL)) as Array<{ t: string }>).map((r) => r.t);
+    const written = writesDuring(pending, (await q(ORG_WRITES_SQL)) as Array<{ t: string; n: string }>);
     if (opts.dryRun && written.length) throw new OrganisationStepRefused('DRY_RUN_WROTE', `the dry run wrote ${written.join(', ')}`);
     const undeclared = undeclaredWrites(written, command.writes);
     if (undeclared.length) throw new OrganisationStepRefused('UNDECLARED_WRITE', `the organisation step wrote undeclared table(s) ${undeclared.join(', ')}`);

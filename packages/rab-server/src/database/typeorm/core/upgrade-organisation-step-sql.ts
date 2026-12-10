@@ -21,8 +21,12 @@
  *     row (the runner's "which organisations are held back" read, the same unbound upgrade read core.upgrade_migration has);
  *   - `error_class` instead of an error message: a short identifier (SQLSTATE_xxxxx, LOCK_TIMEOUT, a refusal class), so no
  *     row data or connection string can be stored;
- *   - a RESTRICTIVE deny for crewflow and crewflow_app (and crewflow_worker through its membership), so the organisation
- *     commands themselves, which run as crewflow, can never read or write it even if a grant appeared.
+ *   - no privilege at all for crewflow and crewflow_app, and a RESTRICTIVE deny for crewflow_app (and crewflow_worker through
+ *     its membership), as core.upgrade_migration's legacy deny. §78a (owner-approved 2026-12-10): the deny names crewflow_app
+ *     only. A policy applies to every role holding the listed role's privileges, and crewflow_owner (the runner, which writes
+ *     this table directly) inherits crewflow, so a deny naming crewflow refused the runner itself. crewflow_owner must never
+ *     inherit crewflow_app (organisation-commands.integration.spec.ts asserts it in every layout). The organisation commands,
+ *     which run as crewflow, are still refused by the missing grant.
  *
  * BOUNDARY (the logbook's accepted SECURITY TRADE-OFF, unchanged): the scope setting is a code-path convention the database
  * enforces, not an authentication; any code running as crewflow_owner could set it. The table holds step names, organisation
@@ -93,7 +97,7 @@ export const ORGANISATION_STEP_UP_SQL: readonly string[] = [
     AND organisation_id = core.current_org()
     AND ${HOLDS_MIGRATION_LOCK})`,
   `CREATE POLICY upgrade_organisation_step_runtime_deny ON core.upgrade_organisation_step
-  AS RESTRICTIVE FOR ALL TO crewflow, crewflow_app
+  AS RESTRICTIVE FOR ALL TO crewflow_app
   USING (false) WITH CHECK (false)`,
   `COMMENT ON TABLE core.upgrade_organisation_step IS ${ORGANISATION_STEP_TABLE_COMMENT_SQL}`,
 ];
@@ -181,7 +185,7 @@ export const ORGANISATION_STEP_EXPECTED_STATE = {
   indexes: ['upgrade_organisation_step_organisation_idx:false', 'upgrade_organisation_step_pkey:true', 'upgrade_organisation_step_uq:true'].join(','),
   policies: [
     'upgrade_organisation_step_insert:a:true:public',
-    'upgrade_organisation_step_runtime_deny:*:false:crewflow+crewflow_app',
+    'upgrade_organisation_step_runtime_deny:*:false:crewflow_app',
     'upgrade_organisation_step_select:r:true:public',
   ].join(','),
   triggers: 0,

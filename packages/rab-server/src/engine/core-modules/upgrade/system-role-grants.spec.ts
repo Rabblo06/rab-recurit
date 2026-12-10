@@ -19,7 +19,9 @@ import {
   organisationErrorClass,
   OrganisationPassError,
   runOrganisationStep,
+  statementRows,
   undeclaredWrites,
+  writesDuring,
 } from './organisation-command-runner';
 import { STAFF_DOCUMENT_PERMISSIONS_BACKFILL } from './upgrade-commands/0-8/staff-document-permissions-backfill';
 import {
@@ -217,6 +219,24 @@ describe('§75 system-role grant body: one organisation', () => {
 });
 
 describe('§78 organisation runner: pure checks', () => {
+  it('statementRows: a TypeORM UPDATE/DELETE result [rows, rowCount] becomes its rows; a SELECT result stays as it is', () => {
+    expect(statementRows([[{ id: 'a' }, { id: 'b' }], 2])).toEqual([{ id: 'a' }, { id: 'b' }]);
+    expect(statementRows([[], 0])).toEqual([]);
+    expect(statementRows([{ id: 'a' }, { id: 'b' }])).toEqual([{ id: 'a' }, { id: 'b' }]);
+    expect(statementRows([{ n: 1 }, 2])).toEqual([{ n: 1 }, 2]);
+    expect(statementRows([])).toEqual([]);
+  });
+
+  it('§78a writesDuring: only tables whose pending counter grew inside the transaction (earlier unflushed writes are not this one)', () => {
+    const before = [
+      { t: 'core.role', n: '3' },
+      { t: 'core.upgrade_organisation_step', n: '1' },
+    ];
+    expect(writesDuring(before, before)).toEqual([]);
+    expect(writesDuring(before, [...before.slice(1), { t: 'core.role', n: '4' }, { t: 'core.role_permission', n: '2' }])).toEqual(['core.role', 'core.role_permission']);
+    expect(writesDuring([], [{ t: 'core.upgrade_organisation_step', n: '1' }])).toEqual(['core.upgrade_organisation_step']);
+  });
+
   it('undeclared writes: any written table outside core.<declared> (another schema, the state tables) is reported', () => {
     expect(undeclaredWrites(['core.role', 'core.role_permission'], ['role_permission', 'role'])).toEqual([]);
     expect(undeclaredWrites(['core.audit_log', 'core.role', 'workspace_ab.shift', 'core.upgrade_organisation_step'], ['role'])).toEqual([
@@ -262,6 +282,14 @@ describe('§78 organisation runner: pure checks', () => {
 function fakeRunnerSession(opts: { orgs: string[]; rows?: Array<{ name: string; org: string; status: string; attempt: number }>; trackCounts?: string }) {
   const rows = [...(opts.rows ?? [])];
   const tx = { open: false, readOnly: false, org: '', role: 'crewflow_owner', written: [] as string[] };
+  // §78a: the backend's pending write counters keep earlier transactions' writes (committed or not) until the statistics
+  // system flushes them, which never happens within this scripted session, as on a busy real one.
+  const pending = new Map<string, number>();
+  const counters = () => {
+    const m = new Map(pending);
+    for (const t of tx.written) m.set(t, (m.get(t) ?? 0) + 1);
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([t, n]) => ({ t, n: String(n) }));
+  };
   const log: string[] = [];
   const query = async (sql: string, params: unknown[] = []): Promise<unknown[]> => {
     if (/^SELECT pg_catalog\.txid_current_if_assigned\(\) IS NULL AS free/.test(sql)) return [{ free: !tx.open, fresh: !tx.open }];
@@ -271,7 +299,8 @@ function fakeRunnerSession(opts: { orgs: string[]; rows?: Array<{ name: string; 
       return [];
     }
     if (sql === 'COMMIT' || sql === 'ROLLBACK') {
-      if (sql === 'ROLLBACK') tx.written = [];
+      for (const t of tx.written) pending.set(t, (pending.get(t) ?? 0) + 1);
+      tx.written = [];
       tx.open = false;
       return [];
     }
@@ -302,6 +331,7 @@ function fakeRunnerSession(opts: { orgs: string[]; rows?: Array<{ name: string; 
       const [name, org, status, , errorClass] = params as [string, string, string, string, string | null];
       const attempt = rows.filter((r) => r.name === name && r.org === org).length + 1;
       rows.push({ name, org, status, attempt });
+      tx.written.push('core.upgrade_organisation_step');
       if (status === 'failed') expect(errorClass).toMatch(/^[A-Za-z][A-Za-z0-9_]*$/);
       return [{ attempt }];
     }
@@ -316,7 +346,7 @@ function fakeRunnerSession(opts: { orgs: string[]; rows?: Array<{ name: string; 
       return [{}];
     }
     if (sql === ORG_TRIPWIRE_SQL) return [{ who: tx.role, org: tx.org, ws: '', uid: '' }];
-    if (sql === ORG_WRITES_SQL) return tx.written.map((t) => ({ t }));
+    if (sql === ORG_WRITES_SQL) return counters();
     if (sql.startsWith('BODY:')) {
       if (tx.readOnly) throw Object.assign(new Error('read-only transaction'), { code: '25006' });
       tx.written.push(sql.slice(5));
