@@ -374,6 +374,11 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   // core.attendance_device_key (own), added only. Owner (crewflow), FORCE RLS, grants and the guard triggers are pinned by
   // the golden posture and the migration's own end-state check.
   '1786723520000-AttendanceBreaksReceipts': CORE_BREAKS_RECEIPTS_REVIEWED_DRIFT,
+  // #334 L4: the one new policy venue_manager_staff_worker_scan (the Worker reads a Venue Manager's team pool in its own
+  // organisation and workspace, rab.actor_type = 'worker'), added only. Measured on PG16 (separated harness, 2026-12-10).
+  '1786724000000-VenueManagerStaffWorkerScan': [
+    "+ policy|venue_manager_staff|venue_manager_staff_worker_scan|r|permissive=true|roles=public|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=",
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
