@@ -16,8 +16,8 @@
  *
  * Every shard computes the SAME partition from the same inputs (the full test list and the committed timings file), so
  * the union of the shards is the whole suite and no file runs twice. tools/jest-duration-sequencer.test.cjs checks this.
- * `shard()` changes the split. The order inside a shard (`sort()`) stays Jest's default, except that the files in RUN_LAST
- * run after every other file of their shard (see RUN_LAST).
+ * `shard()` changes the split. The order inside a shard (`sort()`) stays Jest's default, except that the files in RUN_FIRST
+ * run before, and the files in RUN_LAST after, every other file of their shard (see both).
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -84,19 +84,37 @@ const RUN_LAST = Object.freeze([
   'src/__tests__/integration/ops-owner-login.integration.spec.ts',
 ]);
 
-/** Pure: `ordered` keeps its order, with the RUN_LAST keys moved to the end in RUN_LAST order. Exported for the unit test. */
-function runLastAtEnd(ordered, keyOf, runLast = RUN_LAST) {
-  const rank = new Map(runLast.map((k, i) => [k, i]));
-  const head = ordered.filter((t) => !rank.has(keyOf(t)));
-  const tail = ordered.filter((t) => rank.has(keyOf(t))).sort((a, b) => rank.get(keyOf(a)) - rank.get(keyOf(b)));
-  return [...head, ...tail];
+/**
+ * Files that assert a pristine fleet: the state the CI prepare job built (owner-login test database, instance logbook rows,
+ * no workspace yet), before any other file of the shard can have left a workspace or a logbook row behind. ledger-http
+ * LH-1 asserts /readyz `upgradeFailed: false` on a fresh install at the code's version; one READY workspace without a
+ * logbook row left by ANY earlier file of the shard turns that into `true` (runs 48536259317, 48551248899). The fleet
+ * invariant in the integration test environment (helpers/fixture-schema-cleanup-environment.ts) fails the file that leaves
+ * one; this keeps the assertion about a fresh install measured on one. Project-relative paths; order: this list's order.
+ * The other upgrade-status specs (patch-release-upgrade, cross-upgrade-resume) tolerate foreign workspaces explicitly, and
+ * fresh-install-replay creates its own databases, so they need no pin.
+ */
+const RUN_FIRST = Object.freeze(['src/__tests__/upgrade-ledger/ledger-http.integration.spec.ts']);
+
+/**
+ * Pure: `ordered` keeps its order, with the RUN_FIRST keys moved to the front and the RUN_LAST keys to the end, each in its
+ * list's order. Exported for the unit test.
+ */
+function pinEnds(ordered, keyOf, runFirst = RUN_FIRST, runLast = RUN_LAST) {
+  const first = new Map(runFirst.map((k, i) => [k, i]));
+  const last = new Map(runLast.map((k, i) => [k, i]));
+  const byRank = (rank) => (a, b) => rank.get(keyOf(a)) - rank.get(keyOf(b));
+  const head = ordered.filter((t) => first.has(keyOf(t))).sort(byRank(first));
+  const middle = ordered.filter((t) => !first.has(keyOf(t)) && !last.has(keyOf(t)));
+  const tail = ordered.filter((t) => last.has(keyOf(t))).sort(byRank(last));
+  return [...head, ...middle, ...tail];
 }
 
 class DurationSequencer extends Sequencer {
   sort(tests) {
     const sorted = super.sort(tests);
     const keyOf = (t) => relKey(t.context.config.rootDir, t.path);
-    return sorted && typeof sorted.then === 'function' ? sorted.then((s) => runLastAtEnd(s, keyOf)) : runLastAtEnd(sorted, keyOf);
+    return sorted && typeof sorted.then === 'function' ? sorted.then((s) => pinEnds(s, keyOf)) : pinEnds(sorted, keyOf);
   }
 
   shard(tests, { shardIndex, shardCount }) {
@@ -114,7 +132,8 @@ class DurationSequencer extends Sequencer {
 module.exports = DurationSequencer;
 module.exports.default = DurationSequencer;
 module.exports.partition = partition;
-module.exports.runLastAtEnd = runLastAtEnd;
+module.exports.pinEnds = pinEnds;
+module.exports.RUN_FIRST = RUN_FIRST;
 module.exports.RUN_LAST = RUN_LAST;
 module.exports.relKey = relKey;
 module.exports.readTimings = readTimings;

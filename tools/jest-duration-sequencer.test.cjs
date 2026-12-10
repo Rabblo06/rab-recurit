@@ -72,24 +72,32 @@ test('the Jest sequencer: shards of the real API objects reunite into the whole 
   }
 });
 
-test('RUN_LAST files run after every other file of their shard, in RUN_LAST order; nothing else moves', () => {
-  const { runLastAtEnd, RUN_LAST } = Sequencer;
+test('RUN_FIRST files run before, RUN_LAST files after, every other file of their shard, each in list order; nothing else moves', () => {
+  const { pinEnds, RUN_FIRST, RUN_LAST } = Sequencer;
   const id = (k) => k;
-  assert.deepEqual(runLastAtEnd(['x', 'last2', 'y', 'last1', 'z'], id, ['last1', 'last2']), ['x', 'y', 'z', 'last1', 'last2']);
-  assert.deepEqual(runLastAtEnd(['x', 'y'], id, ['last1']), ['x', 'y'], 'no RUN_LAST file in this shard: unchanged');
+  assert.deepEqual(pinEnds(['x', 'last2', 'y', 'last1', 'z'], id, [], ['last1', 'last2']), ['x', 'y', 'z', 'last1', 'last2']);
+  assert.deepEqual(pinEnds(['x', 'first2', 'y', 'first1'], id, ['first1', 'first2'], []), ['first1', 'first2', 'x', 'y']);
+  assert.deepEqual(pinEnds(['last1', 'x', 'first1', 'y'], id, ['first1'], ['last1']), ['first1', 'x', 'y', 'last1']);
+  assert.deepEqual(pinEnds(['x', 'y'], id, ['first1'], ['last1']), ['x', 'y'], 'no pinned file in this shard: unchanged');
   assert.ok(RUN_LAST.includes('src/__tests__/integration/containment-suspend-test-accounts.integration.spec.ts'));
-  for (const k of RUN_LAST) assert.ok(fs.existsSync(path.join(__dirname, '..', 'packages', 'rab-server', k)), `${k} exists (a renamed file would silently stop running last)`);
+  assert.ok(RUN_FIRST.includes('src/__tests__/upgrade-ledger/ledger-http.integration.spec.ts'));
+  assert.deepEqual(RUN_FIRST.filter((k) => RUN_LAST.includes(k)), [], 'no file is pinned to both ends');
+  for (const k of [...RUN_FIRST, ...RUN_LAST]) {
+    assert.ok(fs.existsSync(path.join(__dirname, '..', 'packages', 'rab-server', k)), `${k} exists (a renamed file would silently lose its pin)`);
+  }
 });
 
-test("the Jest sequencer sort keeps Jest's order and moves a RUN_LAST file to the end", () => {
+test("the Jest sequencer sort keeps Jest's order, runs a RUN_FIRST file first and a RUN_LAST file last", () => {
   const root = path.join(__dirname, '..', 'packages', 'rab-server');
   const mk = (rel, size) => ({ path: path.join(root, rel), context: { config: { rootDir: root }, hasteFS: { getSize: () => size } } });
   const last = mk(Sequencer.RUN_LAST[0], 10_000_000);
-  const tests = [mk('src/a.spec.ts', 3), last, mk('src/b.spec.ts', 2)];
+  const first = mk(Sequencer.RUN_FIRST[0], 1);
+  const tests = [mk('src/a.spec.ts', 3), last, first, mk('src/b.spec.ts', 2)];
   const seq = new Sequencer({ contexts: [], globalConfig: {} });
   const sorted = seq.sort(tests);
+  assert.equal(sorted[0], first, 'the smallest file, which Jest alone would run last, runs first');
   assert.equal(sorted[sorted.length - 1], last, 'the biggest file, which Jest alone would run first, runs last');
-  assert.deepEqual(sorted.slice(0, 2).map((t) => path.basename(t.path)), ['a.spec.ts', 'b.spec.ts']);
+  assert.deepEqual(sorted.slice(1, 3).map((t) => path.basename(t.path)), ['a.spec.ts', 'b.spec.ts']);
 });
 
 test('the committed rab-server timings file parses and the sequencer splits its own list evenly', () => {
