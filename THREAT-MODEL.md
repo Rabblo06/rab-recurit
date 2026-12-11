@@ -13156,9 +13156,24 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   RLS (`SET ROLE crewflow`, FORCE, `WITH CHECK organisation_id = current_org()`) confines every write to the bound
   organisation; it does not prove row by row what the body wrote inside a declared table (the earlier workspace-step design
   did; it is dropped with that design). Veto here if a per-row proof is wanted back.
-- **Admin warning** (owner decision 2): held-back organisations become a platform-admin warning ("N organisations held back
-  on step X", retry hint) through a scoped read (separate method, admin path only); `/readyz` is unchanged (no query, no
-  wake, no status change). Its read SQL goes to the owner first; not built in this commit.
+- **§81 admin warning (owner decision 2; read SQL owner-approved 2026-12-10, exactly as reviewed).** The upgrade card of
+  the platform-admin Health report gains "N organisation(s) held back on step X" (at most five steps named, the rest
+  counted) and the retry hint ("retried on every start: fix the cause, then restart the API or run `upgrade`"); the card is
+  at least `warning` then (a degraded / unavailable card is never lowered). Data: step names and counts only
+  (`HELD_BACK_SUMMARY_SQL`: latest attempt per organisation and step is `failed`, LIMIT 20); no organisation id, error class
+  or message leaves the database. Layers: PlatformAdminGuard (controller) -> `AdminHealthService.report()` asserts an active
+  platform admin before any probe -> `UpgradeStatusService.heldBackOrganisations()`, its only caller `probeAll` -> the
+  `status` scope in one short read transaction on a dedicated connection -> FORCE RLS select policy, SELECT granted to
+  rab_secure_owner only, RESTRICTIVE deny for crewflow_app (crewflow_app and crewflow get 42501). Idle-quiet: read only when
+  an admin opens Health, held for 5 minutes (a failure too, as null), single flight, bounded by the probe timeout; not
+  readable (no table yet, the separated layout's crewflow_app login, a timeout) = the line is left out, never an error.
+  `/readyz` and `/healthz` never call it (readiness spec), so no query, no wake and no status change there.
+  Tests: `held-back-organisations.spec.ts` (the approved SQL in one status-scope transaction, rollback on failure, cache /
+  single flight / null held, card text and status, never lowering a worse card, null / empty / zero = the card unchanged, five
+  steps named); `admin-health.service.spec.ts` (the warning on the card, a non-admin refused 403 before the read, a null or
+  rejected read leaves the line out and leaks nothing); `readiness.spec.ts` (/readyz and /healthz never call it across every
+  cache window); `organisation-commands.integration.spec.ts` (a held-back organisation shows under its step, a completed retry
+  clears it, crewflow_app and crewflow get 42501).
 - **Tests.**
   - `system-role-grants.spec.ts` (unit): declaration validation, the INSTANCE-list registration rule (and its refusal of an
     organisation command in a workspace list), the grant body's exact call sequence, re-run writes nothing, the dry run is

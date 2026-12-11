@@ -21,6 +21,7 @@ import {
 import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { commandStepName } from '../../engine/core-modules/upgrade/upgrade-sequence';
+import { readHeldBackOrganisations } from '../../engine/core-modules/upgrade/upgrade-status.service';
 import { readAppVersion } from '../../engine/core-modules/upgrade/upgrade-version';
 import { hwsRuntimeOn } from './helpers/hws-fixtures';
 
@@ -416,6 +417,8 @@ describeIfDb('§78 organisation commands and core.upgrade_organisation_step (int
     expect(await stateOf(name, x.id)).toEqual([{ status: 'failed', attempt: 1, error_class: 'LOCK_TIMEOUT', version: CODE, forced: false }]);
     expect(await stateOf(name, y.id)).toEqual([expect.objectContaining({ status: 'completed', attempt: 1 })]);
     expect(lines.join('\n')).toContain(`organisation ${x.id} LOCK_TIMEOUT (attempt 1): rolled back, held back`);
+    // §81: the admin Health summary (status scope, the runner's own login, no lock) names the step with one organisation.
+    expect((await readHeldBackOrganisations(session)).filter((h) => h.step === name)).toEqual([{ step: name, organisations: 1 }]);
 
     await lockSession(`SELECT pg_catalog.pg_advisory_lock(${LOCK})`);
     try {
@@ -431,6 +434,19 @@ describeIfDb('§78 organisation commands and core.upgrade_organisation_step (int
     ]);
     expect(await stateOf(name, y.id)).toHaveLength(1);
     expect(await heldBackOrganisations(session, name)).toEqual([]);
+    // §81: a completed retry clears the step from the admin summary.
+    expect((await readHeldBackOrganisations(session)).filter((h) => h.step === name)).toEqual([]);
+  });
+
+  it('§81 the admin held-back summary: crewflow_app and crewflow are refused (42501), in every layout', async () => {
+    for (const role of ['crewflow_app', 'crewflow']) {
+      await admin.query(`SET ROLE ${role}`);
+      try {
+        await expect(readHeldBackOrganisations(sessionOf(admin))).rejects.toMatchObject({ code: '42501' });
+      } finally {
+        await admin.query('RESET ROLE');
+      }
+    }
   });
 
   it('dry run: READ ONLY, reports what it would add, writes nothing (grants, versions, state, logbook)', async () => {
