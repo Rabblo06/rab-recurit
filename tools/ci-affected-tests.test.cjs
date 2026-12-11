@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseNameStatus, classify, decide, DYNAMIC_ACCESS, jestConfigFiles, dynamicAccessFiles } = require('./ci-affected-tests.cjs');
+const { parseNameStatus, classify, decide, DYNAMIC_ACCESS, jestConfigFiles, dynamicAccessFiles, workspaceRelative } = require('./ci-affected-tests.cjs');
 
 const P = 'packages/rab-server';
 const ORIGINAL_CWD = process.cwd();
@@ -135,4 +135,11 @@ test('classify keeps added and modified sources only', () => {
   const r = classify(changes([`A\t${P}/src/n.ts`, `M\t${P}/src/m.ts`, `C\t${P}/src/c.ts`]), P, '');
   assert.deepEqual(r.selectable, [`${P}/src/n.ts`, `${P}/src/m.ts`]);
   assert.equal(r.fullReasons.length, 1);
+});
+
+test('emitted inputs are workspace-root-relative: nx runs Jest from the workspace root, which resolves them', () => {
+  const root = path.resolve(os.tmpdir(), 'ws');
+  const got = workspaceRelative([`${P}/src/a.ts`, path.join(root, P, 'src', 'b', 'c.ts'), path.join(P, 'src', 'd.ts')], root);
+  assert.deepEqual(got, [`${P}/src/a.ts`, `${P}/src/b/c.ts`, `${P}/src/d.ts`]);
+  for (const f of got) assert.ok(f.startsWith(`${P}/`), `${f} must not be project-relative (src/...)`);
 });

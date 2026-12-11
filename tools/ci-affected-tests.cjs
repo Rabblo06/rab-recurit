@@ -257,12 +257,21 @@ function decide(o, deps = {}) {
   return { mode: 'affected', shards, reasons: [`${selectable.length} changed source file(s)`], inputs, tests, ignored, selectable, dynamicCount: dynamic.length };
 }
 
+/**
+ * The form `--findRelatedTests` needs when it reaches Jest through `nx run rab-server:test`: posix paths relative to the
+ * WORKSPACE root. The @nx/jest executor runs Jest with cwd = the workspace root, and Jest resolves each related path
+ * against config.cwd (that cwd), not against the project's rootDir. A project-relative `src/...` therefore names a file
+ * that doesn't exist, no test relates to it, and Jest exits 1 with "No tests found" (#410's ci-server, all shards).
+ * (listRelatedTests is different: it runs Jest itself with cwd = the project dir, so it passes project-relative paths.)
+ */
+function workspaceRelative(files, workspaceRoot) {
+  return files.map((f) => path.relative(workspaceRoot, path.resolve(workspaceRoot, f)).split(path.sep).join('/'));
+}
+
 function main(argv) {
   const o = parseArgs(argv);
   const d = decide(o);
-  // Inputs are paths relative to the project dir, the form `--findRelatedTests` takes from the nx executor.
-  const relInputs = d.inputs.map((f) => path.relative(o.project, f).split(path.sep).join('/'));
-  const result = { ...d, inputs: relInputs };
+  const result = { ...d, inputs: workspaceRelative(d.inputs, path.resolve(__dirname, '..')) };
   fs.writeFileSync(o.out, `${JSON.stringify(result, null, 2)}\n`);
   const lines = [
     `mode=${d.mode}`,
@@ -288,4 +297,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { parseNameStatus, classify, decide, dynamicAccessFiles, testCodeFiles, shardCount, jestConfigFiles, DYNAMIC_ACCESS };
+module.exports = { parseNameStatus, classify, decide, dynamicAccessFiles, testCodeFiles, shardCount, jestConfigFiles, workspaceRelative, DYNAMIC_ACCESS };
