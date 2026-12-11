@@ -14,6 +14,12 @@ import type { SecurityAuditEvent, SecurityAuditSink } from '../audit-sink/securi
  */
 const REASON = 'INC-42: the only platform admin lost the authenticator, reset in progress';
 
+/**
+ * A made-up APP_SECRET that passes the production key-strength check (48 characters, 16 distinct; weakKeyMaterialReason),
+ * built at runtime so no secret-looking literal is committed. A test value only, never a real key.
+ */
+const TEST_APP_SECRET = String.fromCharCode(...Array.from({ length: 48 }, (_, i) => 97 + (i % 16)));
+
 const productionEnv = {
   REDIS_URL: 'redis://localhost:6379',
   NODE_ENV: 'production',
@@ -28,7 +34,7 @@ const productionEnv = {
   ACCOUNTS_URL: 'https://accounts.example.com',
   CORS_ORIGINS: 'https://app.example.com',
   TRUSTED_PROXY_CIDRS: '10.0.12.7/32',
-  APP_SECRET: 'Zk3q8LmW1xT0vB7nR5cY2pH9dF4sJ6gA',
+  APP_SECRET: TEST_APP_SECRET,
   PG_DATABASE_URL: 'postgres://rab:rab@db.example.com:5432/rab?sslmode=verify-full',
 };
 
@@ -108,7 +114,8 @@ describe('platform-admin MFA in production (owner decision 2, review of #327)', 
           return (error as Error).message;
         }
       };
-      for (const signal of [{ RAB_RUNTIME_ENV: 'production' }, { DB_TARGET: 'production' }, { RAB_RUNTIME_ENV: ' Production ' }]) {
+      const signals: Array<Record<string, string>> = [{ RAB_RUNTIME_ENV: 'production' }, { DB_TARGET: 'production' }, { RAB_RUNTIME_ENV: ' Production ' }];
+      for (const signal of signals) {
         const message = messageOf({ ...dev, ...signal, AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'false' });
         expect(message).toMatch(/^Invalid environment configuration for production:/);
         expect(message).toMatch(MFA_REFUSAL);
