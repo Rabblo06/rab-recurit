@@ -13057,6 +13057,404 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
 
+## 2026-12-09 — §75 / §78: StaffDocumentPermissions reached no existing organisation; the grants become a per-organisation upgrade command on a new organisation-command runner (core.upgrade_organisation_step), and a CI check refuses the pattern (branch agent4/staff-document-backfill; §78 SQL owner-APPROVED 2026-12-09)
+- **Finding (security finding format, §5.8).** Severity: MEDIUM (fail-closed, an availability gap, not a widening). Actor:
+  the release itself. Action: StaffDocumentPermissions1786722310000 (0.7.0) adds `staff_document.view` / `.manage` /
+  `.configure` to every organisation's `manager` system role and `staff_document.own` to `staff`, by looping over
+  `SELECT id FROM core.organisation` and checking afterwards with a count over `core.role_permission`. Consequence:
+  `core.organisation` and `core.role_permission` are FORCE RLS, and the migration identities (crewflow_owner in the owner-login
+  layout, crewflow in the separated layout) have no tenant context bound, so the loop reads zero organisations and the
+  post-condition counts zero of zero: the migration "succeeded" and granted nothing to any organisation that existed before
+  it. Managers and staff of those organisations are denied the staff-document feature (fail closed, never wider). Only
+  organisations created later got the grants, from ROLE_DEFS / STAFF_ROLE_PERMISSIONS. Root cause: a data loop written as
+  if the migration saw every tenant. Location: `1786722310000-StaffDocumentPermissions.ts` (frozen, not edited). The same
+  vacuous post-condition shape is in other frozen migrations (listed in `tools/migration-tenant-context.baseline.json`).
+- **Change (owner decisions 2026-12-09: not a migration loop; §78 approved).**
+  - **Organisation commands** (`upgrade-commands/organisation-upgrade-command.ts`): `organisationCommand({ name, timestamp,
+    writes, runOnOrganisation })`, kind `'organisation'`, registered ONLY in the release's INSTANCE list (`UPGRADE_COMMANDS_0_8`;
+    `registry.ts` refuses one in a workspace list at load). `writes` names the unqualified core tables the body may write;
+    `upgrade_migration`, `upgrade_organisation_step`, `organisation` and `migrations` can never be declared. `run()` throws:
+    only the organisation runner drives one.
+  - **Runner** (`organisation-command-runner.ts`, called from `UpgradeRun.runInstanceSteps`): structural preflight
+    (`track_counts` on; every declared table a core tenant table with `organisation_id` and RLS, FORCE when crewflow owns it);
+    organisations listed by `core.worker_list_organisations` (keyset, 100 per page); per organisation ONE transaction
+    (REPEATABLE READ; READ ONLY in a dry run), `SET ROLE crewflow` (NOSUPERUSER NOBYPASSRLS, checked), `search_path` pinned,
+    `lock_timeout` 5 s, `rab.organisation_id` bound and every other `rab.*` cleared; after the body a tripwire (role and
+    binding unchanged, still in the transaction) and a write check (`pg_stat_xact_user_tables`: no table outside `writes`
+    written, trigger writes included; a dry run that wrote anything is refused). The result is recorded in
+    `core.upgrade_organisation_step` in a separate short transaction bound to that organisation.
+  - **Held back on its own** (owner rule): a failing organisation is rolled back, logged with a safe class (our refusal
+    class, `SQLSTATE_xxxxx`, `LOCK_TIMEOUT` or the error name, never the message), recorded `failed` and the pass goes on.
+    The instance step is recorded completed once every organisation was visited, so the workspace pass runs; the start
+    reports `degradedContinue` (exit 70, serves). `retryHeldBackOrganisations` runs on EVERY start before the workspace pass,
+    for every release the code knows, so a held-back organisation never blocks a later release (owner decision 1). Bodies
+    must therefore be idempotent and tolerate later schemas (integration test below).
+  - **`upgrade --dry-run`** (`upgrade.command.ts` → `runUpgradeDryRun`): the locked runner's `check` mode (nothing applied),
+    every pending organisation step with `dryRun: true` in READ ONLY transactions that are rolled back, state read READ
+    ONLY; nothing written anywhere, the logbook included. Refused with `--force`.
+  - **New table** `core.upgrade_organisation_step` (migration UpgradeOrganisationStep1786724210000, SQL in
+    `core/upgrade-organisation-step-sql.ts`, verbatim as approved): `organisation_id NOT NULL` FK → `core.organisation ON
+    DELETE CASCADE`, status `completed|failed`, attempt, version, a pattern-checked error class (NULL when completed), forced.
+    Owner `rab_secure_owner`; `SELECT, INSERT, DELETE` to `rab_secure_owner` only (no UPDATE: append-only attempts); ENABLE +
+    FORCE RLS; SELECT only under `rab.upgrade_scope` `upgrade`/`status` (and the bound organisation, if any); INSERT only under
+    scope `upgrade`, for the bound organisation, while the session holds the migration advisory lock; a RESTRICTIVE deny-all
+    for crewflow_app (§78a: not crewflow, which crewflow_owner inherits; crewflow has no privilege on the table). Goldens: security-posture (+4), semantic pg16 measured (+5), pg17/pg18 mirrored (the
+    `upgrade_migration` lines are byte-identical across majors; not measured on 17/18), migration-security-check reviewed drift
+    (+3 policies).
+  - **Separated layout** (lead question (a)): no change needed. The upgrade runner, and with it every instance, organisation
+    and workspace command and both logbooks, runs only as `crewflow_owner` (`locked-migration-runner.ts`: `beforeApply` /
+    `afterApply` only when `ownerLogin`; `migrate-on-start` and `upgrade --dry-run` pass `requireOwnerLogin`, a non-owner login
+    is refused with `OwnerLoginIdentityError`, exit 67). The separated layout's legacy CF-41 path applies migrations only, as
+    for every existing upgrade command (the 0.7.0 HWS cutover included); a separated database must transition to the owner
+    login before 0.7.0. If a crewflow session ever reached the runner, the state read/write is refused (42501: no grant), so
+    the pass throws before any body runs (fail closed; integration test below).
+  - **§75 on the helper**: `system-role-grants.ts` `systemRoleGrantCommand({ name, timestamp, grants })` →
+    `organisationCommand` with `writes: ['role_permission', 'role']`. Body per organisation: catalogue check (unknown key
+    refuses, class `SYSTEM_ROLE_GRANT`), plan (which declared pairs are present on the organisation's org-level system roles),
+    insert of the missing pairs only, one `permission_version` bump per changed role, re-plan that refuses if anything is
+    still missing. Every value bound; `organisation_id = $1` in every statement. 0.8.0's `StaffDocumentPermissionsBackfill`
+    (1786724200000): manager → the three staff_document keys, staff → `staff_document.own`; pinned in
+    `PUBLISHED_VERSION_STEPS` right after `0.8.0_TypeOrmMigrations`.
+  - **CI check** `tools/check-migration-tenant-context.cjs` (+ `.test.cjs`, in ci-security's `sql-injection-lint` job,
+    which gates `ci-security-gate`). It reads the SQL string literals of each migration (TypeScript AST; function bodies
+    blanked) and refuses a NEW migration that:
+    - `organisation-scan`: reads, joins or updates `core.organisation` outside a function body;
+    - `unscoped-count`: counts over a core table that has RLS (every core table except `migrations`, `permission`,
+      `oauth_transaction_state`) with no earlier `set_config('rab.organisation_id', <non-empty>)` / `SET [LOCAL]
+      rab.organisation_id` in the same literal;
+    - `role-permission-insert`: inserts into `core.role_permission` outside a function body (that belongs in an organisation
+      upgrade command).
+    A reviewed exception is `// tenant-context-reviewed: <reason of 20+ characters>` on the line. Migrations up to
+    1786723620000 are frozen in a dated baseline (2026-12-09, 27 files), compared exactly in both directions.
+- **§78a (owner-approved 2026-12-10): two defects the integration spec found on real PostgreSQL before anything shipped.**
+  - HIGH (availability, fail closed): the RESTRICTIVE deny named crewflow and crewflow_app. A policy applies to every role
+    holding a listed role's privileges, and crewflow_owner (the runner, which writes the state table directly) inherits
+    crewflow, so every state insert was refused, every pass threw and the start stopped before the workspace pass. Root
+    cause: the deny copied the definer-only tables' pattern (deployment_identity, report_export_file), which are written only
+    through rab_secure_owner SECURITY DEFINER functions. Fix: the deny names crewflow_app only (as core.upgrade_migration's
+    legacy deny); crewflow keeps no privilege at all. The spec asserts in every layout that crewflow_owner does NOT inherit
+    crewflow_app (if it ever did, the deny would refuse the runner again), that its state write succeeds, and that crewflow
+    and crewflow_app each get 42501.
+  - MEDIUM (fail closed, false refusals): `pg_stat_xact_user_tables` also reports the session's earlier, committed but
+    unflushed writes (flushed only while idle, every few seconds; measured still visible 2.5 s later), so the second
+    organisation of a pass saw the first one's state insert and was refused UNDECLARED_WRITE (DRY_RUN_WROTE in a dry run).
+    Fix: the counters are read before and after the body inside the organisation's transaction and only growth counts
+    (`writesDuring`); nothing is flushed inside a transaction. The unit fake now models the pending counters.
+  - MEDIUM (fail closed, false refusals; found by ledger-upgrade LU-2b/LU-10, no SQL change): the production session is a
+    TypeORM QueryRunner, whose `query` returns `[rows, rowCount]` for UPDATE/DELETE, so the §75 body's post-check counted 2
+    "bumped roles" for 1 and refused every organisation (exit 70). Fix: the runner hands bodies a normalised query
+    (`statementRows`: rows only, for every statement), and the integration spec now drives the runner through a TypeORM
+    QueryRunner session, as the start does (its pg-client session hid the defect).
+- **SECURITY TRADE-OFF 1 (an unbound scoped read of the state table).** The runner lists which organisations completed or
+  failed a step with no organisation bound (`rab.upgrade_scope` = `upgrade`/`status`, organisation unset), i.e. the state of
+  every organisation, so it can skip completed ones and find held-back ones. The rows hold ids, status, attempt, version and
+  an error class only (no names, no messages, no data). Readable only by `rab_secure_owner` members (crewflow_owner) with the
+  scope set; crewflow is denied by grant, crewflow_app by grant and the RESTRICTIVE policy. Stricter alternative not taken: a
+  SECURITY DEFINER function per question (more SQL to review for the same data).
+- **SECURITY TRADE-OFF 2 (declared-table confinement instead of a per-row proof).** An organisation body may write the core
+  tables it declares. The runner proves no OTHER table was written (per-transaction counters, trigger writes included), and
+  RLS (`SET ROLE crewflow`, FORCE, `WITH CHECK organisation_id = current_org()`) confines every write to the bound
+  organisation; it does not prove row by row what the body wrote inside a declared table (the earlier workspace-step design
+  did; it is dropped with that design). Veto here if a per-row proof is wanted back.
+- **§81 admin warning (owner decision 2; read SQL owner-approved 2026-12-10, exactly as reviewed).** The upgrade card of
+  the platform-admin Health report gains "N organisation(s) held back on step X" (at most five steps named, the rest
+  counted) and the retry hint ("retried on every start: fix the cause, then restart the API or run `upgrade`"); the card is
+  at least `warning` then (a degraded / unavailable card is never lowered). Data: step names and counts only
+  (`HELD_BACK_SUMMARY_SQL`: latest attempt per organisation and step is `failed`, LIMIT 20); no organisation id, error class
+  or message leaves the database. Layers: PlatformAdminGuard (controller) -> `AdminHealthService.report()` asserts an active
+  platform admin before any probe -> `UpgradeStatusService.heldBackOrganisations()`, its only caller `probeAll` -> the
+  `status` scope in one short read transaction on a dedicated connection -> FORCE RLS select policy, SELECT granted to
+  rab_secure_owner only, RESTRICTIVE deny for crewflow_app (crewflow_app and crewflow get 42501). Idle-quiet: read only when
+  an admin opens Health, held for 5 minutes (a failure too, as null), single flight, bounded by the probe timeout; not
+  readable (no table yet, the separated layout's crewflow_app login, a timeout) = the line is left out, never an error.
+  `/readyz` and `/healthz` never call it (readiness spec), so no query, no wake and no status change there.
+  Tests: `held-back-organisations.spec.ts` (the approved SQL in one status-scope transaction, rollback on failure, cache /
+  single flight / null held, card text and status, never lowering a worse card, null / empty / zero = the card unchanged, five
+  steps named); `admin-health.service.spec.ts` (the warning on the card, a non-admin refused 403 before the read, a null or
+  rejected read leaves the line out and leaks nothing); `readiness.spec.ts` (/readyz and /healthz never call it across every
+  cache window); `organisation-commands.integration.spec.ts` (a held-back organisation shows under its step, a completed retry
+  clears it, crewflow_app and crewflow get 42501).
+- **Tests.**
+  - `system-role-grants.spec.ts` (unit): declaration validation, the INSTANCE-list registration rule (and its refusal of an
+    organisation command in a workspace list), the grant body's exact call sequence, re-run writes nothing, the dry run is
+    SELECT-only, unknown catalogue key / failed post-check refuse, binds only; runner pure checks (undeclared writes,
+    declared-table problems, error classes, `upgrade --dry-run` parsing); a scripted session: hold-back, held-back retry
+    (attempt 2), UNDECLARED_WRITE, dry run, `dryRunOrganisationSteps`, `track_counts` off.
+  - `organisation-commands.integration.spec.ts` (real runner as crewflow_owner holding the migration lock): the state
+    table's grants and RLS (insert only with scope `upgrade` + the organisation bound + the lock; no scope reads nothing; no
+    UPDATE; crewflow / crewflow_app 42501); §78a in every layout (crewflow_owner does not inherit crewflow_app, its state
+    write succeeds, crewflow and crewflow_app 42501); the real §75 command on missing / partial / complete / no-staff
+    organisations (added 4 / 3 / 0 / 3, one bump per changed role, completed rows, a re-run visits nobody); owner decision 1
+    for every registered organisation command (a fresh-step re-run changes nothing; with a nullable and a NOT NULL DEFAULT
+    column added to each declared table, the ran organisation is a no-op and a new one completes); a lock-timeout failure of
+    one organisation rolled back, recorded `LOCK_TIMEOUT` and held back while the other completes, then retried alone at
+    attempt 2; a dry run writes nothing (grants, versions, state, logbook) and the operator dry run over the real registry
+    neither; an undeclared write (`UNDECLARED_WRITE`) and a failing body (`SQLSTATE_22012`) rolled back; a crewflow session
+    cannot write the state and its pass fails 42501 before any body; the locked start (HWS on) retries a held-back
+    organisation, serves with exit 70 on a second failure while the workspace pass runs, and completes it at attempt 3 on
+    the next start. Layouts: owner-login HWS off (production; 10 passed, the start case skipped by design) and HWS on
+    (post-cutover; 16 passed with the tenant-context spec; 11/11 again with the runner on a TypeORM QueryRunner session); separated
+    (migration-security harness: 15 passed, 1 skipped; no crewflow_owner, so every runner case reports not applicable: the legacy
+    path applies migrations only); transition-from-separated (that database after postgres-init/owner-login/
+    transition-from-separated.sql: 15 passed, 1 skipped, the locked start being owner-login HWS on only). Measured on PostgreSQL
+    16: crewflow_owner's `pg_has_role(..., 'crewflow_app', 'USAGE')` is false in owner-login (an ADMIN-only membership, no
+    INHERIT, no SET) and in transition (no membership; rab_app is a member of nothing); in separated crewflow_owner does not
+    exist. Both RESTRICTIVE denies (core.upgrade_migration's and this one) name crewflow_app only.
+  - `migration-tenant-context-check.integration.spec.ts`: on the live catalogue, every core table has RLS except exactly
+    the check's NO_RLS list; crewflow_owner and crewflow see zero `core.organisation` / `core.role_permission` rows without
+    context, `core.worker_list_organisations` lists the organisation; the check passes on the tree. Passed in the production
+    owner-login layout (HWS off) and the post-HWS-cutover layout.
+
+## 2026-12-08 — One daily retention job with per-type windows; read-only size report (branch feat/daily-retention, idle-quiet E; no new SQL function, no grant change)
+
+- **Asset:** other people's data that the Worker deletes on a timer: refresh and password-reset tokens (security evidence
+  for refresh-token reuse detection), Google/Microsoft sign-in state, terminal outbox rows (sent email bodies can carry
+  names and links), AI conversations and the AI usage ledger. And the data it must never delete: `audit_log`
+  (insert-only), attendance, payroll and what they depend on (6-year legal retention).
+- **Change:** the scans `token-cleanup` (daily), `outbox-retention` and `ai-retention` (hourly when enabled) are replaced
+  by ONE scan, `crewflow-scan-maintenance:daily-retention` (WORKER_DAILY_RETENTION_INTERVAL_SECONDS, default 86 400 s,
+  bounds 3 600–86 400), which runs the same steps in order: auth tokens → OAuth sign-in state → outbox → AI. Every step
+  keeps its owner gate and its window exactly as before: tokens 181 days fixed in SQL (ON, as before); OAuth state 1 hour
+  (ON); outbox OUTBOX_RETENTION_ENABLED (default false) + OUTBOX_RETENTION_MODE and the per-table day settings with the
+  database floors 30/30/7/30; AI AI_RETENTION_MODE (default off) + AI_RETENTION_DAYS (floor 30). New setting
+  RETENTION_BATCH_PAUSE_MS (default 200, 0..10 000) pauses between two batches of the same step.
+- **Control (deletes only through reviewed definers):** the job holds no DELETE / TRUNCATE of its own and calls only the
+  existing SECURITY DEFINER functions listed in `DAILY_RETENTION_TARGETS` (core.worker_cleanup_auth_tokens,
+  core.worker_cleanup_oauth_transaction_state, the four core.purge_terminal_*, core.ai_purge_expired_conversations,
+  core.ai_usage_purge_expired). The outbox and AI functions are tenant-bound (`core.current_org()`; no context → 0 rows,
+  proven) and each organisation runs under TenantContextService. The token functions are system scope by design (the
+  pre-auth, ENABLE-not-FORCE tables owned by rab_secure_owner) and unchanged. No TRUNCATE anywhere: no target table is ever
+  wholly disposable.
+- **Control (never delete):** `NEVER_DELETE_TABLE_PATTERNS` (audit_log, attendance, payroll, timesheet, shift_statement,
+  pay_*, *_rate, shift, shift_assignment, shift_report, staff_profile, user, organisation, stored_file) is checked against
+  the allow-list when the module loads (the Worker refuses to start) and in `daily-retention.never-delete.spec.ts`
+  (also: the step sources contain no DELETE/TRUNCATE/DROP and name no unlisted purge function). On a real database
+  `daily-retention.integration.spec.ts` proves every allow-listed function body deletes only from allow-listed tables,
+  the ON DELETE CASCADE closure of the targets stays inside the allow-list (this is how `core.ai_input_request` was added
+  to the list: it cascades from `ai_conversation`), no SET NULL/SET DEFAULT FK and no DELETE trigger reaches a protected
+  table, a full run leaves the organisation's audit_log unchanged, and a direct DELETE of audit_log by the runtime login is
+  refused (42501).
+- **Fail closed:** the outbox step runs only for `OUTBOX_RETENTION_ENABLED === true` and purges only for mode `purge`
+  exactly; AI only for `report`/`purge` exactly; a failing step is recorded (SQLSTATE or error class only, never a message,
+  token, address or row value) and the next step still runs, then the scan fails with a fixed message (failure counter,
+  Sentry). Locks: the outbox and AI advisory locks are taken one after the other (never nested), so a second replica skips.
+- **Size report (`yarn db:size-report`, `size-report.ts`):** catalogue SELECTs only (pg_database_size, pg_class sizes and
+  reltuples, pg_index, pg_stat_user_tables, pg_stat_database.stats_reset), run in a session opened with
+  `default_transaction_read_only=on`, refused unless `SHOW default_transaction_read_only` is `on`, inside `BEGIN READ ONLY`.
+  The URL comes only from SIZE_REPORT_DATABASE_URL and is never printed; errors print a SQLSTATE or a fixed text only.
+  `size-report.integration.spec.ts` proves a write (CREATE TABLE, CREATE TEMP TABLE, INSERT into audit_log) fails with
+  25006 even when the session's login is the superuser. Running it against Neon or production is the owner's call.
+- **Retention assumptions flagged, not invented (owner decisions):** (1) the brief's 7-day window for sent outbox rows is
+  below the database floor of 30 days for email/push/worker_event (7 for realtime); the floors were NOT lowered and the
+  defaults stay as configured. (2) Tokens "7 days after expiry" conflicts with reuse detection: the 181-day window must
+  outlive the longest 180-day session family (retention-policy.ts, RefreshReuseRetentionExtension, WebSessionRetention), so
+  it is unchanged. (3) Pending uploads/exports and soft-deleted records (7 / 14 days) are NOT deleted: stored files and
+  soft-deleted rows are tombstoned by design (no DELETE grant or policy; attendance evidence and payslips are stored files;
+  users are referenced by payroll and audit). (4) `user_session` has no cleanup today (account-invite cleanup uses sessions
+  as evidence). (5) There is no legal-hold mechanism; nothing the job deletes is payroll or attendance data, so no open
+  payroll period depends on it. (6) Outbox and AI steps that ran hourly when enabled now run daily; their per-run caps are
+  scaled by the former hourly runs one run replaces (×24 at the default interval) and bounded by a 15-minute budget per
+  step, so a day's capacity is at least the old hourly × 24 (review finding 1); the token step already ran daily and keeps
+  its cap. (7) WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS, OUTBOX_RETENTION_INTERVAL_MINUTES and AI_RETENTION_INTERVAL_MINUTES are
+  no longer read (a set value is ignored, not refused); the Worker names any that is set in one warning at boot (never
+  the value), and the production compose no longer sets them.
+- **Review follow-ups (#385):** a step that stops at its cap on 3 consecutive runs gets its own warning (streak in the
+  Worker stats hash, `dailyRetentionCappedStreaks`); one failing organisation in the AI step no longer starves the others
+  (counted, rethrown once at the end; the error carries a count only); the static scan now covers EVERY core function the
+  step code calls (allow-list or a named read-only helper) and the whole Worker source tree (every destructive core
+  function is reviewed; no DELETE / TRUNCATE on a protected table outside one listed exception, below); no workspace-schema
+  structure references a target table (static) and no foreign key outside `core` references one (live catalog); both new
+  integration specs can no longer skip (the database gate throws when the TEST database is missing).
+- **Limits of the function-body proof (stated):** the integration check parses `pg_get_functiondef` text for static
+  `DELETE FROM` / `UPDATE` targets. It cannot follow dynamic SQL, so any `EXECUTE` in an allow-listed body fails the check
+  outright, and an `UPDATE` must target an allow-listed table (today none updates anything). It does not follow a call to
+  another function from inside a body (none of today's bodies calls a writing function; `PERFORM pg_advisory_xact_lock`
+  and `set_config` only); DELETE triggers on the closure are checked separately.
+- **Finding for the owner (not changed here, out of scope):** the existing account-invite cleanup
+  (`account-invite-cleanup.job.ts`, owner-gated by WORKER_INVITE_AUTO_DELETE_ENABLED, default false) runs
+  `DELETE FROM core."user"` for a never-activated invited user. `user` matches the never-delete patterns because payroll and
+  audit reference users; an invited user who never signed in has no attendance or payroll rows, so this is listed as the
+  single reviewed exception (`KNOWN_PROTECTED_DELETE_SITES`) and any new site fails the static spec.
+- **Size report, least privilege and side channel:** recommended to run it as a dedicated login granted only `pg_monitor`
+  (or `pg_read_all_stats`) and CONNECT, which can read no row and write nothing. It prints `workspace_<id>` schema sizes,
+  a per-tenant size signal visible only to the operator running it; the output must not be shared with tenants.
+- **Residual:** the token step remains table-wide (system scope), as before; its window is fixed in SQL and it never touches
+  a tenant-scoped table.
+
+## 2026-12-08 — Idle-quiet B2: business timers as BullMQ fallback schedulers + next-due delayed jobs (branch perf/idle-business-timers; no migration; new read-only SQL)
+
+- **Asset:** the nine business scans that act on attendance, offers, shifts and reports (offer expiry, manager confirmation
+  timeout, replacement staff, shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, pre-shift report
+  scheduler, final timesheet), and an idle PostgreSQL (Neon scale-to-zero).
+- **Change:** only WHEN a scan runs, never WHAT it checks. With WORKER_SCHEDULER=bullmq, WORKER_SHIFT_SCAN_MODE=separate and
+  WORKER_BUSINESS_SCAN_PLANNING=on (default), each scan keeps ONE scheduler, now an epoch-aligned fallback tick
+  (WORKER_BUSINESS_SCAN_FALLBACK_SECONDS, default 1800, bounds 900–3600), and after every run the Worker adds a delayed
+  one-shot run of the SAME job at the next due time found by a read-only query. A committed write that can bring a due time
+  nearer (its audit action, `BUSINESS_SCAN_WAKES`) adds a run at the end of the scan's pre-B2 interval bucket. A run that
+  failed, did work or found overdue rows retries one pre-B2 interval later. `off` is exactly the pre-B2 behaviour.
+- **Unchanged (by construction):** every planned/woken/boot run is the scan's own job: the queue registry's template (system
+  scope, registered job name, metadata-only payload `{ v: 1 }`, scan options), the same processor, overlap guard, scan lock,
+  `discoverInWorkspaces` walk, tenant binding (SET LOCAL), RLS and payroll lock. No organisation, record or user id reaches
+  Redis (deterministic ids are `crewflow-<plan|wake|boot>.<jobName>.<time bucket>`). The cycles, their SQL and their results
+  are byte-for-byte the same; `runPlannedScan` returns the cycle result unchanged and rethrows its error.
+- **New SQL (read only, worker context, inside the existing READ ONLY tenant transaction per workspace):** one `SELECT
+  EXTRACT(EPOCH FROM (min(<due>) - clock_timestamp())) * 1000 AS due_in_ms` per planned scan with a due time, defined next to
+  the scan's own discovery in its job file (offer-expiry.job.ts, late-clock-in.job.ts, shift-monitor.job.ts,
+  attendance-monitor.job.ts, shift-report-scheduler.job.ts). Values are bound parameters; tables come from businessTables.
+  No write, no new function, no migration, no grant.
+- **Fail closed:** a next-due query that fails, an unknown result, a failed cycle → a retry at the pre-B2 interval; a refused
+  Redis add → the fallback tick (≤ fallback). Malformed WORKER_BUSINESS_SCAN_* refuses to boot (validator + resolver). The
+  scheduler can never be planned to "never": the fallback scheduler always exists.
+- **Threats considered:** (1) a wake used to flood the Worker: wakes are bucketed to the pre-B2 interval and deduplicated
+  by id, so a burst of writes never runs a scan more often than the old tick; (2) a planned job id swallowed by BullMQ's
+  completed-job retention (1 h): the plan bucket is always after the bucket of the run that makes it; (3) payload injection:
+  the registry template is the only payload; (4) the hook failing an audited write: `wakeBusinessScansAfterCommit` never
+  throws and never awaits Redis, and publishes only after the outermost commit (never on rollback).
+- **Flag mismatch (review F1, closed):** the registered scheduler in Redis is the truth. At boot and after every
+  verify/reconcile pass the Worker reads the registered `every` of each enabled planned scan's scheduler (the same
+  read-only `getJobSchedulers` listing verify already does; reconcile reports what it just wrote) and hands it to the
+  planner (`adoptRegisteredCadence`, rule `registeredCadenceDecision`): a registered tick slower than the scan's own
+  WORKER_<JOB>_INTERVAL_SECONDS means the scan IS planned here whatever this Worker's switch says (the producer opens on
+  demand, and planning assumes the registered tick as its fallback, or the slower of the two); a registered tick at the
+  pre-B2 interval leaves the Worker's own switch in charge. Any disagreement is logged as an ERROR (once per change). A
+  planner that must plan and cannot (malformed interval) fails the Worker's boot; on a later pass it is logged and the
+  fallback tick keeps running. A Worker with NO planner at all (BusinessScanWakeModule missing from WorkerModule) while a
+  planned scan is registered slower than the longest interval that scan may be configured to is refused at boot the same
+  way, and logged as an ERROR on later passes. A scan this Worker starts planning gets one immediate run (the scheduler
+  manager's boot id for the registered slot, so replicas add it once), so planning starts at once, not at the next tick. A Worker with planning off behind an API with planning on therefore keeps the pre-B2
+  cadence (planned runs) instead of a 30 min tick. Both processes still read one shared compose block
+  (x-crewflow-optional-env in docker-compose.production.yml) so they normally agree.
+- **Skipped runs (review F2):** a run of a planned scan that is skipped (`skipped-running`: this process is already running
+  it; `skipped-locked`: another replica holds its scan lock) adds one retry at the pre-B2 interval, so a wake or plan that
+  landed during the other run is not lost to the fallback tick. Bounded: at most one add per skipped job, deduplicated by id.
+- **Not-yet-routable workspaces (flagged):** the next-due queries walk the same routable workspaces as the scans
+  (`discoverInWorkspaces`). A workspace that is not routable yet (schema still being provisioned) contributes no due time;
+  once it becomes routable its rows are seen at the next planned run of the scan or the next fallback tick, i.e. up to the
+  fallback (≤ 1800 s; was ≤ the pre-B2 interval). Writes in it that record a mapped audit action still wake the scans.
+- **No-show next-due filters must stay in step with the processor (flagged):** the shift monitor's provisional no-show
+  branch of `nextShiftMonitorDueInWorkspace` adds `NOT EXISTS attendance` and `NOT EXISTS core.worker_event 'no-show:<id>'`
+  to the discovery predicate, because the processor (`flagNoShowLoaded`) skips exactly those rows (an attendance row, or an
+  already claimed no-show). If the processor's skip conditions change, these filters must change with them: a filter the
+  processor does not apply would hide a row it would flag (it then waits for the fallback tick); a skip the filter misses
+  only keeps the scan on its pre-B2 retry cadence. The F3 parity spec pins discovery vs next-due for this branch.
+- **Residual (timing, flagged):** a due time is acted on ≈ 2 s + BullMQ latency after it passes (was: up to one pre-B2
+  interval); a write not mapped to a wake (or a lost wake) is seen at the next planned run or fallback tick (≤ 1800 s;
+  was ≤ the pre-B2 interval); an overdue provisional no-show older than 24 h that the scan still skips is re-checked at
+  the fallback tick; payroll period attention and staff document expiry move phase once (to their aligned slot, at most
+  one interval later); turning planning off again, or a rollback to a pre-B2 API, keeps each scan's already-planned
+  fallback run (≤ 1800 s away) before the pre-B2 interval resumes (a scheduler's next run is never pulled forward, the
+  rolling-deploy invariant).
+- **Tests:** business-scan-planning.contract.spec.ts (rule, bounds, ids, every wake key is a real audit action),
+  business-scan-wake.service.spec.ts (off = no Redis; after the outermost commit only, never on rollback; one task per
+  transaction; metadata-only payload; re-plan on write is earlier; plan id never reuses the running bucket; failing add
+  swallowed; malformed interval refuses), business-scan-planning.spec.ts (fallback 1800 s per planned job, off/interval/
+  combined unchanged; fake clock: zero queries between fallback ticks, fires at the due time, wake earlier, retry on work;
+  runPlannedScan returns/rethrows unchanged; SQL pins), scheduler-registration.spec.ts (aligned slot, one boot run, no
+  re-align on a second pass, shortened interval takes effect within one new interval), late-clock-in-correctness
+  integration (every next-due query runs on a real workspace schema; late clock-in due at start + grace, flagged once due;
+  review F3 parity: for six time-driven scans, at five clock offsets, the scan's own discovery is non-empty exactly when
+  due_in_ms <= 0). Review follow-ups: registered-cadence adoption (wake service spec: registered every=1800000 with the
+  Worker switch off enables the planner; contract spec: the decision table; scheduler spec: boot fails when it cannot
+  plan, disagreements logged once), skipped-run retry, a non-finite due time plans a retry, and every audit action
+  recorded by the wake-source services is mapped to the scans it feeds or listed as not waking (with a reason).
+
+## 2026-12-08 — Idle-quiet B1: outbox dispatch on enqueue-after-commit, long safety sweep (branch perf/idle-outbox-enqueue; one SQL change: `RETURNING statement_attempts` on the statement failure UPDATE)
+
+- **What changed:** the five outbox dispatchers (email_outbox, push_delivery, realtime_event, report_export, the payroll
+  statement queue) no longer poll Postgres every 2 / 15 / 30 s. The request that writes the row registers a wake on its
+  transaction (`OutboxDispatchWakeService`, built on the existing `AfterCommitPublisher`); the wake is a BullMQ job added to
+  the dispatcher's own scan queue only after the OUTERMOST commit, never inside the transaction, and discarded by any
+  rollback. The dispatcher's job scheduler stays, as a safety sweep: 300 s by default (configurable up to 3600 s), doubling
+  up to 8x while consecutive sweeps find nothing, reset by any run that finds work, and never more than 1 h between two
+  sweeps (`interval x 2^streak <= 3600 s`; at the 3600 s maximum it never backs off). Due ticks prefer the shared grid,
+  but a counter of consecutive not-due ticks makes the tick after `2^streak - 1` skipped ones due whatever its slot, so a
+  scheduler ticking at a cadence the Worker did not assume can never stop the sweep (security review L1). Every Redis
+  (re)connect of the Worker drops the backoff, so an outage that may have lost wakes is followed by sweeps at the base
+  interval. A sweep tick that is not due returns before the scan lock, so it runs no SQL. Interval mode (development /
+  tests) keeps the old short polls.
+- **Data in the wake (secrets / PII):** none. The job is the scan queue's metadata-only `{ v: 1 }`, validated by
+  `scanJobTemplate` before Redis; the deduplication id is a constant per outbox (`wake.<jobName>`, or
+  `wake.<jobName>.at.<epoch ms>` for a timed wake). No row id, no tenant id, no email body, no push token reaches Redis
+  through this path. The new Redis hash `<scan prefix>:outbox-sweep-backoff` holds, per dispatcher name, one small integer
+  streak (0-3) and one not-due-tick count (`<jobName>#skipped`), scoped by the BullMQ prefix, so two deployments sharing a
+  Redis never back off each other. The scan processor never reads `job.data`: a wake carrying an `organisationId` (or any
+  other field) is ignored, and the dispatcher only receives the runtime's stats context (tested).
+- **Tenant scoping and RLS: unchanged.** A wake only triggers the SAME scan handler the scheduler already ran, through the
+  same overlap guard and cross-replica scan lock; each dispatcher still claims rows per organisation / workspace under
+  `runInTenantContext` / worker context exactly as before, under the same RLS policies. A wake cannot choose a tenant or a
+  row: it can only make the dispatcher look for due work earlier.
+- **Encryption and retention: unchanged.** Email secret-body scrubbing, push token encryption, statement file storage and
+  the 24 h report-file deletion are the dispatchers' own code, untouched. Retry rules are unchanged (BullMQ backoff for
+  email / push sends; realtime `available_at` + 15 s; statement `attempts x 1 min`, 10 min lease, 5 attempts; report export
+  next cycle); the Worker now schedules a timed wake for each known retry / expiry time instead of relying on the next poll.
+- **Abuse cases considered:** (a) a burst of writes (one tenant flooding notifications) adds at most ONE waiting and ONE
+  "next" dispatcher run per outbox (BullMQ deduplication with keepLastIfActive), and each process holds at most 64 wakes in
+  flight; dispatcher batch limits per scope are unchanged, so one tenant cannot starve another more than before. (b) A
+  rolled-back write never wakes anything (tested); a wake without a committed row costs one empty dispatcher run. (c) Redis
+  unavailable: the wake fails fast (`boundedPublish`, 3 s) and is swallowed, the request still succeeds, and the row waits
+  for the safety sweep; a backoff read error fails OPEN (the sweep runs). (d) Someone able to write to Redis can at most set
+  the backoff streak (clamped to 3, and capped at 1 h between sweeps) or drop wakes; that actor can already delete every
+  queue. (e) The ordinary wake's deduplication key (`wake.<jobName>`, keepLastIfActive) has NO TTL: BullMQ deletes it when
+  the job it points at completes, fails or is removed. A key orphaned by Redis evicting the job but not the key would
+  swallow every later wake of that outbox until the key is gone (delivery then falls back to the safety sweep, <= 1 h).
+  The existing BullMQ Redis preflight refuses to start unless `maxmemory-policy` is `noeviction`, which rules that
+  eviction out; timed wakes (`.at.<epoch ms>`) carry a TTL of their delay plus one bucket. (f) Clock skew: a follow-up wake
+  timed on the Worker's clock for a row whose `available_at` / back-off is measured from the database's now() carries a
+  5 s margin (realtime retry and shift-statement retry; security review L3), and timed wakes round UP to their bucket.
+- **Tests:** `outbox-dispatch-wake.service.spec.ts` (commit enqueues once, rollback never, burst dedups, metadata-only
+  payload, interval mode inert), `outbox-dispatch-wake.producers.spec.ts` (email, push, realtime, report export: commit
+  wakes, rollback and no-row writes do not), `outbox-sweep.spec.ts` (sweep picks up a row written with no wake; backoff while
+  empty and reset; a backed-off tick takes no lock and runs no query; a skipped wake is re-delayed; a full batch re-wakes;
+  no query on the old 2 s / 5 s / 15 s cadence over a 2-hour idle run with fake timers), `shift-statement.retry-wake.spec.ts`
+  (retry wake at attempts x 1 min, none at the attempt cap, lease wake when paused), `scheduler-plan.spec.ts` (300 s under
+  bullmq, old polls in interval mode, event-mode backstop unchanged).
+- **SQL change (worker, statement failure):** the existing UPDATE gains only `RETURNING statement_attempts` (same WHERE,
+  same SET, same RLS), so the consumer can schedule the retry wake.
+- **Residual / security trade-off (convenience over a stricter recovery bound):** recovery of rows whose wake or BullMQ
+  job was LOST (Redis outage, crash between commit and enqueue, a stuck QUEUED / PROCESSING row) now waits for the safety
+  sweep: up to 5 min, or up to 40 min after a long idle period at the 300 s default (hard cap 1 h at any setting, and back
+  to 5 min after any Redis reconnect), instead of at most 30 s. Normal delivery is about 1 s after
+  commit (faster than before for email, statements and report exports). The report-export expired-file sweep runs only on
+  runs that happen (a built export schedules a wake 24 h + 60 s later for its deletion). Owner may veto by lowering the
+  `WORKER_*_INTERVAL_SECONDS` values (bounds 1-3600 s) in both compose files.
+
+## Attendance list — effective-role check and JIT off (branch perf/attendance-list, 2026-12-09; no new SQL objects, no migration)
+- **Problem (measured locally, crewtest stack, 4,797 attendance rows, one Internal Manager, runtime login under RLS):**
+  `GET /attendance?limit=50` p95 ~1.7-1.9 s and Postgres OOM-killed under 8 concurrent clients. Root cause: the list joined
+  the effective job role on a COALESCE expression (`JOIN job_role jr ON jr.id = COALESCE(ssr.job_role_id, s.job_role_id)`,
+  added with per-person roles). PostgreSQL cannot estimate that join (28 rows estimated, 4,797 real), so it chose a nested
+  loop comparing every `core."user"` row with every attendance row (9.6 million comparisons, ~0.9 s for the page and ~0.6 s
+  again for the page-1 count). The RLS sub-plans also pushed the cost past `jit_above_cost`, adding ~0.14-0.24 s of JIT
+  compilation and LLVM memory to each statement in every backend.
+- **Change:** `AttendanceService.list` (SQL in `attendance-list-sql.ts`): (1) the inner join to the effective role becomes
+  the last WHERE condition `(SELECT jr.id FROM job_role jr WHERE jr.id = COALESCE(ssr.job_role_id, s.job_role_id)) IS NOT
+  NULL` in the count and the page-key statement; (2) the count and the page keys share one FROM (the count now also joins
+  shift_assignment, a NOT NULL same-workspace foreign key, so the total is exactly the rows the pages walk); (3) two steps
+  as `listMyHistory`: the page's ids, then the summary row of exactly those ids (fenced LATERAL, `WITH ORDINALITY` keeps the
+  order); (4) `set_config('jit', 'off', true)` for this transaction (decision 49 a, same as `listMyHistory`,
+  `OfferService.listMine`, `SearchService`).
+- **Controls unchanged:** permission check (`attendance.view`, layer 2), the resource scope as the FIRST WHERE condition
+  (layer 3), field policy (no filter/sort on hidden money), RLS on every joined table (layers 4/5: attendance's staff/venue
+  predicate, staff_profile, user, shift, venue, shift_assignment, shift_staff_role, job_role, payroll_record) — every join
+  that could narrow the row set is still an inner join. The role check keeps exactly the same rows: `job_role.id` is the
+  primary key (at most one match), and a missing or RLS-hidden role drops the row as before. The hydrate step only
+  receives ids from the scoped statement of the same transaction and re-applies the read scope itself (defence in depth).
+  JIT off is a planner setting of this transaction only: no role, RLS, search_path or tenant GUC change.
+- **Disclosure:** none new. Same page rows, same order, same fields. The page-1 total now equals exactly the rows the pages
+  walk; it can only be lower than before, and only where the old count included a row the page itself could never return
+  (a shift_assignment hidden by RLS, or attendance.shift_id / staff_profile_id differing from its seat's). Accepted
+  residual (correctness, not disclosure): under READ COMMITTED a row updated between the keys and the hydrate statement is
+  shown with its new values (e.g. a status that no longer matches the filter); scope and RLS are re-checked in the hydrate
+  step, so it never shows a row the caller may not list.
+- **Tests:** `attendance-list-query-shape.integration.spec.ts` (row-set and order equivalence with the frozen former
+  statements for every sort, direction, filter and page walk, as an Internal Manager, a co-manager and a Venue Manager;
+  per-person role names; another manager's staff, another venue and another organisation never appear; the hydrate step
+  returns nothing for out-of-scope or foreign ids, and the service's own hydrate statement returns nothing when out-of-scope ids
+  are swapped into it (created_by scope, co-manager, venue scope); a foreign staff profile naming the manager as creator
+  never appears (RLS alone rejects it); statement shape: JIT off first, page 1 = 3 statements, later pages 2, the
+  same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
+  Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
+  `w5-timeline-field-permissions`.
 ## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
 - **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.

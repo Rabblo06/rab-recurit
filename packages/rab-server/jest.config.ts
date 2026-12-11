@@ -26,5 +26,9 @@ export default {
   transformIgnorePatterns: ['/node_modules/', '/dist-cjs/', '/dist-esm/'],
   // Opt-in load tests (RAB_LOAD_TEST=1, see src/__tests__/load) never run in the default suite.
   testPathIgnorePatterns: ['/node_modules/', '/__tests__/load/'],
+  // CI audit 2026-12-09 (A): `--shard=i/n` splits by the saved per-file durations in jest-shard-timings.json (refresh:
+  // tools/jest-shard-timings.cjs), not by path hash; files with no saved duration fall back to path order. Same order
+  // within a shard as before. Without --shard this changes nothing.
+  testSequencer: '<rootDir>/../../tools/jest-duration-sequencer.cjs',
   coverageDirectory: '../../coverage/packages/rab-server',
 };

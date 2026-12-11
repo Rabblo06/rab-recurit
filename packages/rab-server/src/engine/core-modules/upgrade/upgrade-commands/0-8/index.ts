@@ -1,11 +1,18 @@
 import type { UpgradeCommand } from '../upgrade-command';
 import type { WorkspaceUpgradeCommand } from '../workspace-upgrade-command';
 import { ATTENDANCE_BREAKS_RECEIPTS } from './attendance-breaks-receipts';
+import { STAFF_DOCUMENT_PERMISSIONS_BACKFILL } from './staff-document-permissions-backfill';
 import { STAFF_WRITE_GUARD } from './staff-write-guard';
 import { SYNC_STANDARD_OBJECTS_0_8 } from './sync-standard-objects';
 
-/** Release 0.8.0's upgrade commands (none). Keep them ordered by timestamp. */
-export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([]);
+/**
+ * Release 0.8.0's INSTANCE upgrade commands, run after the release's migrations and before its workspace commands. Keep them
+ * ordered by timestamp.
+ *   - organisation: StaffDocumentPermissionsBackfill (§75, owner decision 2026-12-09): the staff-document grants 0.7.0's
+ *     migration never gave existing organisations, once per organisation through the organisation command runner
+ *     (system-role-grants.ts); a failed organisation is held back on its own and never stops the workspace pass.
+ */
+export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([STAFF_DOCUMENT_PERMISSIONS_BACKFILL]);
 
 /**
  * Release 0.8.0's WORKSPACE upgrade commands, run per workspace after the release's instance commands. 0.8.0 starts only on a
@@ -20,4 +27,8 @@ export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([])
  *     every workspace copy of shift_assignment, shift, venue and shift_report. Triggers only (no column), so it may run after
  *     the sync. 0.8.0 is not published yet, so the level joins this bucket (staff-write-guard.ts explains the choice).
  */
-export const WORKSPACE_UPGRADE_COMMANDS_0_8: readonly WorkspaceUpgradeCommand[] = Object.freeze([ATTENDANCE_BREAKS_RECEIPTS, SYNC_STANDARD_OBJECTS_0_8, STAFF_WRITE_GUARD]);
+export const WORKSPACE_UPGRADE_COMMANDS_0_8: readonly WorkspaceUpgradeCommand[] = Object.freeze([
+  ATTENDANCE_BREAKS_RECEIPTS,
+  SYNC_STANDARD_OBJECTS_0_8,
+  STAFF_WRITE_GUARD,
+]);
