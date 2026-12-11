@@ -133,8 +133,14 @@ jobs:
       # the request on this major, which core.provision_workspace only reaches after checking this major's declared
       # fingerprint. The Worker keeps the daily-check start-up identity gate. Not used here: server-path-provisioning-db
       # (four of its tests need crewflow_app, which this owner-login database does not hand out, and jest reports a file
-      # with skipped tests as "focused", not "passed"), and server-path-structure-level (its SL-3 found no completed
-      # 0.7.0_HwsCutover upgrade-ledger row in this job's database, which the steps above have already used).
+      # with skipped tests as "focused", not "passed"), and server-path-structure-level, whose SL-3 needs the database as
+      # the fresh install left it. Here it is not: the X2.2 step above (ops-owner-login's beforeAll) runs
+      # `TRUNCATE core.organisation CASCADE`, which also empties core.upgrade_migration (its workspace_id FK →
+      # core.manager_workspace → core.organisation; TRUNCATE CASCADE empties whole referencing tables, instance rows with
+      # workspace_id NULL included), while core.hws_cutover_activation (no FK) keeps its row. Reproduced on the CI-pinned
+      # postgres:17 image (2026-12-11): after ci-db 4 instance rows incl. 0.7.0_HwsCutover_1786721540100 completed (by
+      # 0.8.0); after the catalogue step the same 4; after X2.2 0 rows, sentinel 1; SL-3 then fails exactly as in CI, and
+      # passes on a fresh build (also seen on postgres:16). A test-ordering artifact of this job, not a fresh-install gap.
       # Four files, in band; each must run and pass (a renamed file fails the step, never a silent skip).
       - name: PostgreSQL-major regressions (provisioning, payroll evidence, invite cleanup) on PostgreSQL ${{ matrix.pg }}
         if: success() || failure()
