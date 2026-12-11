@@ -11,9 +11,8 @@ import { EnvironmentService } from '../engine/core-modules/environment/environme
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
 import { bindBusinessSchema, businessSearchPath, businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
-import { markNewWorkspaceInitial } from '../engine/core-modules/upgrade/upgrade-migration.service';
-import { syncStandardObjectsForNewWorkspace } from '../engine/metadata/standard-objects/standard-objects-new-workspace';
 import { loadSystemRoleDefaultPermissions } from '../modules/identity/services/system-role-permissions';
+import { initialiseNewWorkspaceTx } from '../modules/manager-workspace/services/manager-workspace.service';
 import { ROLE_DEFS } from '../modules/manager/services/manager.service';
 import { STAFF_ROLE_KEY, STAFF_ROLE_PERMISSIONS } from '../modules/staff/services/staff.service';
 
@@ -199,9 +198,7 @@ export class SeedAiDemoCommand extends CommandRunner {
     const workspaceId = workspace!.id;
     // The same setup as a normal create (ManagerWorkspaceService.createFor): its standard objects, then its is_initial
     // logbook row, in this transaction, so the seeded workspace reads as adopted at the current version.
-    const query = (sql: string, parameters?: unknown[]) => m.query(sql, parameters) as Promise<unknown[]>;
-    await syncStandardObjectsForNewWorkspace(query, { id: workspaceId, organisationId });
-    await markNewWorkspaceInitial(query, { id: workspaceId, organisationId });
+    await initialiseNewWorkspaceTx(m, { id: workspaceId, organisationId });
     await m.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspaceId]);
     await m.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, $4)`, [organisationId, ceoUserId, ManagerType.CEO, workspaceId]);
     await this.membership(m, organisationId, ceoUserId, workspaceId);
