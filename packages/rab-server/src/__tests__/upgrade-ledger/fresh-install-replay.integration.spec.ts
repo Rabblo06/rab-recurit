@@ -213,7 +213,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect((await cl.deployPrepare(withRow)).exitCode).toBe(0);
     const first = await B1.start(withRow);
     expect(first.exitCode).toBe(EXIT.ok);
-    expect(instance(await cl.ledger(withRow))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(withRow))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     expect(await marker(withRow)).toBeNull();
     const b = await B1.start(withRow, { env: { ...declared } });
     expect(b.exitCode).toBe(EXIT.ok);
