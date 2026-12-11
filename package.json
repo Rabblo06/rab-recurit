@@ -62,7 +62,8 @@
     "build": "npx nx run-many -t build",
     "lint": "npx nx run-many -t lint",
     "test": "npx nx run-many -t test",
-    "check-rls": "tsx tools/check-rls-coverage.ts"
+    "check-rls": "tsx tools/check-rls-coverage.ts",
+    "db:size-report": "ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/size-report.ts"
   },
   "prettier": {
     "singleQuote": true,

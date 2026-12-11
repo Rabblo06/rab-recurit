@@ -249,3 +249,28 @@ export async function flagLateClockInCandidate(
   await completeWorkerEvent(manager, eventId);
   return true;
 }
+
+/**
+ * Idle-quiet B2 — late clock-in: confirmed, no attendance, no completed/cancelled late event; due at start + grace.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextLateClockInDueInWorkspace(manager: EntityManager, graceMinutes: number): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+    `SELECT EXTRACT(EPOCH FROM (min(${assignmentTimeSql().start}) + make_interval(mins => $1::int) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM ${t.shift_assignment} sa
+         JOIN ${t.shift} s ON s.id = sa.shift_id
+        WHERE sa.status = 'confirmed'
+          AND s.status NOT IN ('cancelled', 'completed')
+          AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM core.worker_event we
+             WHERE we.event_key = 'late-clock-in:' || sa.id::text
+               AND we.status IN ('completed', 'cancelled')
+          )`,
+    [graceMinutes],
+  );
+}

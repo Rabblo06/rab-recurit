@@ -32,6 +32,7 @@ import { approvalGrant, enrolTotp } from './helpers/step-up-kit';
 import { AuthCacheRedisClientProvider } from '@rab/server/engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { outboxDispatchWakeDedupId } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake';
 
 /**
  * Phase X J1b: the pay-statement dispatcher WAKE, end to end. Real HTTP approval, real PostgreSQL (RLS on), real Redis and
@@ -222,6 +223,10 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
 
   it('rollback: an approval that fails after its UPDATE publishes NO wake and leaves the record untouched', async () => {
     const rec = await pendingRecordFor(1);
+    // Test 1's wake is still waiting (no Worker yet) and holds the burst-dedup key, so any further wake would be
+    // collapsed into it and this rollback check would pass vacuously. Release the key: a wrongly published wake
+    // then shows up as a NEW job, and the clean approval below must add exactly one.
+    await reports.removeDeduplicationKey(outboxDispatchWakeDedupId('statement'));
     const before = (await wakeJobs()).length;
     // Step up BEFORE the audit spy: the step-up writes its own audit row (decision 5), which must not take the failure.
     const token = await approverToken();
@@ -273,7 +278,8 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
         expect(wake.afterCommit(m)).toBe(true);
       });
     }
-    await eventually(async () => outcomes.length, (n) => n >= 4, 15_000);
+    // The two wakes land inside the 500 ms coalescing window, so the burst dedup collapses them into ONE run.
+    await eventually(async () => outcomes.length, (n) => n >= 3, 15_000);
     await eventually(async () => (await reports.getJobCounts('wait', 'active')), (c) => c.wait === 0 && c.active === 0, 15_000);
     expect(published).toHaveLength(2);
     expect(outcomes.every((o) => ['succeeded', 'idle', 'skipped-running', 'skipped-locked'].includes(o))).toBe(true);
