@@ -129,8 +129,11 @@ jobs:
       # supported major. Before #227 the Worker's in-process provisioner compared new workspaces with the PostgreSQL 16
       # fingerprints (FAILED on 17 / 18), and PostgreSQL 18 reports RESTRICT foreign keys as 23001. ci-server / ci-worker run
       # these on 16 only. C4: the Worker provisioner is gone; workspaces are built only on the server path
-      # (core.provision_workspace), so its database-layer suite runs here instead, and the Worker keeps the daily-check
-      # start-up identity gate. Four files, in band; each must run and pass (a renamed file fails the step, never a silent skip).
+      # (core.provision_workspace), so the server-path structure-level suite runs here instead (a real workspace built in
+      # the request, checked against this major's declared fingerprint), and the Worker keeps the daily-check start-up
+      # identity gate. (server-path-provisioning-db is not used here: four of its tests need crewflow_app, which this
+      # owner-login database does not hand out, and a file with skipped tests is "focused", not "passed".)
+      # Four files, in band; each must run and pass (a renamed file fails the step, never a silent skip).
       - name: PostgreSQL-major regressions (provisioning, payroll evidence, invite cleanup) on PostgreSQL ${{ matrix.pg }}
         if: success() || failure()
         run: |
@@ -139,7 +142,7 @@ jobs:
           eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
           unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
           status=0
-          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000             packages/rab-server/src/__tests__/integration/payroll-evidence-restrict.integration.spec.ts             packages/rab-server/src/__tests__/integration/server-path-provisioning-db.integration.spec.ts             --json "--outputFile=${RUNNER_TEMP}/majors-server-pg${{ matrix.pg }}.json" || status=$?
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000             packages/rab-server/src/__tests__/integration/payroll-evidence-restrict.integration.spec.ts             packages/rab-server/src/__tests__/upgrade-ledger/server-path-structure-level.integration.spec.ts             --json "--outputFile=${RUNNER_TEMP}/majors-server-pg${{ matrix.pg }}.json" || status=$?
           EMAIL_DRIVER=LOGGER WORKER_SCHEDULER=bullmq npx jest -c packages/rab-worker/jest.config.ts --runInBand --testTimeout=180000             packages/rab-worker/src/__tests__/integration/workspace-daily-checks-owner-login.integration.spec.ts             packages/rab-worker/src/__tests__/integration/account-invite-cleanup.integration.spec.ts             --json "--outputFile=${RUNNER_TEMP}/majors-worker-pg${{ matrix.pg }}.json" || status=$?
           node -e '
             const fs = require("fs"); let bad = 0, files = 0;
