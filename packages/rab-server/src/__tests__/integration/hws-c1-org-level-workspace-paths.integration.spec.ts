@@ -170,6 +170,8 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     const org = await factory.createOrganisation('hws-c1');
     orgId = org.id;
     ceo = await factory.createInternalManager(org, { type: 'ceo', workspace: false, label: 'c1-ceo' });
+    // Decision 101: a workspace-less CEO reaches the organisation-admin paths only with an explicit manager.manage grant.
+    await factory.grantExplicitOrgAdmin(ceo);
     mgrA = await factory.createInternalManager(org, { permissions: MANAGER_PERMS, label: 'c1-a' });
     mgrB = await factory.createInternalManager(org, { permissions: MANAGER_PERMS, label: 'c1-b' });
     venueB = await venueInWorkspace(mgrB, mgrB.userId, 'C1 Venue B');

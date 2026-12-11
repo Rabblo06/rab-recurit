@@ -85,6 +85,64 @@ describe('PermissionsService.assertPermissionTx (SF-2 layer-2 assert)', () => {
   });
 });
 
+describe('PermissionsService org-admin scope (owner decision 101)', () => {
+  const withWorkspace = { ...ctx, workspaceId: 'ws-1' };
+
+  it('a caller bound to a workspace is unchanged: allowed with no query (the route flag is checked separately)', async () => {
+    const manager = fakeManager(undefined, 0);
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.orgAdminScopeAllowedTx(manager, withWorkspace)).resolves.toBe(true);
+    await expect(service.assertOrgAdminScopeTx(manager, withWorkspace)).resolves.toBeUndefined();
+    expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE: a workspace-less caller holding manager.manage only through a role (the CEO default) → 404, never 403', async () => {
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.orgAdminScopeAllowedTx(fakeManager(undefined, 1), ctx)).resolves.toBe(false);
+    await expect(service.assertOrgAdminScopeTx(fakeManager(undefined, 1), ctx)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('ABUSE: a workspace-less caller with a revoke override → 404', async () => {
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.assertOrgAdminScopeTx(fakeManager('revoke', 1), ctx)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('a workspace-less caller with an explicit per-user grant of manager.manage is allowed', async () => {
+    const manager = fakeManager('grant', 0);
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.assertOrgAdminScopeTx(manager, ctx)).resolves.toBeUndefined();
+    const qb = (manager.createQueryBuilder as jest.Mock).mock.results[0]!.value as { andWhere: jest.Mock };
+    expect(qb.andWhere).toHaveBeenCalledWith('p.key = :permission', { permission: 'manager.manage' });
+  });
+
+  it("the standalone form runs in the caller's tenant context, and a failing lookup propagates (never a default allow)", async () => {
+    const service = buildService('grant', 0);
+    await expect(service.assertOrgAdminScope(ctx)).resolves.toBeUndefined();
+    const failing = new PermissionsService({
+      runInTenantContext: jest.fn((_c, fn) => fn({ createQueryBuilder: jest.fn(() => { throw new Error('db down'); }) })),
+    } as unknown as TenantContextService);
+    await expect(failing.assertOrgAdminScope(ctx)).rejects.toThrow('db down');
+  });
+});
+
+describe('PermissionsService.displayHints: manager.manage reports its effective scope (decision 101, F5)', () => {
+  const snap = (workspaceId: string | null) => ({ userId: 'user-1', organisationId: 'org-1', workspaceId, effectivePermissions: new Set(['manager.manage']) });
+
+  it('a workspace-less caller holding manager.manage only through a role sees it as false', async () => {
+    const service = buildService(undefined, 1);
+    const hints = await service.displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const);
+    expect(hints).toEqual({ 'manager.manage': false });
+  });
+
+  it('an explicit grant keeps it true; a workspace-bound caller is unchanged with no extra query', async () => {
+    expect(await buildService('grant', 0).displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    const tenantContext = { runInTenantContext: jest.fn() } as unknown as TenantContextService;
+    const bound = new PermissionsService(tenantContext);
+    expect(await bound.displayHints({ ...ctx, workspaceId: 'ws-1', security: snap('ws-1') } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    expect(tenantContext.runInTenantContext).not.toHaveBeenCalled();
+  });
+});
+
 describe('PermissionsService.displayHints (SC-05, GET /auth/capabilities)', () => {
   const flags = ['staff.view', 'payroll.approve', 'offer.send'] as const;
   const snapshot = (over: Partial<{ userId: string; organisationId: string; workspaceId: string | null }> = {}) => ({
