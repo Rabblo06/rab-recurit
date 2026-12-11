@@ -13057,6 +13057,154 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
 
+## 2026-12-09 — §75 / §78: StaffDocumentPermissions reached no existing organisation; the grants become a per-organisation upgrade command on a new organisation-command runner (core.upgrade_organisation_step), and a CI check refuses the pattern (branch agent4/staff-document-backfill; §78 SQL owner-APPROVED 2026-12-09)
+- **Finding (security finding format, §5.8).** Severity: MEDIUM (fail-closed, an availability gap, not a widening). Actor:
+  the release itself. Action: StaffDocumentPermissions1786722310000 (0.7.0) adds `staff_document.view` / `.manage` /
+  `.configure` to every organisation's `manager` system role and `staff_document.own` to `staff`, by looping over
+  `SELECT id FROM core.organisation` and checking afterwards with a count over `core.role_permission`. Consequence:
+  `core.organisation` and `core.role_permission` are FORCE RLS, and the migration identities (crewflow_owner in the owner-login
+  layout, crewflow in the separated layout) have no tenant context bound, so the loop reads zero organisations and the
+  post-condition counts zero of zero: the migration "succeeded" and granted nothing to any organisation that existed before
+  it. Managers and staff of those organisations are denied the staff-document feature (fail closed, never wider). Only
+  organisations created later got the grants, from ROLE_DEFS / STAFF_ROLE_PERMISSIONS. Root cause: a data loop written as
+  if the migration saw every tenant. Location: `1786722310000-StaffDocumentPermissions.ts` (frozen, not edited). The same
+  vacuous post-condition shape is in other frozen migrations (listed in `tools/migration-tenant-context.baseline.json`).
+- **Change (owner decisions 2026-12-09: not a migration loop; §78 approved).**
+  - **Organisation commands** (`upgrade-commands/organisation-upgrade-command.ts`): `organisationCommand({ name, timestamp,
+    writes, runOnOrganisation })`, kind `'organisation'`, registered ONLY in the release's INSTANCE list (`UPGRADE_COMMANDS_0_8`;
+    `registry.ts` refuses one in a workspace list at load). `writes` names the unqualified core tables the body may write;
+    `upgrade_migration`, `upgrade_organisation_step`, `organisation` and `migrations` can never be declared. `run()` throws:
+    only the organisation runner drives one.
+  - **Runner** (`organisation-command-runner.ts`, called from `UpgradeRun.runInstanceSteps`): structural preflight
+    (`track_counts` on; every declared table a core tenant table with `organisation_id` and RLS, FORCE when crewflow owns it);
+    organisations listed by `core.worker_list_organisations` (keyset, 100 per page); per organisation ONE transaction
+    (REPEATABLE READ; READ ONLY in a dry run), `SET ROLE crewflow` (NOSUPERUSER NOBYPASSRLS, checked), `search_path` pinned,
+    `lock_timeout` 5 s, `rab.organisation_id` bound and every other `rab.*` cleared; after the body a tripwire (role and
+    binding unchanged, still in the transaction) and a write check (`pg_stat_xact_user_tables`: no table outside `writes`
+    written, trigger writes included; a dry run that wrote anything is refused). The result is recorded in
+    `core.upgrade_organisation_step` in a separate short transaction bound to that organisation.
+  - **Held back on its own** (owner rule): a failing organisation is rolled back, logged with a safe class (our refusal
+    class, `SQLSTATE_xxxxx`, `LOCK_TIMEOUT` or the error name, never the message), recorded `failed` and the pass goes on.
+    The instance step is recorded completed once every organisation was visited, so the workspace pass runs; the start
+    reports `degradedContinue` (exit 70, serves). `retryHeldBackOrganisations` runs on EVERY start before the workspace pass,
+    for every release the code knows, so a held-back organisation never blocks a later release (owner decision 1). Bodies
+    must therefore be idempotent and tolerate later schemas (integration test below).
+  - **`upgrade --dry-run`** (`upgrade.command.ts` → `runUpgradeDryRun`): the locked runner's `check` mode (nothing applied),
+    every pending organisation step with `dryRun: true` in READ ONLY transactions that are rolled back, state read READ
+    ONLY; nothing written anywhere, the logbook included. Refused with `--force`.
+  - **New table** `core.upgrade_organisation_step` (migration UpgradeOrganisationStep1786724210000, SQL in
+    `core/upgrade-organisation-step-sql.ts`, verbatim as approved): `organisation_id NOT NULL` FK → `core.organisation ON
+    DELETE CASCADE`, status `completed|failed`, attempt, version, a pattern-checked error class (NULL when completed), forced.
+    Owner `rab_secure_owner`; `SELECT, INSERT, DELETE` to `rab_secure_owner` only (no UPDATE: append-only attempts); ENABLE +
+    FORCE RLS; SELECT only under `rab.upgrade_scope` `upgrade`/`status` (and the bound organisation, if any); INSERT only under
+    scope `upgrade`, for the bound organisation, while the session holds the migration advisory lock; a RESTRICTIVE deny-all
+    for crewflow_app (§78a: not crewflow, which crewflow_owner inherits; crewflow has no privilege on the table). Goldens: security-posture (+4), semantic pg16 measured (+5), pg17/pg18 mirrored (the
+    `upgrade_migration` lines are byte-identical across majors; not measured on 17/18), migration-security-check reviewed drift
+    (+3 policies).
+  - **Separated layout** (lead question (a)): no change needed. The upgrade runner, and with it every instance, organisation
+    and workspace command and both logbooks, runs only as `crewflow_owner` (`locked-migration-runner.ts`: `beforeApply` /
+    `afterApply` only when `ownerLogin`; `migrate-on-start` and `upgrade --dry-run` pass `requireOwnerLogin`, a non-owner login
+    is refused with `OwnerLoginIdentityError`, exit 67). The separated layout's legacy CF-41 path applies migrations only, as
+    for every existing upgrade command (the 0.7.0 HWS cutover included); a separated database must transition to the owner
+    login before 0.7.0. If a crewflow session ever reached the runner, the state read/write is refused (42501: no grant), so
+    the pass throws before any body runs (fail closed; integration test below).
+  - **§75 on the helper**: `system-role-grants.ts` `systemRoleGrantCommand({ name, timestamp, grants })` →
+    `organisationCommand` with `writes: ['role_permission', 'role']`. Body per organisation: catalogue check (unknown key
+    refuses, class `SYSTEM_ROLE_GRANT`), plan (which declared pairs are present on the organisation's org-level system roles),
+    insert of the missing pairs only, one `permission_version` bump per changed role, re-plan that refuses if anything is
+    still missing. Every value bound; `organisation_id = $1` in every statement. 0.8.0's `StaffDocumentPermissionsBackfill`
+    (1786724200000): manager → the three staff_document keys, staff → `staff_document.own`; pinned in
+    `PUBLISHED_VERSION_STEPS` right after `0.8.0_TypeOrmMigrations`.
+  - **CI check** `tools/check-migration-tenant-context.cjs` (+ `.test.cjs`, in ci-security's `sql-injection-lint` job,
+    which gates `ci-security-gate`). It reads the SQL string literals of each migration (TypeScript AST; function bodies
+    blanked) and refuses a NEW migration that:
+    - `organisation-scan`: reads, joins or updates `core.organisation` outside a function body;
+    - `unscoped-count`: counts over a core table that has RLS (every core table except `migrations`, `permission`,
+      `oauth_transaction_state`) with no earlier `set_config('rab.organisation_id', <non-empty>)` / `SET [LOCAL]
+      rab.organisation_id` in the same literal;
+    - `role-permission-insert`: inserts into `core.role_permission` outside a function body (that belongs in an organisation
+      upgrade command).
+    A reviewed exception is `// tenant-context-reviewed: <reason of 20+ characters>` on the line. Migrations up to
+    1786723620000 are frozen in a dated baseline (2026-12-09, 27 files), compared exactly in both directions.
+- **§78a (owner-approved 2026-12-10): two defects the integration spec found on real PostgreSQL before anything shipped.**
+  - HIGH (availability, fail closed): the RESTRICTIVE deny named crewflow and crewflow_app. A policy applies to every role
+    holding a listed role's privileges, and crewflow_owner (the runner, which writes the state table directly) inherits
+    crewflow, so every state insert was refused, every pass threw and the start stopped before the workspace pass. Root
+    cause: the deny copied the definer-only tables' pattern (deployment_identity, report_export_file), which are written only
+    through rab_secure_owner SECURITY DEFINER functions. Fix: the deny names crewflow_app only (as core.upgrade_migration's
+    legacy deny); crewflow keeps no privilege at all. The spec asserts in every layout that crewflow_owner does NOT inherit
+    crewflow_app (if it ever did, the deny would refuse the runner again), that its state write succeeds, and that crewflow
+    and crewflow_app each get 42501.
+  - MEDIUM (fail closed, false refusals): `pg_stat_xact_user_tables` also reports the session's earlier, committed but
+    unflushed writes (flushed only while idle, every few seconds; measured still visible 2.5 s later), so the second
+    organisation of a pass saw the first one's state insert and was refused UNDECLARED_WRITE (DRY_RUN_WROTE in a dry run).
+    Fix: the counters are read before and after the body inside the organisation's transaction and only growth counts
+    (`writesDuring`); nothing is flushed inside a transaction. The unit fake now models the pending counters.
+  - MEDIUM (fail closed, false refusals; found by ledger-upgrade LU-2b/LU-10, no SQL change): the production session is a
+    TypeORM QueryRunner, whose `query` returns `[rows, rowCount]` for UPDATE/DELETE, so the §75 body's post-check counted 2
+    "bumped roles" for 1 and refused every organisation (exit 70). Fix: the runner hands bodies a normalised query
+    (`statementRows`: rows only, for every statement), and the integration spec now drives the runner through a TypeORM
+    QueryRunner session, as the start does (its pg-client session hid the defect).
+- **SECURITY TRADE-OFF 1 (an unbound scoped read of the state table).** The runner lists which organisations completed or
+  failed a step with no organisation bound (`rab.upgrade_scope` = `upgrade`/`status`, organisation unset), i.e. the state of
+  every organisation, so it can skip completed ones and find held-back ones. The rows hold ids, status, attempt, version and
+  an error class only (no names, no messages, no data). Readable only by `rab_secure_owner` members (crewflow_owner) with the
+  scope set; crewflow is denied by grant, crewflow_app by grant and the RESTRICTIVE policy. Stricter alternative not taken: a
+  SECURITY DEFINER function per question (more SQL to review for the same data).
+- **SECURITY TRADE-OFF 2 (declared-table confinement instead of a per-row proof).** An organisation body may write the core
+  tables it declares. The runner proves no OTHER table was written (per-transaction counters, trigger writes included), and
+  RLS (`SET ROLE crewflow`, FORCE, `WITH CHECK organisation_id = current_org()`) confines every write to the bound
+  organisation; it does not prove row by row what the body wrote inside a declared table (the earlier workspace-step design
+  did; it is dropped with that design). Veto here if a per-row proof is wanted back.
+- **§81 admin warning (owner decision 2; read SQL owner-approved 2026-12-10, exactly as reviewed).** The upgrade card of
+  the platform-admin Health report gains "N organisation(s) held back on step X" (at most five steps named, the rest
+  counted) and the retry hint ("retried on every start: fix the cause, then restart the API or run `upgrade`"); the card is
+  at least `warning` then (a degraded / unavailable card is never lowered). Data: step names and counts only
+  (`HELD_BACK_SUMMARY_SQL`: latest attempt per organisation and step is `failed`, LIMIT 20); no organisation id, error class
+  or message leaves the database. Layers: PlatformAdminGuard (controller) -> `AdminHealthService.report()` asserts an active
+  platform admin before any probe -> `UpgradeStatusService.heldBackOrganisations()`, its only caller `probeAll` -> the
+  `status` scope in one short read transaction on a dedicated connection -> FORCE RLS select policy, SELECT granted to
+  rab_secure_owner only, RESTRICTIVE deny for crewflow_app (crewflow_app and crewflow get 42501). Idle-quiet: read only when
+  an admin opens Health, held for 5 minutes (a failure too, as null), single flight, bounded by the probe timeout; not
+  readable (no table yet, the separated layout's crewflow_app login, a timeout) = the line is left out, never an error.
+  `/readyz` and `/healthz` never call it (readiness spec), so no query, no wake and no status change there.
+  Tests: `held-back-organisations.spec.ts` (the approved SQL in one status-scope transaction, rollback on failure, cache /
+  single flight / null held, card text and status, never lowering a worse card, null / empty / zero = the card unchanged, five
+  steps named); `admin-health.service.spec.ts` (the warning on the card, a non-admin refused 403 before the read, a null or
+  rejected read leaves the line out and leaks nothing); `readiness.spec.ts` (/readyz and /healthz never call it across every
+  cache window); `organisation-commands.integration.spec.ts` (a held-back organisation shows under its step, a completed retry
+  clears it, crewflow_app and crewflow get 42501).
+- **Tests.**
+  - `system-role-grants.spec.ts` (unit): declaration validation, the INSTANCE-list registration rule (and its refusal of an
+    organisation command in a workspace list), the grant body's exact call sequence, re-run writes nothing, the dry run is
+    SELECT-only, unknown catalogue key / failed post-check refuse, binds only; runner pure checks (undeclared writes,
+    declared-table problems, error classes, `upgrade --dry-run` parsing); a scripted session: hold-back, held-back retry
+    (attempt 2), UNDECLARED_WRITE, dry run, `dryRunOrganisationSteps`, `track_counts` off.
+  - `organisation-commands.integration.spec.ts` (real runner as crewflow_owner holding the migration lock): the state
+    table's grants and RLS (insert only with scope `upgrade` + the organisation bound + the lock; no scope reads nothing; no
+    UPDATE; crewflow / crewflow_app 42501); §78a in every layout (crewflow_owner does not inherit crewflow_app, its state
+    write succeeds, crewflow and crewflow_app 42501); the real §75 command on missing / partial / complete / no-staff
+    organisations (added 4 / 3 / 0 / 3, one bump per changed role, completed rows, a re-run visits nobody); owner decision 1
+    for every registered organisation command (a fresh-step re-run changes nothing; with a nullable and a NOT NULL DEFAULT
+    column added to each declared table, the ran organisation is a no-op and a new one completes); a lock-timeout failure of
+    one organisation rolled back, recorded `LOCK_TIMEOUT` and held back while the other completes, then retried alone at
+    attempt 2; a dry run writes nothing (grants, versions, state, logbook) and the operator dry run over the real registry
+    neither; an undeclared write (`UNDECLARED_WRITE`) and a failing body (`SQLSTATE_22012`) rolled back; a crewflow session
+    cannot write the state and its pass fails 42501 before any body; the locked start (HWS on) retries a held-back
+    organisation, serves with exit 70 on a second failure while the workspace pass runs, and completes it at attempt 3 on
+    the next start. Layouts: owner-login HWS off (production; 10 passed, the start case skipped by design) and HWS on
+    (post-cutover; 16 passed with the tenant-context spec; 11/11 again with the runner on a TypeORM QueryRunner session); separated
+    (migration-security harness: 15 passed, 1 skipped; no crewflow_owner, so every runner case reports not applicable: the legacy
+    path applies migrations only); transition-from-separated (that database after postgres-init/owner-login/
+    transition-from-separated.sql: 15 passed, 1 skipped, the locked start being owner-login HWS on only). Measured on PostgreSQL
+    16: crewflow_owner's `pg_has_role(..., 'crewflow_app', 'USAGE')` is false in owner-login (an ADMIN-only membership, no
+    INHERIT, no SET) and in transition (no membership; rab_app is a member of nothing); in separated crewflow_owner does not
+    exist. Both RESTRICTIVE denies (core.upgrade_migration's and this one) name crewflow_app only.
+  - `migration-tenant-context-check.integration.spec.ts`: on the live catalogue, every core table has RLS except exactly
+    the check's NO_RLS list; crewflow_owner and crewflow see zero `core.organisation` / `core.role_permission` rows without
+    context, `core.worker_list_organisations` lists the organisation; the check passes on the tree. Passed in the production
+    owner-login layout (HWS off) and the post-HWS-cutover layout.
+
 ## 2026-12-08 — One daily retention job with per-type windows; read-only size report (branch feat/daily-retention, idle-quiet E; no new SQL function, no grant change)
 
 - **Asset:** other people's data that the Worker deletes on a timer: refresh and password-reset tokens (security evidence

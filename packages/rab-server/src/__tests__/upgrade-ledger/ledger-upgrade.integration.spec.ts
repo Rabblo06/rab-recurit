@@ -83,9 +83,11 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   const TPL070 = cl.dbName('tpl070');
   const V = B1.currentVersion;
   const commands = B1.upgradeCommands();
+  /** §78: 0.8.0's organisation command's instance step (§75 StaffDocumentPermissionsBackfill). */
+  const ORG_STEP = `${V}_StaffDocumentPermissionsBackfill_1786724200000`;
   /**
-   * The command cases use B1's test probes (interface §4): two no-op commands appended to the code version (0.8.0 has no
-   * instance command of its own); the LAST one is the one made to fail.
+   * The command cases use B1's test probes (interface §4): two no-op commands appended to the code version (after 0.8.0's
+   * own organisation command); the LAST one is the one made to fail.
    */
   const PROBES = ['B2ProbeAlpha', 'B2ProbeOmega'] as const;
   const probeEnv = B1.seams.probeEnv(PROBES);
@@ -227,10 +229,12 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(await cl.migrationNames(db)).toEqual([...before.names, ...pending]);
     const rows = await cl.ledger(db);
     expect(instanceInitial(rows)).toEqual([]);
-    // 0.8.0 has no instance command: its migrations step is its only instance step; 0.7.0's rows are untouched.
-    expect(B1.stepsOf(V)).toEqual([migrationsStep(V)]);
+    // §78: 0.8.0's one instance command is the organisation command StaffDocumentPermissionsBackfill (§75); its instance row
+    // completes once, after the migrations step. 0.7.0's rows are untouched.
+    expect(B1.stepsOf(V)).toEqual([migrationsStep(V), ORG_STEP]);
     expect(of(rows, migrationsStep(V))).toEqual([['completed', 1]]);
-    expect(rows.filter((r) => r.workspace_id === null && !before.ids.includes(r.id)).map((r) => r.name)).toEqual([migrationsStep(V)]);
+    expect(of(rows, ORG_STEP)).toEqual([['completed', 1]]);
+    expect(rows.filter((r) => r.workspace_id === null && !before.ids.includes(r.id)).map((r) => r.name)).toEqual([migrationsStep(V), ORG_STEP]);
     expect(attemptProblems(rows)).toEqual([]);
     expect(await complete(db)).toBe(true);
     expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
@@ -427,10 +431,13 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   // ------------------------------------------------------------------------------------------------------------ LU-7
   it('LU-7 every upgrade command run twice is idempotent; a whole upgrade run twice records nothing new', async () => {
     const db = await upgradedFrom(TPL070, 'idem');
-    // The real instance commands of this release, each run alone twice. 0.8.0 has none (its bundle is workspace commands);
-    // 0.7.0's HwsCutover run twice is pinned in hws-c3-cutover.integration.spec.ts ('idempotent: a second run ...').
-    expect(commands.map((c) => c.name)).toEqual([]);
-    for (const cmd of commands) {
+    // The real instance commands of this release, each run alone twice. 0.8.0 has one, the ORGANISATION command
+    // StaffDocumentPermissionsBackfill (§75/§78): it runs only through the organisation runner (per organisation, SET ROLE
+    // crewflow, its own state), so its re-run, newer-schema and hold-back cases are pinned in
+    // organisation-commands.integration.spec.ts; the whole start below runs it twice through the real path. 0.7.0's
+    // HwsCutover run twice is pinned in hws-c3-cutover.integration.spec.ts ('idempotent: a second run ...').
+    expect(commands.map((c) => c.name)).toEqual(['StaffDocumentPermissionsBackfill']);
+    for (const cmd of commands.filter((c) => (c as { kind?: string }).kind !== 'organisation')) {
       await B1.runCommand(db, cmd.name);
       const once = await cl.facts(db);
       await B1.runCommand(db, cmd.name);
