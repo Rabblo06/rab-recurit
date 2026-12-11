@@ -368,6 +368,14 @@ export class ManagerService {
    * read). Anything but those two flags (e.g. through an `as never` cast) fails closed. `alsoRequires` adds a route's
    * extra method guard (`user.reset_password` on reset / pending-email).
    */
+  /**
+   * Owner decision 101 (F3, 2026-12-09): on the `/managers` routes (flag `manager.manage`) a workspace-less caller needs an
+   * explicit per-user grant (404 otherwise). The Venue Manager routes (`venue_manager.create`) are workspace-bound already.
+   */
+  private async assertManagerRouteScopeTx(manager: EntityManager, ctx: AuthContext, requiredPermission: ManagerRouteFlag): Promise<void> {
+    if (requiredPermission === PermissionFlag.MANAGER_MANAGE) await this.permissions.assertOrgAdminScopeTx(manager, ctx);
+  }
+
   private async assertRouteFlagTx(
     manager: EntityManager,
     ctx: AuthContext,
@@ -527,6 +535,7 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, requiredPermission))) {
         throw new ForbiddenException('Sending email is not permitted.');
       }
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       const profiles = await manager.find(ManagerProfile, {
         where: { organisationId: ctx.organisationId!, id: In(dto.userIds) },
         relations: { user: true },
@@ -570,6 +579,9 @@ export class ManagerService {
       // SF-2 layer 2: `POST /managers`'s manager.manage. `createWithin` stays check-free: its other callers (Venue
       // Manager creation, Initial Manager and CEO invitation flows) each authorise with their own rule first.
       await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      // Decision 101 (owner, 2026-12-09): Venue Manager creation is an organisation-admin capability; a workspace-less
+      // caller needs an explicit manager.manage grant (404 otherwise), the same rule as POST /org-admin/venue-managers.
+      if (dto.type === ManagerType.VENUE) await this.permissions.assertOrgAdminScopeTx(manager, ctx);
       return this.createWithin(manager, ctx, dto);
     });
   }
@@ -740,6 +752,7 @@ export class ManagerService {
     let displayChangedFor: string | null = null;
     const summary = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
@@ -787,6 +800,7 @@ export class ManagerService {
     await this.stepUpReauth.assertRecentStepUp(ctx, active ? 'user.reactivate' : 'user.deactivate');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
@@ -873,6 +887,7 @@ export class ManagerService {
     if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.MANAGER_MANAGE))) {
       throw new ForbiddenException('Managing managers is not permitted.');
     }
+    await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (F3): archive, restore, delete, erase
   }
 
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
@@ -881,6 +896,7 @@ export class ManagerService {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
@@ -978,6 +994,7 @@ export class ManagerService {
     let emailChangedFor: string | null = null;
     const invite = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await this.findPendingProfileOrFail(manager, ctx, id);
       if (newEmail === profile.user!.email) {
@@ -1068,6 +1085,7 @@ export class ManagerService {
   async assignVenue(ctx: AuthContext, managerId: string, venueId: string): Promise<void> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const profile = await manager.findOne(ManagerProfile, { where: { id: managerId } });
       if (!profile) throw new NotFoundException('Manager not found.');
       if (profile.type !== ManagerType.VENUE) {
@@ -1125,6 +1143,7 @@ export class ManagerService {
   async unassignVenue(ctx: AuthContext, managerId: string, venueId: string): Promise<void> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const t = businessTables(manager);
       await manager.query(`DELETE FROM ${t.manager_venue} WHERE manager_profile_id = $1 AND venue_id = $2`, [managerId, venueId]);
       await this.auditService.record(manager, ctx, AuditAction.MANAGER_VENUE_UNASSIGNED, {
@@ -1159,6 +1178,7 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.MANAGER_MANAGE))) {
         throw new ForbiddenException('Managing Manager accounts is not permitted.');
       }
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const profile = await manager.findOne(ManagerProfile, { where: { id: managerId, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
       if (!profile.workspaceId) {
@@ -1225,6 +1245,7 @@ export class ManagerService {
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: also for the direct (INVITED) correction; the verified path re-checks it in EmailChangeService.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
@@ -1268,6 +1289,7 @@ export class ManagerService {
   async getTimeline(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<AuditLogListItem[]> {
     const profile = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const p = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!p) throw new NotFoundException('Manager not found.');
@@ -1280,6 +1302,7 @@ export class ManagerService {
   async listNotes(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<UserNoteItem[]> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
@@ -1313,6 +1336,7 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, requiredPermission))) {
         throw new ForbiddenException('Adding notes is not permitted.');
       }
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       const body = dto?.body;
       if (typeof body !== 'string' || body.length === 0) throw new BadRequestException('A note cannot be empty.');
       if (body.length > NOTE_BODY_MAX_LENGTH) throw new BadRequestException(`A note can be at most ${NOTE_BODY_MAX_LENGTH} characters.`);
@@ -1338,6 +1362,7 @@ export class ManagerService {
   ): Promise<Array<{ id: string; subject: string; status: string; createdAt: Date; sentAt: Date | null }>> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
