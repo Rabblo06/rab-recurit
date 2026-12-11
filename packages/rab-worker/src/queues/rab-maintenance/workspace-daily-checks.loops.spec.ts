@@ -3,13 +3,13 @@ import { Client } from 'pg';
 
 import { DatabaseReconnectDeferredError, ReconnectingPgClient } from '../../core/database/reconnecting-pg-client';
 import { runtimeEnvRefusal } from '@rab/server/database/typeorm/core/never-in-runtime-env';
-import { ProvisionerConfigError, resolveInProcessProvisioningInterval } from '../../workspace-provisioner.config';
-import { actAsProvisioningRole, assertProvisioningIdentity, ProvisioningIdentityError } from './workspace-provisioning.loops';
+import { actAsProvisioningRole, ProvisioningIdentityError } from './workspace-daily-checks.loops';
 
 /**
- * Owner-login architecture (T4): the in-process provisioner's session acts as crewflow (SET ROLE) on its own dedicated
- * connection, on every (re)connect; a login that cannot is refused before any cycle; an already-crewflow or superuser login
- * is untouched (the superseded provisioner and the test suites behave exactly as before).
+ * Owner-login architecture (T4): the Worker's daily-check sessions (schema drift, core orphans) act as crewflow (SET ROLE)
+ * on their own dedicated connection, on every connect; a login that cannot is refused at start-up (the identity gate in
+ * startWorkspaceDailyCheckLoops); an already-crewflow or superuser login is untouched (the test suites behave as before).
+ * Part C4: the Worker no longer provisions workspaces; the identity rule is unchanged.
  */
 function identityClient(facts: { who: string; superuser?: boolean; can_set?: boolean; after?: string }) {
   const statements: string[] = [];
@@ -68,7 +68,7 @@ class FakeClient extends EventEmitter {
   }
 }
 
-describe('ReconnectingPgClient onConnect (the provisioning session identity is re-asserted on every reconnect)', () => {
+describe('ReconnectingPgClient onConnect (a session identity is re-asserted on every reconnect)', () => {
   it('runs on each NEW connection before it is handed out; a failure counts as a failed connect (closed, backoff, rethrown)', async () => {
     let now = 1_000_000;
     const created: FakeClient[] = [];
@@ -107,16 +107,7 @@ describe('ReconnectingPgClient onConnect (the provisioning session identity is r
   });
 });
 
-describe('per-cycle identity re-check (Agent 3): the session must still be crewflow, else the connection is reopened', () => {
-  it('assertProvisioningIdentity: crewflow passes; anything else (a RESET ROLE left the owner login) is refused', async () => {
-    const as = (who: string) => ({ query: async () => ({ rows: [{ who }] }) }) as unknown as Client;
-    await expect(assertProvisioningIdentity(as('crewflow'))).resolves.toBeUndefined();
-    for (const who of ['crewflow_owner', 'rab_secure_owner', 'crewflow_app']) {
-      await expect(assertProvisioningIdentity(as(who))).rejects.toThrow(ProvisioningIdentityError);
-      await expect(assertProvisioningIdentity(as(who))).rejects.toThrow(new RegExp(`the session is "${who}", not crewflow`));
-    }
-  });
-
+describe('ReconnectingPgClient.invalidate (the wake listener\'s reconnecting session)', () => {
   it('invalidate(): the next acquire opens a fresh connection and runs onConnect again (no backoff); a stale client is ignored', async () => {
     const created: FakeClient[] = [];
     let connects = 0;
@@ -145,15 +136,12 @@ describe('per-cycle identity re-check (Agent 3): the session must still be crewf
 });
 
 /**
- * Agent 5's review — in-process equivalents of the superseded provisioner process tests that need no database (the
- * database ones are in workspace-provisioning-owner-login.integration.spec.ts):
- *   opt-in 3a / 3b ("not enabled → exit 0 before any connection"): there is no on/off switch in-process; the replacement
- *     guarantee is that the switch itself is REFUSED on the Worker by the runtime guard, a pure check that runs before the
- *     Worker opens any connection (main.ts: assertRuntimeDatabaseIdentity before the identity probe);
- *   opt-in 4 ("an invalid switch or interval refuses, names the variable only, opens no connection"): the interval parser
- *     refuses before startWorkspaceProvisioningLoops is ever called.
+ * Agent 5's review, in-process equivalents that need no database. Part C4 (owner decision 2026-12-11): the Worker no longer
+ * provisions, and both the old provisioner switch and its interval are REFUSED by name on the Worker by the runtime guard,
+ * a pure check that runs before the Worker opens any connection (main.ts: assertRuntimeDatabaseIdentity before the
+ * identity probe).
  */
-describe('in-process provisioning configuration (opt-in 3a / 3b / 4 equivalents)', () => {
+describe('retired provisioning configuration is refused on the Worker', () => {
   it('3a/3b: CREWFLOW_PROVISIONER_ENABLED (true, false, anything) is refused on the Worker by name, before any connection', () => {
     for (const value of ['true', 'false', 'yes']) {
       expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: value }, 'worker')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
@@ -161,20 +149,12 @@ describe('in-process provisioning configuration (opt-in 3a / 3b / 4 equivalents)
     expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: '' }, 'worker')).toBeNull();
   });
 
-  it('4: an invalid WORKSPACE_PROVISIONER_INTERVAL_SECONDS refuses (ProvisionerConfigError), names the variable only', () => {
-    for (const value of ['4', '3601', '5s', '1e1', 'S3cret']) {
-      let message = '';
-      try {
-        resolveInProcessProvisioningInterval({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value });
-      } catch (error) {
-        expect(error).toBeInstanceOf(ProvisionerConfigError);
-        message = (error as Error).message;
-      }
-      expect(message).toMatch(/^WORKSPACE_PROVISIONER_INTERVAL_SECONDS must be a whole number of seconds from 5 to 3600/);
-      expect(message).not.toContain('S3cret');
+  it('C4: WORKSPACE_PROVISIONER_INTERVAL_SECONDS (any value, a valid one included) is refused by name, the value never echoed', () => {
+    for (const value of ['300', '5', '4', 'S3cret']) {
+      const refusal = runtimeEnvRefusal({ NODE_ENV: 'development', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, 'worker');
+      expect(refusal?.name).toBe('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+      expect(JSON.stringify(refusal)).not.toContain('S3cret');
     }
-    expect(resolveInProcessProvisioningInterval({})).toEqual({ intervalSeconds: 300, intervalMs: 300_000, maxIntervalMs: 1_200_000 });
-    expect(resolveInProcessProvisioningInterval({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5' })).toEqual({ intervalSeconds: 5, intervalMs: 5_000, maxIntervalMs: 20_000 });
   });
 });
 
@@ -183,7 +163,7 @@ describe('in-process provisioning configuration (opt-in 3a / 3b / 4 equivalents)
  * separate provisioner (`rab-worker:provision`). The Worker provisions in-process; under `concurrently --kill-others` the
  * separate process exiting (not enabled → exit 0, or refused by the owner-login boot gates) stopped the whole dev stack.
  */
-describe('root yarn start: the Worker provisions in-process; no separate provisioner process', () => {
+describe('root yarn start: no separate provisioner process', () => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const rootPackage = require('../../../../../package.json') as { scripts: Record<string, string> };
 
