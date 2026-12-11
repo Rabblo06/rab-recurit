@@ -14,6 +14,8 @@ import { PasswordHashingService } from '../engine/core-modules/auth/services/pas
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
+import { markNewWorkspaceInitial } from '../engine/core-modules/upgrade/upgrade-migration.service';
+import { syncStandardObjectsForNewWorkspace } from '../engine/metadata/standard-objects/standard-objects-new-workspace';
 import { ManagerWorkspace } from '../modules/manager-workspace/entities/manager-workspace.entity';
 import { ROLE_DEFS } from '../modules/manager/services/manager.service';
 import { STAFF_ROLE_KEY, STAFF_ROLE_PERMISSIONS } from '../modules/staff/services/staff.service';
@@ -165,6 +167,11 @@ export class SeedQaCommand extends CommandRunner {
           // As ManagerWorkspaceService.create writes it: the schema is built next, on the server path.
           schemaStatus: 'CREATING',
         });
+        // The same setup as a normal create (ManagerWorkspaceService.createFor): its standard objects, then its is_initial
+        // logbook row, in this transaction, so the seeded workspace reads as adopted at the current version.
+        const query = (sql: string, parameters?: unknown[]) => m.query(sql, parameters) as Promise<unknown[]>;
+        await syncStandardObjectsForNewWorkspace(query, workspace);
+        await markNewWorkspaceInitial(query, workspace);
       }
       workspaceId = workspace.id;
       // Part C1: the workspace's schema, built the way the API builds it (core.provision_workspace, server path; the same
