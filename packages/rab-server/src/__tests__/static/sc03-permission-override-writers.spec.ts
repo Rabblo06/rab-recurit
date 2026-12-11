@@ -94,6 +94,7 @@ function definerFunctionsWriting(text: string): string[] {
 describe('SC-03 permission overrides: content fingerprint in the version vector, every writer known', () => {
   const vector = (fingerprint: string): SecurityVersionVector => ({
     sessionVersion: 1, userVersion: 2, rolePermissionVersion: 3, workspaceMembershipVersion: 4, platformAdminVersion: 0, organisationVersion: 5, permissionOverrideFingerprint: fingerprint,
+    roleWideCatalogueFingerprint: '0-0',
   });
   const env = { get: (k: string) => ({ NODE_ENV: 'test', APP_SECRET: 'a'.repeat(64), AUTH_CONTEXT_CACHE_ENABLED: true } as Record<string, unknown>)[k] };
   const cache = new AuthContextCacheService(env as unknown as EnvironmentService, { client: {} } as unknown as AuthCacheRedisClientProvider);
