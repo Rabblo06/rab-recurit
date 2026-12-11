@@ -5,10 +5,11 @@
  */
 const mockClients = { created: 0, ended: 0, failFirst: 0, cannotSet: false };
 
-jest.mock('@rab/server/database/postgres/index', () => ({
-  pgClientConfig: () => ({}),
-  probePgSessionAffinity: async () => ({ pidA: 1, pidB: 2 }),
-  createPgClient: () => {
+// The injected PostgreSQL helpers (main.ts binds the real ones): every identity session is counted.
+const fakePg = {
+  clientConfig: () => ({}),
+  probeSessionAffinity: async () => ({ pidA: 1, pidB: 2 }),
+  createClient: () => {
     mockClients.created += 1;
     return {
       on: () => undefined,
@@ -23,9 +24,9 @@ jest.mock('@rab/server/database/postgres/index', () => ({
         return { rows: [{ who: 'crewflow' }] };
       },
       end: async () => void (mockClients.ended += 1),
-    };
+    } as never;
   },
-}));
+};
 jest.mock('./workspace-core-orphans.job', () => ({ runWorkspaceCoreOrphanCycle: jest.fn() }));
 jest.mock('./workspace-schema-drift.job', () => ({ runWorkspaceSchemaDriftCycle: jest.fn() }));
 
@@ -36,7 +37,7 @@ const logger = { log: () => undefined, warn: () => undefined, error: () => undef
 
 function start(registered: string[]) {
   const runtime = { every: (loop: { name: string }) => void registered.push(loop.name), isShuttingDown: false };
-  return startWorkspaceDailyCheckLoops({ pg: {} as never, endpoint: 'primary', runtime: runtime as never, logger, actAsCrewflow: true });
+  return startWorkspaceDailyCheckLoops({ pg: fakePg, endpoint: 'primary', runtime: runtime as never, logger, actAsCrewflow: true });
 }
 
 describe('startWorkspaceDailyCheckLoops: the start-up identity gate (C4) under the in-process retry (F3)', () => {
@@ -64,7 +65,7 @@ describe('startWorkspaceDailyCheckLoops: the start-up identity gate (C4) under t
   it('actAsCrewflow false (tests driving the loops by hand): no identity session at start-up', async () => {
     const registered: string[] = [];
     const runtime = { every: (loop: { name: string }) => void registered.push(loop.name), isShuttingDown: false };
-    await startWorkspaceDailyCheckLoops({ pg: {} as never, endpoint: 'primary', runtime: runtime as never, logger, actAsCrewflow: false });
+    await startWorkspaceDailyCheckLoops({ pg: fakePg, endpoint: 'primary', runtime: runtime as never, logger, actAsCrewflow: false });
     expect(mockClients.created).toBe(0);
     expect(registered).toEqual(['workspace schema drift', 'workspace core orphans']);
   });

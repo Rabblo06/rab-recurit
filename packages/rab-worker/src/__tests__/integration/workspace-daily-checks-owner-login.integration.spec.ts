@@ -3,10 +3,10 @@ import { randomBytes } from 'node:crypto';
 import { Client } from 'pg';
 
 import { resolveIntegrationTestDatabase } from '@rab/server/database/typeorm/core/test-database-guard';
-import { resolvePgEnvironmentCached } from '@rab/server/database/postgres/index';
+import { createPgClient, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, ResolvedPgEnvironment } from '@rab/server/database/postgres/index';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { ReconnectingPgClient } from '../../core/database/reconnecting-pg-client';
-import { actAsProvisioningRole, ProvisioningIdentityError, startWorkspaceDailyCheckLoops } from '../../queues/rab-maintenance/workspace-daily-checks.loops';
+import { actAsProvisioningRole, DailyChecksPg, ProvisioningIdentityError, startWorkspaceDailyCheckLoops } from '../../queues/rab-maintenance/workspace-daily-checks.loops';
 
 /**
  * Part C4 (owner decision 2026-12-11): re-homed from workspace-provisioning-owner-login.integration.spec.ts. The Worker no
@@ -25,6 +25,14 @@ import { actAsProvisioningRole, ProvisioningIdentityError, startWorkspaceDailyCh
  * opt-in 2 (the production loop configuration) and the per-cycle identity re-check: the lock, the loop and the long-lived
  * session no longer exist (each daily check opens its own session, which actAsProvisioningRole verifies after SET ROLE).
  */
+
+/** The real PostgreSQL helpers bound to one resolved environment, exactly as main.ts injects them. */
+const boundPg = (resolved: ResolvedPgEnvironment): DailyChecksPg => ({
+  clientConfig: (request) => pgClientConfig(resolved, request),
+  createClient: (request) => createPgClient(resolved, request),
+  probeSessionAffinity: (config, options) => probePgSessionAffinity(config, options),
+});
+
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 jest.setTimeout(120_000);
@@ -105,12 +113,12 @@ describeIfDb('C4: the Worker daily workspace checks on the owner login (integrat
     const runtime = (registered: string[]) => ({ every: (def: { name: string }) => void registered.push(def.name), isShuttingDown: false }) as never;
     const refused: string[] = [];
     const pg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: withUser(process.env.TEST_DATABASE_URL!, noSetRole, noSetPassword) }, { processRole: 'worker' });
-    await expect(startWorkspaceDailyCheckLoops({ pg, endpoint: 'primary', runtime: runtime(refused), logger, actAsCrewflow: true })).rejects.toThrow(/cannot act as crewflow/);
+    await expect(startWorkspaceDailyCheckLoops({ pg: boundPg(pg), endpoint: 'primary', runtime: runtime(refused), logger, actAsCrewflow: true })).rejects.toThrow(/cannot act as crewflow/);
     expect(refused).toEqual([]);
     // The owner login passes the same gate and registers the two daily loops.
     const started: string[] = [];
     const ownerPg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: ownerUrl }, { processRole: 'worker' });
-    await startWorkspaceDailyCheckLoops({ pg: ownerPg, endpoint: 'primary', runtime: runtime(started), logger, actAsCrewflow: true });
+    await startWorkspaceDailyCheckLoops({ pg: boundPg(ownerPg), endpoint: 'primary', runtime: runtime(started), logger, actAsCrewflow: true });
     expect(started).toEqual(['workspace schema drift', 'workspace core orphans']);
   });
 });

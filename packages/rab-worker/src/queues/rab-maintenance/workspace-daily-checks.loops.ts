@@ -1,6 +1,4 @@
-import type { Client } from 'pg';
-
-import { createPgClient, pgClientConfig, probePgSessionAffinity, ResolvedPgEnvironment } from '@rab/server/database/postgres/index';
+import type { Client, ClientConfig } from 'pg';
 
 import { ClusterIntervalLease, clusterLeasedLoop } from '../../core/scheduler/cluster-interval-lease';
 import { WorkerRuntime } from '../../core/runtime/worker-runtime';
@@ -98,8 +96,28 @@ export interface DailyChecksLogger {
   error(message: string): void;
 }
 
+/** One daily-check connection: always session-affine (the SET ROLE must stick), on the given endpoint. */
+export interface DailyChecksConnectionRequest {
+  endpoint: 'primary' | 'elevated';
+  purpose: 'probe' | 'drift' | 'orphans';
+  sessionAffinity: true;
+  statementTimeoutMs: number;
+  queryTimeoutMs?: number;
+}
+
+/**
+ * The Worker's PostgreSQL helpers bound to its resolved environment (main.ts binds pgClientConfig / createPgClient /
+ * probePgSessionAffinity from @rab/server/database/postgres). Injected so this file has no deep import into rab-server
+ * (tools/check-import-boundaries.cjs: the moved loops must not add a worker-deep-import edge).
+ */
+export interface DailyChecksPg {
+  clientConfig(request: DailyChecksConnectionRequest): ClientConfig;
+  createClient(request: DailyChecksConnectionRequest): Client;
+  probeSessionAffinity(config: ClientConfig, options: { label: string }): Promise<unknown>;
+}
+
 export interface WorkspaceDailyChecksOptions {
-  pg: ResolvedPgEnvironment;
+  pg: DailyChecksPg;
   endpoint: 'primary' | 'elevated';
   runtime: WorkerRuntime;
   logger: DailyChecksLogger;
@@ -116,15 +134,15 @@ export interface WorkspaceDailyChecksOptions {
 export async function startWorkspaceDailyCheckLoops(options: WorkspaceDailyChecksOptions): Promise<void> {
   const { pg, endpoint, runtime, logger } = options;
   const onConnect = options.actAsCrewflow ? async (client: Client) => void (await actAsProvisioningRole(client)) : undefined;
-  const driftConfig = pgClientConfig(pg, { endpoint, purpose: 'drift', sessionAffinity: true, statementTimeoutMs: 60_000 });
+  const driftConfig = pg.clientConfig({ endpoint, purpose: 'drift', sessionAffinity: true, statementTimeoutMs: 60_000 });
 
   // The start-up gate the provisioning boot step used to be: the session SET ROLE must stick (security review L-3: the live
   // two-connection probe), and the login must be able to act as crewflow, before any loop is registered.
-  await probePgSessionAffinity(pgClientConfig(pg, { endpoint, purpose: 'probe', sessionAffinity: true, statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }), {
+  await pg.probeSessionAffinity(pg.clientConfig({ endpoint, purpose: 'probe', sessionAffinity: true, statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }), {
     label: 'the workspace daily-check session',
   });
   if (onConnect) {
-    const client = createPgClient(pg, { endpoint, purpose: 'drift', sessionAffinity: true, statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 });
+    const client = pg.createClient({ endpoint, purpose: 'drift', sessionAffinity: true, statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 });
     client.on('error', () => undefined);
     try {
       await client.connect();
@@ -160,7 +178,7 @@ export async function startWorkspaceDailyCheckLoops(options: WorkspaceDailyCheck
       lease: options.dailyLease,
       run: async () => {
         // Report only (owner decision pending on repair): counts per workspace / table / column, never ids or values.
-        const r = await runWorkspaceCoreOrphanCycle(() => createPgClient(pg, { endpoint, purpose: 'orphans', sessionAffinity: true, statementTimeoutMs: 60_000 }), onConnect);
+        const r = await runWorkspaceCoreOrphanCycle(() => pg.createClient({ endpoint, purpose: 'orphans', sessionAffinity: true, statementTimeoutMs: 60_000 }), onConnect);
         for (const f of r.findings) logger.warn(`workspace core orphans: workspace=${f.workspaceId} ${f.table}.${f.column} -> ${f.target}: ${f.rows} row(s)`);
         for (const e of r.errors) logger.warn(`workspace core orphans: workspace=${e.workspaceId} ${e.detail}`);
         logger.log(`workspace core orphans: checked=${r.checked} findings=${r.findings.length} errors=${r.errors.length}`);

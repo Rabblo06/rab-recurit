@@ -4,11 +4,6 @@
  * no longer provisions; these two loops moved, unchanged, to workspace-daily-checks.loops.ts. No database: the
  * connection, gate and cycle modules are replaced; only the loop registration is under test.
  */
-jest.mock('@rab/server/database/postgres/index', () => ({
-  createPgClient: jest.fn(),
-  pgClientConfig: jest.fn(() => ({})),
-  probePgSessionAffinity: jest.fn(async () => undefined),
-}));
 jest.mock('./workspace-schema-drift.job', () => ({ runWorkspaceSchemaDriftCycle: jest.fn(async () => ({ findings: [], checked: 2, ok: 2, notReady: 0 })) }));
 jest.mock('./workspace-core-orphans.job', () => ({ runWorkspaceCoreOrphanCycle: jest.fn(async () => ({ findings: [], errors: [], checked: 2 })) }));
 
@@ -30,7 +25,8 @@ type Loop = { name: string; intervalMs: number; run: () => Promise<boolean | voi
 async function register(dailyLease?: ClusterIntervalLease): Promise<Map<string, Loop>> {
   const loops = new Map<string, Loop>();
   await startWorkspaceDailyCheckLoops({
-    pg: {} as never,
+    // The injected PostgreSQL helpers: no connection is opened (actAsCrewflow false, the cycles are mocked).
+    pg: { clientConfig: jest.fn(() => ({})), createClient: jest.fn(), probeSessionAffinity: jest.fn(async () => undefined) },
     endpoint: 'primary',
     runtime: { every: (def: Loop) => loops.set(def.name, def), isShuttingDown: false } as never,
     logger: { log: () => undefined, warn: () => undefined, error: () => undefined },

@@ -29,7 +29,7 @@ import { isProductionProcess, runDatabaseBootGates } from '@rab/server/database/
 import { coreDataSourceOptions } from '@rab/server/database/typeorm/core/core.datasource';
 import { installSessionRoleResetOnDataSource } from '@rab/server/database/postgres/session-role-reset';
 import { securityReady, startSecurityPostureMonitoring } from '@rab/server/engine/core-modules/health/security-readiness';
-import { createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
+import { createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { QrImageService } from '@rab/server/modules/attendance/services/qr-image.service';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -831,7 +831,11 @@ async function bootstrap(): Promise<void> {
   // wake-listener identity). Their own identity gate (session probe + SET ROLE crewflow on one short-lived session) runs
   // inside this step, before any loop is registered: a login that cannot act as crewflow refuses to start here.
   await bootStep('workspace daily checks', () => startWorkspaceDailyCheckLoops({
-    pg,
+    pg: {
+      clientConfig: (request) => pgClientConfig(pg, request),
+      createClient: (request) => createPgClient(pg, request),
+      probeSessionAffinity: (config, options) => probePgSessionAffinity(config, options),
+    },
     endpoint: 'primary',
     runtime: provisioningRuntime,
     logger,
