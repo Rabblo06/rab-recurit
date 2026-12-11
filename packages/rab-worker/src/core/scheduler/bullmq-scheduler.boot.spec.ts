@@ -76,10 +76,10 @@ jest.mock('./scheduler-manager', () => ({
         mockManagers.verifyFailures -= 1;
         throw Object.assign(new Error('Connection is closed.'), {});
       }
-      return { present: [], missing: [] };
+      return { present: [], missing: [], disabled: [], everyMs: {} };
     }
     async reconcile() {
-      return { upserted: [], removedStale: [], disabled: [], foreignUntouched: [] };
+      return { upserted: [], removedStale: [], disabled: [], foreignUntouched: [], everyMs: {} };
     }
     startPeriodicVerify() {}
     startPeriodic() {}
@@ -99,6 +99,8 @@ const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
 const registry = { get: () => ({ handler: jest.fn() }), scan: () => jest.fn() };
 const redis = {
   multi: () => ({ hset: () => ({ expire: () => ({ exec: async () => [] }) }), hincrby: () => ({}) }),
+  // Idle-quiet B1: the outbox sweep backoff resets on every Redis 'ready' (never emitted here).
+  on: () => undefined,
 };
 const runtime = { enableSchedulerProgress: () => undefined, markReconcileOk: () => undefined };
 

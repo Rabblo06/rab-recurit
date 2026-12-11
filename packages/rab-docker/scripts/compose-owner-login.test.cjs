@@ -467,25 +467,26 @@ test('O3 / Part B3: the removed upgrade-failure choices, the scheduler keys and 
 
 test('notification delivery (owner decision 2026-11-06): committed in compose, never re-entered in an env file', () => {
   for (const key of ['WORKER_FAST_PUBLISH_NOTIFY', 'WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS']) {
-    for (const value of ['true', 'false', '2', '30']) {
+    for (const value of ['true', 'false', '2', '30', '300']) {
       assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout
 ${key}=${value}`), new RegExp(`${key}: committed in the compose files`));
       assertRefused(lintEnvText('database', `${DATABASE_OK}
 ${key}=${value}`), new RegExp(`${key}: committed in the compose files`));
     }
   }
-  assert.deepEqual({ ...gate.NOTIFICATION_DELIVERY }, { WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30' });
+  assert.deepEqual({ ...gate.NOTIFICATION_DELIVERY }, { WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300' });
 });
 
 test('notification delivery: the committed values are valid for the code (bounds and switch read from the TypeScript source)', () => {
   const intervals = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/worker-scan-intervals.ts'), 'utf8');
-  const m = /WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS:\s*s\('email-dispatch',\s*(\d+),\s*(\d+),\s*(\d+)\)/.exec(intervals);
+  const m = /WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS:\s*s\('email-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(intervals);
   assert.ok(m, 'email-dispatch interval setting not found in worker-scan-intervals.ts');
-  const [, def, min, max] = m.map(Number);
+  const [def, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
   const committed = Number(gate.NOTIFICATION_DELIVERY.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS);
-  assert.ok(committed >= min && committed <= max, `30 s must lie within the code bounds ${min}-${max}`);
-  // The code defaults stay as they are (development and tests keep 2 s and false); production commits its own values.
-  assert.equal(def, 2);
+  assert.ok(committed >= min && committed <= max, `300 s must lie within the code bounds ${min}-${max}`);
+  // Idle-quiet B1: the code default is the 300 s safety sweep too (interval mode, development and tests, keeps the old 2 s
+  // poll: rab-worker scheduler-plan.ts); fast publish stays false by default.
+  assert.equal(def, 300);
   const vars = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/environment-variables.ts'), 'utf8');
   // X3.1: strict (exactly true / false; a typo refuses to boot), default still false.
   assert.match(vars, /@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)\s*@IsBoolean\(\{ message: STRICT_BOOLEAN_MESSAGE \}\)\s*WORKER_FAST_PUBLISH_NOTIFY: boolean = false;/);
@@ -561,7 +562,7 @@ test('Phase D switches: the committed values are valid for the code (bounds, mod
 });
 
 test('pay-statement sweep (owner decision 2026-11-11, J1a): committed in compose, never re-entered in an env file', () => {
-  assert.deepEqual({ ...gate.STATEMENT_DISPATCH }, { WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '30' });
+  assert.deepEqual({ ...gate.STATEMENT_DISPATCH }, { WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '300' });
   // Every value, the committed one and the 5 s code default included: an env-file copy would duplicate or silently undo it.
   for (const value of ['1', '5', '30', '300']) {
     assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout
@@ -571,14 +572,14 @@ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS=${value}`), /WORKER_SHIFT_STATE
   }
 });
 
-test('pay-statement sweep: 30 s is valid for the code (bounds read from the TypeScript source; the 5 s default stays)', () => {
+test('pay-statement sweep: 300 s is valid for the code (bounds read from the TypeScript source; idle-quiet B1 default 300 s)', () => {
   const intervals = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/worker-scan-intervals.ts'), 'utf8');
   const m = /WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:\s*s\('shift-statement-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(intervals);
   assert.ok(m, 'shift-statement-dispatch interval setting not found in worker-scan-intervals.ts');
   const [def, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
   const committed = Number(gate.STATEMENT_DISPATCH.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS);
-  assert.ok(Number.isInteger(committed) && committed >= min && committed <= max, `30 s must lie within the code bounds ${min}-${max}`);
-  assert.equal(def, 5, 'development and tests keep the 5 s code default');
+  assert.ok(Number.isInteger(committed) && committed >= min && committed <= max, `300 s must lie within the code bounds ${min}-${max}`);
+  assert.equal(def, 300, 'idle-quiet B1: the code default is the safety sweep (interval mode keeps the old 5 s poll)');
 });
 
 test('Phase D switches: the gate and the image-compose verifier enforce the same values', () => {
@@ -833,21 +834,21 @@ test('SJ-05: the gate and production env validation refuse the same claim / disp
 });
 
 // Phase X J2 (S0-J SJ-03): the push / realtime sweep rule once the feature is switched on.
-test('J2: the rule values (push 30 s by the owner rule 2026-11-06; realtime not pinned) and the verifier mirrors them', () => {
+test('J2: the rule values (push 300 s: owner rule 2026-11-06 + idle-quiet B1 safety sweep; realtime not pinned) and the verifier mirrors them', () => {
   assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.key, 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS');
-  assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.value, '30');
+  assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.value, '300');
   assert.equal(gate.FEATURE_SWEEPS.REALTIME_ENABLED.key, 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS');
   assert.equal(gate.FEATURE_SWEEPS.REALTIME_ENABLED.value, null);
   const verifier = require('../staging/verify-image-compose.cjs');
   assert.deepEqual(JSON.parse(JSON.stringify(verifier.FEATURE_SWEEPS)), JSON.parse(JSON.stringify(gate.FEATURE_SWEEPS)));
 });
 
-test('J2: 30 s lies within the push sweep bounds read from the TypeScript source; the switches parse exactly as the code does', () => {
+test('J2: 300 s lies within the push sweep bounds read from the TypeScript source; the switches parse exactly as the code does', () => {
   const src = (rel) => fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment', rel), 'utf8');
-  const m = /WORKER_PUSH_DISPATCH_INTERVAL_SECONDS:\s*s\('push-dispatch',\s*(\d+),\s*(\d+),\s*(\d+)\)/.exec(src('worker-scan-intervals.ts'));
+  const m = /WORKER_PUSH_DISPATCH_INTERVAL_SECONDS:\s*s\('push-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(src('worker-scan-intervals.ts'));
   assert.ok(m, 'push-dispatch interval setting not found');
-  const [, , min, max] = m.map(Number);
-  assert.ok(30 >= min && 30 <= max);
+  const [, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
+  assert.ok(300 >= min && 300 <= max);
   const vars = src('environment-variables.ts');
   for (const flag of ['PUSH_ENABLED', 'REALTIME_ENABLED']) {
     // X3.1: strictBoolean (exactly true / false), the same values SWITCH_VALUES accepts.
@@ -855,7 +856,7 @@ test('J2: 30 s lies within the push sweep bounds read from the TypeScript source
   }
 });
 
-test('J2 featureSweepProblems: push on needs 30 s on BOTH services; the switch must match; off enforces nothing', () => {
+test('J2 featureSweepProblems: push on needs 300 s on BOTH services; the switch must match; off enforces nothing', () => {
   const f = gate.featureSweepProblems;
   assert.deepEqual(f({}, {}), []);
   assert.deepEqual(f({ PUSH_ENABLED: 'false' }, { PUSH_ENABLED: 'false' }), []);
@@ -865,21 +866,21 @@ test('J2 featureSweepProblems: push on needs 30 s on BOTH services; the switch m
     assertRefused(f({ PUSH_ENABLED: 'false' }, { REALTIME_ENABLED: bad }), /rab-worker: REALTIME_ENABLED must be exactly true or false/);
   }
   const on = { PUSH_ENABLED: 'true' };
-  assertRefused(f(on, on), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the compose files \(owner rule 2026-11-06\); it is ""/);
-  assertRefused(f(on, on), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
-  assertRefused(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '2' }), /rab-worker: PUSH_ENABLED=true needs .*it is "2"/);
+  assertRefused(f(on, on), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the compose files \(owner rule 2026-11-06, idle-quiet B1\); it is ""/);
+  assertRefused(f(on, on), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
+  assertRefused(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }), /rab-worker: PUSH_ENABLED=true needs .*it is "30"/);
   assertRefused(f(on, {}), /PUSH_ENABLED differs between rab-api and rab-worker/);
-  assert.deepEqual(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }), []);
+  assert.deepEqual(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }), []);
   const rt = { REALTIME_ENABLED: 'true' };
   assertRefused(f({ ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '2' }, { ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '10' }), /REALTIME_ENABLED=true: WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs between rab-api and rab-worker/);
   assertRefused(f({ ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '5' }, rt), /WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs/);
-  assert.deepEqual(f(rt, rt), []); // unset on both = the same 2 s default on both (the value itself is the owner's decision)
+  assert.deepEqual(f(rt, rt), []); // unset on both = the same 300 s default on both (the value itself is the owner's decision)
   assertRefused(f(rt, {}), /REALTIME_ENABLED differs between rab-api and rab-worker/);
 });
 
 test('J2: the push and realtime sweep intervals are never accepted from an env file', () => {
   for (const key of ['WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS']) {
-    for (const value of ['2', '30']) {
+    for (const value of ['2', '30', '300']) {
       assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${key}=${value}`), new RegExp(`${key}: commit it in the compose files on rab-api and rab-worker`));
     }
   }

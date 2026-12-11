@@ -53,6 +53,8 @@
 import type { LedgerAttribution } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
 import { UpgradeCommand, UpgradeCommandHost, UpgradeCommandResult } from './upgrade-commands/upgrade-command';
 import { createUpgradeCommandHost } from './upgrade-command-host';
+import { isOrganisationCommand } from './upgrade-commands/organisation-upgrade-command';
+import { heldBackOrganisations, OrganisationStepReport, runOrganisationStep } from './organisation-command-runner';
 import type { WorkspaceUpgradeCommand } from './upgrade-commands/workspace-upgrade-command';
 import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from './upgrade-commands/registry';
 import {
@@ -139,7 +141,13 @@ export interface UpgradeRunReport {
   adoptedFrom: string | null;
   recorded: RecordedStep[];
   /** Set when an upgrade COMMAND (instance, or a workspace step / adoption) failed after every migration applied (warn and serve). */
-  commandFailure: { name: string; errorName: string; workspaceId?: string } | null;
+  commandFailure: { name: string; errorName: string; workspaceId?: string; organisationId?: string } | null;
+  /**
+   * §75 extension: the organisation command passes of this start (step names, organisation ids and error classes only). A
+   * failed organisation is held back on its own (recorded in core.upgrade_organisation_step, retried alone by the next start);
+   * it never stops the start or the workspace pass, and is reported like a failed workspace (warn and serve, exit 70).
+   */
+  organisations: OrganisationStepReport[];
   /** Part C3: an instance command wrote, kept or lifted a workspace block marker (the resolver cache epoch must be bumped). */
   commandBlockChanged: boolean;
   /**
@@ -196,9 +204,11 @@ export class UpgradeRun {
    * exact branch below that turns `fresh` on for a CURRENT chain. Read by migrationsOnlyFreshInstall (the D6 auto-bind).
    */
   private migrationsOnlyFresh = false;
+  /** §75 extension: organisation command steps that ran their full pass this start (their held-back retry waits for the next). */
+  private readonly organisationStepsRun = new Set<string>();
 
   constructor(private readonly options: UpgradeRunOptions) {
-    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, commandBlockChanged: false, deferred: [], workspaces: null };
+    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, organisations: [], commandBlockChanged: false, deferred: [], workspaces: null };
   }
 
   private get registry() {
@@ -603,6 +613,7 @@ export class UpgradeRun {
       if (version !== codeVersion && this.minorResumed === 'ok') continue;
       if (!(await this.runInstanceSteps(session, version))) return;
     }
+    await this.retryHeldBackOrganisations(session);
     await this.runWorkspacePass(session);
     if (!this.report.commandFailure && !this.report.deferred.length) log(`upgrade logbook: ${codeVersion} complete`);
   }
@@ -625,7 +636,14 @@ export class UpgradeRun {
       try {
         if (this.options.testFailCommand && this.options.testFailCommand === command.name) throw Object.assign(new Error('test seam: forced command failure'), { name: 'TestCommandFailure' });
         log(`upgrade command ${name}: running`);
-        result = await command.run({
+        if (isOrganisationCommand(command)) {
+          // §75 extension: one transaction per organisation; a failed organisation is held back, never a failed step.
+          this.noteOrganisations(
+            await runOrganisationStep(session, command, { codeVersion, stepName: name, mode: 'full', dryRun: false, forced: force || forcedSteps.has(name), log }),
+          );
+          this.organisationStepsRun.add(name);
+          result = undefined;
+        } else result = await command.run({
           query: session.query,
           log,
           host: this.options.host ?? createUpgradeCommandHost(),
@@ -660,6 +678,45 @@ export class UpgradeRun {
       this.report.recorded.push({ name, status: 'completed', attempt });
     }
     return true;
+  }
+
+  /** §75 extension: a pass's report; a held-back organisation is reported like a failed workspace (warn and serve, exit 70). */
+  private noteOrganisations(report: OrganisationStepReport): void {
+    this.report.organisations.push(report);
+    const firstFailure = report.failed[0];
+    if (!firstFailure) return;
+    if (!this.report.commandFailure) this.report.commandFailure = { name: report.step, errorName: firstFailure.errorClass, organisationId: firstFailure.organisationId };
+    this.options.log(
+      `ERROR: ${report.failed.length} organisation(s) did not complete ${report.step} and are held back (rolled back, recorded failed); every other organisation and every workspace go on, so the API serves with upgrade:"failed" (exit 70). The next start retries only them.`,
+    );
+  }
+
+  /**
+   * §75 extension: every start retries the organisations an organisation command held back, for every release this code knows
+   * (the registry is cumulative), once the step's own logbook row is completed and the step did not already run this start.
+   * Runs after the instance steps, before the workspace pass. A structural failure of a retry is reported (warn and serve);
+   * it never stops the workspace pass.
+   */
+  private async retryHeldBackOrganisations(session: UpgradeSession): Promise<void> {
+    const { codeVersion, force, log } = this.options;
+    const seen = new Set<string>();
+    for (const version of this.versions) {
+      for (const command of commandsForVersion(version, this.registry)) {
+        if (!isOrganisationCommand(command)) continue;
+        const name = commandStepName(version, command);
+        if (seen.has(name) || this.organisationStepsRun.has(name)) continue;
+        seen.add(name);
+        if (!(await withUpgradeScope(session, 'status', (q) => isLastAttemptCompleted(q, { name, workspaceId: null })))) continue;
+        if (!(await heldBackOrganisations(session, name)).length) continue;
+        try {
+          this.noteOrganisations(await runOrganisationStep(session, command, { codeVersion, stepName: name, mode: 'held-back', dryRun: false, forced: force, log }));
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : 'Error';
+          if (!this.report.commandFailure) this.report.commandFailure = { name, errorName };
+          log(`ERROR: the retry of ${name}'s held-back organisations failed (${errorName}); they stay held back. The API serves with upgrade:"failed" (exit 70); the next start retries them.`);
+        }
+      }
+    }
   }
 
   /** Part D: adoption (adoption release) + the code version's workspace commands, per workspace. Never throws for one workspace. */

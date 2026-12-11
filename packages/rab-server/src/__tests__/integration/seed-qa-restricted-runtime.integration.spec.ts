@@ -8,6 +8,7 @@ import { AuditAction } from '../../engine/core-modules/audit/audit.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { businessTable } from './helpers/hws-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { trackFixtureOrganisation } from './helpers/fixture-workspace-tracker';
 
 const describeIfDb = integrationTestDatabaseReady() ? describe : describe.skip;
 const QA_ORGANISATION_SLUG = 'adolphus-qa';
@@ -73,6 +74,10 @@ describeIfDb('seed-qa under the restricted runtime role (integration)', () => {
   });
 
   afterAll(async () => {
+    // The QA organisation this file's seed-qa runs created (beforeAll asserts it did not exist): the per-file environment drops
+    // its workspace's schema and READY registry row when the file is done. seed-qa writes no logbook row for that workspace,
+    // so left behind it reads as not adopted and turns the upgrade status of every later file to failed.
+    if (admin?.isInitialized) for (const o of await qaOrganisations().catch(() => [])) trackFixtureOrganisation(o.id);
     await admin?.destroy();
     await moduleRef?.close();
   });
