@@ -27,8 +27,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * The SQL is frozen here as literals. It is never derived from encrypted-column-envelope.ts: that list stays frozen with
  * 1786719960000, which still creates this CHECK on a fresh install before this migration drops it.
  */
-export class DropSmtpPasswordEncrypted1786723800000 implements MigrationInterface {
-  name = 'DropSmtpPasswordEncrypted1786723800000';
+export class DropSmtpPasswordEncrypted1786724300000 implements MigrationInterface {
+  name = 'DropSmtpPasswordEncrypted1786724300000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE core.platform_config DROP CONSTRAINT IF EXISTS platform_config_smtp_password_envelope_check`);

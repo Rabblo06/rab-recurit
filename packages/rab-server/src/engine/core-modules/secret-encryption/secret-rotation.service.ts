@@ -20,7 +20,7 @@ export type SecretClassification = 'active' | 'needs-rotation' | 'unreadable';
  *                      closed: a kid is never declared retirable while any TOTP row still uses it).
  */
 // Decision 105 (owner, 2026-12-09): the SMTP password is no longer a target: its core.platform_config column is dropped
-// (DropSmtpPasswordEncrypted1786723800000). A checkpoint saved at the old target resumes nothing (a full, idempotent pass),
+// (DropSmtpPasswordEncrypted1786724300000). A checkpoint saved at the old target resumes nothing (a full, idempotent pass),
 // and naming it in `--target` is refused as unknown.
 export const ENCRYPTED_COLUMN_TARGETS = ['push_token', 'totp_secret'] as const;
 export type EncryptedColumnTarget = (typeof ENCRYPTED_COLUMN_TARGETS)[number];

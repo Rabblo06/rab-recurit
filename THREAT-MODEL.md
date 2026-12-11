@@ -13057,7 +13057,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
 
-## Decision 105: the stored SMTP password is removed, code first, then the column dropped (branch agent4/drop-smtp-password, 2026-12-09; NEW SQL DropSmtpPasswordEncrypted1786723800000, owner review first; the owner takes a backup first)
+## Decision 105: the stored SMTP password is removed, code first, then the column dropped (branch agent4/drop-smtp-password, 2026-12-09; NEW SQL DropSmtpPasswordEncrypted1786724300000, owner review first; the owner takes a backup first)
 
 - **Asset:** the org's SMTP relay password, stored AES-GCM-encrypted in `core.platform_config.smtp_password_encrypted`.
   It was never used to send mail (real sends use `EMAIL_SMTP_*`, and the admin test takes the password typed in each

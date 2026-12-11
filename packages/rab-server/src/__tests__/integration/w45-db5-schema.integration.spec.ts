@@ -819,7 +819,7 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       const v = (await admin.query(
         `SELECT conname, convalidated FROM pg_constraint WHERE conname LIKE '%envelope_check' ORDER BY 1`,
       )).rows;
-      // Decision 105 (DropSmtpPasswordEncrypted1786723800000): platform_config.smtp_password_encrypted and its envelope
+      // Decision 105 (DropSmtpPasswordEncrypted1786724300000): platform_config.smtp_password_encrypted and its envelope
       // CHECK are dropped; the other two encrypted columns keep theirs.
       expect(v).toEqual([
         { conname: 'push_device_push_token_envelope_check', convalidated: true },

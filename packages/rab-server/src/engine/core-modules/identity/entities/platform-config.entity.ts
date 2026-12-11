@@ -11,7 +11,7 @@ import { User } from './user.entity';
  * malformed value is a send-time failure, not a display bug.
  * No SMTP password is stored (Decision 105, 2026-12-09: the former
  * encrypted SMTP password column is dropped by
- * DropSmtpPasswordEncrypted1786723800000).
+ * DropSmtpPasswordEncrypted1786724300000).
  */
 @Entity({ name: 'platform_config', schema: 'core' })
 export class PlatformConfig {

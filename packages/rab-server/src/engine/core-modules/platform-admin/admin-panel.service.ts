@@ -152,7 +152,7 @@ export class AdminPanelService {
     // Lane D (M10-2): who receives every outgoing email (incl. password-reset links) — a recent step-up is required.
     await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.update');
     // Decision 105 (owner, 2026-12-09): no SMTP password is stored any more (the column is dropped by
-    // DropSmtpPasswordEncrypted1786723800000). Real sends use EMAIL_SMTP_*; the admin test takes the password per request.
+    // DropSmtpPasswordEncrypted1786724300000). Real sends use EMAIL_SMTP_*; the admin test takes the password per request.
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const existing = await manager.findOne(PlatformConfig, { where: { organisationId: ctx.organisationId! } });
       const values = {

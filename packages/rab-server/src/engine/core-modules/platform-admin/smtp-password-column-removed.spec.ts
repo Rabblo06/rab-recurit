@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 /**
- * Decision 105 (owner, 2026-12-09): the stored SMTP password is gone. DropSmtpPasswordEncrypted1786723800000 drops
+ * Decision 105 (owner, 2026-12-09): the stored SMTP password is gone. DropSmtpPasswordEncrypted1786724300000 drops
  * core.platform_config.smtp_password_encrypted and its envelope CHECK, so no code in any client or server package may
  * read, write or name it again. Allowed only in:
  *   - migration history (core/migrations/: the column's creation, the CHECK, and the drop itself);
@@ -52,6 +52,6 @@ describe('Decision 105: nothing reads, writes or names the stored SMTP password'
 
   it('the allow-list entries exist (a rename must not leave them matching nothing)', () => {
     expect(statSync(join(REPO, 'packages/rab-server/src/database/typeorm/core/encrypted-column-envelope.ts')).isFile()).toBe(true);
-    expect(statSync(join(REPO, 'packages/rab-server/src/database/typeorm/core/migrations/1786723800000-DropSmtpPasswordEncrypted.ts')).isFile()).toBe(true);
+    expect(statSync(join(REPO, 'packages/rab-server/src/database/typeorm/core/migrations/1786724300000-DropSmtpPasswordEncrypted.ts')).isFile()).toBe(true);
   });
 });
