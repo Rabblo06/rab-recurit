@@ -411,13 +411,13 @@ test('BC-07: the audit sink reaches rab-api and rab-worker from runtime.env as s
   }
 });
 
-test('notification delivery (owner decision 2026-11-06): fast publish on and the 30 s email sweep, identical on both services', { skip }, () => {
+test('notification delivery (owner decision 2026-11-06): fast publish on and the 300 s email safety sweep (idle-quiet B1), identical on both services', { skip }, () => {
   for (const c of COMBOS) {
     for (const svc of APP) {
       const env = fresh(c.name).services[svc].environment;
       assert.equal(env.WORKER_FAST_PUBLISH_NOTIFY, 'true', `${c.name} ${svc}`);
-      assert.equal(env.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS, '30', `${c.name} ${svc}`);
-      // Push and realtime keep the 2 s code default: not committed (owner decision 3).
+      assert.equal(env.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS, '300', `${c.name} ${svc}`);
+      // Push and realtime keep the 300 s code default (idle-quiet B1 safety sweep): not committed (owner decision 3).
       assert.equal(env.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS, undefined, `${c.name} ${svc}`);
       assert.equal(env.WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS, undefined, `${c.name} ${svc}`);
     }
@@ -425,24 +425,24 @@ test('notification delivery (owner decision 2026-11-06): fast publish on and the
   for (const svc of APP) {
     assertRefused(problemsAfter(DEF, (s) => { delete s[svc].environment.WORKER_FAST_PUBLISH_NOTIFY; }), new RegExp(`${svc}: WORKER_FAST_PUBLISH_NOTIFY is "", expected "true"`));
     assertRefused(problemsAfter(DEF, (s) => { s[svc].environment.WORKER_FAST_PUBLISH_NOTIFY = 'false'; }), new RegExp(`${svc}: WORKER_FAST_PUBLISH_NOTIFY is "false", expected "true"`));
-    assertRefused(problemsAfter(DEF, (s) => { delete s[svc].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS; }), new RegExp(`${svc}: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is "", expected "30"`));
+    assertRefused(problemsAfter(DEF, (s) => { delete s[svc].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS; }), new RegExp(`${svc}: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is "", expected "300"`));
     // A Worker value that differs from the API's would never be noticed at runtime (the Worker's verify checks presence only).
-    assertRefused(problemsAfter(DEF, (s) => { s[svc].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }), new RegExp(`${svc}: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is "2", expected "30"`));
+    assertRefused(problemsAfter(DEF, (s) => { s[svc].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }), new RegExp(`${svc}: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is "2", expected "300"`));
   }
 });
 
-test('pay-statement sweep (owner decision 2026-11-11, J1a): 30 s, identical on both services', { skip }, () => {
+test('pay-statement sweep (owner decision 2026-11-11, J1a; idle-quiet B1): 300 s, identical on both services', { skip }, () => {
   for (const c of COMBOS) {
     for (const svc of APP) {
-      assert.equal(fresh(c.name).services[svc].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS, '30', `${c.name} ${svc}`);
+      assert.equal(fresh(c.name).services[svc].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS, '300', `${c.name} ${svc}`);
     }
   }
   const KEY = 'WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS';
   for (const svc of APP) {
-    // Missing = the 5 s code default on that service.
-    assertRefused(problemsAfter(DEF, (s) => { delete s[svc].environment[KEY]; }), new RegExp(`${svc}: ${KEY} is "", expected "30"`));
-    for (const other of ['5', '60', '300']) {
-      assertRefused(problemsAfter(DEF, (s) => { s[svc].environment[KEY] = other; }), new RegExp(`${svc}: ${KEY} is "${other}", expected "30"`));
+    // Missing = not committed on that service.
+    assertRefused(problemsAfter(DEF, (s) => { delete s[svc].environment[KEY]; }), new RegExp(`${svc}: ${KEY} is "", expected "300"`));
+    for (const other of ['5', '30', '60']) {
+      assertRefused(problemsAfter(DEF, (s) => { s[svc].environment[KEY] = other; }), new RegExp(`${svc}: ${KEY} is "${other}", expected "300"`));
     }
   }
   // A Worker value that differs from the API's would never be noticed at runtime (the Worker's verify checks presence only).
@@ -628,19 +628,19 @@ test('DENIAL bundled db switch: 0 replicas with the bundled URL, 2 replicas, sca
 });
 
 // Phase X J2 (S0-J SJ-03): the committed compose files rendered with push / realtime switched ON in runtime.env.
-test('J2: push switched on in runtime.env against the committed compose is refused until 30 s is committed on both services', { skip }, () => {
+test('J2: push switched on in runtime.env against the committed compose is refused until 300 s is committed on both services', { skip }, () => {
   const on = renderModels(COMBOS, [], ['PUSH_ENABLED=true']);
   for (const c of COMBOS) {
     const problems = checkModel(on[c.name], c);
-    assertRefused(problems, new RegExp(`${c.name}: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed`));
-    assertRefused(problems, new RegExp(`${c.name}: rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed`));
+    assertRefused(problems, new RegExp(`${c.name}: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed`));
+    assertRefused(problems, new RegExp(`${c.name}: rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed`));
     // With the owner value committed on both services the rule holds.
     const fixed = structuredClone(on[c.name]);
-    for (const svc of APP) fixed.services[svc].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '30';
+    for (const svc of APP) fixed.services[svc].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '300';
     assert.ok(!checkModel(fixed, c).some((p) => /PUSH_/.test(p)), c.name);
-    // 30 on the API only: the Worker's 2 s default would never be noticed at runtime.
+    // 300 on the API only: the Worker's uncommitted value would never be compared at runtime.
     const half = structuredClone(on[c.name]);
-    half.services['rab-api'].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '30';
+    half.services['rab-api'].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '300';
     assertRefused(checkModel(half, c), /rab-worker: PUSH_ENABLED=true needs/);
   }
   // A compose override switching push on for one service only.
@@ -655,7 +655,7 @@ test('J2: realtime switched on in runtime.env renders the same (2 s default on b
   assertRefused(checkModel(skew, combo(DEF)), /REALTIME_ENABLED=true: WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs between rab-api and rab-worker/);
 });
 
-test('J2: `--lint-env-file runtime` refuses PUSH_ENABLED=true while the committed compose files lack the 30 s sweep', { skip }, () => {
+test('J2: `--lint-env-file runtime` refuses PUSH_ENABLED=true while the committed compose files lack the 300 s sweep', { skip }, () => {
   const fsx = require('node:fs');
   const os = require('node:os');
   const pathx = require('node:path');
@@ -667,7 +667,7 @@ test('J2: `--lint-env-file runtime` refuses PUSH_ENABLED=true while the committe
     console.log = (m) => logs.push(String(m));
     fsx.writeFileSync(file, 'CREWFLOW_AUDIT_SINK=stdout\nPUSH_ENABLED=true\n');
     assert.equal(gate.main(['--lint-env-file', 'runtime', file]), 1);
-    assert.ok(logs.some((l) => /FAIL runtime env file: default: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /FAIL runtime env file: default: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/.test(l)), logs.join('\n'));
     logs.length = 0;
     fsx.writeFileSync(file, 'CREWFLOW_AUDIT_SINK=stdout\nPUSH_ENABLED=false\n');
     assert.equal(gate.main(['--lint-env-file', 'runtime', file]), 0);
@@ -700,7 +700,7 @@ test('J2-1: `--lint-env-file runtime` reads switches as Compose does: commented 
     for (const line of ['PUSH_ENABLED=true # on', 'PUSH_ENABLED="true"', "PUSH_ENABLED='true' # on", 'export PUSH_ENABLED=true']) {
       const r = lint(line);
       assert.equal(r.code, 1, line);
-      assert.match(r.out, /default: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/, line);
+      assert.match(r.out, /default: rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/, line);
     }
     for (const line of ['PUSH_ENABLED=yes', 'PUSH_ENABLED=TRUE', 'PUSH_ENABLED="true', 'REALTIME_ENABLED=1']) {
       const r = lint(line);
@@ -718,7 +718,7 @@ test('J2-1: `--lint-env-file runtime` reads switches as Compose does: commented 
 test('J2-1: the committed compose rendered with a commented runtime.env switch: Compose gives "true", the gate refuses', { skip }, () => {
   const on = renderModels([combo(DEF)], [], ['PUSH_ENABLED=true # on']);
   assert.equal(on[DEF].services['rab-api'].environment.PUSH_ENABLED, 'true'); // what the app really receives
-  assertRefused(checkModel(on[DEF], combo(DEF)), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
+  assertRefused(checkModel(on[DEF], combo(DEF)), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
   // A compose value outside true/false is refused too (it would be read as off).
   assertRefused(problemsAfter(DEF, (s) => { for (const svc of APP) s[svc].environment.PUSH_ENABLED = 'yes'; }), /rab-api: PUSH_ENABLED must be exactly true or false/);
 });

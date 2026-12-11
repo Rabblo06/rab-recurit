@@ -63,7 +63,13 @@ export interface TokenCleanupOptions {
   maxRunMs?: number;
   /** Clock (ms). Tests pass a fake one. */
   now?: () => number;
+  /** Idle-quiet E: pause between two batches of the same step (ms; 0 or absent = none). Never before a step's first call. */
+  pauseMs?: number;
+  /** Test seam for the pause. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type CountKey = 'refreshTokensDeleted' | 'passwordResetTokensDeleted' | 'oauthTransactionsDeleted';
 
@@ -122,6 +128,8 @@ export async function runTokenCleanupCycle(runtimeDataSource: DataSource, option
   const maxRunMs = Math.max(options.maxRunMs ?? TOKEN_CLEANUP_MAX_RUN_MS, 0);
   const now = options.now ?? Date.now;
   const deadline = now() + maxRunMs;
+  const pauseMs = Math.max(0, Math.trunc(options.pauseMs ?? 0));
+  const sleep = options.sleep ?? defaultSleep;
 
   const result: TokenCleanupResult = {
     refreshTokensDeleted: 0,
@@ -147,6 +155,7 @@ export async function runTokenCleanupCycle(runtimeDataSource: DataSource, option
           report.stoppedBy = 'time-cap';
           break;
         }
+        if (pauseMs > 0) await sleep(pauseMs);
       }
       report.batches += 1;
       result.batches += 1;
