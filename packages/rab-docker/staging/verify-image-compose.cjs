@@ -99,7 +99,7 @@ const pinnedEnvValue = (env, key) => (BLANK_IS_UNSET_PINNED_ENV.includes(key) &&
  * compose files (PINNED_ENV alone would accept the two files drifting together). The API registers the email scheduler with
  * its own interval and the consume-only Worker never compares intervals, so the two services must agree.
  */
-const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30' });
+const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
  * Phase D switches (owner decision 2026-11-06): timer triggers on for all four (listed) kinds and the safety-sweep
  * intervals, committed on rab-api AND rab-worker with exactly these values in both compose files, for the same reason as
@@ -115,19 +115,19 @@ const PHASE_D_SWITCHES = Object.freeze({
 });
 const PHASE_D_UNCHANGED = Object.freeze({ WORKER_SHIFT_MONITOR_INTERVAL_SECONDS: '300', WORKER_SHIFT_SCAN_MODE: 'separate' });
 /**
- * Pay-statement dispatch sweep (owner decision 2026-11-11, Phase X J1a): 30 s, committed on rab-api AND rab-worker with
+ * Pay-statement dispatch safety sweep (owner decision 2026-11-11, Phase X J1a; idle-quiet B1): 300 s, committed on rab-api AND rab-worker with
  * exactly this value in both compose files, for the same reason as the email sweep. Mirrors STATEMENT_DISPATCH in
  * scripts/compose-owner-login.cjs (a test asserts the two agree).
  */
-const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '30' });
+const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
- * Phase X J2 (S0-J SJ-03): once PUSH_ENABLED / REALTIME_ENABLED is on, the sweep rule applies. Push: 30 s committed on
+ * Phase X J2 (S0-J SJ-03): once PUSH_ENABLED / REALTIME_ENABLED is on, the sweep rule applies. Push: 300 s (idle-quiet B1 safety sweep) committed on
  * rab-api AND rab-worker (owner rule 2026-11-06). Realtime: no owner value yet, so only "identical on both" (`value: null`).
  * The switch must be the same on both services, and neither interval may come from an env file. Mirrors FEATURE_SWEEPS in
  * scripts/compose-owner-login.cjs (a test asserts the two agree).
  */
 const FEATURE_SWEEPS = Object.freeze({
-  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '30', decision: 'owner rule 2026-11-06' }),
+  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '300', decision: 'owner rule 2026-11-06, idle-quiet B1' }),
   REALTIME_ENABLED: Object.freeze({ key: 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS', value: null, decision: 'value not yet decided by the owner' }),
 });
 const switchedOn = (v) => String(v ?? '') === 'true';

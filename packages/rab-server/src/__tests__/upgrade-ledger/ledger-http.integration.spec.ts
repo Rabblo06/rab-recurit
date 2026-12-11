@@ -31,7 +31,7 @@ import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-
 import { createAdminDataSource } from '../integration/helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from '../integration/helpers/test-identities';
 import { b1, LEDGER_SELECT_SQL, LedgerRow } from './ledger-contract';
-import { lastInstanceStepOfVersion, lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
+import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
 
 jest.setTimeout(300_000);
 
@@ -146,15 +146,10 @@ describeIfB1('the logbook through the real application (new workspace, /readyz, 
     const added = (await ledger()).filter((r) => !before.some((b) => b.id === r.id));
     expect(added).toHaveLength(1);
     expect(added[0]).toMatchObject({ workspace_id: ws, is_initial: true, attempt: 1, forced: false, error_message: null, executed_by_version: B1.currentVersion });
-    // Interface §3: name and status copied from the last attempted instance step (Twenty markAsWorkspaceInitial).
-    const lastInstance = before.filter((r) => r.workspace_id === null && !r.is_initial).sort((a, b) => +new Date(a.created_at) - +new Date(b.created_at)).pop();
-    // Part D (D-RUNNER.md §5.2 / D7, Twenty getInitialCursorForNewWorkspace): when that instance step is the code version's
-    // last instance step and completed, the cursor is the version's LAST step (its workspace commands included): the new
-    // workspace is built from the current template, so it runs none of them.
-    const atVersionEnd = lastInstance?.status === 'completed' && lastInstance.name === lastInstanceStepOfVersion(B1.currentVersion);
-    if (lastInstance) {
-      expect({ name: added[0]!.name, status: added[0]!.status }).toEqual({ name: atVersionEnd ? lastStepOfVersion(B1.currentVersion) : lastInstance.name, status: lastInstance.status });
-    }
+    // D-RUNNER.md §5.2 / D7 (owner-approved 2026-11-14): a new workspace's is_initial row is ALWAYS the code version's last
+    // step (its workspace commands included), `completed`, whatever the instance logbook holds: the workspace is built from
+    // the current template, so it has none of that version's workspace commands left to run.
+    expect({ name: added[0]!.name, status: added[0]!.status }).toEqual({ name: lastStepOfVersion(B1.currentVersion), status: 'completed' });
     await deleteWorkspace(ws);
     expect((await ledger()).filter((r) => r.workspace_id === ws)).toEqual([]);
     expect((await ledger()).map((r) => r.id).sort()).toEqual(before.map((r) => r.id).sort());

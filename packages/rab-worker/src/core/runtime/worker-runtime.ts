@@ -384,6 +384,14 @@ export class WorkerRuntime {
     }
   }
 
+  /**
+   * Idle-quiet B1: a scheduler tick that fired but was not run (an outbox safety sweep backing off) still records that its
+   * trigger fired (`ticksKey`), so a backed-off sweep never looks like a missed tick. No cycle, no stats, no SQL.
+   */
+  noteTrigger(options: Pick<WorkerLoopOptions, 'name' | 'metricKey'>): void {
+    this.recordTick(options as WorkerLoopOptions);
+  }
+
   /** D-Q1: records that this loop's trigger fired (see `ticksKey`). Best-effort, never throws, never awaited. */
   private recordTick(options: WorkerLoopOptions): void {
     const key = this.options.ticksKey;

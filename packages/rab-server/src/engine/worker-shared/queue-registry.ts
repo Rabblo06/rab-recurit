@@ -327,15 +327,14 @@ export const QUEUE_SETTINGS = Object.freeze({
   [SCAN_QUEUES.reports]: scanQueue(6, ['shift-report-scheduler', 'final-timesheet', 'shift-statement-dispatch', 'payroll-period-attention', 'staff-document-expiry', 'report-export']),
   // Phase D-Q2 adds `ai-stale-turn-sweep` (one more slot: 7 → 8). Registered only when AI_STALE_TURN_SWEEP=true; the
   // slot exists either way so the registry equals SCAN_JOBS (assertScanQueueSettings counts every defined scan).
-  [SCAN_QUEUES.maintenance]: scanQueue(8, [
+  // Idle-quiet E: `token-cleanup`, `outbox-retention` and `ai-retention` became steps of ONE `daily-retention` scan (8 → 6).
+  [SCAN_QUEUES.maintenance]: scanQueue(6, [
     'account-invite-cleanup',
-    'token-cleanup',
     'login-handoff-cleanup',
     'storage-cleanup',
-    'outbox-retention',
-    'ai-retention',
     'workspace-provisioning-health',
     'ai-stale-turn-sweep',
+    'daily-retention',
   ]),
   [SCAN_QUEUES.realtime]: scanQueue(1, ['realtime-outbox-publish']),
 } satisfies { readonly [N in QueueName]: QueueSettings });

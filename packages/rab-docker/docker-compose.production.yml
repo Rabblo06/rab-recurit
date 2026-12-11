@@ -268,12 +268,13 @@ x-crewflow-optional-env: &optional-env
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
-  # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). --
+  # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
+  # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}
   REALTIME_HEARTBEAT_INTERVAL_MS: ${REALTIME_HEARTBEAT_INTERVAL_MS:-30000}
   REALTIME_MAX_CONNECTIONS_PER_USER: ${REALTIME_MAX_CONNECTIONS_PER_USER:-3}
-  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: ${WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS:-2}
-  # -- Push (OFF; enabling it is a separate owner decision). Its sweep interval is PINNED at 30 s on both services (J2). --
+  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: ${WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS:-300}
+  # -- Push (OFF; enabling it is a separate owner decision). Its safety sweep is PINNED at 300 s on both services (J2, B1). --
   PUSH_ENABLED: ${PUSH_ENABLED:-false}
   # FAKE is refused with PUSH_ENABLED=true in production; REAL needs the Firebase / APNs credentials below.
   PUSH_PROVIDER: ${PUSH_PROVIDER:-FAKE}
@@ -284,18 +285,26 @@ x-crewflow-optional-env: &optional-env
   APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-}
   APNS_ENVIRONMENT: ${APNS_ENVIRONMENT:-sandbox}
   PUSH_DELIVERY_MAX_ATTEMPTS: ${PUSH_DELIVERY_MAX_ATTEMPTS:-5}
-  # -- Background scans (seconds). The API registers the schedulers with these values; the Worker consumes them. --
+  # -- Background scans (seconds). The API registers the schedulers with these values; the Worker consumes them. The report
+  # export interval is a SAFETY SWEEP (idle-quiet B1): a committed request wakes the builder through BullMQ. --
   WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS: ${WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS:-900}
   WORKER_ATTENDANCE_MONITOR_INTERVAL_SECONDS: ${WORKER_ATTENDANCE_MONITOR_INTERVAL_SECONDS:-300}
   WORKER_SHIFT_CANCELLATION_FOLLOWUP_INTERVAL_SECONDS: ${WORKER_SHIFT_CANCELLATION_FOLLOWUP_INTERVAL_SECONDS:-60}
   WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS: ${WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS:-120}
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: ${WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS:-86400}
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: ${WORKER_DAILY_RETENTION_INTERVAL_SECONDS:-86400}
   WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS: ${WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS:-86400}
   WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS: ${WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS:-300}
   WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS: ${WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS:-300}
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: ${WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS:-1800}
-  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: ${WORKER_REPORT_EXPORT_INTERVAL_SECONDS:-15}
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: ${WORKER_REPORT_EXPORT_INTERVAL_SECONDS:-300}
   WORKER_SCHEDULER_RECONCILE_SECONDS: ${WORKER_SCHEDULER_RECONCILE_SECONDS:-60}
+  # Idle-quiet B2: the nine business timers (offer expiry, manager confirmation, replacement staff, shift monitor,
+  # attendance monitor, late clock-in, cancellation follow-up, shift report, final timesheet) run at their next due time
+  # (a delayed job), on a committed write that feeds them, and on an aligned fallback tick; their *_INTERVAL_SECONDS above
+  # stay the cadence while work is due. off = the pre-B2 fixed ticks. Fallback 900-3600 s. Must be identical on both
+  # services (this shared block): the API registers the fallback schedulers, the Worker plans the next runs.
+  WORKER_BUSINESS_SCAN_PLANNING: ${WORKER_BUSINESS_SCAN_PLANNING:-on}
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: ${WORKER_BUSINESS_SCAN_FALLBACK_SECONDS:-1800}
   # Unset = crewflow:production:bull. Must be identical on both services.
   BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
   # -- Retention and clean-up --
@@ -307,7 +316,6 @@ x-crewflow-optional-env: &optional-env
   OUTBOX_RETENTION_WORKER_EVENT_DAYS: ${OUTBOX_RETENTION_WORKER_EVENT_DAYS:-30}
   OUTBOX_RETENTION_BATCH_SIZE: ${OUTBOX_RETENTION_BATCH_SIZE:-1000}
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: ${OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE:-20}
-  OUTBOX_RETENTION_INTERVAL_MINUTES: ${OUTBOX_RETENTION_INTERVAL_MINUTES:-60}
   LOGIN_HANDOFF_CLEANUP_ENABLED: ${LOGIN_HANDOFF_CLEANUP_ENABLED:-true}
   LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES: ${LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES:-15}
   # -- PDF rendering (Worker). Concurrency x 384 MB must fit the memory budget (unset = 768 MB); set them together. --
@@ -360,7 +368,6 @@ x-crewflow-optional-env: &optional-env
   AI_TITLE_GENERATION: ${AI_TITLE_GENERATION:-true}
   AI_RETENTION_DAYS: ${AI_RETENTION_DAYS:-90}
   AI_RETENTION_MODE: ${AI_RETENTION_MODE:-off}
-  AI_RETENTION_INTERVAL_MINUTES: ${AI_RETENTION_INTERVAL_MINUTES:-60}
   AI_STALE_TURN_SWEEP: ${AI_STALE_TURN_SWEEP:-false}
   AI_STALE_TURN_THRESHOLD_MINUTES: ${AI_STALE_TURN_THRESHOLD_MINUTES:-15}
   AI_STALE_TURN_SWEEP_INTERVAL_MINUTES: ${AI_STALE_TURN_SWEEP_INTERVAL_MINUTES:-5}
@@ -895,8 +902,8 @@ services:
       # services so turning push on needs no compose change. No effect while push is off: the push-dispatch scheduler is
       # registered only with PUSH_ENABLED=true (rab-worker scheduler-plan.ts).
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
-      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
+      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06), identical on rab-api and rab-worker: see docker-compose.image.yml.
       # Timer triggers on for all four kinds; safety sweeps offer expiry 300 s, manager confirmation 120 s, late clock-in
       # 300 s; the shift monitor keeps 300 s (not set); the combined scan stays off (WORKER_SHIFT_SCAN_MODE not set).
@@ -905,9 +912,9 @@ services:
       WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: "300"
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
-      # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a), identical on rab-api and rab-worker: 30 s (code
-      # default 5 s): see docker-compose.image.yml.
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      # Pay-statement dispatch safety sweep (owner decision 2026-11-11, J1a; idle-quiet B1), identical on rab-api and
+      # rab-worker: 300 s: see docker-compose.image.yml.
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
     depends_on:
       rab-redis:
         condition: service_healthy
@@ -998,8 +1005,8 @@ services:
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: "0"
       # Notification delivery (owner decision 2026-11-06) and the push sweep (J2): identical to rab-api.
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
-      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
+      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06): identical to rab-api.
       WORKER_TIMER_TRIGGERS: "on"
       WORKER_TIMER_TRIGGER_KINDS: "offer-expiry,manager-confirmation,no-show,late-clock-in"
@@ -1007,7 +1014,7 @@ services:
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
       # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a): identical to rab-api.
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs
       XDG_CONFIG_HOME: /tmp/crewflow-jobs/.config
