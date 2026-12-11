@@ -10,6 +10,7 @@ import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { WorkspaceRoutingError } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { WORKER_HEARTBEAT_KEY } from '../../engine/worker-shared/heartbeat.constants';
 import { Organisation } from '../../modules/identity/entities';
@@ -128,10 +129,12 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
       const b = body();
       const created = await http().post('/rest/v1/manager-workspaces').set(auth(access)).send(b);
       expect(created.status).toBe(201);
-      expect(created.body).toMatchObject({ schemaStatus: 'READY', schemaRequired: false });
+      // Part C4: requests always route through the owner's own workspace, so schemaRequired is true (as in section 2); the
+      // former `false` was the HWS-off value.
+      expect(created.body).toMatchObject({ schemaStatus: 'READY', schemaRequired: true });
       expect((await http().post('/rest/v1/manager-workspaces/me/complete-onboarding').set(auth(access))).status).toBe(200);
       const me = await http().get('/rest/v1/manager-workspaces/me?fresh=1').set(auth(access));
-      expect(me.body).toMatchObject({ id: created.body.id, schemaStatus: 'READY', schemaRequired: false });
+      expect(me.body).toMatchObject({ id: created.body.id, schemaStatus: 'READY', schemaRequired: true });
       expect(await workspaceRows(user.id)).toEqual([{ id: created.body.id, schema_status: 'READY' }]);
     });
   });
@@ -171,8 +174,19 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
       const created = await withProvisioningUnavailable(() => http().post('/rest/v1/manager-workspaces').set(auth(owner.token)).send(b));
       expect(created.body.schemaStatus).toBe('CREATING');
 
-      // Staff: every route answers as if it did not exist; nothing is written.
-      const staff = await factory.createStaff(org, { owner: { userId: owner.id.userId, workspaceId: created.body.id }, label: 'p8-staff' });
+      // Part C4: every write routes through the workspace's own schema, so no Staff member can be seeded into the owner's
+      // still-CREATING workspace (the former insider case): refused before any write (registry-missing), nothing written.
+      const usersBefore = (await admin.query(`SELECT count(*)::int AS n FROM core."user" WHERE organisation_id = $1`, [org.id]))[0].n;
+      const insider = await factory.createStaff(org, { owner: { userId: owner.id.userId, workspaceId: created.body.id }, label: 'p8-insider' }).catch((e) => e);
+      expect(insider).toBeInstanceOf(WorkspaceRoutingError);
+      expect((insider as WorkspaceRoutingError).code).toBe('registry-missing');
+      expect((await admin.query(`SELECT count(*)::int AS n FROM core."user" WHERE organisation_id = $1`, [org.id]))[0].n).toBe(usersBefore);
+      expect(await workspaceRows(owner.id.userId)).toEqual([{ id: created.body.id, schema_status: 'CREATING' }]);
+
+      // Staff: every route answers as if it did not exist; nothing is written. This Staff member belongs to another
+      // Manager's READY workspace and is not the owner of `created`.
+      const staffHome = await factory.createInternalManager(org, { permissions: 'production', label: 'p8-staff-home' });
+      const staff = await factory.createStaff(org, { owner: staffHome, label: 'p8-staff' });
       const staffToken = await factory.login(staff);
       // A Staff session is refused by application access (403) before the route; never a workspace answer.
       expect([403, 404]).toContain((await http().get('/rest/v1/manager-workspaces/me').set(auth(staffToken))).status);

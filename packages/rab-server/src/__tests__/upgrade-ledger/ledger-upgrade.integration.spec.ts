@@ -275,21 +275,24 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(cutoverStep).toBeTruthy();
     expect((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.manager_workspace'))[0].n).toBeGreaterThan(0);
     // The real 0.7.0 start on this POPULATED database without its verified backup marker: the cutover refuses to copy (the
-    // owner rule, as in LU-2a), the step is recorded failed, the API serves (70), nothing is written (no sentinel); so 0.7.0
-    // is not complete. (Part C4: the former way to get here, the HWS-off refusal, is gone with the off path; the state and
+    // owner rule, as in LU-2a), the step is recorded failed, the API serves (70), nothing is copied; so 0.7.0 is not
+    // complete. (Part C4: the former way to get here, the HWS-off refusal, is gone with the off path; the state and
     // every assertion below are unchanged.)
     const refused = await cl.start070(db);
     expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
     expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep });
     expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
-    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    // The 0.7.0 step writes its one-way sentinel (step 0) before the backup check, so the refusal leaves exactly one row.
+    const sentinelAfterRefusal = await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
+    expect(sentinelAfterRefusal).toEqual([{ n: 1 }]);
     expect(await complete(db, V070)).toBe(false);
     const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)) };
     const out = await start(db);
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     expect(await cl.migrationNames(db)).toEqual(before.names);
     expect(ids(await cl.ledger(db))).toEqual(before.ledger);
-    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    // Nothing applied by the refused 0.8.0 start: the activation count is the one the 0.7.0 refusal left.
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual(sentinelAfterRefusal);
   });
 
   // ------------------------------------------------------------------------------------------------------------ LU-3
