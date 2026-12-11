@@ -578,13 +578,30 @@ export class EnvironmentVariables {
   @Max(1000)
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: number = 20;
 
-  /** Cycle interval. 15–1440 minutes; default hourly. */
+  /**
+   * NO LONGER READ (idle-quiet E): outbox retention is a step of the daily retention job (rab-worker
+   * `daily-retention.job.ts`, cadence WORKER_DAILY_RETENTION_INTERVAL_SECONDS). Kept, with its old bounds, only so an
+   * existing deployment that still sets it keeps booting; remove in a later clean-up. NO DEFAULT on purpose:
+   * `ConfigModule.forRoot({ validate })` writes every validated key that is absent from process.env back into process.env,
+   * so a default here made the Worker's retired-setting boot warning fire when nobody had set it.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  OUTBOX_RETENTION_INTERVAL_MINUTES: number = 60;
+  OUTBOX_RETENTION_INTERVAL_MINUTES?: number;
+
+  /**
+   * Idle-quiet E: pause between two delete batches of the daily retention job (token cleanup, outbox purge, AI purge), so
+   * a large backlog drains as a trickle of short transactions instead of back-to-back deletes. 0 = no pause. Default 200 ms.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  RETENTION_BATCH_PAUSE_MS: number = 200;
 
   /**
    * Wave 4/5 (MFA-lane request) — purge of cross-host login handoffs (rab-worker `login-handoff-cleanup.job.ts`, DB5's
@@ -689,6 +706,30 @@ export class EnvironmentVariables {
   WORKER_SCHEDULER_RECONCILE_SECONDS: number = 60;
 
   /**
+   * Idle-quiet B2 (business-scan-planning.contract.ts): `on` (default) — with WORKER_SCHEDULER=bullmq and
+   * WORKER_SHIFT_SCAN_MODE=separate, the nine business scans (offer expiry, manager confirmation deadline, replacement staff,
+   * shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, shift report scheduler, final timesheet)
+   * run at their next due time, after a write that can bring it nearer, and on a long aligned fallback tick, instead of a
+   * fixed short poll; each keeps its WORKER_<JOB>_INTERVAL_SECONDS as the cadence while work is due. `off` is exactly the
+   * pre-B2 behaviour. Must be identical on the API (registers the schedulers) and the Worker. Exactly on or off.
+   */
+  @IsOptional()
+  @IsIn(['on', 'off'], { message: 'WORKER_BUSINESS_SCAN_PLANNING must be exactly on or off' })
+  WORKER_BUSINESS_SCAN_PLANNING: 'on' | 'off' = 'on';
+
+  /**
+   * Idle-quiet B2: the planned business scans' safety-net tick while WORKER_BUSINESS_SCAN_PLANNING is on — the longest a
+   * change that no write woke (lost wake, Redis outage) waits before a scan sees it. Aligned to itself on the epoch so every
+   * planned scan wakes the database at the same instant. 900–3600 s; default 1800. Identical on the API and the Worker.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(900)
+  @Max(3600)
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: number = 1800;
+
+  /**
    * XR-10 (Phase X2.5): how long the Worker's SIGTERM drain waits for active jobs and in-flight cycles before it exits
    * anyway (rab-worker main.ts; engine/worker-shared/worker-shutdown-timeout.contract.ts). Unset (or empty) → 30000, the
    * unchanged default; a plain integer from 1000 to 34000 ms; anything else (NaN, a sign, spaces, an exponent, > 34000)
@@ -699,15 +740,9 @@ export class EnvironmentVariables {
   @IsString()
   WORKER_SHUTDOWN_TIMEOUT_MS?: string;
 
-  /**
-   * PDF renderer P5 (owner decision D10): every report renders natively (@react-pdf/renderer, no browser). The key is
-   * kept for ONE release and accepts only `native` (unset or empty = native); `chromium` refuses to boot, because this
-   * Worker has no browser (roll back by redeploying the previous image). Delete the key in the release after.
-   */
-  @IsOptional()
-  @Transform(({ value }) => (value === '' ? undefined : value))
-  @IsIn(['native'], { message: 'PDF_RENDERER must be exactly native (chromium was retired in P5: the Worker has no browser)' })
-  PDF_RENDERER?: 'native' = 'native';
+  // PDF_RENDERER is deleted (Phase X X5.4), as owner decision D10 planned for the release after P5: every report renders
+  // natively and there is nothing to choose. The Worker logs one warning at boot if a deployment still sets it
+  // (rab-worker render-pdf.util.ts `retiredPdfRendererWarning`); the value is ignored.
 
   /**
    * PDF renderer P1 — size of the native renderer's worker_threads pool (rab-worker queues/rab-reports/native/runtime,
@@ -719,7 +754,7 @@ export class EnvironmentVariables {
   PDF_NATIVE_CONCURRENCY?: '1' | '2' | '3' | '4';
 
   /**
-   * PDF renderer P1 (F3) — render threads started at Worker boot when PDF_RENDERER=native (`pdfNativePrewarm`, rab-worker
+   * PDF renderer P1 (F3) — render threads started at Worker boot (`pdfNativePrewarm`, rab-worker
    * native/runtime/render-pool.ts). Unset → min(2, PDF_NATIVE_CONCURRENCY); exactly "0".."4" ("0" = none); more than the
    * pool size refuses to start (checked at Worker boot, where the pool size is known); anything else refuses to boot.
    */
@@ -839,7 +874,9 @@ export class EnvironmentVariables {
   // ───────────────────────── Phase A pa-intervals — worker scan intervals (seconds) ─────────────────────────
   // One key per periodic Worker scan. Defaults = the pre-existing hard-coded cadences (unset ⇒ no behaviour change);
   // bounds and their rationale live in worker-scan-intervals.ts (the single table the Worker also reads). Out of bounds,
-  // non-integer or non-numeric refuses to boot. Read by rab-worker only.
+  // non-integer or non-numeric refuses to boot. Read by rab-worker only. Idle-quiet B1: the five outbox dispatchers (email,
+  // push, realtime, shift statement, report export) are woken by an enqueue after commit; their key is the long safety
+  // sweep (default 300 s, up to 3600 s), and interval mode keeps their old short poll (worker-scan-intervals.ts).
 
   @IsOptional()
   @Type(() => Number)
@@ -914,9 +951,9 @@ export class EnvironmentVariables {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.minSeconds)
-  @Max(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.maxSeconds)
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.defaultSeconds;
+  @Min(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.maxSeconds)
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -952,6 +989,20 @@ export class EnvironmentVariables {
   @Min(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.minSeconds)
   @Max(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.maxSeconds)
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.maxSeconds)
+  WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.maxSeconds)
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -1187,12 +1238,16 @@ export class EnvironmentVariables {
   @IsIn(['off', 'report', 'purge'])
   AI_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
 
+  /**
+   * NO LONGER READ (idle-quiet E): AI retention is a step of the daily retention job. Kept so existing deployments boot.
+   * No default, for the same reason as OUTBOX_RETENTION_INTERVAL_MINUTES (ConfigModule's process.env write-back).
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  AI_RETENTION_INTERVAL_MINUTES: number = 60;
+  AI_RETENTION_INTERVAL_MINUTES?: number;
 
   /**
    * Phase D-Q2: the Worker scan that ends AI turns stuck `queued` because their BullMQ job was lost (Redis loss). OFF by
@@ -1713,6 +1768,30 @@ export class EnvironmentVariables {
   @IsString()
   STORAGE_LOCAL_ROOT: string = './storage';
 
+  /**
+   * Virus scanning of uploaded staff documents (Lane D). Host of a ClamAV `clamd` daemon reachable over TCP (INSTREAM).
+   * Unset = no scanner: every upload stays `not_scanned` and stays HIDDEN (no download, no verification) — never marked
+   * clean without a real scan. Which scanner and where it runs is an OWNER DECISION (recommended: ClamAV on our own server).
+   */
+  @IsOptional()
+  @IsString()
+  CLAMAV_HOST?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  CLAMAV_PORT: number = 3310;
+
+  /** Whole-scan deadline (connect + stream + verdict). A timeout is "scanner unavailable", never "clean". */
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  CLAMAV_TIMEOUT_MS: number = 30000;
+
   /** First path segment of every object key (e.g. `prod`, `staging`) so environments can share one bucket safely. Never authorization. */
   @IsOptional()
   @IsString()
@@ -1975,6 +2054,29 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   REALTIME_ENABLED: boolean = false;
+
+  /**
+   * Idle-quiet (perf/idle-health-readyz): how long one /readyz dependency probe (pooled `SELECT 1`, a fresh database login,
+   * a Redis PING) is reused by this process, in whole seconds, 15-30 (default 20). /healthz never probes anything.
+   * Read by health/readiness.service.ts (readyzCacheMsFromEnv), which refuses the same out-of-range values.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(15)
+  @Max(30)
+  HEALTH_READYZ_CACHE_SECONDS?: number;
+
+  /**
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
 
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */
   @IsOptional()

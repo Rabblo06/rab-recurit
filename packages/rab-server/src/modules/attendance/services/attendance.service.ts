@@ -3,6 +3,7 @@ import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignme
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
 import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
   assertSafePence,
   assertTransition,
@@ -69,12 +70,15 @@ import {
   NotClockedInException,
   PresenceEvidenceRequiredException,
   PresenceNotVerifiedException,
+  OwnAttendanceReviewException,
   ReasonTooShortException,
   StaffNotCheckedInException,
 } from '../exceptions/attendance.exceptions';
+import { mapAttendanceGuardError } from './attendance-guard-errors';
 import { AttendanceQrService } from './attendance-qr.service';
 import { isPastClockOutGrace } from './missing-clock-out-policy';
 import { ATTENDANCE_VERSION_SQL, ShiftReportDetail, ShiftReportService } from './shift-report.service';
+import { attendanceListCountSql, attendanceListHydrateSql, attendanceListKeysSql, attendanceListRoleVisibleSql } from './attendance-list-sql';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. Raw SQL column expressions, never a client-supplied string. */
@@ -113,6 +117,16 @@ const POSTGRES_UNIQUE_VIOLATION = '23505';
 
 function isUniqueViolation(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: string }).code === POSTGRES_UNIQUE_VIOLATION;
+}
+
+/**
+ * `GET /attendance` (manager list). `total` is the exact count on page 1 only and `null` on every later page (owner
+ * decision 60); `hasMore` says whether another page follows on every page.
+ */
+export interface AttendanceListPage {
+  data: AttendanceSummary[];
+  total: number | null;
+  hasMore: boolean;
 }
 
 export interface AttendanceSummary {
@@ -201,7 +215,8 @@ const ATTENDANCE_SUMMARY_SELECT = (manager: EntityManager) => {
   JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
   JOIN ${t.shift} s ON s.id = a.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   LEFT JOIN ${t.payroll_record} pr ON pr.attendance_id = a.id
@@ -266,6 +281,26 @@ export class AttendanceService {
     private readonly permissions: PermissionsService,
     private readonly shiftReports: ShiftReportService,
   ) {}
+
+  /**
+   * Every attendance WRITE path's transaction (ATT-GUARD, #368 review): a refusal by the database's attendance guard
+   * (core.attendance_staff_punch_guard) becomes a 409 (mapAttendanceGuardError), never a 500. Every other error is unchanged.
+   */
+  private attendanceWriteTx<T>(ctx: AuthContext, fn: (manager: EntityManager) => Promise<T>): Promise<T> {
+    return this.tenantContext.runInWorkspaceContext(ctx, fn).catch((error: unknown) => {
+      throw mapAttendanceGuardError(error);
+    });
+  }
+
+  /**
+   * ATT-GUARD (#368 review, owner trade-off): a manager never reviews their own hours (payroll_record_update's notOwnHours).
+   * Refuses (409 OWN_ATTENDANCE_REVIEW) when the given staff profile is the caller's own; the database refuses the same write.
+   */
+  private async assertNotOwnAttendance(manager: EntityManager, ctx: AuthContext, staffProfileId: string): Promise<void> {
+    const t = businessTables(manager);
+    const own = await manager.query(`SELECT 1 FROM ${t.staff_profile} WHERE id = $1 AND user_id = $2`, [staffProfileId, ctx.userId]);
+    if (own.length > 0) throw new OwnAttendanceReviewException();
+  }
 
   /** C1b realtime outbox — property-injected so the constructor signature (and every existing construction) is unchanged. */
   @Inject(RealtimeEventService)
@@ -533,7 +568,7 @@ export class AttendanceService {
    * clock-ins, e.g. the staff member and a Venue Manager on their behalf — exactly one wins).
    */
   async clockIn(ctx: AuthContext, dto: ClockInDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -621,7 +656,7 @@ export class AttendanceService {
    * newer than the clock-in fix), and closes it via the shared `performClockOut`.
    */
   async clockOut(ctx: AuthContext, dto: ClockOutDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -654,7 +689,7 @@ export class AttendanceService {
    * Check In also need a fresh fix newer than the clock-in fix (replay guard).
    */
   async autoClockOutOnGeofenceExit(ctx: AuthContext, dto: GeofenceExitDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
@@ -691,7 +726,9 @@ export class AttendanceService {
         throw new ClockWindowClosedException();
       }
 
-      return this.performClockOut(manager, ctx, attendance, dto, true, 'auto_geofence');
+      // ATT-GUARD (#368 round 2): "verified" means the venue ENFORCES its geofence and the fix passed it (as verifyLocation);
+      // a venue with coordinates but enforcement off never marks the row verified, and the database refuses it otherwise.
+      return this.performClockOut(manager, ctx, attendance, dto, venue.enforceGeofence, 'auto_geofence');
     });
   }
 
@@ -811,6 +848,7 @@ export class AttendanceService {
       where: { shiftId, staffProfileId, status: In([ShiftAssignmentStatus.CONFIRMED, ShiftAssignmentStatus.COMPLETED, ShiftAssignmentStatus.NO_SHOW]) },
     });
     if (!seat) throw new NotFoundException('Staff member not found on this shift.');
+    await this.assertNotOwnAttendance(manager, ctx, staffProfileId);
     await this.lockOpenReport(manager, shiftId);
     return { shift, seat };
   }
@@ -831,7 +869,7 @@ export class AttendanceService {
    */
   async clockInOnBehalf(ctx: AuthContext, shiftId: string, staffProfileId: string, dto: OnBehalfPunchDto): Promise<ShiftReportDetail> {
     const reason = this.assertOnBehalfReason(dto.reason);
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       const { seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId);
       const shift = await manager.findOneOrFail(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } });
       const assignment = await manager.findOneOrFail(ShiftAssignment, { where: { id: seat.id }, lock: { mode: 'pessimistic_write' } });
@@ -920,7 +958,7 @@ export class AttendanceService {
    */
   async clockOutOnBehalf(ctx: AuthContext, shiftId: string, staffProfileId: string, dto: OnBehalfPunchDto): Promise<ShiftReportDetail> {
     const reason = this.assertOnBehalfReason(dto.reason);
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       const { shift, seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId);
       const attendance = await manager.findOne(Attendance, { where: { shiftAssignmentId: seat.id }, lock: { mode: 'pessimistic_write' } });
       if (!attendance) throw new NotClockedInException("This staff member hasn't clocked in.");
@@ -1057,11 +1095,11 @@ export class AttendanceService {
    * Manager B's Staff's attendance; cross-Manager visibility is available
    * only through the audited Admin Inspect mechanism.
    */
-  list(ctx: AuthContext, dto: ListAttendanceDto = {}): Promise<{ data: AttendanceSummary[]; total: number }> {
+  list(ctx: AuthContext, dto: ListAttendanceDto = {}): Promise<AttendanceListPage> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_VIEW);
       const scope = await this.resourceScope.resolveTx(manager, ctx);
-      if (scope.kind === 'venue' && scope.venueIds.length === 0) return { data: [], total: 0 };
+      if (scope.kind === 'venue' && scope.venueIds.length === 0) return { data: [], total: 0, hasMore: false };
 
       // Existing ownership/venue-assignment scoping is the FIRST condition,
       // never replaced — every filter below is ANDed onto it, so a caller
@@ -1096,6 +1134,8 @@ export class AttendanceService {
       if (workedVisible && dto.workedMinutesMax !== undefined) conditions.push(`a.worked_minutes <= ${nextParam(dto.workedMinutesMax)}`);
       if (earningsVisible && dto.earnedPenceMin !== undefined) conditions.push(`a.earned_pence >= ${nextParam(dto.earnedPenceMin)}`);
       if (earningsVisible && dto.earnedPenceMax !== undefined) conditions.push(`a.earned_pence <= ${nextParam(dto.earnedPenceMax)}`);
+      // The inner join to the effective job role, as a per-row check (attendance-list-sql.ts says why): same rows, sane estimate.
+      conditions.push(attendanceListRoleVisibleSql(manager));
 
       // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
       const where = `WHERE ${conditions.join(' AND ')}`;
@@ -1103,28 +1143,44 @@ export class AttendanceService {
       const sortColumn = ATTENDANCE_SORT_COLUMNS[sortKey ?? 'clockInAt'] ?? ATTENDANCE_SORT_COLUMNS.clockInAt;
       const direction = (dto.direction ?? 'desc').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-      const t = businessTables(manager);
-      const [{ count }] = await manager.query(
-        // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-        `SELECT count(*)::int AS count FROM ${t.attendance} a
-           JOIN ${t.shift} s ON s.id = a.shift_id
-           JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
-           JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
-           JOIN core."user" u ON u.id = sp.user_id
-         ${where}`,
-        params,
-      );
+      // JIT off for this transaction only, as in listMyHistory / OfferService.listMine / SearchService (decision 49 a):
+      // the RLS sub-plans inflate every estimate here past jit_above_cost, and compiling (~0.14-0.24 s per statement,
+      // measured, plus LLVM memory in every backend) can never pay off for a page of 50. Planner setting only: no RLS,
+      // role, scope or search_path change.
+      await manager.query(`SELECT set_config('jit', 'off', true)`);
 
+      // Owner decision 60 (21 Nov): the exact total is counted for page 1 only. Counting every matching row was 9% of
+      // database time at the load-test spike, and a later page only needs to know whether another page follows, which
+      // the one extra row fetched below answers. Page 2+ answers `total: null` ("50 of many" in a client).
+      const firstPage = (dto.page ?? 1) === 1;
+      let total: number | null = null;
+      if (firstPage) {
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; the WHERE holds literal fragments and $n placeholders only.
+        const [{ count }] = await manager.query(attendanceListCountSql(manager, where), params);
+        total = count;
+      }
+
+      // Two steps, as listMyHistory: the page's ids (same FROM and WHERE as the count, in the requested order), then the
+      // summary row of exactly those ids, in that order. Same rows, same order as the former single statement.
       const { skip, take } = paginationSkipTake(dto);
-      const takeIdx = nextParam(take);
+      const takeIdx = nextParam(take + 1);
       const skipIdx = nextParam(skip);
-      const rows = await manager.query(
-        // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
-        `${ATTENDANCE_SUMMARY_SELECT(manager)} ${where} ORDER BY ${sortColumn} ${direction}, a.id ${direction} LIMIT ${takeIdx} OFFSET ${skipIdx}`,
+      const keys: Array<{ id: string }> = await manager.query(
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; ORDER BY uses allow-listed columns and a fixed direction; every request value is a bound $n parameter.
+        attendanceListKeysSql(manager, where, `${sortColumn} ${direction}, a.id ${direction}`, takeIdx, skipIdx),
         params,
       );
-      return { data: rows.map((r: Record<string, unknown>) => this.fieldPolicy.omit(fields, toAttendanceSummary(r))), total: count };
+      const hasMore = keys.length > take;
+      const pageIds = (hasMore ? keys.slice(0, take) : keys).map((k) => k.id);
+      if (pageIds.length === 0) return { data: [], total, hasMore };
+      const hydrateParams: unknown[] = [pageIds];
+      const nextHydrateParam = (value: unknown) => { hydrateParams.push(value); return `$${hydrateParams.length}`; };
+      const rows: Array<Record<string, unknown>> = await manager.query(
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; the scope condition is a literal fragment with $n placeholders.
+        attendanceListHydrateSql(ATTENDANCE_SUMMARY_SELECT(manager), attendanceReadScopeCondition(scope, ctx, nextHydrateParam)),
+        hydrateParams,
+      );
+      return { data: rows.map((r) => this.fieldPolicy.omit(fields, toAttendanceSummary(r))), total, hasMore };
     });
   }
 
@@ -1367,12 +1423,13 @@ export class AttendanceService {
    * the row's derived numbers never go stale relative to a corrected timestamp/break.
    */
   async correct(ctx: AuthContext, attendanceId: string, dto: CorrectAttendanceDto): Promise<AttendanceSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       // Layer 2: re-checked here, not only by the route guard (other services and jobs call services directly).
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
       const attendance = await manager.findOne(Attendance, { where: { id: attendanceId } });
       if (!attendance) throw new NotFoundException('Attendance not found.');
       await this.assertCanManageAttendance(manager, ctx, attendance);
+      await this.assertNotOwnAttendance(manager, ctx, attendance.staffProfileId);
 
       const shift = await manager.findOneByOrFail(Shift, { id: attendance.shiftId });
       const assignment = await manager.findOneByOrFail(ShiftAssignment, { id: attendance.shiftAssignmentId });
@@ -1542,7 +1599,7 @@ export class AttendanceService {
     const reqIn = dto.clockInAt === undefined ? undefined : new Date(dto.clockInAt);
     const reqOut = dto.clockOutAt === undefined ? undefined : new Date(dto.clockOutAt);
 
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    return this.attendanceWriteTx(ctx, async (manager) => {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
       if (!shift || shift.organisationId !== ctx.organisationId || !(await this.shiftReports.canReadShift(manager, ctx, shift))) {
@@ -1552,6 +1609,7 @@ export class AttendanceService {
         where: { shiftId, staffProfileId, status: In([ShiftAssignmentStatus.CONFIRMED, ShiftAssignmentStatus.COMPLETED, ShiftAssignmentStatus.NO_SHOW]) },
       });
       if (!seat) throw new NotFoundException('Staff member not found on this shift.');
+      await this.assertNotOwnAttendance(manager, ctx, staffProfileId);
 
       await this.lockOpenReport(manager, shiftId);
       if (shift.status === ShiftStatus.CANCELLED) throw new ConflictException('This shift was cancelled, so attendance cannot be recorded.');

@@ -74,15 +74,15 @@ x-app-env: &app-env
 # values: the COST_* interpolations below, or the per-phase env file (COST_WORKER_ENV_FILE), which reaches the api too.
 x-scan-env: &scan-env
   WORKER_FAST_PUBLISH_NOTIFY: 'true'
-  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30'
+  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300'
   WORKER_TIMER_TRIGGERS: 'on'
   WORKER_TIMER_TRIGGER_KINDS: offer-expiry,manager-confirmation,no-show,late-clock-in
   WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: '300'
   WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: '120'
   WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: '300'
-  # Production sets 30 s (PR #92, merged 2026-11-11). Pass COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS
+  # Production sets 300 s (idle-quiet B1 safety sweep; PR #92 had 30 s). Pass COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS
   # to measure another value (both services get it).
-  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: ${COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:-30}
+  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: ${COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:-300}
   # Same switches on both (Phase A acceptance: flags on = api AND worker). Default false/false = code defaults = production
   # compose. Only `measure.sh flags-up` recreates them with both on.
   REALTIME_ENABLED: ${COST_REALTIME_ENABLED:-false}
@@ -235,7 +235,7 @@ services:
     healthcheck:
       # Production's interval (10 s): the health ping is part of the idle SQL a window measures.
       test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:3000/healthz']
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 30
       # A fresh install applies the whole chain before main.js listens.
@@ -260,9 +260,9 @@ services:
       DISABLE_DB_MIGRATIONS: 'true'
       DISABLE_CRON_JOBS_REGISTRATION: 'true'
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
-      # Production's in-process provisioner interval (the owner's 5 s onboarding pin; code default 60 s). O1: no
+      # Production's in-process provisioner safety sweep (idle-quiet G: 300 s, on-demand wakes in between). O1: no
       # CREWFLOW_PROVISIONER_* variable (the Worker refuses that prefix).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
+      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300'
       # What the retired launcher gave its jobs child (H1-M1), as in production.
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs

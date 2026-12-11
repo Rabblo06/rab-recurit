@@ -5,6 +5,7 @@ import { AI_TITLE_JOB_NAME } from './ai-jobs.contract';
 import { AI_QUEUE_NAME, AI_TURN_JOB_NAME } from './ai-queue.constants';
 import { TIMER_TRIGGER_JOB_NAMES, TIMER_TRIGGER_KINDS, TIMER_TRIGGER_PAYLOAD_KEYS, TIMER_TRIGGER_QUEUE_NAME } from './timer-trigger.contract';
 import { AUDIT_EVENT_JOB_NAME, AUDIT_EVENT_PAYLOAD_KEYS, AUDIT_EVENT_QUEUE_NAME, AUDIT_PREAUTH_JOB_NAME, AUDIT_PREAUTH_PAYLOAD_KEYS } from './audit-event.contract';
+import { WORKSPACE_PROVISIONING_QUEUE_NAME, WORKSPACE_PROVISIONING_WAKE_JOB_NAME, WORKSPACE_PROVISIONING_WAKE_PAYLOAD_KEYS } from './workspace-provisioning-wake.contract';
 
 /**
  * CANONICAL queue registry (Admin Panel plan §3; Phase D-Q1 "queue registry"). The worker (consumers, scan scheduler) and
@@ -45,7 +46,7 @@ export const BULLMQ_WORKER_DEFAULTS = Object.freeze({ lockDurationMs: 30_000, ma
 /** The job option D-Q1 records as "none": bullmq 5.x has no per-job timeout (a handler bounds its own run time). */
 export const NO_JOB_TIMEOUT = null;
 
-export type ConsumerQueueKey = 'email' | 'push' | 'shiftStatements' | 'ai' | 'timerTriggers' | 'auditEvents';
+export type ConsumerQueueKey = 'email' | 'push' | 'shiftStatements' | 'ai' | 'timerTriggers' | 'auditEvents' | 'workspaceProvisioning';
 
 /** The scan queues (bullmq scheduler mode only), grouped by the existing `queues/rab-<domain>` folders. */
 export const SCAN_QUEUES = Object.freeze({
@@ -65,7 +66,8 @@ export type ConsumerQueueName =
   | typeof SHIFT_STATEMENT_QUEUE_NAME
   | typeof AI_QUEUE_NAME
   | typeof TIMER_TRIGGER_QUEUE_NAME
-  | typeof AUDIT_EVENT_QUEUE_NAME;
+  | typeof AUDIT_EVENT_QUEUE_NAME
+  | typeof WORKSPACE_PROVISIONING_QUEUE_NAME;
 export type QueueName = ConsumerQueueName | ScanQueueName;
 
 /** Whose job a queue carries: `organisation` = one tenant's row (the payload carries its organisationId); `system` = none. */
@@ -298,6 +300,22 @@ export const QUEUE_SETTINGS = Object.freeze({
       timeoutMs: NO_JOB_TIMEOUT,
     }),
   }),
+  /**
+   * Idle-quiet G: the WORKSPACE PROVISIONING WAKE (engine/worker-shared/workspace-provisioning-wake.contract.ts). Ids-only
+   * payload {organisationId, workspaceId}, published after the commit that creates or re-requests a workspace; jobId
+   * `workspace-provisioning.<workspaceId>.<epoch ms>`. A HINT: the Worker wakes its unchanged provisioning cycle, which
+   * re-reads every pending workspace itself; the ids choose nothing. Concurrency 1 (the handler only wakes the cycle, which
+   * coalesces wakes and serialises itself). attempts 1: the long safety sweep is the retry. The shared X3.4 retention.
+   */
+  [WORKSPACE_PROVISIONING_QUEUE_NAME]: Object.freeze({
+    kind: 'consumer' as const,
+    prefix: 'legacy-bull' as const,
+    jobNames: Object.freeze([WORKSPACE_PROVISIONING_WAKE_JOB_NAME] as const),
+    tenantScope: 'organisation' as const,
+    payloadKeys: Object.freeze([...WORKSPACE_PROVISIONING_WAKE_PAYLOAD_KEYS]),
+    worker: Object.freeze({ concurrency: 1, ...DEFAULT_STALL }),
+    job: Object.freeze({ attempts: 1, backoff: null, ...RETENTION, timeoutMs: NO_JOB_TIMEOUT }),
+  }),
   // ── scan queues (BULLMQ_PREFIX; system-scoped; bullmq scheduler mode only — one job scheduler per scan) ─────────────
   [SCAN_QUEUES.email]: scanQueue(1, ['email-dispatch']),
   [SCAN_QUEUES.push]: scanQueue(1, ['push-dispatch']),
@@ -305,18 +323,18 @@ export const QUEUE_SETTINGS = Object.freeze({
   // (its two shifts-queue members, shift-monitor and attendance-monitor, are then not), so one slot is idle in either mode.
   [SCAN_QUEUES.shifts]: scanQueue(5, ['shift-monitor', 'attendance-monitor', 'late-clock-in', 'shift-cancellation-followup', 'shift-scan-combined']),
   [SCAN_QUEUES.offers]: scanQueue(3, ['offer-expiry', 'manager-confirmation-timeout', 'replacement-staff']),
-  [SCAN_QUEUES.reports]: scanQueue(4, ['shift-report-scheduler', 'final-timesheet', 'shift-statement-dispatch', 'payroll-period-attention']),
+  // Lane D adds `staff-document-expiry` and owner decision 29 adds `report-export` (one more slot each: 4 -> 6).
+  [SCAN_QUEUES.reports]: scanQueue(6, ['shift-report-scheduler', 'final-timesheet', 'shift-statement-dispatch', 'payroll-period-attention', 'staff-document-expiry', 'report-export']),
   // Phase D-Q2 adds `ai-stale-turn-sweep` (one more slot: 7 → 8). Registered only when AI_STALE_TURN_SWEEP=true; the
   // slot exists either way so the registry equals SCAN_JOBS (assertScanQueueSettings counts every defined scan).
-  [SCAN_QUEUES.maintenance]: scanQueue(8, [
+  // Idle-quiet E: `token-cleanup`, `outbox-retention` and `ai-retention` became steps of ONE `daily-retention` scan (8 → 6).
+  [SCAN_QUEUES.maintenance]: scanQueue(6, [
     'account-invite-cleanup',
-    'token-cleanup',
     'login-handoff-cleanup',
     'storage-cleanup',
-    'outbox-retention',
-    'ai-retention',
     'workspace-provisioning-health',
     'ai-stale-turn-sweep',
+    'daily-retention',
   ]),
   [SCAN_QUEUES.realtime]: scanQueue(1, ['realtime-outbox-publish']),
 } satisfies { readonly [N in QueueName]: QueueSettings });
@@ -484,6 +502,8 @@ export const CONSUMER_QUEUES: Readonly<Record<ConsumerQueueKey, ConsumerQueueDef
   timerTriggers: consumer('timerTriggers', TIMER_TRIGGER_QUEUE_NAME, TIMER_TRIGGER_JOB_NAMES['offer-expiry'], 'timer trigger'),
   // X1.1: the security audit event shipper (created in every Worker; with no sink configured nothing is ever produced).
   auditEvents: consumer('auditEvents', AUDIT_EVENT_QUEUE_NAME, AUDIT_EVENT_JOB_NAME, 'audit event'),
+  // Idle-quiet G: the workspace provisioning wake (created in every Worker; the API publishes after a workspace commit).
+  workspaceProvisioning: consumer('workspaceProvisioning', WORKSPACE_PROVISIONING_QUEUE_NAME, WORKSPACE_PROVISIONING_WAKE_JOB_NAME, 'workspace provisioning wake'),
 });
 
 export const SCAN_QUEUE_NAMES: readonly ScanQueueName[] = Object.freeze(Object.values(SCAN_QUEUES));

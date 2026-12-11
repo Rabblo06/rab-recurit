@@ -13,10 +13,14 @@ import { SCAN_QUEUES, ScanQueueName } from './queue-registry';
  * calls (verified line by line against main.ts @ a743806f): interval mode registers them in this order, with these
  * names/keys, so its behaviour is unchanged; bullmq mode creates one job scheduler per entry.
  *
- * Interval sources (Phase A pa-intervals): every scan's cadence is an environment setting. 17 scans read a
+ * Interval sources (Phase A pa-intervals): every scan's cadence is an environment setting. Most scans read a
  * `WORKER_<JOB>_INTERVAL_SECONDS` key (engine/core-modules/environment/worker-scan-intervals.ts — defaults EXACTLY the
- * constants this file used to hold, bounded, out-of-range refuses to boot); 3 keep their pre-existing minutes keys
- * (LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES, OUTBOX_RETENTION_INTERVAL_MINUTES, AI_RETENTION_INTERVAL_MINUTES).
+ * constants this file used to hold, bounded, out-of-range refuses to boot); login handoff cleanup and the AI stale-turn sweep
+ * keep their minutes keys.
+ *
+ * Idle-quiet E: `token-cleanup`, `outbox-retention` and `ai-retention` were folded into ONE `daily-retention` scan
+ * (appended last; WORKER_DAILY_RETENTION_INTERVAL_SECONDS). Their scheduler ids become stale Crewflow-owned ids, which the
+ * next registering reconcile removes.
  *
  * Enable switches: Phase A added a REGISTRATION predicate (`enabledBy`) for `push-dispatch` (PUSH_ENABLED=true) and
  * `realtime-outbox-publish` (REALTIME_ENABLED=true). Phase D (D3, owner decision: do not schedule disabled scans) adds the
@@ -28,7 +32,7 @@ import { SCAN_QUEUES, ScanQueueName } from './queue-registry';
 export type IntervalSource =
   | { kind: 'constant'; ms: number }
   | { kind: 'env-seconds'; key: WorkerScanIntervalKey }
-  | { kind: 'env-minutes'; key: 'LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES' | 'OUTBOX_RETENTION_INTERVAL_MINUTES' | 'AI_RETENTION_INTERVAL_MINUTES' | 'AI_STALE_TURN_SWEEP_INTERVAL_MINUTES' }
+  | { kind: 'env-minutes'; key: 'LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES' | 'AI_STALE_TURN_SWEEP_INTERVAL_MINUTES' }
   // Phase D-Q4a: the combined shift scan's tick, the greatest common divisor of its members' own intervals (each member
   // keeps its own interval and runs only on the ticks where it is due).
   | { kind: 'combined-shift-scan' };
@@ -113,7 +117,7 @@ export const SCAN_JOBS: readonly ScanJobDefinition[] = Object.freeze([
   job(SCAN_QUEUES.offers, 'replacement-staff', 'replacement staff', envSeconds('WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS'), 'lastReplacementStaffAt', 'replacementStaffFailures'),
   // Phase D (D3): the daily housekeeping scans first run one interval after start (interval mode: timed from the persisted
   // lastRunAt stamp, so frequent deploys never starve them — see registerIntervalScans / firstRunDelayFromStamp).
-  job(SCAN_QUEUES.maintenance, 'token-cleanup', 'token cleanup', envSeconds('WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS'), 'lastTokenCleanupAt', 'tokenCleanupFailures', false, { firstRunAfterInterval: true }),
+  // Idle-quiet E: `token-cleanup` (daily) is now a step of `daily-retention` (appended last).
   job(
     SCAN_QUEUES.maintenance,
     'login-handoff-cleanup',
@@ -131,28 +135,7 @@ export const SCAN_JOBS: readonly ScanJobDefinition[] = Object.freeze([
   job(SCAN_QUEUES.reports, 'shift-statement-dispatch', 'shift statement dispatch', envSeconds('WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS'), 'lastShiftStatementDispatchAt', 'shiftStatementDispatchFailures', true),
   job(SCAN_QUEUES.reports, 'payroll-period-attention', 'payroll period attention', envSeconds('WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS'), 'lastPayrollPeriodAttentionAt', 'payrollPeriodAttentionFailures'),
   job(SCAN_QUEUES.realtime, 'realtime-outbox-publish', 'realtime outbox publish', envSeconds('WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS'), 'lastRealtimeOutboxPublishAt', 'realtimeOutboxPublishFailures', true, { enabledBy: 'REALTIME_ENABLED' }),
-  job(
-    SCAN_QUEUES.maintenance,
-    'outbox-retention',
-    'outbox retention',
-    { kind: 'env-minutes', key: 'OUTBOX_RETENTION_INTERVAL_MINUTES' },
-    'lastOutboxRetentionAt',
-    'outboxRetentionFailures',
-    true,
-    { enabledBy: 'OUTBOX_RETENTION_ENABLED' },
-  ),
-  // AI Phase 1: AI conversation retention (queues/rab-ai/ai.processors.ts). OFF by default (AI_RETENTION_MODE=off ⇒ returns
-  // false, never stamped); report/purge through core.ai_purge_expired_conversations, one organisation at a time.
-  job(
-    SCAN_QUEUES.maintenance,
-    'ai-retention',
-    'ai retention',
-    { kind: 'env-minutes', key: 'AI_RETENTION_INTERVAL_MINUTES' },
-    'lastAiRetentionAt',
-    'aiRetentionFailures',
-    true,
-    { enabledBy: 'AI_RETENTION_MODE' },
-  ),
+  // Idle-quiet E: `outbox-retention` and `ai-retention` (hourly when enabled) are now steps of `daily-retention`.
   // Phase B P8 (E6 gates 10/14, owner decision C): READ-ONLY daily stuck-workspace alert on the runtime connection — counts
   // only through core.worker_workspace_provisioning_health() (ProvisioningHealth1786721220000); Sentry warning + warn line
   // when either count is above zero. Never retries or provisions. queues/rab-maintenance/workspace-provisioning-health.job.ts.
@@ -184,6 +167,17 @@ export const SCAN_JOBS: readonly ScanJobDefinition[] = Object.freeze([
   // false (idle, not stamped) on a tick where no member was due or every due member was still running.
   job(SCAN_QUEUES.shifts, 'shift-scan-combined', 'shift scan (combined)', { kind: 'combined-shift-scan' }, 'lastShiftScanCombinedAt', 'shiftScanCombinedFailures', true, {
     shiftScanMode: 'combined',
+  }),
+  // Lane D (staff documents): expiry alerts at 30 / 7 / 0 days, appended last so every earlier scan keeps its index.
+  job(SCAN_QUEUES.reports, 'staff-document-expiry', 'staff document expiry', envSeconds('WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS'), 'lastStaffDocumentExpiryAt', 'staffDocumentExpiryFailures'),
+  // Owner decision 29 (reports page v1): builds pending report exports and deletes files 24 h after they were ready.
+  job(SCAN_QUEUES.reports, 'report-export', 'report export', envSeconds('WORKER_REPORT_EXPORT_INTERVAL_SECONDS'), 'lastReportExportAt', 'reportExportFailures', true),
+  // Idle-quiet E: ONE daily retention job (queues/rab-maintenance/daily-retention.job.ts, handled by AiMaintenanceProcessor):
+  // token cleanup + terminal outbox retention (OUTBOX_RETENTION_ENABLED / _MODE) + AI retention (AI_RETENTION_MODE), each
+  // step keeping its own gate. Replaces token-cleanup, outbox-retention and ai-retention. Always registered (token cleanup
+  // was always on); first run one interval after registration, like the other daily housekeeping scans.
+  job(SCAN_QUEUES.maintenance, 'daily-retention', 'daily retention', envSeconds('WORKER_DAILY_RETENTION_INTERVAL_SECONDS'), 'lastDailyRetentionAt', 'dailyRetentionFailures', false, {
+    firstRunAfterInterval: true,
   }),
 ]);
 

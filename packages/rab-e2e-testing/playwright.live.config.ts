@@ -3,6 +3,8 @@ import path from 'node:path';
 
 import { defineConfig, devices } from '@playwright/test';
 
+import { cookieNoticeAcknowledged } from './web/support/cookie-notice';
+
 /**
  * Live-backend web specs: a REAL API (built server), PostgreSQL and Redis — disposable ones only — started and seeded by
  * `live/run-live.sh`, which then runs this config one spec file at a time (the auth throttles are real and shared per IP).
@@ -39,7 +41,7 @@ export default defineConfig({
   // turn a passing test red for a reason that has nothing to do with the app; screenshots stay on everywhere.
   use: { trace: process.env.CI ? 'retain-on-failure' : 'off', screenshot: 'only-on-failure' },
   projects: [
-    { name: 'console', testMatch: match(CONSOLE_LIVE_SPECS), use: { ...devices['Desktop Chrome'], baseURL: WEB } },
-    { name: 'qa', testMatch: match(QA_LIVE_SPECS), use: { ...devices['Desktop Chrome'], baseURL: QA_WEB } },
+    { name: 'console', testMatch: match(CONSOLE_LIVE_SPECS), use: { ...devices['Desktop Chrome'], baseURL: WEB, storageState: cookieNoticeAcknowledged(WEB) } },
+    { name: 'qa', testMatch: match(QA_LIVE_SPECS), use: { ...devices['Desktop Chrome'], baseURL: QA_WEB, storageState: cookieNoticeAcknowledged(QA_WEB) } },
   ],
 });

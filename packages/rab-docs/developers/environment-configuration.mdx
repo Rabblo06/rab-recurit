@@ -57,11 +57,10 @@ Boot fails if every provider is disabled, or if enabling a provider leaves its c
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CLOCK_IN_EARLY_MINUTES` | 15 | How early clock-in opens. |
+| `CLOCK_IN_EARLY_MINUTES` | 15 | How early clock-in opens (0-15: the database refuses a staff clock-in earlier than 15 minutes before the start, so a larger value refuses to boot). |
 | `CLOCK_IN_CONFIRM_FLOOR_HOURS` | 12 | Hard floor (1-48 hours before the staff member's start) for a manager-entered clock-in; between it and `CLOCK_IN_EARLY_MINUTES` the manager must confirm. |
-| `QR_POST_SHIFT_GRACE_MINUTES` | 120 | How long after the end clock-in/out stays open. |
+| `QR_POST_SHIFT_GRACE_MINUTES` | 120 | How long after the end clock-in/out stays open (0-120: the database refuses a staff member's own clock-out later than 120 minutes after their end, so a larger value refuses to boot). |
 | `REPORT_AVAILABLE_BEFORE_MINUTES` | 180 | When the roster PDF is produced. |
-| `PDF_RENDERER` | `native` | How the Worker renders report PDFs: `native` (pure JavaScript with `@react-pdf/renderer`, no browser) is the only accepted value. The Chromium renderer was retired (P5) and the Worker image contains no browser, so `chromium` or any other value refuses to boot. Leave it unset. |
 | `GEOFENCE_MAX_ACCURACY_M` | 100 | Worst acceptable GPS accuracy at enforced venues. |
 | `LATE_CLOCK_IN_GRACE_MINUTES` | 10 | When a confirmed person counts as late. |
 
@@ -78,6 +77,10 @@ Boot fails if every provider is disabled, or if enabling a provider leaves its c
 ## Real-time and push
 
 `REALTIME_HEARTBEAT_INTERVAL_MS`, `REALTIME_MAX_CONNECTIONS_PER_USER`, `PUSH_PROVIDER`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `APNS_AUTH_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_ENVIRONMENT`, `PUSH_DELIVERY_MAX_ATTEMPTS`.
+
+## Health and posture checks
+
+`HEALTH_READYZ_CACHE_SECONDS` (15-30, default 20: how long one `/readyz` probe of the database, a fresh login and Redis is reused per API process), `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` (whole minutes 1-60, default 30; above 30 is warned about at start, anything else refuses to start; below 15 keeps a scale-to-zero database awake: the running semantic posture check in the API and the Worker; the boot check is separate and unchanged). `/healthz` has no setting: it never touches the database or Redis, and turns 503 only on shutdown or posture drift (read from memory).
 
 ## AI
 
@@ -102,7 +105,7 @@ A mock value refuses to boot outside tests, and the old key name refuses to boot
 | `PG_DATABASE_REPLICA_URL`, `PG_DATABASE_REPLICA_TIMEOUT_MS`, `PG_DATABASE_REPLICA_MAX_LAG_MS` | Optional read replica. |
 | `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID`, `PG_EXPECTED_DATABASE_NAME` | Deployment identity, compared with the database's protected marker (required in production). |
 | `DATABASE_URL_UNPOOLED`, `DATABASE_DIRECT_URL`, `DB_POOL_MAX` | Deprecated: use `PG_DATABASE_URL` and `PG_POOL_MAX_CONNECTIONS`. Refused in production; `DATABASE_URL_UNPOOLED` and `DATABASE_DIRECT_URL` are also refused by the API and the Worker in every environment. Local CLI and migration runs outside production still accept them with a warning this release (`PG_LEGACY_NAMES_STRICT=true` refuses them there too). |
-| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | How often the Worker's in-process workspace provisioning polls (5 to 120, default 60). Every `CREWFLOW_PROVISIONER_*` name is refused on the API and the Worker. See [Deployment](/developers/deployment#environment). |
+| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | The Worker's in-process workspace provisioning safety sweep, which catches a lost on-demand wake (5 to 3600, default 300; backs off while empty). Every `CREWFLOW_PROVISIONER_*` name is refused on the API and the Worker. See [Deployment](/developers/deployment#environment). |
 | `BOOTSTRAP_ADMIN_EMAIL` (optional `BOOTSTRAP_ADMIN_FIRST_NAME`, `_LAST_NAME`, `_ORG_SLUG`, `_ORG_NAME`) | The first platform administrator. rab-api creates it at start when no platform admin exists yet, and the `bootstrap-admin` command does the same. One activation email goes to that address (the link expires after 24 hours). The API refuses unless , so the admin must set up two-factor authentication at first sign-in. Once an admin exists the variable does nothing and can be removed. rab-api only. `BOOTSTRAP_ADMIN_PASSWORD` is refused. |
 
 ## Clients
@@ -111,3 +114,41 @@ A mock value refuses to boot outside tests, and the old key name refuses to boot
 | --- | --- |
 | Web console | `VITE_API_URL` (defaults to `http://localhost:3000/rest/v1`) |
 | Mobile app | `--dart-define=API_URL=…` (required for profile and release builds), optional `CONSOLE_URL` |
+
+## Idle-quiet settings (pending PRs #383 to #388)
+
+<Warning>
+  **Pending, not on `main` yet.** Every row below comes from an open pull request. Each was read from the code at the final head
+  commit named in the PR column (refreshed 2026-12-09). Until that PR merges, the old default is what runs, and the PRs may still
+  change. Why these settings exist: [Running on a small or free database](/developers/small-database).
+</Warning>
+
+"Prod compose" means `packages/rab-docker/docker-compose.production.yml`. `${KEY:-v}` means optional (unset gives `v`); a quoted value is committed on rab-api and rab-worker. `docker-compose.image.yml`, the base the DigitalOcean deployment inherits, carries the same committed values.
+
+| Name | Old default | New default | Prod compose value | PR (head read) | Status |
+| --- | --- | --- | --- | --- | --- |
+| `HEALTH_READYZ_CACHE_SECONDS` | (new) | 20 s, bounds 15-30 | not set (code default) | #384 (`57df3177`) | pending PR #384 |
+| `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` | (new; the running posture check was a fixed 5 min) | 30 min, accepts 1-60, warns above 30 (an explicit value below 15 is honoured but keeps the database awake) | not set (code default) | #384 (`57df3177`) | pending PR #384 |
+| `WORKER_DAILY_RETENTION_INTERVAL_SECONDS` | (new; replaces `WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS`) | 86 400 s, bounds 3600-86 400 | `${…:-86400}` | #385 (`52de305a`) | pending PR #385 |
+| `RETENTION_BATCH_PAUSE_MS` | (new) | 200 ms, bounds 0-10 000 | not set (code default) | #385 (`52de305a`) | pending PR #385 |
+| `WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS` | 86 400 s, bounds 3600-86 400 | **retired**: no longer read; the Worker logs a warning when it is set | line removed (was `${…:-86400}`) | #385 (`52de305a`) | pending PR #385 |
+| `OUTBOX_RETENTION_INTERVAL_MINUTES` | 60 min, bounds 15-1440 | **retired**: optional with no default, nothing reads it; still validated (15-1440) so an old value boots; the Worker warns only when it is actually set | line removed (was `${…:-60}`) | #385 (`52de305a`) | pending PR #385 |
+| `AI_RETENTION_INTERVAL_MINUTES` | 60 min, bounds 15-1440 | **retired**: optional with no default, nothing reads it; still validated (15-1440); the Worker warns only when it is actually set | line removed (was `${…:-60}`) | #385 (`52de305a`) | pending PR #385 |
+| `SIZE_REPORT_DATABASE_URL` | (new) | no default; read only by `yarn db:size-report`, never by rab-api or rab-worker | not set (operator command only) | #385 (`52de305a`) | pending PR #385 |
+| `WORKER_BUSINESS_SCAN_PLANNING` | (new; fixed ticks) | `on` (`on` or `off`; `off` = the old fixed ticks). Same value on API and Worker. A Worker without a planner refuses to start when a planned scan is registered on a tick slower than its old interval | `${…:-on}` | #386 (`784eec99`) | pending PR #386 |
+| `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS` | (new) | 1800 s, bounds 900-3600. Same value on API and Worker | `${…:-1800}` | #386 (`784eec99`) | pending PR #386 |
+| `WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS` | 2 s, bounds 1-60 | 300 s safety sweep, bounds 1-3600 | `"30"` → `"300"` | #387 (`c35f615c`) | pending PR #387 |
+| `WORKER_PUSH_DISPATCH_INTERVAL_SECONDS` | 2 s, bounds 1-60 | 300 s safety sweep, bounds 1-3600 | `"30"` → `"300"` (push itself stays off) | #387 (`c35f615c`) | pending PR #387 |
+| `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS` | 2 s, bounds 1-60 | 300 s safety sweep, bounds 1-3600 | `${…:-2}` → `${…:-300}` (realtime stays off) | #387 (`c35f615c`) | pending PR #387 |
+| `WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS` | 5 s, bounds 1-300 | 300 s safety sweep, bounds 1-3600 | `"30"` → `"300"` | #387 (`c35f615c`) | pending PR #387 |
+| `WORKER_REPORT_EXPORT_INTERVAL_SECONDS` | 15 s, bounds 5-300 | 300 s safety sweep, bounds 5-3600 | `${…:-15}` → `${…:-300}` | #387 (`c35f615c`) | pending PR #387 |
+| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | 60 s, bounds 5-120 (a poll) | 300 s safety sweep, bounds 5-3600, backing off to 4× while empty (at most 3600) | `"5"` → `"300"` (also image, local-build and QA; the system e2e stack keeps 5) | #388 (`0590877f`, stacked on #383) | pending PR #388 |
+
+Notes:
+
+- **#383** (`e76fd222`) adds, changes or retires no environment variable. Its retry timings are code constants: 1 s doubling to 60 s per start-up step, a 15 s limit to close resources after a refusal, and a 5-minute retry interval when the owner login is rejected (SQLSTATE 28P01).
+- **#384** also changes the compose health check, which is not an environment variable: `/healthz` runs every 30 s instead of 10 s in `docker-compose.production.yml` and `docker-compose.image.yml`. It makes no database or Redis call, and returns 503 only on shutdown or on posture drift, which it reads from memory.
+- **#387 sweep limits** are code constants, not settings: the idle back-off doubles at most 3 times and never makes the sweep period longer than 1 hour (`OUTBOX_SWEEP_MAX_PERIOD_MS` = 3 600 000), and a realtime retry wake fires 5 s after the retry is due (`REALTIME_RETRY_WAKE_MARGIN_MS`).
+- **#387 in `interval` mode.** With `WORKER_SCHEDULER=interval` (development and tests), nothing consumes a wake, so the five outbox dispatchers keep their old 2 / 2 / 2 / 5 / 15 s polls whatever larger value is set. The new defaults only matter with `WORKER_SCHEDULER=bullmq`, which production runs.
+- **#385 and #387 touch the same files** (`worker-scan-intervals.ts`, `.env.example`). The rows above give each PR's own result; whichever merges second has to keep both changes.
+- **Existing settings that idle-quiet does not change** but that matter on a small database: `PG_POOL_IDLE_TIMEOUT_MS` (default 600 000 ms), `WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS` (900 s), `LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES` (15 min) and `WORKER_DISPATCH_MODE` (keep `poll`). See [Running on a small or free database](/developers/small-database).

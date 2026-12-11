@@ -1,10 +1,18 @@
 import type { ClientConfig } from 'pg';
 import { Logger } from '@nestjs/common';
-import { Job, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, Job, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
 import * as os from 'node:os';
 import type Redis from 'ioredis';
 
 import { WORKER_SCHEDULER_STATUS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
+import {
+  BusinessScanCadenceAdopter,
+  BusinessScanPlanner,
+  currentBusinessScanCadenceAdopter,
+  maxPreB2IntervalMs,
+  PlannedScanJobName,
+  plannedScanJob,
+} from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { ScanLock } from '../locking/scan-lock';
 import type { AdvisoryLockResult } from '../locking/advisory-lock';
 import { CycleOutcome, WorkerLoopOptions, WorkerRuntime } from '../runtime/worker-runtime';
@@ -20,6 +28,8 @@ import {
 } from './queue-registry';
 import { assertRedisReadyForBullmq, assertSupportedBullmqApi } from './redis-preflight';
 import { CrewflowSchedulerManager, ReconcileReport, VerifyReport } from './scheduler-manager';
+import { captureLegacyBatchLimit } from '../wake/legacy-batch-limit';
+import { createScanWakeProducer, isOutboxDispatchScan, OutboxSweepBackoff, outboxSweepBackoffKey, ScanWakeProducer, wakeRedelayMs } from './outbox-sweep';
 import { lockDurationMsFor, SCAN_JOBS, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
 
 /** The loop options both scheduler modes hand to WorkerRuntime for one scan (same name, stats keys, metric key). */
@@ -113,7 +123,8 @@ export function firstRunDelayFromStamp(stamp: string | null | undefined, interva
  */
 export const SCAN_OUTCOMES_KEY = 'rab:worker:scan-outcomes';
 export const SCAN_OUTCOMES_TTL_SECONDS = 7 * 24 * 60 * 60;
-export type ScanOutcome = CycleOutcome | 'disabled';
+/** `backoff` (idle-quiet B1): an outbox safety-sweep tick that was not due — returned before the scan lock, no SQL. */
+export type ScanOutcome = CycleOutcome | 'disabled' | 'backoff';
 
 export function redisScanOutcomeRecorder(redis: Pick<Redis, 'multi'>): (def: ScanJobDefinition, outcome: ScanOutcome) => void {
   return (def, outcome) => {
@@ -132,18 +143,44 @@ export interface ScanJobProcessorDeps {
   isEnabled: (def: ScanJobDefinition) => boolean;
   registry: Pick<HandlerRegistry, 'scan'>;
   intervalOf: (def: ScanJobDefinition) => number;
-  runtime: Pick<WorkerRuntime, 'runOnce'>;
+  runtime: Pick<WorkerRuntime, 'runOnce'> & Partial<Pick<WorkerRuntime, 'noteTrigger'>>;
   /** The cross-replica scan lock (ScanLock.run). */
   lock: <T>(schedulerId: string, work: () => Promise<T>) => Promise<AdvisoryLockResult<T>>;
   recordOutcome: (def: ScanJobDefinition, outcome: ScanOutcome) => void;
+  /**
+   * Idle-quiet B2 review F2: this process's business-scan planner (default none). A planned scan whose run was SKIPPED
+   * (`skipped-running` / `skipped-locked`: another run of it holds the overlap guard or the scan lock) gets one retry
+   * at its pre-B2 interval, so a wake or plan that landed during the other run is never lost to the fallback tick.
+   */
+  planner?: () => Pick<BusinessScanPlanner, 'plans' | 'planAfterRun'> | null;
+  /**
+   * Idle-quiet B1 (absent ⇒ every scan exactly as before): for the five outbox dispatch scans, the safety sweep's backoff
+   * and the producer of the Worker's own "run again now" wake.
+   */
+  outboxSweep?: { backoff: Pick<OutboxSweepBackoff, 'isDue' | 'record'>; wake: Pick<ScanWakeProducer, 'wake'> };
 }
+
+/** The job fields the scan processor reads. A job without `repeatJobKey` was not added by a job scheduler: it is a wake. */
+export type ScanJobLike = Pick<Job, 'name'> & Partial<Pick<Job, 'repeatJobKey' | 'timestamp' | 'opts' | 'token'>> & {
+  moveToDelayed?: (timestamp: number, token?: string) => Promise<void>;
+};
+
+const SKIPPED_OUTCOMES: ReadonlySet<ScanOutcome> = new Set<ScanOutcome>(['skipped-running', 'skipped-locked', 'skipped-shutdown']);
 
 /**
  * The scan-queue job processor (bullmq mode), extracted so its outcome handling is unit-testable. Unchanged behaviour:
  * unknown job → UnrecoverableError; disabled scan → acknowledged without running; `failed` → throws (BullMQ failed);
  * every other outcome → returns `{ outcome }`. Phase D (D3): every outcome is also recorded via `recordOutcome`.
+ *
+ * Idle-quiet B1, the five outbox dispatch scans only (`deps.outboxSweep`):
+ *  - a SCHEDULER tick (the safety sweep) that its backoff says is not due returns `backoff` BEFORE the scan lock — no SQL;
+ *  - a WAKE (a job without `repeatJobKey`: added after a commit, or by a run that hit its batch limit) that finds the scan
+ *    running here or on another replica is re-delayed, not dropped (wakeRedelayMs), so a row committed after the running
+ *    claim is dispatched within seconds, not at the next sweep;
+ *  - a run that hit a batch limit wakes the dispatcher again at once (the old poll's next tick used to do it);
+ *  - the backoff resets on a run that found something (or failed), and grows on an empty sweep.
  */
-export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: Pick<Job, 'name'>) => Promise<{ outcome: ScanOutcome }> {
+export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: ScanJobLike) => Promise<{ outcome: ScanOutcome }> {
   return async (job) => {
     const def = deps.defs.get(job.name);
     // Fail closed: a job this registry does not know is never mapped to some other scan.
@@ -153,11 +190,124 @@ export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: Pick<J
       deps.recordOutcome(def, 'disabled');
       return { outcome: 'disabled' };
     }
-    const options = loopOptionsOf(def, deps.registry.scan(def), deps.intervalOf(def));
-    const outcome = await deps.runtime.runOnce(options, (work) => deps.lock(schedulerIdOf(def), work));
+    const intervalMs = deps.intervalOf(def);
+    const options = loopOptionsOf(def, deps.registry.scan(def), intervalMs);
+    const outbox = deps.outboxSweep && isOutboxDispatchScan(def) ? deps.outboxSweep : null;
+    const trigger: 'sweep' | 'wake' = job.repeatJobKey ? 'sweep' : 'wake';
+    if (outbox && trigger === 'sweep') {
+      const tickAt = typeof job.opts?.prevMillis === 'number' ? job.opts.prevMillis : Date.now();
+      // The scheduler's REAL repeat interval when the job carries it (a scheduler not yet reconciled to a changed setting
+      // still ticks at its old `every`); the backoff's skipped-tick counter keeps the sweep running whatever the cadence.
+      const every = job.opts?.repeat?.every;
+      const everyMs = typeof every === 'number' && every > 0 ? every : intervalMs;
+      if (!(await outbox.backoff.isDue(def, everyMs, tickAt))) {
+        deps.runtime.noteTrigger?.(options);
+        deps.recordOutcome(def, 'backoff');
+        return { outcome: 'backoff' };
+      }
+    }
+    const run = () => deps.runtime.runOnce(options, (work) => deps.lock(schedulerIdOf(def), work));
+    const { value: outcome, scopesAtLimit } = outbox ? await captureLegacyBatchLimit(run) : { value: await run(), scopesAtLimit: 0 };
     deps.recordOutcome(def, outcome);
+    if (outcome === 'skipped-running' || outcome === 'skipped-locked') await planRetryAfterSkip(deps, def);
+    if (outbox) {
+      await outbox.backoff.record(def, outcome, trigger);
+      if (trigger === 'wake' && SKIPPED_OUTCOMES.has(outcome) && typeof job.moveToDelayed === 'function') {
+        const delay = wakeRedelayMs(typeof job.timestamp === 'number' ? job.timestamp : Date.now());
+        if (delay !== null) {
+          await job.moveToDelayed(Date.now() + delay, job.token);
+          throw new DelayedError(`${def.name} wake re-delayed ${delay} ms (scan already running)`);
+        }
+      }
+      if (scopesAtLimit > 0 && outcome !== 'failed') await outbox.wake.wake(def).catch(() => undefined);
+    }
     if (outcome === 'failed') throw scanFailure(def);
     return { outcome };
+  };
+}
+
+/**
+ * Review F2: one retry of a skipped planned scan at its pre-B2 interval (`planAfterRun` with an unknown next due time —
+ * the contract's retry rule). Never throws: a refused add leaves the fallback tick, exactly as a failed plan does.
+ */
+async function planRetryAfterSkip(deps: Pick<ScanJobProcessorDeps, 'planner'>, def: ScanJobDefinition): Promise<void> {
+  const planned = plannedScanJob(def.jobName);
+  if (!planned || !deps.planner) return;
+  try {
+    const planner = deps.planner();
+    if (!planner?.plans(planned.jobName)) return;
+    await planner.planAfterRun(planned.jobName, { dueInMs: undefined, didWork: false, failed: false });
+  } catch {
+    // The planner logs its own add failures; the fallback tick runs the scan.
+  }
+}
+
+/**
+ * Review F1: the registered `every` of each ENABLED planned scan's scheduler, by planned job name, from a scheduler
+ * listing (`VerifyReport.everyMs` / `ReconcileReport.everyMs`).
+ */
+export function registeredPlannedCadence(
+  jobs: readonly ScanJobDefinition[],
+  isEnabled: (def: ScanJobDefinition) => boolean,
+  everyMs: Readonly<Record<string, number>>,
+): Map<PlannedScanJobName, number> {
+  const registered = new Map<PlannedScanJobName, number>();
+  for (const def of jobs) {
+    const planned = plannedScanJob(def.jobName);
+    if (!planned || !isEnabled(def)) continue;
+    const every = everyMs[schedulerIdOf(def)];
+    if (every !== undefined) registered.set(planned.jobName, every);
+  }
+  return registered;
+}
+
+/**
+ * Review F1 (flag mismatch): the registered scheduler state in Redis is the truth. Hands the listed cadence of the planned
+ * scans to the planner after every listing; logs an ERROR when this process's switches and the registered schedulers
+ * disagree (once per change). At boot (`first`) a planner that must plan and cannot fails the start (fail closed: never a
+ * 30 min tick with nobody planning); later passes log it and keep going.
+ */
+export function createRegisteredCadenceCheck(
+  jobs: readonly ScanJobDefinition[],
+  isEnabled: (def: ScanJobDefinition) => boolean,
+  adopter: () => BusinessScanCadenceAdopter | null,
+  logger: Pick<Logger, 'error' | 'log'>,
+): (everyMs: Readonly<Record<string, number>>, first: boolean) => void {
+  let last = '';
+  return (everyMs, first) => {
+    const planner = adopter();
+    if (!planner) {
+      // Review F1 follow-up (fail closed): no planner in this process (BusinessScanWakeModule missing) while a planned scan
+      // is registered slower than any pre-B2 interval it may have — nobody would plan it and it would run only at that tick.
+      const unplanned = [...registeredPlannedCadence(jobs, isEnabled, everyMs)].filter(([jobName, every]) => every > maxPreB2IntervalMs(jobName));
+      if (unplanned.length === 0) return;
+      const message =
+        'business scan planning: no planner in this Worker, but the registered fallback scheduler of ' +
+        unplanned.map(([jobName, every]) => `${jobName} (every ${every} ms)`).join(', ') +
+        ' is slower than its interval: those scans would run only at that tick';
+      if (first) throw new Error(message);
+      logger.error(message);
+      return;
+    }
+    let disagreements: string[];
+    try {
+      disagreements = planner.adoptRegisteredCadence(registeredPlannedCadence(jobs, isEnabled, everyMs)).disagreements;
+    } catch (error) {
+      const message = `business scan planning: cannot plan the scans whose registered fallback scheduler is slower than their interval (${(error as Error)?.name ?? 'Error'}: ${(error as Error)?.message ?? ''})`;
+      if (first) throw new Error(message);
+      logger.error(`${message}; those scans run only at the registered fallback tick`);
+      return;
+    }
+    const signature = disagreements.join('; ');
+    if (signature && signature !== last) {
+      logger.error(
+        `business scan planning DISAGREES with the registered schedulers (the registered cadence wins): ${signature}. ` +
+          'Set WORKER_BUSINESS_SCAN_PLANNING / WORKER_BUSINESS_SCAN_FALLBACK_SECONDS identically on the API and the Worker.',
+      );
+    } else if (!signature && last) {
+      logger.log('business scan planning now agrees with the registered schedulers');
+    }
+    last = signature;
   };
 }
 
@@ -209,6 +359,11 @@ export function createConsumerWorkers(
    * queue when WORKER_TIMER_TRIGGERS=off, so `off` creates no extra BullMQ Worker and no extra Redis polling — today exactly.
    */
   isEnabled: (def: ConsumerQueueDefinition) => boolean = () => true,
+  /**
+   * Idle-quiet D (security review F1 of #383): false creates every consumer STOPPED (BullMQ `autorun: false`); main.ts calls
+   * `run()` only after the last start-up gate passed (boot-supervisor.ts startGatedWorkers). Default true: unchanged.
+   */
+  autorun = true,
 ): Map<ConsumerQueueDefinition['key'], Worker> {
   const workers = new Map<ConsumerQueueDefinition['key'], Worker>();
   for (const def of Object.values(CONSUMER_QUEUES)) {
@@ -219,6 +374,7 @@ export function createConsumerWorkers(
       connection,
       ...bullmqWorkerOptionsOf(def.name),
       metrics: WORKER_METRICS,
+      autorun,
     });
     if (def.key !== 'shiftStatements') {
       worker.on('failed', (job, err) => {
@@ -261,6 +417,16 @@ export interface BullmqSchedulerDeps {
    * and the reconcile-health timestamp is not refreshed, so the Worker's health check turns unhealthy).
    */
   registerSchedulers?: boolean;
+  /**
+   * Idle-quiet D (security review F1 of #383): false creates the scan Workers STOPPED (BullMQ `autorun: false`); main.ts runs
+   * them only after the last start-up gate passed. Default true: unchanged.
+   */
+  autorunScanWorkers?: boolean;
+  /**
+   * Idle-quiet B2 review F1/F2: the business-scan planner (default: the one this process registered —
+   * BusinessScanWakeService, through the contract's process registry; null: none). Test seam.
+   */
+  cadenceAdopter?: () => BusinessScanCadenceAdopter | null;
 }
 
 export interface BullmqScheduler {
@@ -307,7 +473,7 @@ export function assertScanQueueSettings(jobs: readonly ScanJobDefinition[] = SCA
 }
 
 export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<BullmqScheduler> {
-  const { redis, runtime, registry, logger } = deps;
+  const { redis, runtime, logger } = deps;
   assertScanQueueSettings();
   assertSupportedBullmqApi();
   const preflight = await assertRedisReadyForBullmq(redis, deps.redisUrl, logger);
@@ -315,9 +481,35 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
   runtime.enableSchedulerProgress();
 
   const scanLock = await ScanLock.open(deps.lockConnection, logger);
+  // Idle-quiet D (security review F3 of #383): from here on, a failure closes everything this call opened (scan Workers, the
+  // manager's queues, the scan-lock session) before it is rethrown, so the Worker's in-process retry never leaks one.
+  let manager: CrewflowSchedulerManager | null = null;
+  const scanWorkers: Worker[] = [];
+  try {
+    return await startOnScanLock(deps, scanLock, scanWorkers, (m) => (manager = m));
+  } catch (error) {
+    await Promise.allSettled(scanWorkers.map((worker) => worker.close(true)));
+    const opened = manager as CrewflowSchedulerManager | null;
+    if (opened) {
+      opened.stop();
+      await opened.close().catch(() => undefined);
+    }
+    await scanLock.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function startOnScanLock(
+  deps: BullmqSchedulerDeps,
+  scanLock: ScanLock,
+  scanWorkers: Worker[],
+  onManager: (manager: CrewflowSchedulerManager) => void,
+): Promise<BullmqScheduler> {
+  const { redis, runtime, registry, logger } = deps;
   deps.onScanLock?.(scanLock);
   const isEnabled = deps.isEnabled ?? (() => true);
   const manager = new CrewflowSchedulerManager({ connection: redis, prefix: deps.prefix, jobs: deps.jobs, intervalOf: deps.intervalOf, isEnabled, logger });
+  onManager(manager);
   const instance = `${os.hostname()}:${process.pid}`;
   const writeStatus = (report: ReconcileReport) =>
     redis
@@ -341,9 +533,12 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
       .expire(WORKER_SCHEDULER_STATUS_KEY, Math.max(180, Math.ceil((deps.reconcileMs * 3) / 1000)))
       .exec()
       .catch(() => undefined);
+  const adopter = deps.cadenceAdopter ?? currentBusinessScanCadenceAdopter;
+  const checkRegisteredCadence = createRegisteredCadenceCheck(deps.jobs, isEnabled, adopter, logger);
   let lastMissing = '';
   function onVerified(report: VerifyReport, first: boolean): void {
     void writeVerifyStatus(report);
+    checkRegisteredCadence(report.everyMs, first);
     if (report.missing.length === 0) {
       runtime.markReconcileOk();
       if (first || lastMissing) {
@@ -362,6 +557,7 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
   const registers = deps.registerSchedulers !== false;
   if (registers) {
     const first = await manager.reconcile();
+    checkRegisteredCadence(first.everyMs, true);
     runtime.markReconcileOk();
     await writeStatus(first);
     logger.log(
@@ -383,8 +579,12 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
     byQueue.get(def.queue)!.set(def.jobName, def);
   }
 
-  const scanWorkers: Worker[] = [];
   const recordOutcome = redisScanOutcomeRecorder(redis);
+  // Idle-quiet B1: the outbox safety sweeps' backoff (shared by every replica, in Redis) and the Worker's own wakes.
+  const outboxSweep = { backoff: new OutboxSweepBackoff(redis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(redis, deps.prefix) };
+  // A Redis outage may have lost wakes (the producers fail open): every reconnect drops the backoff, so the next sweeps run
+  // at the base interval. ioredis emits 'ready' after each (re)connect; the first one has already passed here.
+  redis.on('ready', () => void outboxSweep.backoff.resetAll());
   for (const queue of SCAN_QUEUE_NAMES) {
     const defs = byQueue.get(queue);
     if (!defs) continue;
@@ -398,6 +598,8 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
       runtime,
       lock: (schedulerId, work) => scanLock.run(schedulerId, work),
       recordOutcome,
+      planner: adopter,
+      outboxSweep,
     });
     const worker = new Worker(
       queue,
@@ -413,6 +615,7 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
         metrics: WORKER_METRICS,
         // Recorded by BullMQ on each job (`processedBy`) — which replica ran which tick (host name + pid, no config).
         name: instance.replace(/[^A-Za-z0-9:._-]/g, '_'),
+        autorun: deps.autorunScanWorkers ?? true,
       },
     );
     // Throttled: during a Redis outage every reconnect attempt re-emits on every Worker sharing the connection.
@@ -423,6 +626,7 @@ export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<B
   if (registers) {
     manager.startPeriodic(deps.reconcileMs, (result) => {
       if (result.ok) {
+        checkRegisteredCadence(result.report.everyMs, false);
         runtime.markReconcileOk();
         void writeStatus(result.report);
       } else {

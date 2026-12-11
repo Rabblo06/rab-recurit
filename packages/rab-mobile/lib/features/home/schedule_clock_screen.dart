@@ -1,7 +1,9 @@
+import '../../core/widgets/crew_spinner.dart';
 export 'clock_presentation.dart' show ClockShiftTimer;
 import 'clock_presentation.dart';
 import 'shift_team_member.dart';
 import '../../core/widgets/schedule_feedback.dart';
+import '../../core/widgets/schedule_toast.dart';
 import '../../core/widgets/schedule_record_card.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -319,6 +321,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         await attendance.loadCheckIn(offer.shiftId);
     if (!mounted) return;
     if (known?.checkedIn == true) {
+      _showCheckInSuccess(attendance.checkedInAt(offer));
       setState(() => _busy = false);
       return;
     }
@@ -343,9 +346,20 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     }
     final checkedIn = await attendance.checkIn(offer.shiftId, location: fix);
     if (checkedIn && mounted) {
+      _showCheckInSuccess(attendance.checkedInAt(offer));
       await context.read<OffersProvider>().load(silent: true);
     }
     if (mounted) setState(() => _busy = false);
+  }
+
+  void _showCheckInSuccess(DateTime? at) {
+    ScheduleToast.show(
+      context,
+      at == null
+          ? 'Checked in successfully.'
+          : 'Checked in \u00b7 ${DateFormat('HH:mm').format(at.toLocal())}',
+      kind: ScheduleMessageKind.success,
+    );
   }
 
   Future<void> _clockIn(OfferSummary offer) async {
@@ -631,8 +645,8 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         }
       });
     }
-    final checkInNote = clockable && checkInRequired
-        ? _CheckInNote(checkedInAt: checkedInAt)
+    final checkInNote = clockable && checkInRequired && checkedInAt == null
+        ? const _CheckInNote()
         : null;
     final timer = awaitingMetrics && !widget.teams
         ? const ClockStatusBadge(label: 'Clocked Out')
@@ -654,7 +668,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     final action = state == OfferDetailUiState.loading
         ? const SizedBox(
             height: ScheduleTokens.actionHeight,
-            child: Center(child: CircularProgressIndicator()),
+            child: Center(child: CrewSpinner()),
           )
         : state == OfferDetailUiState.error
         ? _clockButton('Retry', _refresh)
@@ -810,7 +824,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     return Column(
       children: [
         Expanded(
-          child: RefreshIndicator(
+          child: CrewRefreshIndicator(
             onRefresh: () async {
               await _refresh();
               if (selected != null) await _loadTeam(selected.shiftId);
@@ -863,7 +877,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                 if (_teamLoading && _teamLoadedFor != _teamShiftId)
                   const Padding(
                     padding: EdgeInsets.all(24),
-                    child: Center(child: CircularProgressIndicator()),
+                    child: Center(child: CrewSpinner()),
                   )
                 else if (_teamError != null && _teamLoadedFor != _teamShiftId)
                   ScheduleMessageCard(
@@ -1052,6 +1066,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                   Expanded(
                     child: SingleChildScrollView(
                       key: const ValueKey('clock-sheet-scroll'),
+                      padding: const EdgeInsets.only(bottom: 12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -1259,30 +1274,16 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   }
 }
 
-/// Before Check In: why the step exists. After it: "Checked in · HH:mm" (the
-/// server's time) — Clock in is then unlocked.
+/// Arrival instructions disappear after the server confirms check-in.
 class _CheckInNote extends StatelessWidget {
-  const _CheckInNote({required this.checkedInAt});
-  final DateTime? checkedInAt;
-
+  const _CheckInNote();
   @override
-  Widget build(BuildContext context) {
-    final at = checkedInAt;
-    if (at == null) {
-      return Text(
-        'Confirm your arrival at the venue before starting your shift.',
-        key: const ValueKey('check-in-helper'),
-        textAlign: TextAlign.center,
-        style: ScheduleType.secondary.copyWith(color: ScheduleTokens.ink),
-      );
-    }
-    return Center(
-      child: ClockStatusBadge(
-        key: const ValueKey('checked-in-badge'),
-        label: 'Checked in · ${DateFormat('HH:mm').format(at.toLocal())}',
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Text(
+    'Confirm your arrival at the venue before starting your shift.',
+    key: const ValueKey('check-in-helper'),
+    textAlign: TextAlign.center,
+    style: ScheduleType.secondary.copyWith(color: ScheduleTokens.ink),
+  );
 }
 
 /// A full-width text action inside the clock card with a 48dp touch target.
@@ -1292,7 +1293,7 @@ Widget _sheetLink({required VoidCallback? onPressed, required Widget child}) =>
         foregroundColor: ScheduleTokens.ink,
         padding: EdgeInsets.zero,
         alignment: Alignment.centerLeft,
-        minimumSize: const Size(0, ScheduleTokens.touchTarget),
+        minimumSize: const Size(double.infinity, ScheduleTokens.touchTarget),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
       onPressed: onPressed,

@@ -3,6 +3,7 @@ import { validate } from '@rab/server/engine/core-modules/environment/env.valida
 import { isScanJobEnabled, resolveIntervalMs, SCAN_JOBS, schedulerIdOf } from './scan-jobs';
 import { buildSchedulerPlan, enabledSchedulerIds, resolveWorkerSchedulerRole, SchedulerRoleError } from './scheduler-plan';
 import { dispatchIntervalOf, resolveDispatchConfig } from '../wake/dispatch-config';
+import { intervalModeOutboxPollMs } from './outbox-sweep';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the API's start-up registration and the Worker build the scan
@@ -18,12 +19,11 @@ const envOf = (over: Record<string, string> = {}) => {
 const EXPECTED_IDS = [
   'crewflow:crewflow-scan-email:email-dispatch',
   'crewflow:crewflow-scan-maintenance:account-invite-cleanup',
-  'crewflow:crewflow-scan-maintenance:ai-retention',
   'crewflow:crewflow-scan-maintenance:ai-stale-turn-sweep',
+  // Idle-quiet E: replaces token-cleanup, outbox-retention and ai-retention.
+  'crewflow:crewflow-scan-maintenance:daily-retention',
   'crewflow:crewflow-scan-maintenance:login-handoff-cleanup',
-  'crewflow:crewflow-scan-maintenance:outbox-retention',
   'crewflow:crewflow-scan-maintenance:storage-cleanup',
-  'crewflow:crewflow-scan-maintenance:token-cleanup',
   'crewflow:crewflow-scan-maintenance:workspace-provisioning-health',
   'crewflow:crewflow-scan-offers:manager-confirmation-timeout',
   'crewflow:crewflow-scan-offers:offer-expiry',
@@ -32,8 +32,10 @@ const EXPECTED_IDS = [
   'crewflow:crewflow-scan-realtime:realtime-outbox-publish',
   'crewflow:crewflow-scan-reports:final-timesheet',
   'crewflow:crewflow-scan-reports:payroll-period-attention',
+  'crewflow:crewflow-scan-reports:report-export',
   'crewflow:crewflow-scan-reports:shift-report-scheduler',
   'crewflow:crewflow-scan-reports:shift-statement-dispatch',
+  'crewflow:crewflow-scan-reports:staff-document-expiry',
   'crewflow:crewflow-scan-shifts:attendance-monitor',
   'crewflow:crewflow-scan-shifts:late-clock-in',
   'crewflow:crewflow-scan-shifts:shift-cancellation-followup',
@@ -58,7 +60,8 @@ describe('scheduler plan (O3 C2: one schedule for the API registration and the W
     const plan = buildSchedulerPlan(env);
     const dispatch = resolveDispatchConfig(env);
     for (const def of SCAN_JOBS) {
-      expect(plan.intervalOf(def)).toBe(dispatchIntervalOf(def, resolveIntervalMs(def, env as never), dispatch));
+      // No WORKER_SCHEDULER outside production = interval mode: the idle-quiet B1 outbox poll cap applies (no-op elsewhere).
+      expect(plan.intervalOf(def)).toBe(dispatchIntervalOf(def, intervalModeOutboxPollMs(def, resolveIntervalMs(def, env as never)), dispatch));
       expect(plan.isEnabled(def)).toBe(isScanJobEnabled(def, env as never));
     }
     expect(plan.jobs).toBe(SCAN_JOBS);
@@ -73,6 +76,28 @@ describe('scheduler plan (O3 C2: one schedule for the API registration and the W
     expect(ids).toContain('crewflow:crewflow-scan-shifts:shift-scan-combined');
     expect(ids).not.toContain('crewflow:crewflow-scan-shifts:shift-monitor');
     expect(enabledSchedulerIds(buildSchedulerPlan(envOf()))).not.toContain('crewflow:crewflow-scan-shifts:shift-scan-combined');
+  });
+
+  it('idle-quiet B1: bullmq schedules the five outbox dispatchers at the 300 s safety sweep; interval mode keeps the old short poll', () => {
+    const outbox = ['email-dispatch', 'push-dispatch', 'realtime-outbox-publish', 'shift-statement-dispatch', 'report-export'];
+    const byJob = (name: string) => SCAN_JOBS.find((d) => d.jobName === name)!;
+    const flags = { PUSH_ENABLED: 'true', REALTIME_ENABLED: 'true', PUSH_PROVIDER: 'FAKE' };
+    const bullmq = buildSchedulerPlan(envOf({ ...flags, WORKER_SCHEDULER: 'bullmq' }));
+    expect(outbox.map((j) => bullmq.intervalOf(byJob(j)))).toEqual([300_000, 300_000, 300_000, 300_000, 300_000]);
+    // NODE_ENV=production with WORKER_SCHEDULER unset (env.validation.ts defaults it to bullmq there; stubbed past the other
+    // production-only requirements, which are not under test here).
+    const devEnv = envOf(flags);
+    const production = buildSchedulerPlan({ get: (k) => (k === 'NODE_ENV' ? 'production' : k === 'WORKER_SCHEDULER' ? undefined : devEnv.get(k)) });
+    expect(outbox.map((j) => production.intervalOf(byJob(j)))).toEqual([300_000, 300_000, 300_000, 300_000, 300_000]);
+    const interval = buildSchedulerPlan(envOf({ ...flags, WORKER_SCHEDULER: 'interval' }));
+    expect(outbox.map((j) => interval.intervalOf(byJob(j)))).toEqual([2_000, 2_000, 2_000, 5_000, 15_000]);
+    // A configured value below the old poll is kept in interval mode; a configured sweep is used as-is under bullmq.
+    expect(buildSchedulerPlan(envOf({ WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '1' })).intervalOf(byJob('email-dispatch'))).toBe(1_000);
+    expect(buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '900' })).intervalOf(byJob('email-dispatch'))).toBe(900_000);
+    // Other scans are untouched by the cap. (Idle-quiet B2 plans offer-expiry under bullmq by default, at its fallback
+    // tick; compared here with B2 planning off, so only the B1 cap is under test.)
+    const bullmqUnplanned = buildSchedulerPlan(envOf({ ...flags, WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }));
+    expect(interval.intervalOf(byJob('offer-expiry'))).toBe(bullmqUnplanned.intervalOf(byJob('offer-expiry')));
   });
 
   it('prefix: crewflow:<NODE_ENV>:bull unless BULLMQ_PREFIX', () => {

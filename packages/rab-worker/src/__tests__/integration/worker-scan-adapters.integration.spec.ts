@@ -100,11 +100,11 @@ describeIfDb('real WorkerModule: discovery + every scan adapter as crewflow_app 
 
     const registry = moduleRef.get(ProcessorExplorer).explore();
     expect(() => validateHandlerRegistry(registry)).not.toThrow();
-    // By name, not just a count: exactly these 29 handlers (23 scans incl. ai-retention, workspace-provisioning-health, D-Q2's ai-stale-turn-sweep and D-Q4a's shift-scan-combined + 6 consumers incl. rab-ai, D-Q4b's timer triggers and X1.1's audit events).
+    // By name, not just a count: exactly these 30 handlers (23 scans incl. idle-quiet E's daily-retention, workspace-provisioning-health, D-Q2's ai-stale-turn-sweep, D-Q4a's shift-scan-combined, Lane D's staff-document-expiry and decision 29's report-export + 7 consumers incl. rab-ai, D-Q4b's timer triggers, X1.1's audit events and idle-quiet G's workspace provisioning wake).
     const discovered = [...registry.handlers.values()].map((h) => `${h.queue}/${h.jobName}`);
     expect(discovered.sort()).toEqual([...EXPECTED_HANDLERS].sort());
-    expect(registry.handlers.size).toBe(29);
-    expect(registry.get('crewflow-scan-maintenance', 'ai-retention')).toBeDefined();
+    expect(registry.handlers.size).toBe(30); // idle-quiet E: token-cleanup, outbox-retention and ai-retention -> daily-retention; + idle-quiet G's provisioning wake
+    expect(registry.get('crewflow-scan-maintenance', 'daily-retention')).toBeDefined();
     expect(registry.get('rab-ai', 'ai-turn')).toBeDefined();
     // ...and every scan that will be scheduled is exactly the expected set.
     expect(SCAN_JOBS.map(schedulerIdOf)).toEqual([...EXPECTED_SCAN_SCHEDULER_IDS]);
@@ -121,16 +121,13 @@ describeIfDb('real WorkerModule: discovery + every scan adapter as crewflow_app 
     }
     expect(errors).toEqual([]);
     for (const [job, outcome] of Object.entries(outcomes)) expect([job, ['succeeded', 'idle']]).toEqual([job, expect.arrayContaining([outcome])]);
-    // The disabled-by-default retention job never shows as a successful run.
-    expect(outcomes['outbox-retention']).toBe('idle');
-    // Same contract for AI retention (AI_RETENTION_MODE=off by default ⇒ the cycle returns false, never stamped).
     expect(Object.keys(outcomes).sort()).toEqual(SEPARATE_MODE_SCAN_IDS.map((id) => id.split(':')[2]!).sort());
-    expect(outcomes['ai-retention']).toBe('idle');
+    // Idle-quiet E: the daily retention job runs its always-on token step (outbox and AI steps are off by default).
+    expect(outcomes['daily-retention']).toBe('succeeded');
     // D-Q2: the AI stale-turn sweep is off by default (AI_STALE_TURN_SWEEP=false ⇒ the cycle returns false, never stamped).
     expect(outcomes['ai-stale-turn-sweep']).toBe('idle');
     const stats = await redis.hgetall('lane-a-it:stats');
-    expect(stats.lastOutboxRetentionAt).toBeUndefined();
-    expect(stats.lastAiRetentionAt).toBeUndefined();
+    expect(Number(stats.lastDailyRetentionAt)).toBeGreaterThan(0);
     expect(stats.lastAiStaleTurnSweepAt).toBeUndefined();
     expect(Number(stats.lastShiftMonitorAt)).toBeGreaterThan(0);
     await redis.del('lane-a-it:stats');

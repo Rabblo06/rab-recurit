@@ -179,6 +179,13 @@ export interface ShiftStatementProcessorDeps {
    * (owner decision D1). Production never passes it.
    */
   render?: (doc: ReportDocument) => Promise<Buffer>;
+  /**
+   * Idle-quiet B1: told, AFTER the failure / deferral is committed, how long until the dispatcher may hand the record out
+   * again (a failed attempt: statement_attempts × SHIFT_STATEMENT_RETRY_BACKOFF_MINUTES; a deferred one: the
+   * SHIFT_STATEMENT_LEASE_MINUTES lease), so the consumer can wake the dispatcher then instead of waiting for the safety
+   * sweep. The retry rule itself (DUE_SQL) is unchanged. Not called when the attempt cap is reached.
+   */
+  onRetryDue?: (dueInMs: number) => void;
 }
 
 export type ShiftStatementOutcome = 'generated' | 'stale' | 'failed' | 'deferred';
@@ -206,7 +213,7 @@ export async function processShiftStatementJob(data: ShiftStatementJobData, deps
     });
     if (!prepared) return 'stale';
 
-    // Data in, PDF out: renderReportPdf builds the ONE view-model and renders it with the renderer PDF_RENDERER selects.
+    // Data in, PDF out: renderReportPdf builds the ONE view-model and renders it natively.
     const doc: ReportDocument = { kind: 'approved-shift-statement', data: prepared.data };
     const buffer = deps.render ? await deps.render(doc) : await renderReportPdf(doc);
     uploaded = await deps.files.putObject({
@@ -246,9 +253,13 @@ export async function processShiftStatementJob(data: ShiftStatementJobData, deps
     if (uploaded) await deps.files.discardUnregistered(uploaded).catch(() => undefined);
     // Part D review P3: the record's workspace is blocked by a failed upgrade step: PAUSE. No failure is recorded (no attempt
     // counted); the record stays queued and the dispatcher hands it out again once the workspace is unblocked.
-    if (isWorkspaceUpgrading(error)) return 'deferred';
+    if (isWorkspaceUpgrading(error)) {
+      deps.onRetryDue?.(SHIFT_STATEMENT_LEASE_MINUTES * 60_000);
+      return 'deferred';
+    }
     logger.warn(`shift statement ${data.payrollRecordId} generation ${data.generation} failed: ${(error as Error).name}`);
-    await recordFailure(data, deps, error).catch(() => undefined);
+    const attempts = await recordFailure(data, deps, error).catch(() => null);
+    if (attempts !== null && attempts < SHIFT_STATEMENT_MAX_ATTEMPTS) deps.onRetryDue?.(attempts * SHIFT_STATEMENT_RETRY_BACKOFF_MINUTES * 60_000);
     return 'failed';
   }
 }
@@ -285,6 +296,14 @@ async function loadStatementData(m: EntityManager, recordId: string): Promise<{ 
   const allocation = (await allocateRecords(m, { organisationId: r.organisation_id, workspaceId: r.workspace_id }, [{ id: r.id, startsAt }])).get(r.id);
   const period = allocation?.period ?? null;
   const late = allocation?.status === 'carried_forward' && allocation.originalPeriod ? ` (late approval — work date in ${periodLabel(allocation.originalPeriod)})` : '';
+  // Owner decision 4: the record's holiday pay as frozen at approval (Worker RLS reads it; no row or provider = no line).
+  const [hp] = await m.query(
+    `SELECT mode, rate_bps, holiday_pay_pence FROM core.payroll_record_holiday_pay WHERE payroll_record_id = $1 AND organisation_id = $2 AND workspace_id = $3`,
+    [r.id, r.organisation_id, r.workspace_id],
+  );
+  const holidayPay = hp?.mode === 'rolled_up'
+    ? { rateBps: Number(hp.rate_bps), pence: assertSafePence(Number(hp.holiday_pay_pence), 'payroll_record_holiday_pay.holiday_pay_pence') }
+    : null;
   return {
     staffUserId: r.staff_user_id,
     data: {
@@ -306,6 +325,7 @@ async function loadStatementData(m: EntityManager, recordId: string): Promise<{ 
       // exact range fails the statement closed (retried and audited as a failure) instead of printing a rounded amount.
       payRatePence: assertSafePence(Number(r.pay_rate_pence), 'payroll_record.pay_rate_pence'),
       amountPence: assertSafePence(Number(r.amount_pence), 'payroll_record.amount_pence'),
+      holidayPay,
       approvedAt: iso(r.approved_at)!,
       approvedByName: r.approved_by_name ?? null,
       payrollPeriodLabel: period ? `${periodLabel(period)}${late}` : null,
@@ -346,19 +366,23 @@ export function statementFailureCode(error: unknown): string {
   return /^[A-Z0-9_]{1,40}$/.test(code) ? `error_${code}` : 'generation_failed';
 }
 
-async function recordFailure(job: ShiftStatementJobData, deps: ShiftStatementProcessorDeps, error: unknown): Promise<void> {
+/** Records the failed attempt. Returns the record's attempt count after it (idle-quiet B1: its retry time), or null when nothing was updated. */
+async function recordFailure(job: ShiftStatementJobData, deps: ShiftStatementProcessorDeps, error: unknown): Promise<number | null> {
   const safe = statementFailureCode(error);
-  await deps.tenantContext.runInTenantContext(workerCtx(job.organisationId, job.workspaceId), async (m) => {
+  return deps.tenantContext.runInTenantContext(workerCtx(job.organisationId, job.workspaceId), async (m) => {
     const t = businessTables(m);
-    const [, n] = (await m.query(
+    const [rows, n] = (await m.query(
       `UPDATE ${t.payroll_record} SET statement_status = 'failed', statement_attempts = statement_attempts + 1, statement_error = $3, updated_at = now()
-        WHERE id = $1 AND statement_dispatch_generation = $2 AND statement_file_id IS NULL AND statement_status IN ('queued','processing')`,
+        WHERE id = $1 AND statement_dispatch_generation = $2 AND statement_file_id IS NULL AND statement_status IN ('queued','processing')
+        RETURNING statement_attempts`,
       [job.payrollRecordId, job.generation, safe],
-    )) as [unknown, number];
+    )) as [Array<{ statement_attempts: number }>, number];
     if (n && deps.audit) {
       await deps.audit.record(m, { organisationId: job.organisationId, userId: '' }, AuditAction.SHIFT_STATEMENT_FAILED, {
         entityType: 'payroll_record', entityId: job.payrollRecordId, actorUserId: null, metadata: { code: safe, generation: job.generation },
       });
     }
+    const attempts = Number(rows?.[0]?.statement_attempts);
+    return n && Number.isInteger(attempts) ? attempts : null;
   });
 }

@@ -1,173 +1,314 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
-
 import '../../core/models/offer.dart';
+import '../../core/motion/shift_motion.dart';
 import '../../core/theme/money.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
+import '../../core/widgets/history_period.dart';
 import '../../core/widgets/schedule_feedback.dart';
-import '../../core/widgets/schedule_nav_header.dart';
-import '../../core/widgets/shift_pastel_card.dart';
-import '../../navigation/app_shell.dart';
 import '../home/attendance_provider.dart';
 import '../offers/offers_provider.dart';
 import '../offers/schedule_offer_detail_screen.dart';
 import 'staff_history.dart';
 
-/// Finished shifts and shifts needing attendance attention, sourced from
-/// `AttendanceProvider.history` (the real Clock In/Out backend) plus confirmed
-/// offers the server reports as ended without any attendance. Nothing here is
-/// shown as verified unless the server approved it. `AttendanceProvider` is
-/// constructed once per session by `_RootGate`, same lifetime as
-/// `OffersProvider`/`NotificationsProvider`.
+/// Uses the existing payroll-approved eligibility rules and complete history feed.
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({super.key});
-
   @override
   State<HistoryScreen> createState() => _HistoryScreenState();
 }
 
 class _HistoryScreenState extends State<HistoryScreen> {
   HistoryFilter _filter = HistoryFilter.all;
-
+  HistoryPeriod _period = HistoryPeriod.all();
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => context.read<AttendanceProvider>().loadHistory(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) context.read<AttendanceProvider>().loadHistory();
+    });
   }
 
-  Future<void> _refresh() async {
-    await Future.wait([
-      context.read<AttendanceProvider>().loadHistory(),
-      context.read<OffersProvider>().refresh(),
-    ]);
+  Future<void> _refresh() => Future.wait([
+    context.read<AttendanceProvider>().loadHistory(),
+    context.read<OffersProvider>().refresh(),
+  ]);
+  Future<void> _dates() async {
+    final next = await pickHistoryPeriod(context, _period, staff: true);
+    if (next != null && mounted) setState(() => _period = next);
   }
 
   @override
   Widget build(BuildContext context) {
     final attendance = context.watch<AttendanceProvider>();
     final offers = context.watch<OffersProvider>();
-    final rows = buildStaffHistory(
+    final all = buildStaffHistory(
       history: attendance.history,
       offers: offers.offers,
     );
-    ShiftVisualStyle.registerGroup(rows.map((row) => row.shiftId));
-    final visible = rows.where((row) => row.matches(_filter)).toList();
-    final attention = rows.where((row) => row.needsAttention).length;
-    final verified = verifiedMinutesThisMonth(
-      rows,
-      attendance.trustedNow ?? DateTime.now(),
-    );
+    final periodRows = all.where((r) => _period.contains(r.startsAt)).toList();
+    final visible = periodRows.where((r) => r.matches(_filter)).toList();
+    final attention = periodRows.where((r) => r.needsAttention).length;
+    final completed = periodRows.where((r) => !r.needsAttention);
+    final metric = switch (_filter) {
+      HistoryFilter.all => periodRows.fold(
+        0,
+        (n, r) => n + (r.attendance.payrollApprovedPence ?? 0),
+      ),
+      HistoryFilter.needsAttention => attention,
+      HistoryFilter.completed => completed.fold(
+        0,
+        (n, r) => n + (r.attendance.workedMinutes ?? 0),
+      ),
+    };
+    final label = switch (_filter) {
+      HistoryFilter.all => 'Approved pay',
+      HistoryFilter.needsAttention => 'Shifts needing attention',
+      HistoryFilter.completed => 'Total hours worked',
+    };
+    String value(int n) => switch (_filter) {
+      HistoryFilter.all => formatPence(n),
+      HistoryFilter.needsAttention => '$n',
+      HistoryFilter.completed => _hours(n),
+    };
     final loading = attendance.isLoadingHistory && attendance.history.isEmpty;
-
-    return Scaffold(
-      backgroundColor: ScheduleTokens.background,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
-              child: ScheduleNavHeader(
-                title: 'History',
-                onBack: () => AppShell.of(context)?.goToTab(0),
-              ),
-            ),
-            Expanded(
-              child: RefreshIndicator(
-                color: ScheduleTokens.accent,
-                onRefresh: _refresh,
-                child: ListView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: EdgeInsets.fromLTRB(
-                    20,
-                    8,
-                    20,
-                    MediaQuery.viewPaddingOf(context).bottom + 110,
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final reduced = ShiftMotion.reduced(context);
+    final months = visible
+        .map((r) => DateFormat('MMMM yyyy').format(r.startsAt.toLocal()))
+        .toSet();
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Scaffold(
+        backgroundColor: dark ? const Color(0xFF1A1A1D) : Colors.white,
+        body: CrewRefreshIndicator(
+          onRefresh: _refresh,
+          edgeOffset: MediaQuery.paddingOf(context).top,
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: EdgeInsets.zero,
+            children: [
+              Container(
+                key: const ValueKey('staff-history-header'),
+                padding: EdgeInsets.fromLTRB(
+                  24,
+                  MediaQuery.paddingOf(context).top + 18,
+                  24,
+                  26,
+                ),
+                decoration: const BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.vertical(
+                    bottom: Radius.circular(32),
                   ),
+                ),
+                child: Column(
                   children: [
-                    if (attendance.historyLoadError != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        child: ScheduleMessageCard(
-                          title: 'History unavailable',
-                          message: attendance.historyLoadError,
-                          kind: ScheduleMessageKind.error,
-                          actionLabel: 'Retry',
-                          onAction: attendance.loadHistory,
-                        ),
+                    const Text(
+                      'History',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w600,
                       ),
-                    IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(
-                            child: _SummaryCard(
-                              value: loading ? '—' : _hours(verified),
-                              label: 'Verified hours this month',
+                    ),
+                    const SizedBox(height: 24),
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        color: Color(0xFFAAA7AF),
+                        fontSize: 12,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Semantics(
+                      label: loading
+                          ? 'Loading $label'
+                          : '${value(metric)} $label',
+                      child: ExcludeSemantics(
+                        child: TweenAnimationBuilder<double>(
+                          key: ValueKey(_filter),
+                          tween: Tween(end: metric.toDouble()),
+                          duration: reduced
+                              ? Duration.zero
+                              : const Duration(milliseconds: 500),
+                          builder: (_, number, _) => Text(
+                            loading ? '\u2014' : value(number.round()),
+                            key: const ValueKey('staff-history-metric'),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 42,
+                              height: 1.2,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: _SummaryCard(
-                              value: loading ? '—' : '$attention',
-                              label: attention == 1
-                                  ? 'Shift needs attention'
-                                  : 'Shifts need attention',
-                              warning: attention > 0,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                     const SizedBox(height: 18),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final (filter, label) in const [
-                            (HistoryFilter.all, 'All shifts'),
-                            (HistoryFilter.needsAttention, 'Needs attention'),
-                            (HistoryFilter.completed, 'Completed'),
-                          ])
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: _FilterChip(
-                                label: label,
-                                selected: _filter == filter,
-                                onTap: () => setState(() => _filter = filter),
-                              ),
-                            ),
-                        ],
+                    OutlinedButton.icon(
+                      onPressed: _dates,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white24),
+                        minimumSize: const Size(0, 48),
                       ),
+                      icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                      label: Text(_period.label),
                     ),
-                    const SizedBox(height: 18),
-                    if (loading)
-                      const Padding(
-                        padding: EdgeInsets.all(40),
-                        child: Center(child: CircularProgressIndicator()),
-                      )
-                    else if (visible.isEmpty &&
-                        attendance.historyLoadError == null)
-                      _EmptyHistory(filter: _filter)
-                    else
-                      for (final row in visible)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 16),
-                          child: _HistoryCard(
-                            entry: row,
-                            offer: offers.offers
-                                .where((o) => o.shiftId == row.shiftId)
-                                .firstOrNull,
-                          ),
-                        ),
                   ],
                 ),
               ),
-            ),
-          ],
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  22,
+                  20,
+                  MediaQuery.viewPaddingOf(context).bottom + 110,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      decoration: BoxDecoration(
+                        color: dark
+                            ? const Color(0xFF29282E)
+                            : const Color(0xFFF3F2F7),
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            top: 4,
+                            bottom: 4,
+                            child: AnimatedAlign(
+                              key: const ValueKey('staff-history-selection'),
+                              curve: historyEase,
+                              alignment: Alignment(
+                                -1 + _filter.index.toDouble(),
+                                0,
+                              ),
+                              duration: reduced
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 220),
+                              child: FractionallySizedBox(
+                                widthFactor: 1 / 3,
+                                heightFactor: 1,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: dark
+                                        ? const Color(0xFFEEEBF4)
+                                        : const Color(0xFF222225),
+                                    borderRadius: BorderRadius.circular(24),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Row(
+                            children: [
+                              for (final (f, title) in const [
+                                (HistoryFilter.all, 'All shifts'),
+                                (
+                                  HistoryFilter.needsAttention,
+                                  'Needs attention',
+                                ),
+                                (HistoryFilter.completed, 'Completed'),
+                              ])
+                                Expanded(
+                                  child: Semantics(
+                                    selected: f == _filter,
+                                    child: TextButton(
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: f == _filter
+                                            ? (dark
+                                                  ? const Color(0xFF242128)
+                                                  : Colors.white)
+                                            : (dark
+                                                  ? const Color(0xFFB5B0BF)
+                                                  : const Color(0xFF686570)),
+                                        splashFactory: NoSplash.splashFactory,
+                                        overlayColor: Colors.transparent,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                          vertical: 10,
+                                        ),
+                                        minimumSize: const Size(0, 48),
+                                      ),
+                                      onPressed: () =>
+                                          setState(() => _filter = f),
+                                      child: Text(
+                                        title,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    if (attendance.historyLoadError != null)
+                      ScheduleMessageCard(
+                        title: 'History unavailable',
+                        message: attendance.historyLoadError,
+                        kind: ScheduleMessageKind.error,
+                        actionLabel: 'Retry',
+                        onAction: attendance.loadHistory,
+                      )
+                    else if (loading)
+                      const Center(child: CrewSpinner())
+                    else if (visible.isEmpty)
+                      _EmptyHistory(
+                        filter: _filter,
+                        selectedPeriod: !_period.allDates && all.isNotEmpty,
+                      )
+                    else
+                      for (final month in months) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12, top: 8),
+                          child: Text(
+                            month,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: dark
+                                  ? Colors.white60
+                                  : ScheduleTokens.muted,
+                            ),
+                          ),
+                        ),
+                        for (final row in visible.where(
+                          (r) =>
+                              DateFormat(
+                                'MMMM yyyy',
+                              ).format(r.startsAt.toLocal()) ==
+                              month,
+                        ))
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: _HistoryCard(
+                              entry: row,
+                              offer: offers.offers
+                                  .where((o) => o.shiftId == row.shiftId)
+                                  .firstOrNull,
+                            ),
+                          ),
+                        const SizedBox(height: 12),
+                      ],
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -177,105 +318,13 @@ class _HistoryScreenState extends State<HistoryScreen> {
 String _hours(int minutes) =>
     '${minutes ~/ 60}h ${(minutes % 60).toString().padLeft(2, '0')}m';
 
-class _SummaryCard extends StatelessWidget {
-  const _SummaryCard({
-    required this.value,
-    required this.label,
-    this.warning = false,
-  });
-  final String value, label;
-  final bool warning;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.fromLTRB(16, 16, 12, 16),
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: ScheduleTokens.border),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(
-            value,
-            style: ScheduleType.pageTitle.copyWith(
-              color: warning ? ScheduleTokens.errorText : ScheduleTokens.ink,
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(label, style: ScheduleType.caption),
-      ],
-    ),
-  );
-}
-
-class _FilterChip extends StatelessWidget {
-  const _FilterChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    selected: selected,
-    button: true,
-    child: Material(
-      color: selected ? ScheduleTokens.navy : Colors.white,
-      shape: StadiumBorder(
-        side: BorderSide(
-          color: selected ? ScheduleTokens.navy : ScheduleTokens.border,
-        ),
-      ),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-            child: Text(
-              label,
-              style: ScheduleType.badge.copyWith(
-                fontSize: 14,
-                color: selected ? Colors.white : ScheduleTokens.ink,
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
 class _EmptyHistory extends StatelessWidget {
-  const _EmptyHistory({required this.filter});
+  const _EmptyHistory({required this.filter, required this.selectedPeriod});
   final HistoryFilter filter;
-
+  final bool selectedPeriod;
   @override
   Widget build(BuildContext context) {
-    final (title, message) = switch (filter) {
-      HistoryFilter.all => (
-        'No approved shifts yet',
-        'Finished shifts appear here once your payroll has been approved.',
-      ),
-      HistoryFilter.needsAttention => (
-        'Nothing needs attention',
-        'Approved shifts with a correction or dispute will show up here.',
-      ),
-      HistoryFilter.completed => (
-        'No approved shifts yet',
-        'Finished shifts appear here once your payroll has been approved.',
-      ),
-    };
+    final attention = filter == HistoryFilter.needsAttention;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 12),
       child: Column(
@@ -283,15 +332,31 @@ class _EmptyHistory extends StatelessWidget {
           const Icon(Icons.history, size: 44, color: ScheduleTokens.muted),
           const SizedBox(height: 16),
           Text(
-            title,
+            attention
+                ? 'Nothing needs attention'
+                : selectedPeriod
+                ? 'No shifts in this period'
+                : 'No approved shifts yet',
             textAlign: TextAlign.center,
-            style: ScheduleType.cardTitle,
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: HomeAppearance.ink(context),
+            ),
           ),
           const SizedBox(height: 8),
           Text(
-            message,
+            attention
+                ? 'Approved shifts with a correction or dispute will show up here.'
+                : selectedPeriod
+                ? 'Choose another date range to see your approved shifts.'
+                : 'Finished shifts appear here once your payroll has been approved.',
             textAlign: TextAlign.center,
-            style: ScheduleType.secondary,
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.5,
+              color: HomeAppearance.muted(context),
+            ),
           ),
         ],
       ),
@@ -303,108 +368,103 @@ class _HistoryCard extends StatelessWidget {
   const _HistoryCard({required this.entry, required this.offer});
   final StaffHistoryEntry entry;
   final OfferSummary? offer;
-
-  Widget _metric(
-    String label,
-    String value, {
-    Color? color,
-    bool end = false,
-  }) => Column(
-    crossAxisAlignment: end ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-    children: [
-      Text(label, style: ScheduleType.caption),
-      const SizedBox(height: 2),
-      Text(
-        value,
-        textAlign: end ? TextAlign.end : TextAlign.start,
-        style: ScheduleType.cardTitle.copyWith(
-          fontSize: 17,
-          color: color ?? ScheduleTokens.ink,
-        ),
-      ),
-    ],
-  );
-
   @override
   Widget build(BuildContext context) {
-    final style = ShiftVisualStyle.forShift(entry.shiftId);
-    final a = entry.attendance;
-    final worked = a.workedMinutes;
-    final approvedPay = a.payrollApprovedPence;
-    final footer = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: _metric(
-                'Hours worked',
-                worked == null ? '—' : _hours(worked),
-              ),
-            ),
-            Expanded(
-              // Approved payroll amount only; never an estimate.
-              child: _metric(
-                'Earned pay',
-                approvedPay == null ? '—' : formatPence(approvedPay),
-                end: true,
-              ),
-            ),
-          ],
-        ),
-        if (entry.attentionMessage != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: ScheduleTokens.dangerSoft,
-              borderRadius: BorderRadius.circular(12),
-            ),
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final status = entry.needsAttention ? 'Needs attention' : 'Completed';
+    final pay = entry.attendance.payrollApprovedPence;
+    final amount = pay == null ? '\u2014' : formatPence(pay);
+    final current = offer;
+    return Semantics(
+      button: current != null,
+      label:
+          '${entry.role}, ${entry.venue}, ${DateFormat.yMMMMd().format(entry.startsAt.toLocal())}, $status, $amount, ${_hours(entry.attendance.workedMinutes ?? 0)} worked',
+      child: Material(
+        color: dark ? const Color(0xFF26262C) : const Color(0xFFF4F3F8),
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: current == null
+              ? null
+              : () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => ScheduleOfferDetailScreen(
+                      offer: current,
+                      visualStyle: ShiftVisualStyle.forShift(entry.shiftId),
+                    ),
+                  ),
+                ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(
-                  Icons.error_outline,
-                  size: 20,
-                  color: ScheduleTokens.errorText,
+                Container(
+                  width: 36,
+                  height: 36,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: dark
+                        ? const Color(0xFF36363E)
+                        : const Color(0xFFE9E5F1),
+                  ),
+                  child: Text(
+                    '${entry.startsAt.toLocal().day}',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: HomeAppearance.ink(context),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.role,
+                        style: TextStyle(
+                          fontSize: 14,
+                          height: 1.4,
+                          fontWeight: FontWeight.w600,
+                          color: HomeAppearance.ink(context),
+                        ),
+                      ),
+                      Text(
+                        status,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.4,
+                          color: entry.needsAttention
+                              ? (dark
+                                    ? const Color(0xFFF19B9B)
+                                    : const Color(0xFFB33A3A))
+                              : (dark
+                                    ? const Color(0xFF83CBB7)
+                                    : const Color(0xFF167C66)),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    entry.attentionMessage!,
-                    style: ScheduleType.secondary.copyWith(
-                      color: ScheduleTokens.errorText,
+                    amount,
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: HomeAppearance.ink(context),
                     ),
                   ),
                 ),
               ],
             ),
           ),
-        ],
-      ],
-    );
-    final current = offer;
-    return ShiftPastelCard(
-      style: style,
-      badge: entry.badge,
-      role: entry.role,
-      venue: entry.venue,
-      startsAt: entry.startsAt,
-      endsAt: entry.endsAt,
-      venuePhotoFileId: entry.venuePhotoFileId,
-      footer: footer,
-      onOpen: current == null
-          ? null
-          : () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => ScheduleOfferDetailScreen(
-                  offer: current,
-                  visualStyle: style,
-                ),
-              ),
-            ),
+        ),
+      ),
     );
   }
 }

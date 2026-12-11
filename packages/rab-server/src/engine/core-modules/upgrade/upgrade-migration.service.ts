@@ -12,7 +12,7 @@
  * Access (Crewflow addition, OWNER-DB-ULTIMATE §0.2: FORCE RLS stays): the table's policies admit a transaction only when it
  * set the transaction-local `rab.upgrade_scope` (UpgradeMigration1786721470000):
  *   - 'upgrade'         read + insert, no tenant bound, insert only while THIS session holds the migration advisory lock;
- *   - 'status'          read, no tenant bound (/healthz, the admin banner, `upgrade` command output);
+ *   - 'status'          read, no tenant bound (/readyz, the admin banner, `upgrade` command output);
  *   - 'workspace_init'  read + insert the bound organisation's workspace rows (workspace creation).
  * Ordinary request handlers never set it and see nothing. This is a code-path convention enforced by the database, NOT a
  * boundary against code that runs as the same login and sets the scope itself (see the SECURITY TRADE-OFF in
@@ -152,6 +152,42 @@ export async function isLastAttemptCompleted(query: Query, input: { name: string
 export async function hasInstanceRows(query: Query): Promise<boolean> {
   const rows = (await query(`SELECT 1 FROM core.upgrade_migration m WHERE m.workspace_id IS NULL LIMIT 1`)) as unknown[];
   return rows.length > 0;
+}
+
+/**
+ * Fresh-install replay rule (fresh-install-replay.ts) condition (3): the instance and workspace rows of the logbook, and, of the
+ * instance rows, the attempts of the migrations steps of the code's MINOR LINE `ownMigrationsSteps` (the .0 and every patch up to
+ * the code; review R1 of c6b9e86cb): the non-forced FAILED ones that a version of that line recorded (onApplyFailure of an
+ * earlier, failed start of the same install: (3)'s exception), all of them, and the completed ones (review F1 of ff7342076).
+ */
+export async function upgradeRowCounts(
+  query: Query,
+  input: { ownMigrationsSteps: readonly string[]; lineVersions: readonly string[] },
+): Promise<{ instance: number; workspace: number; ownFailedMigrations: number; ownMigrations: number; ownCompletedMigrations: number }> {
+  const [row] = (await query(
+    `SELECT count(*) FILTER (WHERE m.workspace_id IS NULL)::int AS instance, count(*) FILTER (WHERE m.workspace_id IS NOT NULL)::int AS workspace,
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'failed' AND NOT m.forced AND NOT m.is_initial AND m.executed_by_version = ANY($2::text[]))::int AS "ownFailedMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]))::int AS "ownMigrations",
+            count(*) FILTER (WHERE m.workspace_id IS NULL AND m.name = ANY($1::text[]) AND m.status = 'completed')::int AS "ownCompletedMigrations"
+       FROM core.upgrade_migration m`,
+    [[...input.ownMigrationsSteps], [...input.lineVersions]],
+  )) as Array<{ instance: number | string; workspace: number | string; ownFailedMigrations: number | string; ownMigrations: number | string; ownCompletedMigrations: number | string }>;
+  return {
+    instance: Number(row?.instance ?? 0),
+    workspace: Number(row?.workspace ?? 0),
+    ownFailedMigrations: Number(row?.ownFailedMigrations ?? 0),
+    ownMigrations: Number(row?.ownMigrations ?? 0),
+    ownCompletedMigrations: Number(row?.ownCompletedMigrations ?? 0),
+  };
+}
+
+/** The executed_by_version of an instance step's newest attempt (null: never recorded). */
+export async function lastInstanceAttemptExecutedBy(query: Query, name: string): Promise<string | null> {
+  const [row] = (await query(
+    `SELECT m.executed_by_version AS v FROM core.upgrade_migration m WHERE m.workspace_id IS NULL AND m.name = $1 ORDER BY m.attempt DESC LIMIT 1`,
+    [name],
+  )) as Array<{ v: string }>;
+  return row?.v ?? null;
 }
 
 /**
@@ -306,8 +342,9 @@ export interface SavedWorkspace {
 
 /**
  * Workspace creation (ManagerWorkspaceService.createFor), inside its tenant transaction: the new workspace's is_initial row
- * at the code version, named after that version's last step, `completed` (Twenty workspace.service.ts:813; Crewflow has no
- * workspace commands before Part D, so the cursor is the version's last step). Takes the SAVED workspace entity (security
+ * at the code version, named after that version's last step (its workspace commands included), `completed`, ALWAYS, whatever
+ * the instance logbook holds (D-RUNNER.md §5.2 / D7, owner-approved 2026-11-14: the workspace is built from the current
+ * template, so none of that version's workspace commands is left to run for it). Takes the SAVED workspace entity (security
  * review L3) and refuses one whose organisation is not the transaction's bound organisation. No row when the logbook table
  * does not exist yet (a database migrated outside the upgrade path). Lazy import keeps the module graph small.
  */

@@ -20,21 +20,31 @@ const byJob = (jobName: string) => SCAN_JOBS.find((d) => d.jobName === jobName)!
 const HISTORICAL_SECONDS: Record<string, number> = {
   'account-invite-cleanup': 900, 'email-dispatch': 2, 'push-dispatch': 2, 'shift-monitor': 300, 'attendance-monitor': 300,
   'late-clock-in': 120, 'shift-cancellation-followup': 60, 'offer-expiry': 60, 'manager-confirmation-timeout': 60,
-  'replacement-staff': 120, 'token-cleanup': 86_400, 'storage-cleanup': 86_400, 'shift-report-scheduler': 300,
+  'replacement-staff': 120, 'storage-cleanup': 86_400, 'shift-report-scheduler': 300,
   'final-timesheet': 300, 'shift-statement-dispatch': 5, 'payroll-period-attention': 1_800, 'realtime-outbox-publish': 2,
+  'staff-document-expiry': 3_600, // Lane D: new scan (not a former constant)
+  // Owner decision 29 (new scan, not a former constant): the report export cadence.
+  'report-export': 15,
+  // Idle-quiet E: the daily retention job took over token cleanup's 24 h cadence (token cleanup is one of its steps).
+  'daily-retention': 86_400,
+};
+// Idle-quiet B1: the five outbox dispatchers are woken by an enqueue after commit; their interval is now the safety sweep
+// (300 s by default). Their historical poll survives only in interval mode (scheduler-plan.spec.ts).
+const B1_SAFETY_SWEEP_SECONDS: Record<string, number> = {
+  'email-dispatch': 300, 'push-dispatch': 300, 'shift-statement-dispatch': 300, 'realtime-outbox-publish': 300, 'report-export': 300,
 };
 
 describe('Phase A scan interval settings', () => {
-  it('maps the 17 former constants one-to-one onto WORKER_<JOB>_INTERVAL_SECONDS keys; the 3 minutes keys are unchanged', () => {
+  it('maps the 17 former constants (plus Lane D staff-document-expiry and the decision-29 report export scan) one-to-one onto WORKER_<JOB>_INTERVAL_SECONDS keys; the minutes keys are unchanged', () => {
     const secondsDefs = SCAN_JOBS.filter((d) => d.interval.kind === 'env-seconds');
-    expect(secondsDefs).toHaveLength(17);
+    expect(secondsDefs).toHaveLength(19);
     // Phase B P8 (owner decision C): the one constant is the daily counts-only provisioning health alert. Making it an env
     // setting needs a WORKER_*_INTERVAL_SECONDS key in the environment layer (coordinator-owned; flagged, not done here).
     expect(SCAN_JOBS.filter((d) => d.interval.kind === 'constant').map((d) => [d.jobName, d.interval])).toEqual([
       ['workspace-provisioning-health', { kind: 'constant', ms: 86_400_000 }],
     ]);
     const keys = secondsDefs.map((d) => (d.interval as { key: string }).key);
-    expect(new Set(keys).size).toBe(17);
+    expect(new Set(keys).size).toBe(19);
     expect([...keys].sort()).toEqual([...WORKER_SCAN_INTERVAL_KEYS].sort());
     for (const def of secondsDefs) {
       const key = (def.interval as { key: keyof typeof WORKER_SCAN_INTERVAL_SETTINGS }).key;
@@ -43,13 +53,11 @@ describe('Phase A scan interval settings', () => {
     }
     expect(SCAN_JOBS.filter((d) => d.interval.kind === 'env-minutes').map((d) => [d.jobName, d.interval])).toEqual([
       ['login-handoff-cleanup', { kind: 'env-minutes', key: 'LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES' }],
-      ['outbox-retention', { kind: 'env-minutes', key: 'OUTBOX_RETENTION_INTERVAL_MINUTES' }],
-      ['ai-retention', { kind: 'env-minutes', key: 'AI_RETENTION_INTERVAL_MINUTES' }],
       ['ai-stale-turn-sweep', { kind: 'env-minutes', key: 'AI_STALE_TURN_SWEEP_INTERVAL_MINUTES' }],
     ]);
   });
 
-  it('with NO environment set, every resolved interval equals the historical cadence (and the 3 minutes keys 15/60/60 min)', () => {
+  it('with NO environment set, every resolved interval equals the historical cadence (and the minutes keys 15 / 5 min)', () => {
     const env = envOf();
     for (const def of SCAN_JOBS) {
       const expected =
@@ -58,8 +66,8 @@ describe('Phase A scan interval settings', () => {
           : def.interval.kind === 'combined-shift-scan'
             ? 300_000 // D-Q4a: gcd of its four 300-s members (registered only in combined mode)
             : def.interval.kind === 'env-seconds'
-            ? HISTORICAL_SECONDS[def.jobName]! * 1000
-            : { 'login-handoff-cleanup': 15, 'outbox-retention': 60, 'ai-retention': 60, 'ai-stale-turn-sweep': 5 }[def.jobName]! * 60_000;
+            ? (B1_SAFETY_SWEEP_SECONDS[def.jobName] ?? HISTORICAL_SECONDS[def.jobName])! * 1000
+            : { 'login-handoff-cleanup': 15, 'ai-stale-turn-sweep': 5 }[def.jobName]! * 60_000;
       expect([def.jobName, resolveIntervalMs(def, env)]).toEqual([def.jobName, expected]);
     }
     // Each table default is inside its own bounds.
@@ -77,7 +85,7 @@ describe('Phase A scan interval settings', () => {
     expect(cap('WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS')).toBe(600);
     expect(cap('WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS')).toBe(600);
     expect(cap('WORKER_SHIFT_MONITOR_INTERVAL_SECONDS')).toBe(600);
-    expect(cap('WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS')).toBe(86_400);
+    expect(cap('WORKER_DAILY_RETENTION_INTERVAL_SECONDS')).toBe(86_400);
     expect(cap('WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS')).toBe(86_400);
   });
 
@@ -108,7 +116,7 @@ describe('Phase A enable predicate (push-dispatch ⇐ PUSH_ENABLED, realtime-out
 
   it('defaults (both switches false) disable those two (+ the Phase D switch-gated retention scans, off by default); "true" enables; anything not exactly true stays disabled', () => {
     const off = envOf();
-    expect(SCAN_JOBS.filter((d) => !isScanJobEnabled(d, off)).map((d) => d.jobName)).toEqual(['push-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention', 'ai-stale-turn-sweep', 'shift-scan-combined']);
+    expect(SCAN_JOBS.filter((d) => !isScanJobEnabled(d, off)).map((d) => d.jobName)).toEqual(['push-dispatch', 'realtime-outbox-publish', 'ai-stale-turn-sweep', 'shift-scan-combined']);
     const on = envOf({ PUSH_ENABLED: 'true', PUSH_PROVIDER: 'FAKE', REALTIME_ENABLED: 'true', OUTBOX_RETENTION_ENABLED: 'true', AI_RETENTION_MODE: 'report', AI_STALE_TURN_SWEEP: 'true' });
     // Phase D-Q4a: the combined shift scan is registered only with WORKER_SHIFT_SCAN_MODE=combined (shift-scan-combined.spec.ts).
     expect(SCAN_JOBS.filter((d) => !isScanJobEnabled(d, on)).map((d) => d.jobName)).toEqual(['shift-scan-combined']);
@@ -127,21 +135,21 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     return { calls, runtime: { every: (o: WorkerLoopOptions) => void calls.push(o) } };
   };
 
-  it('defaults: the 17 enabled scans, in registry order, once each, with their resolved intervals; push/realtime (and, Phase D, the off-by-default retention scans) absent', () => {
+  it('defaults: the 19 enabled scans, in registry order, once each, with their resolved intervals; push/realtime (and, Phase D, the off-by-default retention scans) absent', () => {
     const env = envOf();
     const { calls, runtime } = fakeRuntime();
     const result = registerIntervalScans(runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env), (d) => isScanJobEnabled(d, env));
-    const gated = ['push-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention', 'ai-stale-turn-sweep', 'shift-scan-combined'];
-    expect(result.disabled).toEqual(['push-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention', 'ai-stale-turn-sweep', 'shift-scan-combined']);
+    const gated = ['push-dispatch', 'realtime-outbox-publish', 'ai-stale-turn-sweep', 'shift-scan-combined'];
+    expect(result.disabled).toEqual(['push-dispatch', 'realtime-outbox-publish', 'ai-stale-turn-sweep', 'shift-scan-combined']);
     const expected = SCAN_JOBS.filter((d) => !gated.includes(d.jobName));
     expect(calls.map((c) => c.metricKey)).toEqual(expected.map((d) => d.jobName));
-    expect(new Set(calls.map((c) => c.name)).size).toBe(17);
+    expect(new Set(calls.map((c) => c.name)).size).toBe(19);
     calls.forEach((c, i) => expect(c.intervalMs).toBe(resolveIntervalMs(expected[i]!, env)));
     // Phase D (D3): only the three daily scans start one interval late.
-    expect(calls.filter((c) => c.firstRunAfterInterval).map((c) => c.metricKey)).toEqual(['token-cleanup', 'storage-cleanup', 'workspace-provisioning-health']);
+    expect(calls.filter((c) => c.firstRunAfterInterval).map((c) => c.metricKey)).toEqual(['storage-cleanup', 'workspace-provisioning-health', 'daily-retention']);
   });
 
-  it('re-enabled (PUSH_ENABLED / REALTIME_ENABLED true, Phase D: retention switches on): all 21, in the historical order', () => {
+  it('re-enabled (PUSH_ENABLED / REALTIME_ENABLED true, Phase D: retention switches on): all 22 (every scan but the combined one), in the historical order', () => {
     const env = envOf({ PUSH_ENABLED: 'true', PUSH_PROVIDER: 'FAKE', REALTIME_ENABLED: 'true', OUTBOX_RETENTION_ENABLED: 'true', AI_RETENTION_MODE: 'report', AI_STALE_TURN_SWEEP: 'true' });
     const { calls, runtime } = fakeRuntime();
     registerIntervalScans(runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env), (d) => isScanJobEnabled(d, env));
@@ -168,7 +176,7 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     expect(bad.calls).toHaveLength(0);
     // ...and the refused runtime was not marked registered, so a corrected boot path could still register once.
     registerIntervalScans(bad.runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env));
-    expect(bad.calls).toHaveLength(23); // no enable predicate given: every scan, the D-Q4a combined one included
+    expect(bad.calls).toHaveLength(23); // no enable predicate given: every scan, the D-Q4a combined one, Lane D staff-document-expiry, decision 29 report-export and idle-quiet E daily-retention included
   });
 
   it('loopOptionsOf carries firstRunAfterInterval only when the scan opts in (default shape unchanged)', () => {

@@ -125,8 +125,8 @@ const weakenings = [
   // Owner decision 2026-11-06 (notification delivery): both values on both services, in both files.
   ['fast publish off on the API', (v) => { v.services['rab-api'].environment.WORKER_FAST_PUBLISH_NOTIFY = 'false'; }, /rab-api: WORKER_FAST_PUBLISH_NOTIFY is not "true"/],
   ['fast publish removed from the Worker', (v) => { delete v.services['rab-worker'].environment.WORKER_FAST_PUBLISH_NOTIFY; }, /rab-worker: WORKER_FAST_PUBLISH_NOTIFY is not "true"|rab-worker\.environment\.WORKER_FAST_PUBLISH_NOTIFY differs/],
-  ['the API registers a 2 s email sweep', (v) => { v.services['rab-api'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }, /rab-api: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "30"/],
-  ['the Worker disagrees with the API on the email sweep', (v) => { v.services['rab-worker'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '60'; }, /rab-worker: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "30"/],
+  ['the API registers a 2 s email sweep', (v) => { v.services['rab-api'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }, /rab-api: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "300"/],
+  ['the Worker disagrees with the API on the email sweep', (v) => { v.services['rab-worker'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '60'; }, /rab-worker: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "300"/],
   // Owner decision 2026-11-06 (Phase D switches): every value on both services, in both files; the shift monitor and the
   // combined-scan mode stay at the code default.
   ['timer triggers off on the API', (v) => { v.services['rab-api'].environment.WORKER_TIMER_TRIGGERS = 'off'; }, /rab-api: WORKER_TIMER_TRIGGERS is not "on"/],
@@ -137,12 +137,12 @@ const weakenings = [
   ['the late clock-in sweep removed from the API', (v) => { delete v.services['rab-api'].environment.WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS; }, /rab-api: WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS is not "300"|rab-api\.environment\.WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS differs/],
   ['the combined shift scan committed', (v) => { v.services['rab-worker'].environment.WORKER_SHIFT_SCAN_MODE = 'combined'; }, /rab-worker: WORKER_SHIFT_SCAN_MODE is committed as "combined"/],
   ['a slower shift monitor committed', (v) => { v.services['rab-api'].environment.WORKER_SHIFT_MONITOR_INTERVAL_SECONDS = '600'; }, /rab-api: WORKER_SHIFT_MONITOR_INTERVAL_SECONDS is committed as "600"/],
-  // Owner decision 2026-11-11 (J1a): the 30 s pay-statement sweep on both services, in both files.
-  ['the pay-statement sweep removed from the API (5 s code default)', (v) => { delete v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30"/],
-  ['the pay-statement sweep removed from the Worker', (v) => { delete v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30"/],
-  ['the API registers a 5 s pay-statement sweep', (v) => { v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30"/],
-  ['the Worker disagrees with the API on the pay-statement sweep', (v) => { v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '60'; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30"/],
-  ['both files drift together to 5 s', (v, _f, p) => { for (const m of [v, p]) for (const n of ['rab-api', 'rab-worker']) m.services[n].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30"/],
+  // Owner decision 2026-11-11 (J1a): the 300 s pay-statement safety sweep (idle-quiet B1) on both services, in both files.
+  ['the pay-statement sweep removed from the API (not committed)', (v) => { delete v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300"/],
+  ['the pay-statement sweep removed from the Worker', (v) => { delete v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300"/],
+  ['the API registers a 5 s pay-statement sweep', (v) => { v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300"/],
+  ['the Worker disagrees with the API on the pay-statement sweep', (v) => { v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '60'; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300"/],
+  ['both files drift together to 5 s', (v, _f, p) => { for (const m of [v, p]) for (const n of ['rab-api', 'rab-worker']) m.services[n].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300"/],
   ['the removed upgrade policy committed (Part B3)', (v) => { v.services['rab-api'].environment.CREWFLOW_UPGRADE_FAILURE_POLICY = 'refuse'; }, /rab-api: commits the removed CREWFLOW_UPGRADE_FAILURE_POLICY/],
   ['the removed upgrade-failure choice committed (Part B3)', (v) => { v.services['rab-worker'].environment.CREWFLOW_UPGRADE_FAILURE = 'continue'; }, /rab-worker: commits the removed CREWFLOW_UPGRADE_FAILURE/],
   ['a provisioner URL on the Worker', (v) => { v.services['rab-worker'].environment.CREWFLOW_PROVISIONER_DATABASE_URL = 'postgresql://crewflow:x@h/rab'; }, /rab-worker: sets CREWFLOW_PROVISIONER_DATABASE_URL/],
@@ -189,10 +189,29 @@ test('environment mode: digest references from the release repository pass; tags
 });
 
 const { checkDeployment } = require('./verify-image-compose.cjs');
-const deployed = (mutate = () => {}) => {
+const deployed = (mutate = () => {}, options = {}) => {
   const m = fresh();
   mutate(m.variantFiles);
-  return checkDeployment(m.variantFiles, m.production);
+  return checkDeployment(m.variantFiles, m.production, {}, options);
+};
+/**
+ * A real host directory for the HWS cutover backup bind (the deployed-model rule requires an existing directory). Not in
+ * /tmp (os.tmpdir() on Linux) nor under /home (the CI checkout, /home/runner/work): both are on the rule's denylist
+ * (re-check R1). /var/tmp on a POSIX host; os.tmpdir() on a developer's Windows host. Removed when the run ends.
+ */
+const testDirs = [];
+const TEST_DIR_BASE = process.platform === 'win32' ? require('node:os').tmpdir() : '/var/tmp';
+const testDir = (prefix) => {
+  const d = require('node:fs').mkdtempSync(require('node:path').join(TEST_DIR_BASE, `crewflow-${prefix}-`));
+  testDirs.push(d);
+  return d;
+};
+process.on('exit', () => {
+  for (const d of testDirs) require('node:fs').rmSync(d, { recursive: true, force: true });
+});
+const backupDir = testDir('hws-backup');
+const withBackupDir = (dir) => (v) => {
+  v.services['rab-api'].volumes = v.services['rab-api'].volumes.map((x) => (x.target === '/run/crewflow/hws-cutover-backup' ? { ...x, source: dir } : x));
 };
 test('environment mode: the deployed model passes, with the staging CA bind and prefix allowed', { skip }, () => {
   assert.deepEqual(deployed((v) => {
@@ -200,6 +219,8 @@ test('environment mode: the deployed model passes, with the staging CA bind and 
       v.services[s].volumes = [
         { type: 'volume', source: 'crewflow-db-ca', target: '/run/crewflow/db-ca', read_only: true, volume: {} },
         { type: 'bind', source: '/etc/x/pg-ca.crt', target: '/run/crewflow/pg-ca.crt', read_only: true },
+        // Release 0.7.0: the operator's HWS cutover backup directory (rab-api only), read-only.
+        ...(s === 'rab-api' ? [{ type: 'bind', source: backupDir.split(require('node:path').sep).join('/'), target: '/run/crewflow/hws-cutover-backup', read_only: true }] : []),
       ];
       v.services[s].environment.STORAGE_KEY_PREFIX = 'staging';
     }
@@ -212,11 +233,86 @@ const deployedWeakenings = [
   ['a writable bind mount on the API', (v) => { v.services['rab-api'].volumes = [{ type: 'bind', source: '/srv', target: '/srv' }]; }, /rab-api\.volumes/],
   ['the CA mounted writable', (v) => { v.services['rab-api'].volumes = [{ type: 'bind', source: '/x', target: '/run/crewflow/pg-ca.crt' }]; }, /rab-api\.volumes/],
   ['HWS switched on by an override', (v) => { v.services['rab-worker'].environment.HWS_RUNTIME_ENABLED = 'true'; }, /HWS_RUNTIME_ENABLED/],
+  ['the HWS cutover backup mount made writable', (v) => { v.services['rab-api'].volumes = v.services['rab-api'].volumes.map((x) => (x.target === '/run/crewflow/hws-cutover-backup' ? { ...x, read_only: false } : x)); }, /rab-api\.volumes/],
 ];
 for (const [name, mutate, pattern] of deployedWeakenings) {
   test(`environment mode refuses: ${name}`, { skip }, () => assertRefused(deployed(mutate), pattern));
 }
 
+// Security review of the 0.7.0 release PR, M1: HWS on is tied to a 0.7.0+ image (the deploy change flips HWS together with
+// the production digest; both files then say "true", so only the image version can refuse an old image).
+const { hwsImageProblems } = require('./verify-image-compose.cjs');
+const hwsOnBoth = () => {
+  const m = fresh();
+  for (const model of [m.variantFiles, m.production]) for (const s of ['rab-api', 'rab-worker']) model.services[s].environment.HWS_RUNTIME_ENABLED = 'true';
+  return m;
+};
+test('M1: HWS_RUNTIME_ENABLED=true on a 0.6.0 image (stubbed docker image inspect) is refused', { skip }, () => {
+  const m = hwsOnBoth();
+  assertRefused(checkDeployment(m.variantFiles, m.production, {}, { imageAppVersion: () => '0.6.0' }), /HWS_RUNTIME_ENABLED/);
+});
+test('M1: HWS_RUNTIME_ENABLED=true with an unknown image version is refused (fail closed)', { skip }, () => {
+  const m = hwsOnBoth();
+  assertRefused(checkDeployment(m.variantFiles, m.production, {}, { imageAppVersion: () => null }), /HWS_RUNTIME_ENABLED=true needs a 0\.7\.0 or later image/);
+});
+test('M1: HWS_RUNTIME_ENABLED=true on a 0.7.0 image is not refused by the version rule; HWS off needs no image check', () => {
+  const services = { 'rab-api': { image: 'x@sha256:1', environment: { HWS_RUNTIME_ENABLED: 'true' } }, 'rab-worker': { image: 'x@sha256:1', environment: { HWS_RUNTIME_ENABLED: 'true' } } };
+  assert.deepEqual(hwsImageProblems(services, () => '0.7.0', ''), []);
+  assert.deepEqual(hwsImageProblems(services, () => '0.10.2', ''), []);
+  assert.equal(hwsImageProblems(services, () => '0.6.9', '').length, 2);
+  const off = { 'rab-api': { image: 'x', environment: { HWS_RUNTIME_ENABLED: 'false' } } };
+  assert.deepEqual(hwsImageProblems(off, () => { throw new Error('must not inspect'); }, ''), []);
+});
+
+// Security review of the 0.7.0 release PR, L2: the backup bind's source is constrained, and the marker path is committed.
+test('L2: the backup directory may not be the project directory', { skip }, () => {
+  const project = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'crewflow-project-'));
+  assertRefused(deployed(withBackupDir(project.split(require('node:path').sep).join('/')), { projectDirectory: project }), /backup directory is the project directory/);
+});
+test('L2: the backup directory may not be CREWFLOW_SECRETS_DIR (nor an ancestor of it)', { skip }, () => {
+  const secrets = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'crewflow-secrets-'));
+  assertRefused(deployed(withBackupDir(secrets.split(require('node:path').sep).join('/')), { secretsDir: secrets }), /backup directory is CREWFLOW_SECRETS_DIR/);
+  assertRefused(deployed(withBackupDir(require('node:path').dirname(secrets).split(require('node:path').sep).join('/')), { secretsDir: secrets }), /backup directory is CREWFLOW_SECRETS_DIR or an ancestor/);
+});
+test('L2: a backup source that is neither /dev/null nor an existing directory, or under /etc, is refused', { skip }, () => {
+  assertRefused(deployed(withBackupDir('/srv/does-not-exist-crewflow-backup')), /neither \/dev\/null nor an existing directory/);
+  assertRefused(deployed(withBackupDir('/etc')), /backup directory is under \/etc/);
+});
+test('L2: an overridden backup marker path is refused (it is committed on rab-api)', { skip }, () => {
+  assertRefused(deployed((v) => { v.services['rab-api'].environment.CREWFLOW_HWS_CUTOVER_BACKUP_MARKER = '/srv/elsewhere/marker.json'; }), /CREWFLOW_HWS_CUTOVER_BACKUP_MARKER is overridden/);
+});
+// Security re-check R1: the --env-file directories are protected too, /dev, /tmp and /boot are refused, and the directory
+// may hold only the marker and the dump(s).
+test('R1: the backup directory may not be an --env-file directory, nor an ancestor of one', { skip }, () => {
+  const fsx = require('node:fs');
+  const px = require('node:path');
+  const envDir = fsx.mkdtempSync(px.join(require('node:os').tmpdir(), 'crewflow-envfiles-'));
+  const envFile = px.join(envDir, 'compose.env');
+  fsx.writeFileSync(envFile, 'CREWFLOW_API_BIND=127.0.0.1\n');
+  const posix = (d) => d.split(px.sep).join('/');
+  assertRefused(deployed(withBackupDir(posix(envDir)), { envFiles: [envFile] }), /backup directory is an --env-file directory or an ancestor/);
+  assertRefused(deployed(withBackupDir(posix(px.dirname(envDir))), { envFiles: [envFile] }), /backup directory is an --env-file directory or an ancestor/);
+});
+test('R1: /dev (other than the /dev/null default) is refused', { skip }, () => {
+  assertRefused(deployed(withBackupDir('/dev')), /backup directory is under \/dev/);
+});
+test('R1: the backup directory holds only regular marker.json / *.dump files', { skip }, () => {
+  const fsx = require('node:fs');
+  const px = require('node:path');
+  const dir = testDir('hws-backup-ok');
+  fsx.writeFileSync(px.join(dir, 'marker.json'), '{}');
+  fsx.writeFileSync(px.join(dir, 'pre-cutover.dump'), 'PGDMP');
+  const posix = (d) => d.split(px.sep).join('/');
+  assert.deepEqual(deployed(withBackupDir(posix(dir))).filter((x) => /HWS cutover backup/.test(x)), []);
+  fsx.writeFileSync(px.join(dir, 'id_rsa'), 'not a dump');
+  assertRefused(deployed(withBackupDir(posix(dir))), /holds something other than regular marker\.json \/ \*\.dump files/);
+  fsx.rmSync(px.join(dir, 'id_rsa'));
+  fsx.mkdirSync(px.join(dir, 'nested.dump'));
+  assertRefused(deployed(withBackupDir(posix(dir))), /holds something other than regular marker\.json/);
+});
+test('L2: the committed default (/dev/null) passes the backup rule', { skip }, () => {
+  assert.deepEqual(deployed().filter((x) => /HWS cutover backup/.test(x)), []);
+});
 // CREWFLOW_BUNDLED_DB (Twenty's Helm db.enabled): the preflight accepts db with 0 replicas only for your own database.
 const EXTERNAL_ADMIN_URL = 'postgresql://doadmin:not-a-secret@db-direct.example.com:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
 // #189 review: the env_file probe looked at the removed rab-migrate, so --environment refused on every Compose before
@@ -357,11 +453,11 @@ const otherWeakenings = [
   ['a bogus AI switch on both', (v) => { for (const n of ['rab-api', 'rab-worker']) v.services[n].environment.AI_ENABLED = 'yes'; }, /rab-api: AI_ENABLED is not exactly true or false in the deployed model/],
   ['AI_ENABLED removed by an override', (v) => { for (const n of ['rab-api', 'rab-worker']) delete v.services[n].environment.AI_ENABLED; }, /rab-worker: AI_ENABLED is not exactly true or false in the deployed model/],
   ['an override turns fast publish off on the Worker', (v) => { v.services['rab-worker'].environment.WORKER_FAST_PUBLISH_NOTIFY = 'false'; }, /rab-worker: WORKER_FAST_PUBLISH_NOTIFY is not "true" in the deployed model/],
-  ['an override sets the API email sweep back to 2 s', (v) => { v.services['rab-api'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }, /rab-api: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "30" in the deployed model/],
+  ['an override sets the API email sweep back to 2 s', (v) => { v.services['rab-api'].environment.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS = '2'; }, /rab-api: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS is not "300" in the deployed model/],
   ['an override turns the timer triggers off on the Worker', (v) => { v.services['rab-worker'].environment.WORKER_TIMER_TRIGGERS = 'off'; }, /rab-worker: WORKER_TIMER_TRIGGERS is not "on" in the deployed model/],
   ['an override sets the API offer-expiry sweep back to 60 s', (v) => { v.services['rab-api'].environment.WORKER_OFFER_EXPIRY_INTERVAL_SECONDS = '60'; }, /rab-api: WORKER_OFFER_EXPIRY_INTERVAL_SECONDS is not "300" in the deployed model/],
-  ['an override sets the API pay-statement sweep back to 5 s', (v) => { v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30" in the deployed model/],
-  ['an override removes the Worker pay-statement sweep', (v) => { delete v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "30" in the deployed model/],
+  ['an override sets the API pay-statement sweep back to 5 s', (v) => { v.services['rab-api'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS = '5'; }, /rab-api: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300" in the deployed model/],
+  ['an override removes the Worker pay-statement sweep', (v) => { delete v.services['rab-worker'].environment.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS; }, /rab-worker: WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS is not "300" in the deployed model/],
   ['an override turns the combined shift scan on', (v) => { v.services['rab-worker'].environment.WORKER_SHIFT_SCAN_MODE = 'combined'; }, /rab-worker\.environment\.WORKER_SHIFT_SCAN_MODE is overridden in the deployed model/],
   ['an override adds a rab-migrate (O3)', (v) => { v.services['rab-migrate'] = structuredClone(v.services['rab-api']); }, /rab-migrate: present in the deployed model/],
   ['rab-worker on another image (O2: one image)', (v) => { v.services['rab-worker'].image = `adhin007/adolphus@sha256:${'9'.repeat(64)}`; }, /rab-worker: image differs from rab-api's in the deployed model/],
@@ -504,14 +600,14 @@ test('a variant file whose rab-api reads .env.ops fails, whatever the Compose ve
 });
 
 // Phase X J2 (S0-J SJ-03): the push / realtime sweep rule, enforced once the feature is switched on.
-test('J2 static: push on without the committed 30 s sweep is refused; with 30 s on both it passes', { skip }, () => {
+test('J2 static: push on without the committed 300 s sweep is refused; with 300 s on both it passes', { skip }, () => {
   const pushOn = (v) => { for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.PUSH_ENABLED = 'true'; };
-  assertRefused(problemsAfter(pushOn), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed/);
-  assertRefused(problemsAfter(pushOn), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed/);
-  assertRefused(problemsAfter((v) => { pushOn(v); v.services['rab-api'].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '30'; }), /rab-worker: PUSH_ENABLED=true needs/);
+  assertRefused(problemsAfter(pushOn), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed/);
+  assertRefused(problemsAfter(pushOn), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed/);
+  assertRefused(problemsAfter((v) => { pushOn(v); v.services['rab-api'].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '300'; }), /rab-worker: PUSH_ENABLED=true needs/);
   assertRefused(problemsAfter((v) => { v.services['rab-api'].environment.PUSH_ENABLED = 'true'; }), /PUSH_ENABLED differs between rab-api and rab-worker/);
   assertRefused(problemsAfter((v) => { for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.REALTIME_ENABLED = 'true'; v.services['rab-api'].environment.WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS = '5'; }), /REALTIME_ENABLED=true: WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs/);
-  const ok = problemsAfter((v) => { pushOn(v); for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '30'; });
+  const ok = problemsAfter((v) => { pushOn(v); for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '300'; });
   assert.ok(!ok.some((p) => /PUSH_ENABLED/.test(p)), ok.join(' | '));
 });
 
@@ -523,15 +619,15 @@ test('J2 environment mode: push switched on in runtime.env without the committed
     return checkDeployment(m.variantFiles, m.production, keys);
   };
   const both = { 'rab-api': base, 'rab-worker': base };
-  assertRefused(run(both), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
-  assertRefused(run(both), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
+  assertRefused(run(both), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
+  assertRefused(run(both), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
   // The interval entered in runtime.env instead of the compose files: refused (it must be committed on both services).
   const viaFile = { ...base, names: [...base.names, 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS'] };
   assertRefused(run({ 'rab-api': viaFile, 'rab-worker': viaFile }), /rab-api: WORKER_PUSH_DISPATCH_INTERVAL_SECONDS is set in an env file/);
   // Push on in one service's env file only.
   assertRefused(run({ 'rab-api': base, 'rab-worker': { ...base, switches: {} } }), /PUSH_ENABLED differs between rab-api and rab-worker in the deployed model/);
-  // Committed 30 s on both services: the rule holds.
-  const committed = run(both, (v) => { for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '30'; });
+  // Committed 300 s on both services: the rule holds.
+  const committed = run(both, (v) => { for (const s of ['rab-api', 'rab-worker']) v.services[s].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = '300'; });
   assert.ok(!committed.some((p) => /PUSH_ENABLED|PUSH_DISPATCH/.test(p)), committed.join(' | '));
   // Push off: nothing to enforce.
   const off = { ...base, switches: { PUSH_ENABLED: 'false' } };
@@ -563,8 +659,8 @@ const commitPush = (value) => (v) => { for (const s of ['rab-api', 'rab-worker']
 test('J2-1 environment mode: a commented or quoted "true" switches push ON (as Compose gives the app); garbage is refused', { skip }, () => {
   for (const line of ['PUSH_ENABLED=true # on', 'PUSH_ENABLED="true"', "PUSH_ENABLED='true' # on", 'export PUSH_ENABLED=true']) {
     assert.equal(readEnvFileKeys(`${ENV_OK}${line}\n`).switches.PUSH_ENABLED, 'true', line);
-    assertRefused(deployedWith(`${ENV_OK}${line}\n`), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
-    const ok = deployedWith(`${ENV_OK}${line}\n`, commitPush('30'));
+    assertRefused(deployedWith(`${ENV_OK}${line}\n`), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
+    const ok = deployedWith(`${ENV_OK}${line}\n`, commitPush('300'));
     assert.ok(!ok.some((p) => /PUSH_/.test(p)), `${line}: ${ok.join(' | ')}`);
   }
   for (const line of ['PUSH_ENABLED=yes', 'PUSH_ENABLED=TRUE', 'PUSH_ENABLED=1', 'PUSH_ENABLED="true', 'PUSH_ENABLED="true" x', 'PUSH_ENABLED=']) {
@@ -596,17 +692,17 @@ test('J2-3: with push on the verifier refuses a 2 s push sweep on either service
     v.services['rab-worker'].environment.WORKER_PUSH_DISPATCH_INTERVAL_SECONDS = worker;
   };
   // Static mode.
-  assertRefused(problemsAfter((v) => { pushOn(v); set('2', '30')(v); }), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
-  assertRefused(problemsAfter((v) => { pushOn(v); set('30', '2')(v); }), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
-  assertRefused(problemsAfter((v) => { pushOn(v); set('2', '2')(v); }), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
-  const differ = problemsAfter((v) => { pushOn(v); set('30', '60')(v); });
-  assertRefused(differ, /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
+  assertRefused(problemsAfter((v) => { pushOn(v); set('2', '300')(v); }), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
+  assertRefused(problemsAfter((v) => { pushOn(v); set('300', '2')(v); }), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
+  assertRefused(problemsAfter((v) => { pushOn(v); set('2', '2')(v); }), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
+  const differ = problemsAfter((v) => { pushOn(v); set('300', '60')(v); });
+  assertRefused(differ, /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
   // Environment mode (push switched on in the env files).
   const on = `${ENV_OK}PUSH_ENABLED=true\n`;
-  assertRefused(deployedWith(on, set('2', '30')), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
-  assertRefused(deployedWith(on, set('30', '2')), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
-  assertRefused(deployedWith(on, set('30', '60')), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the deployed model/);
-  const ok = deployedWith(on, set('30', '30'));
+  assertRefused(deployedWith(on, set('2', '300')), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
+  assertRefused(deployedWith(on, set('300', '2')), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
+  assertRefused(deployedWith(on, set('300', '60')), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the deployed model/);
+  const ok = deployedWith(on, set('300', '300'));
   assert.ok(!ok.some((p) => /PUSH_/.test(p)), ok.join(' | '));
 });
 

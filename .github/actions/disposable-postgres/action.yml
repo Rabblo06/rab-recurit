@@ -7,21 +7,31 @@ description: >-
   per run and masked before first use. Nothing is printed. CREWFLOW_OWNER_BOOTSTRAP_PASSWORD is the crewflow_owner password
   the owner-login test database build (twenty-mode-check.ts ci-db, through 01-crewflow-owner.sql) gives the one runtime
   login. CREWFLOW_WORKER_BOOTSTRAP_PASSWORD (E5) is the password the legacy M2 harness gives crewflow_worker when it creates
-  that role; only the legacy restricted-migrator build still uses it (until PR #9).
+  that role; only the legacy restricted-migrator build still uses it (until the separated-mode retirement, Phase X
+  X5.1 / LEGACY-NAMES-PLAN PR F; the former placeholder "PR #9" is an unrelated merged PR).
+  restore-archive (CI audit 2026-12-09, D): start the container from a STOPPED cluster's data directory (a zstd tar
+  written by .github/actions/test-database in the build job) instead of an empty one, same pinned image and same server
+  flags, then set NEW random passwords for ci_bootstrap and crewflow_owner (the archive carries only the old SCRAM
+  verifiers; the build job's passwords never leave that job).
 
 inputs:
   postgres-major:
     description: PostgreSQL major for the disposable cluster
     required: false
     default: '16'
+  restore-archive:
+    description: Path of a pgdata.tar.zst to start from (empty = a new, empty cluster)
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
-    - name: Start disposable PostgreSQL ${{ inputs.postgres-major }}
+    - name: Start disposable PostgreSQL ${{ inputs.postgres-major }}${{ inputs.restore-archive != '' && ' (restored)' || '' }}
       shell: bash
       env:
         PG_MAJOR: ${{ inputs.postgres-major }}
+        RESTORE_ARCHIVE: ${{ inputs.restore-archive }}
       run: |
         set -euo pipefail
         # postgres:<major>-alpine pinned by index digest in .github/ci-images/postgres-<major>/image.yaml (Dependabot renews
@@ -43,10 +53,23 @@ runs:
         mkdir -p "${RUNNER_TEMP}/disposable-pg"
         printf '%s' "${su_pass}" > "${RUNNER_TEMP}/disposable-pg/su_pass"
         chmod 644 "${RUNNER_TEMP}/disposable-pg/su_pass"
-        docker run -d --name disposable-postgres -p 127.0.0.1:5432:5432 \
-          -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
-          -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
-          "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
+        # The same arguments in both branches, written out: tools/check-image-pins.cjs must see the image word itself.
+        if [ -z "${RESTORE_ARCHIVE}" ]; then
+          docker run -d --name disposable-postgres -p 127.0.0.1:5432:5432 \
+            -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
+            -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
+            "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
+        else
+          [ -f "${RESTORE_ARCHIVE}" ] || { echo "restore archive not found" >&2; exit 1; }
+          # The data directory goes into the container's own volume before its first start; -a keeps the archive's
+          # owner (the image's postgres user) and modes. The entrypoint finds PG_VERSION and skips initdb.
+          docker create --name disposable-postgres -p 127.0.0.1:5432:5432 \
+            -v "${RUNNER_TEMP}/disposable-pg/su_pass:/run/disposable/su_pass:ro" \
+            -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/disposable/su_pass -e POSTGRES_DB=postgres \
+            "${pg_image}" -c crewflow.disposable_cluster=on -c max_locks_per_transaction=2048 > /dev/null
+          zstd -q -dc "${RESTORE_ARCHIVE}" | docker cp -a - disposable-postgres:/var/lib/postgresql/
+          docker start disposable-postgres > /dev/null
+        fi
         # Over TCP, not the socket: the image's temporary init server answers on the socket only, then restarts.
         for i in $(seq 1 90); do
           docker exec disposable-postgres pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null 2>&1 && break
@@ -54,7 +77,32 @@ runs:
         done
         if ! docker exec disposable-postgres pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null 2>&1; then
           echo "disposable PostgreSQL did not become ready within 90 s" >&2
+          docker logs --tail 20 disposable-postgres >&2 || true
           exit 1
+        fi
+        if [ -n "${RESTORE_ARCHIVE}" ]; then
+          # New passwords for the two logins the suites use: the cluster superuser (fixtures) and crewflow_owner (the one
+          # runtime login). Through files and psql variables over the container's local socket, as 01-crewflow-owner.sql
+          # takes its password; never on a command line. Nothing else about either role changes.
+          rot="${RUNNER_TEMP}/disposable-pg/rotate"
+          mkdir -p "${rot}"
+          trap 'rm -rf "${rot}"' EXIT
+          printf '%s' "${su_pass}" > "${rot}/su"
+          printf '%s' "${owner_pass}" > "${rot}/owner"
+          docker cp "${rot}/su" disposable-postgres:/tmp/rotate-su
+          docker cp "${rot}/owner" disposable-postgres:/tmp/rotate-owner
+          rm -rf "${rot}"
+          docker exec -i disposable-postgres sh -c 'chmod 600 /tmp/rotate-su /tmp/rotate-owner; psql -X -q -v ON_ERROR_STOP=1 -U ci_bootstrap -d postgres -f -; s=$?; rm -f /tmp/rotate-su /tmp/rotate-owner; exit $s' <<'SQL'
+        \set su_pw `cat /tmp/rotate-su`
+        \set owner_pw `cat /tmp/rotate-owner`
+        SELECT length(:'su_pw') >= 24 AND length(:'owner_pw') >= 24 AS rotate_passwords_ok \gset
+        \if :rotate_passwords_ok
+        \else
+          SELECT 1 / 0 AS refused_missing_rotation_password;
+        \endif
+        ALTER ROLE ci_bootstrap PASSWORD :'su_pw';
+        ALTER ROLE crewflow_owner PASSWORD :'owner_pw';
+        SQL
         fi
         admin_url="postgres://ci_bootstrap:${su_pass}@127.0.0.1:5432/postgres"
         echo "::add-mask::${admin_url}"
