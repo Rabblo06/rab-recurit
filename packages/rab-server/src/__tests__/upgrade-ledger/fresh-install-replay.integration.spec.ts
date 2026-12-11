@@ -56,6 +56,8 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
   const B1 = b1()!;
   const cl = new Cluster(env.appUrl, env.adminUrl, randomBytes(4).toString('hex'));
   const V = B1.currentVersion;
+  /** §75/§78: 0.8.0's organisation command's instance step, recorded on a fresh install after 0.8.0's migrations step. */
+  const ORG_STEP = '0.8.0_StaffDocumentPermissionsBackfill_1786724200000';
   const TPL060 = cl.dbName('frtpl060');
   const instance = (rows: LedgerRow[]) => rows.filter((r) => r.workspace_id === null).map((r) => `${r.name}:${r.status}:${r.attempt}`);
   const activations = async (db: string) => Number((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation'))[0]!.n);
@@ -88,11 +90,11 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     // A restart records nothing new.
     const again = await B1.start(db, {});
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
   });
 
   it('FR-3 an interrupted fresh install resumes and completes with exactly 1 activation row', async () => {
@@ -109,7 +111,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(decisionLines(resumed.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
   });
 
   it('FR-6 a fresh install whose first start fails at the last migration (logbook already created) still replays on the next start', async () => {
@@ -126,12 +128,12 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(decisionLines(next.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`, ...steps070().map((n) => `${n}:completed:1`), `${migrationsStep(V)}:completed:2`]);
+    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`, ...steps070().map((n) => `${n}:completed:1`), `${migrationsStep(V)}:completed:2`, `${ORG_STEP}:completed:1`]);
     // A restart records nothing new.
     const again = await B1.start(db, {});
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toHaveLength(steps070().length + 2);
+    expect(instance(await cl.ledger(db))).toHaveLength(steps070().length + 3);
   });
 
   it('FR-7 a failed fresh 0.8.0 start, then the hotfix 0.8.1 start, still replays 0.7.0 before the 0.8.0 and 0.8.1 steps', async () => {
@@ -150,6 +152,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
       `${migrationsStep(V)}:failed:1`,
       ...steps070().map((n) => `${n}:completed:1`),
       `${migrationsStep(V)}:completed:2`,
+      `${ORG_STEP}:completed:1`,
       `${migrationsStep('0.8.1')}:completed:1`,
     ]);
   });
@@ -174,7 +177,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     // D6: the first API start after deploy-prepare auto-binds the declared identity, as a normal fresh install does.
     expect(out.lines.some((l) => l.includes(NOT_AUTO_BOUND))).toBe(false);
     expect(out.lines.some((l) => l.includes('FR-8 proof holds): auto-binding as on any fresh install'))).toBe(true);
@@ -184,7 +187,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     const again = await B1.start(db, { env: { ...declared } });
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     expect(await marker(db)).toEqual({ environment: 'test', deployment_id: deploymentId });
   });
 
@@ -260,7 +263,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(await marker(db)).toEqual({ environment: 'production', deployment_id: id });
     const [hosts] = await cl.admin<{ bound_hosts: string[] }>(db, 'SELECT bound_hosts FROM core.deployment_identity');
     expect(hosts?.bound_hosts).toEqual([HOST]);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V)].map((n) => `${n}:completed:1`));
+    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     // Populated after deploy-prepare: refused before anything is applied or recorded; never bound.
     const populated = cl.dbName('fr10p');
     await cl.createDatabase(populated);

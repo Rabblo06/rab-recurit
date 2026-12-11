@@ -262,6 +262,21 @@ describe('/healthz is process-alive + the in-memory posture flag; /readyz is cac
     for (let i = 0; i < 10; i++) await request(app.getHttpServer()).get('/readyz');
     expect(counter.runners).toBe(2);
   });
+
+  it('§81: /readyz and /healthz never read the held-back organisations (admin Health only), across every cache window', async () => {
+    const { dataSource } = countingDataSource();
+    const upgrades = new UpgradeStatusService(dataSource);
+    const heldBack = jest.spyOn(upgrades, 'heldBackOrganisations');
+    const h = await harness({ upgrades });
+    app = h.app;
+    for (let i = 0; i < 20; i++) {
+      expect((await request(app.getHttpServer()).get('/readyz')).status).toBe(200);
+      expect((await request(app.getHttpServer()).get('/healthz')).status).toBe(200);
+      now += UpgradeStatusService.CACHE_MS / 4;
+    }
+    await new Promise((r) => setImmediate(r));
+    expect(heldBack).not.toHaveBeenCalled();
+  });
 });
 
 describe('HEALTH_READYZ_CACHE_SECONDS', () => {

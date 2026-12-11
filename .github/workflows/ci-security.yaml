@@ -174,6 +174,14 @@ jobs:
       - uses: ./.github/actions/yarn-install
       - name: Dynamic SQL sites carry a reviewed allow-comment
         run: node tools/check-sql-injection.cjs
+      # §75 (owner decision 2026-12-09): a NEW core migration may not loop over core.organisation (FORCE RLS: a migration
+      # sees 0 rows, so the loop silently does nothing) nor count a row-level-security core table with no tenant context
+      # bound (the post-condition passes vacuously). Frozen migrations are recorded exactly in the dated
+      # tools/migration-tenant-context.baseline.json, which cannot admit a migration newer than the rule.
+      - name: Migration tenant-context rules, self-tests
+        run: node --test tools/check-migration-tenant-context.test.cjs
+      - name: Migration tenant-context rules (no organisation scan, no unscoped post-condition count)
+        run: node tools/check-migration-tenant-context.cjs
 
   # Part C2 (HWS-AUDIT-C2-SIZING.md §7 layer 1): no NEW unqualified workspace business-table reference; the per-file
   # baseline (tools/workspace-table-qualified.baseline.json) must match the tree exactly and may only shrink against the
