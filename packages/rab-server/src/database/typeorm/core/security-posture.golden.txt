@@ -909,6 +909,7 @@ owner|table|staff_role_rate|crewflow
 owner|table|staff_time_off|crewflow
 owner|table|stored_file|crewflow
 owner|table|upgrade_migration|rab_secure_owner
+owner|table|upgrade_organisation_step|rab_secure_owner
 owner|table|user_auth_identity|rab_secure_owner
 owner|table|user_mfa_recovery_code|rab_secure_owner
 owner|table|user_note|crewflow
@@ -1022,6 +1023,7 @@ rls|staff_role_rate|enable=true|force=true
 rls|staff_time_off|enable=true|force=true
 rls|stored_file|enable=true|force=true
 rls|upgrade_migration|enable=true|force=true
+rls|upgrade_organisation_step|enable=true|force=true
 rls|user_auth_identity|enable=true|force=true
 rls|user_mfa_recovery_code|enable=true|force=true
 rls|user_note|enable=true|force=true
@@ -1238,6 +1240,8 @@ table|stored_file|crewflow_app|S,I,U
 table|stored_file|crewflow|S,I,U,D,T,R,G
 table|upgrade_migration|crewflow_app|
 table|upgrade_migration|crewflow|
+table|upgrade_organisation_step|crewflow_app|
+table|upgrade_organisation_step|crewflow|
 table|user_auth_identity|crewflow_app|S
 table|user_auth_identity|crewflow|S
 table|user_mfa_recovery_code|crewflow_app|

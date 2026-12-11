@@ -19,7 +19,6 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-offers:offer-expiry',
   'crewflow:crewflow-scan-offers:manager-confirmation-timeout',
   'crewflow:crewflow-scan-offers:replacement-staff',
-  'crewflow:crewflow-scan-maintenance:token-cleanup',
   'crewflow:crewflow-scan-maintenance:login-handoff-cleanup',
   'crewflow:crewflow-scan-maintenance:storage-cleanup',
   'crewflow:crewflow-scan-reports:shift-report-scheduler',
@@ -27,8 +26,6 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-reports:shift-statement-dispatch',
   'crewflow:crewflow-scan-reports:payroll-period-attention',
   'crewflow:crewflow-scan-realtime:realtime-outbox-publish',
-  'crewflow:crewflow-scan-maintenance:outbox-retention',
-  'crewflow:crewflow-scan-maintenance:ai-retention',
   'crewflow:crewflow-scan-maintenance:workspace-provisioning-health',
   // Phase D-Q2: the AI stale-queued-turn sweep (off by default; registered only when AI_STALE_TURN_SWEEP=true).
   'crewflow:crewflow-scan-maintenance:ai-stale-turn-sweep',
@@ -38,6 +35,8 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-reports:staff-document-expiry',
   // Owner decision 29: background report exports.
   'crewflow:crewflow-scan-reports:report-export',
+  // Idle-quiet E: ONE daily retention job, replacing token-cleanup, outbox-retention and ai-retention (appended last).
+  'crewflow:crewflow-scan-maintenance:daily-retention',
 ]);
 
 /** Phase D-Q4a: the scan registered only in WORKER_SHIFT_SCAN_MODE=combined (the default, separate, never schedules it). */
@@ -59,7 +58,7 @@ export const EXPECTED_CONSUMER_HANDLERS: readonly string[] = Object.freeze([
   'crewflow-workspace-provisioning/workspace-provisioning-wake',
 ]);
 
-/** `<queue>/<jobName>` of every handler the real WorkerModule must discover: 25 scans + 7 consumers = 32. */
+/** `<queue>/<jobName>` of every handler the real WorkerModule must discover: 23 scans + 7 consumers = 30. */
 export const EXPECTED_HANDLERS: readonly string[] = Object.freeze([
   ...EXPECTED_SCAN_SCHEDULER_IDS.map((id) => {
     const [, queue, jobName] = id.split(':');
