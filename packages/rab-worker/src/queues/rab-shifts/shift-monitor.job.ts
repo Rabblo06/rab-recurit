@@ -1,7 +1,8 @@
 import { effectiveAssignmentTime, assignmentTimeSql } from '@rab/server/modules/scheduling/utils/assignment-time';
 import { PostShiftLifecycleService } from '@rab/server/modules/attendance/services/post-shift-lifecycle.service';
 import { NO_SHOW_GRACE_MINUTES } from '@rab/server/modules/attendance/services/no-show-policy';
-import { assertTransition, NotificationType, NotificationTypeType, SHIFT_ASSIGNMENT_TRANSITIONS, ShiftAssignmentStatus, ShiftStatus, UserStatus } from '@rab/shared';
+import { assertTransition, NotificationType, NotificationTypeType, POST_SHIFT_COMPLETE_HOURS, POST_SHIFT_EXPIRED_HOURS, SHIFT_ASSIGNMENT_TRANSITIONS, ShiftAssignmentStatus, ShiftStatus, UserStatus } from '@rab/shared';
+import { BUSINESS_SCAN_FALLBACK_MAX_SECONDS } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '@rab/server/engine/core-modules/audit/audit.service';
@@ -560,4 +561,75 @@ async function flagNoShowLoaded(
   });
   await completeWorkerEvent(manager, noShowEventId);
   return true;
+}
+
+/** How far back an overdue, still-actionable provisional no-show keeps the shift monitor on its pre-B2 cadence. */
+export const NO_SHOW_REPLAN_LOOKBACK_HOURS = 24;
+
+/**
+ * Idle-quiet B2 — shift monitor. Per branch, the scan's own eligibility:
+ *  - reminders: a window is due at start - window while the shift has not started; it counts while still unclaimed
+ *    (core.worker_event `<slug>:<assignment>`, the scan's claim authority) and, for a window that requires no attendance,
+ *    while no attendance row exists — so a passed window whose send failed (claim rolled back) stays overdue and is retried
+ *    at the pre-B2 interval, exactly as before;
+ *  - provisional no-show: start + grace while not checked in, no attendance row and no `no-show:<assignment>` event
+ *    (overdue ones looked back NO_SHOW_REPLAN_LOOKBACK_HOURS: an older one the scan still skips waits for the fallback);
+ *  - post-shift lifecycle (PostShiftLifecycleService.discover): clock-out + 1 h / + 2 h while the milestone is unset.
+ * Future thresholds only within BUSINESS_SCAN_FALLBACK_MAX_SECONDS (a later one is the fallback tick's).
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextShiftMonitorDueInWorkspace(manager: EntityManager, clockInEarlyMinutes: number): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  const windows = buildReminderWindows(clockInEarlyMinutes);
+  return manager.query(
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+    `SELECT EXTRACT(EPOCH FROM (min(d.due_at) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM (
+           SELECT ${assignmentTimeSql().start} - make_interval(secs => w.lead_seconds) AS due_at
+             FROM ${t.shift_assignment} sa
+             JOIN ${t.shift} s ON s.id = sa.shift_id
+            CROSS JOIN unnest($1::int[], $2::text[], $3::boolean[]) AS w(lead_seconds, slug, requires_no_attendance)
+            WHERE sa.status = 'confirmed'
+              AND s.status NOT IN ('cancelled', 'completed')
+              AND ${assignmentTimeSql().start} > now()
+              AND ${assignmentTimeSql().start} - make_interval(secs => w.lead_seconds) <= now() + make_interval(secs => $4::int)
+              AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = w.slug || ':' || sa.id::text)
+              AND NOT (w.requires_no_attendance AND EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id))
+           UNION ALL
+           SELECT ${assignmentTimeSql().start} + make_interval(secs => $5::int) AS due_at
+             FROM ${t.shift_assignment} sa
+             JOIN ${t.shift} s ON s.id = sa.shift_id
+            WHERE sa.status = 'confirmed'
+              AND s.status NOT IN ('cancelled', 'completed')
+              AND sa.checked_in_at IS NULL
+              AND ${assignmentTimeSql().start} + make_interval(secs => $5::int) > now() - make_interval(hours => $6::int)
+              AND ${assignmentTimeSql().start} + make_interval(secs => $5::int) <= now() + make_interval(secs => $4::int)
+              AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
+              AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text)
+           UNION ALL
+           SELECT clock_out_at + make_interval(hours => $7::int) AS due_at
+             FROM ${t.attendance}
+            WHERE workspace_id IS NOT NULL AND clock_out_at IS NOT NULL
+              AND status IN ('clocked_out', 'under_review', 'approved', 'disputed')
+              AND post_shift_completed_at IS NULL
+           UNION ALL
+           SELECT clock_out_at + make_interval(hours => $8::int) AS due_at
+             FROM ${t.attendance}
+            WHERE workspace_id IS NOT NULL AND clock_out_at IS NOT NULL
+              AND status IN ('clocked_out', 'under_review', 'approved', 'disputed')
+              AND post_shift_expired_at IS NULL
+         ) d`,
+    [
+      windows.map((w) => Math.round(w.ms / 1000)),
+      windows.map((w) => w.eventKeySlug),
+      windows.map((w) => w.requiresNoAttendance),
+      BUSINESS_SCAN_FALLBACK_MAX_SECONDS,
+      NO_SHOW_GRACE_MINUTES * 60,
+      NO_SHOW_REPLAN_LOOKBACK_HOURS,
+      POST_SHIFT_COMPLETE_HOURS,
+      POST_SHIFT_EXPIRED_HOURS,
+    ],
+  );
 }

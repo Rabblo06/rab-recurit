@@ -76,6 +76,8 @@ describe('upgrade logbook SQL (OWNER-DB-ULTIMATE Part B, UpgradeMigrationLedger1
       // The CI-only restricted-migrator harness: REVIEWED_MIGRATION_DRIFT pins the logbook's five policies as text (their
       // expressions name rab.upgrade_scope). It compares catalog lines and never sets the scope.
       'database/typeorm/scripts/migration-security-check.ts',
+      // §78 per-organisation step table: its RLS policies read the scope (owner-approved §78, 2026-12-11); it never sets it.
+      'database/typeorm/core/upgrade-organisation-step-sql.ts',
     ];
     const offenders = files(SRC)
       .filter((f) => readFileSync(f, 'utf8').includes(UPGRADE_SCOPE_SETTING))
