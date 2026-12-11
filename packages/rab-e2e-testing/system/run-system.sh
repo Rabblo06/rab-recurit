@@ -18,10 +18,10 @@
 # both, so the Worker-scan share is read off directly.
 #
 # E2E_MODE (see lib/env.ts):
-#   parity  (default) production's committed runtime flags: HWS OFF, one console host (no workspace host routing, origin
+#   parity  (default) production's committed runtime flags: one schema per workspace (Part C4), one console host (no workspace host routing, origin
 #           trust or login handoff), AI off. Compose project `crewflow-parity`, docker-compose.e2e.yml +
 #           docker-compose.parity.yml; API 3400, console 5400, Postgres 15480, Redis 16480.
-#   devlike the dev stack's flags: HWS ON, *.localhost workspace hosts, login handoff. Project `crewflow-e2e`; API 3300,
+#   devlike the dev stack's flags: *.localhost workspace hosts, login handoff. Project `crewflow-e2e`; API 3300,
 #           console 5300, Postgres 15470, Redis 16470. `perf` runs only here.
 # Each mode has its own containers, network and volumes, so both can exist side by side.
 #
