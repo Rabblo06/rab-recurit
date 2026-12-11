@@ -20,39 +20,29 @@ const envOf = (overrides: Record<string, string> = {}) => {
 const byJob = (jobName: string) => SCAN_JOBS.find((d) => d.jobName === jobName)!;
 
 describe('D3.2 disabled scans are not scheduled', () => {
-  it('the switch-gated scans: push, realtime, login handoff cleanup, outbox retention, AI retention', () => {
+  it('the switch-gated scans: push, realtime, login handoff cleanup, AI stale-turn sweep', () => {
+    // Idle-quiet E: outbox retention (OUTBOX_RETENTION_ENABLED) and AI retention (AI_RETENTION_MODE) are steps of the always-
+    // registered daily-retention scan now; their switches gate the STEP inside the cycle (daily-retention.job.spec.ts).
     expect(SCAN_JOBS.filter((d) => d.enabledBy).map((d) => [d.jobName, d.enabledBy])).toEqual([
       ['push-dispatch', 'PUSH_ENABLED'],
       ['login-handoff-cleanup', 'LOGIN_HANDOFF_CLEANUP_ENABLED'],
       ['realtime-outbox-publish', 'REALTIME_ENABLED'],
-      ['outbox-retention', 'OUTBOX_RETENTION_ENABLED'],
-      ['ai-retention', 'AI_RETENTION_MODE'],
       ['ai-stale-turn-sweep', 'AI_STALE_TURN_SWEEP'],
     ]);
   });
 
-  it('defaults: push, realtime, outbox retention (OFF by default) and AI retention (off) are not scheduled; login handoff cleanup (ON by default) is', () => {
+  it('defaults: push and realtime are not scheduled; login handoff cleanup (ON by default) and the daily retention job are', () => {
     const env = envOf();
-    expect(SCAN_JOBS.filter((d) => !isScanJobEnabled(d, env)).map((d) => d.jobName)).toEqual(['push-dispatch', 'realtime-outbox-publish', 'outbox-retention', 'ai-retention', 'ai-stale-turn-sweep', 'shift-scan-combined']);
+    expect(SCAN_JOBS.filter((d) => !isScanJobEnabled(d, env)).map((d) => d.jobName)).toEqual(['push-dispatch', 'realtime-outbox-publish', 'ai-stale-turn-sweep', 'shift-scan-combined']);
+    expect(isScanJobEnabled(byJob('daily-retention'), env)).toBe(true);
     const off = envOf({ LOGIN_HANDOFF_CLEANUP_ENABLED: 'false' });
     expect(isScanJobEnabled(byJob('login-handoff-cleanup'), off)).toBe(false);
-  });
-
-  it('enabled switches schedule them; AI retention runs in report or purge mode only; anything unexpected stays disabled (fail closed)', () => {
-    const on = envOf({ OUTBOX_RETENTION_ENABLED: 'true', AI_RETENTION_MODE: 'report' });
-    expect(isScanJobEnabled(byJob('outbox-retention'), on)).toBe(true);
-    expect(isScanJobEnabled(byJob('ai-retention'), on)).toBe(true);
-    expect(isScanJobEnabled(byJob('ai-retention'), { get: () => 'purge' as never })).toBe(true);
-    for (const bad of ['off', 'OFF', '', undefined, true, 'report ']) {
-      expect(isScanJobEnabled(byJob('ai-retention'), { get: () => bad as never })).toBe(false);
-    }
-    expect(isScanJobEnabled(byJob('outbox-retention'), { get: () => 'true' as never })).toBe(false);
   });
 });
 
 describe('D3.3 daily scans: firstRunAfterInterval', () => {
-  it('exactly the three daily housekeeping scans opt in (token cleanup, storage cleanup, provisioning health)', () => {
-    expect(SCAN_JOBS.filter((d) => d.firstRunAfterInterval).map((d) => d.jobName)).toEqual(['token-cleanup', 'storage-cleanup', 'workspace-provisioning-health']);
+  it('exactly the three daily housekeeping scans opt in (storage cleanup, provisioning health, daily retention)', () => {
+    expect(SCAN_JOBS.filter((d) => d.firstRunAfterInterval).map((d) => d.jobName)).toEqual(['storage-cleanup', 'workspace-provisioning-health', 'daily-retention']);
   });
 
   it('first-run delay from the persisted stamp: due time left, clamped to [0, interval]; no/invalid stamp → one interval', () => {
@@ -71,9 +61,9 @@ describe('D3.3 daily scans: firstRunAfterInterval', () => {
     const runtime = { every: (o: WorkerLoopOptions) => void calls.push(o) };
     const registry = { scan: (def: ScanJobDefinition) => async () => def.jobName !== '' };
     registerIntervalScans(runtime, registry, SCAN_JOBS, (d) => resolveIntervalMs(d, env), (d) => isScanJobEnabled(d, env), (d) =>
-      d.jobName === 'token-cleanup' ? 5_000 : undefined,
+      d.jobName === 'daily-retention' ? 5_000 : undefined,
     );
-    const token = calls.find((c) => c.metricKey === 'token-cleanup')!;
+    const token = calls.find((c) => c.metricKey === 'daily-retention')!;
     expect(token).toMatchObject({ firstRunAfterInterval: true, firstRunDelayMs: 5_000 });
     expect(calls.find((c) => c.metricKey === 'storage-cleanup')).toMatchObject({ firstRunAfterInterval: true });
     expect(calls.find((c) => c.metricKey === 'storage-cleanup')!.firstRunDelayMs).toBeUndefined();

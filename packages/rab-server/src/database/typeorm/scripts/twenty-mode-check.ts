@@ -17,6 +17,8 @@
  *                                behind (token mode, deploy-prepare check/apply), the ROW_COPY shim refusing a non-empty
  *                                database, failed upgrade under both policies, failed FIRST install, kills at "start" (incl.
  *                                a transaction=false migration) and at "recorded", 3 replicas; 1786721330000 never loaded.
+ *   ci-db / ci-db-verify         the CI test database: build it once (all head-state checks), then re-verify the restored
+ *                                copy in each test shard with new passwords (see ciDatabaseVerify)
  *   transition <separated-db>    UPG-1 on a separated-layout chain (cluster B, built by migration-security-check.ts): the real
  *                                transition-from-separated.sql, then the child: pending-only, CURRENT, nothing re-run.
  *
@@ -32,7 +34,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -1116,6 +1118,55 @@ async function ciDatabase(ctx: Ctx, major: number): Promise<number> {
 // CLI
 // ---------------------------------------------------------------------------------------------------------------------
 
+/**
+ * ci-db-verify (CI audit 2026-12-09, D): a test database built ONCE per CI run by `ci-db` (above, every assertion
+ * included), shipped to the test shards as a stopped cluster's data directory, restored there into a fresh container of
+ * the same pinned image, and given NEW random passwords for the cluster superuser and crewflow_owner (the artifact never
+ * carries a password). Before a shard's suites may run, this re-asserts on the RESTORED cluster everything `ci-db`
+ * asserted after its build: the database exists and is still marked disposable, then the same head-state assertions
+ * (ledger = chain, 1786721330000 absent, crewflow_worker has 0 members, no lock holder, crewflow_owner reaches no
+ * privileged role, BC-17 legacy logins disabled, golden security posture). Plus: crewflow_owner logs in with the new
+ * password AS ITSELF (current_user = session_user = crewflow_owner, not superuser, not BYPASSRLS). Any failure fails the
+ * step, so a shard never runs on a database that is not exactly what `ci-db` would have built.
+ */
+async function ciDatabaseVerify(ctx: Ctx, major: number): Promise<number> {
+  const file = process.env.TWENTY_CI_DB_FILE?.trim();
+  if (!file) throw new Refusal('TWENTY_CI_DB_FILE is required');
+  if (!existsSync(file)) throw new Refusal('TWENTY_CI_DB_FILE does not exist (the restored artifact has no database name)');
+  const m = /^OWNER_DB=([a-z0-9_]+)\s*$/m.exec(readFileSync(file, 'utf8'));
+  if (!m) throw new Refusal('TWENTY_CI_DB_FILE holds no OWNER_DB=<name> line');
+  const db = m[1];
+  assertHarnessDatabaseName(db);
+  const r: ScenarioReport = { id: 'CI-DB-RESTORE', title: 'restored owner-login test database for the CI suites', status: 'NOT TESTED', pgMajor: major, evidence: [], failures: [], database: db };
+  const marked = await withClient(withDb(ctx.admin, 'postgres'), async (c) =>
+    (
+      await c.query(
+        `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1) AS present,
+                EXISTS (SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
+                         WHERE d.datname = $1 AND s.setrole = 0 AND 'crewflow.disposable_test_database=true' = ANY (s.setconfig)) AS disposable`,
+        [db],
+      )
+    ).rows[0],
+  );
+  expect(r, marked.present === true, `the restored cluster holds ${db}`);
+  expect(r, marked.disposable === true, `${db} is still marked crewflow.disposable_test_database = true`);
+  if (marked.present) {
+    await assertHeadState(ctx, db, r);
+    const who = await withClient(ownerUrl(ctx, db), async (c) =>
+      (await c.query(`SELECT current_user::text AS cur, session_user::text AS ses, r.rolsuper, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user`)).rows[0],
+    );
+    expect(
+      r,
+      who?.cur === 'crewflow_owner' && who?.ses === 'crewflow_owner' && who?.rolsuper === false && who?.rolbypassrls === false,
+      `crewflow_owner logs in with its new password as itself (current_user=${who?.cur}, session_user=${who?.ses}, super=${who?.rolsuper}, bypassrls=${who?.rolbypassrls})`,
+    );
+  }
+  r.status = r.failures.length ? 'FAIL' : 'PASS';
+  log(`${r.id} ${r.status} (${db})`);
+  for (const line of [...r.evidence, ...r.failures]) log(`  ${line}`);
+  return r.status === 'PASS' ? 0 : 1;
+}
+
 const SCENARIO_IDS = ['TW-I1d', 'TW-I1', 'S1', 'ID-2', 'RB-1', 'POST-1', 'LOCK-1', 'ID-1', 'CFG-1', 'SEAM-1', 'TPL', 'BEHIND-1', 'BEHIND-2', 'SHIM-1', 'UPF-0', 'UPF-1', 'UPF-2', 'KILL-START', 'KILL-INSIDE', 'KILL-RECORDED', 'S4', 'UPG-1'];
 
 async function main(argv: string[]): Promise<number> {
@@ -1140,6 +1191,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === 'lifecycle' || command === 'scenario') return write(await lifecycle(ctx, major));
   if (command === 'transition') return write(await transition(ctx, major, rest[0] ?? ''));
   if (command === 'ci-db') return ciDatabase(ctx, major);
+  if (command === 'ci-db-verify') return ciDatabaseVerify(ctx, major);
   process.stderr.write('usage: twenty-mode-check.ts list | owner-fixture <db> | lifecycle | transition <separated-db> | ci-db [--report <file>]\n');
   return 2;
 }

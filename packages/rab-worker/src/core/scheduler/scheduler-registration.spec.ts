@@ -8,7 +8,7 @@ import type Redis from 'ioredis';
  */
 type Scheduler = { key: string; every: number; next: number; name: string };
 const store = new Map<string, Map<string, Scheduler>>(); // `${prefix}/${queue}` → id → scheduler
-const calls = { upsert: 0, remove: 0, list: 0 };
+const calls = { upsert: 0, remove: 0, list: 0, add: 0 };
 let clock = 1_000_000;
 
 jest.mock('bullmq', () => {
@@ -45,6 +45,11 @@ jest.mock('bullmq', () => {
     }
     async getJobs(): Promise<unknown[]> {
       return [];
+    }
+    // Idle-quiet B2: a re-timed planned business scan gets one immediate boot run (a plain one-shot job, never a scheduler).
+    async add(name: string, _data: unknown, opts: { jobId?: string }): Promise<{ id?: string; name: string }> {
+      calls.add += 1;
+      return { id: opts?.jobId, name };
     }
     async close(): Promise<void> {
       return undefined;
@@ -111,6 +116,7 @@ beforeEach(() => {
   calls.upsert = 0;
   calls.remove = 0;
   calls.list = 0;
+  calls.add = 0;
   clock = 1_000_000;
 });
 
@@ -144,6 +150,66 @@ describe('idempotent registration under fixed ids', () => {
     expect(report.removedDisabled).toEqual([pushId]);
     expect(store.get(q)!.has('someone-else:job')).toBe(true);
     await manager.close();
+  });
+});
+
+describe('idle-quiet B2: aligned fallback schedulers for the business timers', () => {
+  const PLANNED = ['offer-expiry', 'manager-confirmation-timeout', 'replacement-staff', 'shift-monitor', 'attendance-monitor', 'late-clock-in', 'shift-cancellation-followup', 'shift-report-scheduler', 'final-timesheet'];
+  const managerOf = (p: ReturnType<typeof plan>, intervalOf = p.intervalOf) =>
+    new CrewflowSchedulerManager({ connection: {} as Redis, prefix: p.prefix, jobs: p.jobs, intervalOf, isEnabled: p.isEnabled, logger: quiet(), alignOf: p.alignOf, now: () => clock });
+  const byName = (name: string) => allSchedulers().find((s) => s.name === name)!;
+
+  it('new schedulers: each planned scan is a repeat job every 1800 s on the epoch-aligned slot, plus ONE boot run each', async () => {
+    const p = plan();
+    clock = 1_800_000_000_000 + 123_456;
+    const report = await managerOf(p).reconcile();
+    for (const name of PLANNED) {
+      expect(byName(name).every).toBe(1_800_000);
+      expect(byName(name).next % 1_800_000).toBe(0);
+      expect(byName(name).next).toBeGreaterThan(clock);
+    }
+    expect(calls.add).toBe(PLANNED.length); // the boot runs (crewflow-boot.<job>.<slot>)
+    expect(byName('payroll-period-attention').next % byName('payroll-period-attention').every).toBe(0);
+    expect(report.aligned).toHaveLength(PLANNED.length + 2);
+    // A second pass (restart, another replica): already aligned — nothing re-timed, no second boot run.
+    clock += 60_000;
+    const again = await managerOf(p).reconcile();
+    expect(again.aligned).toEqual([]);
+    expect(calls.add).toBe(PLANNED.length);
+  });
+
+  it('an existing unaligned scheduler with the same interval is removed and re-created on its aligned slot', async () => {
+    const p = plan();
+    clock = 1_800_000_000_000;
+    await managerOf(p).reconcile();
+    const id = 'crewflow:crewflow-scan-offers:offer-expiry';
+    const q = store.get(`${PREFIX}/crewflow-scan-offers`)!;
+    q.set(id, { ...q.get(id)!, next: clock + 777 });
+    const removes = calls.remove;
+    const report = await managerOf(p).reconcile();
+    expect(report.aligned).toEqual([id]);
+    expect(calls.remove).toBe(removes + 1);
+    expect(q.get(id)!.next % 1_800_000).toBe(0);
+  });
+
+  it('turning planning off again: the pre-B2 interval, starting at the already-planned fallback run (never pulled forward)', async () => {
+    const p = plan();
+    clock = 1_800_000_000_000;
+    await managerOf(p).reconcile();
+    const alignedSlot = byName('late-clock-in').next;
+    const off = (() => {
+      const validated = validate({ ...base, WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }) as unknown as Record<string, unknown>;
+      return buildSchedulerPlan({ get: (k: string) => validated[k] });
+    })();
+    clock += 1_000;
+    const report = await new CrewflowSchedulerManager({ connection: {} as Redis, prefix: off.prefix, jobs: off.jobs, intervalOf: off.intervalOf, isEnabled: off.isEnabled, logger: quiet(), alignOf: off.alignOf, now: () => clock }).reconcile();
+    expect(report.aligned).toEqual([]);
+    const lateClockIn = byName('late-clock-in');
+    const own = off.intervalOf(off.jobs.find((d) => d.jobName === 'late-clock-in')!);
+    expect(own).toBeLessThan(1_800_000);
+    expect(lateClockIn.every).toBe(own);
+    expect(lateClockIn.next).toBe(alignedSlot);
+    expect(lateClockIn.next - clock).toBeLessThanOrEqual(1_800_000);
   });
 });
 
@@ -233,6 +299,8 @@ describe('the consume-only Worker never registers (DISABLE_CRON_JOBS_REGISTRATIO
       isEnabled: p.isEnabled,
       logger: logger as never,
       registerSchedulers: false,
+      // The planned scans are registered at the planning fallback; this Worker has its planner (as WorkerModule provides).
+      cadenceAdopter: () => ({ plans: () => true, planAfterRun: async () => null, adoptRegisteredCadence: () => ({ planned: [], disagreements: [] }) }),
     });
   };
 

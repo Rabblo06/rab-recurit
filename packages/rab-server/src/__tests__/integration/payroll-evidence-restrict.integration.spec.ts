@@ -6,6 +6,7 @@ import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { PAYROLL_EVIDENCE_FKS } from '../../database/typeorm/workspace-schema/v1/payroll-evidence-restrict';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { trackFixtureOrganisation, trackFixtureWorkspace } from './helpers/fixture-workspace-tracker';
 
 /**
  * F3 (Wave 1 lane S, migration PayrollEvidenceRestrict1786719700000): approved payroll evidence can no longer be deleted by
@@ -49,6 +50,10 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
       [`f3-${label}-${suffix}`],
     );
     const row = r.rows[0];
+    // Removed by the per-file environment when the file is done (its schema and its READY registry row): left behind, a READY
+    // workspace with no logbook row reads as not adopted and turns the upgrade status of every later file to failed.
+    trackFixtureWorkspace(String(row.id));
+    trackFixtureOrganisation(String(row.organisation_id));
     return { id: row.id as string, org: row.organisation_id as string, owner: row.owner_user_id as string, schema: `workspace_${String(row.id).replace(/-/g, '')}` };
   };
 

@@ -6,6 +6,7 @@ import { WORKSPACE_UPGRADE_COMMANDS } from '../../../engine/core-modules/upgrade
 import type { WorkspaceUpgradeCommand } from '../../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { registryKeyRelease } from '../../../engine/core-modules/upgrade/upgrade-registry-key';
 import { compareVersions } from '../../../engine/core-modules/upgrade/upgrade-version';
+import { trackFixtureOrganisation, trackFixtureWorkspace } from './fixture-workspace-tracker';
 
 /**
  * Wave 2 lane S2: shared fixtures for the workspace-schema migrator, namespace and constraint suites. Every helper takes
@@ -41,6 +42,12 @@ export async function seedWorkspace(admin: Client, label: string, opts: { orgSlu
     [label, opts.orgSlug ?? label],
   );
   const row = r.rows[0];
+  // Removed by the per-file environment when the file is done (fixture-schema-cleanup-environment.ts): its schema dropped AND
+  // its registry row deleted. A spec's own afterAll that only drops the schema (dropWorkspaceSchema) leaves the READY
+  // registry row, which the upgrade status reads as a not-adopted workspace: every later file on the same in-band database
+  // then sees `failed` (ledger-http LH-1, run 48551248899: constraint-regression). The fleet invariant there names such a file.
+  trackFixtureWorkspace(String(row.id));
+  trackFixtureOrganisation(String(row.organisation_id));
   return { id: row.id, org: row.organisation_id, owner: row.owner_user_id, schema: `workspace_${String(row.id).replace(/-/g, '')}`, label };
 }
 
