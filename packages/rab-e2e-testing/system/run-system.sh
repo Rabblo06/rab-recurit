@@ -83,7 +83,7 @@ up() {
   step "bootstrap-admin as crewflow_owner (one-off, after the server is healthy)"
   BOOTSTRAP_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-w6.admin@crewflow-e2e.test}" BOOTSTRAP_ADMIN_FIRST_NAME=Wave BOOTSTRAP_ADMIN_LAST_NAME=Admin \
     "${C[@]}" --profile ops run --rm --no-deps bootstrap 2>&1 | redact >"$E2E_OUT/logs/bootstrap.log"
-  step "stack healthy; HWS_RUNTIME_ENABLED=$(docker exec "$PROJECT-server-1" printenv HWS_RUNTIME_ENABLED); app sessions by login: $(q -c "select string_agg(usename || '=' || n, ',') from (select usename, count(*) n from pg_stat_activity where datname = 'rab_e2e' and usename <> 'rab' group by 1 order by 1) x")"
+  step "stack healthy; app sessions by login: $(q -c "select string_agg(usename || '=' || n, ',') from (select usename, count(*) n from pg_stat_activity where datname = 'rab_e2e' and usename <> 'rab' group by 1 order by 1) x")"
 }
 
 idle() {

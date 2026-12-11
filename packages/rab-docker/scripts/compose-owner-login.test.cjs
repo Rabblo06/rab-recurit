@@ -56,6 +56,9 @@ test('forbidden names: every second database identity, role password, authority 
   }
   assert.match(forbiddenReason('CREWFLOW_MIGRATION_APPROVED'), /approval mode none; there is no token/);
   assert.match(forbiddenReason('CREWFLOW_DB_MODE'), /no mode switch/);
+  // Part C4: the retired HWS runtime switch is forbidden in every service and env file, whatever its value.
+  assert.match(forbiddenReason('HWS_RUNTIME_ENABLED'), /retired \(Part C4.*"true" included/);
+  assert.match(forbiddenReason('WORKSPACE_PROVISIONER_INTERVAL_SECONDS'), /retired \(Part C4.*built only on the server/);
 });
 
 // rab-ops removal (PR 2, plan §2.6): the separated operations container is gone, but every one of its variables stays
@@ -142,6 +145,8 @@ test('database env: a second database URL under any name is refused', () => {
 test('database env: libpq variables, the mode switch, committed keys, duplicates and foreign keys are refused', () => {
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nPGPASSWORD=x`), /PGPASSWORD: a libpq variable/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nCREWFLOW_DB_MODE=twenty`), /CREWFLOW_DB_MODE: there is no mode switch/);
+  for (const value of ['true', 'false']) assertRefused(lintEnvText('runtime', `HWS_RUNTIME_ENABLED=${value}`), /HWS_RUNTIME_ENABLED: retired \(Part C4/);
+  for (const value of ['300', '5']) assertRefused(lintEnvText('runtime', `WORKSPACE_PROVISIONER_INTERVAL_SECONDS=${value}`), /WORKSPACE_PROVISIONER_INTERVAL_SECONDS: retired \(Part C4/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nCREWFLOW_MIGRATE_ON_START=true`), /CREWFLOW_MIGRATE_ON_START: committed/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nPG_EXPECTED_DATABASE_NAME=other`), /set more than once/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nAPP_SECRET=x`), /APP_SECRET: does not belong in the shared database file/);
@@ -953,22 +958,24 @@ test('X3.1: strictSwitchProblems checks what each service receives (names only, 
 });
 
 // Review of #169: the switch list is read from environment-variables.ts, never retyped.
-test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.ts (every strictBoolean property, plus HWS)', () => {
+test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.ts (every strictBoolean property)', () => {
   const source = fs.readFileSync(gate.ENVIRONMENT_VARIABLES_TS, 'utf8');
   // A different method from the gate's: one multi-line regex over the whole file (decorators may sit between the
   // transform and the property).
-  const re = /@Transform\(\(\{ value(?:, obj)? \}\) => (?:strictBoolean\(value\)|resolveHwsRuntimeEnabled\([^\n]*)\)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*([A-Z][A-Z0-9_]*)[?!]?\s*:/g;
+  const re = /@Transform\(\(\{ value(?:, obj)? \}\) => strictBoolean\(value\)\)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*([A-Z][A-Z0-9_]*)[?!]?\s*:/g;
   const independent = [...source.matchAll(re)].map((m) => m[1]).sort();
   assert.deepEqual([...gate.STRICT_SWITCHES], independent);
   // The switches that were strict before X3.1 are linted now as well.
   for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER',
-    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE', 'HWS_RUNTIME_ENABLED']) {
+    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
     assert.ok(gate.STRICT_SWITCHES.includes(key), key);
   }
   // AI_AGENTS_ENABLED stays loose on purpose (any value but true is off, never a boot refusal): never linted.
   assert.ok(!gate.STRICT_SWITCHES.includes('AI_AGENTS_ENABLED'));
   // Every strictBoolean transform in the file is accounted for (no property the scan could not attach to).
-  assert.equal(independent.length, (source.match(/@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)/g) ?? []).length + 1);
+  assert.equal(independent.length, (source.match(/@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)/g) ?? []).length);
+  // Part C4: the retired HWS switch is no strict switch any more; it is a forbidden name everywhere.
+  assert.ok(!gate.STRICT_SWITCHES.includes('HWS_RUNTIME_ENABLED'));
   // The scan is pure and attaches a transform to the next property only.
   assert.deepEqual(gate.scanStrictSwitches("  @Type(() => String)\n  @Transform(({ value }) => strictBoolean(value))\n  @IsBoolean()\n  A_ON: boolean = false;\n  B_LOOSE?: string;\n"), ['A_ON']);
 });
