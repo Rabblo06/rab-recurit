@@ -78,7 +78,7 @@ if (ep) {
 const load = R('load-baseline.json');
 if (load) for (const s of load) {
   const o = OLD.load[s.scenario] || {};
-  add('load', `${s.scenario}: throughput`, r2(s.rps, 1), 'req/s', 'MEASURED', `autocannon 8.0.0, ${s.connections} connections, ${s.durationS} s, API --cpus=1, worker paused; non2xx=${s.non2xx} errors=${s.errors}`, o.rps ?? null);
+  add('load', `${s.scenario}: throughput`, r2(s.rps, 1), 'req/s', 'MEASURED', `autocannon 9.0.0, ${s.connections} connections, ${s.durationS} s, API --cpus=1, worker paused; non2xx=${s.non2xx} errors=${s.errors}`, o.rps ?? null);
   add('load', `${s.scenario}: latency p50/p95/p99`, `${s.latencyExact?.p50} / ${s.latencyExact?.p95} / ${s.latencyExact?.p99}`, 'ms', 'MEASURED', 'per-response latency from autocannon (exact percentiles over all responses)', o.p50 != null ? `${o.p50} / ${o.p95} / ${o.p99}` : null);
   add('load', `${s.scenario}: API / DB CPU per request`, `${s.apiCpuMsPerRequest} / ${s.pgCpuMsPerRequest}`, 'ms CPU', 'MEASURED', 'cgroup CPU delta of costaudit-api / costaudit-pg divided by requests', o.apiMs != null ? `${o.apiMs} / ${o.dbMs ?? '-'}` : null);
   add('load', `${s.scenario}: API memory peak`, s.apiMemPeakMiB_cgroup, 'MiB', 'MEASURED', 'cgroup memory.current sampled every 3 s (indicative: VM swapping)', o.apiRss ?? null);
