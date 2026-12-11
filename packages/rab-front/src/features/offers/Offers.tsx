@@ -202,7 +202,7 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
   const params = { page, limit: LIST_PAGE_SIZE, q: search || undefined, ...filters, status: fixedStatus ?? (venueStatus ? undefined : filters.status), sort: sort.sort, direction: sort.direction };
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['offers', params],
-    queryFn: async () => { const { data } = await api.get<{ data: Offer[]; total: number }>('/offers', { params }); return data; },
+    queryFn: async () => { const { data } = await api.get<{ data: Offer[]; total: number | null; hasMore?: boolean }>('/offers', { params }); return data; },
   });
   const offers = (data?.data ?? []).filter(offer => !venueStatus || requestByShift.has(offer.shiftId));
   const requestOnlyRows = venueRequests.filter(request => (!activeStatus || venueStatus) && !offers.some(offer => offer.shiftId === request.id));
@@ -217,7 +217,8 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
     }
     return [...groups.entries()];
   }, [offers]);
-  const total = data?.total ?? 0;
+  // Owner decision 60: the server counts the exact total on page 1 only (`null` on later pages, with `hasMore`).
+  const total = typeof data?.total === 'number' ? data.total : page === 1 && !data ? 0 : null;
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['offers'] });
@@ -446,7 +447,7 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
           </table>
         )}
       </div>
-<RecordFooter total={total} page={page} onPage={setPage} pageSize={LIST_PAGE_SIZE}><span className="muted">{!fixedStatus && `${venueRequests.length} venue requests · `}{offerGroups.length + requestOnlyRows.length} shifts in view</span></RecordFooter>
+<RecordFooter total={total} page={page} onPage={setPage} pageSize={LIST_PAGE_SIZE} hasMore={data?.hasMore} pageRows={data?.data?.length ?? 0}><span className="muted">{!fixedStatus && `${venueRequests.length} venue requests · `}{offerGroups.length + requestOnlyRows.length} shifts in view</span></RecordFooter>
     </div>
   );
 }

@@ -11668,6 +11668,22 @@ workspace-table shape (structure level 27) is the reviewed alternative.
 - **Decision 5 proof (with #335):** changing the setting uses `assertFreshSecondFactorForAction(ctx,
   'payroll.holiday_pay.update')`: an enrolled authenticator and a single-use proof made for this action on this session.
 
+## Offers list total on page 1 only — decision 60, offers part (branch perf/offers-total-first-page, 2026-11-24; no SQL)
+- **Change:** `GET /rest/v1/offers` counts the exact total for page 1 only; later pages answer `total: null`, and every
+  page carries `hasMore` (one extra row fetched and dropped). The console's footer shows "N of many" on later pages and
+  its pager follows `hasMore`; `fetchAllPages` stops on `hasMore: false` (the same change as #333).
+- **Threats and controls:** a performance change only. The read scope (`offerReadScopeCondition`) is still the first
+  condition of both the count and the page query, unchanged; the extra row is never returned. No new input is accepted.
+- **Tests:** `offers-total-first-page.integration.spec.ts` (page 1 total, later pages null, hasMore on every page, no
+  row repeated or leaked across pages, filters still narrow the count, another manager sees none of the offers);
+  `Offers.paging.spec.tsx` ("107 records", then "100 of many" / "Page 2" / Next enabled, then Next disabled on the last
+  page); the c1 keyset walk tolerates a null total.
+- **Phone clients:** the Venue Manager apps read every page of this list (`rab-mobile` `VenueManagerProvider.all()`,
+  `rab-iphone` `VenueManagerRepository.all()`). They used to cast `total` to a number on every page, so a null total
+  crashed the refresh. Both now stop on `hasMore: false`, fall back to `total` only on a route that sends no `hasMore`,
+  still fail on an empty page while more are expected, and refuse a page that carries neither (never a guessed short
+  list). Tests: `rab-mobile/test/venue_manager_paging_test.dart`; `VMRepositoryTests.swift` (null total on pages 2+).
+
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
 - **Asset:** a shift's `required_count` and status, and the offers created against it.
