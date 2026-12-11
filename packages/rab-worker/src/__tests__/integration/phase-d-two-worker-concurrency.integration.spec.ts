@@ -709,6 +709,8 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
     const seeded = await factory.createOrganisationWithManagers(2, { workspace: true, permissions: 'production', label: 'w4-revoke' });
     const [admin1, target] = seeded.managers as [TestIdentity, TestIdentity];
     const orgAdmin = await factory.createOrgAdmin(seeded.organisation, { permissions: 'all' }); // createOrgAdmin's 'production' set is empty
+    // Owner decision 101 (F3): a workspace-less caller holds the /managers routes only with an explicit manager.manage grant.
+    await factory.grantExplicitOrgAdmin(orgAdmin);
     const adminToken = await factory.login(orgAdmin);
     const targetToken = await factory.login(target);
     expect((await http().get('/rest/v1/auth/me').set(auth(targetToken))).status).toBe(200);

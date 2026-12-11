@@ -21,6 +21,29 @@ function buildService(held: boolean) {
   return { service: new PermissionsService(tenantContext), manager };
 }
 
+/**
+ * Decision 101: the org-admin scope reads ONLY the caller's per-user override of manager.manage (overrideEffectTx, a query
+ * builder over core.user_permission_override), never the role grant; `roleGrantCount` is what a role would grant, to prove
+ * it is ignored.
+ */
+function overrideManager(overrideEffect: 'grant' | 'revoke' | undefined, roleGrantCount: number): EntityManager {
+  const qb = {
+    innerJoin: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(),
+    select: jest.fn().mockReturnThis(),
+    getRawOne: jest.fn().mockResolvedValue(overrideEffect ? { effect: overrideEffect } : undefined),
+    getCount: jest.fn().mockResolvedValue(roleGrantCount),
+  };
+  return { createQueryBuilder: jest.fn().mockReturnValue(qb) } as unknown as EntityManager;
+}
+
+function overrideService(overrideEffect: 'grant' | 'revoke' | undefined, roleGrantCount: number) {
+  const manager = overrideManager(overrideEffect, roleGrantCount);
+  const tenantContext = { runInTenantContext: jest.fn((_ctx, fn) => fn(manager)) } as unknown as TenantContextService;
+  return new PermissionsService(tenantContext);
+}
+
 const ctx = { organisationId: 'org-1', workspaceId: null, userId: 'user-1', role: 'manager' };
 
 describe('PermissionsService', () => {
@@ -89,6 +112,64 @@ describe('PermissionsService.assertPermissionTx (SF-2 layer-2 assert)', () => {
     const manager = { query: jest.fn().mockRejectedValue(new Error('db down')) } as unknown as EntityManager;
     const service = new PermissionsService({} as TenantContextService);
     await expect(service.assertPermissionTx(manager, ctx, 'staff.view')).rejects.toThrow('db down');
+  });
+});
+
+describe('PermissionsService org-admin scope (owner decision 101)', () => {
+  const withWorkspace = { ...ctx, workspaceId: 'ws-1' };
+
+  it('a caller bound to a workspace is unchanged: allowed with no query (the route flag is checked separately)', async () => {
+    const manager = overrideManager(undefined, 0);
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.orgAdminScopeAllowedTx(manager, withWorkspace)).resolves.toBe(true);
+    await expect(service.assertOrgAdminScopeTx(manager, withWorkspace)).resolves.toBeUndefined();
+    expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE: a workspace-less caller holding manager.manage only through a role (the CEO default) → 404, never 403', async () => {
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.orgAdminScopeAllowedTx(overrideManager(undefined, 1), ctx)).resolves.toBe(false);
+    await expect(service.assertOrgAdminScopeTx(overrideManager(undefined, 1), ctx)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('ABUSE: a workspace-less caller with a revoke override → 404', async () => {
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.assertOrgAdminScopeTx(overrideManager('revoke', 1), ctx)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('a workspace-less caller with an explicit per-user grant of manager.manage is allowed', async () => {
+    const manager = overrideManager('grant', 0);
+    const service = new PermissionsService({} as TenantContextService);
+    await expect(service.assertOrgAdminScopeTx(manager, ctx)).resolves.toBeUndefined();
+    const qb = (manager.createQueryBuilder as jest.Mock).mock.results[0]!.value as { andWhere: jest.Mock };
+    expect(qb.andWhere).toHaveBeenCalledWith('p.key = :permission', { permission: 'manager.manage' });
+  });
+
+  it("the standalone form runs in the caller's tenant context, and a failing lookup propagates (never a default allow)", async () => {
+    const service = overrideService('grant', 0);
+    await expect(service.assertOrgAdminScope(ctx)).resolves.toBeUndefined();
+    const failing = new PermissionsService({
+      runInTenantContext: jest.fn((_c, fn) => fn({ createQueryBuilder: jest.fn(() => { throw new Error('db down'); }) })),
+    } as unknown as TenantContextService);
+    await expect(failing.assertOrgAdminScope(ctx)).rejects.toThrow('db down');
+  });
+});
+
+describe('PermissionsService.displayHints: manager.manage reports its effective scope (decision 101, F5)', () => {
+  const snap = (workspaceId: string | null) => ({ userId: 'user-1', organisationId: 'org-1', workspaceId, effectivePermissions: new Set(['manager.manage']) });
+
+  it('a workspace-less caller holding manager.manage only through a role sees it as false', async () => {
+    const service = overrideService(undefined, 1);
+    const hints = await service.displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const);
+    expect(hints).toEqual({ 'manager.manage': false });
+  });
+
+  it('an explicit grant keeps it true; a workspace-bound caller is unchanged with no extra query', async () => {
+    expect(await overrideService('grant', 0).displayHints({ ...ctx, security: snap(null) } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    const tenantContext = { runInTenantContext: jest.fn() } as unknown as TenantContextService;
+    const bound = new PermissionsService(tenantContext);
+    expect(await bound.displayHints({ ...ctx, workspaceId: 'ws-1', security: snap('ws-1') } as never, ['manager.manage'] as const)).toEqual({ 'manager.manage': true });
+    expect(tenantContext.runInTenantContext).not.toHaveBeenCalled();
   });
 });
 

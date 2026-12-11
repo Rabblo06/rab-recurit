@@ -1,9 +1,10 @@
-import { PermissionFlagType } from '@rab/shared';
-import { ForbiddenException, Inject, Injectable, Optional } from '@nestjs/common';
+import { PermissionFlag, PermissionFlagType } from '@rab/shared';
+import { ForbiddenException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
+import { Permission, UserPermissionOverride } from '../identity/entities';
 import { memoRunnerFor, readTxPermissions, storeTxPermissions, txPermissionIdentity } from './tx-permission-memo';
 
 /**
@@ -55,7 +56,12 @@ export class PermissionsService {
     const effective: ReadonlySet<string> = snapshotIsThisIdentity
       ? snapshot.effectivePermissions
       : await this.tenantContext.runInTenantContext(ctx, (manager) => this.effectivePermissionsTx(manager, ctx));
-    return Object.fromEntries(flags.map((flag) => [flag, effective.has(flag)])) as Record<F, boolean>;
+    const hints = Object.fromEntries(flags.map((flag) => [flag, effective.has(flag)])) as Record<F, boolean>;
+    // Decision 101 (F5): `manager.manage` is reported as its EFFECTIVE scope — a workspace-less caller without an explicit
+    // grant cannot use the organisation-admin routes it opens, so the console must not offer them.
+    const manage = PermissionFlag.MANAGER_MANAGE as F;
+    if (hints[manage] === true && !(await this.orgAdminScopeAllowed(ctx))) hints[manage] = false;
+    return hints;
   }
 
   /**
@@ -116,6 +122,38 @@ export class PermissionsService {
     if (!(await this.userHasPermissionTx(manager, ctx, permission))) throw new ForbiddenException(message);
   }
 
+  /**
+   * Owner decision 101 (2026-12-09): a caller with NO workspace bound (a CEO profile with a NULL workspace) holds the
+   * organisation-admin surface — everything `manager.manage` opens across the organisation's workspaces — ONLY through an
+   * EXPLICIT per-user `grant` of `manager.manage`. The CEO system role's default `manager.manage` does not count. A caller
+   * with a workspace is unchanged (their route flag is checked as before). Never a substitute for the flag check: callers
+   * run `userHasPermissionTx` / `assertPermissionTx` for `manager.manage` as well.
+   */
+  async orgAdminScopeAllowedTx(manager: EntityManager, ctx: AuthContext): Promise<boolean> {
+    if (ctx.workspaceId) return true;
+    return (await this.overrideEffectTx(manager, ctx, PermissionFlag.MANAGER_MANAGE)) === 'grant';
+  }
+
+  /** Standalone form of `orgAdminScopeAllowedTx` (its own short tenant transaction): for guards and non-transactional callers. */
+  async orgAdminScopeAllowed(ctx: AuthContext): Promise<boolean> {
+    if (ctx.workspaceId) return true;
+    return this.tenantContext.runInTenantContext(ctx, (manager) => this.orgAdminScopeAllowedTx(manager, ctx));
+  }
+
+  /**
+   * Decision 101, layer 2: refuses a workspace-less caller without an explicit `manager.manage` grant with a 404, thrown
+   * before the caller reads any row (the records of other workspaces are outside that caller's scope; a 403 would confirm
+   * they exist).
+   */
+  async assertOrgAdminScopeTx(manager: EntityManager, ctx: AuthContext): Promise<void> {
+    if (!(await this.orgAdminScopeAllowedTx(manager, ctx))) throw new NotFoundException('Not found.');
+  }
+
+  /** Standalone form of `assertOrgAdminScopeTx`. */
+  async assertOrgAdminScope(ctx: AuthContext): Promise<void> {
+    if (!(await this.orgAdminScopeAllowed(ctx))) throw new NotFoundException('Not found.');
+  }
+
   /** One statement: the identity's effective set (core.effective_permission_keys) plus the tenant this transaction is bound to (what role RLS reads). */
   private async loadEffectivePermissionsTx(manager: EntityManager, ctx: AuthContext): Promise<{ keys: Set<string>; boundToThisIdentity: boolean }> {
     const [row] = await manager.query<Array<{ keys: string[] | null; bound_org: string | null; bound_workspace: string | null }>>(
@@ -143,5 +181,17 @@ export class PermissionsService {
       [ctx.userId, permission],
     );
     return row?.held === true;
+  }
+
+  /** The identity's per-user override of one flag, if any (`user_permission_override` is org-scoped by FORCE RLS). */
+  private async overrideEffectTx(manager: EntityManager, ctx: AuthContext, permission: PermissionFlagType): Promise<'grant' | 'revoke' | undefined> {
+    const override = await manager
+      .createQueryBuilder(UserPermissionOverride, 'upo')
+      .innerJoin(Permission, 'p', 'p.id = upo.permission_id')
+      .where('upo.user_id = :userId', { userId: ctx.userId })
+      .andWhere('p.key = :permission', { permission })
+      .select('upo.effect', 'effect')
+      .getRawOne<{ effect: 'grant' | 'revoke' }>();
+    return override?.effect;
   }
 }
