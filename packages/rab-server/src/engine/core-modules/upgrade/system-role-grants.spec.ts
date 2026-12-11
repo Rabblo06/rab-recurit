@@ -5,6 +5,7 @@ import {
   ORG_BIND_SQL,
   ORG_DECLARED_TABLES_SQL,
   ORG_HELD_BACK_SQL,
+  ORG_LIST_PAGE,
   ORG_LIST_SQL,
   ORG_ROLE_CHECK_SQL,
   ORG_SCOPE_BIND_SQL,
@@ -43,6 +44,7 @@ import {
   systemRoleGrantCommand,
   SystemRoleGrantError,
 } from './upgrade-commands/system-role-grants';
+import { UPGRADE_SCOPE_SETTING } from './upgrade-migration.service';
 import type { UpgradeSession } from './upgrade-migration.service';
 
 /**
@@ -219,6 +221,13 @@ describe('§75 system-role grant body: one organisation', () => {
 });
 
 describe('§78 organisation runner: pure checks', () => {
+  it('the runner SQL carries its constants as literals (no interpolation), equal to the constants the code uses', () => {
+    expect(UPGRADE_SCOPE_SETTING).toBe('rab.upgrade_scope');
+    expect(ORG_LIST_PAGE).toBe(100);
+    expect(ORG_LIST_SQL).toContain(`core.worker_list_organisations($1::uuid, ${ORG_LIST_PAGE}) l`);
+    for (const sql of [ORG_SCOPE_BIND_SQL, ORG_SCOPE_CHECK_SQL, ORG_BIND_SQL]) expect(sql).toContain(`'${UPGRADE_SCOPE_SETTING}'`);
+  });
+
   it('statementRows: a TypeORM UPDATE/DELETE result [rows, rowCount] becomes its rows; a SELECT result stays as it is', () => {
     expect(statementRows([[{ id: 'a' }, { id: 'b' }], 2])).toEqual([{ id: 'a' }, { id: 'b' }]);
     expect(statementRows([[], 0])).toEqual([]);

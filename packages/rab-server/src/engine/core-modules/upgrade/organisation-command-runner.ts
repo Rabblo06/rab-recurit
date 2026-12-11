@@ -28,12 +28,13 @@ import {
   OrganisationUpgradeCommand,
 } from './upgrade-commands/organisation-upgrade-command';
 import type { UpgradeCommand } from './upgrade-commands/upgrade-command';
-import { isLastAttemptCompleted, Query, UPGRADE_SCOPE_SETTING, UpgradeSession, simpleProtocolQuery } from './upgrade-migration.service';
+import { isLastAttemptCompleted, Query, UpgradeSession, simpleProtocolQuery } from './upgrade-migration.service';
 import { commandsForVersion, commandStepName } from './upgrade-sequence';
 
-const PAGE = 100;
+/** The organisation list page size; ORG_LIST_SQL carries the same value as a literal (a spec keeps them equal). */
+export const ORG_LIST_PAGE = 100;
 
-export const ORG_LIST_SQL = `SELECT l.organisation_id::text AS id FROM core.worker_list_organisations($1::uuid, ${PAGE}) l`;
+export const ORG_LIST_SQL = `SELECT l.organisation_id::text AS id FROM core.worker_list_organisations($1::uuid, 100) l`;
 
 /** Latest attempt per organisation of a step, for the listed organisations (scope upgrade | status, no organisation bound). */
 export const ORG_STATE_LATEST_SQL = `SELECT DISTINCT ON (s.organisation_id) s.organisation_id::text AS organisation_id, s.status, s.attempt
@@ -57,12 +58,12 @@ SELECT $1, $2::uuid, $3, pg_catalog.count(*)::int + 1, $4, $5, $6
  WHERE s.name = $1 AND s.organisation_id = $2::uuid
 RETURNING attempt`;
 
-export const ORG_SCOPE_BIND_SQL = `SELECT pg_catalog.set_config('${UPGRADE_SCOPE_SETTING}', $1, true),
+export const ORG_SCOPE_BIND_SQL = `SELECT pg_catalog.set_config('rab.upgrade_scope', $1, true),
        pg_catalog.set_config('rab.organisation_id', $2, true),
        pg_catalog.set_config('rab.workspace_id', '', true),
        pg_catalog.set_config('rab.user_id', '', true)`;
 
-export const ORG_SCOPE_CHECK_SQL = `SELECT pg_catalog.pg_backend_pid() AS pid, COALESCE(pg_catalog.current_setting('${UPGRADE_SCOPE_SETTING}', true), '') AS scope`;
+export const ORG_SCOPE_CHECK_SQL = `SELECT pg_catalog.pg_backend_pid() AS pid, COALESCE(pg_catalog.current_setting('rab.upgrade_scope', true), '') AS scope`;
 
 /** Preflight: the per-transaction write counters are on, and each declared table is a core tenant table under RLS for crewflow. */
 export const ORG_TRACK_COUNTS_SQL = `SELECT pg_catalog.current_setting('track_counts') AS track_counts`;
@@ -83,7 +84,7 @@ export const ORG_SET_ROLE_SQL = `SELECT pg_catalog.set_config('role', 'crewflow'
 export const ORG_WHO_SQL = `SELECT current_user::text AS who, r.rolsuper AS su, r.rolbypassrls AS bypass FROM pg_catalog.pg_roles r WHERE r.rolname = current_user`;
 export const ORG_BIND_SQL = `SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
        pg_catalog.set_config('lock_timeout', '5s', true),
-       pg_catalog.set_config('${UPGRADE_SCOPE_SETTING}', '', true),
+       pg_catalog.set_config('rab.upgrade_scope', '', true),
        pg_catalog.set_config('rab.organisation_id', $1, true),
        pg_catalog.set_config('rab.workspace_id', '', true),
        pg_catalog.set_config('rab.user_id', '', true)`;
@@ -266,7 +267,7 @@ async function organisationsToVisit(session: UpgradeSession, opts: OrganisationP
       const done = new Set(latest.filter((r) => r.status === 'completed').map((r) => r.organisation_id));
       for (const id of page) if (!done.has(id) && (!only || only.has(id))) out.push(id);
     }
-    if (page.length < PAGE) break;
+    if (page.length < ORG_LIST_PAGE) break;
     after = page[page.length - 1]!;
   }
   return out;
