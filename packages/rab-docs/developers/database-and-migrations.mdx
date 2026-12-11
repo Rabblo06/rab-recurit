@@ -8,8 +8,8 @@ icon: "database"
 
 | Schema | Contents |
 | --- | --- |
-| `core` | Identity, authentication, platform, workspace registry, messaging, audit and storage metadata. Also the 21 workspace business tables while per-workspace schemas are switched off. |
-| `workspace_<uuid>` | Per-workspace copies of the 21 business tables, used only when `HWS_RUNTIME_ENABLED=true`. Built by the API when the workspace is created, or by the Worker's in-process provisioning loop. |
+| `core` | Identity, authentication, platform, workspace registry, messaging, audit and storage metadata. Also the legacy core copies of the 21 workspace business tables, which the 0.7.0 cutover fences read-only. |
+| `workspace_<uuid>` | Each workspace's own copy of the 21 business tables, the only place business data is served from (Part C4). Built only by the API, in the owner's create request (Part C4; nothing builds it in the background). |
 
 ## Tables by domain
 
@@ -82,7 +82,7 @@ Changes to the per-workspace schemas ship as workspace upgrade commands per rele
 
 Every process compares the database with its own code at start-up (`src/database/boot-checks/schema-compatibility.ts`):
 
-| Database state | API / Worker | CLI | Worker provisioning loop | Migrate run (API start or `deploy-prepare`) |
+| Database state | API / Worker | CLI | Provisioner role (no runtime process since Part C4) | Migrate run (API start or `deploy-prepare`) |
 |---|---|---|---|---|
 | Migrations pending | refuse | refuse | refuse | applies (approved) or exits 3 |
 | Ledger has newer migrations only (image rollback) | warn, run | warn, run | refuse | check: warn; apply: refuse |
