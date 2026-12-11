@@ -121,13 +121,13 @@ export function workspaceVenueManagerStaffWorkerScanSql(schema: string): string 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-30 workspace per PostgreSQL major. Measured, never derived
  * (PostgreSQL 16: a local disposable ci-db build, `[l30-fp]` of ws-venue-manager-staff-worker-scan.integration.spec.ts and
- * generate-workspace-fingerprints.ts; 17 / 18: placeholders (review C-1c pattern, 32 leading zeros) until the CI owner-login
- * fingerprints job measures them).
+ * generate-workspace-fingerprints.ts; 17 / 18: the same `[l30-fp]` on local disposable ci-db builds on the CI-pinned
+ * postgres:17-alpine / postgres:18-alpine images, 2026-12-11, whose level-29 values matched the committed ones).
  */
 export const VENUE_MANAGER_STAFF_WORKER_SCAN_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
   16: '1409a26e3134f91eb66f1ff98c044f624618cde88b2d8407eb944541e2d6170e',
-  17: '0000000000000000000000000000000000000000000000000000000000000030',
-  18: '0000000000000000000000000000000000000000000000000000000000000030',
+  17: 'a6f7360a003f885cbc93302122fe933d006b0903945f7c0a1367111cac73a49a',
+  18: 'afbf42572c1abbb3b964a10435f4ad452448bf918b9a42471674261dd23750d0',
 });
 
 export const VENUE_MANAGER_STAFF_WORKER_SCAN_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceVenueManagerStaffWorkerScan1786724010000';
