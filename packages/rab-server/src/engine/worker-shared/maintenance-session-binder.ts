@@ -6,5 +6,3 @@
  */
 export { bindMaintenanceSessionGucs } from '../core-modules/tenant/tenant-context.service';
 export type { BindIdentity, BindQuery } from '../core-modules/tenant/tenant-context.service';
-/** The transaction-local JIT-off select item (database/postgres/jit-off.ts), for the Worker's own binding statements. */
-export { JIT_OFF_SET_CONFIG } from '../../database/postgres/jit-off';
