@@ -54,10 +54,10 @@ export class FileRotationCheckpointStore implements RotationCheckpointStore {
 
 /**
  * `secret:rotate` — rotation tooling for SecretEncryptionService's versioned keyring (`APP_ENCRYPTION_KEYRING` /
- * `APP_ENCRYPTION_ACTIVE_KID`). Wave 5 lane OPS: every encrypted column (`--target smtp_password,push_token,totp_secret`,
+ * `APP_ENCRYPTION_ACTIVE_KID`). Wave 5 lane OPS: every encrypted column (`--target push_token,totp_secret`,
  * default all), bounded batches, resumable from a checkpoint file, and a kid-retirement gate.
  *
- * Never prints plaintext, keys, raw ciphertext, SMTP credentials, push tokens, TOTP secrets or a database URL — every line
+ * Never prints plaintext, keys, raw ciphertext, push tokens, TOTP secrets or a database URL — every line
  * is built from target names, organisation/row ids, kid labels and counts.
  *
  * Modes (mutually exclusive; `--dry-run` is the default — report-only, zero writes):
