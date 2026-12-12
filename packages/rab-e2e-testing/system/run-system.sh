@@ -18,10 +18,10 @@
 # both, so the Worker-scan share is read off directly.
 #
 # E2E_MODE (see lib/env.ts):
-#   parity  (default) production's committed runtime flags: HWS OFF, one console host (no workspace host routing, origin
+#   parity  (default) production's committed runtime flags: one schema per workspace (Part C4), one console host (no workspace host routing, origin
 #           trust or login handoff), AI off. Compose project `crewflow-parity`, docker-compose.e2e.yml +
 #           docker-compose.parity.yml; API 3400, console 5400, Postgres 15480, Redis 16480.
-#   devlike the dev stack's flags: HWS ON, *.localhost workspace hosts, login handoff. Project `crewflow-e2e`; API 3300,
+#   devlike the dev stack's flags: *.localhost workspace hosts, login handoff. Project `crewflow-e2e`; API 3300,
 #           console 5300, Postgres 15470, Redis 16470. `perf` runs only here.
 # Each mode has its own containers, network and volumes, so both can exist side by side.
 #
@@ -83,7 +83,7 @@ up() {
   step "bootstrap-admin as crewflow_owner (one-off, after the server is healthy)"
   BOOTSTRAP_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-w6.admin@crewflow-e2e.test}" BOOTSTRAP_ADMIN_FIRST_NAME=Wave BOOTSTRAP_ADMIN_LAST_NAME=Admin \
     "${C[@]}" --profile ops run --rm --no-deps bootstrap 2>&1 | redact >"$E2E_OUT/logs/bootstrap.log"
-  step "stack healthy; HWS_RUNTIME_ENABLED=$(docker exec "$PROJECT-server-1" printenv HWS_RUNTIME_ENABLED); app sessions by login: $(q -c "select string_agg(usename || '=' || n, ',') from (select usename, count(*) n from pg_stat_activity where datname = 'rab_e2e' and usename <> 'rab' group by 1 order by 1) x")"
+  step "stack healthy; app sessions by login: $(q -c "select string_agg(usename || '=' || n, ',') from (select usename, count(*) n from pg_stat_activity where datname = 'rab_e2e' and usename <> 'rab' group by 1 order by 1) x")"
 }
 
 idle() {

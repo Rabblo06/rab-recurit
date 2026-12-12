@@ -10738,6 +10738,54 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   filtered page 1 count; the shared offset-walk helper no longer relies on `total` after page 1);
   `pagination.spec.ts` (null total on later pages walks to the end, stops on `hasMore: false`).
 
+## Replacement staff — eligible staff with the reasons shown, no score, no ranking (owner decision 8, branch feat/replacement-eligible-with-reasons, 2026-11-21; no SQL)
+- **Finding (rule, not an exploit):** the replacement-staff Worker job (`replacement-staff.job.ts`) gave each candidate a
+  point score (role +50, worked this venue +20, skill text +10, few commitments up to +9), sorted named people by it
+  and kept only the top 5. That is a machine ranking of named people for work, which the AI rules and UK GDPR Art. 22
+  forbid (losing shifts affects income), and the top-5 cut meant a lower-scored eligible person was never shown.
+- **Control:** `buildReplacementCandidates` (`replacement-candidates.ts`) lists every person in the population
+  (ACTIVE employment + ACTIVE account in the organisation, never the decliner) as `eligible: true` with plain reasons,
+  or `eligible: false` with every reason why (role, London weekday availability, a confirmed overlapping shift, already
+  offered this shift). Order is by name only (last, first, id), eligible first. No score field is written; the eligible
+  list is never cut (the not-eligible part is capped at 200 to bound the stored row). The manager always chooses.
+- **Approval:** `ReplacementRequestService.approve` refuses a listed `eligible: false` person with 409 inside the claim
+  transaction, so the claim rolls back and no offer exists (`sendOneWithManager` still re-runs the canonical
+  `assertStaffEligibleForOffer` for eligible picks). Rows written before the change have no `eligible` field and held
+  eligible people only, so they stay approvable. The API (`list`/`get`/`approve`/`reject`) drops any legacy `score`
+  before returning; stored rows are left as written.
+- **Assumptions flagged for the owner:** "has the role" is now an eligibility rule for replacement suggestions (it was
+  a +50 score before). "Right to Work valid" and "under the hours limit" from decision 8 are NOT checked: there is no
+  staff document model on main yet (Lane D) and no configured hours limit (48 h is a report warning only). Distance
+  sorting is not offered: no staff location data exists. The suggestion population is organisation-wide, not the
+  shift owner's private staff (unchanged from before; now also visible for not-eligible people) — see open question
+  in the PR.
+- **Tests:** `replacement-candidates.spec.ts` (no score on any entry; name order whatever the input order; the old score
+  facts cannot change the order; stable id tie-break; 50 eligible all listed; reasons; not-eligible after eligible with
+  every reason; London weekday; legacy rows approvable; API view drops a legacy score);
+  `replacement-staff-workflow.integration.spec.ts` B4-B7 (not-eligible listed with the reason), C1 (no role → listed
+  not eligible; approving them is refused 409, claim released, zero offers), C2 (the old +20 fact favours the
+  alphabetically last person, who still comes last; no score in DB or API), C3 (all 7 eligible listed), C4 (legacy
+  scored row shown without the score and still approvable).
+- **Review 2026-12-09 (#334, after merging main):** (M1) a row written before decision 8 kept its stored score ORDER after the
+  score field was dropped, a hidden ranking: the API view (`withoutCandidateScores`) now always re-sorts by name, eligible
+  first. (L2) `eligible` must be exactly `true`, or absent on a pre-decision-8 row; any other value is not approvable.
+  (L3) the owner path in `ReplacementRequestService.visibleStaffIds` and the Worker's population query are pinned to the
+  workspace too (layer 5), not only by RLS. Open, flagged to the lead: a shift created by a Venue Manager gets an empty
+  list (population = staff created by the shift's creator), which fails closed but reads as "no candidates".
+
+## Replacement suggestions — candidates limited to the shift owner's staff and the caller's scope (security review of decision 8, branch feat/replacement-eligible-with-reasons, 2026-11-22; no SQL)
+- **Finding (High, review of #334):** the Worker loaded the suggestion population by organisation only, so a request (and,
+  with decision 8, its not-eligible list) named staff created by other managers of the organisation, outside the caller's
+  staff list; a Venue Manager saw names outside their team pool.
+- **Control:** the Worker loads only the shift owner's own staff (`sp.created_by = shift.created_by`). The API
+  (`ReplacementRequestService` list / get / approve / reject) re-derives the caller's scope per request and returns only
+  candidates the caller could see in their staff list: an owner-scoped manager their resolved owner's staff, a Venue Manager
+  their saved team pool (the rule `assertVenueTeamSelection` applies to every send). A candidate outside that scope cannot be
+  approved (409, same as "not on the shortlist"; the claim rolls back, no offer). Stored rows are not rewritten.
+- **Tests:** `replacement-staff-workflow.integration.spec.ts` C5 (staff created by another user are never listed);
+  `same-org-manager-isolation.integration.spec.ts` E-scope (Manager B's staff in Manager A's snapshot are hidden from A's
+  list / get and refused at approve, zero offers; a Venue Manager sees only their team-pool candidate, the owner both).
+
 
 ## attendance_correction insert-only in the database, core copy (branch fix/attendance-correction-insert-only-core, 2026-11-21; DRAFT: new SQL, owner review first)
 - **Finding closed (security finding format, §5.8; S11 / architecture §5.7).** Severity: Medium (integrity of pay evidence).
@@ -13455,6 +13503,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
+
 ## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786723700000; NEW SQL §62, owner-approved 2026-12-09)
 
 - **Asset:** every workspace member's name and email (`GET /rest/v1/members/directory`, `core.workspace_member_directory`).
@@ -13489,3 +13538,147 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   definer itself; custom members with and without `staff.view` get 42501; a `revoke` override on the workspace owner is
   refused by the definer and the service; a `grant` override lets a member without the role in, in both; an override or
   role in another organisation never counts; the manager is served).
+
+## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
+- **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
+  `hws-runtime-default.ts`) chose at runtime whether workspace business data was served from `core` or from
+  `workspace_<uuid>`, every `if HWS_RUNTIME_ENABLED` branch in rab-server and rab-worker kept a second data path alive, the
+  0.7.0 cutover command had an off-mode branch, `assertNoCutoverWhileHwsOff` and the `hws:backfill` command copied rows
+  between the two, and CI ran every suite twice (`test-hws-off`). A second path is a second set of tenancy bugs:
+  a request routed to the wrong copy reads or writes data no RLS predicate on the other copy protects. Separately, the
+  Worker still built workspace schemas in a background cycle (woken by an API job, with a safety sweep), as the owner login
+  acting as `crewflow`, beside the server path in the create request.
+- **Change (switch):** the switch and every off branch are deleted. `TenantContextService` always resolves a workspace
+  context through `core.workspace_schema_registry` and binds that schema; a context with no workspace binds `core` (the
+  identity tables), exactly as before. `hws-startup-guard` keeps its five invariants, now checked on every start of the API
+  and the Worker. `hws-cutover-policy.ts`, `hws:backfill` (`HwsBackfillService`, its copy-only resolver route
+  `resolveForCutoverCopy`) and their docs are deleted. The registered `0.7.0_HwsCutover` step and its HWS-on logic are kept
+  unchanged (a fresh install records it completed); only its off-mode branch is removed.
+- **Change (provisioning):** the Worker's provisioning cycle, its `crewflow-workspace-provisioning` wake queue (API module,
+  contract, registry entry, consumer), the safety sweep, the cached schema check and `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`
+  are deleted. A workspace schema is built only by `core.provision_workspace` in its owner's own create request; a
+  `CREATING` or `FAILED` workspace is retried only when its owner repeats the same idempotent request (the setup screen does
+  it once per mount; "Try again" after a failure). No background retry anywhere (owner decision). The daily, report-only
+  drift and core-orphan checks move unchanged to `workspace-daily-checks.loops.ts` (same `SET ROLE crewflow` identity, same
+  cluster lease); the start-up identity gate the provisioning boot step had stays with them (session-affinity probe, then one
+  short-lived session runs `actAsProvisioningRole`; a login that cannot act as crewflow refuses to start). The daily
+  `workspace-provisioning-health` scan (counts only) is unchanged and is the stuck-workspace signal. The TypeScript builder
+  `provisionWorkspaceSchema` stays as the parity reference and test-fixture builder, with no runtime caller.
+- **Fail closed on the retired names:** `HWS_RUNTIME_ENABLED` and `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` are on
+  `NEVER_IN_RUNTIME_ENV`: the API, the Worker and the provisioner role refuse to start while either is set, whatever its
+  value ("true" and "300" included; a blank value counts as absent, the rule of the whole list), naming the variable and
+  never echoing the value. `api-prestart.sh` refuses both before Node starts; the compose lint (`compose-owner-login.cjs`)
+  and the image-compose verifier refuse both on any service. Silently ignoring them would let an operator believe a switch
+  they set still means something.
+- **Threats considered:** (1) a request served from the stale `core` copy of a business table: impossible, there is no code
+  path that binds `core` for a workspace context; the old core copies are still in the database (dropped by a follow-up PR,
+  SQL owner-reviewed) and nothing reads them. (2) A missing or not-READY registry row: the resolver refuses
+  (`WorkspaceRoutingError`, fail closed), with no fallback to `core`. (3) An attacker setting the retired switch to force the
+  off path: every process refuses to start. (4) A workspace stuck `CREATING`/`FAILED` because nothing retries it: an
+  availability matter for that one owner, not a disclosure; it stays non-routable, the owner's own request retries it, and the
+  daily health alert counts it. (5) Losing a security check with the Worker cycle: the per-cycle identity re-check guarded the
+  long-lived provisioning session, which no longer exists; the daily checks open a fresh session per run that
+  `actAsProvisioningRole` verifies after `SET ROLE`, and the start-up gate is kept. The server path's five layers
+  (`ManagerWorkspaceService` guard, `assertCallerMayProvision`, the org-scoped ownership read, RLS, the function's own
+  predicate) are unchanged.
+- **Residual:** a workspace whose owner never returns stays `CREATING`/`FAILED` for good (owner decision; health alert
+  only). The posture goldens keep `core.worker_list_pending_workspace_schemas` and crewflow's EXECUTE on the TS-path
+  definers (still used by test fixtures and the fingerprint script); dropping them is a separate, SQL-reviewed change.
+  The seed logbook bug (DECISIONS-PENDING 2026-12-10) is not fixed here.
+- **Tests:** `never-in-runtime-env.spec.ts` (both names refused in api/worker/provisioner, any value, by the in-process guard
+  and api-prestart.sh, value never echoed), `compose-owner-login.test.cjs`, `verify-image-compose.test.cjs`,
+  `hws-startup-guard.spec.ts` (unconditional), `tenant-context.service.spec.ts` / `tenant-context.replica.spec.ts` /
+  `business-tables.spec.ts` (workspace context always resolved; no-workspace context binds `core`),
+  `upgrade-ledger/server-path-structure-level.integration.spec.ts` (NEW: a fresh empty database comes up HWS-only on first
+  start with migrate-on-start and no manual step; a CEO's POST is READY in the request at the code's structure level, drift
+  OK, fingerprint = the declared one), `hws-c3-cutover` (HWS-on cutover unchanged; the retired switch is refused),
+  `workspace-daily-checks.*.spec.ts` and `workspace-daily-checks-owner-login.integration.spec.ts` (identity gate, lease,
+  refused logins), `workspace-schema-ts-builder.integration.spec.ts` (re-homed: an unprovisioned workspace stays CREATING;
+  the builder's safe-error contract). Server-path coverage of the deleted Worker cases: `server-path-provisioning-db`
+  (§12.1, §12.9-§12.16) and `server-path-provisioning-api` (races, lost connection, FAILED retry, restart).
+
+## 2026-12-09 — Decision 101: a CEO profile with NULL workspace_id sees no workspace data (branch test/d101-ceo-no-workspace; no SQL)
+
+- **Owner rule:** a CEO profile with `workspace_id IS NULL` is allowed, but sees NO workspace data until explicitly given a
+  workspace or an organisation-admin role. Fail closed.
+- **Threat (actor → action → consequence):** a CEO created without a workspace (or whose onboarding never finished) signs in
+  and calls workspace routes, global search, the dashboard or the definers, or code runs on their behalf with only
+  organisation + user bound → if any layer treated "no workspace" as "the whole organisation", the CEO would read every
+  Manager's staff, venues, shifts, attendance and pay.
+- **Layers (already in place; this change proves them):** 1 `RequireWorkspaceGuard` on workspace routes; 2
+  `TenantContextService.runInWorkspaceContext` throws `WorkspaceRoutingError('missing-context')` before any query (→ 404),
+  `ResourceScopeService.assertHasWorkspace` (403), `MembersService.directory` (403); 3-5 RLS: with `rab.workspace_id`
+  unbound, `core.current_workspace()` is NULL and every workspace-table policy (the core copies and the `workspace_<hex>`
+  schemas) returns zero rows, even with organisation and user bound.
+- **Organisation-admin paths (owner ruling 2026-12-09):** the CEO system role carries organisation-wide `manager.manage` by
+  default (VenueTeamOrgAdmin1786721090000), but that default does NOT count as being given an organisation-admin role. A
+  caller with no workspace bound reaches the organisation-admin routes only with an EXPLICIT per-user `grant` of
+  `manager.manage` (`core.user_permission_override`); otherwise every one is 404 (never 403): `GET/POST/DELETE
+  /managers/:id/venues`, `GET /managers/:id/timeline` (audit rows that can carry pay amounts), the org-admin Venue
+  Manager team list, `assignable-staff` (Staff name, email, phone), team assign and remove, and `POST
+  /org-admin/venue-managers` and `POST /managers` with `type: venue`. Layer 1 `OrgAdminScopeGuard` (stacked after `PermissionGuard(MANAGER_MANAGE)`); layer 2
+  `PermissionsService.assertOrgAdminScopeTx` / `assertOrgAdminScope` in `ManagerService` (listVenues, getTimeline,
+  assignVenue, unassignVenue) and `VenueManagerService` (the org-admin team scope, createForWorkspace), before any read.
+  A caller bound to a workspace is unchanged. The rest of `/managers` (the CEO's Initial Manager invitation, list, notes,
+  ...) is unchanged: a new organisation's CEO has no workspace and manages its Initial Manager there.
+- **The rest of `/managers` (owner F3, 2026-12-09):** the same rule for PATCH, deactivate, reactivate, archive, restore,
+  reset-password, pending-email and email change, notes (read and add), emails, bulk-email, DELETE and
+  erase-personal-data: route guard plus the service (`assertManagerRouteScopeTx`, and `assertCanManageManagersTx` for
+  archive, restore, delete and erase), 404 before any read. Unchanged and still reachable by a workspace-less CEO: the
+  Initial Manager invitation routes (owner: stay open), the Manager list and detail (`GET /managers`, `GET
+  /managers/:id`), creating a non-Venue Manager, resend-invite and cancel-invite (shared with the Initial Manager and
+  platform-admin flows); search and the dashboard list Manager names.
+- **Capabilities (owner F5):** `/auth/capabilities` reports `manager.manage` as its effective scope (false for a
+  workspace-less caller without a grant), and the console's organisation Managers panel then hides Timeline, Email,
+  Notes and Assigned staff.
+- **Follow-up (owner F1, separate PR stacked on this one):** the CEO role's default `manager.manage` will cover only the
+  CEO's OWN workspace; until then a CEO that creates its own workspace (`POST /manager-workspaces`) regains the decision
+  0d cross-workspace reach.
+- **Residual (flagged, needs new SQL, not done):** layers 3-5 do not carry this rule. The org-admin team flow binds the
+  TARGET workspace with `rab.admin_scope = 'venue_team'`, and the `venue_manager_staff_org_admin` /
+  `staff_profile_org_admin_picker` / `manager_profile` / `manager_workspace` admin branches accept role-granted
+  `manager.manage` (the latter two also ignore a per-user `revoke`). A service path that skipped the layer-2 check would
+  still pass RLS.
+- **Status codes (flagged):** per-record workspace routes refuse a workspace-less caller with 403 from
+  `RequireWorkspaceGuard` before any lookup, so it is not an existence oracle (tested: a real record and a random id get the
+  same status and body); the service-layer refusal is 404.
+- **Residual (flagged, not fixed):** nothing in the database forbids an active `workspace_membership` row for a CEO whose
+  profile `workspace_id` is NULL; no product write path creates one today (`ManagerWorkspaceService.createFor` binds both,
+  `ManagerService.createWithin` adds a membership only for Venue Managers). Such a row would make the CEO an ordinary member
+  of that workspace — "explicitly given a workspace" — so it is consistent with the rule, but it is an invariant enforced
+  by code paths only.
+- **Tests:** `ceo-no-workspace-abuse-cases.integration.spec.ts` (the profile is allowed and can sign in; 17 workspace lists
+  and records of another Manager over HTTP: no 5xx, nothing of the other Manager in any body, the core lists and records
+  404/403; search and dashboard leak nothing; `runInWorkspaceContext` refuses before the callback runs; as the runtime
+  login with organisation + CEO bound and no workspace, every `WORKSPACE_TABLES` table in `core` and the workspace schema
+  returns zero rows, with a control proving the owner does see the seeded rows; the owner gets the same records over HTTP;
+  a real record and a random id give the same answer; with only the CEO role every organisation-admin read and write is 404
+  over HTTP and in the services, nothing changed; an explicit grant opens the reads; a revoke refuses them).
+  `permissions.service.spec.ts` and `manager-list-venues.spec.ts` cover the rule in isolation; `venue-manager-creation`
+  adds the 404 for `POST /org-admin/venue-managers`; specs whose workspace-less CEO uses these paths now grant it
+  explicitly (`TestIdentityFactory.grantExplicitOrgAdmin`).
+## Venue Manager bulk email skips out-of-scope recipients in the service itself (owner decision 1, 2026-11-21; #248 review L-2; branch fix/manager-bulk-email-skip-out-of-scope, stacked on #248; no SQL)
+- **Finding (#248 "related, different shape"):** `ManagerService.bulkEmail` accepted the Venue Manager route's flag
+  (`venue_manager.create`) but filtered the ids by organisation only. `VenueManagerService.bulkEmail` (the web route)
+  narrows them to the caller's own Venue Managers first, but a direct caller (job, CLI command, another service) passing
+  that flag could email any Manager of the organisation it can see: Internal Managers, the CEO, other workspaces' Venue
+  Managers. Actor: a holder of `venue_manager.create` reaching the service without the route. Consequence: messages sent
+  under the organisation's name to people outside the caller's reach.
+- **Control:** with `venue_manager.create`, the recipient query itself is `organisation_id` + the caller's
+  `workspace_id` + `type = venue` + the given ids, in the same tenant transaction as the flag re-check (layer 2). Every
+  other id is skipped, never emailed, and only counted (owner decision 1, option b: the batch is not refused). No
+  workspace in the context: nothing is queried and every id is skipped (an undefined `workspaceId` would otherwise drop
+  that predicate). The response stays `{ queued, skipped }`: two counts, no ids, and an existing out-of-scope id is
+  indistinguishable from an unknown one, so it adds nothing to what the caller already knows (the ids it sent). The
+  audit row records the two counts and the subject, never the skipped ids. The `/managers` flag (`manager.manage`) is
+  unchanged (organisation-wide, as `list()`).
+- **Tests:** `venue-manager-bulk-email-scope.integration.spec.ts` (real PostgreSQL, RLS on as `crewflow_app`, service
+  called directly by a CEO holding `venue_manager.create` through a real grant override): positive control (the
+  `/managers` flag does email the Internal Manager, so it is visible under RLS); a mixed batch (two own Venue Managers, the
+  Internal Manager, the CEO, another workspace's and another organisation's Venue Manager, an unknown id) queues exactly
+  the two own Venue Managers' outbox rows and answers `{ queued: 2, skipped: 5 }`, with no out-of-scope identity in the
+  outbox or the audit row; only out-of-scope ids -> `{ queued: 0, skipped: N }`, no outbox row, no error; an existing
+  out-of-scope id and an unknown id give the same answer; no workspace -> everything skipped; the web route's
+  `VenueManagerService.bulkEmail` gives the same counts (no double counting after the second filter).
+- **Residual:** the count reveals how many of the sent ids were out of reach, which the caller can already work out from
+  `queued`. `ManagerProfile.type` / `workspace_id` invariants are the same ones #248's pins rely on.

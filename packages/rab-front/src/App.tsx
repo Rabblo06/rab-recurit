@@ -37,6 +37,7 @@ import {
   Payroll,
   Venues,
   AuditLog,
+  Reports,
   HelpCenter,
   Support,
   SettingsLayout,
@@ -430,6 +431,7 @@ export default function App() {
             <Route path="venues" element={<Venues />} />
             <Route path="venues/archived" element={<Venues fixedStatus="archived" title="Archived Venues" />} />
             <Route path="audit" element={<AuditLog />} />
+            <Route path="reports" element={<Reports />} />
             <Route path="help" element={<HelpCenter />} />
             <Route path="support" element={<Support />} />
             <Route path="settings" element={<SettingsLayout />}>
