@@ -40,19 +40,6 @@ export function isRaceLoserError(error: unknown): boolean {
 }
 
 /**
- * A workspace row created in THIS transaction gets the setup a normal create gives it: its standard objects (metadata engine
- * M1 / E2: the 21 workspace tables with their §0.3 locks), then its is_initial upgrade-logbook row (OWNER-DB-ULTIMATE Part B3),
- * in that order, so a rolled-back create leaves neither. One implementation for `createFor` and the seed commands (seed-qa,
- * seed-ai-demo), so the logbook helpers stay imported only on this reviewed path (upgrade-imports.spec.ts, security review
- * L2a). The logbook's workspace_init policy still admits only a workspace of the bound organisation.
- */
-export async function initialiseNewWorkspaceTx(manager: EntityManager, workspace: { readonly id: string; readonly organisationId: string }): Promise<void> {
-  const query = (sql: string, parameters?: unknown[]) => manager.query(sql, parameters) as Promise<unknown[]>;
-  await syncStandardObjectsForNewWorkspace(query, workspace);
-  await markNewWorkspaceInitial(query, workspace);
-}
-
-/**
  * Wave 3 lane H — lane S2's write-time host-label enforcement (CONTRACT.md section 3), mapped to the same responses the
  * service's own pre-check gives. Throws for a recognised label violation; returns for anything else (caller rethrows).
  *   23505 (subdomain unique key, or `host_label_unavailable`: another organisation / a quarantine) -> 409 taken
@@ -489,10 +476,11 @@ export class ManagerWorkspaceService {
     this.wakeProvisioningAfterCommit(manager, ctx, workspace);
     // Metadata engine M1 / E2: the new workspace's standard objects (the 21 workspace tables with their §0.3 locks), in THIS
     // transaction, BEFORE its is_initial row: that row says the release's SyncStandardObjects step is done for this workspace.
-    // OWNER-DB-ULTIMATE Part B3: then it starts at the current version (Twenty workspace.service.ts:813 →
+    await syncStandardObjectsForNewWorkspace((sql, parameters) => manager.query(sql, parameters) as Promise<unknown[]>, workspace);
+    // OWNER-DB-ULTIMATE Part B3: a new workspace starts at the current version (Twenty workspace.service.ts:813 →
     // upgrade-migration.service.ts:139-172 markAsWorkspaceInitial), in THIS transaction, so a rolled-back create leaves
     // no row. The logbook's workspace_init policy admits only a workspace of the bound organisation.
-    await initialiseNewWorkspaceTx(manager, workspace);
+    await markNewWorkspaceInitial((sql, parameters) => manager.query(sql, parameters) as Promise<unknown[]>, workspace);
 
     // This Manager now owns a real Workspace. Membership is written just
     // below (assignOwnWorkspace), which is what every subsequent request's
