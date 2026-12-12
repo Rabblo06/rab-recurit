@@ -85,7 +85,7 @@ const weakenings = [
   ['rab-worker on another image than rab-api (O2: one image)', (v) => { v.services['rab-worker'].image = `adhin007/adolphus@sha256:${'7a'.repeat(32)}`; }, /rab-worker: image differs from rab-api/],
   ['enforce mode switched to warn', (v) => { v.services['rab-worker'].environment.CREWFLOW_RUNTIME_ISOLATION = 'warn'; }, /rab-worker: CREWFLOW_RUNTIME_ISOLATION is not "enforce"/],
   ['enforce mode removed from the API', (v) => { delete v.services['rab-api'].environment.CREWFLOW_RUNTIME_ISOLATION; }, /rab-api: CREWFLOW_RUNTIME_ISOLATION/],
-  ['HWS switched on', (v) => { v.services['rab-api'].environment.HWS_RUNTIME_ENABLED = 'true'; }, /rab-api\.environment\.HWS_RUNTIME_ENABLED differs/],
+  ['the retired HWS switch set (C4)', (v) => { v.services['rab-api'].environment.HWS_RUNTIME_ENABLED = 'true'; }, /rab-api: HWS_RUNTIME_ENABLED is retired/],
   ['REDIS_URL committed', (v) => { v.services['rab-worker'].environment.REDIS_URL = 'redis://rab-redis:6379'; }, /rab-worker: REDIS_URL is committed/],
   ['API published on every interface', (v) => { v.services['rab-api'].ports[0].host_ip = '0.0.0.0'; }, /every interface/],
   ['Redis port published', (v) => { v.services['rab-redis'].ports = [{ target: 6379, published: '6379' }]; }, /rab-redis: publishes a port/],
@@ -232,36 +232,36 @@ const deployedWeakenings = [
   ['CREWFLOW_API_BIND=0.0.0.0', (v) => { v.services['rab-api'].ports[0].host_ip = '0.0.0.0'; }, /every interface/],
   ['a writable bind mount on the API', (v) => { v.services['rab-api'].volumes = [{ type: 'bind', source: '/srv', target: '/srv' }]; }, /rab-api\.volumes/],
   ['the CA mounted writable', (v) => { v.services['rab-api'].volumes = [{ type: 'bind', source: '/x', target: '/run/crewflow/pg-ca.crt' }]; }, /rab-api\.volumes/],
-  ['HWS switched on by an override', (v) => { v.services['rab-worker'].environment.HWS_RUNTIME_ENABLED = 'true'; }, /HWS_RUNTIME_ENABLED/],
+  ['the retired HWS switch set by an override (C4)', (v) => { v.services['rab-worker'].environment.HWS_RUNTIME_ENABLED = 'true'; }, /rab-worker: HWS_RUNTIME_ENABLED is retired.* in the deployed model/],
   ['the HWS cutover backup mount made writable', (v) => { v.services['rab-api'].volumes = v.services['rab-api'].volumes.map((x) => (x.target === '/run/crewflow/hws-cutover-backup' ? { ...x, read_only: false } : x)); }, /rab-api\.volumes/],
 ];
 for (const [name, mutate, pattern] of deployedWeakenings) {
   test(`environment mode refuses: ${name}`, { skip }, () => assertRefused(deployed(mutate), pattern));
 }
 
-// Security review of the 0.7.0 release PR, M1: HWS on is tied to a 0.7.0+ image (the deploy change flips HWS together with
-// the production digest; both files then say "true", so only the image version can refuse an old image).
-const { hwsImageProblems } = require('./verify-image-compose.cjs');
-const hwsOnBoth = () => {
+// Part C4 (owner decision 2026-12-11): HWS_RUNTIME_ENABLED is retired; any value on any service is refused (the processes
+// refuse to start while it is set). Replaces the 0.7.0 M1 image-version rule.
+const { retiredHwsSwitchProblems } = require('./verify-image-compose.cjs');
+test('C4: HWS_RUNTIME_ENABLED on any service, with any value ("true", "false", empty), is refused and named', () => {
+  for (const value of ['true', 'false', '']) {
+    const services = { 'rab-api': { environment: { HWS_RUNTIME_ENABLED: value } }, 'rab-worker': { environment: {} }, 'db-setup': { environment: { HWS_RUNTIME_ENABLED: value } } };
+    const problems = retiredHwsSwitchProblems(services, '');
+    assert.equal(problems.length, 2, value);
+    assert.match(problems[0], /^db-setup: HWS_RUNTIME_ENABLED is retired/);
+    assert.match(problems[1], /^rab-api: HWS_RUNTIME_ENABLED is retired/);
+  }
+  assert.deepEqual(retiredHwsSwitchProblems({ 'rab-api': { environment: { AI_ENABLED: 'false' } } }, ''), []);
+  // Part C4: the retired Worker provisioning sweep interval, any value, on any service.
+  for (const value of ['300', '5', '']) {
+    const problems = retiredHwsSwitchProblems({ 'rab-worker': { environment: { WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value } } }, ' in the deployed model');
+    assert.deepEqual(problems.length, 1, value);
+    assert.match(problems[0], /^rab-worker: WORKSPACE_PROVISIONER_INTERVAL_SECONDS is retired \(Part C4: workspace schemas are built only on the server.* in the deployed model$/);
+  }
+  assert.deepEqual(retiredHwsSwitchProblems(undefined, ''), []);
+});
+test('C4: the committed production file and its image variant carry no HWS_RUNTIME_ENABLED', { skip }, () => {
   const m = fresh();
-  for (const model of [m.variantFiles, m.production]) for (const s of ['rab-api', 'rab-worker']) model.services[s].environment.HWS_RUNTIME_ENABLED = 'true';
-  return m;
-};
-test('M1: HWS_RUNTIME_ENABLED=true on a 0.6.0 image (stubbed docker image inspect) is refused', { skip }, () => {
-  const m = hwsOnBoth();
-  assertRefused(checkDeployment(m.variantFiles, m.production, {}, { imageAppVersion: () => '0.6.0' }), /HWS_RUNTIME_ENABLED/);
-});
-test('M1: HWS_RUNTIME_ENABLED=true with an unknown image version is refused (fail closed)', { skip }, () => {
-  const m = hwsOnBoth();
-  assertRefused(checkDeployment(m.variantFiles, m.production, {}, { imageAppVersion: () => null }), /HWS_RUNTIME_ENABLED=true needs a 0\.7\.0 or later image/);
-});
-test('M1: HWS_RUNTIME_ENABLED=true on a 0.7.0 image is not refused by the version rule; HWS off needs no image check', () => {
-  const services = { 'rab-api': { image: 'x@sha256:1', environment: { HWS_RUNTIME_ENABLED: 'true' } }, 'rab-worker': { image: 'x@sha256:1', environment: { HWS_RUNTIME_ENABLED: 'true' } } };
-  assert.deepEqual(hwsImageProblems(services, () => '0.7.0', ''), []);
-  assert.deepEqual(hwsImageProblems(services, () => '0.10.2', ''), []);
-  assert.equal(hwsImageProblems(services, () => '0.6.9', '').length, 2);
-  const off = { 'rab-api': { image: 'x', environment: { HWS_RUNTIME_ENABLED: 'false' } } };
-  assert.deepEqual(hwsImageProblems(off, () => { throw new Error('must not inspect'); }, ''), []);
+  for (const model of [m.variantFiles, m.production]) assert.deepEqual(retiredHwsSwitchProblems(model.services, ''), []);
 });
 
 // Security review of the 0.7.0 release PR, L2: the backup bind's source is constrained, and the marker path is committed.

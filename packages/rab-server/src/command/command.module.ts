@@ -11,12 +11,10 @@ import { PlatformAdminModule } from '../engine/core-modules/platform-admin/platf
 import { SecretEncryptionModule } from '../engine/core-modules/secret-encryption/secret-encryption.module';
 import { StorageModule } from '../engine/core-modules/storage/storage.module';
 import { TenantModule } from '../engine/core-modules/tenant/tenant.module';
-import { HwsBackfillService } from '../database/typeorm/workspace-schema/backfill/hws-backfill.service';
 import { UserSessionBackfillService } from '../engine/core-modules/auth/token/backfill/user-session-backfill.service';
 import { BootstrapAdminCommand } from './bootstrap-admin.command';
 import { ContainmentSuspendCommand } from './containment.command';
 import { GrantPlatformAdminCommand } from './grant-platform-admin.command';
-import { HwsBackfillCommand } from './hws-backfill.command';
 import { PingCommand } from './ping.command';
 import { SecretRotationCommand } from './secret-rotation.command';
 import { OutboxReplayCommand } from './outbox-replay.command';
@@ -72,8 +70,6 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     StorageReconcileCommand,
     StorageMigrateLocalCommand,
     ContainmentSuspendCommand,
-    HwsBackfillService,
-    HwsBackfillCommand,
     UserSessionBackfillService,
     UserSessionBackfillCommand,
     SecretRotationCommand,
