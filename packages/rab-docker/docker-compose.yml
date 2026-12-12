@@ -374,10 +374,6 @@ services:
       # The env validator refuses event without global, so the API takes the same pair (its claim mode is otherwise unused).
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
       REDIS_URL: redis://redis:6379
-      # HWS runtime routing ON — DEVELOPMENT ONLY (owner decision 2026-10-22): workspace-scoped requests resolve to the
-      # caller's physical workspace schema. Production keeps it OFF until the cutover (OWNER-DB-ULTIMATE.md Part C).
-      # Rollback: set 'false' here and recreate server + worker.
-      HWS_RUNTIME_ENABLED: 'true'
       # Workspace host routing + registry-backed origin trust — DEVELOPMENT ONLY (waves 2+3 integration, owner-approved dev
       # rollout 2026-10-23; WAVE3_LANE_H_REPORT.md §6). Open http://<label>.localhost:5173 (Chrome/Edge resolve *.localhost
       # to loopback); the front proxies /rest same-origin (VITE_API_PROXY_TARGET below), so the API sees that Host. Origin
@@ -497,9 +493,6 @@ services:
       WORKER_SCHEDULER: bullmq
       BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
       REDIS_URL: redis://redis:6379
-      # HWS runtime routing ON — DEVELOPMENT ONLY, same decision as the server (see its comment).
-      HWS_RUNTIME_ENABLED: 'true'
-      # In-process provisioning safety sweep (5..3600 s, woken on demand in between): WORKSPACE_PROVISIONER_INTERVAL_SECONDS; unset = the code default (300 s).
       # Same workspace-host pair as the server (DEVELOPMENT ONLY): the shared validator refuses origin trust without host
       # routing, and the worker builds workspace-aware invitation links from the base domain.
       WORKSPACE_BASE_DOMAIN: localhost:5173

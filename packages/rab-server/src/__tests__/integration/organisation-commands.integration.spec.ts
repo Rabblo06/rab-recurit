@@ -23,7 +23,6 @@ import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgr
 import { commandStepName } from '../../engine/core-modules/upgrade/upgrade-sequence';
 import { readHeldBackOrganisations } from '../../engine/core-modules/upgrade/upgrade-status.service';
 import { readAppVersion } from '../../engine/core-modules/upgrade/upgrade-version';
-import { hwsRuntimeOn } from './helpers/hws-fixtures';
 
 /**
  * §75 / §78 (owner-approved 2026-12-09, fixes §78a 2026-12-10): the organisation-command runner and
@@ -211,7 +210,7 @@ describeIfDb('§78 organisation commands and core.upgrade_organisation_step (int
     ).rows;
     const runnerLogin = (await login.query(`SELECT current_user::text AS u`)).rows[0].u;
     // eslint-disable-next-line no-console
-    console.log(`[§78] layout: ${layout}; HWS_RUNTIME_ENABLED=${process.env.HWS_RUNTIME_ENABLED ?? 'unset'}; app login ${runnerLogin}; runner ${hasRunner ? 'crewflow_owner' : 'none'}`);
+    console.log(`[§78] layout: ${layout}; app login ${runnerLogin}; runner ${hasRunner ? 'crewflow_owner' : 'none'}`);
     expect(facts).toEqual({
       crewflow_member: false,
       app_member: false,
@@ -557,9 +556,9 @@ describeIfDb('§78 organisation commands and core.upgrade_organisation_step (int
     expect(await stateOf(name, z.id)).toEqual([]);
   });
 
-  // The locked start reaches 0.8.0's instance steps only past 0.7.0's HWS cutover, i.e. with HWS on (as
-  // workspace-command-runner-start.integration.spec.ts); the HWS-off job skips this case.
-  (hwsRuntimeOn() ? it : it.skip)('the locked start retries held-back organisations of the real §75 step; a second failure serves with exit 70 and the workspace pass still runs', async () => {
+  // The locked start reaches 0.8.0's instance steps only past 0.7.0's HWS cutover (as
+  // workspace-command-runner-start.integration.spec.ts); since Part C4 HWS is the only mode, so this always runs.
+  it('the locked start retries held-back organisations of the real §75 step; a second failure serves with exit 70 and the workspace pass still runs', async () => {
     if (layout !== 'owner-login') {
       // eslint-disable-next-line no-console
       console.log(`[§78] ${layout}: the locked-start case runs on the owner-login CI database only (a built 0.8.0 logbook)`);
@@ -572,7 +571,7 @@ describeIfDb('§78 organisation commands and core.upgrade_organisation_step (int
     for (const h of [h1, h2]) {
       await admin.query(`INSERT INTO core.upgrade_organisation_step (name, organisation_id, status, attempt, executed_by_version, error_class, forced) VALUES ($1, $2, 'failed', 1, $3, 'IT_PROBE', false)`, [REAL, h.id, CODE]);
     }
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: db.appUrl, CREWFLOW_MIGRATE_ON_START: 'true', HWS_RUNTIME_ENABLED: 'true' };
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: db.appUrl, CREWFLOW_MIGRATE_ON_START: 'true' };
     if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
     const start = () =>
       runMigrateOnStart({ migrationApprovalMode: 'none' }, { env, log, cacheFlush: async () => undefined, testWorkspace: { registry: WORKSPACE_UPGRADE_COMMANDS, workspaceIds: [] } });

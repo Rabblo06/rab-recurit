@@ -3,8 +3,8 @@ import * as Sentry from '@sentry/node';
 /**
  * Phase B P8 (E6 gates 10, 14; inv-p8 §E): the READ-ONLY daily stuck-workspace alert of the ordinary Worker.
  *
- * Once the privileged worker provisioner is retired, a workspace is built only by its owner's own request
- * (POST /manager-workspaces, resumed / retried from the preparation screen). An owner who never comes back leaves the
+ * Since Part C4 (owner decision 2026-12-11) the Worker's provisioning cycle is retired: a workspace is built only by its
+ * owner's own request (POST /manager-workspaces, resumed / retried from the preparation screen; no background retry). An owner who never comes back leaves the
  * workspace CREATING (or FAILED) for good, by design — this job is the ONLY signal. It never retries, never provisions and
  * never binds another user's context: it reads two integers from the counts-only SECURITY DEFINER
  * `core.worker_workspace_provisioning_health()` (migration ProvisioningHealth1786721220000) on the runtime

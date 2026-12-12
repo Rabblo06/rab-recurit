@@ -143,11 +143,13 @@ async function step(id, title, fn) {
     return `36/36 samples healthy/healthy`;
   });
 
-  await step('B3', 'Provisioning stats identity (in-process runtime): jobs startedAt not overwritten; old readers still see lastWorkspaceProvisioningAt', async () => {
+  // Part C4 (lead-approved 2026-12-11): the Worker no longer provisions, so lastWorkspaceProvisioningAt is no longer written;
+  // the runtime it ran on now hosts the daily workspace checks with the same keys, and its startedAt must stay separate.
+  await step('B3', 'Daily-checks runtime stats identity (former provisioning runtime): jobs startedAt not overwritten', async () => {
     const jobs = await redis.hgetall('rab:worker:stats');
     const prov = await redis.hgetall('rab:workspace-provisioner:stats');
-    write(`rab:worker:stats startedAt=${jobs.startedAt} lastWorkspaceProvisioningAt=${jobs.lastWorkspaceProvisioningAt}\nrab:workspace-provisioner:stats ${JSON.stringify(prov)}`);
-    assert(prov.startedAt && jobs.startedAt && jobs.lastWorkspaceProvisioningAt, 'missing fields');
+    write(`rab:worker:stats startedAt=${jobs.startedAt}\nrab:workspace-provisioner:stats ${JSON.stringify(prov)}`);
+    assert(prov.startedAt && jobs.startedAt, 'missing fields');
     // The provisioner's startedAt never lands in the jobs hash: sample it 6 times over 30 s (provisioner writes every 5 s).
     const seen = new Set();
     for (let i = 0; i < 6; i += 1) {
