@@ -3,7 +3,6 @@ import { DataSource, EntityManager } from 'typeorm';
 import { SEARCH_PATH_TRAP_VAR } from './business-tables';
 import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
 import { bindGucsSql, TenantContextService, TenantSessionRoleError } from './tenant-context.service';
-import { EnvironmentService } from '../environment/environment.service';
 
 /** C2-0: a canonical workspace id; the HWS-on schema below (workspace_deadbeef…) is its registry name, as businessTables requires. */
 const WS_ID = 'deadbeef-dead-beef-dead-beefdeadbeef';
@@ -35,7 +34,7 @@ describe('TenantContextService', () => {
   // preceded by RESET ROLE (call 1).
   const BIND_GUCS_SQL =
     `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), current_user::text AS cu, session_user::text AS su`;
-  // T-1 / ST-01: when the schema is known before the bind (HWS off, or HWS on with no workspace) search_path is the
+  // T-1 / ST-01: when the schema is known before the bind (no workspace: 'core') search_path is the
   // sixth set_config of the SAME SELECT, bound as $6 — never a separate statement. ST-02 adds transaction_read_only.
   const BIND_WITH_PATH_SQL =
     `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('search_path', $6, true), current_user::text AS cu, session_user::text AS su`;
@@ -58,10 +57,6 @@ describe('TenantContextService', () => {
     } as unknown as DataSource;
   }
 
-  function buildEnvironment(hwsEnabled: boolean) {
-    return { get: jest.fn().mockReturnValue(hwsEnabled) } as unknown as EnvironmentService;
-  }
-
   function buildSchemaResolver(resolved?: string | Error) {
     const resolve =
       resolved instanceof Error ? jest.fn().mockRejectedValue(resolved) : jest.fn().mockResolvedValue(resolved ?? 'workspace_deadbeefdeadbeefdeadbeefdeadbeef');
@@ -71,7 +66,7 @@ describe('TenantContextService', () => {
   it('binds organisationId, workspaceId, userId, role and actorType via set_config inside the transaction, in one round trip', async () => {
     const manager = buildManager();
     const dataSource = buildDataSource(manager);
-    const service = new TenantContextService(dataSource, buildSchemaResolver(), buildEnvironment(false));
+    const service = new TenantContextService(dataSource, buildSchemaResolver());
 
     await service.runInTenantContext(
       { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
@@ -80,17 +75,14 @@ describe('TenantContextService', () => {
 
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(manager.query).toHaveBeenNthCalledWith(1, 'RESET ROLE');
-    expect(manager.query).toHaveBeenNthCalledWith(
-      2,
-      BIND_WITH_PATH_SQL,
-      ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core'],
-    );
-    expect(manager.query).toHaveBeenCalledTimes(2);
+    expect(manager.query).toHaveBeenNthCalledWith(2, BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']);
+    expect(manager.query).toHaveBeenNthCalledWith(3, SEARCH_PATH_SQL, ['workspace_deadbeefdeadbeefdeadbeefdeadbeef']);
+    expect(manager.query).toHaveBeenCalledTimes(3);
   });
 
   it('binds an empty string, not the literal "null", for a platform actor with no organisation or workspace', async () => {
     const manager = buildManager();
-    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
 
     await service.runInTenantContext(
       { organisationId: null, workspaceId: null, userId: 'super-1', role: 'SUPER_ADMIN' },
@@ -107,7 +99,7 @@ describe('TenantContextService', () => {
 
   it('binds rab.actor_type = "worker" only when the context explicitly sets actorType — never for a human request', async () => {
     const manager = buildManager();
-    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
 
     await service.runInTenantContext(
       { organisationId: 'org-1', workspaceId: WS_ID, userId: '', role: '', actorType: 'worker' },
@@ -115,18 +107,15 @@ describe('TenantContextService', () => {
     );
 
     expect(manager.query).toHaveBeenNthCalledWith(1, 'RESET ROLE');
-    expect(manager.query).toHaveBeenNthCalledWith(
-      2,
-      BIND_WITH_PATH_SQL,
-      ['org-1', WS_ID, '', '', 'worker', 'core'],
-    );
+    expect(manager.query).toHaveBeenNthCalledWith(2, BIND_GUCS_SQL, ['org-1', WS_ID, '', '', 'worker']);
   });
 
   it('resets the shift-team roster capability to empty on every bind, with exactly five client-derived parameters', async () => {
     const manager = buildManager();
-    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+    const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
 
-    await service.runInTenantContext({ organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'STAFF' }, async () => undefined);
+    // No workspace: the folded shape ($6 = 'core'), the bind with the most parameters.
+    await service.runInTenantContext({ organisationId: 'org-1', workspaceId: null, userId: 'user-1', role: 'STAFF' }, async () => undefined);
 
     const [sql, params] = (manager.query as jest.Mock).mock.calls[1] as [string, unknown[]];
     expect(sql).toContain(`set_config('rab.team_shift_id', '', true)`);
@@ -134,12 +123,12 @@ describe('TenantContextService', () => {
     // T-1: $1-$5 are the five client-derived values; $6 is the server constant 'core' (search_path), nothing beyond it.
     expect(sql).not.toMatch(/\$7/);
     expect(params).toHaveLength(6);
-    expect(params.slice(0, 5)).toEqual(['org-1', WS_ID, 'user-1', 'STAFF', '']);
+    expect(params.slice(0, 5)).toEqual(['org-1', '', 'user-1', 'STAFF', '']);
     expect(params[5]).toBe('core');
   });
 
   it('returns the callback result', async () => {
-    const service = new TenantContextService(buildDataSource(buildManager()), buildSchemaResolver(), buildEnvironment(false));
+    const service = new TenantContextService(buildDataSource(buildManager()), buildSchemaResolver());
 
     const result = await service.runInTenantContext(
       { organisationId: 'org-1', workspaceId: null, userId: 'user-1', role: 'STAFF' },
@@ -152,25 +141,25 @@ describe('TenantContextService', () => {
     expect(result).toBe(42);
   });
 
-  // HWS runtime cutover (Part 2/4): search_path is always set explicitly, transaction-local, in exactly one of three
-  // mutually exclusive ways — never a 'workspace, core' fallback chain.
+  // HWS runtime cutover (Part 2/4; Part C4: the only mode): search_path is always set explicitly, transaction-local, in
+  // exactly one of two mutually exclusive ways — never a 'workspace, core' fallback chain.
   describe('HWS runtime cutover — search_path binding', () => {
-    it('binds search_path to "core" when HWS_RUNTIME_ENABLED is false, regardless of ctx.workspaceId', async () => {
+    it('Part C4: there is no switch — the service takes no EnvironmentService and a workspace always routes to its schema', async () => {
+      expect(TenantContextService.length).toBeLessThanOrEqual(3); // dataSource, schemaResolver, optional replica
       const manager = buildManager();
       const schemaResolver = buildSchemaResolver();
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(false));
-
-      await service.runInTenantContext({ organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' }, async () => undefined);
-
-      expect(schemaResolver.resolve).not.toHaveBeenCalled();
-      expect(manager.query).toHaveBeenNthCalledWith(2, BIND_WITH_PATH_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core']);
-      expect(manager.query).toHaveBeenCalledTimes(2);
+      await new TenantContextService(buildDataSource(manager), schemaResolver).runInTenantContext(
+        { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
+        async () => undefined,
+      );
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      expect((manager.query as jest.Mock).mock.calls.some(([, params]) => Array.isArray(params) && params.includes('core'))).toBe(false);
     });
 
-    it('binds search_path to "core" when HWS_RUNTIME_ENABLED is true but ctx.workspaceId is null (a workspace-less actor)', async () => {
+    it('binds search_path to "core" when ctx.workspaceId is null (a workspace-less actor)', async () => {
       const manager = buildManager();
       const schemaResolver = buildSchemaResolver();
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
 
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: null, userId: 'ceo-1', role: 'CEO' }, async () => undefined);
 
@@ -179,10 +168,10 @@ describe('TenantContextService', () => {
       expect(manager.query).toHaveBeenCalledTimes(2);
     });
 
-    it('resolves the trusted physical schema and binds search_path to exactly that schema when HWS_RUNTIME_ENABLED is true and ctx.workspaceId is set', async () => {
+    it('resolves the trusted physical schema and binds search_path to exactly that schema when ctx.workspaceId is set', async () => {
       const manager = buildManager();
       const schemaResolver = buildSchemaResolver('workspace_deadbeefdeadbeefdeadbeefdeadbeef');
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
 
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' }, async () => undefined);
 
@@ -199,15 +188,15 @@ describe('TenantContextService', () => {
         seen.push((m as EntityManager & { boundSchema?: string }).boundSchema);
       };
 
-      const off = buildManager();
-      await new TenantContextService(buildDataSource(off), buildSchemaResolver(), buildEnvironment(false)).runInTenantContext(
-        { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
+      const noWorkspace = buildManager();
+      await new TenantContextService(buildDataSource(noWorkspace), buildSchemaResolver()).runInTenantContext(
+        { organisationId: 'org-1', workspaceId: null, userId: 'user-1', role: 'MANAGER' },
         body,
       );
-      expect(off.query).toHaveBeenNthCalledWith(2, BIND_WITH_PATH_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', '']);
+      expect(noWorkspace.query).toHaveBeenNthCalledWith(2, BIND_WITH_PATH_SQL, ['org-1', '', 'user-1', 'MANAGER', '', '']);
 
       const on = buildManager();
-      await new TenantContextService(buildDataSource(on), buildSchemaResolver('workspace_deadbeefdeadbeefdeadbeefdeadbeef'), buildEnvironment(true)).runInTenantContext(
+      await new TenantContextService(buildDataSource(on), buildSchemaResolver('workspace_deadbeefdeadbeefdeadbeefdeadbeef')).runInTenantContext(
         { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
         body,
       );
@@ -219,7 +208,7 @@ describe('TenantContextService', () => {
       const manager = buildManager();
       const routingError = new WorkspaceRoutingError('not-ready');
       const schemaResolver = buildSchemaResolver(routingError);
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
       const callback = jest.fn();
 
       await expect(
@@ -237,14 +226,14 @@ describe('TenantContextService', () => {
   describe('pool safety — RESET ROLE and current_user = session_user', () => {
     it('runs RESET ROLE as the first statement of every tenant transaction, before the tenant is bound', async () => {
       const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: null, userId: 'u', role: 'MANAGER' }, async () => undefined);
       expect((manager.query as jest.Mock).mock.calls[0]).toEqual(['RESET ROLE']);
     });
 
     it('fails closed (no callback) when the session still acts as another role after the reset', async () => {
       const manager = buildManager('rab_secure_owner');
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
       const callback = jest.fn();
       await expect(service.runInTenantContext({ organisationId: 'org-1', workspaceId: null, userId: 'u', role: 'MANAGER' }, callback)).rejects.toThrow(
         TenantSessionRoleError,
@@ -254,7 +243,7 @@ describe('TenantContextService', () => {
 
     it('applies the same reset and check to bindCoreIdentityGucs (the auth security snapshot path)', async () => {
       const manager = buildManager('crewflow');
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
       await expect(service.bindCoreIdentityGucs(manager, { organisationId: 'org-1', workspaceId: null, userId: 'u', role: 'MANAGER' })).rejects.toThrow(
         TenantSessionRoleError,
       );
@@ -265,46 +254,28 @@ describe('TenantContextService', () => {
   // Section 1 of the runtime cutover: the canonical fail-closed boundary for workspace-business (the 15 physical
   // tables). Distinct from runInTenantContext precisely in that case 3 (no workspace → 'core') does not exist here.
   describe('runInWorkspaceContext — the workspace-business boundary', () => {
-    it('fails closed with a missing-context WorkspaceRoutingError when ctx.workspaceId is null, in either HWS mode', async () => {
-      for (const hwsEnabled of [false, true]) {
-        const manager = buildManager();
-        const dataSource = buildDataSource(manager);
-        const schemaResolver = buildSchemaResolver();
-        const service = new TenantContextService(dataSource, schemaResolver, buildEnvironment(hwsEnabled));
-        const callback = jest.fn();
-
-        await expect(
-          service.runInWorkspaceContext({ organisationId: 'org-1', workspaceId: null, userId: 'ceo-1', role: 'CEO' }, callback),
-        ).rejects.toThrow(WorkspaceRoutingError);
-
-        expect(callback).not.toHaveBeenCalled();
-        // The transaction itself is never opened: the check runs before dataSource.transaction is called, so no
-        // connection is taken from the pool for a request this boundary is going to refuse anyway.
-        expect(dataSource.transaction).not.toHaveBeenCalled();
-        expect(schemaResolver.resolve).not.toHaveBeenCalled();
-      }
-    });
-
-    it('binds search_path to "core" when HWS_RUNTIME_ENABLED is false, even with a workspace bound (legacy/compat: workspace tables still live in core)', async () => {
+    it('fails closed with a missing-context WorkspaceRoutingError when ctx.workspaceId is null', async () => {
       const manager = buildManager();
+      const dataSource = buildDataSource(manager);
       const schemaResolver = buildSchemaResolver();
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(false));
+      const service = new TenantContextService(dataSource, schemaResolver);
+      const callback = jest.fn();
 
-      const result = await service.runInWorkspaceContext(
-        { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
-        async (_manager, schema) => schema,
-      );
+      await expect(
+        service.runInWorkspaceContext({ organisationId: 'org-1', workspaceId: null, userId: 'ceo-1', role: 'CEO' }, callback),
+      ).rejects.toThrow(WorkspaceRoutingError);
 
+      expect(callback).not.toHaveBeenCalled();
+      // The transaction itself is never opened: the check runs before dataSource.transaction is called, so no
+      // connection is taken from the pool for a request this boundary is going to refuse anyway.
+      expect(dataSource.transaction).not.toHaveBeenCalled();
       expect(schemaResolver.resolve).not.toHaveBeenCalled();
-      expect(manager.query).toHaveBeenNthCalledWith(2, BIND_WITH_PATH_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core']);
-      expect(manager.query).toHaveBeenCalledTimes(2);
-      expect(result).toBe('core');
     });
 
-    it('resolves and binds the physical workspace schema when HWS_RUNTIME_ENABLED is true, and hands it to the callback', async () => {
+    it('resolves and binds the physical workspace schema, and hands it to the callback (never core)', async () => {
       const manager = buildManager();
       const schemaResolver = buildSchemaResolver('workspace_deadbeefdeadbeefdeadbeefdeadbeef');
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
 
       const result = await service.runInWorkspaceContext(
         { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
@@ -320,7 +291,7 @@ describe('TenantContextService', () => {
     it('fails closed on a not-READY workspace without ever invoking the callback', async () => {
       const manager = buildManager();
       const schemaResolver = buildSchemaResolver(new WorkspaceRoutingError('not-ready'));
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
       const callback = jest.fn();
 
       await expect(
@@ -336,17 +307,18 @@ describe('TenantContextService', () => {
   // manager, so it does not appear here: it is covered by owner-login-guards.integration.spec.ts.
   describe('T-1: exact statement sequence', () => {
     const CTX = { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' };
+    const NO_WS = { ...CTX, workspaceId: null };
     const WS_SCHEMA = 'workspace_deadbeefdeadbeefdeadbeefdeadbeef';
     const calls = (manager: EntityManager) => (manager.query as jest.Mock).mock.calls as Array<[string, unknown[]?]>;
 
-    it('HWS off: RESET ROLE, then ONE SELECT carrying search_path = core; no second set_config, no READ ONLY', async () => {
+    it('no workspace: RESET ROLE, then ONE SELECT carrying search_path = core; no second set_config, no READ ONLY', async () => {
       const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
-      await service.runInTenantContext(CTX, async () => undefined);
-      expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_WITH_PATH_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core']]]);
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
+      await service.runInTenantContext(NO_WS, async () => undefined);
+      expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_WITH_PATH_SQL, ['org-1', '', 'user-1', 'MANAGER', '', 'core']]]);
     });
 
-    it('HWS on with a workspace: RESET ROLE, the bind (no path), resolve, then the separate search_path', async () => {
+    it('with a workspace: RESET ROLE, the bind (no path), resolve, then the separate search_path', async () => {
       const manager = buildManager();
       const order: string[] = [];
       (manager.query as jest.Mock).mockImplementation(async (sql: string) => {
@@ -359,43 +331,44 @@ describe('TenantContextService', () => {
           return WS_SCHEMA;
         }),
       } as unknown as SchemaResolverService;
-      const service = new TenantContextService(buildDataSource(manager), schemaResolver, buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(manager), schemaResolver);
       await service.runInTenantContext(CTX, async () => undefined);
       expect(order).toEqual(['RESET ROLE', BIND_GUCS_SQL, '<resolve>', SEARCH_PATH_SQL]);
       expect(calls(manager)[2]).toEqual([SEARCH_PATH_SQL, [WS_SCHEMA]]);
     });
 
-    it('readOnly (HWS off): transaction_read_only is in the SAME SELECT as the identity GUCs and the path', async () => {
-      for (const run of ['tenant', 'workspace'] as const) {
-        const manager = buildManager();
-        const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
-        if (run === 'tenant') await service.runInTenantContext(CTX, async () => undefined, { readOnly: true });
-        else await service.runInWorkspaceContext(CTX, async () => undefined, { readOnly: true });
-        expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_WITH_PATH_READ_ONLY_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core']]]);
-      }
+    it('readOnly (no workspace): transaction_read_only is in the SAME SELECT as the identity GUCs and the path', async () => {
+      const manager = buildManager();
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
+      await service.runInTenantContext(NO_WS, async () => undefined, { readOnly: true });
+      expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_WITH_PATH_READ_ONLY_SQL, ['org-1', '', 'user-1', 'MANAGER', '', 'core']]]);
     });
 
-    it('readOnly (HWS on with a workspace): read-only in the bind, BEFORE the registry lookup; search_path still separate', async () => {
-      const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(WS_SCHEMA), buildEnvironment(true));
-      await service.runInTenantContext(CTX, async () => undefined, { readOnly: true });
-      expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_READ_ONLY_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']], [SEARCH_PATH_SQL, [WS_SCHEMA]]]);
+    it('readOnly (with a workspace): read-only in the bind, BEFORE the registry lookup; search_path still separate', async () => {
+      for (const run of ['tenant', 'workspace'] as const) {
+        const manager = buildManager();
+        const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(WS_SCHEMA));
+        if (run === 'tenant') await service.runInTenantContext(CTX, async () => undefined, { readOnly: true });
+        else await service.runInWorkspaceContext(CTX, async () => undefined, { readOnly: true });
+        expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_READ_ONLY_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']], [SEARCH_PATH_SQL, [WS_SCHEMA]]]);
+      }
     });
 
     it('Admin Inspect (CF-02) is unchanged: its own SET TRANSACTION READ ONLY stays the first statement', async () => {
       const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(WS_SCHEMA));
       await service.runInTenantContext({ ...CTX, inspectedBy: 'admin-1' } as never, async () => undefined);
       expect(calls(manager)).toEqual([
         ['SET TRANSACTION READ ONLY'],
         ['RESET ROLE'],
-        [BIND_WITH_PATH_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '', 'core']],
+        [BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']],
+        [SEARCH_PATH_SQL, [WS_SCHEMA]],
       ]);
     });
 
     it('bindCoreIdentityGucs (the auth security snapshot) still binds no search_path and no read-only flag', async () => {
       const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
       await service.bindCoreIdentityGucs(manager, { organisationId: 'org-1', workspaceId: null, userId: 'u', role: 'MANAGER' });
       expect(calls(manager)).toEqual([['RESET ROLE'], [BIND_GUCS_SQL, ['org-1', '', 'u', 'MANAGER', '']]]);
     });
@@ -416,7 +389,7 @@ describe('TenantContextService', () => {
       const payloads = ["MANAGER'; SET ROLE rab_secure_owner; --", "x', false); SELECT set_config('search_path', 'public', false); --", 'core, public', '$6'];
       for (const payload of payloads) {
         const manager = buildManager();
-        const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(false));
+        const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
         await service.runInTenantContext({ organisationId: payload, workspaceId: null, userId: payload, role: payload }, async () => undefined);
         expect(calls(manager)[1]).toEqual([BIND_WITH_PATH_SQL, [payload, '', payload, payload, '', 'core']]);
       }
@@ -424,9 +397,9 @@ describe('TenantContextService', () => {
   });
 
   // T-1 framing-count guard: a counting fake DataSource counts TypeORM's own START TRANSACTION / COMMIT as statements, so
-  // the whole TypeORM-issued framing of one tenant transaction is visible. Production shape (HWS off) and the Worker's
-  // read-only scans must stay at <= 4 (START, RESET ROLE, the one binding SELECT, COMMIT). A regression that adds a round
-  // trip fails here. (The pool-checkout RESET ROLE is the fifth, outside TypeORM; pg_stat_statements is the ground truth.)
+  // the whole TypeORM-issued framing of one tenant transaction is visible. A workspace-less transaction must stay at 4
+  // (START, RESET ROLE, the one binding SELECT, COMMIT); a workspace transaction at 5 (+ the separate search_path after the
+  // registry lookup; Part C4: the only shape for workspace business data). A regression that adds a round trip fails here. (The pool-checkout RESET ROLE is the fifth, outside TypeORM; pg_stat_statements is the ground truth.)
   describe('T-1: framing-count guard', () => {
     function countingDataSource(manager: EntityManager) {
       const framing: string[] = [];
@@ -454,21 +427,18 @@ describe('TenantContextService', () => {
     const CTX = { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' };
 
     it.each([
-      ['API runInTenantContext, HWS off', 'tenant', undefined],
-      ['API runInWorkspaceContext, HWS off', 'workspace', undefined],
-      ['Worker scan (readOnly), HWS off', 'tenant', { readOnly: true }],
-      ['Worker scan (readOnly) via runInWorkspaceContext, HWS off', 'workspace', { readOnly: true }],
-    ] as const)('%s: at most 4 framing statements', async (_label, entry, options) => {
+      ['API runInTenantContext, no workspace', undefined],
+      ['Worker scan (readOnly), no workspace', { readOnly: true }],
+    ] as const)('%s: at most 4 framing statements', async (_label, options) => {
       const manager = buildManager();
       const c = countingDataSource(manager);
-      const service = new TenantContextService(c.dataSource, buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(c.dataSource, buildSchemaResolver());
       const body = async (m: EntityManager) => {
         await c.enter();
         await m.query('SELECT 1 /* business */');
         c.leave();
       };
-      if (entry === 'tenant') await service.runInTenantContext(CTX, body, options);
-      else await service.runInWorkspaceContext(CTX, body, options);
+      await service.runInTenantContext({ ...CTX, workspaceId: null }, body, options);
       expect(c.framing).toHaveLength(4);
       expect(c.framing[0]).toBe('START TRANSACTION');
       expect(c.framing[1]).toBe('RESET ROLE');
@@ -478,20 +448,27 @@ describe('TenantContextService', () => {
       expect(c.framing).not.toContain(SEARCH_PATH_SQL);
     });
 
-    it('Admin Inspect: 5 (its own first-statement READ ONLY is kept on purpose)', async () => {
+    it('Admin Inspect: 6 with a workspace (its own first-statement READ ONLY is kept on purpose)', async () => {
       const manager = buildManager();
       const c = countingDataSource(manager);
-      const service = new TenantContextService(c.dataSource, buildSchemaResolver(), buildEnvironment(false));
+      const service = new TenantContextService(c.dataSource, buildSchemaResolver());
       await service.runInTenantContext({ ...CTX, inspectedBy: 'admin-1' } as never, async () => undefined);
-      expect(c.framing).toEqual(['START TRANSACTION', 'SET TRANSACTION READ ONLY', 'RESET ROLE', BIND_WITH_PATH_SQL, 'COMMIT']);
+      expect(c.framing).toEqual(['START TRANSACTION', 'SET TRANSACTION READ ONLY', 'RESET ROLE', BIND_GUCS_SQL, SEARCH_PATH_SQL, 'COMMIT']);
     });
 
-    it('HWS on with a workspace: 5 plus the registry lookup (search_path cannot be folded before the GUCs exist)', async () => {
+    it.each([
+      ['API runInTenantContext', 'tenant', undefined, BIND_GUCS_SQL],
+      ['API runInWorkspaceContext', 'workspace', undefined, BIND_GUCS_SQL],
+      ['Worker scan (readOnly)', 'tenant', { readOnly: true }, BIND_READ_ONLY_SQL],
+      ['Worker scan (readOnly) via runInWorkspaceContext', 'workspace', { readOnly: true }, BIND_READ_ONLY_SQL],
+    ] as const)('%s with a workspace: 5 (search_path cannot be folded before the GUCs exist)', async (_label, entry, options, bind) => {
       const manager = buildManager();
       const c = countingDataSource(manager);
-      const service = new TenantContextService(c.dataSource, buildSchemaResolver(), buildEnvironment(true));
-      await service.runInTenantContext(CTX, async () => undefined, { readOnly: true });
-      expect(c.framing).toEqual(['START TRANSACTION', 'RESET ROLE', BIND_READ_ONLY_SQL, SEARCH_PATH_SQL, 'COMMIT']);
+      const service = new TenantContextService(c.dataSource, buildSchemaResolver());
+      if (entry === 'tenant') await service.runInTenantContext(CTX, async () => undefined, options);
+      else await service.runInWorkspaceContext(CTX, async () => undefined, options);
+      expect(c.framing).toEqual(['START TRANSACTION', 'RESET ROLE', bind, SEARCH_PATH_SQL, 'COMMIT']);
+      expect(c.framing).not.toContain('SET TRANSACTION READ ONLY');
     });
   });
 
@@ -500,14 +477,12 @@ describe('TenantContextService', () => {
     const WS = 'workspace_deadbeefdeadbeefdeadbeefdeadbeef';
 
     it.each([
-      ['runInTenantContext, HWS off', 'tenant', false, CTX, 'core'],
-      ['runInTenantContext, HWS on, no workspace', 'tenant', true, { ...CTX, workspaceId: null }, 'core'],
-      ['runInTenantContext, HWS on, workspace', 'tenant', true, CTX, WS],
-      ['runInWorkspaceContext, HWS off', 'workspace', false, CTX, 'core'],
-      ['runInWorkspaceContext, HWS on', 'workspace', true, CTX, WS],
-    ] as const)('%s', async (_label, entry, hws, ctx, expected) => {
+      ['runInTenantContext, no workspace', 'tenant', { ...CTX, workspaceId: null }, 'core'],
+      ['runInTenantContext, workspace', 'tenant', CTX, WS],
+      ['runInWorkspaceContext', 'workspace', CTX, WS],
+    ] as const)('%s', async (_label, entry, ctx, expected) => {
       const manager = buildManager();
-      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver(), buildEnvironment(hws));
+      const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
       let received: (EntityManager & { boundSchema?: string }) | undefined;
       const body = async (m: EntityManager) => {
         received = m;
@@ -525,7 +500,7 @@ describe('TenantContextService', () => {
     it('a failed schema binding fails the transaction closed: the callback never runs', async () => {
       const { bindEntityManagerToSchema } = jest.requireMock('./schema-bound-entity-manager') as { bindEntityManagerToSchema: jest.Mock };
       bindEntityManagerToSchema.mockRejectedValueOnce(new Error('bind refused'));
-      const service = new TenantContextService(buildDataSource(buildManager()), buildSchemaResolver(), buildEnvironment(true));
+      const service = new TenantContextService(buildDataSource(buildManager()), buildSchemaResolver());
       const body = jest.fn();
       await expect(service.runInWorkspaceContext(CTX, body)).rejects.toThrow('bind refused');
       expect(body).not.toHaveBeenCalled();

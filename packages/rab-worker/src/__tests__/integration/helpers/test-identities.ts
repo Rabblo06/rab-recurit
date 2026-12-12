@@ -371,6 +371,18 @@ export class TestIdentityFactory {
   }
 
   /** Written via `rab_owner`: `platform_admin`'s write policy needs an ACTING admin, impossible for a first grant — same as the real bootstrap CLI. */
+  /**
+   * Owner decision 101: an EXPLICIT per-user `grant` of `manager.manage`, what a workspace-less caller (an org admin, a CEO
+   * with no workspace) needs for the organisation-admin routes (the same as rab-server's helper of this name).
+   */
+  async grantExplicitOrgAdmin(identity: Pick<TestIdentity, 'userId' | 'organisationId'>): Promise<void> {
+    await this.infra.adminDataSource.manager.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect)
+       SELECT $1, id, $2, 'grant' FROM core.permission WHERE key = 'manager.manage'`,
+      [identity.userId, identity.organisationId],
+    );
+  }
+
   async grantPlatformAdmin(userId: string): Promise<void> {
     await this.infra.adminDataSource.manager.query(`INSERT INTO core.platform_admin (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [userId]);
   }

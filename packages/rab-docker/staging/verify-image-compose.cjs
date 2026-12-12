@@ -77,8 +77,8 @@ const RUNTIME_KEYS = [
  * 2026-11-20) is compared in the reference render only (both files commit ${AI_ENABLED:-false}, so both render false there);
  * in the deployed model it is the operator's compose.env value: exactly true or false, the same on both services.
  */
-const PINNED_ENV = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'AI_ENABLED', 'HWS_RUNTIME_ENABLED', 'CREWFLOW_HWS_CUTOVER_BACKUP_MARKER', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX',
-  'S3_FORCE_PATH_STYLE', 'S3_SERVER_SIDE_ENCRYPTION', 'CREWFLOW_PROVISIONER_ENABLED', 'WORKSPACE_PROVISIONER_INTERVAL_SECONDS',
+const PINNED_ENV = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'AI_ENABLED', 'CREWFLOW_HWS_CUTOVER_BACKUP_MARKER', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX',
+  'S3_FORCE_PATH_STYLE', 'S3_SERVER_SIDE_ENCRYPTION', 'CREWFLOW_PROVISIONER_ENABLED',
   'PG_POOL_MAX_CONNECTIONS', 'WORKER_SCHEDULER', 'CREWFLOW_MIGRATE_ON_START', 'CREWFLOW_MIGRATION_APPROVAL_MODE',
   'DISABLE_DB_MIGRATIONS', 'DISABLE_CRON_JOBS_REGISTRATION',
   'CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS', 'WORKER_FAST_PUBLISH_NOTIFY', 'WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS',
@@ -99,7 +99,7 @@ const pinnedEnvValue = (env, key) => (BLANK_IS_UNSET_PINNED_ENV.includes(key) &&
  * compose files (PINNED_ENV alone would accept the two files drifting together). The API registers the email scheduler with
  * its own interval and the consume-only Worker never compares intervals, so the two services must agree.
  */
-const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30' });
+const NOTIFICATION_DELIVERY = Object.freeze({ WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
  * Phase D switches (owner decision 2026-11-06): timer triggers on for all four (listed) kinds and the safety-sweep
  * intervals, committed on rab-api AND rab-worker with exactly these values in both compose files, for the same reason as
@@ -115,19 +115,19 @@ const PHASE_D_SWITCHES = Object.freeze({
 });
 const PHASE_D_UNCHANGED = Object.freeze({ WORKER_SHIFT_MONITOR_INTERVAL_SECONDS: '300', WORKER_SHIFT_SCAN_MODE: 'separate' });
 /**
- * Pay-statement dispatch sweep (owner decision 2026-11-11, Phase X J1a): 30 s, committed on rab-api AND rab-worker with
+ * Pay-statement dispatch safety sweep (owner decision 2026-11-11, Phase X J1a; idle-quiet B1): 300 s, committed on rab-api AND rab-worker with
  * exactly this value in both compose files, for the same reason as the email sweep. Mirrors STATEMENT_DISPATCH in
  * scripts/compose-owner-login.cjs (a test asserts the two agree).
  */
-const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '30' });
+const STATEMENT_DISPATCH = Object.freeze({ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '300' });
 /**
- * Phase X J2 (S0-J SJ-03): once PUSH_ENABLED / REALTIME_ENABLED is on, the sweep rule applies. Push: 30 s committed on
+ * Phase X J2 (S0-J SJ-03): once PUSH_ENABLED / REALTIME_ENABLED is on, the sweep rule applies. Push: 300 s (idle-quiet B1 safety sweep) committed on
  * rab-api AND rab-worker (owner rule 2026-11-06). Realtime: no owner value yet, so only "identical on both" (`value: null`).
  * The switch must be the same on both services, and neither interval may come from an env file. Mirrors FEATURE_SWEEPS in
  * scripts/compose-owner-login.cjs (a test asserts the two agree).
  */
 const FEATURE_SWEEPS = Object.freeze({
-  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '30', decision: 'owner rule 2026-11-06' }),
+  PUSH_ENABLED: Object.freeze({ key: 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', value: '300', decision: 'owner rule 2026-11-06, idle-quiet B1' }),
   REALTIME_ENABLED: Object.freeze({ key: 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS', value: null, decision: 'value not yet decided by the owner' }),
 });
 const switchedOn = (v) => String(v ?? '') === 'true';
@@ -478,6 +478,7 @@ function checkVariant(variant, production, variantFiles = variant) {
   if (stable(names) !== stable(expected)) fail(`services are ${names.join(',')}; expected exactly ${expected.join(',')}`);
   // PR #125 option A: db-setup is the same one-shot in both files, and the app services never hold a database URL.
   for (const pr of optionAProblems(services)) fail(pr);
+  for (const pr of retiredHwsSwitchProblems(services, '')) fail(pr);
   for (const pr of optionAProblems(production?.services ?? {}, ' in docker-compose.production.yml')) fail(pr);
   // Security review L3: volumes_from, secrets/configs, Docker-volume-store binds, tmpfs, rab-redis's uid (one definition).
   for (const pr of credentialMountProblems(services)) fail(pr);
@@ -752,30 +753,27 @@ function hostBindProblems(services, where, rootDir) {
   return out;
 }
 
-/** Release 0.7.0: the first release whose image runs the HWS cutover; HWS_RUNTIME_ENABLED=true needs at least this image. */
-const HWS_MIN_IMAGE_VERSION = '0.7.0';
 const HWS_CUTOVER_BACKUP_TARGET = '/run/crewflow/hws-cutover-backup';
-const versionAtLeast = (v, min) => {
-  const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(v ?? ''));
-  const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(min);
-  if (!a || !b) return false;
-  for (let i = 1; i <= 3; i += 1) if (Number(a[i]) !== Number(b[i])) return Number(a[i]) > Number(b[i]);
-  return true;
-};
 
 /**
- * Security review of the 0.7.0 release PR, M1: HWS on is tied to an image that runs the HWS cutover. Refuses
- * HWS_RUNTIME_ENABLED=true on rab-api / rab-worker unless the resolved image's baked CREWFLOW_APP_VERSION (Dockerfile ENV,
- * read with `docker image inspect` by the caller) is at least 0.7.0. Unknown version = refused (fail closed). Pure.
+ * Part C4 (owner decision 2026-12-11): HWS_RUNTIME_ENABLED is retired. One schema per workspace is the only mode and every
+ * process (API, Worker, provisioner) refuses to start while the variable is set, whatever its value ("true" included). So
+ * no service of a compose model may carry it: refused here before the release crash-loops. Replaces the 0.7.0 M1 image
+ * rule (HWS on needed a 0.7.0+ image), which had nothing left to decide. Pure.
  */
-function hwsImageProblems(services, imageAppVersion, where) {
+const RETIRED_SWITCHES = Object.freeze([
+  ['HWS_RUNTIME_ENABLED', 'one schema per workspace is the only mode'],
+  // Part C4 (owner decision 2026-12-11): workspace schemas are built only on the server; the Worker's provisioning sweep
+  // and its interval are gone, and every process refuses the variable by name (formerly pinned to production's 300).
+  ['WORKSPACE_PROVISIONER_INTERVAL_SECONDS', 'workspace schemas are built only on the server; the Worker no longer provisions'],
+]);
+function retiredHwsSwitchProblems(services, where) {
   const out = [];
-  for (const name of ['rab-api', 'rab-worker']) {
-    const svc = services?.[name];
-    if (!svc || String(envOf(svc).HWS_RUNTIME_ENABLED ?? '').trim().toLowerCase() !== 'true') continue;
-    const version = typeof imageAppVersion === 'function' ? imageAppVersion(String(svc.image ?? '')) : null;
-    if (!versionAtLeast(version, HWS_MIN_IMAGE_VERSION)) {
-      out.push(`${name}: HWS_RUNTIME_ENABLED=true needs a ${HWS_MIN_IMAGE_VERSION} or later image (the release that runs the HWS cutover)${where}; the image reports CREWFLOW_APP_VERSION=${version ?? 'unknown'}`);
+  for (const name of Object.keys(services ?? {}).sort()) {
+    for (const [key, why] of RETIRED_SWITCHES) {
+      if (Object.prototype.hasOwnProperty.call(envOf(services[name]), key)) {
+        out.push(`${name}: ${key} is retired (Part C4: ${why}; every process refuses to start while it is set)${where}`);
+      }
     }
   }
   return out;
@@ -859,11 +857,11 @@ function backupBindProblems(services, { projectDirectory = null, secretsDir = nu
   return out;
 }
 
-function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = undefined, imageAppVersion = null, projectDirectory = null, secretsDir = null, envFiles = [] } = {}) {
+function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = undefined, projectDirectory = null, secretsDir = null, envFiles = [] } = {}) {
   const problems = [];
   const fail = (m) => problems.push(m);
   const services = merged?.services ?? {};
-  for (const pr of hwsImageProblems(services, imageAppVersion, ' in the deployed model')) fail(pr);
+  for (const pr of retiredHwsSwitchProblems(services, ' in the deployed model')) fail(pr);
   for (const pr of backupBindProblems(services, { projectDirectory, secretsDir, envFiles }, ' in the deployed model')) fail(pr);
   // Credential isolation in the deployed model (the same rules checkVariant applies to the committed file).
   for (const name of ['rab-api', 'rab-worker']) {
@@ -1211,7 +1209,6 @@ function environmentMode(argv) {
       ...pgCaFileEnvironmentProblems(env, projectDirectory),
       ...checkDeployment(model, production, envFileKeys, {
         dockerRoot: dockerRootDir() ?? '/var/lib/docker',
-        imageAppVersion: imageAppVersionOf,
         projectDirectory,
         secretsDir: env.CREWFLOW_SECRETS_DIR ?? null,
         envFiles: envFileArgs.map((f) => path.resolve(f)),
@@ -1219,18 +1216,6 @@ function environmentMode(argv) {
     ],
     lines: images.lines,
   };
-}
-
-/** The resolved image's baked CREWFLOW_APP_VERSION (`docker image inspect`; pull the release first). Null when unknown. */
-function imageAppVersionOf(ref) {
-  if (!ref) return null;
-  try {
-    const envs = JSON.parse(execFileSync('docker', ['image', 'inspect', '--format', '{{json .Config.Env}}', ref], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
-    const hit = (Array.isArray(envs) ? envs : []).find((e) => String(e).startsWith('CREWFLOW_APP_VERSION='));
-    return hit ? String(hit).slice('CREWFLOW_APP_VERSION='.length) : null;
-  } catch {
-    return null;
-  }
 }
 
 if (require.main === module) {
@@ -1258,5 +1243,5 @@ if (require.main === module) {
 }
 
 module.exports = {
-  hwsImageProblems, backupBindProblems, HWS_MIN_IMAGE_VERSION,
+  retiredHwsSwitchProblems, backupBindProblems,
   NOT_THE_APP_LOGIN, PINNED_ENV, BLANK_IS_UNSET_PINNED_ENV, pinnedEnvValue, DB_SERVICE, DB_SETUP_SERVICE, DB_HARDEN_SERVICE, ADMIN_SERVICES, PID1_ENTRYPOINTS, optionAProblems, dbHardenProblems, pid1Problems, checkVariant, checkResolvedImages, checkDeployment, DIGEST_REF, RUNTIME_KEYS, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, featureSweepProblems, composeEnvValue, readEnvFileKeys, pgCaFileEnvironmentProblems, SENTINEL_MIGRATOR_PW, SENTINEL_OPS_PW, SENTINEL_OWNER_PW, renderModels, staticMode };

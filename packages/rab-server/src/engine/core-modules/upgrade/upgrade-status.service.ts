@@ -80,6 +80,35 @@ export function upgradeStateOf(f: { ledgerExists: boolean; appComplete: boolean;
   return 'behind';
 }
 
+/**
+ * §81 (owner-approved 2026-12-10, exactly as reviewed): which organisation-command steps hold organisations back, as step
+ * names and counts only (latest attempt per organisation and step is `failed`; the runner's ORG_HELD_BACK_SQL across every
+ * step). No organisation id, error class or message leaves the database. Read in the `status` scope with no organisation
+ * bound: the state table's select policy then shows every organisation, to rab_secure_owner members only (crewflow_owner);
+ * crewflow_app is refused by grant and by the RESTRICTIVE deny (42501), crewflow by grant.
+ */
+export const HELD_BACK_SUMMARY_SQL = `SELECT x.name AS step, pg_catalog.count(*)::int AS organisations
+  FROM (SELECT DISTINCT ON (s.name, s.organisation_id) s.name, s.status
+          FROM core.upgrade_organisation_step s
+         ORDER BY s.name, s.organisation_id, s.attempt DESC) x
+ WHERE x.status = 'failed'
+ GROUP BY x.name
+ ORDER BY x.name
+ LIMIT 20`;
+
+/** One organisation-command step that holds organisations back (§81): its name and how many organisations. */
+export interface HeldBackStep {
+  step: string;
+  organisations: number;
+}
+
+/** §81: the held-back summary, in one short `status`-scope transaction on a dedicated session. Throws on any read failure. */
+export async function readHeldBackOrganisations(session: UpgradeSession): Promise<HeldBackStep[]> {
+  return withUpgradeScope(session, 'status', async (q) =>
+    ((await q(HELD_BACK_SUMMARY_SQL)) as Array<{ step: string; organisations: number | string }>).map((r) => ({ step: String(r.step), organisations: Number(r.organisations) })),
+  );
+}
+
 /** `registry`: the instance commands per release (default UPGRADE_COMMANDS; integration specs pass their test registry). */
 export async function readUpgradeStatus(session: UpgradeSession, appVersion: string, registry: InstanceRegistry = UPGRADE_COMMANDS): Promise<UpgradeStatus> {
   const empty: UpgradeStatus = { appVersion, state: 'none', step: null, executedByVersion: null, attempt: null, forced: null, at: null };
@@ -176,7 +205,46 @@ export class UpgradeStatusService {
   /** Security review L5: ONE read in flight; concurrent callers on an expired cache share it (one connection, not N). */
   private inFlight: Promise<UpgradeStatus> | null = null;
 
+  /** §81: the held-back summary, held like the status (at most one read per CACHE_MS, only when an admin asks). */
+  private heldBack: { at: number; value: HeldBackStep[] | null } | null = null;
+  private heldBackInFlight: Promise<HeldBackStep[] | null> | null = null;
+
   constructor(private readonly dataSource: DataSource) {}
+
+  /**
+   * §81 (owner decision 2): the organisations held back by an organisation command, per step, for the platform-admin Health
+   * card ONLY. Its one caller is AdminHealthService.probeAll, reached only through report(), which asserts an active platform
+   * admin first (behind the controller's PlatformAdminGuard). Never called by /readyz or on a timer: it reads only when an
+   * admin opens Health and the held value is older than CACHE_MS. `null` = not readable (no table yet, the separated layout's
+   * crewflow_app login, a timeout); the caller then omits the line. Never rejects.
+   */
+  heldBackOrganisations(): Promise<HeldBackStep[] | null> {
+    if (this.heldBack && performance.now() - this.heldBack.at < UpgradeStatusService.CACHE_MS) return Promise.resolve(this.heldBack.value);
+    if (!this.heldBackInFlight) {
+      this.heldBackInFlight = this.readHeldBack().finally(() => {
+        this.heldBackInFlight = null;
+      });
+    }
+    return this.heldBackInFlight;
+  }
+
+  private async readHeldBack(): Promise<HeldBackStep[] | null> {
+    let value: HeldBackStep[] | null;
+    try {
+      const runner = this.dataSource.createQueryRunner();
+      await runner.connect();
+      try {
+        value = await readHeldBackOrganisations(upgradeSessionOf(runner));
+      } finally {
+        await runner.release();
+      }
+    } catch (error) {
+      this.logger.warn(`held-back organisations unavailable (${error instanceof Error ? error.name : 'error'})`);
+      value = null;
+    }
+    this.heldBack = { at: performance.now(), value };
+    return value;
+  }
 
   /** The status, read from the database only when the held value is missing or older than CACHE_MS. */
   async status(): Promise<UpgradeStatus> {

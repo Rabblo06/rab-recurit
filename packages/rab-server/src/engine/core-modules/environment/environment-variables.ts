@@ -1,4 +1,4 @@
-import { Expose, Transform, Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsUrl, IsString, Matches, Max, MaxLength, Min, MinLength, IsNotEmpty, ValidateIf } from 'class-validator';
 
 // Phase A pa-intervals
@@ -6,8 +6,6 @@ import { WORKER_SCAN_INTERVAL_SETTINGS as SCAN_INTERVALS } from './worker-scan-i
 import { TIMER_TRIGGER_KINDS_PATTERN } from '../../worker-shared/timer-trigger.contract';
 // Phase B (B3): the deployment identity's accepted values, from their one definition.
 import { DEPLOYMENT_ENVIRONMENTS, IDENTITY_BOOTSTRAP_VALUE } from '../../../database/deployment-identity/deployment-identity';
-// Part C1: the HWS_RUNTIME_ENABLED default rule (on outside production), in one place (hws-runtime-default.ts).
-import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
 
 /**
  * Wave 1 lane A: a security flag accepts exactly `true`/`false`. Anything else is left as the raw
@@ -16,8 +14,8 @@ import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
  *
  * Phase X3.1 (XR-05 / ENV-01): every on/off switch in this file goes through this one helper, the fourteen that used to
  * read `value === 'true'` included (a typo such as `USER_SESSION_ENFORCEMENT_CUTOVER=True` used to mean false, silently),
- * with two exceptions: HWS_RUNTIME_ENABLED has its own strict resolver (`resolveHwsRuntimeEnabled`, because its unset
- * default depends on NODE_ENV), and AI_AGENTS_ENABLED is loose on purpose (below).
+ * with one exception: AI_AGENTS_ENABLED is loose on purpose (below). (Part C4: HWS_RUNTIME_ENABLED, which had its own
+ * resolver, is removed; one schema per workspace is the only mode and the variable refuses to boot, never-in-runtime-env.ts.)
  * Accepted: exactly `true` or `false`, lower case, no spaces. Unset or empty (`KEY=`) keeps the field's default, because
  * env.validation.ts drops empty values before this runs. Everything else (`True`, `TRUE`, `1`, `0`, `yes`, `on`,
  * ` true`, `flase`) refuses to boot. AI_AGENTS_ENABLED: loose on purpose (see its comment). The compose gate
@@ -369,32 +367,6 @@ export class EnvironmentVariables {
   EMAIL_DELIVERY_ENABLED: boolean = true;
 
   /**
-   * Hyper Workspace runtime routing (one schema per workspace). Part C1 (OWNER-DB-ULTIMATE.md Part C): ON by default
-   * everywhere except production. The rule lives in ONE place, `resolveHwsRuntimeEnabled` (./hws-runtime-default.ts),
-   * shared with the standalone workspace provisioner:
-   *   - "true" / "false": exactly that;
-   *   - unset or empty: true in development and test (NODE_ENV unset = development), FALSE in production (any of NODE_ENV,
-   *     RAB_RUNTIME_ENV, DB_TARGET says production, trimmed, any case; fail safe:
-   *     production must not route to the workspace schemas before the C3 cutover has copied and verified the data; the
-   *     production compose files also pin "false" explicitly);
-   *   - anything else ("yes", "1", "TRUE", ...): refused, the process does not boot.
-   * `@Expose()` makes the transform run for an UNSET key too (class-transformer otherwise skips absent keys and keeps the
-   * field initializer, which cannot see NODE_ENV); the initializer `false` is only the fail-safe value for an instance
-   * built without plainToInstance.
-   * When true: every workspace-scoped business read/write (TenantContextService.runInTenantContext with a non-null
-   * ctx.workspaceId) resolves the caller's physical workspace schema through the registry (fail closed if not READY)
-   * and binds search_path to exactly that schema, transaction-local, before the business callback runs. There is no
-   * core fallback in this mode: a workspace that is not READY refuses the operation rather than silently reading or
-   * writing core.* business tables. Core entities (explicit schema:'core') and explicitly core-qualified raw SQL are
-   * unaffected either way. See docs/HANDOFF.md §32e for the cutover's current status and remaining gaps.
-   */
-  @Expose()
-  @Type(() => String)
-  @Transform(({ value, obj }) => resolveHwsRuntimeEnabled(value, obj as Record<string, unknown>))
-  @IsBoolean({ message: 'HWS_RUNTIME_ENABLED must be exactly true or false (unset = on outside production, off in production)' })
-  HWS_RUNTIME_ENABLED: boolean = false;
-
-  /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache
    * rollout flag. Defaults to false: every request takes the proven, unmodified PostgreSQL-only
    * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it). When true, the SAME
@@ -578,13 +550,30 @@ export class EnvironmentVariables {
   @Max(1000)
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: number = 20;
 
-  /** Cycle interval. 15–1440 minutes; default hourly. */
+  /**
+   * NO LONGER READ (idle-quiet E): outbox retention is a step of the daily retention job (rab-worker
+   * `daily-retention.job.ts`, cadence WORKER_DAILY_RETENTION_INTERVAL_SECONDS). Kept, with its old bounds, only so an
+   * existing deployment that still sets it keeps booting; remove in a later clean-up. NO DEFAULT on purpose:
+   * `ConfigModule.forRoot({ validate })` writes every validated key that is absent from process.env back into process.env,
+   * so a default here made the Worker's retired-setting boot warning fire when nobody had set it.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  OUTBOX_RETENTION_INTERVAL_MINUTES: number = 60;
+  OUTBOX_RETENTION_INTERVAL_MINUTES?: number;
+
+  /**
+   * Idle-quiet E: pause between two delete batches of the daily retention job (token cleanup, outbox purge, AI purge), so
+   * a large backlog drains as a trickle of short transactions instead of back-to-back deletes. 0 = no pause. Default 200 ms.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  RETENTION_BATCH_PAUSE_MS: number = 200;
 
   /**
    * Wave 4/5 (MFA-lane request) — purge of cross-host login handoffs (rab-worker `login-handoff-cleanup.job.ts`, DB5's
@@ -687,6 +676,30 @@ export class EnvironmentVariables {
   @Min(10)
   @Max(3600)
   WORKER_SCHEDULER_RECONCILE_SECONDS: number = 60;
+
+  /**
+   * Idle-quiet B2 (business-scan-planning.contract.ts): `on` (default) — with WORKER_SCHEDULER=bullmq and
+   * WORKER_SHIFT_SCAN_MODE=separate, the nine business scans (offer expiry, manager confirmation deadline, replacement staff,
+   * shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, shift report scheduler, final timesheet)
+   * run at their next due time, after a write that can bring it nearer, and on a long aligned fallback tick, instead of a
+   * fixed short poll; each keeps its WORKER_<JOB>_INTERVAL_SECONDS as the cadence while work is due. `off` is exactly the
+   * pre-B2 behaviour. Must be identical on the API (registers the schedulers) and the Worker. Exactly on or off.
+   */
+  @IsOptional()
+  @IsIn(['on', 'off'], { message: 'WORKER_BUSINESS_SCAN_PLANNING must be exactly on or off' })
+  WORKER_BUSINESS_SCAN_PLANNING: 'on' | 'off' = 'on';
+
+  /**
+   * Idle-quiet B2: the planned business scans' safety-net tick while WORKER_BUSINESS_SCAN_PLANNING is on — the longest a
+   * change that no write woke (lost wake, Redis outage) waits before a scan sees it. Aligned to itself on the epoch so every
+   * planned scan wakes the database at the same instant. 900–3600 s; default 1800. Identical on the API and the Worker.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(900)
+  @Max(3600)
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: number = 1800;
 
   /**
    * XR-10 (Phase X2.5): how long the Worker's SIGTERM drain waits for active jobs and in-flight cycles before it exits
@@ -833,7 +846,9 @@ export class EnvironmentVariables {
   // ───────────────────────── Phase A pa-intervals — worker scan intervals (seconds) ─────────────────────────
   // One key per periodic Worker scan. Defaults = the pre-existing hard-coded cadences (unset ⇒ no behaviour change);
   // bounds and their rationale live in worker-scan-intervals.ts (the single table the Worker also reads). Out of bounds,
-  // non-integer or non-numeric refuses to boot. Read by rab-worker only.
+  // non-integer or non-numeric refuses to boot. Read by rab-worker only. Idle-quiet B1: the five outbox dispatchers (email,
+  // push, realtime, shift statement, report export) are woken by an enqueue after commit; their key is the long safety
+  // sweep (default 300 s, up to 3600 s), and interval mode keeps their old short poll (worker-scan-intervals.ts).
 
   @IsOptional()
   @Type(() => Number)
@@ -908,9 +923,9 @@ export class EnvironmentVariables {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.minSeconds)
-  @Max(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.maxSeconds)
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.defaultSeconds;
+  @Min(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.maxSeconds)
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -1195,12 +1210,16 @@ export class EnvironmentVariables {
   @IsIn(['off', 'report', 'purge'])
   AI_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
 
+  /**
+   * NO LONGER READ (idle-quiet E): AI retention is a step of the daily retention job. Kept so existing deployments boot.
+   * No default, for the same reason as OUTBOX_RETENTION_INTERVAL_MINUTES (ConfigModule's process.env write-back).
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  AI_RETENTION_INTERVAL_MINUTES: number = 60;
+  AI_RETENTION_INTERVAL_MINUTES?: number;
 
   /**
    * Phase D-Q2: the Worker scan that ends AI turns stuck `queued` because their BullMQ job was lost (Redis loss). OFF by

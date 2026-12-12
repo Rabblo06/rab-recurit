@@ -7,6 +7,7 @@ import { buildReportCsv, ReportExportJob, ReportTooLargeError } from '@rab/serve
 import { runScopedForOrg } from '../../core/database/scoped-job';
 import { discoverInWorkspaces } from '../../core/database/workspace-discovery';
 import { isNotYetRoutableWorkspace } from '../../core/database/workspace-routing';
+import { noteLegacyBatchLimitReached } from '../../core/wake/legacy-batch-limit';
 
 type TenantContextService = Parameters<typeof runScopedForOrg>[0];
 
@@ -28,7 +29,7 @@ export interface ReportExportAuditor {
   ): Promise<void>;
 }
 
-/** Rows handled per workspace per cycle (the rest wait for the next cycle, every 15 s by default). */
+/** Rows handled per workspace per cycle (the rest wait for the next run: idle-quiet B1, an immediate follow-up wake). */
 const BATCH_PER_WORKSPACE = 10;
 /** Upper bound on each of one export's queries (a period of up to 366 days); transaction-local, so it ends with the build. */
 const BUILD_STATEMENT_TIMEOUT = '120s';
@@ -107,6 +108,12 @@ export async function runReportExportCycle(
       ),
     options.organisationId,
   );
+
+  // Idle-quiet B1: a workspace that returned a full batch may have more due exports; the scan processor then wakes this
+  // builder again at once (the old 15 s poll's next tick used to). No-op outside the processor's capture.
+  const perWorkspace = new Map<string, number>();
+  for (const row of due) perWorkspace.set(`${row.organisation_id}/${row.workspace_id}`, (perWorkspace.get(`${row.organisation_id}/${row.workspace_id}`) ?? 0) + 1);
+  for (const n of perWorkspace.values()) if (n >= BATCH_PER_WORKSPACE) noteLegacyBatchLimitReached();
 
   const result: ReportExportCycleResult = { built: 0, failed: 0, retried: 0, deleted: 0, errors: 0, swept: 0 };
   for (const row of due) {
