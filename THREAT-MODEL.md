@@ -10891,6 +10891,28 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Payroll: nobody administers their own pay record, upload and net pay too (decision 51, branch fix/payroll-own-pay-upload-net, 2026-11-21; no SQL)
+
+- **Who can call this:** a workspace manager holding `payroll.calculate` (payslip upload, net pay) or `payroll.mark_paid`
+  (mark paid); Venue Managers are refused categorically (unchanged).
+- **Whose data:** the staff member the payslip belongs to. The risk is a manager who is also a staff member of the same
+  workspace (multi-role) administering their OWN pay: uploading their own "official" payslip PDF, or typing their own
+  net pay, which their staff app then shows as provider-supplied.
+- **Before:** mark paid already refused the caller's own payslip (service 403 + `payslip_update` WITH CHECK on
+  `paid_by`). Upload (`PayrollRunService.uploadPayslip`) and net pay (`setNet`) did not.
+- **Control (layer 2, this PR):** both now lock the payslip and refuse with 403 when its staff member's user is the caller,
+  before any byte is hashed or stored, any row written, any notification or audit row created. Setting AND clearing
+  net pay are both refused. One message table (`OWN_PAY_MESSAGES`) for the three own-pay refusals.
+- **Why 403, not 404:** the caller holds payroll rights in this workspace and sees the payslip in the run; the refusal
+  discloses nothing they cannot already read. It is "this exists and you categorically may not act on it".
+- **Database backstop (now on main):** `PayslipOwnPayRls1786723000000` (#330) gives the core `payslip_update` /
+  `payslip_document_insert` WITH CHECK the "not the caller's own payslip" conjunct, and structure level 27
+  (`PayrollRunTransitionGuard`, 0.7.0, PAYSLIP-WS-01) gives every workspace copy the same. Upload and net pay are now
+  refused at layer 2 (this PR) and layer 4 (RLS), as mark paid already was.
+- **Tests:** `payroll-runs.integration.spec.ts` "a manager can never confirm payment of their own pay": own upload 403,
+  own net (set and clear) 403, nothing written (no document, version 0, no net, no notification, no audit row), and the
+  same manager can still record another staff member's net pay.
+
 ## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786723520000 + structure level 28 WorkspaceAttendanceBreaksReceipts1786723530000, release 0.8.0 on top of 0.7.0's level 27 (lead decision (e), review E-2); DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #370)
 - **What:** M4 design §13 PR 2 (Appendix A with the owner's A.7 changes). Schema only: no route, service or job writes these
   tables yet (PRs 3-6), and offline clock-in stays off until M5 adjustments and the /me/sync pen test (D12, HARD RULE).
