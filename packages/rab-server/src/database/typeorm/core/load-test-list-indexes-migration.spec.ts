@@ -1,11 +1,11 @@
 import { QueryRunner } from 'typeorm';
 
-import { LoadTestListIndexes1786723750000 } from './migrations/1786723750000-LoadTestListIndexes';
+import { LoadTestListIndexes1786724310000 } from './migrations/1786724310000-LoadTestListIndexes';
 
 /**
- * LoadTestListIndexes1786723750000 builds its indexes CONCURRENTLY only. Inside a forced transaction (a CLI run with
- * `-t all`) a plain CREATE INDEX would hold a SHARE lock on core.attendance for the whole build and block every clock-in /
- * clock-out, so up() must refuse there before it sends a single statement; down() keeps the plain DROP for
+ * LoadTestListIndexes1786724310000 builds its index CONCURRENTLY only. Inside a forced transaction (a CLI run with
+ * `-t all`) a plain CREATE INDEX would hold a SHARE lock on core.email_outbox for the whole build and block every outbox
+ * write, so up() must refuse there before it sends a single statement; down() keeps the plain DROP for
  * migration:revert. Unit test with a recording QueryRunner (no database).
  */
 function runner(isTransactionActive: boolean, indexState: 'ABSENT' | 'VALID' = 'ABSENT') {
@@ -22,25 +22,24 @@ function runner(isTransactionActive: boolean, indexState: 'ABSENT' | 'VALID' = '
   return { qr: { isTransactionActive, query } as unknown as QueryRunner, sql };
 }
 
-describe('LoadTestListIndexes1786723750000', () => {
-  const migration = new LoadTestListIndexes1786723750000();
+describe('LoadTestListIndexes1786724310000', () => {
+  const migration = new LoadTestListIndexes1786724310000();
 
   it('is a transaction = false migration', () => {
     expect(migration.transaction).toBe(false);
   });
 
-  it('up() refuses inside a transaction and sends no statement (no plain CREATE INDEX on core.attendance)', async () => {
+  it('up() refuses inside a transaction and sends no statement (no plain CREATE INDEX on core.email_outbox)', async () => {
     const { qr, sql } = runner(true);
     await expect(migration.up(qr)).rejects.toThrow(/must run outside a transaction/);
     expect(sql).toEqual([]);
   });
 
-  it('up() outside a transaction builds both indexes CONCURRENTLY and never in the locking form', async () => {
+  it('up() outside a transaction builds its one index CONCURRENTLY (Batch D: the core.attendance index is gone after C4) and never in the locking form', async () => {
     const { qr, sql } = runner(false);
     await migration.up(qr);
     const creates = sql.filter((s) => s.startsWith('CREATE INDEX'));
     expect(creates).toEqual([
-      'CREATE INDEX CONCURRENTLY IF NOT EXISTS attendance_workspace_clock_in_idx ON core.attendance (workspace_id, clock_in_at DESC, id DESC)',
       'CREATE INDEX CONCURRENTLY IF NOT EXISTS email_outbox_attachment_file_idx ON core.email_outbox (attachment_file_id) WHERE attachment_file_id IS NOT NULL',
     ]);
     expect(sql.some((s) => /^CREATE INDEX (?!CONCURRENTLY)/.test(s))).toBe(false);
@@ -53,13 +52,11 @@ describe('LoadTestListIndexes1786723750000', () => {
     await migration.down(inTx.qr);
     expect(inTx.sql.filter((s) => s.startsWith('DROP INDEX'))).toEqual([
       'DROP INDEX IF EXISTS core.email_outbox_attachment_file_idx',
-      'DROP INDEX IF EXISTS core.attendance_workspace_clock_in_idx',
     ]);
     const outside = runner(false, 'VALID');
     await migration.down(outside.qr);
     expect(outside.sql.filter((s) => s.startsWith('DROP INDEX'))).toEqual([
       'DROP INDEX CONCURRENTLY IF EXISTS core.email_outbox_attachment_file_idx',
-      'DROP INDEX CONCURRENTLY IF EXISTS core.attendance_workspace_clock_in_idx',
     ]);
   });
 });
