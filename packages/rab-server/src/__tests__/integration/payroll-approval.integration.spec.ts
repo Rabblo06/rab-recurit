@@ -665,6 +665,71 @@ describeIfDb('payroll approval (integration)', () => {
     for (const leak of [REASON3, 'Dave']) expect(notes[2]!.message).not.toContain(leak);
   });
 
+  it('(12c) §71: a record goes back to draft ONLY from rejected: approved, processing and paid refuse both the reject route (409, unchanged, no audit, no notice) and a raw move to draft (23514)', async () => {
+    const extra = await factory.createStaff({ id: orgId }, { owner: a, label: 'payroll-no-redraft' });
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = $1`, [extra.profileId]);
+    staff.push(extra);
+    staffTokens.push(await factory.login(extra));
+    const i = staff.length - 1;
+    const w = await workShift(i);
+    await reviewAndFinalise(w, i, tokenA);
+    const id = (await recordFor(w.attendanceId))!.id as string;
+    // C approves what A finalised (decision 5 maker-checker).
+    expect((await http().post(`/rest/v1/payroll/records/${id}/approve`).set(auth(await stepped(tokenC, c)))).status).toBe(200);
+    const refusedEverywhere = async (status: string) => {
+      expect((await recordFor(w.attendanceId))!.status).toBe(status);
+      const res = await http().post(`/rest/v1/payroll/records/${id}/reject`).set(auth(tokenA)).send({ reason: `Try to re-draft a ${status} record` });
+      expect(res.status).toBe(409);
+      expect((await recordFor(w.attendanceId))!).toMatchObject({ status, rejected_at: null, rejection_reason: null });
+      await expect(tenantContext.runInWorkspaceContext(managerCtx(a), (m) => m.query(
+        `UPDATE ${businessTables(m).payroll_record} SET status = 'draft' WHERE id = $1`, [id]))).rejects.toMatchObject({ code: '23514' });
+      expect((await recordFor(w.attendanceId))!.status).toBe(status);
+    };
+    await refusedEverywhere('approved');
+    // FIXTURE: the run moves (approved -> processing -> paid, each an allowed transition of the database guard), as the owner.
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'payroll_record')} SET status = 'processing' WHERE id = $1`, [id]);
+    await refusedEverywhere('processing');
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'payroll_record')} SET status = 'paid' WHERE id = $1`, [id]);
+    await refusedEverywhere('paid');
+    expect(await adminDataSource.query(
+      `SELECT action FROM core.audit_log WHERE organisation_id = $1 AND entity_id::text = $2 AND action IN ('payroll_record.rejected', 'payroll_record.returned_to_draft')`, [orgId, id])).toEqual([]);
+    expect(await adminDataSource.query(`SELECT 1 FROM core.notification WHERE related_entity_id::text = $1 AND type IN ('payroll_record_rejected', 'payroll_hours_rechecked')`, [id])).toEqual([]);
+  });
+
+  it('(12d) §71: the rejection notices and their email carry no pay figures (amount, rate, pounds or pence), in-app and by email, for both recipients', async () => {
+    const extra = await factory.createStaff({ id: orgId }, { owner: a, label: 'payroll-no-figures' });
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = $1`, [extra.profileId]);
+    staff.push(extra);
+    staffTokens.push(await factory.login(extra));
+    const i = staff.length - 1;
+    const w = await workShift(i);
+    await reviewAndFinalise(w, i, tokenVm);
+    const rec = (await recordFor(w.attendanceId))!;
+    const id = rec.id as string;
+    const amount = Number(rec.amount_pence);
+    expect(amount).toBeGreaterThan(0);
+    const vmMails = async () => (await adminDataSource.query(
+      `SELECT rendered_subject || ' ' || rendered_text || ' ' || coalesce(rendered_html, '') AS body FROM core.email_outbox WHERE target_user_id = $1 AND rendered_subject = 'Hours need re-checking' ORDER BY created_at DESC, id`,
+      [vm.userId])) as Array<{ body: string }>;
+    const mailsBefore = (await vmMails()).length;
+    expect((await http().post(`/rest/v1/payroll/records/${id}/reject`).set(auth(tokenA)).send({ reason: 'Hours disputed by the venue' })).status).toBe(200);
+    // Every content column of both notices (type, title, message, channel state; not the ids or timestamps) as one text, and the finaliser's email (text and HTML).
+    const notices = (await adminDataSource.query(
+      `SELECT (to_jsonb(n) - 'id' - 'organisation_id' - 'user_id' - 'related_entity_id' - 'read_at' - 'created_at')::text AS row FROM core.notification n WHERE n.related_entity_id::text = $1 AND n.type IN ('payroll_record_rejected', 'payroll_hours_rechecked')`, [id])) as Array<{ row: string }>;
+    expect(notices).toHaveLength(2);
+    const mails = await vmMails();
+    expect(mails).toHaveLength(mailsBefore + 1);
+    const pounds = (amount / 100).toFixed(2);
+    const ratePounds = (RATE_PENCE / 100).toFixed(2);
+    for (const text of [...notices.map((n) => n.row), mails[0]!.body]) {
+      expect(text).not.toMatch(/£|\bGBP\b|\bpence\b|amount|pay_rate|net_pence/i);
+      expect(text).not.toContain(pounds);
+      expect(text).not.toContain(ratePounds);
+      expect(text).not.toMatch(new RegExp(`(^|[^0-9a-f-])${amount}([^0-9a-f-]|$)`));
+      expect(text).not.toMatch(new RegExp(`(^|[^0-9a-f-])${RATE_PENCE}([^0-9a-f-]|$)`));
+    }
+  });
+
   it('humans can never record a generated statement or a notification (RLS)', async () => {
     await expect(tenantContext.runInWorkspaceContext(managerCtx(a), (m) => m.query(
       `UPDATE ${businessTables(m).payroll_record} SET statement_status = 'failed' WHERE attendance_id = $1`, [worked.s3!.attendanceId]))).rejects.toMatchObject({ code: '42501' });
