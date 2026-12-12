@@ -38,9 +38,11 @@ describe('staff document SQL (StaffDocumentSchema1786722300000)', () => {
 
   it('the widened notification CHECK holds every NotificationType that existed at this migration', () => {
     // ReportExport1786723410000 builds on this exact list and adds 'report_export_ready' (the latest list is checked
-    // against NotificationType in report-export-notification-check.spec.ts).
+    // against NotificationType in payroll-rejection-notification-sql.spec.ts).
     expect([...NOTIFICATION_TYPES_AFTER_1786722300000].sort()).toEqual(
-      Object.values(NotificationType).filter((v) => v !== NotificationType.REPORT_EXPORT_READY).sort(),
+      Object.values(NotificationType)
+        .filter((v) => !([NotificationType.REPORT_EXPORT_READY, NotificationType.PAYROLL_RECORD_REJECTED, NotificationType.PAYROLL_HOURS_RECHECKED] as string[]).includes(v))
+        .sort(),
     );
   });
 

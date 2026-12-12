@@ -164,10 +164,11 @@ export class PayrollAssistantService {
         params.push(range.from, range.to);
         rangeSql = ' AND s.starts_at >= $4 AND s.starts_at < $5';
       }
+      // Decision 6: a rejected record returns to draft at once, keeping rejected_at; it counts as rejected until re-checked.
       const [queue] = await m.query(
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
         `SELECT count(*) FILTER (WHERE pr.status = 'pending_approval')::int AS awaiting,
-                count(*) FILTER (WHERE pr.status = 'rejected')::int AS rejected,
+                count(*) FILTER (WHERE pr.status = 'rejected' OR (pr.status = 'draft' AND pr.rejected_at IS NOT NULL))::int AS rejected,
                 count(*) FILTER (WHERE pr.status = 'pending_approval' AND sp.user_id = $3)::int AS own,
                 min(s.starts_at) FILTER (WHERE pr.status = 'pending_approval') AS oldest
            FROM ${t.payroll_record} pr
