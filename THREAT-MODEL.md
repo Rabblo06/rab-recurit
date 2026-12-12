@@ -10891,6 +10891,28 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Payroll: nobody administers their own pay record, upload and net pay too (decision 51, branch fix/payroll-own-pay-upload-net, 2026-11-21; no SQL)
+
+- **Who can call this:** a workspace manager holding `payroll.calculate` (payslip upload, net pay) or `payroll.mark_paid`
+  (mark paid); Venue Managers are refused categorically (unchanged).
+- **Whose data:** the staff member the payslip belongs to. The risk is a manager who is also a staff member of the same
+  workspace (multi-role) administering their OWN pay: uploading their own "official" payslip PDF, or typing their own
+  net pay, which their staff app then shows as provider-supplied.
+- **Before:** mark paid already refused the caller's own payslip (service 403 + `payslip_update` WITH CHECK on
+  `paid_by`). Upload (`PayrollRunService.uploadPayslip`) and net pay (`setNet`) did not.
+- **Control (layer 2, this PR):** both now lock the payslip and refuse with 403 when its staff member's user is the caller,
+  before any byte is hashed or stored, any row written, any notification or audit row created. Setting AND clearing
+  net pay are both refused. One message table (`OWN_PAY_MESSAGES`) for the three own-pay refusals.
+- **Why 403, not 404:** the caller holds payroll rights in this workspace and sees the payslip in the run; the refusal
+  discloses nothing they cannot already read. It is "this exists and you categorically may not act on it".
+- **Database backstop (now on main):** `PayslipOwnPayRls1786723000000` (#330) gives the core `payslip_update` /
+  `payslip_document_insert` WITH CHECK the "not the caller's own payslip" conjunct, and structure level 27
+  (`PayrollRunTransitionGuard`, 0.7.0, PAYSLIP-WS-01) gives every workspace copy the same. Upload and net pay are now
+  refused at layer 2 (this PR) and layer 4 (RLS), as mark paid already was.
+- **Tests:** `payroll-runs.integration.spec.ts` "a manager can never confirm payment of their own pay": own upload 403,
+  own net (set and clear) 403, nothing written (no document, version 0, no net, no notification, no audit row), and the
+  same manager can still record another staff member's net pay.
+
 ## Attendance breaks, sync receipts and device keys: the database objects (branch feat/m4-breaks-receipts-db, 2026-11-24; core migration AttendanceBreaksReceipts1786723520000 + structure level 28 WorkspaceAttendanceBreaksReceipts1786723530000, release 0.8.0 on top of 0.7.0's level 27 (lead decision (e), review E-2); DRAFT: new SQL, owner review first; "[after 0.7.0 cutover]", owner decision 44; stacked on #370)
 - **What:** M4 design §13 PR 2 (Appendix A with the owner's A.7 changes). Schema only: no route, service or job writes these
   tables yet (PRs 3-6), and offline clock-in stays off until M5 adjustments and the /me/sync pen test (D12, HARD RULE).
@@ -13104,6 +13126,61 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## Decision 105: the stored SMTP password is removed, code first, then the column dropped (branch agent4/drop-smtp-password, 2026-12-09; NEW SQL DropSmtpPasswordEncrypted1786724300000, owner review first; the owner takes a backup first)
+
+- **Asset:** the org's SMTP relay password, stored AES-GCM-encrypted in `core.platform_config.smtp_password_encrypted`.
+  It was never used to send mail (real sends use `EMAIL_SMTP_*`, and the admin test takes the password typed in each
+  request), but it was still a secret at rest, readable by whoever holds the keyring plus the database.
+- **Owner decision (2026-12-09):** "remove the code, then drop", in one change. This closes the follow-up N-c, which was
+  not done above.
+- **Code removed (every reader and writer listed under N-c):**
+  - `UpdateSmtpConfigDto` has no `password`, so a body carrying `password` (or any other undeclared field) is a 400
+    under the global `forbidNonWhitelisted` pipe.
+  - `AdminPanelService.updateSmtpConfig` writes only the settings columns. It no longer loads, keeps or re-encrypts a
+    ciphertext, and the stored-target refusal is gone, because there is no stored password to move. Its audit row keeps
+    host, port and encryption; `passwordChanged` is gone.
+  - `getConfig` reads with `findOne` and answers no `hasPassword`. No front end reads it (`rab-front` has no SMTP form;
+    `rab-mobile` and `rab-iphone` don't use this route).
+  - `SecretRotationService`: the `smtp_password` target and the SMTP-only legacy API (`scan`, `rotate`,
+    `countNeedingRotation`) are removed. `secret:rotate --target smtp_password` is refused as unknown. A checkpoint saved
+    at the old target resumes nothing: the pass is a full, idempotent pass, so correctness never depended on the
+    checkpoint.
+  - The `PlatformConfig` entity has no such column.
+- **Unchanged:** `testSmtp` (step-up, the production plain-text refusal, password required with an audited refusal,
+  audit before any socket, STARTTLS required). The `platform_config.smtp_stored_password_refused` action stays for the
+  test route and for historic rows.
+- **SQL (new migration, never an edited one):**
+  - `ALTER TABLE core.platform_config DROP CONSTRAINT IF EXISTS platform_config_smtp_password_envelope_check`
+  - `ALTER TABLE core.platform_config DROP COLUMN smtp_password_encrypted`
+  - an in-transaction self-check that both are gone.
+  - RLS on `core.platform_config` (ENABLE + FORCE, `platform_config_tenant`), grants and ownership are untouched, and the
+    posture goldens do not change.
+  - `down()` re-creates the column and its CHECK **empty**. Dropping destroys every stored ciphertext: the owner takes a
+    backup before the migration runs.
+- **Threat considered:** a client still sending `password`. It gets a 400, never a silently dropped field it might
+  believe was saved.
+- **Threat considered:** a direct caller (job, CLI) passing a password object to the service. It is never written,
+  encrypted or audited (unit test).
+- **Tests:**
+  - `admin-panel.smtp-test.spec.ts`:
+    - the DTO under `GLOBAL_VALIDATION_PIPE_OPTIONS` refuses `password`, `passwordEncrypted` and `smtpPasswordEncrypted`
+      (400);
+    - updates write exactly the settings columns and audit host, port and encryption;
+    - a smuggled password is never stored or audited;
+    - the step-up comes first;
+    - `getConfig` returns exactly the six settings keys;
+    - every `testSmtp` abuse case stays, plus a positive test that authenticates with the typed credentials.
+  - `lane-d-step-up-adoption.integration.spec.ts`:
+    - a PATCH with a password is a 400 and the row is unchanged;
+    - the settings alone save and read back with no password indicator, and the row has no password column;
+    - the test without a password is a 400, audited, and decrypts nothing.
+  - `secret-rotation-wave5.integration.spec.ts`: targets are exactly push and TOTP, and a stale SMTP checkpoint is
+    harmless.
+  - `w45-db5-schema.integration.spec.ts`: two envelope CHECKs remain.
+  - `smtp-password-column-removed.spec.ts`: a repo-wide source scan (server, Worker, front, shared, mobile) finds no
+    reference outside the migration history and the frozen envelope list. `secret-rotation.integration.spec.ts`
+    (SMTP-only legacy API) is deleted with that API.
 
 ## 2026-12-09 — §75 / §78: StaffDocumentPermissions reached no existing organisation; the grants become a per-organisation upgrade command on a new organisation-command runner (core.upgrade_organisation_step), and a CI check refuses the pattern (branch agent4/staff-document-backfill; §78 SQL owner-APPROVED 2026-12-09)
 - **Finding (security finding format, §5.8).** Severity: MEDIUM (fail-closed, an availability gap, not a widening). Actor:
