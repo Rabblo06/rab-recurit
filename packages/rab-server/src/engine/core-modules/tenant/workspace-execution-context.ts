@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 
+import { JIT_OFF_SET_CONFIG } from '../../../database/postgres/jit-off';
 import { AuthContext } from './auth-context.interface';
 import { businessSearchPath, withBusinessSchema } from './business-tables';
 import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
@@ -33,8 +34,9 @@ export class WorkspaceExecutionContext {
     }
     return this.dataSource.transaction(async (manager) => {
       await manager.query(
+        // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (database/postgres/jit-off.ts); every value is a bound $n parameter.
         `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true),
-                set_config('rab.user_id', $3, true), set_config('rab.role', $4, true)`,
+                set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), ${JIT_OFF_SET_CONFIG}`,
         [ctx.organisationId, ctx.workspaceId, ctx.userId, ctx.role],
       );
       // Organisation context is bound above, so the registry's FORCE RLS can show the row to this organisation only.

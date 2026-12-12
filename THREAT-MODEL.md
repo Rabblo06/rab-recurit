@@ -13724,3 +13724,100 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `VenueManagerService.bulkEmail` gives the same counts (no double counting after the second filter).
 - **Residual:** the count reveals how many of the sent ids were out of reach, which the caller can already work out from
   `queued`. `ManagerProfile.type` / `workspace_id` invariants are the same ones #248's pins rely on.
+
+## Semantic posture — policy role lists sorted by name, so a restored database is not "drift" (branch fix/posture-policy-role-order, 2026-11-21; app-side catalog reads only, no migration, goldens unchanged)
+- **Finding (restore drill, M9 RESTORE-DRILL.md, MEDIUM, availability / recovery):** the semantic-posture renderer listed a
+  policy's roles with `string_agg(<role>, ',' ORDER BY 1)`. Inside an aggregate `ORDER BY 1` sorts by the constant 1, so the
+  list followed `pg_policy.polroles` storage order. A `pg_dump` / restore onto a new cluster (disaster recovery, provider
+  move) stores the roles in another order, the three multi-role core policies (`deployment_identity_runtime_deny`,
+  `deployment_identity_history_runtime_deny`, `worker_dispatch_pointer_runtime_deny`) rendered differently, and the
+  fail-closed boot gate refused to start the API and the Worker on a database that had not changed.
+- **Control:** both renderers that read policy roles at boot sort the names (`ORDER BY name COLLATE "C"`): the semantic
+  posture (`semantic-posture.ts`) and the owner-login pre-auth definer-policy check (`owner-login-posture.ts`, which only
+  affected the drift message). The rendered lines are byte-identical to the committed goldens (they were captured on fresh
+  installs where storage order happened to be alphabetical), so no golden changes and nothing is loosened: a role added to
+  or removed from a policy still changes the line. A static guard (`aggregate-order-by-constant.spec.ts`) fails on any new
+  aggregate `ORDER BY <integer>` in production SQL.
+- **Not changed (stated):** `core.workspace_schema_fingerprint_lines` has the same pattern but is frozen with its migration
+  and every workspace policy is `TO PUBLIC` (one role), so its output and every released structure-level fingerprint are
+  already independent of storage order; a multi-role workspace policy must fix it first (the guard lists it). Migrations
+  are frozen and run once, not at boot.
+- **Tests:** integration (real PostgreSQL, rolled back): the same policy created with its roles stored in opposite orders
+  renders identically in both renderers, and the stored orders really differ; unit: the detector, both SQL texts, a source
+  scan of `packages/rab-server/src`.
+- **Residual:** other restore-sensitive values (OIDs elsewhere) are not part of the posture lines; the restore drill's
+  round trip is the evidence that nothing else differs.
+
+## Global search — statement timeout answered 422, offer candidates scoped and capped (branch fix/search-timeout-4xx-candidate-cap, 2026-11-21; runtime SQL, no migration)
+- **Finding (M9 load test §4.4, availability):** a term matching every record made the offer search join and rank all
+  119,581 offers to return 20 (1.1-1.2 s idle); under load it ran into the search's own 5 s `statement_timeout`, which
+  surfaced as an unhandled 500 (the 11 manager-read errors of the final peak) and was retried once by the console.
+- **Control:** a genuine statement timeout (57014 with PostgreSQL's "canceling statement due to statement timeout") raised by
+  one of the per-type search statements is `SearchTooBroadException` (422, code `SEARCH_TOO_BROAD`, fixed message, never
+  the term or a row), counted and logged (term length only). An administrator's `pg_cancel_backend` (57014 "due to user
+  request"), a timeout in the permission / scope lookups and every other error propagate unchanged. Each offer-search match branch now applies
+  the SAME organisation / workspace pin and `offerReadScopeCondition` as the final query, then stops after
+  `OFFER_SEARCH_CANDIDATE_CAP` (500) matches; the final query keeps its own scope. Scoping inside the branch is what makes
+  the cap safe: out-of-scope rows (still RLS-visible in the tenant, e.g. another manager's offers) can never fill the cap
+  and hide the caller's own matches, and nothing the caller could not list becomes searchable (search stays tighter than
+  or equal to the list, SF-6).
+- **Assumption (product, not payroll/compliance):** for a term matching more than 500 in-scope offers through one branch,
+  ranking runs over an arbitrary 500 of them (LIMIT without ORDER BY: an exact-name match is not guaranteed to be among
+  them), not over all matches; a real name matches far fewer and is ranked as before.
+- **Tests:** `search-load-bounds.spec.ts`: 57014 (pg error and QueryFailedError) -> 422 body; 42501 / pool timeout
+  propagate; both branches carry the organisation pin, the owner and the venue scope and `LIMIT <cap>`; the final query
+  keeps its scope and the per-type limit. Existing `sf6-search-scope` / `w5-search` integration suites cover the rows.
+- **Residual:** no real-database test seeds more than 500 out-of-scope matching offers (each offer needs its own
+  assignment); the scope-before-cap property is pinned on the generated SQL only. A timeout caused by database degradation
+  rather than a broad term is now a 422, not a 5xx: watch the `search statement timeout answered 422` warn log.
+
+## JIT off for every runtime connection — transaction-local in every binding statement, plus a startup option (branch perf/tenant-binder-jit-off, PR #322, 2026-11-21, extended 2026-12-09 "JIT off everywhere"; runtime SQL, no migration)
+- **Finding (M9 load test §4.1, availability):** the FORCE RLS sub-plans push ordinary list queries (attendance page, offers
+  manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
+  JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
+  peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
+- **Control (database/postgres/jit-off.ts, one value, two layers):**
+  1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
+     runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
+     bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
+     list (OrganisationOnboardingService), and the account-invite cleanup's advisory-lock statement. Transaction-local, so it
+     ends with COMMIT / ROLLBACK and is correct behind a transaction pooler; a constant (no request value). No extra round trip.
+  2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
+     direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
+     monitor, the provisioner and drift sessions, the upgrade runner.
+- **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
+  GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
+- **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
+  migration privilege drift and the owner-login lifecycle checks (it would be drift until every golden recorded it); it needs
+  CREATEROLE / ADMIN on the runtime role, which the migrator lacks in owner-login installs; and the runtime role name differs
+  per install. A startup option alone was not enough either: transaction poolers may drop or refuse startup options.
+- **Tests:** `jit-off.spec.ts` (the constant; all four binding variants; the own-binder files name it in code; every factory
+  connection kind starts with jit=off); exact texts in `tenant-context.service.spec.ts`, `create-pg-pool.spec.ts`,
+  `pg-config.spec.ts`, `core-datasource-connection.spec.ts`, `account-invite-cleanup.job.spec.ts`; real PostgreSQL:
+  `tenant-context-framing.integration.spec.ts` (session explicitly ON: off inside both binders, read-only, core-identity;
+  back ON after COMMIT and ROLLBACK on the same backend) and `workspace-execution-context.integration.spec.ts` (same).
+- **Residual:** an autocommit statement, or a transaction with no binding statement (the Worker's workspace-discovery pages,
+  `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
+  startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
+  on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
+  touches attendance code).
+
+## Shift-report lists — page first, aggregate the page (branch perf/shift-report-list-page-first, 2026-11-21; runtime SQL, no migration)
+- **Finding (M9 load test §4.4, availability):** `GET /attendance/report/shifts` aggregated every shift of the caller's
+  scope with its assignments and attendance (67,596 shifts, 119,346 joined rows, a 22 MB on-disk sort) before the bucket
+  filter and the page; the list was 41 % of database time at the 2x spike.
+- **Control:** the same scope (Venue Manager: assigned venues; Manager: shifts they created), status exclusion, bucket
+  predicate (REPORT_IN_HISTORY_SQL / REPORT_NEEDS_ATTENTION_SQL), order and window total select the page first; staff and
+  attendance counts are aggregated for the page's shifts only. Same rows, order and columns; every table is still read
+  under the caller's tenant context and RLS; no request value is interpolated (scope values and LIMIT / OFFSET are bound).
+  `report.view` is still asserted in the service before anything is read.
+- **Tests:** `shift-report-list-page-first.spec.ts` (scope, bucket, order and LIMIT / OFFSET precede every
+  shift_assignment / attendance read; total computed before LIMIT; final rows keep the page order); the bucket boundaries
+  and Venue Manager scoping run against real rows in `venue-manager-scoping` / `sf2-layer2-venue-reports-workspace`;
+  `shift-report-list-equivalence.integration.spec.ts` runs the previous and the new statement in one
+  transaction as the runtime role for both buckets, both scopes and every page and requires identical rows and totals;
+  its abuse case requires that another creator's shift never reaches a Manager's page or total, that another tenant's
+  outbox row naming this tenant's final timesheet never changes its delivery counts, and that a forged organisation
+  parameter under another tenant's context returns nothing.
+- **Residual:** the final-timesheet delivery counts (email_outbox) are still read for every finalised report in scope
+  (index of #312); removing that needs the persisted delivery time proposed in LOAD-TEST.md §4.4 (migration, owner review).

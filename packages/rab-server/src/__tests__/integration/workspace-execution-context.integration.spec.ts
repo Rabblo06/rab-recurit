@@ -258,6 +258,18 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
     expect(rows).toEqual([]);
   });
 
+  it('jit = off inside the transaction (jit-off.ts layer 1), transaction-local: not left on the connection after COMMIT', async () => {
+    const jit = (m: { query: (sql: string) => Promise<unknown> }) => m.query(`SELECT current_setting('jit') AS jit`) as Promise<Array<{ jit: string }>>;
+    // `app` is pool max 1: the session is explicitly ON, so the 'off' can only come from the binding, and 'on' must be back.
+    await app.query('SET jit = on');
+    try {
+      expect(await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => jit(m))).toEqual([{ jit: 'off' }]);
+      expect(await jit(app)).toEqual([{ jit: 'on' }]);
+    } finally {
+      await app.query('RESET jit');
+    }
+  });
+
   it('a missing context fails closed before any SQL', async () => {
     await expect(execCtx.run({ organisationId: null, workspaceId: null, userId: USER_A, role: 'manager' }, async () => 'x'))
       .rejects.toMatchObject({ code: 'missing-context' });

@@ -26,6 +26,7 @@ import { InviteInitialManagerDto } from '../dto/invite-initial-manager.dto';
 import { ReplaceInitialManagerDto } from '../dto/replace-initial-manager.dto';
 import { ManagerService, ManagerSummary } from './manager.service';
 import { slugify } from '../../../engine/utils/slug.util';
+import { JIT_OFF_SET_CONFIG } from '../../../database/postgres/jit-off';
 
 /** Mirrors `AccountInviteService`'s own `MAX_SEND_ATTEMPTS` (not exported there) — replacement is only ever offered once resend is no longer possible at all. */
 const INITIAL_MANAGER_MAX_SEND_ATTEMPTS = 3;
@@ -332,7 +333,8 @@ export class OrganisationOnboardingService {
     const { firstName, lastName, organisationName, slug, passwordHash } = input;
     // The inviter's authority, re-verified NOW (not as it was when the email was sent). CF-13: core.create_organisation()
     // itself requires the bound user to be an active platform administrator.
-    await manager.query(`SELECT set_config('rab.user_id', $1, true)`, [found.invitedBy]);
+    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (database/postgres/jit-off.ts); every value is a bound $n parameter.
+    await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [found.invitedBy]);
     if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.invitedBy }))) {
       throw new BadRequestException(INVALID_ORGANISATION_INVITATION_MESSAGE);
     }
@@ -459,7 +461,8 @@ export class OrganisationOnboardingService {
   async listOrganisations(actorCtx: Pick<AuthContext, 'userId'>): Promise<OrganisationListItem[]> {
     await this.assertActorIsPlatformAdmin(actorCtx);
     const rows = await this.dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('rab.user_id', $1, true)`, [actorCtx.userId]);
+      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (database/postgres/jit-off.ts); every value is a bound $n parameter.
+      await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [actorCtx.userId]);
       return manager.query<
         Array<{
           id: string;
