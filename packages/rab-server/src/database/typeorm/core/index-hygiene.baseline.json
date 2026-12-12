@@ -134,30 +134,6 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
-      "key": "core.attendance(clock_in_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.attendance(clock_out_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.attendance(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.attendance_correction(corrected_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.attendance_correction(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.attendance_correction(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.email_change_request(organisation_id) -> core.organisation",
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
@@ -194,18 +170,6 @@
       "reason": "pre-existing on 2026-11-21: metadata engine M1 table (the metadata engine is parked by the owner, M1 stays exactly as merged; an index here is a metadata decision)"
     },
     {
-      "key": "core.job_offer(confirmed_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.job_offer(rejected_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.job_role(created_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.login_handoff(source_session_id) -> core.user_session",
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
     },
@@ -215,18 +179,6 @@
     },
     {
       "key": "core.login_handoff(workspace_id,organisation_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.manager_venue(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.manager_venue(venue_id) -> core.venue",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.manager_venue(venue_id,workspace_id) -> core.venue",
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
     },
     {
@@ -326,26 +278,6 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
-      "key": "core.payroll_record(approved_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_record(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.payroll_record(rejected_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_record(shift_id,workspace_id) -> core.shift",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_record(statement_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.payroll_record_holiday_pay(created_by) -> core.user",
       "reason": "new in PayrollHolidayPay1786723110000 (#339, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
@@ -354,68 +286,8 @@
       "reason": "new in PayrollHolidayPay1786723110000 (#339, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
-      "key": "core.payroll_run(finalised_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_run(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.payroll_run(period_id) -> core.payroll_calendar_period",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_run(prepared_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.payroll_run_event(created_by) -> core.user",
       "reason": "new in PayrollAdjustmentSchema1786723100000 (#337, owner-approved SQL): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_run_line(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.payroll_run_line(original_period_id) -> core.payroll_calendar_period",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payroll_run_line(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip(net_recorded_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.payslip(paid_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip_document(file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip_document(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.payslip_document(uploaded_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.payslip_document(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
     },
     {
       "key": "core.platform_admin(granted_by) -> core.user",
@@ -446,38 +318,6 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
-      "key": "core.replacement_request(approved_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(declined_offer_id) -> core.job_offer",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(notified_user_id) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.replacement_request(rejected_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(resulting_offer_id) -> core.job_offer",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(selected_staff_profile_id) -> core.staff_profile",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.replacement_request(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.role_object_permission(updated_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
@@ -490,70 +330,6 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
     },
     {
-      "key": "core.shift(approved_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift(cancelled_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift(created_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift(declined_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift(job_role_id) -> core.job_role",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift(requested_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_assignment(assigned_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_assignment(attendance_reviewed_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_assignment(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.shift_report(final_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_report(finalised_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_report(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.shift_report(original_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_report(pre_shift_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_report(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.shift_request_staff(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
       "key": "core.shift_resolved_rate(organisation_id) -> core.organisation",
       "reason": "new in ShiftResolvedRate1786722220000 (#311, owner-approved SQL): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
@@ -562,20 +338,8 @@
       "reason": "new in ShiftResolvedRate1786722220000 (#311, owner-approved SQL): unindexed foreign key; the table is keyed by shift_id (index-fix L5, awaiting the owner's decision)"
     },
     {
-      "key": "core.shift_staff_review(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.shift_staff_review(reviewer_user_id) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.staff_document(organisation_id) -> core.organisation",
       "reason": "new in StaffDocumentSchema1786722300000 (staff documents): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
-    },
-    {
-      "key": "core.staff_profile(created_by) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
       "key": "core.staff_role_rate(organisation_id) -> core.organisation",
@@ -592,14 +356,6 @@
     {
       "key": "core.user(avatar_file_id) -> core.stored_file",
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.user_note(author_user_id) -> core.user",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.user_note(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
       "key": "core.user_permission_override(organisation_id) -> core.organisation",
@@ -632,22 +388,6 @@
     {
       "key": "core.user_session(workspace_id,organisation_id) -> core.manager_workspace",
       "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.venue(photo_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.venue_manager_staff(workspace_id) -> core.manager_workspace",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.venue_role_rate(job_role_id) -> core.job_role",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
-      "key": "core.venue_role_rate(organisation_id) -> core.organisation",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
       "key": "core.worker_dispatch_pointer(organisation_id) -> core.organisation",
@@ -700,14 +440,6 @@
       "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
     },
     {
-      "key": "core.attendance.attendance_one_active_per_staff: suffix",
-      "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
-    },
-    {
-      "key": "core.attendance.attendance_post_shift_due: suffix",
-      "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
-    },
-    {
       "key": "core.email_change_request.email_change_request_one_open_per_user: suffix",
       "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
     },
@@ -749,10 +481,6 @@
     },
     {
       "key": "core.role.role_member_name_per_workspace: suffix",
-      "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
-    },
-    {
-      "key": "core.shift_assignment.shift_assignment_no_double_booking: suffix",
       "reason": "pre-existing on 2026-11-21: the name predates the naming lint; renaming an index is a migration and an owner decision"
     },
     {

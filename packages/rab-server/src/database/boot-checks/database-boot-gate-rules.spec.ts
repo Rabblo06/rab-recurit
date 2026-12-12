@@ -328,10 +328,10 @@ describe('database boot gates (fake connection)', () => {
   });
 
   it('force-rls: a spot-check table without FORCE, a missing one, or a tenant table without RLS is refused', async () => {
-    const force = FORCE_RLS_SPOT_CHECK_TABLES.map((relname) => ({ relname, enabled: true, forced: relname !== 'shift' }));
-    await refusedAt(evaluateBootGates(input(healthy({ force }))), 'force-rls', /core\.shift enable=true force=false/);
-    await refusedAt(evaluateBootGates(input(healthy({ force: force.filter((r) => r.relname !== 'payslip') }))), 'force-rls', /core\.payslip missing/);
-    await refusedAt(evaluateBootGates(input(healthy({ disabled: ['venue_role_rate'] }))), 'force-rls', /venue_role_rate has organisation_id but RLS disabled/);
+    const force = FORCE_RLS_SPOT_CHECK_TABLES.map((relname) => ({ relname, enabled: true, forced: relname !== 'staff_role_rate' }));
+    await refusedAt(evaluateBootGates(input(healthy({ force }))), 'force-rls', /core\.staff_role_rate enable=true force=false/);
+    await refusedAt(evaluateBootGates(input(healthy({ force: force.filter((r) => r.relname !== 'payroll_adjustment') }))), 'force-rls', /core\.payroll_adjustment missing/);
+    await refusedAt(evaluateBootGates(input(healthy({ disabled: ['shift_resolved_rate'] }))), 'force-rls', /shift_resolved_rate has organisation_id but RLS disabled/);
   });
 
   it('tls: only enforced in production (CLI production = DB_TARGET=production)', async () => {

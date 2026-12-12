@@ -861,7 +861,8 @@ export const OUTBOX_FUNCTIONS_EXPECTED = ['email', 'push', 'realtime']
  * code): the pointer triggers are what keeps global dispatch complete. crewflow owns the source tables and could DROP or
  * DISABLE them; dispatch would then silently fall back to the slow reconciliation cycle. Once an outbox trigger function
  * exists, its four triggers (ins / upd / del / trunc) exist on its own table, are ENABLED (tgenabled 'O') and fire exactly
- * that function; once the statement function has its live body, the same for core.payroll_record, and every workspace
+ * that function; once the statement function has its live body, the same for core.payroll_record (while it exists: §84 C5
+ * dropped it), and every workspace
  * payroll table that carries any statement trigger carries all four, enabled (a v18 workspace awaiting the migrator
  * carries none and passes — the golden posture pins the v19 `ws|trigger|` lines). Empty array = all present and enabled.
  */
@@ -897,7 +898,10 @@ export async function dispatchTriggerProblems(query: ParamQuery): Promise<string
   );
   if (live[0]?.live) {
     const prefix = 'payroll_record_statement_pointer_';
-    expectSet('core.payroll_record', await triggersOn('core.payroll_record', prefix), prefix, STATEMENT_TRIGGER_FUNCTION);
+    // §84 C5: core.payroll_record is gone (DropCoreWorkspaceCopies1786724500000); only the workspace copies remain. Before
+    // that migration the core copy still carries the set and must carry all four.
+    const core = await triggersOn('core.payroll_record', prefix);
+    if ((await query(`SELECT to_regclass('core.payroll_record') IS NOT NULL AS present`))[0]?.present) expectSet('core.payroll_record', core, prefix, STATEMENT_TRIGGER_FUNCTION);
     const schemas = (await query(`SELECT nspname FROM pg_namespace WHERE nspname ~ $1 ORDER BY 1`, ['^workspace_[0-9a-f]{32}$'])) as Array<{ nspname: string }>;
     for (const ws of schemas) {
       const rows = await triggersOn(`"${ws.nspname}".payroll_record`, prefix);
