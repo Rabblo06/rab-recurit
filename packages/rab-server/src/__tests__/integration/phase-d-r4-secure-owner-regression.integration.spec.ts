@@ -51,8 +51,19 @@ describe('Phase D R4: the exemption is exactly the four reviewed (function, own 
 
   it('no table-wide exemption exists: none of the four tables is in the frozen R4 list, and no other R4 export exists', () => {
     for (const p of PAIRS) expect(R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS).not.toContain(p.table);
+    // Decision 103: the reviewed later additions never include a Phase D pair table either.
+    for (const p of PAIRS) expect(invariants.R4_REVIEWED_LATER_ADDITION_TABLES).not.toContain(p.table);
+    expect(invariants.R4_REVIEWED_LATER_ADDITION_TABLES).toEqual(['permission', 'role_permission', 'user_permission_override']);
     expect(Object.keys(invariants).filter((k) => /R4/.test(k)).sort()).toEqual(
-      ['R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS', 'R4_PHASE_D_MISSING_PAIRS_SQL', 'R4_PHASE_D_TRIGGER_PAIRS', 'R4_TABLES_SQL'].sort(),
+      [
+        'R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS',
+        'R4_LATER_ADDITION_READERS_SQL',
+        'R4_PHASE_D_MISSING_PAIRS_SQL',
+        'R4_PHASE_D_TRIGGER_PAIRS',
+        'R4_REVIEWED_LATER_ADDITION_PAIRS',
+        'R4_REVIEWED_LATER_ADDITION_TABLES',
+        'R4_TABLES_SQL',
+      ].sort(),
     );
     expect(REVIEWED_DYNAMIC_SQL_SECURE_DEFINERS).toEqual(['core.provision_workspace_schema(pg_catalog.uuid)']);
   });
@@ -125,6 +136,34 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
       expect(
         await added((c) => secureFn(c, 'core.pd_r4a_helper()', { returns: 'integer', lang: 'sql', definer: false, body: 'SELECT count(*)::int FROM core.shift' })),
       ).toEqual([r4Added('shift')]);
+    });
+  });
+
+  describe('(a2) decision 103: the later additions are allowed for core.workspace_member_directory only', () => {
+    const laterAdded = (table: string, fn: string) =>
+      `r4-table-added|${table}|${fn} names it; only its reviewed function may (R4_REVIEWED_LATER_ADDITION_PAIRS)`;
+
+    it.each(['permission', 'role_permission', 'user_permission_override'])('a second definer reading core.%s is rejected', async (table) => {
+      expect(
+        await added((c) => secureFn(c, 'core.pd_r4d103_probe()', { returns: 'integer', lang: 'sql', body: `SELECT count(*)::int FROM core.${table}` })),
+      ).toEqual([laterAdded(table, 'core.pd_r4d103_probe()')]);
+    });
+
+    it('an INVOKER helper owned by rab_secure_owner reading core.role_permission is rejected', async () => {
+      expect(
+        await added((c) =>
+          secureFn(c, 'core.pd_r4d103_helper()', { returns: 'integer', lang: 'sql', definer: false, body: 'SELECT count(*)::int FROM core.role_permission' }),
+        ),
+      ).toEqual([laterAdded('role_permission', 'core.pd_r4d103_helper()')]);
+    });
+
+    it('an overload of the reviewed function (same name, other arguments) gains nothing from the name', async () => {
+      const fn = 'core.workspace_member_directory(pg_catalog.text)';
+      expect(
+        await added((c) =>
+          secureFn(c, 'core.workspace_member_directory(p_search text)', { returns: 'integer', lang: 'sql', body: 'SELECT count(*)::int FROM core.permission' }),
+        ),
+      ).toEqual([laterAdded('permission', fn)]);
     });
   });
 

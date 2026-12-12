@@ -13559,6 +13559,41 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
 
+## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786724330000; NEW SQL §62, owner-approved 2026-12-09)
+
+- **Asset:** every workspace member's name and email (`GET /rest/v1/members/directory`, `core.workspace_member_directory`).
+- **Threat (actor → action → consequence):** code running as the runtime login with a Staff member's tenant context bound
+  (a job, a CLI command, another service, or a future route that skips `PermissionGuard(ROLE_VIEW)` and
+  `MembersService.directory`) calls the SECURITY DEFINER function directly → before this change the function only checked
+  that the caller was an active member of the bound workspace, so a Staff member, a Venue Manager or a custom member
+  without `role.view` received the whole workspace's member list. Owner rule: "Staff must not browse everyone."
+- **Layers:** 1 route `PermissionGuard(ROLE_VIEW)` (unchanged); 2 `MembersService.directory` re-checks `role.view` (403,
+  unchanged); 3 the definer now refuses with 42501 unless the bound user holds `role.view` in the bound organisation, with
+  the service's precedence (a `revoke` override denies; a `grant` override allows; otherwise a role of the bound
+  organisation must carry the key). The check runs after the membership check and before the pagination check, so a
+  refused caller never reaches `rab.member_directory = 'on'` or the read. 4-5 RLS unchanged: the gated
+  `workspace_directory_definer_select` policy still limits the read to the bound organisation and workspace.
+- **Privilege change (reviewed):** `GRANT SELECT ON core.user_permission_override TO rab_secure_owner` (NOLOGIN; reached only
+  through its own definers). The table keeps FORCE RLS; its tenant SELECT policy (`organisation_id = core.current_org()`)
+  applies to rab_secure_owner too. `permission`, `role_permission` and `user_permission_override` — crewflow-owned tables a
+  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITION_PAIRS` in `secure-owner-invariants.ts`:
+  allowed for exactly (`core.workspace_member_directory(text, int4, int4)`, table) — any other rab_secure_owner function
+  naming one of them, an overload included, is still `r4-table-added` — but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
+  this one still pass their invariant check on a fresh install; any other table still fails). This widens the
+  accepted R4 residual (crewflow can attach expressions to these tables that would run as rab_secure_owner when the definer
+  reads them) until `crewflow` stops being a runtime login (E6 / Phase B), exactly as for the tables already listed.
+  No runtime login gains a privilege; owner, SECURITY DEFINER, VOLATILE, `search_path = pg_catalog, pg_temp` and the ACL
+  (EXECUTE crewflow_app only) are asserted by the migration's post-condition before commit.
+- **Residual:** none new beyond the R4 widening above. A user whose role carrying `role.view` sits in another organisation,
+  or whose override row names another organisation, is refused (both predicates pin `core.current_org()`).
+- **Tests:** `workspace-member-directory-role-view-sql.spec.ts` (the block is byte-for-byte the approved SQL; the new body
+  is the previous body plus that block only; down() restores the previous body exactly; ordering membership → role.view →
+  pagination → setting → read; pre-flight and post-condition report every drift; the three tables are allowed-not-required R4 additions, fresh install and upgrade both pass, any other table still fails),
+  `member-directory.integration.spec.ts` (ABUSE: Staff gets 403 on the route and from the service and 42501 from the
+  definer itself; custom members with and without `staff.view` get 42501; a `revoke` override on the workspace owner is
+  refused by the definer and the service; a `grant` override lets a member without the role in, in both; an override or
+  role in another organisation never counts; the manager is served).
+
 ## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
 - **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
   `hws-runtime-default.ts`) chose at runtime whether workspace business data was served from `core` or from
