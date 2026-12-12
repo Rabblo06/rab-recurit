@@ -10,6 +10,9 @@ import '../../core/widgets/schedule_nav_header.dart';
 import '../../navigation/app_shell.dart';
 import '../notifications/notifications_provider.dart';
 import '../notifications/notifications_screen.dart';
+import '../offline_sync/logout_guard.dart';
+import '../offline_sync/offline_sync_controller.dart';
+import '../offline_sync/saved_actions_screen.dart';
 import '../payslips/payslips_screen.dart';
 import 'security_screen.dart';
 
@@ -66,7 +69,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       ),
     );
     if (confirmed == true && mounted) {
-      await context.read<AuthProvider>().logout();
+      // D18: blocked while punches saved on this phone are unsent (sync them or discard them explicitly first).
+      await logoutWithOfflineGuard(context, context.read<AuthProvider>().logout);
     }
   }
 
@@ -89,6 +93,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final user = auth.user;
     final fullName = user?.fullName.trim() ?? '';
     final unread = context.watch<NotificationsProvider>().unreadCount;
+    // M4: only when something is saved on this phone (offline mode is off today, so normally never).
+    final offline = context.watch<OfflineSyncController?>();
+    final savedCount = offline?.entries.length ?? 0;
+    final showSaved = savedCount > 0 || offline?.unreadable == true;
     final first = user?.firstName.trim() ?? '';
     final last = user?.lastName.trim() ?? '';
     final initials =
@@ -357,6 +365,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           label: 'Payslips',
                           onTap: () => push(const PayslipsScreen()),
                         ),
+                        if (showSaved)
+                          _Row(
+                            icon: Icons.cloud_off_outlined,
+                            label: 'Saved actions ($savedCount)',
+                            onTap: () => Navigator.of(
+                              context,
+                            ).push(SavedActionsScreen.route()),
+                          ),
                       ],
                     ),
                   ],
