@@ -10,6 +10,7 @@ import {
   ATTENDANCE_TRANSITIONS,
   AttendanceStatus,
   AttendanceStatusType,
+  applyOfflinePunchTime,
   assessCaptureTime,
   computeWorkedMinutes,
   evaluateLocationEvidence,
@@ -22,6 +23,7 @@ import {
   SHIFT_TRANSITIONS,
   ShiftAssignmentStatus,
   ShiftStatus,
+  type OfflinePunchTime,
 } from '@rab/shared';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
@@ -68,6 +70,7 @@ import {
   LocationAccuracyTooLowException,
   locationEvidenceException,
   NotClockedInException,
+  OfflinePunchRejectedException,
   PresenceEvidenceRequiredException,
   PresenceNotVerifiedException,
   OwnAttendanceReviewException,
@@ -257,12 +260,61 @@ function countWords(text: string): number {
 }
 
 /**
+ * How the time of a staff member's own punch is decided (Decision 106; M4 DESIGN §4.4 / §7.4). The ONE clock-in and clock-out
+ * code path takes it explicitly:
+ *   - `live`: the online routes — server time at the write, exactly as before (no time source or claimed time is written);
+ *   - `offline`: only from applyOfflinePunch, after the kill switch, the finalise lock, the review gate, the venue's offline
+ *     flag and the pay-safe bound (@rab/shared applyOfflinePunchTime) have all passed. The database guard
+ *     (AttendanceStaffPunchGuardOffline1786723540000) re-checks the same bounds for the runtime role.
+ */
+type PunchTime =
+  | { kind: 'live' }
+  | { kind: 'offline'; at: Date; timeSource: 'offline_anchored' | 'offline_untrusted'; claimedAt: Date | null; clampedToSchedule: boolean };
+
+/**
+ * Owner rule M-2 (2026-12-12) on top of D5: an offline punch is never applied more than OFFLINE_SYNC_MAX_DELAY_HOURS (72 h, a
+ * deployment may only make it stricter) after it was captured. @rab/shared boundOfflinePunchTime already turns such a punch into
+ * `too_late`; this re-checks the anchored capture time against the server's arrival time so a caller that skipped or mis-applied
+ * the bound cannot get past it. Pure; fails closed (true) on a limit outside 1-72. An untrusted punch has no verified capture time
+ * (it is applied at its arrival, D4), so it is not judged here.
+ */
+export function offlineSyncTooLate(time: OfflinePunchTime, receivedAt: Date, maxDelayHours: number): boolean {
+  if (time.kind === 'too_late') return true;
+  if (time.kind !== 'anchored') return false;
+  if (!Number.isInteger(maxDelayHours) || maxDelayHours < 1 || maxDelayHours > 72) return true;
+  return receivedAt.getTime() - time.claimedAt.getTime() > maxDelayHours * 3_600_000;
+}
+
+/**
+ * One offline punch, as the future `POST /attendance/me/sync` orchestrator (design PR 6) hands it over after verifying the
+ * entry's device-key signature and its server-signed ticket. `time` MUST come from @rab/shared boundOfflinePunchTime over a
+ * VERIFIED ticket (never from the phone's wall clock); the arrival time R is the server's own clock at the write.
+ */
+export interface OfflinePunchInput {
+  type: 'clock_in' | 'clock_out';
+  shiftId: string;
+  time: OfflinePunchTime;
+  /**
+   * The phone's own wall-clock reading at the press, UNVERIFIED. Never used to decide a time: recorded only as the claimed
+   * time of an untrusted clock-in (applied at arrival, D4), which the database guard requires to be present.
+   */
+  deviceClaimedAt?: Date | null;
+  qrToken: string;
+  lat?: number;
+  lng?: number;
+  accuracyM?: number;
+  capturedAt?: string;
+}
+
+/**
  * Real Clock In/Out — every timestamp is server-authoritative (`now()` at
  * the moment the request is processed), never accepted from the client.
  * `staffProfileId` is always resolved from `ctx.userId` (the verified JWT),
  * never a client-supplied id — a Staff account can only ever act on its own
  * `StaffProfile`, so Staff A structurally cannot clock into or read Staff
  * B's attendance, even by guessing an id (rab-workforce-architecture.md §5.2).
+ * The one exception is an offline punch (applyOfflinePunch, Decision 106; no route yet and locked off until M5): its time is
+ * the server's own bound over a server-signed ticket, clamped to the schedule, never the phone's wall clock.
  */
 @Injectable()
 export class AttendanceService {
@@ -568,81 +620,202 @@ export class AttendanceService {
    * clock-ins, e.g. the staff member and a Venue Manager on their behalf — exactly one wins).
    */
   async clockIn(ctx: AuthContext, dto: ClockInDto): Promise<AttendanceSummary> {
-    return this.attendanceWriteTx(ctx, async (manager) => {
-      await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
-      const staffProfile = await this.ownStaffProfile(manager, ctx);
+    return this.attendanceWriteTx(ctx, (manager) => this.applyClockIn(manager, ctx, dto, null));
+  }
 
-      // Same parent-first lock order as offer confirmation/cancellation. Re-read assignment after the lock.
-      await manager.findOne(Shift, { where: { id: dto.shiftId }, lock: { mode: 'pessimistic_write' } });
-      const assignment = await manager.findOne(ShiftAssignment, {
-        where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id },
-        lock: { mode: 'pessimistic_write' },
-      });
-      // 404, not 403 — a shift assigned to a different staff member must be
-      // indistinguishable from a shift that doesn't exist at all.
-      if (!assignment) throw new NotFoundException('Shift not found.');
-      if (assignment.status === ShiftAssignmentStatus.NO_SHOW && !(await this.hasAttendance(manager, assignment.id))) {
-        throw new AttendanceFlaggedMissingException();
+  /**
+   * THE clock-in code path (Decision 106: online and offline punches go through the same rules; a rule can never be on one
+   * path and missing from the other). `offline` is null for the live route. For an offline punch (applyOfflinePunch only):
+   * the shift's finalise lock is taken first and, once the booking is proven the caller's own (404 otherwise, never an oracle),
+   * a finalised report refuses (REPORT_FINALISED); the seat must not be reviewed
+   * yet (the review gate: every offline row passes a person before finalise and payroll); the venue must have offline
+   * attendance enabled (OFFLINE_NOT_ENABLED; the database CHECK venue_offline_attendance_disabled keeps it off until M5); and
+   * the applied time is the pay-safe one (@rab/shared applyOfflinePunchTime: never before the effective start, never after the
+   * effective end, an untrusted time only at arrival) instead of the live attendance window at server now. Every other check —
+   * own confirmed booking (404 otherwise), shift open, no attendance yet, Check In, the Shift QR, the geofence — is the same
+   * code for both. The QR and the location fix are judged as of NOW (stricter than "as of the punch": an offline fix is
+   * usually refused as stale until design PR 6 adds instant-aware evidence checks).
+   */
+  private async applyClockIn(manager: EntityManager, ctx: AuthContext, dto: ClockInDto, offline: OfflinePunchInput | null): Promise<AttendanceSummary> {
+    await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
+    const staffProfile = await this.ownStaffProfile(manager, ctx);
+    // Offline: the finalise lock BEFORE the shift and booking rows (the on-behalf punches' order), and only for a shift the
+    // caller has a booking on (an RLS-scoped read first: never a wait on, or a timing signal about, someone else's shift).
+    // The report is checked only once the booking is proven the caller's own: REPORT_FINALISED is never an oracle (404 first).
+    if (offline) {
+      if ((await manager.count(ShiftAssignment, { where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id } })) === 0) {
+        throw new NotFoundException('Shift not found.');
       }
-      if (assignment.status !== ShiftAssignmentStatus.CONFIRMED) {
-        throw new ConflictException('This shift is not confirmed for you.');
-      }
+      await this.lockFinaliseForOffline(manager, dto.shiftId);
+    }
 
-      const shift = await manager.findOneByOrFail(Shift, { id: assignment.shiftId });
-      if (shift.status === ShiftStatus.CANCELLED || shift.status === ShiftStatus.COMPLETED) {
-        throw new ConflictException('This shift is not open for attendance.');
-      }
-      if (await this.hasAttendance(manager, assignment.id)) {
-        throw new AlreadyClockedInException('You have already clocked in for this shift.');
-      }
-      this.assertClockWindow(effectiveAssignmentTime(assignment, shift));
-      if (assignment.checkInRequired && !assignment.checkedInAt) throw new CheckInRequiredException();
-
-      // Strictly additional to the ShiftAssignment/status/check-in checks above — a
-      // cryptographically valid QR never substitutes for them (Part 54).
-      await this.attendanceQr.validateQr(manager, shift.id, dto.qrToken, assignment);
-
-      const venue = await manager.findOneByOrFail(Venue, { id: shift.venueId });
-      const evidence = this.verifyLocation(venue, dto, assignment.checkInRequired, assignment.checkInCapturedAt ?? null);
-
-      const attendance = manager.create(Attendance, {
-        organisationId: ctx.organisationId!,
-        // Inherited from the parent Shift — keeps Attendance.workspaceId =
-        // Shift.workspaceId (= ShiftAssignment.workspaceId) true by
-        // construction.
-        workspaceId: shift.workspaceId,
-        shiftAssignmentId: assignment.id,
-        shiftId: shift.id,
-        staffProfileId: staffProfile.id,
-        clockInAt: new Date(),
-        status: AttendanceStatus.CLOCKED_IN,
-        clockInLat: dto.lat,
-        clockInLng: dto.lng,
-        clockInAccuracyM: dto.accuracyM,
-        locationVerified: evidence.verified,
-        clockInMethod: 'staff',
-        clockInCapturedAt: evidence.capturedAt,
-      });
-      try {
-        await manager.save(attendance);
-      } catch (error) {
-        if (isUniqueViolation(error)) {
-          throw new ConflictException('You already have an active clock-in — clock out first.');
-        }
-        throw error;
-      }
-
-      await this.markShiftInProgress(manager, shift);
-
-      await this.auditService.record(manager, ctx, AuditAction.STAFF_CLOCKED_IN, {
-        entityType: 'attendance',
-        entityId: attendance.id,
-        metadata: { shiftId: shift.id, method: 'staff', checkedIn: !!assignment.checkedInAt },
-      });
-      await this.emitAttendanceChanged(manager, ctx, attendance.id); // C1b realtime
-
-      return this.loadSummary(manager, attendance.id);
+    // Same parent-first lock order as offer confirmation/cancellation. Re-read assignment after the lock.
+    await manager.findOne(Shift, { where: { id: dto.shiftId }, lock: { mode: 'pessimistic_write' } });
+    const assignment = await manager.findOne(ShiftAssignment, {
+      where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id },
+      lock: { mode: 'pessimistic_write' },
     });
+    // 404, not 403 — a shift assigned to a different staff member must be
+    // indistinguishable from a shift that doesn't exist at all.
+    if (!assignment) throw new NotFoundException('Shift not found.');
+    if (assignment.status === ShiftAssignmentStatus.NO_SHOW && !(await this.hasAttendance(manager, assignment.id))) {
+      throw new AttendanceFlaggedMissingException();
+    }
+    if (assignment.status !== ShiftAssignmentStatus.CONFIRMED) {
+      throw new ConflictException('This shift is not confirmed for you.');
+    }
+
+    const shift = await manager.findOneByOrFail(Shift, { id: assignment.shiftId });
+    if (shift.status === ShiftStatus.CANCELLED || shift.status === ShiftStatus.COMPLETED) {
+      throw new ConflictException('This shift is not open for attendance.');
+    }
+    if (await this.hasAttendance(manager, assignment.id)) {
+      throw new AlreadyClockedInException('You have already clocked in for this shift.');
+    }
+    const scheduled = effectiveAssignmentTime(assignment, shift);
+    let punch: PunchTime = { kind: 'live' };
+    if (offline) {
+      await this.assertReportOpenForOffline(manager, shift.id);
+      await this.assertOfflineSeatAndVenue(manager, assignment.id, shift.venueId);
+      punch = this.offlinePunchTime(offline, scheduled, null);
+      // The guard requires a claimed time on every offline clock-in. An untrusted one is applied at arrival (D4); what it
+      // records as "claimed" is the phone's own unverified wall-clock reading, kept for the reviewer and never used for time.
+      if (punch.kind === 'offline' && punch.claimedAt === null) {
+        if (!(offline.deviceClaimedAt instanceof Date) || Number.isNaN(offline.deviceClaimedAt.getTime())) {
+          throw new OfflinePunchRejectedException('TIME_UNTRUSTED');
+        }
+        punch = { ...punch, claimedAt: offline.deviceClaimedAt };
+      }
+    } else {
+      this.assertClockWindow(scheduled);
+    }
+    if (assignment.checkInRequired && !assignment.checkedInAt) throw new CheckInRequiredException();
+
+    // Strictly additional to the ShiftAssignment/status/check-in checks above — a
+    // cryptographically valid QR never substitutes for them (Part 54).
+    await this.attendanceQr.validateQr(manager, shift.id, dto.qrToken, assignment);
+
+    const venue = await manager.findOneByOrFail(Venue, { id: shift.venueId });
+    const evidence = this.verifyLocation(venue, dto, assignment.checkInRequired, assignment.checkInCapturedAt ?? null);
+
+    const attendance = manager.create(Attendance, {
+      organisationId: ctx.organisationId!,
+      // Inherited from the parent Shift — keeps Attendance.workspaceId =
+      // Shift.workspaceId (= ShiftAssignment.workspaceId) true by
+      // construction.
+      workspaceId: shift.workspaceId,
+      shiftAssignmentId: assignment.id,
+      shiftId: shift.id,
+      staffProfileId: staffProfile.id,
+      clockInAt: punch.kind === 'offline' ? punch.at : new Date(),
+      status: AttendanceStatus.CLOCKED_IN,
+      clockInLat: dto.lat,
+      clockInLng: dto.lng,
+      clockInAccuracyM: dto.accuracyM,
+      locationVerified: evidence.verified,
+      clockInMethod: 'staff',
+      clockInCapturedAt: evidence.capturedAt,
+      // A live clock-in sets none of the M4 provenance columns (as before); an offline one records how its time was decided.
+      ...(punch.kind === 'offline'
+        ? { offlineRecorded: true, clockInTimeSource: punch.timeSource, clockInClaimedAt: punch.claimedAt }
+        : {}),
+    });
+    try {
+      await manager.save(attendance);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictException('You already have an active clock-in — clock out first.');
+      }
+      throw error;
+    }
+
+    await this.markShiftInProgress(manager, shift);
+
+    await this.auditService.record(manager, ctx, AuditAction.STAFF_CLOCKED_IN, {
+      entityType: 'attendance',
+      entityId: attendance.id,
+      metadata: { shiftId: shift.id, method: 'staff', checkedIn: !!assignment.checkedInAt, ...this.offlineAuditMetadata(punch) },
+    });
+    await this.emitAttendanceChanged(manager, ctx, attendance.id); // C1b realtime
+
+    return this.loadSummary(manager, attendance.id);
+  }
+
+  /**
+   * Decision 106 (owner 2026-12-09, M4 DESIGN §7.3-7.4): the ONE way an offline punch reaches attendance. No route calls it yet
+   * (`POST /attendance/me/sync`, design PR 6, verifies the device key, the signature and the ticket, then calls this per
+   * entry), and offline stays OFF: the global kill switch OFFLINE_ATTENDANCE_ENABLED defaults to false and refuses to boot in
+   * production (env.validation.ts), and every venue's offline flag is locked false by the database CHECK until M5 payroll
+   * adjustments and a pen test of /me/sync exist (owner HARD RULE). Checked first, before any database work: fail closed.
+   * Then the same clock-in / clock-out path as the live routes, with the explicit applied time, under the finalise lock.
+   */
+  async applyOfflinePunch(ctx: AuthContext, input: OfflinePunchInput): Promise<AttendanceSummary> {
+    if (this.env.get('OFFLINE_ATTENDANCE_ENABLED') !== true) throw new OfflinePunchRejectedException('OFFLINE_NOT_ENABLED');
+    // Owner rule M-2 (2026-12-12): never more than the sync delay after capture; refused before any database work.
+    if (offlineSyncTooLate(input.time, new Date(), this.env.get('OFFLINE_SYNC_MAX_DELAY_HOURS'))) {
+      throw new OfflinePunchRejectedException('SYNC_TOO_LATE');
+    }
+    const location = { lat: input.lat, lng: input.lng, accuracyM: input.accuracyM, capturedAt: input.capturedAt } as AttendanceLocationDto;
+    return this.attendanceWriteTx(ctx, (manager) =>
+      input.type === 'clock_in'
+        ? this.applyClockIn(manager, ctx, { ...location, shiftId: input.shiftId, qrToken: input.qrToken } as ClockInDto, input)
+        : this.applyClockOut(manager, ctx, { ...location, qrToken: input.qrToken } as ClockOutDto, input),
+    );
+  }
+
+  /** Offline only: the shift's finalise lock (the key finalise, review and the on-behalf punches take), held to commit. */
+  private async lockFinaliseForOffline(manager: EntityManager, shiftId: string): Promise<void> {
+    await manager.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`finalise:${shiftId}`]);
+  }
+
+  /** Offline only, under the finalise lock and after ownership is proven: REPORT_FINALISED once the report is finalised. */
+  private async assertReportOpenForOffline(manager: EntityManager, shiftId: string): Promise<void> {
+    if ((await manager.count(ShiftReport, { where: { shiftId, status: 'finalised' } })) > 0) {
+      throw new OfflinePunchRejectedException('REPORT_FINALISED');
+    }
+  }
+
+  /**
+   * Offline only, read in this transaction under the caller's RLS: the seat is not yet reviewed (the existing review gate,
+   * Decision 106) and the venue has offline attendance enabled (D1 / D12). Both are re-checked by the database guard.
+   */
+  private async assertOfflineSeatAndVenue(manager: EntityManager, assignmentId: string, venueId: string): Promise<void> {
+    const t = businessTables(manager);
+    const [seat] = await manager.query(`SELECT attendance_reviewed_at IS NOT NULL AS reviewed FROM ${t.shift_assignment} WHERE id = $1`, [assignmentId]);
+    if (!seat || seat.reviewed !== false) throw new OfflinePunchRejectedException('ATTENDANCE_ALREADY_REVIEWED');
+    const [venue] = await manager.query(`SELECT offline_attendance_enabled FROM ${t.venue} WHERE id = $1`, [venueId]);
+    if (venue?.offline_attendance_enabled !== true) throw new OfflinePunchRejectedException('OFFLINE_NOT_ENABLED');
+  }
+
+  /** The pay-safe applied time of an offline punch (@rab/shared, the one place the rule lives); a refusal is its design code. */
+  private offlinePunchTime(input: OfflinePunchInput, scheduled: ScheduledWindow, clockInAt: Date | null): PunchTime {
+    const { opensAt, closesAt } = this.attendanceWindow(scheduled);
+    const receivedAt = new Date();
+    // Fail closed on a caller that skipped boundOfflinePunchTime: an anchored claim is never after its own arrival (the bound
+    // turns that into `untrusted` / after_arrival). The database guard refuses a future time too; this refuses it first.
+    if (input.time.kind === 'anchored' && !(input.time.claimedAt.getTime() <= receivedAt.getTime())) {
+      throw new OfflinePunchRejectedException('TIME_UNTRUSTED');
+    }
+    const decision = applyOfflinePunchTime(
+      input.type,
+      input.time,
+      { scheduledStart: scheduled.startsAt, scheduledEnd: scheduled.endsAt, opensAt, closesAt, clockInAt },
+      receivedAt,
+    );
+    if (decision.outcome === 'reject') throw new OfflinePunchRejectedException(decision.code);
+    return { kind: 'offline', at: decision.at, timeSource: decision.timeSource, claimedAt: decision.claimedAt, clampedToSchedule: decision.clampedToSchedule };
+  }
+
+  /** Audit metadata of an offline punch (design §10): the source, how the time was decided, claimed vs applied. No coordinates. */
+  private offlineAuditMetadata(punch: PunchTime): Record<string, unknown> {
+    if (punch.kind !== 'offline') return {};
+    return {
+      source: 'offline_sync',
+      timeSource: punch.timeSource,
+      claimedAt: punch.claimedAt?.toISOString() ?? null,
+      appliedAt: punch.at.toISOString(),
+      clampedToSchedule: punch.clampedToSchedule,
+    };
   }
 
   private async hasAttendance(manager: EntityManager, assignmentId: string): Promise<boolean> {
@@ -656,27 +829,58 @@ export class AttendanceService {
    * newer than the clock-in fix), and closes it via the shared `performClockOut`.
    */
   async clockOut(ctx: AuthContext, dto: ClockOutDto): Promise<AttendanceSummary> {
-    return this.attendanceWriteTx(ctx, async (manager) => {
-      await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
-      const staffProfile = await this.ownStaffProfile(manager, ctx);
+    return this.attendanceWriteTx(ctx, (manager) => this.applyClockOut(manager, ctx, dto, null));
+  }
 
-      const attendance = await manager.findOne(Attendance, {
-        where: { staffProfileId: staffProfile.id, status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]) },
-      });
-      if (!attendance) throw new NotFoundException('No active clock-in found.');
+  /**
+   * THE staff clock-out code path (Decision 106), live (`offline` null: the caller's one open attendance, any shift) or
+   * offline (applyOfflinePunch only: the open attendance of the entry's shift, under the finalise lock, on an unreviewed seat
+   * at a venue with offline attendance enabled, at the pay-safe applied time: a trusted claim only, never after the effective
+   * end). An attendance already flagged missing_clock_out is not reopened here (stricter than design §9; design PR 6).
+   */
+  private async applyClockOut(manager: EntityManager, ctx: AuthContext, dto: ClockOutDto, offline: OfflinePunchInput | null): Promise<AttendanceSummary> {
+    await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_CLOCK);
+    const staffProfile = await this.ownStaffProfile(manager, ctx);
+    const openOnShift = { staffProfileId: staffProfile.id, status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]) };
+    if (offline) {
+      // Only for the caller's own open attendance on the entry's shift (RLS-scoped, before the lock), then re-read under it.
+      if ((await manager.count(Attendance, { where: { ...openOnShift, shiftId: offline.shiftId } })) === 0) {
+        throw new OfflinePunchRejectedException('NOT_CLOCKED_IN');
+      }
+      await this.lockFinaliseForOffline(manager, offline.shiftId);
+    }
 
-      const shift = await manager.findOneByOrFail(Shift, { id: attendance.shiftId });
-      const assignment = await manager.findOneByOrFail(ShiftAssignment, { id: attendance.shiftAssignmentId });
+    const attendance = await manager.findOne(Attendance, {
+      where: {
+        staffProfileId: staffProfile.id,
+        status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]),
+        ...(offline ? { shiftId: offline.shiftId } : {}),
+      },
+    });
+    if (!attendance) {
+      if (offline) throw new OfflinePunchRejectedException('NOT_CLOCKED_IN');
+      throw new NotFoundException('No active clock-in found.');
+    }
+
+    const shift = await manager.findOneByOrFail(Shift, { id: attendance.shiftId });
+    const assignment = await manager.findOneByOrFail(ShiftAssignment, { id: attendance.shiftAssignmentId });
+    const scheduled = effectiveAssignmentTime(assignment, shift);
+    let punch: PunchTime = { kind: 'live' };
+    if (offline) {
+      await this.assertReportOpenForOffline(manager, shift.id);
+      await this.assertOfflineSeatAndVenue(manager, assignment.id, shift.venueId);
+      punch = this.offlinePunchTime(offline, scheduled, attendance.clockInAt);
+    } else {
       // Same window as Clock In and the on-behalf clock-out (owner decision 2026-11-14): the staff member's OWN end +
       // QR_POST_SHIFT_GRACE_MINUTES. Past it the clock-out is the manager's recovery (`correct`), never the staff member's.
-      this.assertClockWindow(effectiveAssignmentTime(assignment, shift));
-      await this.attendanceQr.validateQr(manager, shift.id, dto.qrToken, assignment);
+      this.assertClockWindow(scheduled);
+    }
+    await this.attendanceQr.validateQr(manager, shift.id, dto.qrToken, assignment);
 
-      const venue = await manager.findOneByOrFail(Venue, { id: shift.venueId });
-      const evidence = this.verifyLocation(venue, dto, assignment.checkInRequired, attendance.clockInCapturedAt ?? null);
+    const venue = await manager.findOneByOrFail(Venue, { id: shift.venueId });
+    const evidence = this.verifyLocation(venue, dto, assignment.checkInRequired, attendance.clockInCapturedAt ?? null);
 
-      return this.performClockOut(manager, ctx, attendance, dto, evidence.verified, 'manual');
-    });
+    return this.performClockOut(manager, ctx, attendance, dto, evidence.verified, 'manual', undefined, punch);
   }
 
   /**
@@ -749,6 +953,7 @@ export class AttendanceService {
     locationVerified: boolean,
     method: 'manual' | 'auto_geofence' | 'manager_on_behalf',
     onBehalf?: { by: string; reason: string },
+    punch: PunchTime = { kind: 'live' },
   ): Promise<AttendanceSummary> {
     const assignment = await manager.findOneByOrFail(ShiftAssignment, { id: attendance.shiftAssignmentId });
     const shift = await manager.findOneByOrFail(Shift, { id: attendance.shiftId });
@@ -758,7 +963,8 @@ export class AttendanceService {
     // `SHIFT_ASSIGNMENT_TRANSITIONS` already use elsewhere in this file.
     assertTransition(ATTENDANCE_TRANSITIONS, attendance.status, AttendanceStatus.CLOCKED_OUT);
 
-    const now = new Date();
+    // Live: server time at the write. Offline (applyClockOut only): the pay-safe applied time decided before (Decision 106).
+    const now = punch.kind === 'offline' ? punch.at : new Date();
     const { workedMinutes } = computeWorkedMinutes({
       clockInAt: attendance.clockInAt,
       clockOutAt: now,
@@ -778,7 +984,10 @@ export class AttendanceService {
           SET clock_out_at = $1, status = $2, worked_minutes = $3, earned_pence = $4,
               clock_out_lat = $5, clock_out_lng = $6, clock_out_accuracy_m = $7,
               location_verified = location_verified OR $8, clock_out_method = $9,
-              clock_out_by = $12, clock_out_reason = $13, updated_at = now()
+              clock_out_by = $12, clock_out_reason = $13,
+              -- M4 provenance (Decision 106): set only by an offline clock-out; a live one leaves all three as they are.
+              clock_out_time_source = COALESCE($14, clock_out_time_source), clock_out_claimed_at = COALESCE($15, clock_out_claimed_at),
+              offline_recorded = offline_recorded OR $16, updated_at = now()
         WHERE id = $10 AND status = $11`,
       [
         now,
@@ -794,6 +1003,9 @@ export class AttendanceService {
         attendance.status,
         onBehalf?.by ?? null,
         onBehalf?.reason ?? null,
+        punch.kind === 'offline' ? punch.timeSource : null,
+        punch.kind === 'offline' ? punch.claimedAt : null,
+        punch.kind === 'offline',
       ],
     )) as [unknown, number];
     if (updatedCount === 0) {
@@ -818,6 +1030,7 @@ export class AttendanceService {
         earnedPence,
         method,
         ...(onBehalf ? { staffProfileId: attendance.staffProfileId, reason: onBehalf.reason, serverTime: now.toISOString() } : {}),
+        ...this.offlineAuditMetadata(punch),
       },
     });
     await this.emitAttendanceChanged(manager, ctx, attendance.id); // C1b realtime

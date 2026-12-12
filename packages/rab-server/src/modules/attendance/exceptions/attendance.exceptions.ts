@@ -287,3 +287,15 @@ export class OwnAttendanceReviewException extends ConflictException {
     super({ statusCode: 409, code: 'OWN_ATTENDANCE_REVIEW', message });
   }
 }
+
+/**
+ * Decision 106 / M4 DESIGN §4.6: an offline punch refused by AttendanceService.applyOfflinePunch. `code` is one of the design's
+ * per-item result codes (OFFLINE_NOT_ENABLED, OUTSIDE_WINDOW, TIME_UNTRUSTED, SYNC_TOO_LATE, NOT_CLOCKED_IN, REPORT_FINALISED,
+ * ATTENDANCE_ALREADY_REVIEWED); the sync orchestrator (design PR 6) maps it onto the entry's result. Nothing about the row or
+ * the tenant is disclosed beyond the code.
+ */
+export class OfflinePunchRejectedException extends ConflictException {
+  constructor(public readonly code: string) {
+    super({ statusCode: 409, code, message: 'This offline punch was not accepted.' });
+  }
+}

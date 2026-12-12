@@ -115,6 +115,28 @@ export class Attendance {
   @Column({ name: 'break_minutes', type: 'int', nullable: true })
   breakMinutes?: number;
 
+  /**
+   * M4 provenance (AttendanceBreaksReceipts1786723520000; Decision 106). `offline_recorded`: a punch of this row was recorded on
+   * the phone while offline and applied by AttendanceService.applyOfflinePunch (never cleared by staff: the database guard).
+   * `*_time_source`: how the applied time was decided ('server' | 'offline_anchored' | 'offline_untrusted' | 'manager'; NULL on
+   * live rows). `*_claimed_at`: the anchored punch time C, which can differ from the applied time (the D3 schedule clamp).
+   * A live punch never sets any of them (the column default false / NULL), exactly as before.
+   */
+  @Column({ name: 'offline_recorded', type: 'boolean', default: false })
+  offlineRecorded!: boolean;
+
+  @Column({ name: 'clock_in_time_source', type: 'text', nullable: true })
+  clockInTimeSource?: string | null;
+
+  @Column({ name: 'clock_in_claimed_at', type: 'timestamptz', nullable: true })
+  clockInClaimedAt?: Date | null;
+
+  @Column({ name: 'clock_out_time_source', type: 'text', nullable: true })
+  clockOutTimeSource?: string | null;
+
+  @Column({ name: 'clock_out_claimed_at', type: 'timestamptz', nullable: true })
+  clockOutClaimedAt?: Date | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 

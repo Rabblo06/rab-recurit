@@ -10532,6 +10532,68 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
+## M4 shared rules: break-aware worked time, offline punch time bounds, two transition edges (branch feat/m4-shared-duration-bounds, 2026-11-21; no SQL; owner-approved design D3 / D4 / D5 / D6 / D7 / D9)
+- **What changed (`@rab/shared`, the one place these rules live).**
+  - `duration.ts` (D9): recorded breaks are clamped to [clockIn, clockOut], overlapping breaks throw `RangeError` (two
+    breaks at once is bad data, never a double deduction), break milliseconds are summed and rounded once.
+    `computeWorkedDuration` returns milliseconds; `computeWorkedMinutes` is built on it, so a live total and the payslip
+    come from the same code. With no recorded break the result is unchanged (proved by a seconds-level test).
+  - D7: `minimumUnpaidBreakMinutes` makes the deduction max(recorded unpaid, minimum), so an offline break can never
+    lower the deduction below the scheduled break.
+  - `offline-punch-time.ts` (D2 / D3 / D4 / D5): `boundOfflinePunchTime` derives the anchored punch time C = ticket issue
+    time (server) + boot-clock elapsed, trusted only within the capture age, with C <= arrival and a non-decreasing
+    sequence; a late sync is `too_late`. `applyOfflinePunchTime` is the pay-safe table: clock-in never before the
+    scheduled start, clock-out never after the scheduled end, an untrusted clock-out never applied, untrusted breaks
+    refused. `offlinePunchFlags` raises clock_skew / clock_changed / late_sync / clamped_to_schedule and never moves a time.
+    The phone's wall clock is never an input to pay.
+  - Transitions: `on_break -> missing_clock_out` (A10: an abandoned break is flagged like a missing clock-out, never left
+    open); `no_show -> confirmed` only in the separate `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` table (D6), so no manager action
+    or job can use it; the general assignment table still refuses it (tested).
+- **Abuse cases covered by unit tests.** Backdating / forward-dating: C > arrival is untrusted with no tolerance; a reboot,
+  a missing ticket, a negative or too-long elapsed time and a backwards sequence are untrusted; a 73 h sync is SYNC_TOO_LATE;
+  an exhaustive grid proves S <= clockIn <= clockOut <= E for every applied trusted pair (pay can never exceed the
+  schedule); overlapping breaks throw; a short offline break still deducts the scheduled break.
+- **Clock-in bound = the database guard (Decision 106, refined 2026-12-08; owner 2026-12-09, brought up to date).** The
+  earlier assumption (an UNTRUSTED clock-in raised to the scheduled start) is withdrawn: it disagreed with the merged staff
+  punch guard (AttendanceStaffPunchGuardOffline1786723540000), which requires an untrusted clock-in within ±120 s of the
+  server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
+  time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
+  OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
+- **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
+  (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
+- **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
+  ('offline' when a break's start or end was recorded offline) makes duration.ts itself deduct max(recorded unpaid,
+  scheduled break); the caller-supplied `minimumUnpaidBreakMinutes` option is removed. A manager-confirmed break
+  (`confirmedBreakMinutes`) beats recorded breaks and the schedule (D7 precedence). A negative or fractional
+  `scheduledBreakMinutes` / `confirmedBreakMinutes` throws `RangeError` (a negative break used to inflate worked time).
+  Worked time is rounded once and the break figure is derived, so gross − break = worked exactly in whole minutes.
+  `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` is deep-frozen and a static test allows importing it only from
+  `modules/attendance/services/offline-sync.service.ts`.
+## M4 offline clock-in kill switch, enforced off (branch feat/m4-offline-kill-switch, 2026-11-21; no SQL)
+- **Owner HARD RULE (2026-11-21).** Offline clock-in stays OFF in production and at every venue until M5 payroll adjustments
+  exist AND `/attendance/me/sync` has been pen-tested (docs/plans/m4-offline/DESIGN.md, ROLLOUT-CHECKLIST.md). Reason (D12):
+  a punch refused because the shift was cancelled or reassigned while the phone was offline can only be paid through a
+  manager payroll adjustment, which does not exist yet.
+- **Control.** `OFFLINE_ATTENDANCE_ENABLED` (strict boolean, default false). In production `true` refuses to boot
+  (`productionConfigurationProblems`). There is deliberately no approval constant or environment variable that could allow
+  it; building the owner-set release flag is ROLLOUT-CHECKLIST.md section B, a separate reviewed change. The offline limits
+  (`OFFLINE_MAX_CAPTURE_AGE_HOURS` <= 16, `OFFLINE_SYNC_MAX_DELAY_HOURS` <= 72, `OFFLINE_SYNC_MAX_BATCH` <= 25,
+  `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` 30-3600) accept only values at or stricter than the owner-approved D5 maxima.
+- **Nothing reads the switch yet.** No offline endpoint exists; the per-venue flag ships with the schema PR, with no route,
+  command or migration that sets it to true.
+- **Tests.** `env.validation.offline-attendance.spec.ts`: default false, strict parsing, production + true refused through
+  `validate()`, no approval constant in env.validation.ts, looser limits refused, stricter ones accepted.
+- **Security review fix (2026-11-21).** The refusal also covers a production runtime that NODE_ENV does not announce:
+  `RAB_RUNTIME_ENV=production` or `DB_TARGET=production` (`isProductionRuntime`, the same signals as the rate-limit switch;
+  trimmed, any case) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset. There
+  is no database-URL signal: a production runtime that announces itself through none of NODE_ENV, RAB_RUNTIME_ENV and
+  DB_TARGET is treated as development (residual; every deploy sets NODE_ENV=production). Whatever gate reads the switch
+  later must read the validated EnvironmentService value, never `process.env`.
+  `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` is capped at 300 (the design's 5 minutes is the loosest). Tests added for both signals.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
@@ -13104,6 +13166,88 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   junk refuse to start), `pg-replica.idle-pause.spec.ts` (no tick probes without a
   recent replica read; probes resume after one and stop 60 s later), `upgrade-migration.service.spec.ts` (single flight,
   unchanged), `healthz-database-login.integration.spec.ts` (the 2026-11-13 incident, now on `/readyz`).
+
+## Offline punches go through the one AttendanceService clock-in / clock-out path, locked off (branch feat/d106-offline-punch-service-path, 2026-12-09; Decision 106; stacked on feat/m4-shared-duration-bounds and feat/m4-offline-kill-switch; no route, no migration)
+- **What changed.** `AttendanceService.applyOfflinePunch(ctx, entry)` is the only way an offline punch can reach
+  attendance. No controller calls it yet; `POST /attendance/me/sync` (design PR 6) will, after verifying the device-key
+  signature and the server-signed ticket. The live `clockIn` / `clockOut` and the offline entry now share one code path
+  (`applyClockIn` / `applyClockOut`), so a rule can never be on one path and missing from the other. Same checks in the same
+  order: `attendance.clock` permission, the caller's own staff profile, their own confirmed booking (404 for anyone else's
+  shift and for an unknown one, indistinguishable), shift open, no attendance yet, Check In, the Shift QR, the geofence, the
+  worked minutes from `@rab/shared` `computeWorkedMinutes`, the seat's rate snapshot (never recalculated), the audit row, the
+  realtime event. Only the time differs.
+- **Offline only, in this order (fail closed):**
+  - The global kill switch `OFFLINE_ATTENDANCE_ENABLED` is checked first, before any database work: off refuses
+    `OFFLINE_NOT_ENABLED`. It defaults to false and the API refuses to boot in production with it on (#308).
+  - An RLS-scoped read first proves the caller has a booking on the entry's shift (clock-in; 404 otherwise) or an open
+    attendance on it (clock-out; NOT_CLOCKED_IN otherwise). Only then is the shift's finalise lock
+    (`pg_advisory_xact_lock(hashtextextended('finalise:' || shift, 0))`, the key finalise, review and the on-behalf punches
+    already take) taken, before the shift and booking rows, and held to commit. A staff member can never wait on, or time,
+    another shift's finalise lock (the advisory lock is not tenant-scoped).
+  - Once the booking (clock-in) or the open attendance of the entry's own shift (clock-out) is proven the caller's own: a
+    finalised report refuses `REPORT_FINALISED`, a reviewed seat refuses `ATTENDANCE_ALREADY_REVIEWED`, a venue whose offline
+    flag is off refuses `OFFLINE_NOT_ENABLED`. Checking the report only after ownership means `REPORT_FINALISED` is never an
+    oracle for another staff member's shift.
+  - The applied time comes from `@rab/shared` `applyOfflinePunchTime` (#307), the one place the rule lives: a trusted
+    clock-in at greatest(claim, start), inside [start, end]; an untrusted clock-in only at arrival, inside [start, end]; a
+    clock-out only from a trusted claim, never after the effective end; an anchored claim after its own arrival is refused
+    `TIME_UNTRUSTED` (a caller that skipped `boundOfflinePunchTime`). An offline clock-out closes only the open attendance of
+    the entry's own shift, never "any open row".
+  - The database guard requires a claimed time on every offline clock-in. For an untrusted clock-in (applied at arrival) the
+    recorded claimed time is the phone's own unverified wall-clock reading (`deviceClaimedAt`), kept for the reviewer and
+    never used to decide a time; without one the entry is refused `TIME_UNTRUSTED`. **Owner-confirmed 2026-12-09:** the
+    "claimed" column of an untrusted clock-in holds the phone's own reading, is shown to the reviewer, and is never used for
+    pay.
+  - The row records `offline_recorded = true`, the time source and the claimed time (`clock_in_*` on insert; on clock-out the
+    UPDATE sets `clock_out_time_source` / `clock_out_claimed_at` via COALESCE and `offline_recorded = offline_recorded OR
+    $16`, so a live clock-out leaves all three exactly as before). Audit metadata adds `source: 'offline_sync'`, the time
+    source, claimed vs applied time and whether it was clamped; no coordinates.
+  - The database guard (AttendanceStaffPunchGuardOffline1786723540000 and its level-28 trigger) re-checks the same bounds for
+    the runtime role; staff can never write the 'manager' source.
+- **Offline stays impossible to enable until M5.** Three independent locks, each tested: the env switch (refuses production
+  boot, `env.validation.offline-attendance.spec.ts`), every venue's flag held false by the database CHECK
+  `venue_offline_attendance_disabled` (not even the bootstrap owner can set it), and no route. Lifting the CHECK needs a new,
+  owner-approved migration, planned only with M5 payroll adjustments and a pen test of `/me/sync`.
+- **Residuals.**
+  - The Shift QR and the location fix are judged as of now, not as of the punch, which is stricter: an offline fix will
+    usually be refused as stale until design PR 6 adds instant-aware evidence checks.
+  - An attendance already flagged `missing_clock_out` is not reopened by an offline clock-out (stricter than design §9;
+    design PR 6).
+  - The finalised-report check reads `shift_report` under the staff caller's RLS, as the database guard does (see the
+    staff-punch guard entry above): a report the caller cannot see reads as not finalised. The seat-review gate still
+    applies, and ATT-REF-01 stops staff writing either.
+- **SQL:** no migration, no DDL, no policy or grant. New runtime statements, all as the runtime role under the caller's RLS:
+  the two ownership reads (TypeORM counts of the caller's seat / open attendance on the shift), the advisory lock above (the
+  existing key), `SELECT attendance_reviewed_at IS NOT NULL AS reviewed FROM <shift_assignment>
+  WHERE id = $1`, `SELECT offline_attendance_enabled FROM <venue> WHERE id = $1`, the ShiftReport count, and the three new
+  SET terms of the staff clock-out UPDATE quoted above.
+- **Tests:** `attendance-offline-punch-path.integration.spec.ts` (real Postgres, RLS, production roles): kill switch off
+  refuses every kind of entry with no transaction opened and nothing written; with the switch turned on in-process, the
+  locked venue refuses clock-in and clock-out and the open row is untouched; a finalised report (clock-in and clock-out), a
+  reviewed seat, a clock-out with no open attendance and a clock-out naming another shift are refused with their own codes
+  and write nothing; another staff member's shift (even a finalised one) and an unknown shift are the same 404; the venue
+  CHECK refuses the bootstrap owner. The live paths are covered unchanged by `attendance-check-in`, `attendance-abuse-cases`
+  and `sf2-layer2-offer-scheduling-attendance`.
+- **Owner rule M-2 (2026-12-12): sync after offline is turned off.** The owner allows it only for punches captured while
+  offline was ON, only within 72 h of capture, and only through every normal check and manager review. What this service
+  enforces today:
+  - Every offline punch is refused (`OFFLINE_NOT_ENABLED`, before any database work) whenever the global kill switch is off
+    at sync time, and again whenever the venue's flag is off. That is stricter than M-2: nothing is synced after a switch-off,
+    including a punch captured while offline was ON.
+  - A punch whose anchored capture time is more than `OFFLINE_SYNC_MAX_DELAY_HOURS` (72 h; a deployment may only lower it)
+    before the server's arrival time is refused `SYNC_TOO_LATE` before any database work (`offlineSyncTooLate`). This holds
+    even if the caller mislabelled it; a limit outside 1-72 fails closed.
+  - An offline punch runs the same `applyClockIn` / `applyClockOut` code as a live one: the same ownership 404, finalise lock,
+    review gate and database guard. It is marked `offline_recorded` for the manager's review.
+  - Open (flagged to the owner): "captured while ON" cannot be proved by this service alone. An anchored time proves capture
+    within 16 h of a server-signed ticket, and the ticket is only as good as the orchestrator that issues it (design PR 6, not
+    built). An untrusted punch carries no verified capture time and is applied at its arrival (D4). Allowing sync after a
+    switch-off would need a recorded history of the switches, which does not exist. Until the owner decides, nothing is
+    allowed after a switch-off.
+  Tests: `attendance-offline-punch-path.integration.spec.ts` (M-2 cases: a recent punch captured while ON is refused after the
+  switch-off; 72 h + 1 min refused for clock-in, clock-out and a `too_late` label, with no transaction opened; 72 h − 1 min
+  passes the age check and meets the venue lock; a 24 h deployment limit refuses a 25 h punch; limits 0/73/NaN/unset fail
+  closed).
 
 ## 2026-12-09 — §75 / §78: StaffDocumentPermissions reached no existing organisation; the grants become a per-organisation upgrade command on a new organisation-command runner (core.upgrade_organisation_step), and a CI check refuses the pattern (branch agent4/staff-document-backfill; §78 SQL owner-APPROVED 2026-12-09)
 - **Finding (security finding format, §5.8).** Severity: MEDIUM (fail-closed, an availability gap, not a widening). Actor:
