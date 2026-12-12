@@ -20,7 +20,7 @@ import { JobRole, Shift, ShiftAssignment, ShiftRequestStaff, VenueRoleRate } fro
 import { StaffProfile } from '../../modules/staff/entities';
 import { Venue } from '../../modules/venue/entities';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import { businessSchema, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
@@ -135,13 +135,11 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
     return rows[0]!.n;
   }
 
-  /** The row is in this workspace's schema; with HWS on, not in core and not in the other workspace's schema. */
+  /** The row is in this workspace's schema, not in core and not in the other workspace's schema. */
   async function expectLandedOnlyIn(ws: Ws, other: Ws, table: string, where: string, params: unknown[]): Promise<void> {
     expect(await countIn(ws.schema, table, where, params)).toBe(1);
-    if (hwsRuntimeOn()) {
-      expect(await countIn('core', table, where, params)).toBe(0);
-      expect(await countIn(other.schema, table, where, params)).toBe(0);
-    }
+    expect(await countIn('core', table, where, params)).toBe(0);
+    expect(await countIn(other.schema, table, where, params)).toBe(0);
   }
 
   async function seedWorkspace(label: string): Promise<Ws> {
@@ -188,7 +186,7 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
     });
     a = await seedWorkspace('a');
     b = await seedWorkspace('b');
-    if (hwsRuntimeOn()) expect(a.schema).not.toBe(b.schema);
+    expect(a.schema).not.toBe(b.schema);
   });
 
   afterAll(async () => {
@@ -322,20 +320,11 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
       expect(await m.createQueryBuilder(ReplacementRequest, 'r').where('r.shiftId = :id', { id: ws.shiftId }).getCount()).toBe(1);
 
       // UserNote: insert, query builder select, delete (one kept for the landing check). The insert has the product's shape
-      // (UserNoteService.add). With HWS on it is the entity insert. With HWS off the legacy core.user_note has NO workspace_id
-      // column, and an entity INSERT always lists every mapped column, so the product inserts with raw SQL there; this spec
-      // does the same through businessTables() (qualified, so it holds under the trap too). Select and delete are entity calls
-      // in both modes, as in the product.
+      // (UserNoteService.add): the entity insert into the workspace schema (Part C4: the only mode). Select and delete are
+      // entity calls, as in the product.
       const insertNote = async (body: string): Promise<string> => {
-        if (hwsRuntimeOn()) {
-          const r = await m.insert(UserNote, { organisationId: org, workspaceId, subjectUserId: ws.staff.userId, authorUserId: ws.manager.userId, body });
-          return r.identifiers[0]!.id as string;
-        }
-        const rows: Array<{ id: string }> = await m.query(
-          `INSERT INTO ${businessTables(m).user_note} (organisation_id, subject_user_id, author_user_id, body) VALUES ($1, $2, $3, $4) RETURNING id`,
-          [org, ws.staff.userId, ws.manager.userId, body],
-        );
-        return rows[0]!.id;
+        const r = await m.insert(UserNote, { organisationId: org, workspaceId, subjectUserId: ws.staff.userId, authorUserId: ws.manager.userId, body });
+        return r.identifiers[0]!.id as string;
       };
       const noteId = await insertNote('c21 kept');
       const goneId = await insertNote('c21 deleted');
@@ -402,7 +391,7 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
     expect(result.value).toMatchObject({ venue: null, role: null, staff: null, shift: null, assignments: 0, offer: null, shiftUpdate: 0, venueUpdate: 0, noteDelete: 0 });
     expect(result.value.own?.id).toBe(b.venueId);
     expectQualified(result.statements, b.schema);
-    if (hwsRuntimeOn()) expect(result.statements.join('\n')).not.toContain(a.schema);
+    expect(result.statements.join('\n')).not.toContain(a.schema);
     expect(await countIn(a.schema, 'shift', `id = $1 AND notes = 'c21-qb-update'`, [a.shiftId])).toBe(1);
     expect(await countIn(a.schema, 'venue', `id = $1 AND instructions = 'c21-update'`, [a.venueId])).toBe(1);
     expect(await countIn(a.schema, 'user_note', 'organisation_id = $1', [a.orgId])).toBe(1);
@@ -427,10 +416,8 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
     expect([ra.value.schema, rb.value.schema]).toEqual([a.schema, b.schema]);
     expectQualified(ra.statements, a.schema);
     expectQualified(rb.statements, b.schema);
-    if (hwsRuntimeOn()) {
-      expect(ra.statements.join('\n')).not.toContain(b.schema);
-      expect(rb.statements.join('\n')).not.toContain(a.schema);
-    }
+    expect(ra.statements.join('\n')).not.toContain(b.schema);
+    expect(rb.statements.join('\n')).not.toContain(a.schema);
   });
 
   it('runInTenantContext hands out the same schema-bound manager (the 370 general-purpose call sites)', async () => {

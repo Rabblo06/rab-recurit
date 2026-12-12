@@ -342,8 +342,9 @@ export interface SavedWorkspace {
 
 /**
  * Workspace creation (ManagerWorkspaceService.createFor), inside its tenant transaction: the new workspace's is_initial row
- * at the code version, named after that version's last step, `completed` (Twenty workspace.service.ts:813; Crewflow has no
- * workspace commands before Part D, so the cursor is the version's last step). Takes the SAVED workspace entity (security
+ * at the code version, named after that version's last step (its workspace commands included), `completed`, ALWAYS, whatever
+ * the instance logbook holds (D-RUNNER.md §5.2 / D7, owner-approved 2026-11-14: the workspace is built from the current
+ * template, so none of that version's workspace commands is left to run for it). Takes the SAVED workspace entity (security
  * review L3) and refuses one whose organisation is not the transaction's bound organisation. No row when the logbook table
  * does not exist yet (a database migrated outside the upgrade path). Lazy import keeps the module graph small.
  */

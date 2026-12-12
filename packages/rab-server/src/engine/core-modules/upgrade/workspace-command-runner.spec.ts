@@ -69,13 +69,14 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
-  it('0.8.0 has three workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard) and no instance command', () => {
+  it('0.8.0 has three workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard) and one organisation instance command (§75: the staff-document grants)', () => {
     expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck), c.writesWorkspaceMetadata])).toEqual([
       ['AttendanceBreaksReceipts', 1786723530000, 28, false, false, undefined],
       ['SyncStandardObjects', 1786723550000, undefined, false, false, true],
       ['StaffWriteGuard', 1786723620000, 29, false, false, undefined],
     ]);
-    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_TypeOrmMigrations');
+    expect(UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, (c as { kind?: string }).kind])).toEqual([['StaffDocumentPermissionsBackfill', 1786724200000, 'organisation']]);
+    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_StaffDocumentPermissionsBackfill_1786724200000');
     expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_StaffWriteGuard_1786723620000');
   });
 
@@ -242,6 +243,10 @@ const APPROVED_COMMAND_MODULES = [
   // AttendanceStaffPunchGuard1786723220000 / AttendanceStaffPunchGuardOffline1786723540000 and the level-28 workspace command
   // (its trigger on every workspace attendance).
   'engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard.ts',
+  // §75 / §76a: Agent 4's per-organisation command declaration (organisationCommand, OrganisationStepRefused; type imports only).
+  'engine/core-modules/upgrade/upgrade-commands/organisation-upgrade-command.ts',
+  // §75: the reusable system-role grant step on it; it reaches the database only through the query the organisation runner hands it.
+  'engine/core-modules/upgrade/upgrade-commands/system-role-grants.ts',
 ];
 const approved = (fromFile: string, spec: string) =>
   APPROVED_COMMAND_MODULES.includes(relative(SRC_ROOT, resolve(dirname(fromFile), `${spec}.ts`)).replace(/\\/g, '/'));

@@ -69,7 +69,8 @@ import { upgradeSessionOf } from '../../../../../engine/core-modules/upgrade/upg
 import { UPGRADE_COMMANDS } from '../../../../../engine/core-modules/upgrade/upgrade-commands/registry';
 import type { UpgradeCommand } from '../../../../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
 import type { WorkspaceUpgradeCommand } from '../../../../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
-import { isPatchRelease, majorMinorKey, readAppVersion } from '../../../../../engine/core-modules/upgrade/upgrade-version';
+import { CREWFLOW_PREVIOUS_VERSIONS, isPatchRelease, majorMinorKey, readAppVersion } from '../../../../../engine/core-modules/upgrade/upgrade-version';
+import { dryRunOrganisationSteps, OrganisationStepReport } from '../../../../../engine/core-modules/upgrade/organisation-command-runner';
 import { PatchReleaseCommandsError } from '../../../../../engine/core-modules/upgrade/upgrade-registry-key';
 import { attributeLedger } from './release-floor';
 import { LATEST_WORKSPACE_MODULE_VERSION } from '../../../workspace-schema/workspace-schema-modules';
@@ -613,6 +614,61 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
  * OWNER-DB-ULTIMATE Part B test seam: the upgrade command that fails, gated exactly like readTestSeams (NODE_ENV=test, a
  * disposable test database, never production); a bad value or a seam outside that gate is a configuration refusal (64).
  */
+export interface UpgradeDryRunResult {
+  outcome: StartupOutcome;
+  /** The migrations a start would apply first (the dry run reads the schema as it is now). */
+  pending: readonly string[];
+  reports: OrganisationStepReport[];
+  reason: string;
+}
+
+/**
+ * §75 extension: the operator's `upgrade --dry-run` (command/upgrade.command.ts). The same locked session, target guard,
+ * identity and PG refusals as a start, in the locked runner's 'check' mode: nothing is applied, bootstrapped, bound or
+ * recorded. With the lock held it runs every organisation step a start would run now with dryRun: true, each organisation
+ * in a READ ONLY transaction that is rolled back (organisation-command-runner.ts dryRunOrganisationSteps), and prints per
+ * organisation what would change. Pending migrations are reported, not applied: the dry run reads the current schema.
+ */
+export async function runUpgradeDryRun(deps: Pick<MigrateOnStartDeps, 'env' | 'log' | 'runner' | 'onSession'> = {}): Promise<UpgradeDryRunResult> {
+  const env = deps.env ?? process.env;
+  const log = deps.log ?? ((line: string) => console.log(`[upgrade --dry-run] ${line}`)); // eslint-disable-line no-console
+  const runner = deps.runner ?? runLockedMigrations;
+  let pending: readonly string[] = [];
+  let reports: OrganisationStepReport[] = [];
+  try {
+    const pre = await readMarkerState(env);
+    const { guardEnv } = synthesiseGuardEnv(env, pre.marker, pre.database, randomUUID());
+    const codeVersion = readAppVersion(env);
+    await runner({
+      label: 'upgrade-dry-run',
+      env: guardEnv,
+      log,
+      mode: 'check',
+      requireOwnerLogin: true,
+      connectionCheckIntervalSeconds: 1,
+      onSession: deps.onSession,
+      afterMigrations: async ({ queryRunner, pendingBefore }) => {
+        pending = pendingBefore;
+        if (pendingBefore.length) {
+          log(`WARNING: ${pendingBefore.length} migration(s) pending (a start applies them first); this dry run reads the schema as it is now and applies none`);
+        }
+        reports = await dryRunOrganisationSteps(upgradeSessionOf(queryRunner), {
+          codeVersion,
+          versions: [...new Set([...CREWFLOW_PREVIOUS_VERSIONS, codeVersion])],
+          registry: UPGRADE_COMMANDS,
+          log,
+        });
+      },
+    });
+    const failed = reports.reduce((n, r) => n + r.failed.length, 0);
+    return { outcome: 'ok', pending, reports, reason: `dry run: ${reports.length} organisation step(s) checked, ${failed} organisation(s) would fail; nothing written` };
+  } catch (error) {
+    const outcome = outcomeOf(error);
+    log(`FAILED (${outcome}): ${error instanceof Error ? error.name : 'Error'}; nothing written`);
+    return { outcome, pending, reports, reason: outcome };
+  }
+}
+
 export function readTestUpgradeCommands(env: Record<string, string | undefined>, ctx: { production: boolean; disposableTestDatabase: boolean }): UpgradeCommand[] {
   const raw = env[TEST_UPGRADE_COMMANDS_VAR]?.trim() || null;
   if (raw === null) return [];

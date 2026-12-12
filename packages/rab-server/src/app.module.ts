@@ -10,7 +10,8 @@ import { EmailModule } from './engine/core-modules/email/email.module';
 import { PushModule } from './engine/core-modules/push/push.module';
 import { TimerTriggerModule } from './engine/core-modules/timer-trigger/timer-trigger.module';
 import { ShiftStatementWakeModule } from './engine/core-modules/statement-wake/shift-statement-wake.module';
-import { WorkspaceProvisioningWakeModule } from './engine/core-modules/workspace-provisioning-wake/workspace-provisioning-wake.module';
+import { BusinessScanWakeModule } from './engine/worker-shared/business-scan-wake.module';
+import { OutboxDispatchWakeModule } from './engine/worker-shared/dispatch-wake/outbox-dispatch-wake.module';
 import { PushHttpModule } from './engine/core-modules/push/push-http.module';
 import { EnvironmentModule } from './engine/core-modules/environment/environment.module';
 import { ExceptionHandlerModule } from './engine/core-modules/exception-handler/exception-handler.module';
@@ -74,8 +75,9 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     TimerTriggerModule,
     // Phase X J1b: pay-statement dispatcher wake after a payroll approval commits (bullmq mode only; writes nothing).
     ShiftStatementWakeModule,
-    // Idle-quiet G: wakes the Worker's workspace provisioning after a workspace commit (replaces its 5 s poll; writes nothing).
-    WorkspaceProvisioningWakeModule,
+    // Idle-quiet B2: wakes the business scans after a committed write (no Redis connection with planning off).
+    BusinessScanWakeModule,
+    OutboxDispatchWakeModule,
     PushHttpModule,
     UserDeletionModule,
     AuthModule,

@@ -57,6 +57,46 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     }
   });
 
+  it('Part C4: the retired HWS_RUNTIME_ENABLED switch refuses to start the API, the Worker and the provisioner, whatever its value ("true" included), naming the variable; api-prestart.sh refuses it too', () => {
+    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+      expect(forbiddenRuntimeEnvNames(processName)).toContain('HWS_RUNTIME_ENABLED');
+      for (const value of ['true', 'false', 'TRUE', '1', 'yes']) {
+        for (const env of [{ HWS_RUNTIME_ENABLED: value }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', HWS_RUNTIME_ENABLED: value }]) {
+          const refusal = runtimeEnvRefusal(env, processName);
+          expect(refusal?.name).toBe('HWS_RUNTIME_ENABLED');
+          expect(refusal?.why).toMatch(/retired HWS runtime switch.*not even "true".*Remove it/);
+        }
+      }
+      // The same rule as every entry of the list: a blank value counts as absent.
+      expect(runtimeEnvRefusal({ HWS_RUNTIME_ENABLED: '' }, processName)).toBeNull();
+      expect(runtimeEnvRefusal({}, processName)).toBeNull();
+    }
+    // The in-process guard's own message names the variable and the process.
+    expect(() => resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, HWS_RUNTIME_ENABLED: 'true' }, dotenvValues: {} })).toThrow(
+      /HWS_RUNTIME_ENABLED is present in the worker process's environment\. It is the retired HWS runtime switch.*Refusing to start\./,
+    );
+    expect(prestartNames()).toContain('HWS_RUNTIME_ENABLED');
+  });
+
+  it('Part C4: the retired WORKSPACE_PROVISIONER_INTERVAL_SECONDS refuses to start the API, the Worker and the provisioner, whatever its value, naming the variable only; api-prestart.sh refuses it too', () => {
+    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+      expect(forbiddenRuntimeEnvNames(processName)).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+      for (const value of ['300', '5', '3600', 'S3cret']) {
+        for (const env of [{ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }]) {
+          const refusal = runtimeEnvRefusal(env, processName);
+          expect(refusal?.name).toBe('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+          expect(refusal?.why).toMatch(/retired Worker provisioning sweep interval.*built only on the server.*Remove it/);
+          expect(refusal?.why).not.toContain(value);
+        }
+      }
+      expect(runtimeEnvRefusal({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '' }, processName)).toBeNull();
+    }
+    expect(() =>
+      resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: 'S3cret' }, dotenvValues: {} }),
+    ).toThrow(/WORKSPACE_PROVISIONER_INTERVAL_SECONDS is present in the worker process's environment\. It is the retired Worker provisioning sweep interval.*Refusing to start\./);
+    expect(prestartNames()).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+  });
+
   it('first platform admin at boot (2026-11-19): BOOTSTRAP_ADMIN_PASSWORD is refused in every runtime process by both enforcers; the five inputs rab-api reads are not', () => {
     for (const processName of ['api', 'worker', 'provisioner'] as const) {
       expect(forbiddenRuntimeEnvNames(processName)).toContain('BOOTSTRAP_ADMIN_PASSWORD');

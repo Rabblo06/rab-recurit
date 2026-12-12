@@ -53,6 +53,10 @@ const RETIRED_OPS =
 const ONE_URL =
   'The API, the Worker and the migrate child use ONE database URL, PG_DATABASE_URL (the crewflow_owner login). Remove this second database URL.';
 const ROLE_PASSWORD = 'Role passwords never belong in application configuration: the runtime connects only as the PG_DATABASE_URL owner login. Remove it.';
+const RETIRED_HWS_SWITCH =
+  'It is the retired HWS runtime switch (Part C4, owner decision 2026-12-11): one schema per workspace is the only mode, there is no off path, and no value is accepted, not even "true". Remove it.';
+const RETIRED_PROVISIONER_INTERVAL =
+  'It is the retired Worker provisioning sweep interval (Part C4, owner decision 2026-12-11): a workspace schema is built only on the server, in its owner\'s own create request, and nothing in the Worker provisions or sweeps any more. No value is accepted. Remove it.';
 /** Names added by the owner-login architecture: enforced by api-prestart.sh and the in-process guards. */
 const OWNER_LOGIN = { allowedIn: ['provisioner'] as const };
 
@@ -93,6 +97,14 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   { name: 'CREWFLOW_OPS_ACTOR_SOURCE', why: RETIRED_OPS },
   { name: 'CREWFLOW_OPS_ACTOR_ID', why: RETIRED_OPS },
   { name: 'CREWFLOW_OPS_CHANGE_REF', why: RETIRED_OPS },
+  // Part C4 (HWS-AUDIT.md §5.4): the HWS runtime switch is gone. A process that still carries it was configured for a mode
+  // that no longer exists (the off path served the core copies), so it refuses to start instead of silently ignoring it, in
+  // the API, the Worker and the provisioner role alike.
+  { name: 'HWS_RUNTIME_ENABLED', why: RETIRED_HWS_SWITCH },
+  // Part C4 (owner decision 2026-12-11): workspace schemas are built only on the server; the Worker's provisioning cycle and
+  // its safety sweep are gone. Its interval is refused (not silently ignored) in the API, the Worker and the provisioner
+  // role alike, the same as the retired HWS switch.
+  { name: 'WORKSPACE_PROVISIONER_INTERVAL_SECONDS', why: RETIRED_PROVISIONER_INTERVAL },
   // Owner-login architecture (PERMANENT-OWNER-LOGIN-ADDENDUM): one PG_DATABASE_URL. Legacy and second database URLs and role
   // passwords are refused in the API and Worker. (The removed CREWFLOW_DB_MODE is refused by runtime-db-config.ts, which the
   // runtime guard also runs, with its own actionable message.) `allowedIn: ['provisioner']` leaves the

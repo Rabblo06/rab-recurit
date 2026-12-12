@@ -9,7 +9,7 @@ name: crewflow-cost
 #   COST_TAG                   image pair crewflow-cost/{server,worker}:$COST_TAG (scripts/build-images.sh)
 #
 # Resource limits mirror the 2026-10-26 audit harness: API 1 CPU / 768 MB, worker 1 CPU / 1 GB, Postgres no CPU limit.
-# Runtime flags are production-like where it matters for cost: HWS_RUNTIME_ENABLED=false, WORKER_SCHEDULER=bullmq,
+# Runtime flags are production-like where it matters for cost: WORKER_SCHEDULER=bullmq,
 # STORAGE_DRIVER=S3 (MinIO), EMAIL_DRIVER=LOGGER, PUSH/REALTIME/AI off. NODE_ENV=development only because production mode
 # refuses the LOGGER email driver and loopback URLs.
 #
@@ -45,7 +45,6 @@ x-app-env: &app-env
   # list the FIRST anchor wins, so a value here would silently override the switch.
   PUSH_PROVIDER: FAKE
   AI_ENABLED: 'false'
-  HWS_RUNTIME_ENABLED: 'false'
   # O3 C2 (production's mode): the api registers the BullMQ job schedulers on start; the workers only consume them.
   WORKER_SCHEDULER: bullmq
   STORAGE_DRIVER: S3
@@ -74,15 +73,15 @@ x-app-env: &app-env
 # values: the COST_* interpolations below, or the per-phase env file (COST_WORKER_ENV_FILE), which reaches the api too.
 x-scan-env: &scan-env
   WORKER_FAST_PUBLISH_NOTIFY: 'true'
-  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30'
+  WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300'
   WORKER_TIMER_TRIGGERS: 'on'
   WORKER_TIMER_TRIGGER_KINDS: offer-expiry,manager-confirmation,no-show,late-clock-in
   WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: '300'
   WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: '120'
   WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: '300'
-  # Production sets 30 s (PR #92, merged 2026-11-11). Pass COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS
+  # Production sets 300 s (idle-quiet B1 safety sweep; PR #92 had 30 s). Pass COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS
   # to measure another value (both services get it).
-  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: ${COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:-30}
+  WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: ${COST_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:-300}
   # Same switches on both (Phase A acceptance: flags on = api AND worker). Default false/false = code defaults = production
   # compose. Only `measure.sh flags-up` recreates them with both on.
   REALTIME_ENABLED: ${COST_REALTIME_ENABLED:-false}
@@ -260,9 +259,7 @@ services:
       DISABLE_DB_MIGRATIONS: 'true'
       DISABLE_CRON_JOBS_REGISTRATION: 'true'
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
-      # Production's in-process provisioner safety sweep (idle-quiet G: 300 s, on-demand wakes in between). O1: no
-      # CREWFLOW_PROVISIONER_* variable (the Worker refuses that prefix).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300'
+      # O1: no CREWFLOW_PROVISIONER_* variable and (Part C4) no WORKSPACE_PROVISIONER_INTERVAL_SECONDS: the Worker refuses both.
       # What the retired launcher gave its jobs child (H1-M1), as in production.
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs

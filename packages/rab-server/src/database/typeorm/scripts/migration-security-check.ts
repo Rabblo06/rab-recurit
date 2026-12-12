@@ -374,6 +374,16 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
   // core.attendance_device_key (own), added only. Owner (crewflow), FORCE RLS, grants and the guard triggers are pinned by
   // the golden posture and the migration's own end-state check.
   '1786723520000-AttendanceBreaksReceipts': CORE_BREAKS_RECEIPTS_REVIEWED_DRIFT,
+  // §78 (owner-approved 2026-12-09; THREAT-MODEL "§75 / §78"): the three policies of the NEW table core.upgrade_organisation_step,
+  // added only: the upgrade-scoped read (an organisation bound sees its own rows; none bound, every row, like
+  // core.upgrade_migration), the insert bound to the organisation + the 'upgrade' scope + the migration lock, and the
+  // RESTRICTIVE deny for crewflow / crewflow_app. Owner, FORCE RLS and grants (rab_secure_owner only) are pinned by the
+  // golden posture snapshot and the migration's own post-condition; no runtime login gains a privilege. Measured on PG16.
+  '1786724210000-UpgradeOrganisationStep': [
+    "+ policy|upgrade_organisation_step|upgrade_organisation_step_insert|a|permissive=true|roles=public|using=|check=((current_setting('rab.upgrade_scope'::text, true) = 'upgrade'::text) AND (organisation_id = core.current_org()) AND (EXISTS ( SELECT 1 FROM pg_locks l WHERE ((l.locktype = 'advisory'::text) AND l.granted AND (l.pid = pg_backend_pid()) AND (l.database = ( SELECT d.oid FROM pg_database d WHERE (d.datname = current_database()))) AND (l.classid = (1668441463)::oid) AND (l.objid = (1835624306)::oid) AND (l.objsubid = 1)))))",
+    '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow_app|using=false|check=false',
+    "+ policy|upgrade_organisation_step|upgrade_organisation_step_select|r|permissive=true|roles=public|using=((current_setting('rab.upgrade_scope'::text, true) = ANY (ARRAY['upgrade'::text, 'status'::text])) AND ((core.current_org() IS NULL) OR (organisation_id = core.current_org())))|check=",
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
