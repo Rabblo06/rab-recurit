@@ -1,13 +1,13 @@
-import { alertOnMajorMismatch } from './workspace-provisioning.loops';
+import { alertOnMajorMismatch } from './workspace-daily-checks.loops';
 
 /**
- * Security review I4 (PR #227): a PostgreSQL major mismatch in the drift / provisioning loop is an explicit ALERT error line
+ * Security review I4 (PR #227): a PostgreSQL major mismatch in the drift loop is an explicit ALERT error line
  * and still a failed cycle (rethrown, so the runtime counts it in the loop's failures stat). Any other error is rethrown
  * unchanged, with no ALERT line (the runtime's own "cycle failed" log covers it).
  */
 const mismatch = () => Object.assign(new Error('PostgreSQL 19 is not supported; use 16-18 (PostgreSQL 16, 17 or 18).'), { name: 'UnsupportedPostgresVersionError' });
 
-describe('alertOnMajorMismatch (workspace drift / provisioning loops)', () => {
+describe('alertOnMajorMismatch (workspace daily checks)', () => {
   it('a major mismatch logs one ALERT error naming the cause, then rethrows the same error (the cycle counts as failed)', async () => {
     const lines: string[] = [];
     const err = mismatch();

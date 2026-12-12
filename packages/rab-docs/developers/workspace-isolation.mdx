@@ -50,7 +50,7 @@ flowchart LR
 
 ## Per-workspace schemas (HWS)
 
-When `HWS_RUNTIME_ENABLED=true`, `search_path` points at `workspace_<uuid>`, resolved through `core.workspace_schema_registry`. There is no fallback to `core` for a workspace that is not `READY`. Schemas are built only by `core.provision_workspace`: by the API right after a workspace is created, or by the Worker's in-process provisioning loop for a workspace still `CREATING` or `FAILED`. HWS is built but not yet enabled in production.
+A workspace request's `search_path` points at `workspace_<uuid>` (the only mode since Part C4; there is no switch), resolved through `core.workspace_schema_registry`. There is no fallback to `core` for a workspace that is not `READY`. Schemas are built only by `core.provision_workspace`, by the API in the owner's create request. A workspace still `CREATING` or `FAILED` is retried only when its owner tries again; nothing builds it in the background (Part C4).
 
 ## Background jobs
 

@@ -1,7 +1,4 @@
 import { currentPgProcessRole, resolvePgEnvironment, RETIRED_OPS_ENV_NAMES, setPgProcessRole } from '../../database/postgres/pg-config';
-import { resolveHwsRuntimeEnabled } from '../../engine/core-modules/environment/hws-runtime-default';
-import { isProductionRuntime } from '../../engine/core-modules/throttler/rate-limit-bypass';
-import { assertHwsApplyAllowed, hwsCutoverCopyRefusal } from './hws-cutover-policy';
 import {
   assertOpsPlacement,
   assertOpsRun,
@@ -102,9 +99,9 @@ describe('ops placement (command/main.ts)', () => {
       }
     }
     // The refusal names the replacement, and never declares a process role.
-    expect(() => assertOpsPlacement('hws:backfill', { ...OWNER_ENV, CREWFLOW_OPS_RUN: 'one-off' })).toThrow(/one-off CLI commands under the owner login crewflow_owner.*--operator, --change-ref, --operator-source/);
+    expect(() => assertOpsPlacement('user-session:backfill', { ...OWNER_ENV, CREWFLOW_OPS_RUN: 'one-off' })).toThrow(/one-off CLI commands under the owner login crewflow_owner.*--operator, --change-ref, --operator-source/);
     setPgProcessRole('api');
-    expect(() => assertOpsPlacement('hws:backfill', { ...OWNER_ENV, CREWFLOW_OPS_RUN: 'one-off' })).toThrow(OpsRunError);
+    expect(() => assertOpsPlacement('user-session:backfill', { ...OWNER_ENV, CREWFLOW_OPS_RUN: 'one-off' })).toThrow(OpsRunError);
     expect(currentPgProcessRole()).toBe('api');
   });
 
@@ -143,19 +140,19 @@ describe('X2.2: the operator label as flags (owner-login path; owner decision G1
   });
 
   it('--operator-source is optional (default manual-console) but validated when given', () => {
-    expect(readOpsLabelFromFlags(FLAGS, 'hws:backfill', 'dry-run').actorSource).toBe('manual-console');
-    expect(readOpsLabelFromFlags({ ...FLAGS, operatorSource: 'github-actions' }, 'hws:backfill', 'dry-run').actorSource).toBe('github-actions');
-    expect(() => readOpsLabelFromFlags({ ...FLAGS, operatorSource: 'laptop' }, 'hws:backfill', 'dry-run')).toThrow(/--operator-source must be one of github-actions, gitlab-ci, manual-console/);
-    expect(() => readOpsLabelFromFlags({ ...FLAGS, operatorSource: '' }, 'hws:backfill', 'dry-run')).toThrow(/--operator-source must be one of/);
+    expect(readOpsLabelFromFlags(FLAGS, 'user-session:backfill', 'dry-run').actorSource).toBe('manual-console');
+    expect(readOpsLabelFromFlags({ ...FLAGS, operatorSource: 'github-actions' }, 'user-session:backfill', 'dry-run').actorSource).toBe('github-actions');
+    expect(() => readOpsLabelFromFlags({ ...FLAGS, operatorSource: 'laptop' }, 'user-session:backfill', 'dry-run')).toThrow(/--operator-source must be one of github-actions, gitlab-ci, manual-console/);
+    expect(() => readOpsLabelFromFlags({ ...FLAGS, operatorSource: '' }, 'user-session:backfill', 'dry-run')).toThrow(/--operator-source must be one of/);
   });
 
   it('--operator accepts a name with spaces (and non-ASCII letters), trimmed', () => {
-    expect(readOpsLabelFromFlags({ ...FLAGS, operator: '  Jane Smith  ' }, 'hws:backfill', 'dry-run').actorId).toBe('Jane Smith');
-    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'José Ñúñez' }, 'hws:backfill', 'dry-run').actorId).toBe('José Ñúñez');
-    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'repo:org/repo:environment:production' }, 'hws:backfill', 'dry-run').actorId).toBe(
+    expect(readOpsLabelFromFlags({ ...FLAGS, operator: '  Jane Smith  ' }, 'user-session:backfill', 'dry-run').actorId).toBe('Jane Smith');
+    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'José Ñúñez' }, 'user-session:backfill', 'dry-run').actorId).toBe('José Ñúñez');
+    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'repo:org/repo:environment:production' }, 'user-session:backfill', 'dry-run').actorId).toBe(
       'repo:org/repo:environment:production',
     );
-    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'a'.repeat(200) }, 'hws:backfill', 'dry-run').actorId).toHaveLength(200);
+    expect(readOpsLabelFromFlags({ ...FLAGS, operator: 'a'.repeat(200) }, 'user-session:backfill', 'dry-run').actorId).toHaveLength(200);
   });
 
   it.each<[string, string]>([
@@ -174,12 +171,12 @@ describe('X2.2: the operator label as flags (owner-login path; owner decision G1
     ['a leading punctuation', '-rf'],
     ['201 characters', 'a'.repeat(201)],
   ])('--operator refuses %s', (_name, value) => {
-    expect(() => readOpsLabelFromFlags({ ...FLAGS, operator: value }, 'hws:backfill', 'dry-run')).toThrow(/--operator must be 1-200 characters/);
+    expect(() => readOpsLabelFromFlags({ ...FLAGS, operator: value }, 'user-session:backfill', 'dry-run')).toThrow(/--operator must be 1-200 characters/);
   });
 
   it('--change-ref keeps the strict reference rule', () => {
-    expect(() => readOpsLabelFromFlags({ ...FLAGS, changeRef: '-rf' }, 'hws:backfill', 'dry-run')).toThrow(/--change-ref must be/);
-    expect(() => readOpsLabelFromFlags({ ...FLAGS, changeRef: 'OPS 1' }, 'hws:backfill', 'dry-run')).toThrow(/--change-ref must be/);
+    expect(() => readOpsLabelFromFlags({ ...FLAGS, changeRef: '-rf' }, 'user-session:backfill', 'dry-run')).toThrow(/--change-ref must be/);
+    expect(() => readOpsLabelFromFlags({ ...FLAGS, changeRef: 'OPS 1' }, 'user-session:backfill', 'dry-run')).toThrow(/--change-ref must be/);
   });
 
   it('records the owner-login path and the operator name, marked as a claim, not a verified identity', () => {
@@ -197,7 +194,7 @@ describe('X2.2: the operator label as flags (owner-login path; owner decision G1
   });
 
   it('the console line JSON-quotes the operator name', () => {
-    expect(describeOpsLabel(readOpsLabelFromFlags(FLAGS, 'hws:backfill', 'dry-run'))).toContain(`operator="Jane O'Neil (on-call)"`);
+    expect(describeOpsLabel(readOpsLabelFromFlags(FLAGS, 'user-session:backfill', 'dry-run'))).toContain(`operator="Jane O'Neil (on-call)"`);
   });
 });
 
@@ -254,7 +251,7 @@ describe('assertOpsRun (layer 2, every ops command body)', () => {
     const resolved = resolvePgEnvironment(OWNER_ENV, { processRole: 'cli' });
     expect(assertOpsRun('containment:suspend-test-accounts', 'execute', resolved, OWNER_ENV, FLAGS)).toMatchObject({ path: 'owner-login', mode: 'execute' });
     expect(assertOpsRun('user-session:backfill', 'verify', resolved, OWNER_ENV, FLAGS).path).toBe('owner-login');
-    expect(assertOpsRun('hws:backfill', 'apply', resolved, OWNER_ENV, FLAGS).command).toBe('hws:backfill');
+    expect(assertOpsRun('user-session:backfill', 'apply', resolved, OWNER_ENV, FLAGS).command).toBe('user-session:backfill');
   });
 
   it('rab-ops removed: a retired ops variable in the environment handed to layer 2 is refused (a command body reached without main.ts)', () => {
@@ -273,38 +270,6 @@ describe('assertOpsRun (layer 2, every ops command body)', () => {
     setPgProcessRole('cli');
     const resolved = resolvePgEnvironment(OWNER_ENV, { processRole: 'cli' });
     const env = { ...OWNER_ENV, CREWFLOW_OPS_ACTOR_SOURCE: 'github-actions', CREWFLOW_OPS_ACTOR_ID: 'me', CREWFLOW_OPS_CHANGE_REF: 'OPS-1' };
-    expect(() => assertOpsRun('hws:backfill', 'dry-run', resolved, env)).toThrow(/retired operations-container variable\(s\) CREWFLOW_OPS_ACTOR_SOURCE, CREWFLOW_OPS_ACTOR_ID, CREWFLOW_OPS_CHANGE_REF/);
-  });
-});
-
-describe('hws:backfill --apply while HWS is off', () => {
-  it('DB_TARGET=production with NODE_ENV and HWS_RUNTIME_ENABLED unset: routing resolves OFF, so --apply without --hws-cutover is refused', () => {
-    const env = { DB_TARGET: 'production' };
-    const hwsRuntimeEnabled = resolveHwsRuntimeEnabled(undefined, env) === true;
-    expect(hwsRuntimeEnabled).toBe(false);
-    expect(() => assertHwsApplyAllowed({ mode: 'apply', hwsRuntimeEnabled, hwsCutover: false, production: isProductionRuntime(env) })).toThrow(
-      /HWS runtime routing is OFF \(HWS_RUNTIME_ENABLED=false\) in PRODUCTION/,
-    );
-  });
-
-  it('refuses without --hws-cutover (production wording in production), accepts with it; the flag is apply-only', () => {
-    expect(() => assertHwsApplyAllowed({ mode: 'apply', hwsRuntimeEnabled: false, hwsCutover: false, production: true })).toThrow(
-      /HWS runtime routing is OFF \(HWS_RUNTIME_ENABLED=false\) in PRODUCTION.*do NOT run it in production while HWS is off/,
-    );
-    expect(() => assertHwsApplyAllowed({ mode: 'apply', hwsRuntimeEnabled: false, hwsCutover: false, production: false })).toThrow(/--hws-cutover/);
-    expect(() => assertHwsApplyAllowed({ mode: 'apply', hwsRuntimeEnabled: false, hwsCutover: true, production: true })).not.toThrow();
-    expect(() => assertHwsApplyAllowed({ mode: 'apply', hwsRuntimeEnabled: true, hwsCutover: false, production: true })).not.toThrow();
-    expect(() => assertHwsApplyAllowed({ mode: 'dry-run', hwsRuntimeEnabled: false, hwsCutover: false, production: true })).not.toThrow();
-    expect(() => assertHwsApplyAllowed({ mode: 'verify', hwsRuntimeEnabled: false, hwsCutover: true, production: false })).toThrow(/applies only to --apply/);
-  });
-});
-
-describe('hws:backfill --apply --hws-cutover copies only a workspace whose cutover is in progress', () => {
-  it("'started' may copy; no state, 'verified' or anything else is refused with a reason", () => {
-    expect(hwsCutoverCopyRefusal('started')).toBeNull();
-    expect(hwsCutoverCopyRefusal(null)).toMatch(/has not started.*stale snapshot/);
-    expect(hwsCutoverCopyRefusal(undefined)).toMatch(/has not started/);
-    expect(hwsCutoverCopyRefusal('verified')).toMatch(/already verified.*must not be re-copied/);
-    expect(hwsCutoverCopyRefusal('unexpected')).toMatch(/has not started/);
+    expect(() => assertOpsRun('user-session:backfill', 'dry-run', resolved, env)).toThrow(/retired operations-container variable\(s\) CREWFLOW_OPS_ACTOR_SOURCE, CREWFLOW_OPS_ACTOR_ID, CREWFLOW_OPS_CHANGE_REF/);
   });
 });

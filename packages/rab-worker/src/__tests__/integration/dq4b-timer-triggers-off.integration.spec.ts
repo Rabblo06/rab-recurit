@@ -92,7 +92,7 @@ describeIfDb('D-Q4b WORKER_TIMER_TRIGGERS=off (default): no trigger job, no cons
     );
     const workers = createConsumerWorkers(registry, redis, { log: () => undefined, warn: () => undefined, error: () => undefined } as unknown as Logger, (def) => (def.key !== 'timerTriggers' || mode !== 'off') && (def.key !== 'auditEvents' || auditSinkMode !== 'none'));
     try {
-      expect([...workers.keys()]).toEqual(['email', 'push', 'shiftStatements', 'ai', 'workspaceProvisioning']);
+      expect([...workers.keys()]).toEqual(['email', 'push', 'shiftStatements', 'ai']);
     } finally {
       for (const w of workers.values()) await w.close();
     }

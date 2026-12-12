@@ -223,6 +223,16 @@ for name in CREWFLOW_OPS_RUN PG_OPS_APP_DATABASE_URL CREWFLOW_OPS_ACTOR_SOURCE C
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service (a retired separated-mode variable; never valid)."; fi
 done
+# Part C4: the retired HWS runtime switch. One schema per workspace is the only mode; any value, "true" included, is refused.
+for name in HWS_RUNTIME_ENABLED; do
+  eval "value=\${$name:-}"
+  if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired HWS runtime switch (one schema per workspace is the only mode; any value, true included, is refused). Remove it."; fi
+done
+# Part C4: the retired Worker provisioning sweep interval. Workspace schemas are built only on the server; any value is refused.
+for name in WORKSPACE_PROVISIONER_INTERVAL_SECONDS; do
+  eval "value=\${$name:-}"
+  if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired Worker provisioning sweep interval (workspace schemas are built only on the server). Remove it."; fi
+done
 # Owner-login architecture: ONE database URL (PG_DATABASE_URL). Legacy and second database URLs and role passwords never
 # belong here. (The removed CREWFLOW_DB_MODE is refused above by the runtime-db-config copy, with its own message.)
 for name in DATABASE_URL DATABASE_DIRECT_URL PG_DATABASE_REPLICA_URL PG_WORKER_DATABASE_URL CREWFLOW_WORKER_BOOTSTRAP_PASSWORD \

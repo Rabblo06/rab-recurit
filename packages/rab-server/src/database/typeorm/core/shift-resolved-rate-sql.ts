@@ -20,7 +20,7 @@
  *     same way as P2's AUTHORITATIVE_COPIES_SQL (#337) and the binder's cutover routing: a workspace mid-upgrade ('started',
  *     or not 'verified' once the cutover is active) is refused (42501); a cut-over ('verified') workspace is read ONLY in
  *     its own schema `workspace_<32 hex>.shift` (its core copy is fenced and never consulted); before the cutover the
- *     database cannot see the runtime switch (HWS_RUNTIME_ENABLED is an environment setting), so the workspace schema is
+ *     database could not see the runtime switch (the environment setting retired in Part C4), so the workspace schema is
  *     read when it holds the row, otherwise `core.shift` (documented residual, closed when 0.7.0 activates the cutover);
  *   - requires that copy to hold the shift with created_by = the caller and created_at = now() (the transaction start:
  *     only the transaction that inserted the shift can mark it, so an existing shift — another manager's, an old one, or

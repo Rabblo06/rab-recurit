@@ -14,7 +14,6 @@ import { toTstzRange } from '../../modules/scheduling/utils/tstzrange';
 import { ManagerService } from '../../modules/manager/services/manager.service';
 import { UserDeletionService } from '../../engine/core-modules/user-deletion/user-deletion.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { Client } from 'pg';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
@@ -28,7 +27,7 @@ import { businessTables } from '../../engine/core-modules/tenant/business-tables
 
 /**
  * Part C1 (HWS-AUDIT.md §0.1): the two org-level paths that read workspace tables from a workspace-less (or other-workspace)
- * context, with HWS on (the code default outside production):
+ * context (Part C4: one schema per workspace is the only mode):
  *   4.5  GET /rest/v1/managers/:id/venues — read in the TARGET manager's workspace; another workspace = 404.
  *   4.6  DELETE /rest/v1/managers/:id — the protected-history check covers EVERY schema the target can have rows in (each
  *        workspace schema of the organisation and the `core` copies). Owner 0g: only a never-activated invite with no
@@ -45,7 +44,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
   let adminDataSource: DataSource;
   let tenantContext: TenantContextService;
   let factory: TestIdentityFactory;
-  let hwsOn: boolean;
   let managerService: ManagerService;
   let userDeletion: UserDeletionService;
 
@@ -61,7 +59,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
 
   const MANAGER_PERMS = [PermissionFlag.MANAGER_MANAGE, PermissionFlag.STAFF_VIEW, PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_DEACTIVATE];
 
-  /** A venue in `owner`'s workspace, written through the tenant context (its schema with HWS on, the core copy with it off). */
+  /** A venue in `owner`'s workspace, written through the tenant context (its workspace schema). */
   async function venueInWorkspace(owner: TestIdentity, createdBy: string, name: string): Promise<string> {
     return tenantContext.runInTenantContext({ organisationId: orgId, workspaceId: owner.workspaceId, userId: owner.userId, role: '' }, async (m) => {
       const [row] = await m.query<Array<{ id: string }>>(
@@ -109,7 +107,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     });
   }
 
-  /** The row as the superuser fixture connection sees it, wherever this mode keeps it (workspace schema with HWS on). */
+  /** The row as the superuser fixture connection sees it, in its workspace schema. */
   const staffProfileExists = async (workspaceId: string, profileId: string) =>
     ((await adminDataSource.query(`SELECT 1 FROM "${businessSchema(workspaceId)}".staff_profile WHERE id = $1`, [profileId])) as unknown[]).length === 1;
 
@@ -165,7 +163,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     tenantContext = moduleRef.get(TenantContextService);
     managerService = moduleRef.get(ManagerService);
     userDeletion = moduleRef.get(UserDeletionService);
-    hwsOn = moduleRef.get(EnvironmentService).get('HWS_RUNTIME_ENABLED') === true;
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({ app, dataSource, adminDataSource, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
@@ -203,8 +200,8 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       const res = await venuesOf(mgrB, vmB.profileId!);
       expect(res.status).toBe(200);
       const ids = (res.body as Array<{ id: string }>).map((v) => v.id).sort();
-      // HWS on: the workspace schema only (the stale core copy is never read). HWS off: the core copy is authoritative.
-      expect(ids).toEqual(hwsOn ? [venueB] : [venueB, staleCoreVenue].sort());
+      // The workspace schema only (the stale core copy is never read).
+      expect(ids).toEqual([venueB]);
     });
 
     it('owner decision 0d: an ORGANISATION-WIDE manager.manage holder bound to ANOTHER workspace reads the target’s venues (its workspace)', async () => {
@@ -212,7 +209,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       const res = await venuesOf(mgrA, vmB.profileId!);
       expect(res.status).toBe(200);
       const ids = (res.body as Array<{ id: string }>).map((v) => v.id).sort();
-      expect(ids).toEqual(hwsOn ? [venueB] : [venueB, staleCoreVenue].sort());
+      expect(ids).toEqual([venueB]);
     });
 
     it('ABUSE (0d): manager.manage cannot come from a workspace-only role, and a manager WITHOUT it in another workspace is refused (403), never shown the venues', async () => {
@@ -240,11 +237,11 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       await expect(managerService.listVenues({ organisationId: orgId, workspaceId: null, userId: ceo.userId, role: '' }, ceo.profileId!)).resolves.toEqual([]);
     });
 
-    it('a workspace-less CEO reads the target’s workspace (never the stale core copy with HWS on)', async () => {
+    it('a workspace-less CEO reads the target’s workspace (never the stale core copy)', async () => {
       const res = await venuesOf(ceo, vmB.profileId!);
       expect(res.status).toBe(200);
       const ids = (res.body as Array<{ id: string }>).map((v) => v.id).sort();
-      expect(ids).toEqual(hwsOn ? [venueB] : [venueB, staleCoreVenue].sort());
+      expect(ids).toEqual([venueB]);
     });
 
     it('ABUSE: a manager of another organisation gets 404', async () => {
@@ -394,7 +391,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       const hiddenProfile = await staffHistoryInWorkspace(mgrB, target.userId, venueB);
 
       const orphansBefore = await profileOrphansInB();
-      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, hwsOn ? 'hidden_workspace_history' : 'history_lost');
+      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'hidden_workspace_history');
       expect(res.status).toBe(204);
       await expectHiddenProfileOutcome(target.userId);
       expect(await staffProfileExists(mgrB.workspaceId!, hiddenProfile)).toBe(true);
@@ -423,7 +420,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       });
 
       const orphansBefore = await profileOrphansInB();
-      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, hwsOn ? 'hidden_workspace_history' : 'history_lost');
+      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'hidden_workspace_history');
       expect(res.status).toBe(204);
       await expectHiddenProfileOutcome(target.userId);
       expect(await staffProfileExists(mgrB.workspaceId!, hiddenProfile)).toBe(true);
@@ -436,11 +433,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     it('ABUSE (review L1): a note ABOUT the target (user_note.subject_user_id cascades) is history → soft delete, the note stays', async () => {
       const target = await invitedVenueManager('c1-del-note');
       await tenantContext.runInTenantContext({ organisationId: orgId, workspaceId: mgrB.workspaceId, userId: mgrB.userId, role: '' }, async (m) => {
-        if (hwsOn) {
-          await m.query(`INSERT INTO ${businessTables(m).user_note} (organisation_id, subject_user_id, author_user_id, body, workspace_id) VALUES ($1, $2, $3, 'C1 note', $4)`, [orgId, target.userId, mgrB.userId, mgrB.workspaceId]);
-        } else {
-          await m.query(`INSERT INTO ${businessTables(m).user_note} (organisation_id, subject_user_id, author_user_id, body) VALUES ($1, $2, $3, 'C1 note')`, [orgId, target.userId, mgrB.userId]);
-        }
+        await m.query(`INSERT INTO ${businessTables(m).user_note} (organisation_id, subject_user_id, author_user_id, body, workspace_id) VALUES ($1, $2, $3, 'C1 note', $4)`, [orgId, target.userId, mgrB.userId, mgrB.workspaceId]);
       });
 
       const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'history:user_note_subject');
@@ -449,7 +442,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       expect(await adminDataSource.query(`SELECT 1 FROM "${businessSchema(mgrB.workspaceId!)}".user_note WHERE subject_user_id = $1`, [target.userId])).toHaveLength(1);
     });
 
-    it('F2 (b) over-strict, by design: ANOTHER user\'s hidden staff profile with visible history in B makes a CEO hard delete of a clean invite fall back to soft (HWS on)', async () => {
+    it('F2 (b) over-strict, by design: ANOTHER user\'s hidden staff profile with visible history in B makes a CEO hard delete of a clean invite fall back to soft', async () => {
       const [{ id: otherUserId }] = await adminDataSource.query<Array<{ id: string }>>(
         `INSERT INTO core."user" (organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'Other', 'Staff', 'active') RETURNING id`,
         [orgId, `c1-f2-other-${randomUUID()}@example.test`],
@@ -457,17 +450,9 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       const otherProfile = await staffHistoryInWorkspace(mgrB, otherUserId, venueB);
       const target = await invitedVenueManager('c1-del-f2-overstrict');
       const orphansBefore = await profileOrphansInB();
-      if (hwsOn) {
-        const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'hidden_workspace_history');
-        expect(res.status).toBe(204);
-        expect(await userSoftDeleted(target.userId)).toBe(true);
-      } else {
-        // HWS off: the hidden profile lives in the core copy, whose foreign keys still cascade; it is not the target's, so
-        // historyLost finds nothing lost and the clean invite is hard-deleted.
-        const res = await deleteManager(ceo, target.profileId!);
-        expect(res.status).toBe(204);
-        expect(await userExists(target.userId)).toBe(false);
-      }
+      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'hidden_workspace_history');
+      expect(res.status).toBe(204);
+      expect(await userSoftDeleted(target.userId)).toBe(true);
       expect(await staffProfileExists(mgrB.workspaceId!, otherProfile)).toBe(true);
       expect(await adminDataSource.query(`SELECT 1 FROM "${businessSchema(mgrB.workspaceId!)}".shift_assignment WHERE staff_profile_id = $1`, [otherProfile])).toHaveLength(1);
       expect(await profileOrphansInB()).toBe(orphansBefore);
@@ -492,7 +477,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
         expect(await userSoftDeleted(target.userId)).toBe(true);
         const lines = log.mock.calls.map((c) => String(c[0]));
         // Part D 0a: the application probe of the former no-ON-DELETE columns finds the reference before any data is touched (Q3),
-        // HWS on (no shift_approved_by_fkey in the workspace schema) and off (core copy). The 23503 fallback classifier itself is
+        // (no shift_approved_by_fkey in the workspace schema). The 23503 fallback classifier itself is
         // exercised by ws-core-fk-app-enforcement (a payslip still needing the profile → foreign_key:payslip_staff_id_fkey).
         expect(lines).toContainEqual(expect.stringMatching(/^user hard delete not safe \(history:shift\.approved_by\)/));
         expect(lines.join('\n')).not.toContain(target.userId); // identifiers of the schema only, never row data

@@ -12,7 +12,7 @@ import { moduleChecksum, modulesThrough } from '../workspace-schema/workspace-sc
  * composition, ledger rows, frozen v18 fingerprint) plus three insertions, nothing else:
  *   1. E6 gate 8 — ONE advisory-lock keyspace shared with the worker provisioner: before its per-workspace lock the function
  *      takes a SHARED transaction lock on the very key the worker provisioner's cycle holds EXCLUSIVELY as a session lock
- *      (`pg_try_advisory_lock(hashtext('rab_workspace_provisioning'))`, workspace-provisioning.job.ts). hashtext() is int4;
+ *      (`pg_try_advisory_lock(hashtext('rab_workspace_provisioning'))`, the former Worker provisioner, removed in Part C4). hashtext() is int4;
  *      both sides widen it to the same bigint key, so the two paths now exclude each other: API calls never block each other
  *      (shared + shared), an API call waits while a worker cycle runs (bounded by the function's own lock_timeout 30s →
  *      SQLSTATE 55P03 → DEFERRED, the owner's retry resumes), and the worker's non-blocking try-lock skips its tick while

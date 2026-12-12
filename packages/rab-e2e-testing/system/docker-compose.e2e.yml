@@ -56,7 +56,6 @@ x-app-env: &app-env
   # consumes them. The same value on both; the code default outside production is `interval`.
   WORKER_SCHEDULER: bullmq
   APP_SECRET: ${E2E_APP_SECRET:?set E2E_APP_SECRET}
-  HWS_RUNTIME_ENABLED: 'true'
   WORKSPACE_BASE_DOMAIN: localhost:5300
   WORKSPACE_HOST_ROUTING_ENABLED: 'true'
   WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED: 'true'
@@ -187,11 +186,7 @@ services:
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
       # Phase B (B5): the Worker runtime pool size, as in production.
       PG_POOL_MAX_CONNECTIONS: '12'
-      # In-process provisioning safety sweep. 5 s (backing off to 20 s) keeps the cadence these specs time against
-      # (05-resilience expects a provisioning cycle to succeed within 30 s of a connection blip); production runs 300 s
-      # (listed in production-parity.selftest.ts ALLOWED). No CREWFLOW_PROVISIONER_*
-      # variable: the Worker refuses that prefix.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
+      # No CREWFLOW_PROVISIONER_* variable and (Part C4) no WORKSPACE_PROVISIONER_INTERVAL_SECONDS: the Worker refuses both.
       # What the retired launcher gave its jobs child (H1-M1), as in production.
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs

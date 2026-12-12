@@ -349,6 +349,10 @@ is not complete until a start with HWS on has run it. Owner rule: **no cutover w
 release needs the owner's deploy approval. 0.7.0 upgrades **only from a database that completed 0.6.0** (strict upgrade
 rule from 0.7.0 on): deploy and complete 0.6.0 first.
 
+(Part C4, after 0.7.0: the switch is retired. Later images have no off mode: the cutover step runs on the first start,
+and the API, the Worker and the provisioner role refuse to start while `HWS_RUNTIME_ENABLED` is set at all. The
+published 0.7.0 image itself is unchanged and still behaves as described above.)
+
 **Before the first 0.7.0 start (required):**
 1. Stop the API and the Worker (nothing may write between the backup and the cutover). Keep the database running.
 2. As an operator login (§5.1), `pg_dump --format=custom --file=<dir>/pre-cutover.dump <db>`, where `<dir>` is the host
@@ -419,8 +423,9 @@ on the disposable restore host (§5.2, never the source host). Give it its own b
 4-6), and run the 0.7.0 start with HWS on against it. That start runs exactly the production checks (probe, copy, verify,
 time budget). Start production only after the rehearsal ends with exit 0, or after every refusal it reported has been
 resolved at the source and a new rehearsal passed. Note how many starts the rehearsal needed under the time budget: the
-production start needs the same number. `hws:backfill --dry-run --all` is a report-only preview (registry status, row
-counts, conflicts, blocked rows). It does not run the cutover's checks and does not replace the rehearsal.
+production start needs the same number. `hws:backfill --dry-run --all` was a report-only preview (registry status, row
+counts, conflicts, blocked rows) in images before Part C4, which removed the command. It never ran the cutover's checks
+and never replaced the rehearsal.
 
 **Inspect (read-only).** As the operator login of §5.1 (the superuser over the local socket, or the provider admin; the
 cutover tables are FORCE RLS), always inside `BEGIN READ ONLY; ... ROLLBACK;`:
