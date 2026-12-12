@@ -260,21 +260,29 @@ export async function applyOfferConfirmation(
   //     seat's window start before the replacement/standby trim, organisation-local (decision 40), else the shift's rate
   //     re-read from the row just locked by the UPDATE above; £0 refused, 409 PAY_RATE_REQUIRED (39).
   // Written once here and never recalculated: a later rate change never reprices this confirmed work.
-  const seatRateParams = {
+  const fallbackPence = assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence');
+  const seatRate = await resolveSeatPayRate(manager, {
     shiftId: shift.id,
     venueId: shift.venueId,
     staffProfileId: assignment.staffProfileId,
     jobRoleId: shift.jobRoleId,
-    fallbackPence: assertSafePence(Number(row.pay_rate_pence), 'shift.pay_rate_pence'),
-  };
-  const seatRate = await resolveSeatPayRate(manager, { ...seatRateParams, startsAt: effectiveAssignmentTime(assignment, shift).startsAt });
+    startsAt: effectiveAssignmentTime(assignment, shift).startsAt,
+    fallbackPence,
+  });
   // Owner decision 102.2 (c), "refuse when unsure": when the trim moved the seat's start, the rate is resolved on the
   // trimmed start too. Same organisation-local day → the same rate by construction. A different day whose rate differs (a
   // rate window boundary between the booked start's day and the replacement's actual start) is refused with 409
   // SEAT_RATE_DAY_AMBIGUOUS: neither day is picked silently. A refusal on the later day (e.g. no rate in force then)
   // propagates as it is: also a refusal. The whole transaction (offer claim, seat claim, trim) rolls back.
   if (trimmedStartsAt) {
-    const laterDayRate = await resolveSeatPayRate(manager, { ...seatRateParams, startsAt: trimmedStartsAt });
+    const laterDayRate = await resolveSeatPayRate(manager, {
+      shiftId: shift.id,
+      venueId: shift.venueId,
+      staffProfileId: assignment.staffProfileId,
+      jobRoleId: shift.jobRoleId,
+      startsAt: trimmedStartsAt,
+      fallbackPence,
+    });
     if (laterDayRate.payRatePence !== seatRate.payRatePence) throw new SeatRateDayAmbiguousException();
   }
   try {
