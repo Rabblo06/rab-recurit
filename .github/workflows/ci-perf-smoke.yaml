@@ -39,7 +39,7 @@ jobs:
       DB_TARGET: local
       REDIS_URL: redis://127.0.0.1:6379
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
@@ -65,12 +65,9 @@ jobs:
           eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
           unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
           mkdir -p "$WORK"
-          # Production runs with HWS off and has never activated the cutover. ci-db started this database with HWS on, which
-          # wrote the one-way activation sentinel and made the core copies read-only, so the HWS-off seed below would be
-          # refused. Remove it here, on this disposable database only (test-only: the integration suites do the same through
-          # withCutoverInactive in hws-fixtures.ts; production never removes it).
-          node -e "const pg=require('pg');(async()=>{const c=new pg.Client({connectionString:process.env.TEST_DATABASE_ADMIN_URL});await c.connect();const r=await c.query('DELETE FROM core.hws_cutover_activation');console.log('[perf-smoke] cutover sentinel rows removed:',r.rowCount);await c.end()})().catch((e)=>{console.error(e.message);process.exit(1)})"
-          NODE_ENV=test HWS_RUNTIME_ENABLED=false REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+          # Part C4: one schema per workspace is the only mode. ci-db started this database the way production starts (the
+          # 0.7.0 cutover sentinel is set), and the seeds below write the workspace schemas, as the API reads them.
+          NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
             node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
             || { tail -40 "$WORK/seed-live.log"; exit 1; }
           # shellcheck disable=SC1091
@@ -81,7 +78,7 @@ jobs:
             --live-start "$(date -u -d '+12 minutes' +%FT%TZ)" --live-minutes 4 --out "$WORK/work.json"
           (cd "$WORK" && exec env -u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET \
             NODE_ENV=development RAB_RUNTIME_ENV=development PG_DATABASE_URL="$TEST_DATABASE_URL" REDIS_URL=redis://127.0.0.1:6379/1 APP_SECRET="$APP_SECRET" PORT=3490 \
-            APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173 TRUSTED_PROXY_CIDRS=127.0.0.1/32 HWS_RUNTIME_ENABLED=false \
+            APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173 TRUSTED_PROXY_CIDRS=127.0.0.1/32 \
             EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/storage" SENTRY_DSN= \
             node "$GITHUB_WORKSPACE/packages/rab-server/dist/main.js") > "$WORK/api.log" 2>&1 &
           for _ in $(seq 1 180); do curl -s -o /dev/null --max-time 2 http://127.0.0.1:3490/healthz && break; sleep 1; done

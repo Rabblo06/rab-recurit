@@ -76,10 +76,10 @@ if (!admin) throw new Error('template missing: run live/seed-live-e2e.ts first')
 const ORG = admin.organisation_id;
 const [ws] = await q(`select id from core.manager_workspace where organisation_id = $1 order by created_at limit 1`, [ORG]);
 const WS = ws.id;
-// HWS off (production): business rows live in core; HWS on: in the workspace's own schema.
-const [hws] = await q(`select current_setting('crewflow.hws_runtime_enabled', true) v`);
+// Part C4: one schema per workspace is the only mode; business rows live in the workspace's own schema (never core).
 const [reg] = await q(`select schema_name from core.workspace_schema_registry where workspace_id = $1`, [WS]);
-const S = process.env.PERF_BUSINESS_SCHEMA ?? (hws.v === 'true' && reg ? reg.schema_name : 'core');
+const S = process.env.PERF_BUSINESS_SCHEMA ?? reg?.schema_name;
+if (!S || S === 'core') throw new Error('refusing: the workspace has no schema in core.workspace_schema_registry (the API reads business rows only there)');
 const seeded = (await q(`select 1 from "${S}".shift where workspace_id = $1 and notes like 'perf volume %' limit 1`, [WS])).length > 0;
 if (LIVE_ONLY && !seeded) throw new Error('refusing: --batch live needs a full run first');
 if (!LIVE_ONLY && seeded) {

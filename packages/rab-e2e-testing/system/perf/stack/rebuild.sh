@@ -27,7 +27,7 @@ lf_prod_env node packages/rab-worker/dist/register-schedulers.js 2>&1 | red | gr
 echo "== fixture seed"
 bash $P -q -c "ALTER DATABASE crewflow SET crewflow.disposable_test_database = true"
 rm -rf $W/seed; mkdir -p $W/seed
-env -i PATH="$PATH" HOME=$HOME TMPDIR=$TMPDIR NODE_ENV=test HWS_RUNTIME_ENABLED=false REDIS_URL=redis://127.0.0.1:16490/3 E2E_LIVE_OUT=$W/seed \
+env -i PATH="$PATH" HOME=$HOME TMPDIR=$TMPDIR NODE_ENV=test REDIS_URL=redis://127.0.0.1:16490/3 E2E_LIVE_OUT=$W/seed \
   TEST_DATABASE_URL="$LF_OWNER_URL" TEST_DATABASE_ADMIN_URL="$LF_ADMIN_URL" PG_SSL_CA_CERT_PATH="$PG_SSL_CA_CERT_PATH" NODE_EXTRA_CA_CERTS="$PG_SSL_CA_CERT_PATH" APP_SECRET="$LF_APP_SECRET" \
   node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts 2>&1 | red | grep "e2e-live-seed"
 cp $W/seed-volume.mjs packages/rab-e2e-testing/system/perf/seed-volume.mjs
