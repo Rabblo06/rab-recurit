@@ -375,7 +375,7 @@ A projection is never labelled MEASURED.
 | Worker memory | cgroup `memory.current` plus per-process `VmRSS`. **Indicative only**, because the VM swaps. |
 | SQL per request | The API's own `request_complete` log: `sqlCount` excludes BEGIN, and `transactionCount` counts BEGINs (`engine/observability/request-context.ts`). Median of N=10 sequential requests after 2 warm-ups. Cross-checked with `pg_stat_statements` for `/dashboard/summary`, with the worker paused. |
 | Dashboard load | The distinct API calls `rab-front` `Dashboard.tsx` makes at this commit: 15, plus the pipeline call only for a venue-requested shift. Fired 6 at a time; SQL and bytes are summed. The old 16-request set is also reported for comparison. |
-| Load | autocannon 8.0.0 in a container on the cost network: `--cpus=2`, a distinct `cf-connecting-ip` per request, 30 s per scenario, with the concurrency shown per scenario. The worker is paused during each scenario. Reported: exact p50/p95/p99, cgroup CPU per request for the API, DB and Redis, and peak DB connections. `/offers/mine` also gets `pg_stat_statements` execution ms per request. |
+| Load | autocannon 9.0.0 in a container on the cost network: `--cpus=2`, a distinct `cf-connecting-ip` per request, 30 s per scenario, with the concurrency shown per scenario. The worker is paused during each scenario. Reported: exact p50/p95/p99, cgroup CPU per request for the API, DB and Redis, and peak DB connections. `/offers/mine` also gets `pg_stat_statements` execution ms per request. |
 | PDF CPU | Real `renderHtmlToPdf` (one Chromium launch per render) with the real templates, in the worker image: `--cpus=1 --memory=1g`, uid 1000. Container cgroup CPU per render, median of 10 after 1 warm-up. |
 | Redis per job | 200 forgot-password emails through the API; the worker dispatches them with `EMAIL_DRIVER=LOGGER`. Redis `used_memory` delta ÷ jobs sent, plus the job-hash `MEMORY USAGE`. |
 | Storage ops | MinIO `mc admin trace --json` from a separate tracer container records **every** S3 call. Calls are counted by API (HEAD/LIST/GET/PUT/DELETE) and by client container, and divided by `stored_file` rows. Measured three ways: the isolated `storage:reconcile` CLI, the worker boot (scheduled cleanup plus boot jobs), and the shift cycle. R2 Class A/B is DERIVED from the API mix. |
@@ -403,7 +403,7 @@ A projection is never labelled MEASURED.
 - `seed/`: `seed.js` and `backfill-reports.js`. Both run inside a container from the server image under test.
 - `lib/`: `analyze-idle.js`, `endpoints.js`, `loadtest.js`, `pdf-bench.js`, `emails-bullmq.js`, `files.js`,
   `storage-ops.js`, `shift-cycle.js`, `assemble.js`.
-- `tools/`: the load-generator image (autocannon 8.0.0, pinned by `package-lock.json`).
+- `tools/`: the load-generator image (autocannon 9.0.0, pinned by `package-lock.json`).
 
 The results directory receives:
 
@@ -430,7 +430,7 @@ The results directory receives:
   `TRUSTED_PROXY_CIDRS` set for the load generator's distinct client IPs. Scan, dispatch and notification settings are
   production's (above).
 - **Runtime mode.** `NODE_ENV=development`, because production mode refuses the LOGGER email driver and loopback
-  URLs. The caches are off, at their defaults. `HWS_RUNTIME_ENABLED=false`, and since P0-H `WORKER_SCHEDULER=bullmq`
+  URLs. The caches are off, at their defaults. One schema per workspace (Part C4: the only mode), and since P0-H `WORKER_SCHEDULER=bullmq`
   (production's mode; the old audit and every run before P0-H used `interval`, so idle numbers across that line are not
   like for like).
 - **Postgres** has no CPU limit, so its CPU % is measured, not capped.

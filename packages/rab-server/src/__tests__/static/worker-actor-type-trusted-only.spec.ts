@@ -74,12 +74,6 @@ const SERVER_ACTOR_TYPE_ALLOWLIST: Allowlist = {
       'AI conversation/usage retention: invoked only by the Worker job (rab-worker ai.processors.ts), one organisation at ' +
       'a time with no human actor; the purge itself runs through the SECURITY DEFINER core.ai_purge_expired_conversations',
   },
-  'database/typeorm/workspace-schema/backfill/hws-backfill.service.ts': {
-    sites: 1,
-    why:
-      'HWS backfill ops command, read identity (bindReadIdentity): one workspace from core.worker_list_workspaces at a ' +
-      'time, bound through TenantContextService.bindCoreIdentityGucs; no human actor behind the copy',
-  },
   'database/typeorm/workspace-schema/workspace-core-orphans.ts': {
     sites: 1,
     why:

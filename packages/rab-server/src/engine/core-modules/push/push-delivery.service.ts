@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
+import { OutboxDispatchWakeService } from '../../worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { PushDevice } from './entities/push-device.entity';
 import { PushDelivery } from './entities/push-delivery.entity';
@@ -25,7 +26,11 @@ export interface CreatePushDeliveryParams {
  */
 @Injectable()
 export class PushDeliveryService {
-  constructor(private readonly env: EnvironmentService) {}
+  constructor(
+    private readonly env: EnvironmentService,
+    /** Idle-quiet B1: wakes the push dispatcher after the notification's transaction commits (optional: else the safety sweep). */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
+  ) {}
 
   /**
    * `onCreated` (Phase D-Q3, optional): told the ids of the rows just saved, in this transaction — NotificationService
@@ -54,6 +59,7 @@ export class PushDeliveryService {
       }),
     );
     await manager.save(rows);
+    this.dispatchWake?.afterCommit(manager, 'push');
     onCreated?.(rows.map((r) => ({ id: r.id, organisationId: r.organisationId })));
     return rows.length;
   }

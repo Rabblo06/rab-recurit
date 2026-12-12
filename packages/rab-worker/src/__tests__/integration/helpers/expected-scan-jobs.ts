@@ -5,8 +5,8 @@
  *
  * 21 periodic scans: the 19 pre-migration jobs-process loops + `ai-retention` (AI Phase 1, 304937a4) + Phase B P8's
  * `workspace-provisioning-health` (owner decision C; the runtime drift scan is deferred, not registered).
- * 7 consumers: email, push, shift statements + `rab-ai` (AI Phase 1, 304937a4) + `crewflow-timer-triggers` (D-Q4b) +
- * `crewflow-audit-events` (Phase X Part 2, X1.1) + `crewflow-workspace-provisioning` (idle-quiet G).
+ * 6 consumers: email, push, shift statements + `rab-ai` (AI Phase 1, 304937a4) + `crewflow-timer-triggers` (D-Q4b) +
+ * `crewflow-audit-events` (Phase X Part 2, X1.1). (Part C4 removed idle-quiet G's `crewflow-workspace-provisioning`.)
  */
 export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-maintenance:account-invite-cleanup',
@@ -19,7 +19,6 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-offers:offer-expiry',
   'crewflow:crewflow-scan-offers:manager-confirmation-timeout',
   'crewflow:crewflow-scan-offers:replacement-staff',
-  'crewflow:crewflow-scan-maintenance:token-cleanup',
   'crewflow:crewflow-scan-maintenance:login-handoff-cleanup',
   'crewflow:crewflow-scan-maintenance:storage-cleanup',
   'crewflow:crewflow-scan-reports:shift-report-scheduler',
@@ -27,8 +26,6 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-reports:shift-statement-dispatch',
   'crewflow:crewflow-scan-reports:payroll-period-attention',
   'crewflow:crewflow-scan-realtime:realtime-outbox-publish',
-  'crewflow:crewflow-scan-maintenance:outbox-retention',
-  'crewflow:crewflow-scan-maintenance:ai-retention',
   'crewflow:crewflow-scan-maintenance:workspace-provisioning-health',
   // Phase D-Q2: the AI stale-queued-turn sweep (off by default; registered only when AI_STALE_TURN_SWEEP=true).
   'crewflow:crewflow-scan-maintenance:ai-stale-turn-sweep',
@@ -38,6 +35,8 @@ export const EXPECTED_SCAN_SCHEDULER_IDS: readonly string[] = Object.freeze([
   'crewflow:crewflow-scan-reports:staff-document-expiry',
   // Owner decision 29: background report exports.
   'crewflow:crewflow-scan-reports:report-export',
+  // Idle-quiet E: ONE daily retention job, replacing token-cleanup, outbox-retention and ai-retention (appended last).
+  'crewflow:crewflow-scan-maintenance:daily-retention',
 ]);
 
 /** Phase D-Q4a: the scan registered only in WORKER_SHIFT_SCAN_MODE=combined (the default, separate, never schedules it). */
@@ -55,11 +54,9 @@ export const EXPECTED_CONSUMER_HANDLERS: readonly string[] = Object.freeze([
   'crewflow-timer-triggers/offer-expiry-trigger',
   // Phase X Part 2, X1.1: the audit-event consumer handler (always registered; its BullMQ Worker exists only with a sink).
   'crewflow-audit-events/audit-event-ship',
-  // Idle-quiet G: the workspace provisioning wake (ids-only hint; the Worker re-reads pending workspaces itself).
-  'crewflow-workspace-provisioning/workspace-provisioning-wake',
 ]);
 
-/** `<queue>/<jobName>` of every handler the real WorkerModule must discover: 25 scans + 7 consumers = 32. */
+/** `<queue>/<jobName>` of every handler the real WorkerModule must discover: 23 scans + 6 consumers = 29. */
 export const EXPECTED_HANDLERS: readonly string[] = Object.freeze([
   ...EXPECTED_SCAN_SCHEDULER_IDS.map((id) => {
     const [, queue, jobName] = id.split(':');
