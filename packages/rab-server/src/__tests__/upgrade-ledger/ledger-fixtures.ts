@@ -315,6 +315,47 @@ export class Cluster {
   }
 
   /**
+   * §84 C5 rule (b), case (iii): a real 0.7.0 cutover COPIES the rows and leaves them in the core copies (fenced read-only).
+   * On a copy of the 0.7.0-complete template (every workspace verified, the cutover released), this puts each workspace's
+   * rows back into the core copies that exist, ids and values unchanged (superuser fixture on a disposable database;
+   * triggers, the cutover fence included, and foreign-key checks off for this transaction only). Columns copied: the ones
+   * both tables have (generated ones recompute). Returns the copies that now hold rows.
+   */
+  async refillCoreCopiesFromWorkspaces(db: string): Promise<string[]> {
+    const c = new Client({ connectionString: withDatabase(this.adminUrl, db), application_name: 'b2-ledger-refill' });
+    await c.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SET LOCAL session_replication_role = replica');
+      const spaces = (await c.query(`SELECT 'workspace_' || replace(w.id::text, '-', '') AS schema FROM core.manager_workspace w ORDER BY w.id`)).rows as Array<{ schema: string }>;
+      const present = (await c.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL`, [[...CORE_WORKSPACE_COPY_TABLES]])).rows.map((r) => String(r.t));
+      for (const t of present) {
+        for (const w of spaces) {
+          const cols = (
+            await c.query(
+              `SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.column_name::text), ', ' ORDER BY a.ordinal_position) AS cols
+                 FROM information_schema.columns a
+                WHERE a.table_schema = 'core' AND a.table_name = $1 AND a.is_generated = 'NEVER'
+                  AND EXISTS (SELECT 1 FROM information_schema.columns b WHERE b.table_schema = $2 AND b.table_name = $1 AND b.column_name = a.column_name AND b.is_generated = 'NEVER')`,
+              [t, w.schema],
+            )
+          ).rows[0]?.cols as string | null;
+          if (!cols) continue;
+          // sql-injection-reviewed: t is from the frozen CORE_WORKSPACE_COPY_TABLES, schema is derived from a uuid, cols are quote_ident'ed
+          await c.query(`INSERT INTO core.${t} (${cols}) SELECT ${cols} FROM "${w.schema}".${t}`);
+        }
+      }
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      await c.end();
+    }
+    return (await this.nonEmptyCoreCopies(db)).map((r) => r.tbl);
+  }
+
+  /**
    * ONE start of `release` on `db`, IN PROCESS, through the same real start path as start070, with the code pinned by the
    * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations through
    * `release.lastMigration` (every code migration when omitted). Review R1 of c6b9e86cb: also a hypothetical patch (0.8.1).

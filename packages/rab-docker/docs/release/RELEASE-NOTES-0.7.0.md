@@ -24,7 +24,8 @@ publish.
   that completed 0.6.0.** An R254 (0.4.0) or R256 (0.5.0) database must take 0.6.0 first.
 
 (Part C5, §84, after 0.7.0: a later image deletes the old `core` copies, and refuses to start on a database whose copies
-still hold rows: "this database still holds pre-HWS data: run the 0.7.0 cutover first". The current compose files no
+still hold rows the 0.7.0 cutover did not copy and verify: "this database still holds pre-HWS data: run the 0.7.0 cutover
+first". The current compose files no
 longer carry the backup mount or marker below; run the 0.7.0 cutover with the 0.7.0 release's compose files.)
 
 ## Operator steps (required)

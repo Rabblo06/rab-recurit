@@ -1,5 +1,5 @@
 import { PermissionFlag, ShiftStatus, UserStatus, VenueStatus } from '@rab/shared';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -71,6 +71,9 @@ class Params {
   }
 }
 
+/** The route the no-workspace warning names (SearchController is this service's only caller). */
+export const SEARCH_ROUTE = 'GET /rest/v1/search';
+
 /**
  * Wave 5 — ranked full-text search (tsvector + GIN, prefix terms, accent-insensitive via `core.immutable_unaccent`) with
  * a pg_trgm infix fallback for partial names and short identifiers (staff refs), replacing ILIKE-only matching.
@@ -91,6 +94,7 @@ class Params {
  */
 @Injectable()
 export class SearchService {
+  private readonly logger = new Logger(SearchService.name);
   @Inject(MemberAccessPolicyService)
   private readonly memberAccess!: MemberAccessPolicyService;
 
@@ -128,6 +132,8 @@ export class SearchService {
       // sees no workspace data: the staff, shift, offer and venue searches are skipped (the same empty result the RLS on
       // the dropped core copies gave), never a 42P01.
       const inWorkspace = boundBusinessSchema(manager) !== CORE_BUSINESS_SCHEMA;
+      // Owner decision 2026-12-12: the empty result stays, with a warning (user id and route only, never a name or email).
+      if (!inWorkspace) this.logger.warn(`no workspace bound: workspace results skipped (route ${SEARCH_ROUTE}, user ${ctx.userId})`);
 
       // Sequential on one connection (a transaction's queries are serialised anyway).
       const staff = inWorkspace && canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];

@@ -1,5 +1,5 @@
 import { ManagerType, OfferStatus, PermissionFlag } from '@rab/shared';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -50,6 +50,9 @@ const ACTIVE_OFFER_STATUSES = [OfferStatus.PENDING, OfferStatus.STAFF_ACCEPTED];
 // the two predicates already agree on every real row.
 const OWNER_WORKSPACE_PREDICATE = `WHERE workspace_id = $1 AND created_by = $2`;
 
+/** The route the no-workspace warning names (DashboardController is this service's only caller). */
+export const DASHBOARD_SUMMARY_ROUTE = 'GET /rest/v1/dashboard/summary';
+
 /**
  * Real `COUNT(*)` aggregation, never "download the list and take `.length`"
  * — replaces `Dashboard.tsx`'s previous pattern of fetching up to 500 full
@@ -67,6 +70,7 @@ const OWNER_WORKSPACE_PREDICATE = `WHERE workspace_id = $1 AND created_by = $2`;
  */
 @Injectable()
 export class DashboardService {
+  private readonly logger = new Logger(DashboardService.name);
   @Inject(MemberAccessPolicyService)
   private readonly memberAccess!: MemberAccessPolicyService;
 
@@ -101,6 +105,8 @@ export class DashboardService {
       // sees no workspace data: its staff, venue and offer counters are 0 (what the RLS on the dropped core copies counted),
       // never a 42P01.
       const inWorkspace = boundBusinessSchema(manager) !== CORE_BUSINESS_SCHEMA;
+      // Owner decision 2026-12-12: the zero counters stay, with a warning (user id and route only, never a name or email).
+      if (!inWorkspace) this.logger.warn(`no workspace bound: workspace counters are 0 (route ${DASHBOARD_SUMMARY_ROUTE}, user ${ctx.userId})`);
       const [staffCounts, managerCount, venueManagerCount, venueCount, activeOfferCount] = await Promise.all([
         canViewStaff && staffPolicy.canRead
           ? (inWorkspace ? this.countStaff(manager, ctx, scope, staffPolicy) : Promise.resolve({ total: 0, active: 0 }))

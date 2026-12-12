@@ -21,9 +21,11 @@
  *   from the state the copy left once the core copies are empty (Cluster.buildWorkspaceData060: the seeded rows moved into
  *   the workspace schemas by a superuser fixture) and runs 0.7.0 with the published step's "nothing to copy" path
  *   (Cluster.start070Published, which answers the reduced step's table probe only after reading all 23 copies empty).
- *   C5's own cases: LU-17 (owner rule) a database whose core copies still hold rows and that never cut over: the migration
+ *   C5's own cases (owner's rule (b): refuse rows a verified cutover did not cover): LU-17 a database whose core copies
+ *   still hold rows and that never cut over: the migration
  *   refuses with exactly "this database still holds pre-HWS data: run the 0.7.0 cutover first", nothing dropped; LU-18 (R4)
- *   a statement pointer still naming a core row refuses too; LU-2b the 0.7.0-complete baseline (copies empty) drops them.
+ *   a statement pointer still naming a core row refuses too; LU-19 rows left in the copies by a finished, verified cutover
+ *   are dropped (one workspace not verified refuses); LU-2b the 0.7.0-complete baseline (copies empty) drops them.
  *   (Fresh install, no data: fresh-install-replay.integration.spec.ts FR-1.)
  *   The 0.6.0 adoption rules themselves are pinned by the pure decision specs (ledger-decision.spec, upgrade-version-check.spec).
  *   LU-1   the code version never adopts: an R254 / R256 history (no logbook) on a production target is refused with 65.
@@ -52,6 +54,9 @@
  *   LU-17  §84 C5 owner rule: seeded core rows and no cutover (a 0.6.0-complete database): a migrations-only release step and
  *          `upgrade --force` both reach DropCoreWorkspaceCopies1786724500000, which refuses with the owner's exact message;
  *          the migration is not recorded, the 23 copies stay, every seeded fact identical.
+ *   LU-19  §84 C5 rule (b): a 0.7.0-complete database (every workspace verified, released) whose core copies hold the copied
+ *          rows again, as a real cutover leaves them: one workspace not verified refuses (exact message, nothing dropped);
+ *          every workspace verified, the 0.8.0 start drops the copies, workspace facts identical.
  *   LU-18  §84 C5 R4: a 0.7.0-complete database (copies empty) holding a statement pointer that names a core row: the 0.8.0
  *          start refuses at the migration (66), nothing dropped; the pointer removed, the next start applies it.
  *          (PG < 16: the container suite, L10, with a real PostgreSQL 15 image.)
@@ -373,6 +378,41 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect([applied.exitCode, applied.serve]).toEqual([EXIT.ok, true]);
     expect(await cl.migrationNames(db)).toContain(C5);
     expect(await coreCopiesLeft(db)).toEqual([]);
+  });
+
+  it('LU-19 §84 C5 rule (b): rows still in the core copies after a finished, verified cutover are dropped with them; one workspace not verified refuses, nothing dropped', async () => {
+    // A 0.7.0-complete database whose cutover finished (released, every workspace verified) and whose core copies still hold
+    // the copied rows, as a real 0.7.0 cutover leaves them.
+    const db = await from070('c5verified');
+    const facts = await cl.facts(db);
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
+    const states = await cl.admin<{ ws: string; state: string }>(db, 'SELECT workspace_id::text AS ws, state FROM core.hws_cutover_state ORDER BY 1');
+    const workspaces = await cl.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY 1');
+    expect(workspaces.length).toBeGreaterThan(1);
+    expect(states).toEqual(workspaces.map((w) => ({ ws: w.id, state: 'verified' })));
+    const refilled = await cl.refillCoreCopiesFromWorkspaces(db);
+    expect(refilled).toEqual(expect.arrayContaining(['attendance', 'shift', 'staff_profile']));
+
+    // One workspace not verified: its rows were never checked, so the drop refuses with the exact message, nothing dropped.
+    const [{ verified_at: verifiedAt }] = await cl.admin<{ verified_at: Date }>(db, 'SELECT verified_at FROM core.hws_cutover_state WHERE workspace_id = $1::uuid', [states[0]!.ws]);
+    await cl.admin(db, "UPDATE core.hws_cutover_state SET state = 'started', verified_at = NULL WHERE workspace_id = $1::uuid", [states[0]!.ws]);
+    const before = await cl.migrationNames(db);
+    const refused = await start(db);
+    expect([refused.exitCode, refused.serve]).toEqual([EXIT.migrationFailed, false]);
+    expect(refused.lines.some((l) => l.includes(PRE_HWS_DATA_REFUSAL))).toBe(true);
+    expect(await cl.migrationNames(db)).toEqual(appliedBefore(before, C5));
+    expect(await coreCopiesLeft(db)).toEqual([...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES].sort());
+    expect((await cl.nonEmptyCoreCopies(db)).map((r) => r.tbl)).toEqual(refilled);
+
+    // Every workspace verified again: the next start applies C5, the copies go with their copied rows, the workspace data
+    // is untouched (the one allowed difference is LU-2b's: the metadata 0.8.0_SyncStandardObjects writes).
+    await cl.admin(db, "UPDATE core.hws_cutover_state SET state = 'verified', verified_at = $2 WHERE workspace_id = $1::uuid", [states[0]!.ws, verifiedAt]);
+    const applied = await start(db);
+    expect([applied.exitCode, applied.serve]).toEqual([EXIT.ok, true]);
+    expect(await cl.migrationNames(db)).toContain(C5);
+    expect(await coreCopiesLeft(db)).toEqual([]);
+    const META = /^rows\|(object_metadata|field_metadata|field_metadata_option)\|(dot-seed-[a-z0-9-]+): 0:- -> (\d+):[0-9a-f]{32}$/;
+    expect(factDifferences(facts, await cl.facts(db)).filter((d) => !META.test(d))).toEqual([]);
   });
 
   // ------------------------------------------------------------------------------------------------------------ LU-3
