@@ -47,7 +47,7 @@ describeIfDb('§75 the migration tenant-context check, against the live catalogu
     );
     const active = rows[0].has_table ? (await admin.query(`SELECT count(*)::int AS n FROM core.hws_cutover_activation`)).rows[0].n > 0 : false;
     // eslint-disable-next-line no-console
-    console.log(`[§75 check] layout: ${active ? 'post-HWS-cutover' : 'owner-login, cutover not active'} (HWS_RUNTIME_ENABLED=${process.env.HWS_RUNTIME_ENABLED ?? 'unset'})`);
+    console.log(`[§75 check] layout: ${active ? 'post-HWS-cutover' : 'owner-login, cutover not active'}`);
     expect(typeof active).toBe('boolean');
   });
 

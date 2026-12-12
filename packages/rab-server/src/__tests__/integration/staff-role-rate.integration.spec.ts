@@ -27,12 +27,7 @@ import { resolveSeatPayRate } from '../../modules/staff/services/staff-role-rate
 import { StaffRoleRateService } from '../../modules/staff/services/staff-role-rate.service';
 import { VenueService } from '../../modules/venue/services/venue.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import {
-  businessTable,
-  businessTableOf,
-  hwsRuntimeOn,
-  siblingTable,
-} from './helpers/hws-fixtures';
+import { businessTable, businessTableOf, siblingTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
@@ -1129,7 +1124,7 @@ describeIfDb(
       }
     };
 
-    (hwsRuntimeOn() ? it : it.skip)(
+    it(
       'L1 cut over (verified): a shift planted in the CORE copy is refused; only the workspace copy counts',
       async () => {
         expect(await inCutoverState('verified', 'core')).toEqual({
@@ -1143,7 +1138,7 @@ describeIfDb(
       },
     );
 
-    (hwsRuntimeOn() ? it : it.skip)(
+    it(
       'L1 mid-upgrade (started): refused (42501) even for a shift in the workspace copy',
       async () => {
         expect(await inCutoverState('started', 'workspace')).toEqual({

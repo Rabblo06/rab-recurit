@@ -29,7 +29,7 @@ import { isProductionProcess, runDatabaseBootGates } from '@rab/server/database/
 import { coreDataSourceOptions } from '@rab/server/database/typeorm/core/core.datasource';
 import { installSessionRoleResetOnDataSource } from '@rab/server/database/postgres/session-role-reset';
 import { securityReady, startSecurityPostureMonitoring } from '@rab/server/engine/core-modules/health/security-readiness';
-import { createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
+import { createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { QrImageService } from '@rab/server/modules/attendance/services/qr-image.service';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -66,8 +66,7 @@ import {
 } from './core/runtime/boot-supervisor';
 import { enforceRuntimeIsolation } from './core/runtime/runtime-isolation';
 import { resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
-import { startWorkspaceProvisioningLoops, WorkspaceProvisioningLoopsHandle } from './queues/rab-maintenance/workspace-provisioning.loops';
-import { resolveInProcessProvisioningInterval } from './workspace-provisioner.config';
+import { startWorkspaceDailyCheckLoops } from './queues/rab-maintenance/workspace-daily-checks.loops';
 import { WORKER_SCAN_CONCURRENCY, WorkerRuntime } from './core/runtime/worker-runtime';
 import { describeWorkerPoolDemand, workerPoolDemand } from './core/runtime/pool-demand';
 import { WORKSPACE_DISCOVERY_CONCURRENCY } from './core/database/workspace-discovery';
@@ -132,11 +131,11 @@ import { redisTimerTriggerOutcomeRecorder } from './queues/rab-timer-triggers/ti
  * enumeration also now run on `runtimeDataSource` — both were audited and found to need only
  * ordinary grants (never ownership or DDL), confirmed empirically before this move.
  *
- * Workspace schema provisioning (the one DDL-performing operation): under the owner login (T4) it runs
- * IN-PROCESS, on its own dedicated session that acts as `crewflow` (SET ROLE), from
- * queues/rab-maintenance/workspace-provisioning.loops.ts. The separate provisioner process that used to
- * own it (workspace-provisioner.main.ts) was superseded and removed in X5.1. This process never reads
- * `DATABASE_URL_UNPOOLED`.
+ * Workspace schema provisioning (the one DDL-performing operation) no longer runs here (Part C4, owner decision
+ * 2026-12-11): a workspace schema is built only on the server, inside its owner's own create request, and a FAILED or
+ * stranded one is retried only by its owner. The Worker keeps the two daily, report-only workspace checks (schema drift,
+ * core orphans), each on its own short-lived session that acts as `crewflow` (SET ROLE), from
+ * queues/rab-maintenance/workspace-daily-checks.loops.ts. This process never reads `DATABASE_URL_UNPOOLED`.
  *
  * Business mutations (an email send, a shift reminder, a no-show flag, an offer
  * expiry, a report, a replacement request, a cancellation follow-up) run
@@ -202,8 +201,8 @@ function refuseStartup(error: unknown): never {
               ? '[worker-timer-triggers] refused: '
             : error instanceof Error && error.name === 'InviteAutoDeleteConfigError'
               ? '[worker-retention] refused: '
-            : error instanceof Error && (error.name === 'ProvisionerConfigError' || error.name === 'ProvisioningIdentityError')
-              ? '[workspace-provisioning] refused: '
+            : error instanceof Error && error.name === 'ProvisioningIdentityError'
+              ? '[workspace-daily-checks] refused: '
             : error instanceof Error && error.name === 'WatchdogConfigError'
               ? '[worker-watchdog] refused: '
             : error instanceof Error && error.name === 'RuntimeIsolationError'
@@ -410,7 +409,8 @@ async function bootstrap(): Promise<void> {
   })();
   // HWS runtime cutover (Part 26): same invariant check as the API (same coreDataSourceOptions, same TenantContextService),
   // run against the worker's own runtimeDataSource — it's the one whose entity metadata and migrationsTableName matter.
-  await bootStep('HWS invariants', () => assertHwsStartupInvariants(runtimeDataSource, appContext.get(EnvironmentService).get('HWS_RUNTIME_ENABLED')));
+  // Part C4: on every start (HWS is the only mode).
+  await bootStep('HWS invariants', () => assertHwsStartupInvariants(runtimeDataSource));
   // Phase B: same timeouts as before (30 s statement and query, 10 s connect, keep-alive), now from the factory, with an
   // explicit TLS object, application_name `crewflow-worker-lock`, idle-in-transaction timeout and an explicit max.
   const directDataSource = createPgDataSource(
@@ -448,9 +448,6 @@ async function bootstrap(): Promise<void> {
     createQueueProducerConnection(redisUrl),
     'shift-statement publish',
   );
-  // Idle-quiet G: the crewflow-workspace-provisioning consumer wakes the in-process provisioning cycle through this target;
-  // it is pointed at the loops once they exist (below). Consumers only run after the last start-up gate, after that.
-  const workspaceProvisioningWake: { wake(): void } = { wake: () => undefined };
   appContext.get(WorkerDependencies).provide({
     logger,
     runtimeDataSource,
@@ -476,7 +473,6 @@ async function bootstrap(): Promise<void> {
     // Phase D-Q4b: trigger outcome counters on the fail-fast client (a Redis outage rejects at once, never queues).
     timerTriggerOutcomes: redisTimerTriggerOutcomeRecorder(scanTicksRedis),
     timerTriggers: appContext.get(TimerTriggerQueueService),
-    workspaceProvisioningWake,
   });
 
   // Processor discovery (BullMQ migration M2): every scan and consumer handler is a `@Process` method on a `@Processor`
@@ -717,19 +713,10 @@ async function bootstrap(): Promise<void> {
     }
   }, HEARTBEAT_INTERVAL_MS);
 
-  // ---- Owner-login architecture (T4): workspace provisioning IN-PROCESS, on the one owner login. ----
-  // The SAME loops the superseded separate provisioner ran (workspace-provisioning.loops.ts): its own session-affine
-  // ReconnectingPgClient acting as crewflow (SET ROLE), the per-cycle provisioner-strict schema check, the bounded
-  // provisioning advisory lock with shouldAbort, the daily drift check; ledger / readiness / createFor unchanged. Its own
-  // WorkerRuntime keeps the provisioner's own stats and heartbeat keys (Admin queue health, E2E 5.3 read them) and its own
-  // drain on shutdown. Two Worker replicas exclude each other through the provisioning advisory lock.
-  const provisioningInterval = (() => {
-    try {
-      return resolveInProcessProvisioningInterval(process.env);
-    } catch (error) {
-      return refuseStartup(error);
-    }
-  })();
+  // ---- The daily workspace checks (schema drift, core orphans) on their own runtime. ----
+  // Part C4: the Worker no longer provisions. The two daily, report-only checks keep the runtime the in-process provisioner
+  // had (its stats, heartbeat and cycle-duration keys, so Admin health's "Provisioner" probe and queue page are unchanged)
+  // and its own drain on shutdown.
   const provisioningRuntime = new WorkerRuntime(redis, {
     statsKey: PROVISIONER_STATS_KEY,
     mirrorKey: WORKER_STATS_KEY,
@@ -741,9 +728,8 @@ async function bootstrap(): Promise<void> {
   };
   provisioningBeat();
   provisioningRuntime.interval(provisioningBeat, 15_000);
-  // The provisioning loops themselves start after the scheduler and wake-listener gates (below): their first cycle is
-  // tenant DDL and runs as soon as they are registered (security review of #383, LOW 1).
-  // ---- end T4 ----
+  // The daily loops themselves are registered after the scheduler and wake-listener gates (below).
+  // ---- end daily checks ----
 
   if (schedulerRole !== 'interval') {
     // ONE cluster-wide job scheduler per scan; this replica consumes whichever ticks it wins. Redis preflight
@@ -841,31 +827,23 @@ async function bootstrap(): Promise<void> {
     refusalHold.onRefusal(() => listener.stop());
   }
 
-  // Workspace provisioning (T4, set up above): its loops are registered only now, after every other start-up gate (Redis
-  // preflight, wake-listener identity) — their first cycle, tenant DDL, runs at once (then on demand and on the safety
-  // sweep, idle-quiet G). Its own identity check (session probe + SET ROLE crewflow) is still a gate: it runs inside this
-  // step, before any loop is registered.
-  const provisioningLoops: WorkspaceProvisioningLoopsHandle = await bootStep('workspace provisioning', () => startWorkspaceProvisioningLoops({
-    pg,
+  // The daily workspace checks (set up above): registered only now, after every other start-up gate (Redis preflight,
+  // wake-listener identity). Their own identity gate (session probe + SET ROLE crewflow on one short-lived session) runs
+  // inside this step, before any loop is registered: a login that cannot act as crewflow refuses to start here.
+  await bootStep('workspace daily checks', () => startWorkspaceDailyCheckLoops({
+    pg: {
+      clientConfig: (request) => pgClientConfig(pg, request),
+      createClient: (request) => createPgClient(pg, request),
+      probeSessionAffinity: (config, options) => probePgSessionAffinity(config, options),
+    },
     endpoint: 'primary',
     runtime: provisioningRuntime,
     logger,
-    intervalMs: provisioningInterval.intervalMs,
-    maxSweepIntervalMs: provisioningInterval.maxIntervalMs,
-    expectedMigrations: gateReport.expectedMigrations ?? [],
-    production: isProductionProcess('worker', process.env),
     actAsCrewflow: true,
     // XR-12: the daily drift and orphan checks run once per interval for the whole cluster (not at every start, not per replica).
     dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
   }));
-  refusalHold.onRefusal(() => provisioningLoops.close());
-  // Idle-quiet G: the API's wake jobs reach the loops from here on (before this, a wake is a no-op: the loops' own first
-  // cycle, which runs as soon as they start, covers anything committed earlier).
-  workspaceProvisioningWake.wake = () => provisioningLoops.wake();
-  logger.log(
-    `workspace provisioning: in-process on the owner login, on demand (API wake) with a safety sweep every ${provisioningInterval.intervalSeconds}s ` +
-      `(backing off to ${provisioningInterval.maxIntervalMs / 1000}s while nothing is pending); no session held between cycles`,
-  );
+  logger.log('workspace daily checks: schema drift and core orphans, once a day for the cluster; workspace schemas are built only on the server (Part C4)');
 
   // Phase D wave 2 — OD-2: event mode only (poll mode constructs nothing and never queries it). Samples
   // pg_notification_queue_usage() at the backstop cadence on the existing runtime pool (cluster-wide value; no new
@@ -886,7 +864,7 @@ async function bootstrap(): Promise<void> {
   }
 
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
-  // runtime role, HWS, Redis preflight, wake-listener identity, provisioning identity). Only now does any consumer or scan
+  // runtime role, HWS, Redis preflight, wake-listener identity, daily-check identity). Only now does any consumer or scan
   // Worker take a job. Never when held.
   if (refusalHold.held) throw new BootRefusal(null);
   startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
@@ -920,7 +898,7 @@ async function bootstrap(): Promise<void> {
     try {
       runtime.beginShutdown(); // 1. no new cycle can start (interval timers stop; a bullmq job delivered now is skipped)
       securityMonitoring.stop();
-      provisioningRuntime.beginShutdown(); // the in-process provisioner too (a waiting provisioning lock is abandoned at once)
+      provisioningRuntime.beginShutdown(); // the daily workspace checks too
       // Phase D: no new wake-up or claim run; the LISTEN session closes (its in-flight runs are runtime cycles → drained below).
       coordinator?.stop();
       notificationQueueMonitor?.stop();
@@ -948,11 +926,10 @@ async function bootstrap(): Promise<void> {
       }
       await shiftStatementQueue.closeBounded();
       const remaining = scheduler ? Math.max(0, timeoutMs - (Date.now() - startedAt)) : timeoutMs;
-      const [{ drained, pending }, provisioningDrain] = await Promise.all([runtime.drain(remaining), provisioningRuntime.drain(remaining)]); // 3. in-flight cycles (a PDF render, an email claim, a workspace being provisioned)
+      const [{ drained, pending }, provisioningDrain] = await Promise.all([runtime.drain(remaining), provisioningRuntime.drain(remaining)]); // 3. in-flight cycles (a PDF render, an email claim, a daily workspace check)
       if (!drained) logger.warn(`${pending} cycle(s) still running after ${timeoutMs}ms — closing anyway (their locks release with the connection)`);
-      if (!provisioningDrain.drained) logger.warn(`${provisioningDrain.pending} provisioning cycle(s) still running — closing anyway (the advisory lock releases with the connection; CREATING/FAILED states make the retry safe)`);
+      if (!provisioningDrain.drained) logger.warn(`${provisioningDrain.pending} daily workspace check(s) still running — closing anyway (report only; the next day's run repeats it)`);
       await provisioningRuntime.flushMetrics();
-      await provisioningLoops.close();
       await runtime.flushMetrics();
       if (scheduler) {
         await scheduler.manager.close();

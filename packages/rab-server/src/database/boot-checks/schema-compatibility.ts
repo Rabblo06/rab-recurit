@@ -3,8 +3,8 @@
  *
  *   API / Worker jobs / CLI   database-boot-gates.ts gate 7 (via assertNoPendingMigrations) and the API prestart
  *                             (scripts/check-pending-migrations.ts)
- *   In-process provisioner    rab-worker workspace-provisioning.loops.ts (before every provisioning cycle; the separate
- *                             provisioner process was removed in X5.1)
+ *   (In-process provisioner   removed in Part C4: workspace schemas are built only on the server, whose
+ *                             core.provision_workspace body gate 7 checks; the 'provisioner' rules stay for that role)
  *   rab-migrate               scripts/migrate/locked-migration-runner.ts (ledger, before applying) and
  *                             scripts/migrate/deploy-post-checks.ts (provision function + READY workspaces, after applying)
  *
@@ -399,7 +399,8 @@ export async function checkSchemaCompatibility(query: CompatibilityQuery, option
  * or renamed, any byte of the function body) changes the fingerprint and the caller runs the full check again.
  *
  * It never decides compatibility on its own: it only says "nothing changed since the full check whose verdict is cached"
- * (rab-worker provisioning-compatibility-cache.ts). sha256 (pg_catalog, PostgreSQL 11+), not md5, so a FIPS-mode server
+ * (its one caller, rab-worker provisioning-compatibility-cache.ts, was removed with the Worker provisioning cycle in Part
+ * C4; the read stays, unchanged and tested, for a future cached re-check). sha256 (pg_catalog, PostgreSQL 11+), not md5, so a FIPS-mode server
  * that disables md5() does not break it. Ordered by name with the "C" collation, so the aggregate never depends on the
  * database's locale, and joined with a newline (security review of #388, I2): a ledger name never contains one (they are
  * TypeORM class names), so two different name sets can never aggregate to the same text, which a ',' separator could

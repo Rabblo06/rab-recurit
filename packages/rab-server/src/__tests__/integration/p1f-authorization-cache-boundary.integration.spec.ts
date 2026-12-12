@@ -133,6 +133,8 @@ describeIfDb('P1F authorization cache boundary (integration)', () => {
       // The organisation's CEO suspends them: since SF-2 ManagerService.setActive re-checks the /managers route's
       // manager.manage, which the production `manager` role does not hold.
       const ceo = await factory.createCeo(organisation);
+      // Owner decision 101: acting with no workspace bound on another workspace's Manager needs an explicit grant.
+      await factory.grantExplicitOrgAdmin(ceo);
       const ctx = { organisationId: organisation.id, workspaceId: null, userId: ceo.userId, role: '' };
       // Lane D (M10-2): deactivation needs a recent step-up of the caller's REAL session (a fresh sign-in provides it).
       await managerService.setActive({ ...ctx, sessionId: (await factory.signedInContext(ceo)).sessionId }, identity.profileId!, false);

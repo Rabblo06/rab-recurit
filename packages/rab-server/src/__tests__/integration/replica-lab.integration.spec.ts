@@ -6,7 +6,6 @@ import { DataSource } from 'typeorm';
 import { createPgDataSource, resolvePgEnvironment } from '../../database/postgres';
 import { DatabaseMetrics, databaseMetrics } from '../../database/runtime/database-metrics';
 import { PgReplicaService } from '../../database/runtime/replica/pg-replica.service';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
@@ -97,8 +96,8 @@ describeLab('read replica lab (B4: primary + physical standby)', () => {
       env: labEnv,
       metrics,
     });
-    const env = { get: () => false } as unknown as EnvironmentService;
-    tenant = new TenantContextService(primary, { resolve: async () => 'core' } as unknown as SchemaResolverService, env, replica);
+    // The lab's tables are core tables: the resolver binds 'core' for every workspace (a test double; Part C4 always resolves).
+    tenant = new TenantContextService(primary, { resolve: async () => 'core' } as unknown as SchemaResolverService, replica);
   }, 120_000);
 
   afterAll(async () => {

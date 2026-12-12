@@ -684,10 +684,6 @@ services:
       # Turned on, AI also needs ANTHROPIC_API_KEY and the budgets in runtime.env, a platform admin switching the
       # organisation on in Settings -> AI (every organisation starts OFF), and a model the build approves for production.
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Stays "false" here (security review of the 0.7.0 release PR, M1): it flips to "true" only in the deploy change that
-      # also bumps the production digest to the published 0.7.0 image (the release that runs the HWS cutover), and
-      # staging/verify-image-compose.cjs refuses "true" on an image older than 0.7.0. Runbook: MIGRATION-AND-ROLLBACK-PLAN.md §4.7.
-      HWS_RUNTIME_ENABLED: "false"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -825,18 +821,10 @@ services:
       RAB_RUNTIME_ENV: production
       # AI: compose.env's AI_ENABLED, default false, the same expression as rab-api (see there).
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Stays "false" here (security review of the 0.7.0 release PR, M1): it flips to "true" only in the deploy change that
-      # also bumps the production digest to the published 0.7.0 image (the release that runs the HWS cutover), and
-      # staging/verify-image-compose.cjs refuses "true" on an image older than 0.7.0. Runbook: MIGRATION-AND-ROLLBACK-PLAN.md §4.7.
-      HWS_RUNTIME_ENABLED: "false"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
       S3_SERVER_SIDE_ENCRYPTION: NONE
-      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the code default, 300 s, backing off to 20 min while
-      # empty). Onboarding stays prompt: the API wakes the Worker on demand after each workspace commit. Inherited by
-      # digitalocean/docker-compose.digitalocean.yml.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       PG_POOL_MAX_CONNECTIONS: "12"
       CREWFLOW_RUNTIME_ISOLATION: enforce
       # O3 C1/C2 (like Twenty): the Worker never migrates and only CONSUMES the job schedulers the API registers (production
