@@ -39,9 +39,8 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { METADATA_TABLES, TENANT_PREDICATE } from '../../database/typeorm/core/metadata-tables-sql';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
-import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
+import { SchemaResolverService, workspaceSchemaName } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import * as metadataEntities from '../../engine/metadata/entities';
 import { MetadataContextError, MetadataReadService } from '../../engine/metadata/services/metadata-read.service';
@@ -857,7 +856,7 @@ describeIfMetadata('metadata engine E1: the five metadata tables, FORCE RLS, the
   // ----------------------------------------------------------------------------------------------------------- MD-10
   /**
    * Owner batch 11, condition 2. The binding is TenantContextService.runInTenantContext itself (RESET ROLE, the folded
-   * set_config SELECT, search_path core, the current_user = session_user check), on a pooled DataSource of the runtime login,
+   * set_config SELECT, the workspace's search_path, the current_user = session_user check), on a pooled DataSource of the runtime login,
    * exactly as every request reaches the database. crewflow_owner reaches the metadata tables through its membership of the
    * owner role crewflow (INHERIT, bootstrap.ts), never through crewflow_app (ADMIN only, no INHERIT / SET), so FORCE RLS, the
    * one tenant policy and the guard are the whole boundary. Request-path writes are undone by throwing ROLLBACK.
@@ -866,8 +865,10 @@ describeIfMetadata('metadata engine E1: the five metadata tables, FORCE RLS, the
     let ds: DataSource;
     let tenant: TenantContextService;
     const ROLLBACK = new Error('md-10: roll back the request-path writes');
-    const hwsOff = { get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? false : undefined) } as unknown as EnvironmentService;
-    const noResolver = { resolve: async () => Promise.reject(new Error('the schema resolver is never reached with HWS off')) } as unknown as SchemaResolverService;
+    // Part C4: a workspace context always resolves its schema. These fixture workspaces are never provisioned (the metadata
+    // tables are core tables, always schema-qualified here), so the resolver answers with the derived name a READY
+    // workspace would have; search_path then names that schema, which nothing in this block reads.
+    const derivedResolver = { resolve: async (_m: unknown, workspaceId: string) => workspaceSchemaName(workspaceId) } as unknown as SchemaResolverService;
     const ctxOf = (org: string | null, workspace: string | null, user: string): AuthContext => ({ organisationId: org, workspaceId: workspace, userId: user, role: '' });
     const pgError = (e: unknown) => {
       const x = e as { code?: string; constraint?: string; driverError?: { code?: string; constraint?: string } };
@@ -910,7 +911,7 @@ describeIfMetadata('metadata engine E1: the five metadata tables, FORCE RLS, the
     beforeAll(async () => {
       ds = new DataSource({ type: 'postgres', url: OWNER_URL, entities: [], synchronize: false, logging: false, extra: { max: 1, application_name: 'metadata-tables-spec-md10' } });
       await ds.initialize();
-      tenant = new TenantContextService(ds, noResolver, hwsOff); // also installs the pool's RESET ROLE checkout hook
+      tenant = new TenantContextService(ds, derivedResolver); // also installs the pool's RESET ROLE checkout hook
     });
     afterAll(async () => {
       await ds?.destroy();

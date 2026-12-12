@@ -7,7 +7,6 @@ import { readPrimaryDatabaseUrl } from '../database/postgres/pg-config';
 import { describeDatabaseUrl } from '../database/typeorm/core/test-database-guard';
 import { AuditAction, AuditService } from '../engine/core-modules/audit/audit.service';
 import { AccountLifecycleService } from '../engine/core-modules/auth/services/account-lifecycle.service';
-import { EnvironmentService } from '../engine/core-modules/environment/environment.service';
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
 import { bindBusinessSchema, businessSearchPath, businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
@@ -96,7 +95,6 @@ export class SeedAiDemoCommand extends CommandRunner {
     private readonly tenantContext: TenantContextService,
     private readonly accountLifecycle: AccountLifecycleService,
     private readonly audit: AuditService,
-    private readonly env: EnvironmentService,
   ) {
     super();
   }
@@ -210,7 +208,8 @@ export class SeedAiDemoCommand extends CommandRunner {
       const [{ outcome }] = await m.query<Array<{ outcome: string }>>(`SELECT core.provision_workspace($1) AS outcome`, [workspaceId]);
       if (outcome !== 'READY' && outcome !== 'ALREADY_READY') throw new Error(`seed-ai-demo: workspace provisioning ended ${outcome}. Nothing was committed.`);
     }
-    const schema = this.env.get('HWS_RUNTIME_ENABLED') ? await this.workspaceSchema(m, workspaceId) : 'core';
+    // Part C4: the business rows are seeded into the workspace's own schema (HWS is the only mode).
+    const schema = await this.workspaceSchema(m, workspaceId);
     const ceoCtx: AuthContext = { organisationId, workspaceId, userId: ceoUserId, role: '' };
     await this.bind(m, ceoCtx, schema);
     // C2: business tables named through the binding; every read re-checks it, so each statement below names the schema

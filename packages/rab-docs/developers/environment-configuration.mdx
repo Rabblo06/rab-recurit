@@ -72,7 +72,9 @@ Boot fails if every provider is disabled, or if enabling a provider leaves its c
 
 ## Feature flags (all default `false`)
 
-`HWS_RUNTIME_ENABLED`, `AUTH_CONTEXT_CACHE_ENABLED`, `USER_SESSION_CACHE_ENABLED`, `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED`, `USER_SESSION_ENFORCEMENT_CUTOVER`, `REALTIME_ENABLED`, `PUSH_ENABLED`.
+`AUTH_CONTEXT_CACHE_ENABLED`, `USER_SESSION_CACHE_ENABLED`, `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED`, `USER_SESSION_ENFORCEMENT_CUTOVER`, `REALTIME_ENABLED`, `PUSH_ENABLED`.
+
+`HWS_RUNTIME_ENABLED` is retired (Part C4): one schema per workspace is the only mode, and the API and the Worker refuse to start while it is set, whatever its value.
 
 ## Real-time and push
 
@@ -105,7 +107,7 @@ A mock value refuses to boot outside tests, and the old key name refuses to boot
 | `PG_DATABASE_REPLICA_URL`, `PG_DATABASE_REPLICA_TIMEOUT_MS`, `PG_DATABASE_REPLICA_MAX_LAG_MS` | Optional read replica. |
 | `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID`, `PG_EXPECTED_DATABASE_NAME` | Deployment identity, compared with the database's protected marker (required in production). |
 | `DATABASE_URL_UNPOOLED`, `DATABASE_DIRECT_URL`, `DB_POOL_MAX` | Deprecated: use `PG_DATABASE_URL` and `PG_POOL_MAX_CONNECTIONS`. Refused in production; `DATABASE_URL_UNPOOLED` and `DATABASE_DIRECT_URL` are also refused by the API and the Worker in every environment. Local CLI and migration runs outside production still accept them with a warning this release (`PG_LEGACY_NAMES_STRICT=true` refuses them there too). |
-| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | The Worker's in-process workspace provisioning safety sweep, which catches a lost on-demand wake (5 to 3600, default 300; backs off while empty). Every `CREWFLOW_PROVISIONER_*` name is refused on the API and the Worker. See [Deployment](/developers/deployment#environment). |
+| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | Retired (Part C4): the Worker no longer provisions workspaces, and every process refuses to start while it is set, whatever its value. Every `CREWFLOW_PROVISIONER_*` name is refused on the API and the Worker. See [Deployment](/developers/deployment#environment). |
 | `BOOTSTRAP_ADMIN_EMAIL` (optional `BOOTSTRAP_ADMIN_FIRST_NAME`, `_LAST_NAME`, `_ORG_SLUG`, `_ORG_NAME`) | The first platform administrator. rab-api creates it at start when no platform admin exists yet, and the `bootstrap-admin` command does the same. One activation email goes to that address (the link expires after 24 hours). The API refuses unless , so the admin must set up two-factor authentication at first sign-in. Once an admin exists the variable does nothing and can be removed. rab-api only. `BOOTSTRAP_ADMIN_PASSWORD` is refused. |
 
 ## Clients
@@ -142,7 +144,7 @@ A mock value refuses to boot outside tests, and the old key name refuses to boot
 | `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS` | 2 s, bounds 1-60 | 300 s safety sweep, bounds 1-3600 | `${…:-2}` → `${…:-300}` (realtime stays off) | #387 (`c35f615c`) | pending PR #387 |
 | `WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS` | 5 s, bounds 1-300 | 300 s safety sweep, bounds 1-3600 | `"30"` → `"300"` | #387 (`c35f615c`) | pending PR #387 |
 | `WORKER_REPORT_EXPORT_INTERVAL_SECONDS` | 15 s, bounds 5-300 | 300 s safety sweep, bounds 5-3600 | `${…:-15}` → `${…:-300}` | #387 (`c35f615c`) | pending PR #387 |
-| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | 60 s, bounds 5-120 (a poll) | 300 s safety sweep, bounds 5-3600, backing off to 4× while empty (at most 3600) | `"5"` → `"300"` (also image, local-build and QA; the system e2e stack keeps 5) | #388 (`0590877f`, stacked on #383) | pending PR #388 |
+| `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | 60 s, bounds 5-120 (a poll) | 300 s safety sweep, bounds 5-3600, backing off to 4× while empty (at most 3600) | `"5"` → `"300"` (also image, local-build and QA; the system e2e stack keeps 5) | #388 (`0590877f`, stacked on #383) | pending PR #388; retired in Part C4 (refused) |
 
 Notes:
 

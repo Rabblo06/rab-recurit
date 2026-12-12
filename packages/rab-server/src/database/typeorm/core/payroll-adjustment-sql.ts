@@ -168,7 +168,7 @@ export const PAYROLL_ADJUSTMENT_INSERT_GUARD_FUNCTION = 'core.payroll_adjustment
  * (engine/core-modules/upgrade/hws-cutover-routing.ts): a workspace whose cutover has started, or any workspace without a
  * 'verified' state once the cutover is active, is refused ("being upgraded"); a cut-over ('verified') workspace is read
  * ONLY in its own schema (core is never consulted, and its core copy is fenced read-only by core.hws_cutover_core_fence()).
- * Before the cutover the database cannot see the runtime switch (HWS_RUNTIME_ENABLED is an environment setting), so the
+ * Before the cutover (a database still on the 0.7.0 path; the runtime switch it once followed was retired in Part C4), the
  * workspace schema is read when it holds the row, otherwise core: that residual is documented in THREAT-MODEL and closes
  * when 0.7.0 activates the cutover (the owner's rule: 0.7.0 before any real data). Needs `ws_schema`, `cut_state`, `copies`.
  */

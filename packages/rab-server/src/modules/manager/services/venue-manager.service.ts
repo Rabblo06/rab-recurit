@@ -219,6 +219,7 @@ export class VenueManagerService {
     if (!(await this.permissions.userHasPermission(ctx, PermissionFlag.MANAGER_MANAGE))) {
       throw new ForbiddenException('Managing Manager accounts is not permitted.');
     }
+    await this.permissions.assertOrgAdminScope(ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
     const profile = await this.tenantContext.runInTenantContext(ctx, (manager) =>
       manager.findOne(ManagerProfile, { where: { id: venueManagerId, organisationId: ctx.organisationId!, type: ManagerType.VENUE } }),
     );
@@ -520,6 +521,7 @@ export class VenueManagerService {
     if (!(await this.permissions.userHasPermission(ctx, PermissionFlag.MANAGER_MANAGE))) {
       throw new ForbiddenException('Managing Manager accounts is not permitted.');
     }
+    await this.permissions.assertOrgAdminScope(ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
     const [{ ok }] = await this.dataSource.query<Array<{ ok: boolean }>>(
       'SELECT core.admin_workspace_in_org($1, $2) AS ok',
       [dto.targetWorkspaceId, ctx.organisationId],

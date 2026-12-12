@@ -3,27 +3,26 @@ description: >-
   CI audit 2026-12-09 (D). mode=build (one job per workflow run): starts the disposable cluster, builds the test database
   the owner-login way with ALL of its checks (twenty-mode-check.ts ci-db: the real provider SQL, the migrate child as
   crewflow_owner, ledger = chain, 1786721330000 absent, B3, reachability, BC-17, golden posture), stops the cluster
-  cleanly and uploads its data directory as the artifact <name>, with a manifest (image reference, HWS mode, commit, the
-  archive's SHA-256). mode=restore (each test shard): downloads <name>, checks the manifest against this job (same
-  commit, same pinned image, same HWS mode, same archive hash), starts the same image on that data directory with NEW
+  cleanly and uploads its data directory as the artifact <name>, with a manifest (image reference, commit, the archive's
+  SHA-256). mode=restore (each test shard): downloads <name>, checks the manifest against this job (same
+  commit, same pinned image, same archive hash), starts the same image on that data directory with NEW
   passwords (.github/actions/disposable-postgres restore-archive), and re-runs the head-state checks plus a login of
   crewflow_owner as itself (twenty-mode-check.ts ci-db-verify) before any suite runs. Either mode writes
   ${RUNNER_TEMP}/test-database.env (OWNER_DB=<name>) exactly as the inline build did. Needs the workspace libraries built
-  (the harness imports @rab/shared) and runs in the job's environment, so HWS_RUNTIME_ENABLED is the job's.
+  (the harness imports @rab/shared) and runs in the job's environment. Part C4: there is one mode (no HWS switch).
 
 inputs:
   mode:
     description: build | restore
     required: true
   name:
-    description: Artifact name (one per HWS mode per run)
+    description: Artifact name (one per run)
     required: true
   expected-sha256:
     description: >-
       mode=restore only, and required there: the archive SHA-256 the build job reported as its job output (the build
       action's sha256 output, passed through needs.<build job>.outputs). It is stored by GitHub with the build job, not in
-      the artifact, so an archive that was not produced by that build job (altered, replaced, from another run or built in
-      another HWS mode) cannot pass even with a matching manifest.
+      the artifact, so an archive that was not produced by that build job (altered, replaced or from another run) cannot pass even with a matching manifest.
     required: false
     default: ''
 
@@ -76,7 +75,6 @@ runs:
         {
           echo "commit=${GITHUB_SHA}"
           echo "image=$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" postgres-16)"
-          echo "hws=${HWS_RUNTIME_ENABLED:-unset}"
           echo "sha256=$(sha256sum "$out/pgdata.tar.zst" | cut -d' ' -f1)"
         } > "$out/manifest"
         grep '^sha256=' "$out/manifest" >> "$GITHUB_OUTPUT"
@@ -98,7 +96,7 @@ runs:
       with:
         name: ${{ inputs.name }}
         path: ${{ runner.temp }}/test-db-artifact
-    - name: Check the snapshot belongs to this run, image and HWS mode
+    - name: Check the snapshot belongs to this run and image
       if: inputs.mode == 'restore'
       shell: bash
       env:
@@ -112,7 +110,6 @@ runs:
         want_image="$(bash "${GITHUB_WORKSPACE}/.github/ci-images/ref.sh" postgres-16)"
         [ "$(m commit)" = "${GITHUB_SHA}" ] || { echo "snapshot built from another commit" >&2; exit 1; }
         [ "$(m image)" = "${want_image}" ] || { echo "snapshot built on another PostgreSQL image" >&2; exit 1; }
-        [ "$(m hws)" = "${HWS_RUNTIME_ENABLED:-unset}" ] || { echo "snapshot built in HWS mode $(m hws), this job runs ${HWS_RUNTIME_ENABLED:-unset}" >&2; exit 1; }
         [ "$(sha256sum "$dir/pgdata.tar.zst" | cut -d' ' -f1)" = "$(m sha256)" ] || { echo "snapshot archive hash mismatch" >&2; exit 1; }
         grep -Eq '^OWNER_DB=[a-z0-9_]+$' "$dir/test-database.env" || { echo "snapshot has no database name" >&2; exit 1; }
         cp "$dir/test-database.env" "${RUNNER_TEMP}/test-database.env"

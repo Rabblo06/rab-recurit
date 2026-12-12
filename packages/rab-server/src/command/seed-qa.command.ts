@@ -190,8 +190,8 @@ export class SeedQaCommand extends CommandRunner {
       workspaceId = workspace.id;
       // Part C1: the workspace's schema, built the way the API builds it (core.provision_workspace, server path; the same
       // definer seed-ai-demo calls), in this transaction with the organisation and the OWNER bound — the function's own
-      // predicate refuses anything else. Without a READY schema every workspace-routed write below is refused once HWS
-      // runtime routing is on (the default outside production). Idempotent: ALREADY_READY on a re-run.
+      // predicate refuses anything else. Without a READY schema every workspace-routed write below is refused (Part C4: the
+      // business rows go to the workspace schema; HWS is the only mode). Idempotent: ALREADY_READY on a re-run.
       if (workspace.schemaStatus !== 'READY') {
         const [{ outcome }] = await m.query<Array<{ outcome: string }>>('SELECT core.provision_workspace($1) AS outcome', [workspaceId]);
         if (outcome !== 'READY' && outcome !== 'ALREADY_READY') {
