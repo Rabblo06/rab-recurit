@@ -28,6 +28,7 @@ import { payrollAudience } from '../../../engine/core-modules/realtime/realtime-
 import { NotificationService } from '../../notification/services/notification.service';
 import { FieldPolicy, FieldPolicyService } from '../../identity/member-access/field-policy.service';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { payslipEmailText } from '../constants/payslip-email';
 import { activePeriods, Allocation, allocateRecords, PeriodRef, periodsById } from './payroll-allocation';
 import { AdjustmentLine, AdjustmentTotals, adjustmentTotals, loadRunAdjustmentLines, PayrollAdjustmentService } from './payroll-adjustment.service';
 import { HolidayPayService } from './holiday-pay.service';
@@ -106,6 +107,17 @@ function startsFormula(piece: string): boolean {
   const text = piece.normalize('NFKC').replace(CSV_LEADING_IGNORABLE, '');
   return CSV_FORMULA_START.test(text) && !CSV_PLAIN_NUMBER.test(text);
 }
+
+/**
+ * Owner decision 51 (2026-11-21): nobody administers their OWN pay record. Upload, net pay and mark-paid all refuse a
+ * payslip whose staff member is the caller (403: the caller holds payroll rights and may see the row exists; they
+ * categorically may not act on it). Checked here (layer 2) for every caller, then by payslip RLS.
+ */
+const OWN_PAY_MESSAGES = {
+  upload: 'You cannot upload a payslip for your own pay.',
+  net: 'You cannot record net pay for your own pay.',
+  paid: 'You cannot confirm payment of your own pay.',
+} as const;
 
 /**
  * One CSV cell, formula injection neutralised (a staff name such as `=HYPERLINK(...)` is exported as text, never evaluated).
@@ -391,6 +403,7 @@ export class PayrollRunService {
    * Stores the provider's official payslip PDF for one staff member of a FINALISED run. PDF only (magic bytes), size
    * limit, private storage. Replacing creates a new version (old kept, audited). Re-sending identical bytes is a no-op
    * (no new version, no second notification). The staff member is notified when a new version becomes available.
+   * Never on one's own pay (decision 51), checked before the bytes are even hashed.
    */
   async uploadPayslip(ctx: AuthContext, runId: string, staffProfileId: string, buffer: Buffer): Promise<RunView> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (m) => {
@@ -399,6 +412,7 @@ export class PayrollRunService {
       const run = await this.lockRun(m, ctx, runId);
       if (run.status !== 'finalised') throw new ConflictException('Payslips can be uploaded once the payroll run is finalised.');
       const slip = await this.lockPayslip(m, runId, staffProfileId);
+      if (slip.staff_user_id === ctx.userId) throw new ForbiddenException(OWN_PAY_MESSAGES.upload);
       const sha = createHash('sha256').update(buffer).digest('hex');
       const [current] = await m.query(`SELECT sha256 FROM ${t.payslip_document} WHERE payslip_id = $1 AND version = $2`, [slip.id, slip.version]);
       if (current?.sha256 === sha) return this.policyView(m, ctx, runId);
@@ -419,12 +433,17 @@ export class PayrollRunService {
         title: version === 1 ? 'Your payslip is available' : 'Your payslip was updated',
         message: `Payslip for ${run.period_start} – ${run.period_end} (payday ${run.payday}).`,
         relatedEntityType: 'payslip_document', relatedEntityId: doc.id,
+        // Owner decision 7: the staff member is also emailed (unless they turned this email off), and the email only POINTS
+        // to the payslip: no attachment, no pay figures, no file link, no token. Viewing needs a signed-in session, then the
+        // PDF opens through the short-lived file link (payslip-file.policy.ts).
+        forceEmail: true,
+        emailMessage: payslipEmailText(run, version),
       });
       return this.policyView(m, ctx, runId);
     });
   }
 
-  /** Provider-supplied net pay, copied from the official document (or cleared). Never computed here. */
+  /** Provider-supplied net pay, copied from the official document (or cleared). Never computed here. Never on one's own pay. */
   async setNet(ctx: AuthContext, runId: string, staffProfileId: string, netPence: number | null): Promise<RunView> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (m) => {
       await this.assertFlag(m, ctx, PermissionFlag.PAYROLL_CALCULATE);
@@ -432,6 +451,7 @@ export class PayrollRunService {
       const run = await this.lockRun(m, ctx, runId);
       if (run.status !== 'finalised') throw new ConflictException('Net pay can be recorded once the payroll run is finalised.');
       const slip = await this.lockPayslip(m, runId, staffProfileId);
+      if (slip.staff_user_id === ctx.userId) throw new ForbiddenException(OWN_PAY_MESSAGES.net);
       if (netPence !== null && Number(slip.version) === 0) throw new ConflictException('Upload the provider payslip before recording its net pay.');
       await m.query(
         `UPDATE ${t.payslip} SET net_pence = $2, net_source = $3, net_recorded_by = $4, net_recorded_at = $5, updated_at = now() WHERE id = $1`,
@@ -450,7 +470,7 @@ export class PayrollRunService {
       if (run.status !== 'finalised') throw new ConflictException('A payslip can be marked paid once the payroll run is finalised.');
       const slip = await this.lockPayslip(m, runId, staffProfileId);
       if (slip.paid_at) throw new ConflictException('This payslip is already marked paid.');
-      if (slip.staff_user_id === ctx.userId) throw new ForbiddenException('You cannot confirm payment of your own pay.');
+      if (slip.staff_user_id === ctx.userId) throw new ForbiddenException(OWN_PAY_MESSAGES.paid);
       const records: Array<{ payroll_record_id: string; status: string }> = await m.query(
         `SELECT l.payroll_record_id, pr.status FROM ${t.payroll_run_line} l JOIN ${t.payroll_record} pr ON pr.id = l.payroll_record_id
           WHERE l.run_id = $1 AND l.staff_profile_id = $2 ORDER BY pr.id FOR UPDATE OF pr`, [runId, staffProfileId]);
