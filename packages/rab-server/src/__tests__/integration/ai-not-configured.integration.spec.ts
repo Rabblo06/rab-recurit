@@ -10,6 +10,7 @@ import { TEST_MODEL_CATALOGUE } from '../support/ai/test-catalogue';
 import { AiConversationService } from '../../modules/ai/services/ai-conversation.service';
 import { AiConfigService } from '../../modules/ai/services/ai-config.service';
 import { AiKit, aiOrganisation, bearer, bootAiKit, manager } from './helpers/ai-test-kit';
+import { withRevoked } from './helpers/ai-proposal-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
@@ -124,9 +125,13 @@ describeIfDb('AI not configured: ordered 404 / 503 / 403 (integration)', () => {
     const noUse = await kit.factory.createOrganisation('ai-nc-nouse');
     await kit.owner.query(`INSERT INTO core.organisation_ai_setting (organisation_id, enabled) VALUES ($1, true)`, [noUse.id]);
     const ceoNoUse = await kit.factory.createCeo(noUse, { permissions: ['schedule.view'] });
-    const t = await kit.factory.login(ceoNoUse);
-    for (const r of await statuses(t)) expect(r.status).toBe(404);
-    expect(await availability(t)).toMatchObject({ reason: 'not_permitted' });
+    // §76 (owner Q5): every system CEO role holds the role-wide 'ai' category, so ai.use reaches it without a role_permission
+    // row. The one way a CEO lacks ai.use is a per-user revoke (owner Q4: it also switches the 'ai' expansion off for them).
+    await withRevoked(kit, ceoNoUse, 'ai.use', async () => {
+      const t = await kit.factory.login(ceoNoUse);
+      for (const r of await statuses(t)) expect(r.status).toBe(404);
+      expect(await availability(t)).toMatchObject({ reason: 'not_permitted' });
+    });
 
     const off = await aiOrganisation(kit, 'ai-nc-off', { aiEnabled: false });
     for (const r of await statuses(off.token)) expect(r.status).toBe(404);

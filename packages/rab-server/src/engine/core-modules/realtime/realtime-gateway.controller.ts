@@ -297,6 +297,8 @@ function vectorsEqual(a: SecurityVersionVector, b: SecurityVersionVector): boole
     a.platformAdminVersion === b.platformAdminVersion &&
     a.organisationVersion === b.organisationVersion &&
     // SC-03: an override grant/revoke changes the effective permissions this connection was admitted with.
-    a.permissionOverrideFingerprint === b.permissionOverrideFingerprint
+    a.permissionOverrideFingerprint === b.permissionOverrideFingerprint &&
+    // §76a: a key added to or removed from a role-wide category changes a CEO's effective permissions.
+    a.roleWideCatalogueFingerprint === b.roleWideCatalogueFingerprint
   );
 }

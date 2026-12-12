@@ -4,13 +4,7 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
-import {
-  Permission,
-  Role,
-  RolePermission,
-  UserPermissionOverride,
-  UserRole,
-} from '../identity/entities';
+import { Permission, UserPermissionOverride } from '../identity/entities';
 import { memoRunnerFor, readTxPermissions, storeTxPermissions, txPermissionIdentity } from './tx-permission-memo';
 
 /**
@@ -20,7 +14,7 @@ import { memoRunnerFor, readTxPermissions, storeTxPermissions, txPermissionIdent
  * `runInTenantContext` transaction for a standalone caller. A caller that
  * already holds a tenant-bound `EntityManager` (e.g. a handler checking
  * several flags in the course of one request) should call
- * `userHasPermissionTx` instead — same query, no extra
+ * `userHasPermissionTx` instead — same definition, no extra
  * BEGIN/set_config/COMMIT round trips per check. This became a real cost
  * once a caller started checking 4 flags per request (dashboard.service.ts)
  * — see the 2026-09-25 performance audit in docs/HANDOFF.md.
@@ -71,33 +65,15 @@ export class PermissionsService {
   }
 
   /**
-   * Every permission key `ctx.userId` holds in this transaction, in ONE statement: role grants (only roles visible under RLS,
-   * so another workspace's custom role never contributes; G5) minus per-user `revoke` overrides, plus `grant` overrides.
-   * The same precedence `userHasPermissionTx` applies one flag at a time (an override wins over roles; one override per
-   * (user, permission), the table's primary key), and the same `effective` CTE the request security snapshot uses.
-   * Equivalence for every flag is pinned by sc05-capabilities.integration.spec.ts.
+   * Every permission key `ctx.userId` holds in this transaction, in ONE statement: `core.effective_permission_keys` (§76a,
+   * RoleWideCategories1786724250000), THE single definition of effective permissions shared with the request security
+   * snapshot: explicit role grants (only roles visible under RLS, so another workspace's custom role never contributes; G5)
+   * plus the CEO role's role-wide category keys, minus per-user `revoke` overrides (a revoke of any key of a category also
+   * switches that category's role-wide expansion off for the user), plus `grant` overrides. SECURITY INVOKER: the caller's
+   * RLS applies to every table it reads. Equivalence for every flag is pinned by sc05-capabilities.integration.spec.ts.
    */
   async effectivePermissionsTx(manager: EntityManager, ctx: AuthContext): Promise<Set<string>> {
-    const rows = await manager.query<Array<{ key: string }>>(
-      `WITH role_perms AS (
-         SELECT DISTINCT p.key
-           FROM core.user_role ur
-           JOIN core.role r ON r.id = ur.role_id
-           JOIN core.role_permission rp ON rp.role_id = ur.role_id
-           JOIN core.permission p ON p.id = rp.permission_id
-          WHERE ur.user_id = $1
-       ),
-       overrides AS (
-         SELECT p.key, upo.effect
-           FROM core.user_permission_override upo
-           JOIN core.permission p ON p.id = upo.permission_id
-          WHERE upo.user_id = $1
-       )
-       SELECT key FROM role_perms WHERE key NOT IN (SELECT key FROM overrides WHERE effect = 'revoke')
-       UNION
-       SELECT key FROM overrides WHERE effect = 'grant'`,
-      [ctx.userId],
-    );
+    const rows = await manager.query<Array<{ key: string }>>(`SELECT k AS key FROM core.effective_permission_keys($1) AS k`, [ctx.userId]);
     return new Set(rows.map((row) => row.key));
   }
 
@@ -178,29 +154,10 @@ export class PermissionsService {
     if (!(await this.orgAdminScopeAllowed(ctx))) throw new NotFoundException('Not found.');
   }
 
-  /** One statement: the identity's effective set plus the tenant this transaction is bound to (what role RLS reads). */
+  /** One statement: the identity's effective set (core.effective_permission_keys) plus the tenant this transaction is bound to (what role RLS reads). */
   private async loadEffectivePermissionsTx(manager: EntityManager, ctx: AuthContext): Promise<{ keys: Set<string>; boundToThisIdentity: boolean }> {
     const [row] = await manager.query<Array<{ keys: string[] | null; bound_org: string | null; bound_workspace: string | null }>>(
-      `WITH role_perms AS (
-         SELECT DISTINCT p.key
-           FROM core.user_role ur
-           JOIN core.role r ON r.id = ur.role_id
-           JOIN core.role_permission rp ON rp.role_id = ur.role_id
-           JOIN core.permission p ON p.id = rp.permission_id
-          WHERE ur.user_id = $1
-       ),
-       overrides AS (
-         SELECT p.key, upo.effect
-           FROM core.user_permission_override upo
-           JOIN core.permission p ON p.id = upo.permission_id
-          WHERE upo.user_id = $1
-       ),
-       effective AS (
-         SELECT key FROM role_perms WHERE key NOT IN (SELECT key FROM overrides WHERE effect = 'revoke')
-         UNION
-         SELECT key FROM overrides WHERE effect = 'grant'
-       )
-       SELECT (SELECT array_agg(key) FROM effective) AS keys,
+      `SELECT (SELECT array_agg(k) FROM core.effective_permission_keys($1) AS k) AS keys,
               current_setting('rab.organisation_id', true) AS bound_org,
               current_setting('rab.workspace_id', true) AS bound_workspace`,
       [ctx.userId],
@@ -210,27 +167,20 @@ export class PermissionsService {
     return { keys: new Set(row?.keys ?? []), boundToThisIdentity };
   }
 
-  /** The original per-flag lookup (2 queries): override first, then role grants visible under RLS. */
+  /**
+   * Per-flag lookup outside a memoising transaction: one statement over the same single definition
+   * (core.effective_permission_keys: overrides first, role grants visible under RLS, the CEO role's role-wide categories).
+   */
   private async userHasPermissionUncachedTx(
     manager: EntityManager,
     ctx: AuthContext,
     permission: PermissionFlagType,
   ): Promise<boolean> {
-    const effect = await this.overrideEffectTx(manager, ctx, permission);
-    if (effect === 'grant') return true;
-    if (effect === 'revoke') return false;
-
-    const count = await manager
-      .createQueryBuilder(UserRole, 'ur')
-      // Only roles visible under RLS: a custom role of ANOTHER workspace (hidden by role RLS) never grants here.
-      .innerJoin(Role, 'r', 'r.id = ur.role_id')
-      .innerJoin(RolePermission, 'rp', 'rp.role_id = ur.role_id')
-      .innerJoin(Permission, 'p', 'p.id = rp.permission_id')
-      .where('ur.user_id = :userId', { userId: ctx.userId })
-      .andWhere('p.key = :permission', { permission })
-      .getCount();
-
-    return count > 0;
+    const [row] = await manager.query<Array<{ held: boolean }>>(
+      `SELECT EXISTS (SELECT 1 FROM core.effective_permission_keys($1) AS k WHERE k = $2) AS held`,
+      [ctx.userId, permission],
+    );
+    return row?.held === true;
   }
 
   /** The identity's per-user override of one flag, if any (`user_permission_override` is org-scoped by FORCE RLS). */
