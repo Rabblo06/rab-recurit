@@ -99,6 +99,29 @@ describeIfDb('Decision 106: offline punches through the AttendanceService path, 
     expect(await snapshot()).toEqual(before);
   }
 
+  /** Runs `fn` with the given environment values in this process (every other variable unchanged), then restores them. */
+  async function withEnv<T>(values: Record<string, unknown>, fn: () => Promise<T>): Promise<T> {
+    const original = env.get.bind(env);
+    const spy = jest.spyOn(env, 'get').mockImplementation(((key: Parameters<EnvironmentService['get']>[0]) =>
+      key in values ? values[key] : original(key)) as EnvironmentService['get']);
+    try {
+      return await fn();
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  /** Every database path of the service: none may be reached while `fn` runs. */
+  async function expectNoDatabaseWork(fn: () => Promise<void>): Promise<void> {
+    const spies = [jest.spyOn(tenantContext, 'runInWorkspaceContext'), jest.spyOn(tenantContext, 'runInTenantContext'), jest.spyOn(dataSource, 'transaction')];
+    try {
+      await fn();
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+
   /** Runs `fn` with the global kill switch ON in this process (every other variable unchanged), then restores it. */
   async function withKillSwitchOn<T>(fn: () => Promise<T>): Promise<T> {
     const original = env.get.bind(env);
@@ -233,6 +256,39 @@ describeIfDb('Decision 106: offline punches through the AttendanceService path, 
         expect(await snapshot()).toEqual(before);
       }
     });
+  });
+
+  it('owner rule M-2 (2026-12-12): a punch captured while offline was ON (anchored, an hour old, inside every limit) and synced after it was turned OFF is refused before any database work', async () => {
+    expect(env.get('OFFLINE_ATTENDANCE_ENABLED')).not.toBe(true);
+    await expectNoDatabaseWork(async () => {
+      await expectRefused(punch('clock_in', shiftOpen, { time: anchored(-HOUR) }), staff[0]!, 'OFFLINE_NOT_ENABLED');
+      await expectRefused(punch('clock_out', shiftOpen, { time: anchored(-HOUR + 60_000) }), staff[1]!, 'OFFLINE_NOT_ENABLED');
+    });
+  });
+
+  it('owner rule M-2 (2026-12-12): kill switch on, a punch synced more than 72 h after its capture is refused SYNC_TOO_LATE before any database work, whatever the caller labelled it', async () => {
+    expect(env.get('OFFLINE_SYNC_MAX_DELAY_HOURS')).toBe(72);
+    const late = -(72 * HOUR + 60_000);
+    await withKillSwitchOn(() =>
+      expectNoDatabaseWork(async () => {
+        await expectRefused(punch('clock_in', shiftOpen, { time: anchored(late) }), staff[0]!, 'SYNC_TOO_LATE');
+        await expectRefused(punch('clock_out', shiftOpen, { time: anchored(late) }), staff[1]!, 'SYNC_TOO_LATE');
+        await expectRefused(punch('clock_in', shiftOpen, { time: { kind: 'too_late', claimedAt: new Date(Date.now() + late) } }), staff[0]!, 'SYNC_TOO_LATE');
+      }),
+    );
+    // Just inside 72 h the age check passes, and the punch meets the next layer (the venue's offline flag, locked false).
+    await withKillSwitchOn(() => expectRefused(punch('clock_in', shiftOpen, { time: anchored(-(72 * HOUR - 60_000)) }), staff[0]!, 'OFFLINE_NOT_ENABLED'));
+  });
+
+  it('owner rule M-2: a stricter deployment sync delay is honoured (24 h: a 25 h old punch is SYNC_TOO_LATE), and a limit outside 1-72 fails closed', async () => {
+    await withEnv({ OFFLINE_ATTENDANCE_ENABLED: true, OFFLINE_SYNC_MAX_DELAY_HOURS: 24 }, () =>
+      expectNoDatabaseWork(() => expectRefused(punch('clock_in', shiftOpen, { time: anchored(-25 * HOUR) }), staff[0]!, 'SYNC_TOO_LATE')),
+    );
+    for (const bad of [0, 73, Number.NaN, undefined]) {
+      await withEnv({ OFFLINE_ATTENDANCE_ENABLED: true, OFFLINE_SYNC_MAX_DELAY_HOURS: bad }, () =>
+        expectNoDatabaseWork(() => expectRefused(punch('clock_in', shiftOpen, { time: anchored(-60_000) }), staff[0]!, 'SYNC_TOO_LATE')),
+      );
+    }
   });
 
   it("the venue's offline flag cannot be turned on, not even by the bootstrap owner: the database CHECK lock holds until M5", async () => {

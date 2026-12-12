@@ -272,6 +272,20 @@ type PunchTime =
   | { kind: 'offline'; at: Date; timeSource: 'offline_anchored' | 'offline_untrusted'; claimedAt: Date | null; clampedToSchedule: boolean };
 
 /**
+ * Owner rule M-2 (2026-12-12) on top of D5: an offline punch is never applied more than OFFLINE_SYNC_MAX_DELAY_HOURS (72 h, a
+ * deployment may only make it stricter) after it was captured. @rab/shared boundOfflinePunchTime already turns such a punch into
+ * `too_late`; this re-checks the anchored capture time against the server's arrival time so a caller that skipped or mis-applied
+ * the bound cannot get past it. Pure; fails closed (true) on a limit outside 1-72. An untrusted punch has no verified capture time
+ * (it is applied at its arrival, D4), so it is not judged here.
+ */
+export function offlineSyncTooLate(time: OfflinePunchTime, receivedAt: Date, maxDelayHours: number): boolean {
+  if (time.kind === 'too_late') return true;
+  if (time.kind !== 'anchored') return false;
+  if (!Number.isInteger(maxDelayHours) || maxDelayHours < 1 || maxDelayHours > 72) return true;
+  return receivedAt.getTime() - time.claimedAt.getTime() > maxDelayHours * 3_600_000;
+}
+
+/**
  * One offline punch, as the future `POST /attendance/me/sync` orchestrator (design PR 6) hands it over after verifying the
  * entry's device-key signature and its server-signed ticket. `time` MUST come from @rab/shared boundOfflinePunchTime over a
  * VERIFIED ticket (never from the phone's wall clock); the arrival time R is the server's own clock at the write.
@@ -737,6 +751,10 @@ export class AttendanceService {
    */
   async applyOfflinePunch(ctx: AuthContext, input: OfflinePunchInput): Promise<AttendanceSummary> {
     if (this.env.get('OFFLINE_ATTENDANCE_ENABLED') !== true) throw new OfflinePunchRejectedException('OFFLINE_NOT_ENABLED');
+    // Owner rule M-2 (2026-12-12): never more than the sync delay after capture; refused before any database work.
+    if (offlineSyncTooLate(input.time, new Date(), this.env.get('OFFLINE_SYNC_MAX_DELAY_HOURS'))) {
+      throw new OfflinePunchRejectedException('SYNC_TOO_LATE');
+    }
     const location = { lat: input.lat, lng: input.lng, accuracyM: input.accuracyM, capturedAt: input.capturedAt } as AttendanceLocationDto;
     return this.attendanceWriteTx(ctx, (manager) =>
       input.type === 'clock_in'
