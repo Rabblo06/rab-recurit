@@ -593,4 +593,103 @@ void main() {
     await c.syncNow();
     expect(c.retryAfterUntil, now.add(OfflineLimits.maxRetryAfter));
   });
+
+  // Owner rule M-2 (2026-12-12): after offline is switched off, a saved punch may still be sent only if it was captured
+  // while offline was ON, only within 72 h of capture, and only through every normal check and manager review. The
+  // server enforces all three on POST /attendance/me/sync; these tests pin what the phone does about each.
+  group('owner rule M-2: sync after offline is switched off', () {
+    test(
+      'a punch pressed while offline was off is never saved, so it can never be sent',
+      () async {
+        final s = server(
+          (entries, _) async => ok([for (final e in entries) applied(e)]),
+        );
+        final c = await controller(s.api, serverOn: false);
+        await c.ingestActive({
+          'offline': {'enabled': false},
+        }, fetchDuration: Duration.zero);
+        final result = await c.capture(
+          type: OfflinePunchType.clockIn,
+          shiftId: 'shift-1',
+          idempotencyKey: c.newIdempotencyKey(),
+          qrToken: 'qr-text',
+        );
+        expect(result.outcome, OfflineCaptureOutcome.notEnabled);
+        await c.syncNow(userInitiated: true);
+        expect(c.entries, isEmpty);
+        expect(s.batches, isEmpty);
+      },
+    );
+
+    test(
+      'after the switch goes off, only the punch saved while it was on is sent; a new press is refused',
+      () async {
+        await seed(
+          1,
+        ); // saved while offline was on (it carries the ticket the server issued then)
+        final s = server(
+          (entries, _) async => ok([for (final e in entries) applied(e)]),
+        );
+        final c = await controller(s.api, serverOn: false);
+        await c.ingestActive({
+          'offline': {'enabled': false},
+        }, fetchDuration: Duration.zero);
+        final later = await c.capture(
+          type: OfflinePunchType.clockIn,
+          shiftId: 'shift-9',
+          idempotencyKey: c.newIdempotencyKey(),
+          qrToken: 'qr-text',
+        );
+        expect(later.outcome, OfflineCaptureOutcome.notEnabled);
+        await c.syncNow(userInitiated: true);
+        final sent = [
+          for (final b in s.batches)
+            for (final e in b) e['idempotencyKey'],
+        ];
+        expect(sent, [keyFor(1)]);
+        expect(s.batches.expand((b) => b).single['ticket'], 'ticket-jws');
+        expect(c.entries, isEmpty);
+      },
+    );
+
+    test(
+      'after the switch goes off, a punch older than 72 h is still never sent',
+      () async {
+        await seed(1);
+        boot.advance(OfflineLimits.maxSyncDelay + const Duration(minutes: 1));
+        final s = server(
+          (entries, _) async => ok([for (final e in entries) applied(e)]),
+        );
+        final c = await controller(s.api, serverOn: false);
+        await c.ingestActive({
+          'offline': {'enabled': false},
+        }, fetchDuration: Duration.zero);
+        await c.syncNow(userInitiated: true);
+        expect(s.batches, isEmpty);
+        expect(c.entries.single.state, QueuedPunchState.tooOld);
+      },
+    );
+
+    test(
+      'a sent punch carries the same evidence as a live one and only counts once the server applies it',
+      () async {
+        await seed(1);
+        var applies = 0;
+        final s = server((entries, _) async => ok([]));
+        final c = await controller(s.api, serverOn: false);
+        c.onApplied = () => applies++;
+        await c.ingestActive({
+          'offline': {'enabled': false},
+        }, fetchDuration: Duration.zero);
+        await c.syncNow(userInitiated: true);
+        final sent = s.batches.expand((b) => b).first;
+        expect(sent['qrToken'], 'qr-text');
+        expect(sent['shiftId'], 'shift-1');
+        expect(sent['sig'], isNotNull);
+        // No answer for it: it stays waiting, nothing is treated as recorded, and the attendance is not re-read.
+        expect(c.entries.single.state, QueuedPunchState.pending);
+        expect(applies, 0);
+      },
+    );
+  });
 }
