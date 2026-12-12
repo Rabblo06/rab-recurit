@@ -343,3 +343,35 @@ describe('UserDetailPanel — Phase C1 invitation polling (bounded backoff)', ()
     expect(recordCalls()).toBe(atWindowEnd);
   });
 });
+
+describe('UserDetailPanel — organisation Managers list follows the effective manager.manage (decision 101, F5)', () => {
+  const withCapabilities = (manage: boolean) => {
+    mockApi.get.mockImplementation((url: string) => {
+      if (url === '/job-roles') return Promise.resolve({ data: [] });
+      if (url === '/managers/manager-1') return Promise.resolve({ data: managerRecord({ type: 'venue' }) });
+      if (url === '/auth/capabilities') return Promise.resolve({ data: { 'manager.manage': manage } });
+      return Promise.reject(new Error(`unexpected ${url}`));
+    });
+  };
+
+  it('without it (a CEO with no workspace and no explicit grant) Timeline, Email, Notes and Assigned staff are not offered', async () => {
+    withCapabilities(false);
+    mount();
+    openManagerDetail();
+    await waitForLoaded('Bob Manager');
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/auth/capabilities'));
+    await waitFor(() => expect(screen.queryByText('Timeline')).toBeNull());
+    expect(screen.queryByText('Email')).toBeNull();
+    expect(screen.queryByText('Notes')).toBeNull();
+    expect(screen.queryByText('Assigned staff')).toBeNull();
+  });
+
+  it('with it, the Timeline and Email tabs are offered', async () => {
+    withCapabilities(true);
+    mount();
+    openManagerDetail();
+    await waitForLoaded('Bob Manager');
+    expect(await screen.findByText('Timeline')).toBeInTheDocument();
+    expect(screen.getByText('Email')).toBeInTheDocument();
+  });
+});

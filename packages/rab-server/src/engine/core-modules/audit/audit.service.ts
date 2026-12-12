@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { AuditLog } from '../identity/entities';
 import { shipAuditRowAfterCommit } from '../audit-events/audit-event-shipping';
+import { wakeBusinessScansAfterCommit } from '../business-scan-wake/business-scan-wake-hook';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 
@@ -508,6 +509,9 @@ export class AuditService {
     // Phase X Part 2, X1.1: the off-host copy (security actions only), queued AFTER this transaction commits and never
     // awaited — a Redis or sink problem cannot block or roll back the action (best effort; audit-event-queue.service.ts).
     shipAuditRowAfterCommit(manager, { organisationId: entry.organisationId, auditLogId: entry.id, action });
+    // Idle-quiet B2: a write that can bring a business scan's next due time nearer wakes that scan after this transaction
+    // commits (never awaited, never thrown; with planning off nothing is registered). Only WHEN the scan runs changes.
+    wakeBusinessScansAfterCommit(manager, action);
   }
 
   /**

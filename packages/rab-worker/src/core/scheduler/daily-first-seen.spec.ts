@@ -37,7 +37,7 @@ describe('dailyScansMissingStamp', () => {
   const enabled = () => true;
 
   it('the registry has exactly the three daily housekeeping scans (the set this fix applies to)', () => {
-    expect(DAILY.map((def) => def.jobName).sort()).toEqual(['storage-cleanup', 'token-cleanup', 'workspace-provisioning-health']);
+    expect(DAILY.map((def) => def.jobName).sort()).toEqual(['daily-retention', 'storage-cleanup', 'workspace-provisioning-health']);
   });
 
   it('lists every enabled daily scan whose stamp is missing, with its interval', () => {
@@ -77,7 +77,7 @@ describe('dailyScansMissingStamp', () => {
 
 describe('recordDailyFirstSeen', () => {
   const scans = [
-    { statKey: 'lastTokenCleanupAt', intervalMs: DAY },
+    { statKey: 'lastDailyRetentionAt', intervalMs: DAY },
     { statKey: 'lastStorageCleanupAt', intervalMs: 2 * DAY },
   ];
 
@@ -87,19 +87,19 @@ describe('recordDailyFirstSeen', () => {
     const seen = await recordDailyFirstSeen(redis, scans, NOW);
     expect(calls).toEqual([
       [
-        ['set', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastTokenCleanupAt`, String(NOW), 'PX', 2 * DAY, 'NX'],
-        ['get', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastTokenCleanupAt`],
+        ['set', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastDailyRetentionAt`, String(NOW), 'PX', 2 * DAY, 'NX'],
+        ['get', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastDailyRetentionAt`],
         ['set', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastStorageCleanupAt`, String(NOW), 'PX', 4 * DAY, 'NX'],
         ['get', `${DAILY_FIRST_SEEN_KEY_PREFIX}lastStorageCleanupAt`],
       ],
     ]);
     // The second key already existed (an earlier boot, or another replica): ITS value is used, not this boot's.
-    expect(seen).toEqual(new Map([['lastTokenCleanupAt', NOW], ['lastStorageCleanupAt', earlier]]));
+    expect(seen).toEqual(new Map([['lastDailyRetentionAt', NOW], ['lastStorageCleanupAt', earlier]]));
   });
 
   it('the key is never the stats hash (Admin Health lists every last…At field there as a last run)', () => {
     expect(DAILY_FIRST_SEEN_KEY_PREFIX.startsWith('rab:worker:stats')).toBe(false);
-    expect(`${DAILY_FIRST_SEEN_KEY_PREFIX}lastTokenCleanupAt`).not.toMatch(/^last[A-Z][A-Za-z0-9]{0,62}At$/);
+    expect(`${DAILY_FIRST_SEEN_KEY_PREFIX}lastDailyRetentionAt`).not.toMatch(/^last[A-Z][A-Za-z0-9]{0,62}At$/);
   });
 
   it('no scan is missing its stamp → no Redis call at all (the normal case: behaviour byte-identical)', async () => {

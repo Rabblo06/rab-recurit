@@ -5,6 +5,7 @@ import { Client } from 'pg';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { provisionWorkspaceSchema, WORKSPACE_TABLES } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { trackFixtureOrganisation, trackFixtureWorkspace } from './helpers/fixture-workspace-tracker';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 
 /**
@@ -115,6 +116,11 @@ describeIfDb('server-path workspace provisioning — database layer (crewflow_ap
     const row = r.rows[0];
     const ws = { id: row.id, org: row.organisation_id, owner: row.owner_user_id, schema: schemaOf(row.id) };
     created.push(ws);
+    // The per-file environment drops these schemas and their registry rows when the file is done, as for every other
+    // fixture: a READY registry row left behind with no logbook row reads as a not-adopted workspace, so every later file
+    // on the same in-band database would see the upgrade status `failed` (ledger-http LH-1).
+    trackFixtureWorkspace(ws.id);
+    trackFixtureOrganisation(ws.org);
     return ws;
   };
 
