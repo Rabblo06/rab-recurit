@@ -13228,6 +13228,26 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   and write nothing; another staff member's shift (even a finalised one) and an unknown shift are the same 404; the venue
   CHECK refuses the bootstrap owner. The live paths are covered unchanged by `attendance-check-in`, `attendance-abuse-cases`
   and `sf2-layer2-offer-scheduling-attendance`.
+- **Owner rule M-2 (2026-12-12): sync after offline is turned off.** The owner allows it only for punches captured while
+  offline was ON, only within 72 h of capture, and only through every normal check and manager review. What this service
+  enforces today:
+  - Every offline punch is refused (`OFFLINE_NOT_ENABLED`, before any database work) whenever the global kill switch is off
+    at sync time, and again whenever the venue's flag is off. That is stricter than M-2: nothing is synced after a switch-off,
+    including a punch captured while offline was ON.
+  - A punch whose anchored capture time is more than `OFFLINE_SYNC_MAX_DELAY_HOURS` (72 h; a deployment may only lower it)
+    before the server's arrival time is refused `SYNC_TOO_LATE` before any database work (`offlineSyncTooLate`). This holds
+    even if the caller mislabelled it; a limit outside 1-72 fails closed.
+  - An offline punch runs the same `applyClockIn` / `applyClockOut` code as a live one: the same ownership 404, finalise lock,
+    review gate and database guard. It is marked `offline_recorded` for the manager's review.
+  - Open (flagged to the owner): "captured while ON" cannot be proved by this service alone. An anchored time proves capture
+    within 16 h of a server-signed ticket, and the ticket is only as good as the orchestrator that issues it (design PR 6, not
+    built). An untrusted punch carries no verified capture time and is applied at its arrival (D4). Allowing sync after a
+    switch-off would need a recorded history of the switches, which does not exist. Until the owner decides, nothing is
+    allowed after a switch-off.
+  Tests: `attendance-offline-punch-path.integration.spec.ts` (M-2 cases: a recent punch captured while ON is refused after the
+  switch-off; 72 h + 1 min refused for clock-in, clock-out and a `too_late` label, with no transaction opened; 72 h − 1 min
+  passes the age check and meets the venue lock; a 24 h deployment limit refuses a 25 h punch; limits 0/73/NaN/unset fail
+  closed).
 
 ## 2026-12-09 — §75 / §78: StaffDocumentPermissions reached no existing organisation; the grants become a per-organisation upgrade command on a new organisation-command runner (core.upgrade_organisation_step), and a CI check refuses the pattern (branch agent4/staff-document-backfill; §78 SQL owner-APPROVED 2026-12-09)
 - **Finding (security finding format, §5.8).** Severity: MEDIUM (fail-closed, an availability gap, not a widening). Actor:
