@@ -96,7 +96,6 @@ export const ENVIRONMENT_ALLOWLIST: readonly EnvEntry[] = [
   { group: 'Sign-in', key: 'AUTH_MICROSOFT_ENABLED', kind: 'value' },
   { group: 'Sign-in', key: 'AUTH_MICROSOFT_CLIENT_SECRET', kind: 'secret' },
   { group: 'Sign-in', key: 'AUTH_STEP_UP_WINDOW_SECONDS', kind: 'value' },
-  { group: 'Features', key: 'HWS_RUNTIME_ENABLED', kind: 'value' },
   { group: 'Features', key: 'REALTIME_ENABLED', kind: 'value' },
   { group: 'Features', key: 'PUSH_ENABLED', kind: 'value' },
   { group: 'Features', key: 'PUSH_PROVIDER', kind: 'value' },
@@ -263,7 +262,6 @@ export class AdminConfigService {
       sw('Accept tokens signed with legacy APP_SECRET', 'APP_JWT_LEGACY_VERIFY_ENABLED', on('APP_JWT_LEGACY_VERIFY_ENABLED') ? 'On' : 'Off', 'Off', on('APP_JWT_LEGACY_VERIFY_ENABLED') ? 'bad' : 'ok'),
       sw('Workspace subdomain origin trust', 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', on('WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED') ? 'On' : 'Off', 'Off until host routing', on('WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED') && !on('WORKSPACE_HOST_ROUTING_ENABLED') ? 'bad' : 'ok'),
       sw('Cross-host sign-in handoff', 'AUTH_LOGIN_HANDOFF_ENABLED', on('AUTH_LOGIN_HANDOFF_ENABLED') ? 'On' : 'Off', 'With host routing', 'neutral'),
-      sw('Workspace schemas hold business data', 'HWS_RUNTIME_ENABLED', on('HWS_RUNTIME_ENABLED') ? 'On' : 'Off', 'After the production rehearsal', 'neutral'),
     ];
     const keyring = this.accessTokens.getKeyringSummary();
     const signingKeys: SigningKeyRow[] = keyring.kids.map((kid) => ({

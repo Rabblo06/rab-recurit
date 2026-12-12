@@ -275,6 +275,7 @@ const FORBIDDEN_NAMES = Object.freeze([
   'NODE_OPTIONS', 'CREWFLOW_PROVISIONER_ENABLED', 'WORKER_CLAIM_MODE', 'WORKER_DISPATCH_MODE',
   'WORKER_INVITE_AUTO_DELETE_ENABLED', 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', 'PGCONNECT_TIMEOUT',
   'CREWFLOW_UPGRADE_INCOMPLETE', 'CREWFLOW_UPGRADE_FAILURE_POLICY', 'CREWFLOW_UPGRADE_FAILURE',
+  'HWS_RUNTIME_ENABLED', 'WORKSPACE_PROVISIONER_INTERVAL_SECONDS',
 ]);
 /** [pattern, reason] for whole families of forbidden names. */
 const FORBIDDEN_PATTERNS = Object.freeze([
@@ -323,7 +324,7 @@ const URL_KEY = 'PG_DATABASE_URL';
 const COMMITTED_KEYS = Object.freeze([
   'NODE_ENV', 'RAB_RUNTIME_ENV', 'CREWFLOW_MIGRATE_ON_START', 'DISABLE_DB_MIGRATIONS',
   'DISABLE_CRON_JOBS_REGISTRATION', 'CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS', 'CREWFLOW_RUNTIME_ISOLATION',
-  'HWS_RUNTIME_ENABLED', 'CREWFLOW_HWS_CUTOVER_BACKUP_MARKER', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX', 'S3_FORCE_PATH_STYLE', 'S3_SERVER_SIDE_ENCRYPTION',
+  'CREWFLOW_HWS_CUTOVER_BACKUP_MARKER', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX', 'S3_FORCE_PATH_STYLE', 'S3_SERVER_SIDE_ENCRYPTION',
   'WORKER_SCHEDULER', 'HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'CREWFLOW_INSTANCE_HEALTH_FILE',
   'WORKER_FAST_PUBLISH_NOTIFY', 'WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS',
   'WORKER_TIMER_TRIGGERS', 'WORKER_TIMER_TRIGGER_KINDS', 'WORKER_OFFER_EXPIRY_INTERVAL_SECONDS',
@@ -401,7 +402,7 @@ const switchedOn = (v) => String(v ?? '') === 'true';
 const SWITCH_VALUES = Object.freeze(['true', 'false']);
 /**
  * Phase X3.1 (XR-05 / ENV-01): the on/off switches rab-api and rab-worker parse strictly (environment-variables.ts
- * strictBoolean, and HWS_RUNTIME_ENABLED's own strict resolver): exactly true or false; unset or empty keeps the default;
+ * strictBoolean): exactly true or false; unset or empty keeps the default;
  * anything else REFUSES TO BOOT. The gate refuses the same values first, so a typo in an env file fails the lint instead of
  * crash-looping the release (packages/rab-docker/docs/release/RELEASE-NOTE-X3.1-STRICT-BOOLEANS.md). PUSH_ENABLED and
  * REALTIME_ENABLED keep their stricter J2-1 rule above (empty refused too).
@@ -416,10 +417,10 @@ const X31_SWITCHES = Object.freeze([
   'WORKSPACE_METADATA_CACHE_ENABLED', 'WORKER_FAST_PUBLISH_NOTIFY', 'USER_SESSION_ENFORCEMENT_CUTOVER', 'AUTH_PASSWORD_ENABLED',
   'AUTH_GOOGLE_ENABLED', 'AUTH_MICROSOFT_ENABLED', 'AUTH_OAUTH_HANDOFF_ENABLED', 'EMAIL_SMTP_NO_TLS', 'REALTIME_ENABLED', 'PUSH_ENABLED',
 ]);
-const STRICT_TRANSFORM = /^\s*@Transform\(\(\{ value(?:, obj)? \}\) => (?:strictBoolean\(value\)|resolveHwsRuntimeEnabled\()/;
+const STRICT_TRANSFORM = /^\s*@Transform\(\(\{ value(?:, obj)? \}\) => strictBoolean\(value\)/;
 const PROPERTY = /^ {2}([A-Z][A-Z0-9_]*)[?!]?\s*:/;
 
-/** Every property of environment-variables.ts whose transform is strictBoolean (or the HWS resolver), sorted. Pure. */
+/** Every property of environment-variables.ts whose transform is strictBoolean, sorted. Pure. */
 function scanStrictSwitches(source) {
   const lines = String(source).split(/\r?\n/);
   const found = new Set();
@@ -823,6 +824,8 @@ function forbiddenReason(name) {
   if (name === 'CREWFLOW_UPGRADE_INCOMPLETE') return 'retired with the C3 continue path (OWNER-DB-ULTIMATE Part B3; api-prestart.sh refuses an inherited value)';
   if (name === 'CREWFLOW_UPGRADE_FAILURE' || name === 'CREWFLOW_UPGRADE_FAILURE_POLICY') return 'removed (OWNER-DB-ULTIMATE Part B3): a failed migration always refuses to start and is retried on the next start; there is nothing to choose';
   if (name === 'CREWFLOW_DB_MODE') return 'there is no mode switch (the owner login is the only architecture)';
+  if (name === 'HWS_RUNTIME_ENABLED') return 'retired (Part C4, owner decision 2026-12-11): one schema per workspace is the only mode and every process refuses to start while it is set, "true" included';
+  if (name === 'WORKSPACE_PROVISIONER_INTERVAL_SECONDS') return 'retired (Part C4, owner decision 2026-12-11): workspace schemas are built only on the server, the Worker no longer provisions, and every process refuses to start while it is set';
   if (FORBIDDEN_NAMES.includes(name)) return 'forbidden (migration/bootstrap/ops/command authority, a second database identity, or an unapproved switch)';
   for (const [pattern, why] of FORBIDDEN_PATTERNS) if (pattern.test(name)) return why;
   return null;

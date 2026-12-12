@@ -1,5 +1,5 @@
 /**
- * Phase X2.2 (owner decision 2026-11-12, "the Twenty way"): the three ops commands run as one-off CLI commands of the API
+ * Phase X2.2 (owner decision 2026-11-12, "the Twenty way"): the ops commands run as one-off CLI commands of the API
  * image under the ONE owner login crewflow_owner, with the operator label required and recorded in audit_log, and the
  * frozen statement lists still enforced. Proven on the disposable database every suite runs on (built the owner-login
  * way: TEST_DATABASE_URL = crewflow_owner), through the real command classes and their real services:
@@ -10,7 +10,8 @@
  *   - the narrowed session: crewflow_owner → SET LOCAL ROLE rab_secure_owner, verified per transaction, and a statement
  *     name outside the plan / a write transaction on a read-only plan is refused;
  *   - each command runs as crewflow_owner and writes its audit rows carrying the label and the verified database facts
- *     (hws:backfill --apply, user-session:backfill --apply, containment:suspend-test-accounts --execute).
+ *     (user-session:backfill --apply, containment:suspend-test-accounts --execute). Part C4 removed hws:backfill (the HWS
+ *     off path is gone; the cutover is the 0.7.0 upgrade step).
  *
  * The command's process view is the one a real one-off has: role `cli`, PG_DATABASE_URL = crewflow_owner, no legacy
  * database variable (the Jest setup's DATABASE_URL names are removed for the duration of each run and restored after).
@@ -27,7 +28,6 @@ import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { ContainmentSuspendCommand } from '../../command/containment.command';
-import { HwsBackfillCommand } from '../../command/hws-backfill.command';
 import {
   assertOpsActingFacts,
   assertOwnerLoginFacts,
@@ -43,20 +43,16 @@ import { OpsRunError } from '../../command/ops/ops-run';
 import { UserSessionBackfillCommand } from '../../command/user-session-backfill.command';
 import { currentPgProcessRole, PgProcessRole, resolvePgEnvironment, setPgProcessRole } from '../../database/postgres';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
-import { HwsBackfillService } from '../../database/typeorm/workspace-schema/backfill/hws-backfill.service';
 import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { SecurityVersionService } from '../../engine/core-modules/auth/services/security-version.service';
 import { UserSessionBackfillService } from '../../engine/core-modules/auth/token/backfill/user-session-backfill.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
-import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../engine/core-modules/tenant/workspace-membership.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import { overrideCutoverState, provisionTypeScript, seedWorkspace } from './helpers/workspace-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { otherActiveClientBackends } from './helpers/concurrent-backend-guard';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -85,7 +81,6 @@ function userOf(url: string): string {
   let factory: TestIdentityFactory;
   let containment: ContainmentSuspendCommand;
   let userSessions: UserSessionBackfillCommand;
-  let hws: HwsBackfillCommand;
   let platformAdmin: TestIdentity;
   let orgId: string;
   const scratch = mkdtempSync(join(tmpdir(), 'x22-ops-'));
@@ -169,13 +164,6 @@ function userOf(url: string): string {
       moduleRef.get(AuditService),
     );
     userSessions = new UserSessionBackfillCommand(new UserSessionBackfillService(), dataSource, tenantContext, moduleRef.get(AuditService));
-    hws = new HwsBackfillCommand(
-      new HwsBackfillService(dataSource, moduleRef.get(SchemaResolverService), tenantContext),
-      moduleRef.get(EnvironmentService),
-      dataSource,
-      tenantContext,
-      moduleRef.get(AuditService),
-    );
 
     // The containment run deactivates EVERY active user of the test-pattern organisations, so it needs the same clean slate
     // as containment-suspend-test-accounts.integration.spec.ts (same guard against a concurrent process on this database).
@@ -202,7 +190,6 @@ function userOf(url: string): string {
       [
         ['containment:suspend-test-accounts', () => containment, { target: join(scratch, 'none.tsv'), expectOrgs: '1', expectUsers: '1', expectActive: '1', actorUserId: randomUUID(), log: join(scratch, 'none.log') }],
         ['user-session:backfill', () => userSessions, { apply: true }],
-        ['hws:backfill', () => hws, { apply: true, hwsCutover: true, workspaceId: randomUUID() }],
       ] as const;
 
     it('each command is refused without the operator label (each flag named), and nothing is written', async () => {
@@ -454,75 +441,6 @@ function userOf(url: string): string {
   });
 
   describe('each command runs and audits as crewflow_owner', () => {
-    it('hws:backfill --apply --hws-cutover: runs as crewflow_owner and writes ops.hws_backfill_applied with the label', async () => {
-      const label = `x22-hws-${randomBytes(4).toString('hex')}`;
-      const ws = await seedWorkspace(adminClient, label);
-      expect(await provisionTypeScript(adminUrl, ws)).toBeTruthy();
-      // A dry run is the default: no mode flag → report only, no audit row.
-      const dryReport = join(scratch, 'hws-dry-report.json');
-      await asOneOffCli(() => hws.run([], { workspaceId: ws.id, reportFile: dryReport, ...LABEL }));
-      expect(JSON.parse(readFileSync(dryReport, 'utf8'))).toMatchObject({ mode: 'dry-run', workspacesSelected: 1 });
-      expect(await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED)).toHaveLength(0);
-
-      // An approved cutover step copies only a workspace whose cutover is in progress (hwsCutoverCopyRefusal): mark this one
-      // 'started' through the disposable cluster's superuser (fixtures only; RLS and the core fence do not apply to it), and
-      // remove the row afterwards so no other suite sees a cutover in progress.
-      // One source row to copy (#356 review A-1: the copy must really land, not just report): a core job_role of this workspace.
-      const { rows: jobRole } = await adminClient.query(
-        `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Bartender', 1500, $2, $3) RETURNING id`,
-        [ws.org, ws.owner, ws.id],
-      );
-      // overrideCutoverState: on an HWS-on CI database the workspace is already 'verified'; the row found is put back after.
-      const restoreState = await overrideCutoverState(adminClient, ws.id, ws.org, 'started');
-      try {
-        const reportFile = join(scratch, 'hws-report.json');
-        await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
-        const report = JSON.parse(readFileSync(reportFile, 'utf8'));
-        expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
-        expect(report.apply).toHaveLength(1);
-        expect(report.apply[0].overall).toBe('completed');
-        expect(report.apply[0].tables.find((t: { table: string }) => t.table === 'job_role')).toMatchObject({ state: 'completed', rowsCopied: 1 });
-        // The row landed in the workspace's physical schema, same id (read as the disposable cluster's superuser).
-        const { rows: landed } = await adminClient.query(`SELECT id::text AS id, workspace_id::text AS workspace_id FROM "${ws.schema}".job_role`);
-        expect(landed).toEqual([{ id: jobRole[0].id, workspace_id: ws.id }]);
-        const rows = await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED);
-        expect(rows).toHaveLength(1);
-        expect(rows[0]!.entity_id).toBe(ws.id);
-        expect(rows[0]!.actor_user_id).toBeNull();
-        expectOwnerLoginAudit(rows[0]!.metadata, 'hws:backfill', 'apply');
-        expect(rows[0]!.metadata.databaseVerified.elevatedLogin).toBeUndefined(); // no narrowed session for this command
-        expect(rows[0]!.metadata.hwsCutover).toBe(true);
-      } finally {
-        await restoreState();
-      }
-    });
-
-    it("hws:backfill --apply --hws-cutover refuses a workspace whose cutover is 'verified': REFUSED, nothing copied, no audit row", async () => {
-      const label = `x22-hwsv-${randomBytes(4).toString('hex')}`;
-      const ws = await seedWorkspace(adminClient, label);
-      expect(await provisionTypeScript(adminUrl, ws)).toBeTruthy();
-      await adminClient.query(
-        `INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'X22 Verified', 1500, $2, $3)`,
-        [ws.org, ws.owner, ws.id],
-      );
-      const restoreState = await overrideCutoverState(adminClient, ws.id, ws.org, 'verified');
-      const refused = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-      try {
-        const reportFile = join(scratch, 'hws-verified-report.json');
-        await asOneOffCli(() => hws.run([], { apply: true, hwsCutover: true, workspaceId: ws.id, reportFile, ...LABEL }));
-        const report = JSON.parse(readFileSync(reportFile, 'utf8'));
-        expect(report).toMatchObject({ mode: 'apply', workspacesSelected: 1 });
-        expect(report.apply).toEqual([]);
-        expect(refused.mock.calls.map((c) => String(c[0])).some((line) => line.includes(`workspace=${ws.id} REFUSED`))).toBe(true);
-        expect(await auditRows(ws.org, AuditAction.OPS_HWS_BACKFILL_APPLIED)).toHaveLength(0);
-        const { rows } = await adminClient.query(`SELECT count(*)::int AS n FROM "${ws.schema}".job_role`);
-        expect(rows[0].n).toBe(0);
-      } finally {
-        refused.mockRestore();
-        await restoreState();
-      }
-    });
-
     it('user-session:backfill --verify runs as crewflow_owner; --apply narrows, inserts, and writes one audit row per organisation', async () => {
       await asOneOffCli(() => userSessions.run([], { verify: true, ...LABEL }));
 

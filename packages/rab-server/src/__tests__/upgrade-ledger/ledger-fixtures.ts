@@ -303,13 +303,13 @@ export class Cluster {
 
   /**
    * Release 0.8.0: a "0.7.0-complete" database, as one that 0.7.0 upgraded from 0.6.0 and served looks: a copy of a
-   * 0.6.0-complete template, then ONE real 0.7.0 start (start070) with HWS on and a verified backup marker: every 0.7.0
+   * 0.6.0-complete template, then ONE real 0.7.0 start (start070) with a verified backup marker: every 0.7.0
    * migration, the HwsCutover (each seeded workspace verified, one hws_cutover_activation row), the 0.7.0 workspace pass
    * (every workspace at level 27) and 0.7.0's logbook rows, all written by the code, none by a fixture.
    */
   async build070Complete(db: string, template060: string): Promise<void> {
     await this.createDatabase(db, template060);
-    const out = await this.start070(db, { ...(await this.backupEnv(db)), HWS_RUNTIME_ENABLED: 'true' });
+    const out = await this.start070(db, { ...(await this.backupEnv(db)) });
     if (out.outcome !== 'ok' || !out.serve) throw new Error(`0.7.0 template: the 0.7.0 start ended ${out.outcome} (${out.reason}): ${out.lines.slice(-6).join(' | ')}`);
     const [a] = await this.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
     if (a?.n !== 1) throw new Error(`0.7.0 template: ${a?.n ?? 0} hws_cutover_activation row(s), expected 1`);

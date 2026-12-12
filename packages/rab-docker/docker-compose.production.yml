@@ -890,10 +890,6 @@ services:
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
       REDIS_URL: redis://rab-redis:6379
-      # Stays "false" here (security review of the 0.7.0 release PR, M1): it flips to "true" only in the deploy change that
-      # also bumps the production digest to the published 0.7.0 image (the release that runs the HWS cutover), and
-      # staging/verify-image-compose.cjs refuses "true" on an image older than 0.7.0. Runbook: MIGRATION-AND-ROLLBACK-PLAN.md §4.7.
-      HWS_RUNTIME_ENABLED: "false"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -993,12 +989,6 @@ services:
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
       REDIS_URL: redis://rab-redis:6379
-      # Stays "false" here (security review of the 0.7.0 release PR, M1): it flips to "true" only in the deploy change that
-      # also bumps the production digest to the published 0.7.0 image (the release that runs the HWS cutover), and
-      # staging/verify-image-compose.cjs refuses "true" on an image older than 0.7.0. Runbook: MIGRATION-AND-ROLLBACK-PLAN.md §4.7.
-      HWS_RUNTIME_ENABLED: "false"
-      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the API wakes it on demand after each workspace commit).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

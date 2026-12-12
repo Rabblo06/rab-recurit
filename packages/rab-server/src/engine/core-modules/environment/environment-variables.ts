@@ -1,4 +1,4 @@
-import { Expose, Transform, Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsUrl, IsString, Matches, Max, MaxLength, Min, MinLength, IsNotEmpty, ValidateIf } from 'class-validator';
 
 // Phase A pa-intervals
@@ -6,8 +6,6 @@ import { WORKER_SCAN_INTERVAL_SETTINGS as SCAN_INTERVALS } from './worker-scan-i
 import { TIMER_TRIGGER_KINDS_PATTERN } from '../../worker-shared/timer-trigger.contract';
 // Phase B (B3): the deployment identity's accepted values, from their one definition.
 import { DEPLOYMENT_ENVIRONMENTS, IDENTITY_BOOTSTRAP_VALUE } from '../../../database/deployment-identity/deployment-identity';
-// Part C1: the HWS_RUNTIME_ENABLED default rule (on outside production), in one place (hws-runtime-default.ts).
-import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
 
 /**
  * Wave 1 lane A: a security flag accepts exactly `true`/`false`. Anything else is left as the raw
@@ -16,8 +14,8 @@ import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
  *
  * Phase X3.1 (XR-05 / ENV-01): every on/off switch in this file goes through this one helper, the fourteen that used to
  * read `value === 'true'` included (a typo such as `USER_SESSION_ENFORCEMENT_CUTOVER=True` used to mean false, silently),
- * with two exceptions: HWS_RUNTIME_ENABLED has its own strict resolver (`resolveHwsRuntimeEnabled`, because its unset
- * default depends on NODE_ENV), and AI_AGENTS_ENABLED is loose on purpose (below).
+ * with one exception: AI_AGENTS_ENABLED is loose on purpose (below). (Part C4: HWS_RUNTIME_ENABLED, which had its own
+ * resolver, is removed; one schema per workspace is the only mode and the variable refuses to boot, never-in-runtime-env.ts.)
  * Accepted: exactly `true` or `false`, lower case, no spaces. Unset or empty (`KEY=`) keeps the field's default, because
  * env.validation.ts drops empty values before this runs. Everything else (`True`, `TRUE`, `1`, `0`, `yes`, `on`,
  * ` true`, `flase`) refuses to boot. AI_AGENTS_ENABLED: loose on purpose (see its comment). The compose gate
@@ -367,32 +365,6 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   EMAIL_DELIVERY_ENABLED: boolean = true;
-
-  /**
-   * Hyper Workspace runtime routing (one schema per workspace). Part C1 (OWNER-DB-ULTIMATE.md Part C): ON by default
-   * everywhere except production. The rule lives in ONE place, `resolveHwsRuntimeEnabled` (./hws-runtime-default.ts),
-   * shared with the standalone workspace provisioner:
-   *   - "true" / "false": exactly that;
-   *   - unset or empty: true in development and test (NODE_ENV unset = development), FALSE in production (any of NODE_ENV,
-   *     RAB_RUNTIME_ENV, DB_TARGET says production, trimmed, any case; fail safe:
-   *     production must not route to the workspace schemas before the C3 cutover has copied and verified the data; the
-   *     production compose files also pin "false" explicitly);
-   *   - anything else ("yes", "1", "TRUE", ...): refused, the process does not boot.
-   * `@Expose()` makes the transform run for an UNSET key too (class-transformer otherwise skips absent keys and keeps the
-   * field initializer, which cannot see NODE_ENV); the initializer `false` is only the fail-safe value for an instance
-   * built without plainToInstance.
-   * When true: every workspace-scoped business read/write (TenantContextService.runInTenantContext with a non-null
-   * ctx.workspaceId) resolves the caller's physical workspace schema through the registry (fail closed if not READY)
-   * and binds search_path to exactly that schema, transaction-local, before the business callback runs. There is no
-   * core fallback in this mode: a workspace that is not READY refuses the operation rather than silently reading or
-   * writing core.* business tables. Core entities (explicit schema:'core') and explicitly core-qualified raw SQL are
-   * unaffected either way. See docs/HANDOFF.md §32e for the cutover's current status and remaining gaps.
-   */
-  @Expose()
-  @Type(() => String)
-  @Transform(({ value, obj }) => resolveHwsRuntimeEnabled(value, obj as Record<string, unknown>))
-  @IsBoolean({ message: 'HWS_RUNTIME_ENABLED must be exactly true or false (unset = on outside production, off in production)' })
-  HWS_RUNTIME_ENABLED: boolean = false;
 
   /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache

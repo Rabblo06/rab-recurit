@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { codeWorkspaceStructureLevel } from '../upgrade/workspace-structure-level';
-import { cutoverCopyRefused, cutoverStateRefused, HWS_CUTOVER_MARKER_STEP } from '../upgrade/hws-cutover-routing';
+import { cutoverStateRefused, HWS_CUTOVER_MARKER_STEP } from '../upgrade/hws-cutover-routing';
 import { HWS_CUTOVER_NAME } from '../upgrade/upgrade-commands/0-7/hws-cutover';
 import { Logger } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
@@ -318,7 +318,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
   });
 });
 
-describe('#356: the owner-login cutover copy resolves only a started cutover; serving routing still refuses it', () => {
+describe('#356: serving routing refuses a started cutover (C4: the owner-login copy route is gone)', () => {
   const WS = '33333333-3333-4333-8333-333333333333';
   const SCHEMA = workspaceSchemaName(WS);
   const OWN_MARKER = `upgrade-blocked: ${HWS_CUTOVER_NAME} (HWS_CUTOVER_PENDING)`;
@@ -349,12 +349,9 @@ describe('#356: the owner-login cutover copy resolves only a started cutover; se
   it.each([
     ['started, no marker', { cutover_state: 'started', cutover_active: false }],
     ['started, the cutover\'s own block marker', { cutover_state: 'started', cutover_active: true, migration_error: OWN_MARKER }],
-  ])('%s: serving resolve() refuses (upgrading); resolveForCutoverCopy() returns the derived schema without touching the cache', async (_label, row) => {
+  ])('%s: serving resolve() refuses (upgrading)', async (_label, row) => {
     const serving = setup(row);
     expect(await codeOf(serving.service.resolve(serving.manager, WS))).toBe('upgrading');
-    const copy = setup(row);
-    expect(await codeOf(copy.service.resolveForCutoverCopy(copy.manager, WS))).toBe(`resolved:${SCHEMA}`);
-    expect(copy.cacheCalls).toEqual([]);
   });
 
   it.each([
@@ -364,44 +361,15 @@ describe('#356: the owner-login cutover copy resolves only a started cutover; se
     ['an unknown state', { cutover_state: 'copying', cutover_active: true }, 'upgrading'],
     ['started but blocked by ANOTHER upgrade step', { cutover_state: 'started', migration_error: OTHER_MARKER }, 'upgrading'],
     ['started with an unparseable block marker', { cutover_state: 'started', migration_error: 'upgrade-blocked: broken' }, 'upgrading'],
-  ])('%s: resolveForCutoverCopy() refuses (upgrading), never caches', async (_label, row, servingCode) => {
-    const copy = setup(row);
-    expect(await codeOf(copy.service.resolveForCutoverCopy(copy.manager, WS))).toBe('upgrading');
-    expect(copy.cacheCalls).toEqual([]);
-    // Serving routing is unchanged by this path (what it served before, it still serves; what it refused, it still refuses).
-    // Review C-1a: serving also needs the code structure level once the cutover is active, so the serving half is checked at
-    // that level (the copy half above stays at the module floor: the copy route never applies the C-1a level rule).
+  ])('%s: serving resolve()', async (_label, row, servingCode) => {
+    // Review C-1a: serving also needs the code structure level once the cutover is active, so it is checked at that level.
+    // (Part C4 removed the owner-login cutover-copy route, resolveForCutoverCopy, with the hws:backfill command it served.)
     const serving = setup({ ...row, module_version: codeWorkspaceStructureLevel() });
     const got = await codeOf(serving.service.resolve(serving.manager, WS));
     expect(servingCode === 'resolved' ? got.startsWith('resolved:') : got === servingCode).toBe(true);
   });
 
-  it('keeps every other check of resolve(): missing row, name mismatch, not READY, unsupported version, module floor, missing id', async () => {
-    const started = { cutover_state: 'started' };
-    const empty = { service: new SchemaResolverService({} as never), manager: { query: async () => [] } as unknown as EntityManager };
-    expect(await codeOf(empty.service.resolveForCutoverCopy(empty.manager, WS))).toBe('registry-missing');
-    const other = setup({ ...started, schema_name: 'workspace_00000000000000000000000000000000' });
-    expect(await codeOf(other.service.resolveForCutoverCopy(other.manager, WS))).toBe('name-mismatch');
-    const notReady = setup({ ...started, status: 'PROVISIONING' });
-    expect(await codeOf(notReady.service.resolveForCutoverCopy(notReady.manager, WS))).toBe('not-ready');
-    const v2 = setup({ ...started, schema_version: 2 });
-    expect(await codeOf(v2.service.resolveForCutoverCopy(v2.manager, WS))).toBe('unsupported-version');
-    const old = setup({ ...started, module_version: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1 });
-    expect(await codeOf(old.service.resolveForCutoverCopy(old.manager, WS))).toBe('incompatible-module');
-    expect(await codeOf(setup(started).service.resolveForCutoverCopy(setup(started).manager, null))).toBe('missing-context');
-  });
-
-  it('the pure rule admits exactly started + (no marker | own marker)', () => {
-    expect(cutoverCopyRefused('started', null)).toBe(false);
-    expect(cutoverCopyRefused('started', undefined)).toBe(false);
-    expect(cutoverCopyRefused('started', OWN_MARKER)).toBe(false);
-    for (const s of [null, undefined, 'verified', 'STARTED', '']) expect(cutoverCopyRefused(s, null)).toBe(true);
-    expect(cutoverCopyRefused('started', OTHER_MARKER)).toBe(true);
-    expect(cutoverCopyRefused('started', 'upgrade-blocked: HwsCutoverX (C)')).toBe(true);
-    expect(cutoverCopyRefused('started', 'upgrade-blocked: broken')).toBe(true);
-    // Non-marker text is not a block, exactly as for serving routing (isUpgradeBlocked).
-    expect(cutoverCopyRefused('started', 'an old provisioning error')).toBe(false);
-    // Serving routing keeps refusing 'started' whatever the activation flag.
+  it('serving routing refuses \'started\' whatever the activation flag', () => {
     expect(cutoverStateRefused('started', false)).toBe(true);
     expect(cutoverStateRefused('started', true)).toBe(true);
   });

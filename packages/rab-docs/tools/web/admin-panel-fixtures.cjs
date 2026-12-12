@@ -120,7 +120,6 @@ function adminRoutes(state) {
           { label: 'Refuse reused secrets across key roles', variable: 'APP_KEY_SEPARATION_REQUIRED', state: 'Off', recommended: 'On', tone: 'warn' },
           { label: 'Accept tokens signed with legacy APP_SECRET', variable: 'APP_JWT_LEGACY_VERIFY_ENABLED', state: 'On', recommended: 'Off', tone: 'bad' },
           { label: 'Workspace subdomain origin trust', variable: 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', state: 'Off', recommended: 'Off until host routing', tone: 'ok' },
-          { label: 'Workspace schemas hold business data', variable: 'HWS_RUNTIME_ENABLED', state: 'Off', recommended: 'After the production rehearsal', tone: 'neutral' },
         ],
         signingKeys: [
           { kid: 'derived-v1', use: 'signs_and_verifies', derivedFrom: 'HKDF purpose key from APP_SECRET', status: 'active', verified24h: null },

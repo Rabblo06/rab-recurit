@@ -3,10 +3,11 @@ name: ci-server
 # CI audit 2026-12-09 (owner decisions A, B, D, E, 5, 6):
 #   - pull requests run the server suites once (`test`), on duration-balanced shards (tools/jest-duration-sequencer.cjs),
 #     and only the tests the change affects when every change is a server .ts source (tools/ci-affected-tests.cjs);
-#   - push to main, the nightly schedule and a manual run execute EVERYTHING: the full `test` suite plus the HWS-off and
-#     search_path-trap variants (3 shards each);
-#   - the test database is built once per run per HWS mode (`prepare*`, every owner-login check included) and restored,
+#   - push to main, the nightly schedule and a manual run execute EVERYTHING: the full `test` suite plus the
+#     search_path-trap variant (3 shards);
+#   - the test database is built once per run (`prepare`, every owner-login check included) and restored,
 #     re-verified, in each shard (.github/actions/test-database).
+#   - Part C4 (owner decision 2026-12-11): the HWS-off variant is gone (one schema per workspace is the only mode).
 # The "ci-server gate" job is the one required check; it always reports (see its comment).
 
 on:
@@ -19,8 +20,8 @@ on:
 
 concurrency:
   # The event is part of the group: the nightly run on main must not cancel (or be cancelled by) a push run on main.
-  # A push to main is grouped by its commit, so it is never cancelled or left pending behind a later merge: the HWS-off
-  # and search_path-trap variants no longer run on pull requests, so every commit that lands on main must run them.
+  # A push to main is grouped by its commit, so it is never cancelled or left pending behind a later merge: the
+  # search_path-trap variant no longer runs on pull requests, so every commit that lands on main must run it.
   # Only pull-request runs cancel an older run of the same PR.
   group: ci-server-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -32,7 +33,7 @@ jobs:
   changed:
     uses: ./.github/workflows/changed-files.yaml
 
-  # The HWS-on test database (used by `test` and `test-search-path-trap`) and the affected-test decision.
+  # The test database (used by `test` and `test-search-path-trap`) and the affected-test decision.
   prepare:
     needs: changed
     if: needs.changed.outputs.server == 'true'
@@ -82,35 +83,6 @@ jobs:
           name: test-db-hws-on
       - uses: ./.github/actions/save-cache
         if: always()
-      - name: Stop PostgreSQL
-        if: always()
-        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
-
-  # The HWS-off test database, for `test-hws-off` (main and nightly only).
-  prepare-hws-off:
-    needs: changed
-    if: needs.changed.outputs.server == 'true' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      NODE_ENV: test
-      DB_TARGET: local
-      HWS_RUNTIME_ENABLED: 'false'
-    outputs:
-      db_sha256: ${{ steps.testdb.outputs.sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/yarn-install
-      - uses: ./.github/actions/restore-cache
-      - name: Build the workspace libraries (the migration harness imports them)
-        run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/test-database
-        id: testdb
-        with:
-          mode: build
-          name: test-db-hws-off
       - name: Stop PostgreSQL
         if: always()
         run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
@@ -221,58 +193,6 @@ jobs:
         if: always()
         run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
 
-  # Part C1 (OWNER-DB-ULTIMATE.md Part C): HWS runtime routing is ON by default outside production, so the job above runs
-  # it on. This job keeps the legacy OFF mode (business rows in the core copies, production's mode until C3) covered until
-  # C4 deletes the off path. Same database build (in HWS-off mode); only HWS_RUNTIME_ENABLED differs.
-  # Owner decision 2026-12-09 (6): push to main and the nightly schedule only, not pull requests. Three shards (B).
-  test-hws-off:
-    needs: [changed, prepare-hws-off]
-    if: needs.changed.outputs.server == 'true' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    services:
-      redis:
-        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
-        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-        ports: ['6379:6379']
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
-    env:
-      NODE_ENV: test
-      DB_TARGET: local
-      REDIS_URL: redis://localhost:6379
-      HWS_RUNTIME_ENABLED: 'false'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/yarn-install
-      - uses: ./.github/actions/restore-cache
-      - name: Build the workspace libraries
-        run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/test-database
-        with:
-          mode: restore
-          name: test-db-hws-off
-          expected-sha256: ${{ needs.prepare-hws-off.outputs.db_sha256 }}
-      - name: Server integration tests, HWS OFF
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
-          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
-          eval "$test_env"
-          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
-          npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--shard=${SHARD}/3"
-      - name: Stop PostgreSQL
-        if: always()
-        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
-
   # Part C2 (HWS-AUDIT-C2-SIZING.md §7 layer 2): the server suites with every binder binding search_path = '' (the test-only
   # trap CREWFLOW_TEST_SEARCH_PATH_TRAP, refused outside NODE_ENV=test). Any unqualified table then fails with 42P01.
   # A failure fails the workflow (and the gate) wherever it runs. Owner decision 2026-12-09 (6): push to main and the
@@ -343,7 +263,7 @@ jobs:
   # run on a pull request it must still succeed.
   ci-server-gate:
     name: ci-server gate
-    needs: [changed, prepare, prepare-hws-off, test, test-hws-off, test-search-path-trap]
+    needs: [changed, prepare, test, test-search-path-trap]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -355,7 +275,7 @@ jobs:
           FILTER_OUTPUTS: server
           EVENT: ${{ github.event_name }}
           # Jobs that run on push to main and on the nightly schedule only: on a pull request they are skipped by design.
-          NOT_ON_PULL_REQUESTS: prepare-hws-off test-hws-off test-search-path-trap
+          NOT_ON_PULL_REQUESTS: test-search-path-trap
         run: |
           python3 - <<'EOF'
           import json, os, sys
@@ -400,7 +320,7 @@ jobs:
           if not should_run:
               print('the change filter skipped the suites (no relevant change)')
           elif event == 'pull_request':
-              print('every pull-request job succeeded; the HWS-off and search_path-trap variants run on main and nightly')
+              print('every pull-request job succeeded; the search_path-trap variant runs on main and nightly')
           else:
-              print('every job, including the HWS-off and search_path-trap variants, succeeded')
+              print('every job, including the search_path-trap variant, succeeded')
           EOF

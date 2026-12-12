@@ -9,10 +9,10 @@
  *   - PINNED to 0.7.0: LU-2a, the 0.7.0 upgrade itself (0.6.0-complete -> 0.7.0, HwsCutover with and without the backup),
  *     through the REAL start path IN PROCESS with the code pinned by the testUpgrade seam (Cluster.start070);
  *   - REWRITTEN against a "0.7.0-COMPLETE" baseline (Cluster.build070Complete: a 0.6.0-complete copy that ONE real 0.7.0
- *     start upgraded with HWS on and a verified backup: cutover done, one activation row, every workspace at level 27,
+ *     start upgraded with a verified backup: cutover done, one activation row, every workspace at level 27,
  *     0.7.0's logbook): LU-2b, LU-4, LU-5, LU-6, LU-7, LU-8, LU-9, LU-10, LU-11, LU-12 (the --force cases), LU-13, LU-14;
  *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database is refused with 65 (behind, serve=false), and LU-16 a database that
- *     is not 0.7.0-complete (0.7.0's cutover refused, HWS off) is refused with 65;
+ *     is not 0.7.0-complete (0.7.0's cutover refused: no backup marker) is refused with 65;
  *   - UNCHANGED (no version-specific baseline): LU-1, LU-3, LU-12 (superuser, BYPASSRLS).
  *   Every start carries a backup marker the cutover's REAL checks accept (Cluster.backupEnv). No seam skips the cutover.
  *   The 0.6.0 adoption rules themselves are pinned by the pure decision specs (ledger-decision.spec, upgrade-version-check.spec).
@@ -36,7 +36,7 @@
  *   LU-12  security refusals stay fatal, also under --force: the superuser login, BYPASSRLS, RLS disabled (post-check 68),
  *          NO FORCE (the API boot gate; the migrate child checks ENABLE only).
  *   LU-15  a 0.6.0-complete database under 0.8.0: 65 (behind, serve=false), nothing applied, nothing recorded.
- *   LU-16  a database whose 0.7.0 did not complete (its cutover refused with HWS off: 70, workspaces pending): 0.8.0
+ *   LU-16  a database whose 0.7.0 did not complete (its cutover refused without a backup marker: 70, workspaces pending): 0.8.0
  *          refuses with 65.
  *          (PG < 16: the container suite, L10, with a real PostgreSQL 15 image.)
  *
@@ -137,9 +137,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   /** Per database: the backup marker env (made once, the first time a start needs it). */
   const backups = new Map<string, Record<string, string>>();
   const backupOf = async (db: string) => {
-    // Releases 0.7.0 / 0.8.0 run with HWS on (production compose): explicit, so an in-process run (upgrade --force, the pinned
-    // 0.7.0 start) in an HWS-off CI job does not defer the cutover.
-    if (!backups.has(db)) backups.set(db, { ...(await cl.backupEnv(db)), HWS_RUNTIME_ENABLED: 'true' });
+    if (!backups.has(db)) backups.set(db, { ...(await cl.backupEnv(db)) });
     return backups.get(db)!;
   };
   /** The start path with this database's verified backup marker (the HwsCutover refuses to copy without one). */
@@ -183,7 +181,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     const workspaces = (await cl.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
     expect(workspaces.length).toBeGreaterThan(0);
     // Without the backup marker: the cutover refuses to copy (owner rule), the step fails, the API serves (70).
-    const refused = await cl.start070(db, { HWS_RUNTIME_ENABLED: 'true' });
+    const refused = await cl.start070(db);
     expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
     expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
     expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
@@ -275,26 +273,30 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
   });
 
-  it('LU-16 a database whose 0.7.0 did not complete (its HwsCutover refused with HWS off) is refused by 0.8.0 with 65, nothing applied', async () => {
+  it('LU-16 a database whose 0.7.0 did not complete (its HwsCutover refused) is refused by 0.8.0 with 65, nothing applied', async () => {
     const db = await from070('not070', TPL060);
     const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
     expect(cutoverStep).toBeTruthy();
     expect((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.manager_workspace'))[0].n).toBeGreaterThan(0);
-    // The real 0.7.0 start with HWS off on this POPULATED database: the cutover refuses (HWS_RUNTIME_OFF, hws-cutover.ts step
-    // 0, since 0.7.0: it defers only when no workspace is pending), the step is recorded failed, the API serves (70), nothing
-    // is written (no sentinel); so 0.7.0 is not complete.
-    const refused = await cl.start070(db, { ...(await backupOf(db)), HWS_RUNTIME_ENABLED: 'false' });
+    // The real 0.7.0 start on this POPULATED database without its verified backup marker: the cutover refuses to copy (the
+    // owner rule, as in LU-2a), the step is recorded failed, the API serves (70), nothing is copied; so 0.7.0 is not
+    // complete. (Part C4: the former way to get here, the HWS-off refusal, is gone with the off path; the state and
+    // every assertion below are unchanged.)
+    const refused = await cl.start070(db);
     expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
     expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep });
     expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
-    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    // The 0.7.0 step writes its one-way sentinel (step 0) before the backup check, so the refusal leaves exactly one row.
+    const sentinelAfterRefusal = await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
+    expect(sentinelAfterRefusal).toEqual([{ n: 1 }]);
     expect(await complete(db, V070)).toBe(false);
     const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)) };
     const out = await start(db);
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     expect(await cl.migrationNames(db)).toEqual(before.names);
     expect(ids(await cl.ledger(db))).toEqual(before.ledger);
-    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    // Nothing applied by the refused 0.8.0 start: the activation count is the one the 0.7.0 refusal left.
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual(sentinelAfterRefusal);
   });
 
   // ------------------------------------------------------------------------------------------------------------ LU-3

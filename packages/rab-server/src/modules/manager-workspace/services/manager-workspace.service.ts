@@ -1,10 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { ManagerType, normalizeSubdomain } from '@rab/shared';
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { FileKind } from '../../../engine/core-modules/storage/file-kinds';
 import { FileService } from '../../../engine/core-modules/storage/file.service';
@@ -13,7 +12,6 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../../engine/core-modules/tenant/workspace-membership.service';
 import { WorkspaceHostResolverService } from '../../../engine/core-modules/workspace-host/workspace-host-resolver.service';
-import { WorkspaceProvisioningWakeService } from '../../../engine/core-modules/workspace-provisioning-wake/workspace-provisioning-wake.service';
 import { CreateManagerWorkspaceDto } from '../dto/create-manager-workspace.dto';
 import { UpdateManagerWorkspaceNameDto } from '../dto/update-manager-workspace-name.dto';
 import { UpdateManagerWorkspaceSubdomainDto } from '../dto/update-manager-workspace-subdomain.dto';
@@ -67,12 +65,11 @@ export interface ManagerWorkspaceResponse {
   createdAt: Date;
   /**
    * Phase B P8 - NAVIGATION INFO ONLY, never an authorization input (every endpoint re-derives its own access server-side).
-   * True only when the HWS runtime routing applies to THIS workspace for the calling session: `HWS_RUNTIME_ENABLED` is on
-   * AND the session's server-resolved operational workspace (`ctx.workspaceId`, from `core.workspace_membership` via
-   * `resolve_membership_for_session` - exactly what `TenantContextService` routes on) is this workspace. Then every
-   * workspace-scoped request is refused until the schema is READY, so the web gate sends the owner to the preparation
-   * screen. False with HWS off (requests run against core) and for a purely additive personal workspace (a Venue Manager's,
-   * or a CEO's whose operational home is elsewhere), which no request ever routes through.
+   * True only when the session's server-resolved operational workspace (`ctx.workspaceId`, from
+   * `core.workspace_membership` via `resolve_membership_for_session` - exactly what `TenantContextService` routes on) is
+   * this workspace. Then every workspace-scoped request is refused until the schema is READY, so the web gate sends the
+   * owner to the preparation screen. False for a purely additive personal workspace (a Venue Manager's, or a CEO's whose
+   * operational home is elsewhere), which no request ever routes through. (Part C4: HWS is the only mode.)
    */
   schemaRequired: boolean;
 }
@@ -92,9 +89,8 @@ function toResponse(workspace: ManagerWorkspace, schemaRequired = false): Manage
 }
 
 /**
- * Phase B P8 (inv-p8 finding 4): the caller's own `manager_workspace` row and its lifecycle are CORE-only data. Under
- * HWS_RUNTIME_ENABLED=true a session whose membership already points at its own not-yet-READY workspace would otherwise be
- * routed into that schema, which `SchemaResolverService` refuses (404) - so the preparation screen's poll and its resume
+ * Phase B P8 (inv-p8 finding 4): the caller's own `manager_workspace` row and its lifecycle are CORE-only data. A
+ * session whose membership already points at its own not-yet-READY workspace would otherwise be routed into that schema, which `SchemaResolverService` refuses (404) - so the preparation screen's poll and its resume
  * re-POST could never succeed. Same rule `WorkspaceProvisioningService.provisionOwnWorkspace` already applies. Only the
  * transaction's routing changes: the organisation and user stay bound from the verified session, never from the client.
  */
@@ -117,28 +113,11 @@ export class ManagerWorkspaceService {
     private readonly entityCache: CoreEntityCacheService,
     private readonly provisioning: WorkspaceProvisioningService,
     private readonly hostResolver?: WorkspaceHostResolverService,
-    private readonly environment?: EnvironmentService,
-    // Idle-quiet G: API only (the Worker and the CLI do not import WorkspaceProvisioningWakeModule; absent → no wake, the
-    // Worker's long safety sweep provisions the workspace).
-    @Optional() private readonly provisioningWake?: WorkspaceProvisioningWakeService,
   ) {}
-
-  /**
-   * Idle-quiet G: after THIS transaction's outermost commit, wake the Worker's provisioning cycle for a workspace still
-   * waiting for its schema (CREATING / FAILED). A rollback publishes nothing. Ids only, both server-derived (the bound
-   * session's organisation, the committed row's id); the Worker re-reads every pending workspace itself and the ids select
-   * nothing. Never throws into the transaction.
-   */
-  private wakeProvisioningAfterCommit(manager: EntityManager, ctx: AuthContext, workspace: { id: string; schemaStatus?: string | null }): void {
-    if (workspace.schemaStatus !== 'CREATING' && workspace.schemaStatus !== 'FAILED') return;
-    if (!ctx.organisationId) return;
-    this.provisioningWake?.afterCommit(manager, { organisationId: ctx.organisationId, workspaceId: workspace.id });
-  }
 
   /** See `ManagerWorkspaceResponse.schemaRequired`. `alsoRoutedHere`: this request itself just bound the workspace as the
    *  caller's operational home (create), so the session's next request routes through it although `ctx` predates that. */
   private schemaRequired(ctx: AuthContext, workspaceId: string, alsoRoutedHere = false): boolean {
-    if (this.environment?.get('HWS_RUNTIME_ENABLED') !== true) return false;
     return ctx.workspaceId === workspaceId || alsoRoutedHere;
   }
 
@@ -333,7 +312,7 @@ export class ManagerWorkspaceService {
    */
   async create(ctx: AuthContext, dto: CreateManagerWorkspaceDto): Promise<ManagerWorkspaceResponse> {
     // Phase B P8 (inv-p8 finding 4): every step below is core-only - never routed through the caller's own not-yet-READY
-    // workspace schema, which HWS_RUNTIME_ENABLED=true would refuse (404) on the owner's resume / retry re-POST.
+    // workspace schema, which the schema resolver would refuse (404) on the owner's resume / retry re-POST.
     const core = coreOnly(ctx);
     // 1. Create (or recognise a replay of) the workspace row — one committed transaction, exactly as before.
     let created: ManagerWorkspaceResponse;
@@ -344,8 +323,8 @@ export class ManagerWorkspaceService {
         await assertCallerMayProvision(manager, core);
         const replay = await this.findReplay(manager, core, dto);
         if (replay) {
-          // A resume / retry re-POST of a workspace still waiting for its schema re-requests it (createFor wakes a new one).
-          this.wakeProvisioningAfterCommit(manager, core, replay);
+          // A resume / retry re-POST of a workspace still waiting for its schema (CREATING or FAILED): the build below runs
+          // again for it, in this request (Part C4: the server is the only builder; a retry is always the owner's own).
           return toResponse(replay);
         }
         return this.createFor(manager, core, { ownerUserId: ctx.userId, name: dto.name, subdomain: dto.subdomain });
@@ -472,8 +451,6 @@ export class ManagerWorkspaceService {
       throwIfHostLabelViolation(error);
       throw error;
     }
-    // Idle-quiet G: published only after this transaction's outermost commit (never on rollback).
-    this.wakeProvisioningAfterCommit(manager, ctx, workspace);
     // Metadata engine M1 / E2: the new workspace's standard objects (the 21 workspace tables with their §0.3 locks), in THIS
     // transaction, BEFORE its is_initial row: that row says the release's SyncStandardObjects step is done for this workspace.
     await syncStandardObjectsForNewWorkspace((sql, parameters) => manager.query(sql, parameters) as Promise<unknown[]>, workspace);

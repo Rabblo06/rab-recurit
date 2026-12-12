@@ -541,6 +541,9 @@ export default function UserDetailPanel() {
   // in their own organisation): the same Assigned staff tab and picker, served by the org-admin routes.
   const orgAdminTeam = userType === 'manager' && scope === 'org' && record?.type === 'venue' && capabilities?.['manager.manage'] === true;
   const teamApiBase = vmScope ? '/venue-managers' : orgAdminTeam ? '/org-admin/venue-managers' : null;
+  // Decision 101 (F5): `manager.manage` comes back as the caller's EFFECTIVE scope. Without it (a CEO with no workspace and
+  // no explicit grant) the organisation Managers list's Timeline, Email and Notes routes answer 404, so they are not offered.
+  const orgAdminLocked = userType === 'manager' && scope === 'org' && capabilities !== undefined && capabilities['manager.manage'] !== true;
 
   const { data: timeline, isLoading: timelineLoading } = useQuery({
     queryKey: [endpoint, id, 'timeline'],
@@ -553,7 +556,7 @@ export default function UserDetailPanel() {
       const { data } = await api.get(`/${endpoint}/${id}/timeline`);
       return data;
     },
-    enabled: !!id && open && tab === 'timeline',
+    enabled: !!id && open && !orgAdminLocked && tab === 'timeline',
   });
 
   // Same source of truth Create Staff's own "Job role" field reads
@@ -570,7 +573,7 @@ export default function UserDetailPanel() {
   const { data: notes, isLoading: notesLoading } = useQuery({
     queryKey: [endpoint, id, 'notes'],
     queryFn: async () => { const { data } = await api.get(`/${endpoint}/${id}/notes`); return data; },
-    enabled: !!id && open && tab === 'note',
+    enabled: !!id && open && !orgAdminLocked && tab === 'note',
   });
 
   // Real outbound history only — never a fabricated inbox. `status` is
@@ -579,7 +582,7 @@ export default function UserDetailPanel() {
   const { data: emails, isLoading: emailsLoading } = useQuery({
     queryKey: [endpoint, id, 'emails'],
     queryFn: async () => { const { data } = await api.get(`/${endpoint}/${id}/emails`); return data; },
-    enabled: !!id && open && tab === 'email',
+    enabled: !!id && open && !orgAdminLocked && tab === 'email',
   });
 
   const invalidateRecord = () => {
@@ -824,11 +827,13 @@ export default function UserDetailPanel() {
           {!(tab === 'email' && emailComposerOpen) && <DetailTabs<DetailTab>
             primary={[
               { id: 'home', label: 'Overview', icon: <IconHome2 size={14} /> },
-              { id: 'timeline', label: 'Timeline', icon: <IconHistory size={14} /> },
-              { id: 'email', label: 'Email', icon: <IconMail size={14} /> },
+              ...(orgAdminLocked ? [] : [
+                { id: 'timeline' as const, label: 'Timeline', icon: <IconHistory size={14} /> },
+                { id: 'email' as const, label: 'Email', icon: <IconMail size={14} /> },
+              ]),
             ]}
             overflow={[
-              { id: 'note', label: 'Notes', icon: <IconNotes size={14} /> },
+              ...(orgAdminLocked ? [] : [{ id: 'note' as const, label: 'Notes', icon: <IconNotes size={14} /> }]),
               ...(teamApiBase ? [{ id: 'staff' as const, label: 'Assigned staff', icon: <IconUsersGroup size={14} /> }] : []),
               ...(userType === 'staff' ? [{ id: 'reviews' as const, label: 'Staff reviews', icon: <IconStar size={14} /> }] : []),
               ...(userType === 'staff' ? [{ id: 'time-off' as const, label: 'Time off', icon: <IconCalendarOff size={14} /> }] : []),

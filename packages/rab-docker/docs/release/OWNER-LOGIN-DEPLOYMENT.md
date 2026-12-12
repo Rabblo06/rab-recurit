@@ -814,7 +814,8 @@ shape). Results:
       provisioner's: tables, policies and grants.
     - `workspace-provisioning-owner-flow`: 7.
     - The Worker's `workspace-provisioning` (6) and `workspace-provisioning-owner-login` (12): `SET ROLE crewflow`
-      provisioning, as the Worker runs it.
+      provisioning, as the Worker ran it. (Part C4 removed the Worker provisioning cycle; the first spec was deleted and
+      the second became `workspace-daily-checks-owner-login`, the daily checks' start-up identity gate.)
     - `workspace-command-runner`: 36. The 0.6.0 workspace commands and structural probes over workspaces left at an
       earlier level.
     - `workspace-command-runner-start`: 4. The workspace pass through the real locked start.
@@ -1074,7 +1075,6 @@ refuses the whole `CREWFLOW_OPS_*` / `PG_OPS_*` prefix.
 |---|---|---|
 | `containment:suspend-test-accounts` | Incident containment: deactivates the frozen set of fixture accounts. | dry-run (default), `--execute` |
 | `user-session:backfill` | Creates `core.user_session` rows for refresh-token families created before sessions existed. Run it before `USER_SESSION_ENFORCEMENT_CUTOVER`. | `--verify`, `--dry-run` (default), `--apply` |
-| `hws:backfill` | Copies legacy workspace rows into each workspace's own schema. Run it only as an approved step of the HWS cutover (gate G4). | `--dry-run` (default), `--verify`, `--apply` / `--resume` (with `--hws-cutover` while HWS is off) |
 
 **Required on every run.**
 - **The operator label** (every run is refused without `--operator` and `--change-ref`):
@@ -1147,7 +1147,10 @@ use the same login, narrowed by `SET LOCAL ROLE rab_secure_owner` inside a verif
 
 Writes that belong to a tenant use the normal tenant-context path, where FORCE RLS binds them:
 - suspensions, audit rows and HWS copies;
-- `user-session:backfill --verify` and every `hws:backfill` mode, which never narrow.
+- `user-session:backfill --verify`, which never narrows.
+
+(Part C4 removed `hws:backfill`: one schema per workspace is the only mode, and the 0.7.0 `HwsCutover` upgrade step moves
+an existing database's rows on its first start.)
 
 **What gets audited.** Writing modes only, as before:
 - `user.suspended`, one per suspension, also carrying `actorClaim`;

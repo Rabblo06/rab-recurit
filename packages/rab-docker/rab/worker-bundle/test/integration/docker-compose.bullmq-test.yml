@@ -75,8 +75,8 @@ services:
       RAB_RUNTIME_ENV: development
       DATABASE_URL: postgres://crewflow_app:${BQ_APP_PASSWORD:?}@pg:5432/rab
       DATABASE_DIRECT_URL: postgres://crewflow_app:${BQ_APP_PASSWORD:?}@pg:5432/rab
-      # In-process provisioning every 5 s. No CREWFLOW_PROVISIONER_* variable: the Worker refuses that prefix.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
+      # No CREWFLOW_PROVISIONER_* variable and no WORKSPACE_PROVISIONER_INTERVAL_SECONDS: the Worker refuses both (Part C4:
+      # it no longer provisions).
       # What the retired launcher gave its jobs child (H1-M1), as in production.
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs
@@ -91,8 +91,6 @@ services:
       CORS_ORIGINS: http://127.0.0.1:5173
       STORAGE_DRIVER: LOCAL
       STORAGE_KEY_PREFIX: bqbundle
-      # Part C1: on outside production (this bundle check only touches core outbox tables either way).
-      HWS_RUNTIME_ENABLED: 'true'
       WORKER_SCHEDULER: ${BQ_WORKER_SCHEDULER:-bullmq}
       WORKER_SCHEDULER_RECONCILE_SECONDS: '15'
     healthcheck:
