@@ -17,7 +17,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { provisionFixtureWorkspace } from './helpers/test-identities';
-import { businessSchema, businessTable, hwsRuntimeOn, withCutoverInactive } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, withCutoverInactive } from './helpers/hws-fixtures';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -301,7 +301,7 @@ describeIfDb('composite workspace FK attack (integration)', () => {
  * refused, A's own same-workspace relationship accepted, and the core copy no way around it (42501, the fence). HWS-off runs
  * skip it (that state does not exist with HWS off).
  */
-const describeActivated = RUN && hwsRuntimeOn() ? describe : describe.skip;
+const describeActivated = RUN ? describe : describe.skip;
 
 describeActivated('composite workspace FK attack, activated (post-cutover) state (integration)', () => {
   let dataSource: DataSource;

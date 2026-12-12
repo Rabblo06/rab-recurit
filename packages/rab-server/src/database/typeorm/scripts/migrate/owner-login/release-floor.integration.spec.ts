@@ -211,7 +211,7 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     const result = await runMigrateOnStart(
       { migrationApprovalMode: 'none' },
       {
-        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db), HWS_RUNTIME_ENABLED: 'true' } as NodeJS.ProcessEnv,
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db) } as NodeJS.ProcessEnv,
         log: (line) => lines.push(line),
         runner: (options) => runLockedMigrations({ ...options, assertTarget: testSeam(db), dotenvValues: {}, dataSourceOverrides: { ...options.dataSourceOverrides, migrations: filesThrough(V070_LAST) } }),
         testUpgrade: { codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], upgradeFrom: { '0.7.0': ['0.6.0'] }, registry: throughMinor7(UPGRADE_COMMANDS) },

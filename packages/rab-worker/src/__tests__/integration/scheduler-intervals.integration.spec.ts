@@ -34,7 +34,8 @@ const def = (jobName: string) => SCAN_JOBS.find((d) => d.jobName === jobName)!;
 
 /**
  * The enable predicate exactly as main.ts builds it, from an env stub. Phase D (D3) gated three more scans (login handoff
- * cleanup, outbox retention, AI retention); this suite isolates the push/realtime switches, so those three are held ON
+ * cleanup, outbox retention, AI retention; since idle-quiet E the last two are steps of the always-scheduled daily-retention
+ * scan, and their switches only gate the step); this suite isolates the push/realtime switches, so those gates are held ON
  * here (their own gating is covered by core/scheduler/scheduler-d3.spec.ts).
  */
 const enabledFrom = (switches: { PUSH_ENABLED: boolean; REALTIME_ENABLED: boolean }) => {
@@ -106,7 +107,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     await redis.quit();
   });
 
-  it('defaults (PUSH_ENABLED=false, REALTIME_ENABLED=false): 22 schedulers, never a push or realtime one', async () => {
+  it('defaults (PUSH_ENABLED=false, REALTIME_ENABLED=false): 20 schedulers, never a push or realtime one', async () => {
     const prefix = track(freshPrefix());
     const manager = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: SCAN_JOBS, intervalOf: intervalOfEnv(), isEnabled: ALL_OFF, logger: quietLogger });
     const report = await manager.reconcile();
@@ -115,7 +116,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const ids = [...(await schedulers(redis, prefix)).keys()].sort();
     expect(ids).toEqual(SEPARATE_MODE_SCAN_IDS.filter((id) => !GATED.includes(id)).sort());
     const jobs = await pending(redis, prefix);
-    expect(jobs).toHaveLength(22); // D-Q2: + ai-stale-turn-sweep (held ON); Lane D: + staff-document-expiry; decision 29: + report-export
+    expect(jobs).toHaveLength(20); // D-Q2: + ai-stale-turn-sweep (held ON); Lane D: + staff-document-expiry; decision 29: + report-export; Idle-quiet E: −2 (token-cleanup, outbox-retention, ai-retention → daily-retention).
     expect(jobs.some((j) => GATED.includes(String(j.scheduler)))).toBe(false);
     await manager.close();
   });
@@ -125,7 +126,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const intervalOf = intervalOfEnv();
     const on = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: SCAN_JOBS, intervalOf, isEnabled: ALL_ON, logger: quietLogger });
     await on.reconcile();
-    expect((await schedulers(redis, prefix)).size).toBe(24); // Lane D: + staff-document-expiry; decision 29: + report-export
+    expect((await schedulers(redis, prefix)).size).toBe(22); // Lane D: + staff-document-expiry; decision 29: + report-export; Idle-quiet E: −2 (token-cleanup, outbox-retention, ai-retention → daily-retention).
     const before = await pending(redis, prefix);
     // A brand-new scheduler's first job is due immediately (wait), which removeJobScheduler alone would leave behind.
     expect(before.filter((j) => GATED.includes(String(j.scheduler))).map((j) => j.state)).toEqual(['wait', 'wait']);
@@ -137,7 +138,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     expect([...(await schedulers(redis, prefix)).keys()].some((id) => GATED.includes(id))).toBe(false);
     const after = await pending(redis, prefix);
     expect(after.some((j) => GATED.includes(String(j.scheduler)))).toBe(false); // stops firing: nothing left to run
-    // The 22 other schedulers keep their exact pending job (same id = same next-run time).
+    // The 20 other schedulers keep their exact pending job (same id = same next-run time).
     expect(after.map((j) => j.id).sort()).toEqual(before.filter((j) => !GATED.includes(String(j.scheduler))).map((j) => j.id).sort());
     // Idempotent: a second disabled pass removes nothing more.
     expect((await off.reconcile()).removedDisabled).toEqual([]);
@@ -147,7 +148,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     expect([...(await schedulers(redis, prefix)).keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const again = await pending(redis, prefix);
     expect([...perScheduler(again).values()].every((n) => n === 1)).toBe(true);
-    expect(again).toHaveLength(24); // Lane D: + staff-document-expiry; decision 29: + report-export
+    expect(again).toHaveLength(22); // Lane D: + staff-document-expiry; decision 29: + report-export; Idle-quiet E: −2 (token-cleanup, outbox-retention, ai-retention → daily-retention).
     await on.close();
     await off.close();
   });
@@ -258,7 +259,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
     const all = await schedulers(redis, prefix);
     expect([...all.keys()].sort()).toEqual([...SEPARATE_MODE_SCAN_IDS].sort());
     const jobsNow = await pending(redis, prefix);
-    expect(jobsNow).toHaveLength(24); // Lane D: + staff-document-expiry; decision 29: + report-export
+    expect(jobsNow).toHaveLength(22); // Lane D: + staff-document-expiry; decision 29: + report-export; Idle-quiet E: −2 (token-cleanup, outbox-retention, ai-retention → daily-retention).
     expect([...perScheduler(jobsNow).values()].every((n) => n === 1)).toBe(true);
     // The 24 h sweep's next run never moved forward to "now" while the replicas flipped its interval.
     expect(jobsNow.find((j) => j.scheduler === schedulerIdOf(storage))!.id).toBe(storageFirst.id);
@@ -269,7 +270,7 @@ describeIf('Phase A scheduler intervals + enable predicate (integration, real Re
 
   it('firstRunAfterInterval (generic hook, default off): a new scheduler is first due one interval later; default is due now', async () => {
     const prefix = track(freshPrefix());
-    const delayed: ScanJobDefinition = { ...def('token-cleanup'), firstRunAfterInterval: true };
+    const delayed: ScanJobDefinition = { ...def('daily-retention'), firstRunAfterInterval: true };
     const immediate = def('account-invite-cleanup');
     const t0 = Date.now();
     const manager = new CrewflowSchedulerManager({ connection: redis, prefix, jobs: [delayed, immediate], intervalOf: intervalOfEnv(), logger: quietLogger });

@@ -556,7 +556,7 @@ Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the
 | on the droplet | `$C ps -a` (db-setup and db-harden `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/readyz` | HTTP 200, `"status":"ok"` |
 | through Cloudflare | `curl -sI https://<api-host>/readyz` | 200 (and the direct-to-IP and other-zone requests of §4.9 step 5 and §4.10 step 7 fail) |
 | web console | `curl -sI https://<console-host>/` and a deep link such as `https://<console-host>/login` | 200 with the security headers (§4.8a) |
-| outside monitoring | an uptime check on `https://<api-host>/readyz` (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
+| outside monitoring | a frequent uptime check (every 1-5 min) on `https://<api-host>/healthz`, which never touches the database (process alive; 503 on posture drift), plus a `https://<api-host>/readyz` check no more often than every 10-15 min for database and Redis reachability (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
 
 A `/readyz` that turns unready after boot because of `security-posture-drift` stays unready until a restart passes
 the boot checks again: treat it as an incident (someone changed database security objects), not a flake. The running
@@ -564,8 +564,9 @@ posture check runs every 30 minutes by default (`SECURITY_POSTURE_MONITOR_INTERV
 about at start; below 15 keeps the database awake), so a change is seen within that interval. The container check
 (`/healthz`) turns unhealthy on drift too (from memory, no query), so compose marks rab-api unhealthy after 15 failed
 probes (about 7.5 minutes).
-Each `/readyz` request can wake the database (at most once per 15-30 s per API process); poll it no more often than the
-alerting needs if the database should be able to sleep.
+Each `/readyz` request can wake the database (at most once per 15-30 s per API process). A managed database that scales
+to zero cannot sleep if `/readyz` is polled every minute, so point frequent monitors at `/healthz` and poll `/readyz`
+only as often as database alerting needs.
 
 ### 4.11 First production deploy
 
