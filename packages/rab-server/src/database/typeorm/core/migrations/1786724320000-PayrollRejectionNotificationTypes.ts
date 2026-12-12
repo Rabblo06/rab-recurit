@@ -2,10 +2,10 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 
 import { NOTIFICATION_TYPE_CHECK_DEF_SQL_1786723410000, notificationTypeCheckIs } from '../report-export-sql';
 import {
-  NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786723720000,
-  NOTIFICATION_TYPES_AFTER_1786723720000,
-  NOTIFICATION_TYPES_BEFORE_1786723720000,
-  notificationPreferenceTypeAddSql1786723720000,
+  NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786724320000,
+  NOTIFICATION_TYPES_AFTER_1786724320000,
+  NOTIFICATION_TYPES_BEFORE_1786724320000,
+  notificationPreferenceTypeAddSql1786724320000,
 } from '../payroll-rejection-notification-sql';
 
 /**
@@ -21,26 +21,27 @@ import {
  *
  * (Renumbered from 1786723010000 when the branch was brought up to date: a timestamp older than migrations already in a
  * release would break the upgrade floor's contiguity rule, and its BEFORE list predated staff_document_expiring and
- * report_export_ready.)
+ * report_export_ready.) Renumbered again from 1786723720000 to 1786724320000 after main's UpgradeOrganisationStep1786724210000:
+ * the release floor's ledger attribution refuses a migration that sorts before one already on main. The SQL is unchanged.
  */
-export class PayrollRejectionNotificationTypes1786723720000 implements MigrationInterface {
-  name = 'PayrollRejectionNotificationTypes1786723720000';
+export class PayrollRejectionNotificationTypes1786724320000 implements MigrationInterface {
+  name = 'PayrollRejectionNotificationTypes1786724320000';
 
   async up(runner: QueryRunner): Promise<void> {
     await this.inTransaction(runner, async () => {
-      await this.assertCheck(runner, NOTIFICATION_TYPES_BEFORE_1786723720000, 'pre-check');
-      await runner.query(NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786723720000);
-      await runner.query(notificationPreferenceTypeAddSql1786723720000(NOTIFICATION_TYPES_AFTER_1786723720000));
-      await this.assertCheck(runner, NOTIFICATION_TYPES_AFTER_1786723720000, 'post-condition');
+      await this.assertCheck(runner, NOTIFICATION_TYPES_BEFORE_1786724320000, 'pre-check');
+      await runner.query(NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786724320000);
+      await runner.query(notificationPreferenceTypeAddSql1786724320000(NOTIFICATION_TYPES_AFTER_1786724320000));
+      await this.assertCheck(runner, NOTIFICATION_TYPES_AFTER_1786724320000, 'post-condition');
     });
   }
 
   async down(runner: QueryRunner): Promise<void> {
     await this.inTransaction(runner, async () => {
-      await this.assertCheck(runner, NOTIFICATION_TYPES_AFTER_1786723720000, 'down() pre-check');
-      await runner.query(NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786723720000);
-      await runner.query(notificationPreferenceTypeAddSql1786723720000(NOTIFICATION_TYPES_BEFORE_1786723720000));
-      await this.assertCheck(runner, NOTIFICATION_TYPES_BEFORE_1786723720000, 'down() post-condition');
+      await this.assertCheck(runner, NOTIFICATION_TYPES_AFTER_1786724320000, 'down() pre-check');
+      await runner.query(NOTIFICATION_PREFERENCE_TYPE_DROP_SQL_1786724320000);
+      await runner.query(notificationPreferenceTypeAddSql1786724320000(NOTIFICATION_TYPES_BEFORE_1786724320000));
+      await this.assertCheck(runner, NOTIFICATION_TYPES_BEFORE_1786724320000, 'down() post-condition');
     });
   }
 

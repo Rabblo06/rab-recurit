@@ -65,7 +65,7 @@ export const NotificationType = {
   STAFF_DOCUMENT_EXPIRING: 'staff_document_expiring',
   // ReportExport1786723410000 (owner decision 29, widens the preference CHECK): the Worker built a requested report export.
   REPORT_EXPORT_READY: 'report_export_ready',
-  // Owner decision 6 (PayrollRejectionNotificationTypes1786723720000 widens the preference CHECK): a payroll record was
+  // Owner decision 6 (PayrollRejectionNotificationTypes1786724320000 widens the preference CHECK): a payroll record was
   // rejected. The manager who finalised those hours is told why (in-app + email); the staff member gets a neutral notice
   // that their hours are being re-checked (in-app, never the reason, which may mention other people).
   PAYROLL_RECORD_REJECTED: 'payroll_record_rejected',

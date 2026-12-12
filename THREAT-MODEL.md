@@ -10911,7 +10911,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
     report row, never from the request.
   - the staff member: in-app only by default (`payroll_hours_rechecked`), venue and date, "being re-checked", never the
     reason (it may mention other people).
-- **SQL:** `PayrollRejectionNotificationTypes1786723720000` widens `notification_preference_notification_type_check` by the
+- **SQL:** `PayrollRejectionNotificationTypes1786724320000` widens `notification_preference_notification_type_check` by the
   two new types (the same mechanism as ReportExport1786723410000 step 3). Its BEFORE list is main's latest list, imported
   (never copied), and the live CHECK is compared exactly before and after, so no value main already allows
   (`staff_document_expiring`, `report_export_ready`) can be dropped. Renumbered from 1786723010000 when brought up to date
