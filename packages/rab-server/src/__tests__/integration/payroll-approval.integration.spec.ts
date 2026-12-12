@@ -652,12 +652,13 @@ describeIfDb('payroll approval (integration)', () => {
     await ownedByC(w3);
     await reviewAndFinalise(w3, i3, tokenC);
     const id3 = (await recordFor(w3.attendanceId))!.id as string;
-    await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
+    // FIXTURE: archived_at and archived_by are set together (manager_profile_archived_pair_check); A archives C.
+    await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = now(), archived_by = $3 WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId, a.userId]);
     const REASON3 = 'Third shift disputed by Dave';
     try {
       expect((await http().post(`/rest/v1/payroll/records/${id3}/reject`).set(auth(tokenA)).send({ reason: REASON3 })).status).toBe(200);
     } finally {
-      await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = NULL WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
+      await adminDataSource.query(`UPDATE core.manager_profile SET archived_at = NULL, archived_by = NULL WHERE user_id = $1 AND organisation_id = $2`, [c.userId, orgId]);
     }
     notes = await rejectedNotes();
     expect(notes).toHaveLength(3);
