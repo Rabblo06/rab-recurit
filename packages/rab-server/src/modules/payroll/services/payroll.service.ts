@@ -30,6 +30,7 @@ import { ListPayrollRecordsDto } from '../dto/payroll-record.dto';
 import { publicStatementState, ShiftStatementState } from '../constants/shift-statement';
 import { Allocation, allocateRecords, AllocationStatus } from './payroll-allocation';
 import { HolidayPayService } from './holiday-pay.service';
+import { assertRejectionReasonHasNoMoneyFigure } from './rejection-reason-money';
 
 /** Statuses in which the gross pay counts as approved (staff History shows the shift; `payrollApprovedPence` is set). */
 export const PAYROLL_APPROVED_STATUSES: readonly PayrollRecordStatusType[] = [
@@ -704,11 +705,18 @@ export class PayrollService {
    *  - the manager who finalised those hours (`shift_report.finalised_by`) is told, with the reason, in-app and by email
    *    (not when that is the rejecting manager themselves);
    *  - the staff member gets a neutral in-app notice that their hours are being re-checked, never the reason.
+   * Only a pending_approval record can be rejected (assertTransition; the database guard core.payroll_record_guard() refuses
+   * every other move into rejected or draft as the backstop). "Finalised" means approved and every state after it
+   * (processing, paid, corrected): those change only through a correction entry, never back to draft (owner, 2026-12-12).
+   * A reason carrying a pay figure is refused with 400 before anything is written (rejection-reason-money.ts).
    * Re-opening the finalised timesheet and re-snapshotting the corrected figures (draft → pending_approval) is NOT built here:
    * it needs a database change (the record's money snapshot is immutable for the runtime role) — see THREAT-MODEL.md.
    */
   async reject(ctx: AuthContext, id: string, reason: string): Promise<PayrollRecordView> {
     const trimmed = reason.trim();
+    // Owner answer to #338 (2026-12-12): no pay figures in the free-text reason. Refused (400) here, in the service, for every
+    // caller, before any statement runs: nothing is written and the person rewrites it. Never stripped silently.
+    assertRejectionReasonHasNoMoneyFigure(trimmed);
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertPayrollAccess(manager, ctx, PermissionFlag.PAYROLL_APPROVE);
       const t = businessTables(manager);

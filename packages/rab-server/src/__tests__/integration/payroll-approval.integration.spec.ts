@@ -1,13 +1,14 @@
 import 'reflect-metadata';
 
 import { payForMinutes, PermissionFlag } from '@rab/shared';
-import { INestApplication } from '@nestjs/common';
+import { BadRequestException, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { PayrollAssistantService } from '../../modules/payroll/services/payroll-assistant.service';
+import { PayrollService } from '../../modules/payroll/services/payroll.service';
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
@@ -65,6 +66,7 @@ describeIfDb('payroll approval (integration)', () => {
   let c: TestIdentity;
   let tokenC: string;
   let assistant: PayrollAssistantService;
+  let payrollService: PayrollService;
   let redis: AuthCacheRedisClientProvider;
   /** A fresh step-up of the session right before approving (decision 5); returns the token. */
   /** Approvers must have 2FA (decision 5): each is enrolled once, on the session the suite uses. */
@@ -95,6 +97,7 @@ describeIfDb('payroll approval (integration)', () => {
     dataSource = moduleRef.get(DataSource);
     tenantContext = moduleRef.get(TenantContextService);
     assistant = moduleRef.get(PayrollAssistantService);
+    payrollService = moduleRef.get(PayrollService);
     attendanceQr = moduleRef.get(AttendanceQrService);
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
@@ -666,7 +669,7 @@ describeIfDb('payroll approval (integration)', () => {
     for (const leak of [REASON3, 'Dave']) expect(notes[2]!.message).not.toContain(leak);
   });
 
-  it('(12c) §71: a record goes back to draft ONLY from rejected: approved, processing and paid refuse both the reject route (409, unchanged, no audit, no notice) and a raw move to draft (23514)', async () => {
+  it('(12c) §71 / owner 2026-12-12: a record goes back to draft ONLY from rejected; "finalised" (approved, processing, paid, corrected) refuses both the reject route (409, unchanged, no audit, no notice) and a raw move to rejected or draft (23514)', async () => {
     const extra = await factory.createStaff({ id: orgId }, { owner: a, label: 'payroll-no-redraft' });
     await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = $1`, [extra.profileId]);
     staff.push(extra);
@@ -684,7 +687,11 @@ describeIfDb('payroll approval (integration)', () => {
       expect((await recordFor(w.attendanceId))!).toMatchObject({ status, rejected_at: null, rejection_reason: null });
       await expect(tenantContext.runInWorkspaceContext(managerCtx(a), (m) => m.query(
         `UPDATE ${businessTables(m).payroll_record} SET status = 'draft' WHERE id = $1`, [id]))).rejects.toMatchObject({ code: '23514' });
-      expect((await recordFor(w.attendanceId))!.status).toBe(status);
+      // The database backstop also refuses the first half of the service's path (-> rejected) from every finalised state.
+      await expect(tenantContext.runInWorkspaceContext(managerCtx(a), (m) => m.query(
+        `UPDATE ${businessTables(m).payroll_record} SET status = 'rejected', rejected_at = now(), rejected_by = $2, rejection_reason = 'raw' WHERE id = $1`,
+        [id, a.userId]))).rejects.toMatchObject({ code: '23514' });
+      expect((await recordFor(w.attendanceId))!).toMatchObject({ status, rejected_at: null, rejected_by: null, rejection_reason: null });
     };
     await refusedEverywhere('approved');
     // FIXTURE: the run moves (approved -> processing -> paid, each an allowed transition of the database guard), as the owner.
@@ -692,6 +699,9 @@ describeIfDb('payroll approval (integration)', () => {
     await refusedEverywhere('processing');
     await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'payroll_record')} SET status = 'paid' WHERE id = $1`, [id]);
     await refusedEverywhere('paid');
+    // A paid record changes only through a correction entry; once corrected it is still never re-drafted.
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'payroll_record')} SET status = 'corrected' WHERE id = $1`, [id]);
+    await refusedEverywhere('corrected');
     expect(await adminDataSource.query(
       `SELECT action FROM core.audit_log WHERE organisation_id = $1 AND entity_id::text = $2 AND action IN ('payroll_record.rejected', 'payroll_record.returned_to_draft')`, [orgId, id])).toEqual([]);
     expect(await adminDataSource.query(`SELECT 1 FROM core.notification WHERE related_entity_id::text = $1 AND type IN ('payroll_record_rejected', 'payroll_hours_rechecked')`, [id])).toEqual([]);
@@ -729,6 +739,37 @@ describeIfDb('payroll approval (integration)', () => {
       expect(text).not.toMatch(new RegExp(`(^|[^0-9a-f-])${amount}([^0-9a-f-]|$)`));
       expect(text).not.toMatch(new RegExp(`(^|[^0-9a-f-])${RATE_PENCE}([^0-9a-f-]|$)`));
     }
+  });
+
+  it('(12e) owner 2026-12-12: a rejection reason carrying a pay figure is refused (400) and nothing is written; dates, times and counts are fine', async () => {
+    const extra = await factory.createStaff({ id: orgId }, { owner: a, label: 'payroll-reason-figures' });
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = $1`, [extra.profileId]);
+    staff.push(extra);
+    staffTokens.push(await factory.login(extra));
+    const i = staff.length - 1;
+    const w = await workShift(i);
+    await reviewAndFinalise(w, i, tokenVm);
+    const id = (await recordFor(w.attendanceId))!.id as string;
+    const untouched = async () => {
+      expect((await recordFor(w.attendanceId))!).toMatchObject({ status: 'pending_approval', rejected_at: null, rejected_by: null, rejection_reason: null });
+      expect(await adminDataSource.query(
+        `SELECT action FROM core.audit_log WHERE organisation_id = $1 AND entity_id::text = $2 AND action IN ('payroll_record.rejected', 'payroll_record.returned_to_draft')`, [orgId, id])).toEqual([]);
+      expect(await adminDataSource.query(`SELECT 1 FROM core.notification WHERE related_entity_id::text = $1 AND type IN ('payroll_record_rejected', 'payroll_hours_rechecked')`, [id])).toEqual([]);
+    };
+    for (const reason of ['Rate should be £12.50', 'Should have been 12.50', 'Over by 1,250', 'Paid 1250p instead', 'Over by GBP 40']) {
+      const res = await http().post(`/rest/v1/payroll/records/${id}/reject`).set(auth(tokenA)).send({ reason });
+      expect(res.status).toBe(400);
+      expect(res.body).toMatchObject({ code: 'REJECTION_REASON_HAS_MONEY_FIGURE' });
+      await untouched();
+    }
+    // Layer 2: the service refuses it for a direct caller too (no controller, no DTO).
+    await expect(payrollService.reject(managerCtx(a), id, 'Rate should be £12.50')).rejects.toBeInstanceOf(BadRequestException);
+    await untouched();
+    // Plain numbers that are not money are accepted.
+    const REASON = 'Clocked out at 14:30 on 12/12/2026, not 16:00; worked 7.5 hours over 2 shifts';
+    const res = await http().post(`/rest/v1/payroll/records/${id}/reject`).set(auth(tokenA)).send({ reason: REASON });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ status: 'draft', rejectionReason: REASON });
   });
 
   it('humans can never record a generated statement or a notification (RLS)', async () => {
