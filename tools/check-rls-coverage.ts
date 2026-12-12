@@ -70,7 +70,7 @@ const FORCED_NON_TENANT_TABLES = ['deployment_identity', 'deployment_identity_hi
 /**
  * F4 (Wave 1 lane S): every physical workspace schema (`^workspace_[0-9a-f]{32}$`, Hyper Workspace V1) is checked too —
  * before this, the gate only looked at `core`, so a workspace-schema migration that forgot FORCE or a policy passed CI and
- * became exploitable the moment `HWS_RUNTIME_ENABLED` was on. Workspace tables have NO pre-auth exemption: every one must
+ * became exploitable the moment runtime routing used workspace schemas (the only mode since Part C4). Workspace tables have NO pre-auth exemption: every one must
  * be ENABLE + FORCE. The full exact model (every policy text, FK action, grant line) is the posture golden snapshot's job
  * (security-posture.ts `ws|` lines); this gate enforces the invariants that must hold whatever the template version:
  *  - schema owned by rab_secure_owner; schema ACL only rab_secure_owner / crewflow / crewflow_app; no PUBLIC; the runtime

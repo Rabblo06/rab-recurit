@@ -31,10 +31,10 @@ const EASE = [0.22, 1, 0.36, 1] as const;
  * immediately hands off to the existing welcome overlay, without replaying preparation.
  * Polls the REAL `schemaStatus`; never fakes progress or success. Progress is SERVER-DERIVED (`setupStages.ts`):
  * the timer only scrolls through already-confirmed stages. The workspace is provisioned on the server path inside `POST /manager-workspaces`
- * (`core.provision_workspace`, when that migration is approved; otherwise by the Worker provisioner), so it is usually
- * READY before this screen mounts.
- *  - CREATING here means provisioning has not finished (connection lost, a restart, a lost response, or the Worker
- *    provisioner still working): the screen resumes it ONCE per mount by repeating the same idempotent create request
+ * (`core.provision_workspace`; Part C4: the server is the only builder, nothing builds or retries in the background),
+ * so it is usually READY before this screen mounts.
+ *  - CREATING here means provisioning has not finished (connection lost, a restart, a lost response, or another request
+ *    still building it): the screen resumes it ONCE per mount by repeating the same idempotent create request
  *    (same name + subdomain). The server serialises it with any attempt still running; READY happens exactly once.
  *    A page refresh mid-setup does the same.
  *  - FAILED (rolled back, nothing partial): "Try again" repeats the same idempotent request. Never automatic.

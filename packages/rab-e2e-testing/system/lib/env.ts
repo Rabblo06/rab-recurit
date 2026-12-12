@@ -21,15 +21,15 @@ const MODES: Record<E2eMode, { project: string; api: number; front: number; pg: 
 const requested = process.env.E2E_MODE ?? 'parity';
 if (!(requested in MODES)) throw new Error(`e2e: E2E_MODE must be parity or devlike (got ${requested}).`);
 export const MODE = requested as E2eMode;
-/** HWS runtime routing: business rows in each workspace's own schema (devlike) or in `core`, scoped by organisation (parity). */
-export const HWS_ON = MODE === 'devlike';
+// Both modes keep business rows in each workspace's own schema since Part C4 (HWS_RUNTIME_ENABLED is retired and
+// refused at start), so the former HWS_ON flag is gone; parity differs from devlike only in the flags below.
 /** Workspace hosts (`<label>.localhost`), registry-backed origin trust and the cross-host login handoff. */
 export const HOST_ROUTING = MODE === 'devlike';
 
 export const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
 export const COMPOSE_FILE = join(REPO_ROOT, 'packages', 'rab-e2e-testing', 'system', 'docker-compose.e2e.yml');
 export const PARITY_COMPOSE_FILE = join(REPO_ROOT, 'packages', 'rab-e2e-testing', 'system', 'docker-compose.parity.yml');
-export const COMPOSE_FILES = HWS_ON ? [COMPOSE_FILE] : [COMPOSE_FILE, PARITY_COMPOSE_FILE];
+export const COMPOSE_FILES = MODE === 'devlike' ? [COMPOSE_FILE] : [COMPOSE_FILE, PARITY_COMPOSE_FILE];
 /** Overridable (parity mode only) to run a second parity stack beside an existing one; never the dev project. */
 export const COMPOSE_PROJECT = (MODE === 'parity' && process.env.E2E_COMPOSE_PROJECT) || MODES[MODE].project;
 if (COMPOSE_PROJECT === 'rab') throw new Error('e2e: refusing to use the dev compose project `rab`.');

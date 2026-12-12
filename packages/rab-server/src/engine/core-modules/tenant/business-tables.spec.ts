@@ -1,7 +1,6 @@
 import { DataSource, EntityManager } from 'typeorm';
 
 import { WORKSPACE_TABLES } from '../../../database/typeorm/workspace-schema/workspace-tables';
-import { EnvironmentService } from '../environment/environment.service';
 import {
   bindBusinessSchema,
   boundBusinessSchema,
@@ -62,7 +61,6 @@ function dataSourceOf(managers: Array<ReturnType<typeof liveManager>>) {
   } as unknown as DataSource;
 }
 
-const environment = (hws: boolean) => ({ get: jest.fn((key: string) => (key === 'HWS_RUNTIME_ENABLED' ? hws : undefined)) }) as unknown as EnvironmentService;
 const resolverFor = (schema: string) => ({ resolve: jest.fn().mockResolvedValue(schema) }) as unknown as SchemaResolverService;
 const CTX = { organisationId: '22222222-3333-4444-8555-666666666666', workspaceId: WS, userId: '33333333-4444-4555-8666-777777777777', role: 'manager' };
 
@@ -210,9 +208,9 @@ describe('businessTables(manager): the primitive', () => {
 });
 
 describe('the binders bind it (and nothing leaks across transactions)', () => {
-  it('runInWorkspaceContext, HWS on: the registry-resolved schema; a fresh manager per transaction; gone after COMMIT', async () => {
+  it('runInWorkspaceContext: the registry-resolved schema; a fresh manager per transaction; gone after COMMIT', async () => {
     const managers: Array<ReturnType<typeof liveManager>> = [];
-    const service = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA));
     let kept: ReturnType<typeof businessTables> | undefined;
     const inside = await service.runInWorkspaceContext(CTX, async (m, schema) => {
       kept = businessTables(m);
@@ -224,19 +222,19 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     expect(() => businessTables(managers[0]!)).toThrow(BusinessTablesError);
 
     // The next transaction (another workspace) never sees the first one's schema.
-    const other = new TenantContextService(dataSourceOf(managers), resolverFor(OTHER_SCHEMA), environment(true));
+    const other = new TenantContextService(dataSourceOf(managers), resolverFor(OTHER_SCHEMA));
     await expect(other.runInWorkspaceContext({ ...CTX, workspaceId: OTHER_WS }, async (m) => businessTables(m).venue)).resolves.toBe(`"${OTHER_SCHEMA}"."venue"`);
     expect(managers[1]).not.toBe(managers[0]);
   });
 
   it('runInWorkspaceContext refuses a resolver answer that is not the workspace\'s canonical name (defence in depth)', async () => {
-    const service = new TenantContextService(dataSourceOf([]), resolverFor(OTHER_SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf([]), resolverFor(OTHER_SCHEMA));
     await expect(service.runInWorkspaceContext(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
   });
 
   it('review #7: a refused schema never reaches set_config (validated and recorded first)', async () => {
     const managers: Array<ReturnType<typeof liveManager>> = [];
-    const service = new TenantContextService(dataSourceOf(managers), resolverFor(OTHER_SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf(managers), resolverFor(OTHER_SCHEMA));
     await expect(service.runInWorkspaceContext(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
     const calls = (managers[0]!.query as jest.Mock).mock.calls.map(([sql]) => String(sql));
     expect(calls.some((sql) => sql.includes(`set_config('search_path'`))).toBe(false);
@@ -246,26 +244,23 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     expect((managers[1]!.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes(`set_config('search_path'`))).toBe(false);
   });
 
-  it('runInTenantContext: "core" with HWS off, and with HWS on but no workspace; the schema with HWS on and a workspace', async () => {
-    const off = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA), environment(false));
-    await expect(off.runInTenantContext(CTX, async (m) => businessTables(m).shift)).resolves.toBe('"core"."shift"');
-    const on = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA), environment(true));
+  it('runInTenantContext: "core" with no workspace; the workspace schema with a workspace (Part C4: no off mode)', async () => {
+    const on = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA));
     await expect(on.runInTenantContext({ ...CTX, workspaceId: null }, async (m) => businessTables(m).shift)).resolves.toBe('"core"."shift"');
     await expect(on.runInTenantContext(CTX, async (m) => businessTables(m).shift)).resolves.toBe(`"${SCHEMA}"."shift"`);
   });
 
   it('a callback that throws still unbinds', async () => {
     const managers: Array<ReturnType<typeof liveManager>> = [];
-    const service = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA));
     await expect(service.runInWorkspaceContext(CTX, async () => { throw new Error('boom'); })).rejects.toThrow('boom');
     expect(peekBusinessSchema(managers[0]!)).toBeUndefined();
   });
 
   it('the replica read path binds too (useReplica, no replica configured → primary READ ONLY)', async () => {
-    const service = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA));
     await expect(service.runInWorkspaceContext(CTX, async (m) => businessTables(m).attendance, { useReplica: true })).resolves.toBe(`"${SCHEMA}"."attendance"`);
-    const off = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA), environment(false));
-    await expect(off.runInTenantContext(CTX, async (m) => businessTables(m).attendance, { useReplica: true })).resolves.toBe('"core"."attendance"');
+    await expect(service.runInTenantContext({ ...CTX, workspaceId: null }, async (m) => businessTables(m).attendance, { useReplica: true })).resolves.toBe('"core"."attendance"');
   });
 
   it('the replica read path with a live replica: schema resolved on the primary, bound on the replica manager', async () => {
@@ -273,14 +268,14 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     const replicaManagers: Array<ReturnType<typeof liveManager>> = [];
     const replicaDataSource = dataSourceOf(replicaManagers);
     const replica = { routeRead: jest.fn(() => ({ dataSource: replicaDataSource })), shouldRetryOnPrimary: jest.fn(() => false) };
-    const service = new TenantContextService(dataSourceOf(primary), resolverFor(SCHEMA), environment(true), replica as never);
+    const service = new TenantContextService(dataSourceOf(primary), resolverFor(SCHEMA), replica as never);
     await expect(service.runInWorkspaceContext(CTX, async (m) => businessTables(m).payroll_record, { useReplica: true })).resolves.toBe(`"${SCHEMA}"."payroll_record"`);
     expect(replicaManagers).toHaveLength(1);
     expect(() => businessTables(replicaManagers[0]!)).toThrow(BusinessTablesError);
   });
 
   it('bindCoreIdentityGucs binds no search_path and therefore no business schema', async () => {
-    const service = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA), environment(true));
+    const service = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA));
     const m = liveManager();
     await service.bindCoreIdentityGucs(m, CTX);
     expect(() => businessTables(m)).toThrow(expect.objectContaining({ code: 'unbound' }));
@@ -305,12 +300,11 @@ describe('the test-only search_path trap', () => {
     expect(businessSearchPath('core')).toBe('');
 
     const managers: Array<ReturnType<typeof liveManager>> = [];
-    const on = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA), environment(true));
+    const on = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA));
     await expect(on.runInWorkspaceContext(CTX, async (m) => businessTables(m).shift)).resolves.toBe(`"${SCHEMA}"."shift"`);
     expect(managers[0]!.query).toHaveBeenCalledWith(`SELECT set_config('search_path', $1, true)`, ['']);
 
-    const off = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA), environment(false));
-    await expect(off.runInTenantContext(CTX, async (m) => businessTables(m).shift)).resolves.toBe('"core"."shift"');
+    await expect(on.runInTenantContext({ ...CTX, workspaceId: null }, async (m) => businessTables(m).shift)).resolves.toBe('"core"."shift"');
     const folded = (managers[1]!.query as jest.Mock).mock.calls.find(([sql]) => String(sql).includes(`set_config('search_path', $6, true)`));
     expect(folded?.[1]?.[5]).toBe(''); // the folded $6
 

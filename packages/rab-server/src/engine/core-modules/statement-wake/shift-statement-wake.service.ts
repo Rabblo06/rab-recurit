@@ -5,9 +5,9 @@ import { EntityManager } from 'typeorm';
 
 import { AfterCommitPublisher } from '../after-commit/after-commit-publisher';
 import { EnvironmentService } from '../environment/environment.service';
-import { scanJobTemplate } from '../../worker-shared/queue-enqueue';
+import { outboxDispatchWakeJob } from '../../worker-shared/dispatch-wake/outbox-dispatch-wake';
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
-import { resolveScanPrefix, SCAN_JOB_DATA, SCAN_QUEUES } from '../../worker-shared/queue-registry';
+import { resolveScanPrefix, SCAN_QUEUES } from '../../worker-shared/queue-registry';
 
 /** The scan queue and job the wake adds: the Worker's own, unchanged statement dispatcher (scan-jobs.ts). */
 export const STATEMENT_WAKE_QUEUE = SCAN_QUEUES.reports;
@@ -19,7 +19,7 @@ export const STATEMENT_WAKE_MAX_IN_FLIGHT = 16;
 
 /**
  * Phase X J1b (owner decision 2026-11-11; reopens D-Q3a in its no-write form): after a payroll approval (or a statement
- * retry) COMMITS, wake the Worker's pay-statement dispatcher instead of waiting for its next sweep (30 s in production, J1a).
+ * retry) COMMITS, wake the Worker's pay-statement dispatcher instead of waiting for its next sweep (now the long idle-quiet safety sweep, B1).
  *
  * The wake is a HINT, never a record, and writes NOTHING to the database:
  *  - The durable event stays `payroll_record.statement_status = 'pending'`, committed by the approving transaction itself.
@@ -32,9 +32,13 @@ export const STATEMENT_WAKE_MAX_IN_FLIGHT = 16;
  *  - NO jobId: BullMQ mints one. The scan queues keep completed jobs for 1 h, so any fixed id would make BullMQ silently
  *    drop every later wake for that hour. The payload is the scheduler's metadata-only `{ v: 1 }` (system scope): no
  *    organisation, record or user id ever reaches Redis.
+ *  - Idle-quiet B1: the job is the shared outbox wake (worker-shared/dispatch-wake/outbox-dispatch-wake.ts): a 500 ms coalescing delay and
+ *    BullMQ deduplication `wake.shift-statement-dispatch` with keepLastIfActive, so a burst of approvals costs at most one
+ *    waiting and one follow-up run, and an approval committed while the dispatcher runs is picked up by that follow-up
+ *    (the statement sweep is now a long safety net, no longer the 30 s poll).
  *  - Published only after the OUTERMOST commit; any rollback discards it (`AfterCommitPublisher`). Detached and bounded:
  *    the approval never waits for Redis, and a failed or lost wake (Redis down, Worker busy, a scan already running) is
- *    logged by error name and changes nothing — the 30 s sweep delivers the statement.
+ *    logged by error name and changes nothing — the safety sweep delivers the statement.
  *
  * Only with `WORKER_SCHEDULER=bullmq` (production's default): in interval mode no Worker consumes the scan queues, so a wake
  * would only pile up in Redis. Then this service opens no Redis connection and every call returns false.
@@ -76,8 +80,8 @@ export class ShiftStatementWakeService implements OnModuleDestroy {
   private async publish(): Promise<void> {
     const queue = this.queue!;
     // Validated against the queue registry before Redis: system scope, a registered scan job name, metadata-only payload.
-    const job = scanJobTemplate(STATEMENT_WAKE_QUEUE, STATEMENT_WAKE_JOB_NAME, { kind: 'system' }, { ...SCAN_JOB_DATA });
-    // Deliberately no jobId (see the class comment).
+    // Deliberately no jobId; deduplicated with every other statement wake (see the class comment).
+    const job = outboxDispatchWakeJob('statement');
     await boundedPublish(this.connection!, 'statement dispatcher wake', () => queue.add(job.name, job.data, job.opts));
   }
 

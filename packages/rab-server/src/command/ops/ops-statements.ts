@@ -14,14 +14,12 @@
  *   user-session:backfill --dry-run      —                                      rab_secure_owner, READ ONLY: candidate scan
  *   user-session:backfill --apply        per-organisation ops audit row         rab_secure_owner: scan READ ONLY; per family
  *                                                                               READ WRITE: bind its own identity + INSERT
- *   hws:backfill (every mode)            discovery, reads, checkpoint, writes   none — the physical copy runs on the primary
- *                                        and the per-workspace ops audit row    (FORCE RLS-bound; proven, see runbook)
  *
  * "primary" is the owner login crewflow_owner (FORCE RLS and tenant context bind it as they bound crewflow_app), and the
  * narrowed session is the SAME login on its own one-connection pool, narrowed by `SET LOCAL ROLE` with these plans and
  * these frozen names. X2.2 added no statement and no plan: the NARROWED session gained nothing.
  * What does change (security review L2): the NON-narrowed command code (RefreshTokenService, SecurityVersionService,
- * AuditService, the HWS physical copy, the tenant-context writes) now runs as crewflow_owner instead of crewflow_app. That is
+ * AuditService, the tenant-context writes) now runs as crewflow_owner instead of crewflow_app. That is
  * the privilege the API already runs with (PT-01), but a bug in these commands has the owner login's larger blast radius,
  * not the restricted login's. And these lists limit the COMMAND CODE, not the operator: whoever runs the one-off holds a
  * login that can `SET ROLE rab_secure_owner` directly (G-02).
