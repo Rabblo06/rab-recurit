@@ -13693,3 +13693,34 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
 - **Residual:** no real-database test seeds more than 500 out-of-scope matching offers (each offer needs its own
   assignment); the scope-before-cap property is pinned on the generated SQL only. A timeout caused by database degradation
   rather than a broad term is now a 422, not a 5xx: watch the `search statement timeout answered 422` warn log.
+
+## JIT off for every runtime connection — transaction-local in every binding statement, plus a startup option (branch perf/tenant-binder-jit-off, PR #322, 2026-11-21, extended 2026-12-09 "JIT off everywhere"; runtime SQL, no migration)
+- **Finding (M9 load test §4.1, availability):** the FORCE RLS sub-plans push ordinary list queries (attendance page, offers
+  manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
+  JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
+  peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
+- **Control (database/postgres/jit-off.ts, one value, two layers):**
+  1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
+     runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
+     bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
+     list (OrganisationOnboardingService), and the account-invite cleanup's advisory-lock statement. Transaction-local, so it
+     ends with COMMIT / ROLLBACK and is correct behind a transaction pooler; a constant (no request value). No extra round trip.
+  2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
+     direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
+     monitor, the provisioner and drift sessions, the upgrade runner.
+- **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
+  GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
+- **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
+  migration privilege drift and the owner-login lifecycle checks (it would be drift until every golden recorded it); it needs
+  CREATEROLE / ADMIN on the runtime role, which the migrator lacks in owner-login installs; and the runtime role name differs
+  per install. A startup option alone was not enough either: transaction poolers may drop or refuse startup options.
+- **Tests:** `jit-off.spec.ts` (the constant; all four binding variants; the own-binder files name it in code; every factory
+  connection kind starts with jit=off); exact texts in `tenant-context.service.spec.ts`, `create-pg-pool.spec.ts`,
+  `pg-config.spec.ts`, `core-datasource-connection.spec.ts`, `account-invite-cleanup.job.spec.ts`; real PostgreSQL:
+  `tenant-context-framing.integration.spec.ts` (session explicitly ON: off inside both binders, read-only, core-identity;
+  back ON after COMMIT and ROLLBACK on the same backend) and `workspace-execution-context.integration.spec.ts` (same).
+- **Residual:** an autocommit statement, or a transaction with no binding statement (the Worker's workspace-discovery pages,
+  `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
+  startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
+  on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
+  touches attendance code).
