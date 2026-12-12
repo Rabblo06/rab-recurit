@@ -10532,6 +10532,59 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
+## M4 shared rules: break-aware worked time, offline punch time bounds, two transition edges (branch feat/m4-shared-duration-bounds, 2026-11-21; no SQL; owner-approved design D3 / D4 / D5 / D6 / D7 / D9)
+- **What changed (`@rab/shared`, the one place these rules live).**
+  - `duration.ts` (D9): recorded breaks are clamped to [clockIn, clockOut], overlapping breaks throw `RangeError` (two
+    breaks at once is bad data, never a double deduction), break milliseconds are summed and rounded once.
+    `computeWorkedDuration` returns milliseconds; `computeWorkedMinutes` is built on it, so a live total and the payslip
+    come from the same code. With no recorded break the result is unchanged (proved by a seconds-level test).
+  - D7: `minimumUnpaidBreakMinutes` makes the deduction max(recorded unpaid, minimum), so an offline break can never
+    lower the deduction below the scheduled break.
+  - `offline-punch-time.ts` (D2 / D3 / D4 / D5): `boundOfflinePunchTime` derives the anchored punch time C = ticket issue
+    time (server) + boot-clock elapsed, trusted only within the capture age, with C <= arrival and a non-decreasing
+    sequence; a late sync is `too_late`. `applyOfflinePunchTime` is the pay-safe table: clock-in never before the
+    scheduled start, clock-out never after the scheduled end, an untrusted clock-out never applied, untrusted breaks
+    refused. `offlinePunchFlags` raises clock_skew / clock_changed / late_sync / clamped_to_schedule and never moves a time.
+    The phone's wall clock is never an input to pay.
+  - Transitions: `on_break -> missing_clock_out` (A10: an abandoned break is flagged like a missing clock-out, never left
+    open); `no_show -> confirmed` only in the separate `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` table (D6), so no manager action
+    or job can use it; the general assignment table still refuses it (tested).
+- **Abuse cases covered by unit tests.** Backdating / forward-dating: C > arrival is untrusted with no tolerance; a reboot,
+  a missing ticket, a negative or too-long elapsed time and a backwards sequence are untrusted; a 73 h sync is SYNC_TOO_LATE;
+  an exhaustive grid proves S <= clockIn <= clockOut <= E for every applied trusted pair (pay can never exceed the
+  schedule); overlapping breaks throw; a short offline break still deducts the scheduled break.
+- **Clock-in bound = the database guard (Decision 106, refined 2026-12-08; owner 2026-12-09, brought up to date).** The
+  earlier assumption (an UNTRUSTED clock-in raised to the scheduled start) is withdrawn: it disagreed with the merged staff
+  punch guard (AttendanceStaffPunchGuardOffline1786723540000), which requires an untrusted clock-in within ±120 s of the
+  server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
+  time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
+  OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
+- **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
+  (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
+- **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
+  ('offline' when a break's start or end was recorded offline) makes duration.ts itself deduct max(recorded unpaid,
+  scheduled break); the caller-supplied `minimumUnpaidBreakMinutes` option is removed. A manager-confirmed break
+  (`confirmedBreakMinutes`) beats recorded breaks and the schedule (D7 precedence). A negative or fractional
+  `scheduledBreakMinutes` / `confirmedBreakMinutes` throws `RangeError` (a negative break used to inflate worked time).
+  Worked time is rounded once and the break figure is derived, so gross − break = worked exactly in whole minutes.
+  `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` is deep-frozen and a static test allows importing it only from
+  `modules/attendance/services/offline-sync.service.ts`.
+
+## Attendance monitor flags an abandoned break (branch feat/m4-monitor-on-break, stacked on #307, 2026-11-21; no SQL)
+- **Gap closed (M4 design §1 / §8.2, A10 fail closed).** The monitor flagged only `status = 'clocked_in'`, so once breaks
+  exist a staff member who starts a break and never clocks out would never be flagged and the attendance would stay open
+  for ever (no missing-clock-out recovery, no manager notification, the report could never be reviewed cleanly).
+- **Change.** Discovery, the per-scope candidate query and the per-candidate re-check accept `clocked_in` and `on_break`
+  (`OPEN_ATTENDANCE_STATUSES`); the status change uses the new `on_break -> missing_clock_out` edge through
+  `assertTransition`. Same grace (`QR_POST_SHIFT_GRACE_MINUTES` after the staff member's own end), same worker_event
+  idempotency, same notification and audit; clock-out time, worked minutes and pay are never touched. No row is `on_break`
+  today (breaks ship later), so nothing changes until then.
+- **Tests.** `worker-event-idempotency.integration.spec.ts`: an `on_break` attendance past the grace is flagged once
+  (worker_event completed, status missing_clock_out, clock-out still null); one still on a break inside the grace is left alone.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
