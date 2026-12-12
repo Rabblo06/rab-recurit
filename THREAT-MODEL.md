@@ -10738,6 +10738,38 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   filtered page 1 count; the shared offset-walk helper no longer relies on `total` after page 1);
   `pagination.spec.ts` (null total on later pages walks to the end, stops on `hasMore: false`).
 
+## Realtime SSE: an instance-wide stream cap; both caps documented as per instance (C1 review F7, branch fix/c1-f7-realtime-instance-cap; no SQL)
+- **Finding (C1 review F7, Low):** `REALTIME_MAX_CONNECTIONS_PER_USER` is counted in an in-memory registry per API
+  process, so with N API instances one user can hold N × 3 streams, and nothing bounded the streams of one process
+  across users (memory, file descriptors, one heartbeat query per stream every 30 s).
+- **Actor → action → consequence:** an authenticated user (or many accounts) → opens SSE streams against one API
+  instance → that instance's memory, descriptors and heartbeat database load grow without a ceiling.
+- **Control:** `REALTIME_MAX_CONNECTIONS_PER_INSTANCE` (default 1000, 1-100000, refused at boot outside that range),
+  checked before the per-user cap, before the stream opens, and re-checked with the slot reservation at subscribe time
+  (two handlers in the same tick cannot both take the last slot). Over the cap: 429 + `Retry-After: 30`, code
+  `REALTIME_INSTANCE_LIMIT`. Then `REALTIME_MAX_CONNECTIONS_PER_ORGANISATION` (default 250, applied as min(it, the
+  instance cap)), checked and re-checked the same way, code `REALTIME_ORGANISATION_LIMIT`: one tenant's accounts can never
+  take the whole instance pool and starve realtime for every other tenant on that instance (review of #301: with one
+  global pool, about 334 accounts of one organisation could). The clients already treat 429 as "wait Retry-After with
+  jitter", and polling keeps their data correct meanwhile. All three caps are documented as per instance
+  (environment-variables.ts, the controller, rab-docs) and settable in docker-compose.production.yml (empty = defaults).
+- **SECURITY TRADE-OFF (vetoable): per instance, not cluster-wide.** A cluster-wide count would need a shared Redis
+  counter (sorted set with heartbeat expiry) on the connect path, and a decision on Redis being down (refuse every stream,
+  or allow uncounted). Per instance fails closed without that dependency. Exposure: one user can still hold
+  N instances × 3 streams, and four organisations at their share can still fill one instance (the share cap stops one
+  tenant, not a coalition).
+  **Residual, at the defaults (1000 per instance / 250 per organisation): four organisations can still fill one
+  instance.** That matters only if organisations can be created self-serve; polling keeps every client's data correct
+  meanwhile, and realtime stays off in production. Each stream is still authenticated, revalidated every heartbeat and limited to that user's own
+  id-only events. `REALTIME_ENABLED` stays false in production; nothing here enables it.
+- **Assumption (flagged):** 1000 per instance and 250 per organisation per instance are operational defaults, not
+  measured capacities.
+- **Tests:** `realtime-gateway.controller.spec.ts`: different users cannot exceed the instance cap (429, Retry-After,
+  nothing registered); re-check at subscribe time; a closed stream frees its slot; the per-user cap still applies
+  below the instance cap; organisation A at its share is refused and organisation B still connects; the same-tick
+  organisation race; the share is clamped to the instance cap. `env.validation.realtime-instance-cap.spec.ts`: defaults,
+  empty = unset, range, refusals.
+
 ## Replacement staff — eligible staff with the reasons shown, no score, no ranking (owner decision 8, branch feat/replacement-eligible-with-reasons, 2026-11-21; no SQL)
 - **Finding (rule, not an exploit):** the replacement-staff Worker job (`replacement-staff.job.ts`) gave each candidate a
   point score (role +50, worked this venue +20, skill text +10, few commitments up to +9), sorted named people by it
@@ -11732,6 +11764,22 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   holiday insert racing a finalise waits, re-reads 'processing' and is refused.
 - **Decision 5 proof (with #335):** changing the setting uses `assertFreshSecondFactorForAction(ctx,
   'payroll.holiday_pay.update')`: an enrolled authenticator and a single-use proof made for this action on this session.
+
+## Offers list total on page 1 only — decision 60, offers part (branch perf/offers-total-first-page, 2026-11-24; no SQL)
+- **Change:** `GET /rest/v1/offers` counts the exact total for page 1 only; later pages answer `total: null`, and every
+  page carries `hasMore` (one extra row fetched and dropped). The console's footer shows "N of many" on later pages and
+  its pager follows `hasMore`; `fetchAllPages` stops on `hasMore: false` (the same change as #333).
+- **Threats and controls:** a performance change only. The read scope (`offerReadScopeCondition`) is still the first
+  condition of both the count and the page query, unchanged; the extra row is never returned. No new input is accepted.
+- **Tests:** `offers-total-first-page.integration.spec.ts` (page 1 total, later pages null, hasMore on every page, no
+  row repeated or leaked across pages, filters still narrow the count, another manager sees none of the offers);
+  `Offers.paging.spec.tsx` ("107 records", then "100 of many" / "Page 2" / Next enabled, then Next disabled on the last
+  page); the c1 keyset walk tolerates a null total.
+- **Phone clients:** the Venue Manager apps read every page of this list (`rab-mobile` `VenueManagerProvider.all()`,
+  `rab-iphone` `VenueManagerRepository.all()`). They used to cast `total` to a number on every page, so a null total
+  crashed the refresh. Both now stop on `hasMore: false`, fall back to `total` only on a route that sends no `hasMore`,
+  still fail on an empty page while more are expected, and refuse a page that carries neither (never a guessed short
+  list). Tests: `rab-mobile/test/venue_manager_paging_test.dart`; `VMRepositoryTests.swift` (null total on pages 2+).
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
@@ -13607,6 +13655,51 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
+
+## Auth refresh, password reset and report-PDF access no longer take a second pool connection inside their transaction (branch fix/auth-refresh-pool-deadlock, 2026-11-21; no SQL)
+
+**Security finding (§5.8).** Found by the load test (open PR #313, `packages/rab-docker/docs/hardening/LOAD-TEST.md` §4.3).
+
+```
+[HIGH] (availability; §5.8 has no availability row: ranked by blast radius, every tenant of an API instance)
+Failure:      any holder of a valid refresh token (also ordinary devices refreshing together) → concurrent
+              refreshes could exhaust the connection pool → every connection is held by a transaction waiting for
+              one more connection → the whole API instance (all tenants) returns 500 / times out until pg-pool's
+              connection timeout, and again on the next such burst
+Actor:        any authenticated staff-app session; no special role
+Location:     packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts:247
+              (was :238); the same pattern on rarer paths: auth.service.ts resetPassword (:1123, was :1109, and the
+              organisation password-flag read behind passwordProviderPermits, :999) and
+              modules/attendance/files/report-file.policy.ts:34 (was :32, report-PDF download; actor narrowed to a
+              holder of report.view)
+Root cause:   a method running inside a transaction (holding that connection, and in rotate() the token's row lock)
+              asked a question through a helper that opens its OWN transaction on a second pool connection:
+              PlatformAdminService.isPlatformAdmin() (rotate, resetPassword),
+              OrganisationAuthProvidersService.getEffective() (resetPassword) and
+              PermissionsService.userHasPermission() (ReportFilePolicy.canRead, inside FilesController's transaction).
+              With enough concurrent callers each holds one connection and waits for another: a pool deadlock
+              broken only by the connection timeout.
+Fix:          service layer: every such lookup runs on the open transaction's own manager:
+              isPlatformAdminTx(manager, { userId }) in rotate() and resetPassword(); the new
+              OrganisationAuthProvidersService.getEffectiveTx(manager, organisationId) (getEffective delegates to it);
+              userHasPermissionTx(manager, ctx, REPORT_VIEW) in ReportFilePolicy. core.is_active_platform_admin(uuid)
+              is SECURITY DEFINER on an explicit user id, so its answer does not depend on the caller's tenant GUCs;
+              the organisation flags and the permission are read under the same tenant context as before. Same
+              results, same denials, no second connection. No SQL changed.
+Regression:   auth.service.single-connection.spec.ts and
+              modules/attendance/__tests__/report-file-policy.single-connection.spec.ts (the real services over a
+              fake one-connection pool that throws on any checkout while a transaction is open; the existing denials
+              are re-asserted: suspended organisation, platform-admin exemption, CF-06, report.view / venue scope →
+              404 + audit); refresh-token.service.spec.ts (rotate() uses its own manager);
+              refresh-pool-deadlock.integration.spec.ts (real Postgres with a deliberately small pool: a concurrent
+              refresh burst completes with no 5xx and the API keeps serving).
+```
+
+- **Residual:** the rule "a method handed a `manager` never opens its own transaction" is enforced by these tests for
+  the three paths, not by a lint. A heuristic scan of rab-server and rab-worker for the pattern found no other site. Re-run on 2026-12-09 against current main (security review): still no other site.
+  The scan is textual: a helper reached through an alias or a named callback would not be seen, and no lint enforces the
+  rule beyond these three paths. resetPassword and the report-PDF download are proven by the one-connection unit specs,
+  not by a real small-pool test (only refresh has one).
 
 ## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
 - **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
