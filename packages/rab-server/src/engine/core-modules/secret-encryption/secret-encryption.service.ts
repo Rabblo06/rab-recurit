@@ -51,7 +51,7 @@ export class SecretEncryptionService {
     const secret = env.get('APP_SECRET');
     // Must match the ORIGINAL (pre-keyring) derivation byte-for-byte — 'rab-secret-encryption',
     // never 'rab-secret-encryption:legacy' — or every already-encrypted value (e.g.
-    // PlatformConfig.smtpPasswordEncrypted) silently becomes undecryptable the moment this ships.
+    // PushDevice.pushTokenEncrypted) silently becomes undecryptable the moment this ships.
     const legacyKey = Buffer.from(hkdfSync('sha256', Buffer.from(secret, 'utf8'), Buffer.alloc(0), 'rab-secret-encryption', KEY_LENGTH));
 
     this.keyring = new Map<string, Buffer>([[LEGACY_KID, legacyKey]]);

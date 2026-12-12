@@ -310,28 +310,41 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     await owner.query(`DELETE FROM core.platform_admin WHERE user_id = $1`, [target.userId]);
   });
 
-  it('ABUSE (SMTP-TLS-01, #373 reviews): the saved SMTP password cannot be moved to another host, and the test endpoint never decrypts it, even for a row whose host changed underneath it', async () => {
+  it('ABUSE (Decision 105): a PATCH of the SMTP settings carrying a password is a 400 and changes nothing; the settings alone save and read back, with no password indicator', async () => {
     const token = await staleToken(admin);
     expect((await stepUpWith(token, { currentPassword: admin.password })).status).toBe(200);
-    const saved = { host: 'smtp.saved.example.com', port: 2525, encryption: 'starttls', username: 'relay-user', fromEmail: 'noreply@example.com' };
-    expect((await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...saved, password: 'saved-relay-password' })).status).toBe(200);
-    const row = () =>
-      owner.query(`SELECT smtp_host, smtp_port, smtp_username, smtp_encryption, encode(smtp_password_encrypted, 'hex') AS pw FROM core.platform_config WHERE organisation_id = $1`, [org.id]);
+    const body = { host: 'smtp.d105.example.com', port: 2525, encryption: 'starttls', username: 'd105-relay-user', fromEmail: 'noreply@example.com' };
+    const row = () => owner.query(`SELECT * FROM core.platform_config WHERE organisation_id = $1`, [org.id]);
+    const before = await row();
+    const refused = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...body, password: 'd105-relay-password' });
+    expect(refused.status).toBe(400);
+    expect(await row()).toEqual(before);
+
+    const saved = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send(body);
+    expect(saved.status).toBe(200);
+    const read = await http().get('/rest/v1/admin/config').set(bearer(token));
+    expect(read.status).toBe(200);
+    for (const res of [saved, read]) {
+      expect(res.body.smtp).toEqual({ host: body.host, port: body.port, encryption: body.encryption, username: body.username, fromName: null, fromEmail: body.fromEmail });
+      expect(res.text).not.toMatch(/hasPassword|passwordEncrypted|password_encrypted|"password"/i);
+    }
+    const [stored] = await row();
+    expect(stored).toMatchObject({ smtp_host: body.host, smtp_port: body.port, smtp_encryption: body.encryption, smtp_username: body.username });
+    expect(Object.keys(stored).filter((k) => /password/i.test(k))).toEqual([]);
+    const [audit] = await owner.query(
+      `SELECT metadata FROM core.audit_log WHERE actor_user_id = $1 AND action = 'platform_config.smtp_updated' ORDER BY created_at DESC LIMIT 1`,
+      [admin.userId],
+    );
+    expect(audit.metadata).toEqual({ host: body.host, port: body.port, encryption: body.encryption });
+  });
+
+  it('ABUSE (SMTP-TLS-01, Decision 105): the SMTP test without a typed password is a 400, audited as a refusal, and never decrypts anything', async () => {
+    const token = await staleToken(admin);
+    expect((await stepUpWith(token, { currentPassword: admin.password })).status).toBe(200);
     const count = async (action: string) =>
       (await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = $2`, [admin.userId, action]))[0].n as number;
-    const before = await row();
-    expect(before[0].pw).toBeTruthy();
     const refusedBefore = await count('platform_config.smtp_stored_password_refused');
     const testedBefore = await count('platform_config.smtp_tested');
-
-    // 1. A new host without a password is refused; the row is unchanged and the refusal survives the 400.
-    const moved = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...saved, host: 'smtp.attacker.example.com' });
-    expect(moved.status).toBe(400);
-    expect(await row()).toEqual(before);
-    expect(await count('platform_config.smtp_stored_password_refused')).toBe(refusedBefore + 1);
-
-    // 2. A row already bound to another host (e.g. written before the binding existed): the test still never uses it.
-    await owner.query(`UPDATE core.platform_config SET smtp_host = 'smtp.other.example.com' WHERE organisation_id = $1`, [org.id]);
     const decrypt = jest.spyOn(SecretEncryptionService.prototype, 'decrypt');
     try {
       const tested = await http().post('/rest/v1/admin/config/smtp/test').set(bearer(token)).send({ host: 'smtp.other.example.com', port: 2525, encryption: 'starttls', username: 'relay-user' });
@@ -341,44 +354,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       decrypt.mockRestore();
     }
     expect(await count('platform_config.smtp_tested')).toBe(testedBefore);
-    expect(await count('platform_config.smtp_stored_password_refused')).toBe(refusedBefore + 2);
-    expect(JSON.stringify(await owner.query(`SELECT metadata FROM core.audit_log WHERE actor_user_id = $1 AND action LIKE 'platform_config.smtp%'`, [admin.userId]))).not.toContain('saved-relay-password');
-    await owner.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org.id]);
-  });
-
-  it('Decision 105 N-b: PATCH of the SMTP config answers hasPassword true and never returns the password or any form of its ciphertext', async () => {
-    const token = await staleToken(admin);
-    expect((await stepUpWith(token, { currentPassword: admin.password })).status).toBe(200);
-    const plaintext = 'nb-relay-password-d105';
-    const body = { host: 'smtp.nb.example.com', port: 2525, encryption: 'starttls', username: 'nb-relay-user', fromEmail: 'noreply@example.com' };
-    try {
-      const saved = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send({ ...body, password: plaintext });
-      expect(saved.status).toBe(200);
-      expect(saved.body.smtp.hasPassword).toBe(true);
-      // The row really holds a RAB2 envelope, so the checks below compare against what is actually stored.
-      const [stored] = await owner.query(`SELECT smtp_password_encrypted AS pw FROM core.platform_config WHERE organisation_id = $1`, [org.id]);
-      const ciphertext = stored.pw as Buffer;
-      expect(ciphertext.subarray(0, 4).toString('latin1')).toBe('RAB2');
-      // Exactly the documented, non-secret fields: no password and no ciphertext under any key name.
-      expect(Object.keys(saved.body.smtp).sort()).toEqual(['encryption', 'fromEmail', 'fromName', 'hasPassword', 'host', 'port', 'username']);
-      // A keep-the-password PATCH (same target, no password) and the plain read answer the same way.
-      const kept = await http().patch('/rest/v1/admin/config/smtp').set(bearer(token)).send(body);
-      expect(kept.status).toBe(200);
-      expect(kept.body.smtp.hasPassword).toBe(true);
-      const read = await http().get('/rest/v1/admin/config').set(bearer(token));
-      expect(read.status).toBe(200);
-      expect(read.body.smtp.hasPassword).toBe(true);
-      for (const res of [saved, kept, read]) {
-        const raw = res.text;
-        expect(raw).not.toContain(plaintext);
-        expect(raw).not.toContain(ciphertext.toString('hex'));
-        expect(raw).not.toContain(ciphertext.toString('base64'));
-        // The RAB2 magic in base64, hex, bytea-escape or serialised-Buffer form.
-        expect(raw).not.toMatch(/UkFCM|52414232|\\x5241|"type":"Buffer"/);
-        expect(raw).not.toMatch(/passwordEncrypted|password_encrypted|"password"/i);
-      }
-    } finally {
-      await owner.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org.id]);
-    }
+    expect(await count('platform_config.smtp_stored_password_refused')).toBe(refusedBefore + 1);
   });
 });

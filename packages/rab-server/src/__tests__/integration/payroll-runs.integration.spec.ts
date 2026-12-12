@@ -370,6 +370,20 @@ describeIfDb('payroll calendar, runs and payslips (integration)', () => {
     fileV2 = slip2.document.fileId;
     const notes = await adminDataSource.query(`SELECT title FROM core.notification WHERE user_id = $1 AND type = 'payslip_available' ORDER BY created_at`, [staff[1]!.userId]);
     expect(notes.map((n: { title: string }) => n.title)).toEqual(['Your payslip is available', 'Your payslip was updated']);
+    // Decision 7: one email per new version, a pointer only: no attachment, no file id, no pay figures; sign in to the app.
+    const mails = await adminDataSource.query(
+      `SELECT job_type, rendered_subject, rendered_text, rendered_html, attachment_file_id, attachment_key FROM core.email_outbox WHERE target_user_id = $1 AND rendered_subject LIKE 'Your payslip%' ORDER BY created_at`,
+      [staff[1]!.userId],
+    );
+    expect(mails.map((e: { rendered_subject: string }) => e.rendered_subject)).toEqual(['Your payslip is available', 'Your payslip was updated']);
+    for (const e of mails) {
+      expect(e).toMatchObject({ job_type: 'NOTIFICATION', attachment_file_id: null, attachment_key: null });
+      expect(e.rendered_text).toContain('Open the Crewflow app and sign in to view it.');
+      for (const leak of [fileV1, slip2.document.fileId, '%PDF', '£', 'http']) {
+        expect(e.rendered_text).not.toContain(leak);
+        expect(e.rendered_html).not.toContain(leak);
+      }
+    }
     const docs = await adminDataSource.query(`SELECT d.version FROM ${businessTable(a.workspaceId!, 'payslip_document')} d JOIN ${businessTable(a.workspaceId!, 'payslip')} p ON p.id = d.payslip_id WHERE p.staff_profile_id = $1 ORDER BY d.version`, [staff[1]!.profileId]);
     expect(docs).toEqual([{ version: 1 }, { version: 2 }]);
     const audits = await adminDataSource.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE action = 'payslip.uploaded' AND organisation_id = $1`, [orgId]);
@@ -425,6 +439,24 @@ describeIfDb('payroll calendar, runs and payslips (integration)', () => {
     const asManager = await factory.login(staff[0]!, { applicationTarget: 'manager_web' });
     const own = await http().post(`/rest/v1/payroll/runs/${runId}/payslips/${staff[0]!.profileId}/mark-paid`).set(auth(asManager)).send({});
     expect(own.status).toBe(403);
+    // Decision 51: the same refusal for uploading one's own payslip and for setting (or clearing) one's own net pay.
+    const ownPdf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.from('own payslip'), Buffer.alloc(100, 0x20)]);
+    const ownUpload = await http().post(`/rest/v1/payroll/runs/${runId}/payslips/${staff[0]!.profileId}/document`).set(auth(asManager))
+      .attach('file', ownPdf, { filename: 'p.pdf', contentType: 'application/pdf' });
+    expect(ownUpload.status).toBe(403);
+    expect(ownUpload.body.message).toBe('You cannot upload a payslip for your own pay.');
+    const ownNet = await http().put(`/rest/v1/payroll/runs/${runId}/payslips/${staff[0]!.profileId}/net`).set(auth(asManager)).send({ netPence: 1 });
+    expect(ownNet.status).toBe(403);
+    expect(ownNet.body.message).toBe('You cannot record net pay for your own pay.');
+    expect((await http().put(`/rest/v1/payroll/runs/${runId}/payslips/${staff[0]!.profileId}/net`).set(auth(asManager)).send({ netPence: null })).status).toBe(403);
+    // Nothing was written by the refused calls: no document, no version bump, no net, no notification, no audit row.
+    const [slip0] = await adminDataSource.query(`SELECT id, version, net_pence FROM ${businessTable(a.workspaceId!, 'payslip')} WHERE run_id = $1 AND staff_profile_id = $2`, [runId, staff[0]!.profileId]);
+    expect(slip0).toMatchObject({ version: 0, net_pence: null });
+    expect(await adminDataSource.query(`SELECT 1 FROM ${businessTable(a.workspaceId!, 'payslip_document')} WHERE payslip_id = $1`, [slip0.id])).toEqual([]);
+    expect(await adminDataSource.query(`SELECT 1 FROM core.notification WHERE user_id = $1 AND type = 'payslip_available'`, [staff[0]!.userId])).toEqual([]);
+    expect(await adminDataSource.query(`SELECT 1 FROM core.audit_log WHERE action IN ('payslip.uploaded','payslip.net_recorded') AND entity_id::text = $1`, [slip0.id])).toEqual([]);
+    // The same manager may still administer someone else's payslip (the rule is about one's OWN pay only).
+    expect((await http().put(`/rest/v1/payroll/runs/${runId}/payslips/${staff[1]!.profileId}/net`).set(auth(asManager)).send({ netPence: 9000 })).status).toBe(200);
     expect((await http().get('/rest/v1/payroll/me/payslips').set(auth(staffTokens[0]!))).body.data[0].status).toBe('processing');
     await expect(tenantContext.runInWorkspaceContext(ctxOf(staff[0]!), (m) => m.query(
       `UPDATE ${businessTables(m).payslip} SET paid_at = now(), paid_by = $2 WHERE staff_profile_id = $1`, [staff[0]!.profileId, staff[0]!.userId]))).rejects.toMatchObject({ code: '42501' });
