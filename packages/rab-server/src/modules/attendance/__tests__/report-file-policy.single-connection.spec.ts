@@ -34,6 +34,12 @@ const ctx: AuthContext = {
   role: '',
 };
 
+// PermissionsService's uncached lookup (no primary DataSource in a unit construction): ONE statement on the manager it is
+// handed, over core.effective_permission_keys (RoleWideCategories1786724250000). The fake manager answers exactly this
+// statement and nothing else: any other statement fails the test, so a change in what the check runs is seen here.
+const PERMISSION_CHECK_SQL =
+  'SELECT EXISTS (SELECT 1 FROM core.effective_permission_keys($1) AS k WHERE k = $2) AS held';
+
 class SecondConnectionError extends Error {
   constructor() {
     super(
@@ -60,17 +66,7 @@ function harness(
     sizeBytes: 1000,
   } as unknown as StoredFile;
 
-  // PermissionsService's uncached lookup (no primary DataSource in a unit construction): override, then role count.
-  const qb = (result: { effect?: string; count?: number }) => {
-    const chain: Record<string, unknown> = {};
-    for (const m of ['innerJoin', 'where', 'andWhere', 'select'])
-      chain[m] = () => chain;
-    chain.getRawOne = async () =>
-      result.effect ? { effect: result.effect } : undefined;
-    chain.getCount = async () => result.count ?? 0;
-    return chain;
-  };
-  let qbCalls = 0;
+  // `query` answers PermissionsService's report.view check and nothing else (see PERMISSION_CHECK_SQL).
   const manager = {
     queryRunner: undefined,
     findOne: jest.fn(async (entity: unknown) => {
@@ -81,11 +77,15 @@ function harness(
       return null;
     }),
     find: jest.fn(async () => [file]),
-    createQueryBuilder: jest.fn(() =>
-      qbCalls++ % 2 === 0
-        ? qb({})
-        : qb({ count: opts.hasReportView === false ? 0 : 1 }),
-    ),
+    query: jest.fn(async (sql: string, params: unknown[]) => {
+      if (!inTransaction)
+        throw new Error('permission check ran outside the file transaction');
+      if (sql !== PERMISSION_CHECK_SQL)
+        throw new Error(`unexpected statement on the file transaction: ${sql}`);
+      return [
+        { held: opts.hasReportView !== false && params[1] === 'report.view' },
+      ];
+    }),
   } as unknown as EntityManager;
 
   const tenantContext = {
@@ -150,6 +150,15 @@ function harness(
   };
 }
 
+/** report.view was checked by one statement on the file transaction's own manager (the same connection), for this user. */
+function expectPermissionCheckOnFileTransaction(h: ReturnType<typeof harness>) {
+  expect(h.manager.query).toHaveBeenCalledTimes(1);
+  expect(h.manager.query).toHaveBeenCalledWith(PERMISSION_CHECK_SQL, [
+    ctx.userId,
+    'report.view',
+  ]);
+}
+
 describe('report PDF access never asks the pool for a second connection (load-test §4.3 pattern)', () => {
   it('download: report.view is checked on the file transaction itself (same manager), one transaction in total', async () => {
     const h = harness();
@@ -162,6 +171,7 @@ describe('report PDF access never asks the pool for a second connection (load-te
       'report.view',
     );
     expect(h.shiftReports.canReadShift.mock.calls[0]![0]).toBe(h.manager);
+    expectPermissionCheckOnFileTransaction(h);
     expect(h.transactions()).toBe(1);
   });
 
@@ -170,6 +180,7 @@ describe('report PDF access never asks the pool for a second connection (load-te
     await h.controller.serve(ctx, FILE_ID, h.response as never);
     expect(h.response.send).toHaveBeenCalled();
     expect(h.userHasPermission).not.toHaveBeenCalled();
+    expectPermissionCheckOnFileTransaction(h);
     expect(h.transactions()).toBe(1);
   });
 
@@ -187,6 +198,7 @@ describe('report PDF access never asks the pool for a second connection (load-te
     expect(h.shiftReports.canReadShift).not.toHaveBeenCalled();
     expect(h.response.send).not.toHaveBeenCalled();
     expect(h.userHasPermission).not.toHaveBeenCalled();
+    expectPermissionCheckOnFileTransaction(h);
     expect(h.transactions()).toBe(1);
   });
 
@@ -196,6 +208,7 @@ describe('report PDF access never asks the pool for a second connection (load-te
       h.controller.download(ctx, FILE_ID, h.response as never),
     ).rejects.toThrow(NotFoundException);
     expect(h.response.send).not.toHaveBeenCalled();
+    expectPermissionCheckOnFileTransaction(h);
     expect(h.transactions()).toBe(1);
   });
 
@@ -216,6 +229,7 @@ describe('report PDF access never asks the pool for a second connection (load-te
       ctx,
       'report.view',
     );
+    expectPermissionCheckOnFileTransaction(h);
     expect(h.transactions()).toBe(1);
   });
 });
