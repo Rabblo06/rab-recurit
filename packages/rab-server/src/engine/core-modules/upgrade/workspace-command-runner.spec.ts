@@ -69,15 +69,16 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
-  it('0.8.0 has three workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard) and one organisation instance command (§75: the staff-document grants)', () => {
+  it('0.8.0 has four workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard; then level 30, #334 L4: the worker-only venue_manager_staff read) and one organisation instance command (§75: the staff-document grants)', () => {
     expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck), c.writesWorkspaceMetadata])).toEqual([
       ['AttendanceBreaksReceipts', 1786723530000, 28, false, false, undefined],
       ['SyncStandardObjects', 1786723550000, undefined, false, false, true],
       ['StaffWriteGuard', 1786723620000, 29, false, false, undefined],
+      ['VenueManagerStaffWorkerScan', 1786724010000, 30, false, false, undefined],
     ]);
     expect(UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, (c as { kind?: string }).kind])).toEqual([['StaffDocumentPermissionsBackfill', 1786724200000, 'organisation']]);
     expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_StaffDocumentPermissionsBackfill_1786724200000');
-    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_StaffWriteGuard_1786723620000');
+    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_VenueManagerStaffWorkerScan_1786724010000');
   });
 
   it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
@@ -192,7 +193,7 @@ describe('Part D (review M3): the code structure level drives the gates', () => 
 
   it('20 with no structural command; 21, 22 with probes; a gap is refused', () => {
     expect(codeWorkspaceStructureLevel({})).toBe(20);
-    expect(codeWorkspaceStructureLevel()).toBe(29);
+    expect(codeWorkspaceStructureLevel()).toBe(30);
     const reg = { '0-7': [probe(21, { provisionFunctionLiteral: 'db:provision_workspace@Probe1799999999991' })], '0-8': [probe(22)] };
     expect(codeWorkspaceStructureLevel(reg)).toBe(22);
     expect(structuralCommandsThrough(21, reg).map((s) => s.structure.level)).toEqual([21]);
@@ -340,7 +341,11 @@ describe('Part D (review N4): a structural command cannot land unreviewed', () =
   // tenant RLS alone, as before, the service is then the only layer; this code reads nothing it creates). The floor stays 20;
   // with the HWS cutover active the resolver serves a workspace only at this code's level (review C-1a), so a level-28
   // workspace is not served until the runner moves it to 29.
-  const REVIEWED_STRUCTURE_LEVEL = 29;
+  // 30 since VenueManagerStaffWorkerScan (release 0.8.0, #334 L4, owner-approved SQL §72: one worker-only SELECT policy on
+  // venue_manager_staff; below 30 the replacement-staff Worker reads no team pool in that workspace, so a Venue-Manager-created
+  // shift gets the shift owner's own staff only, the behaviour before: fail closed). A level-29 workspace is not served until
+  // the runner moves it to 30.
+  const REVIEWED_STRUCTURE_LEVEL = 30;
   const REVIEWED_ROUTING_FLOOR = 20;
   it('the code structure level and the routing floor equal their reviewed values', () => {
     expect(codeWorkspaceStructureLevel()).toBe(REVIEWED_STRUCTURE_LEVEL);

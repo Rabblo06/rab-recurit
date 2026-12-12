@@ -252,7 +252,7 @@ describeIfDb('M1 / E2: standard objects synced into metadata (integration)', () 
       expect(rows.filter((r) => r.name === sync08Step)).toEqual([{ name: sync08Step, status: 'completed', attempt: 1 }]);
       expect(rows.findIndex((r) => r.name === SYNC_STEP)).toBeLessThan(rows.findIndex((r) => r.name === sync08Step));
       const reg = (await admin.query(`SELECT module_version, status FROM core.workspace_schema_registry WHERE workspace_id = $1`, [ws.id])).rows[0];
-      expect({ level: Number(reg.module_version), status: reg.status }).toEqual({ level: 29, status: 'READY' }); // 0.8.0 ends at level 29 (ATT-REF-01 staff write guard, after its SyncStandardObjects)
+      expect({ level: Number(reg.module_version), status: reg.status }).toEqual({ level: 30, status: 'READY' }); // 0.8.0 ends at level 30 (#334 L4 worker-only venue_manager_staff read, after ATT-REF-01's level 29)
       expect(await metadataCatalogDifferences(admin, ws, WORKSPACE_TABLES)).toEqual([]);
       const again = await asCrewflow(ws, (q) => syncStandardObjects(q, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: ws.id, organisationId: ws.org, schemaName: ws.schema }));
       expect(again).toEqual({ objectsInserted: 0, objectsUpdated: 0, fieldsInserted: 0, fieldsUpdated: 0, optionsInserted: 0, optionsUpdated: 0 });

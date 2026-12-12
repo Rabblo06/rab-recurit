@@ -660,8 +660,9 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     // 0.8.0's AttendanceBreaksReceipts (level 28) adds core columns: a workspace table below 28 cannot hold their data, so
     // the verification reports the gap and the copy is never accepted (fail closed). On 0.7.0's schema the same start
     // verifies both (LU-2a, the 0.7.0 baseline of the ledger suite).
-    // 0.8.0's levels: 28 (AttendanceBreaksReceipts) and 29 (ATT-REF-01's StaffWriteGuard, triggers only).
-    expect(codeWorkspaceStructureLevel()).toBe(29);
+    // 0.8.0's levels: 28 (AttendanceBreaksReceipts), 29 (ATT-REF-01's StaffWriteGuard, triggers only) and 30 (#334 L4's
+    // VenueManagerStaffWorkerScan, one policy).
+    expect(codeWorkspaceStructureLevel()).toBe(30);
     expect(PAYROLL_RUN_TRANSITION_GUARD.structure?.level).toBe(27);
     const w1 = await atLevel('l22-w1', L22_REGISTRY);
     const w2 = await atLevel('l22-w2', L22_REGISTRY);
