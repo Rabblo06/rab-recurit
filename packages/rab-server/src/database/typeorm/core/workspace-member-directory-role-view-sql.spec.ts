@@ -22,7 +22,7 @@ import {
 } from './workspace-member-directory-role-view-sql';
 
 /**
- * WorkspaceMemberDirectoryRoleView1786723700000 (owner decision 103, SQL §62) without a database: the new body is the frozen
+ * WorkspaceMemberDirectoryRoleView1786724330000 (owner decision 103, SQL §62) without a database: the new body is the frozen
  * AdminMemberDirectory body plus exactly one block, placed after the membership check and before anything is read; the
  * block is exactly the SQL the owner approved; down() restores the previous body byte for byte; the pre-flight and the
  * post-condition report every difference. The SQL against real PostgreSQL is in member-directory.integration.spec.ts.
@@ -158,7 +158,7 @@ describe('WorkspaceMemberDirectoryRoleView SQL (decision 103)', () => {
   });
 
   it('the migration runs in one transaction with search_path pinned, checks state, then the secure-owner invariants', () => {
-    const source = readFileSync(join(__dirname, 'migrations', '1786723700000-WorkspaceMemberDirectoryRoleView.ts'), 'utf8');
+    const source = readFileSync(join(__dirname, 'migrations', '1786724330000-WorkspaceMemberDirectoryRoleView.ts'), 'utf8');
     expect(source).toContain('isTransactionActive');
     expect(source).toContain(`SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`);
     expect(source).toContain('secureOwnerInvariantViolations');

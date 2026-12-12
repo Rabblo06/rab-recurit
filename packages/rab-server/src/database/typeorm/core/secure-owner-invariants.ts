@@ -53,7 +53,7 @@ export const R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS: readonly string[] = 
  * migration's own post-condition proves the read is in place. Any table in neither list still fails as `r4-table-added`.
  * `fn` is the catalog label (fnLabel): schema-qualified name and argument types.
  *   - permission, role_permission, user_permission_override: owner decision 103 (2026-12-09, §62), the role.view check in
- *     core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786723700000).
+ *     core.workspace_member_directory (WorkspaceMemberDirectoryRoleView1786724330000).
  */
 export const R4_REVIEWED_LATER_ADDITION_PAIRS: ReadonlyArray<{ fn: string; table: string }> = [
   { fn: 'core.workspace_member_directory(pg_catalog.text, pg_catalog.int4, pg_catalog.int4)', table: 'permission' },

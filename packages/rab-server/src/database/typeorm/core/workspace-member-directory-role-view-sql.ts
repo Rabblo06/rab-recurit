@@ -2,7 +2,7 @@
 import { WORKSPACE_MEMBER_DIRECTORY_FUNCTION_SQL, WORKSPACE_MEMBER_DIRECTORY_SIGNATURE } from './admin-member-directory-sql';
 
 /**
- * SQL of migration WorkspaceMemberDirectoryRoleView1786723700000 (owner decision 103, 2026-12-09; SQL §62 approved as sent):
+ * SQL of migration WorkspaceMemberDirectoryRoleView1786724330000 (owner decision 103, 2026-12-09; SQL §62 approved as sent):
  * `core.workspace_member_directory` re-checks `role.view` INSIDE the SECURITY DEFINER function (layer 3), on top of the route
  * (PermissionGuard(ROLE_VIEW), layer 1) and MembersService.directory (layer 2). Before this, code running as the runtime
  * login that called the function directly with a Staff member's tenant context (an active member of the workspace, no

@@ -13504,7 +13504,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
 
-## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786723700000; NEW SQL §62, owner-approved 2026-12-09)
+## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786724330000; NEW SQL §62, owner-approved 2026-12-09)
 
 - **Asset:** every workspace member's name and email (`GET /rest/v1/members/directory`, `core.workspace_member_directory`).
 - **Threat (actor → action → consequence):** code running as the runtime login with a Staff member's tenant context bound

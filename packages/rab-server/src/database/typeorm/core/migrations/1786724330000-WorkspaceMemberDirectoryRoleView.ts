@@ -23,9 +23,13 @@ import {
  * core.user_permission_override, then secureOwnerInvariantViolations() empty (permission, role_permission and
  * user_permission_override are R4_REVIEWED_LATER_ADDITION_PAIRS: allowed for this function only, not required, so every
  * migration before this one still passes on a fresh install; any other rab_secure_owner function naming them still fails). down() restores the previous body exactly and revokes the grant.
+ *
+ * Renumbered from 1786723700000 to 1786724330000 after main's UpgradeOrganisationStep1786724210000 and
+ * DropSmtpPasswordEncrypted1786724300000: the release floor's ledger attribution refuses a migration that sorts before one
+ * already on main. The SQL is unchanged.
  */
-export class WorkspaceMemberDirectoryRoleView1786723700000 implements MigrationInterface {
-  name = 'WorkspaceMemberDirectoryRoleView1786723700000';
+export class WorkspaceMemberDirectoryRoleView1786724330000 implements MigrationInterface {
+  name = 'WorkspaceMemberDirectoryRoleView1786724330000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.run(queryRunner, 'up', MEMBER_DIRECTORY_ROLE_VIEW_UP_SQL);
