@@ -2,7 +2,6 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { databaseMetrics } from '../../../database/runtime/database-metrics';
 import { PgReplicaService, ReplicaRoute } from '../../../database/runtime/replica/pg-replica.service';
-import { EnvironmentService } from '../environment/environment.service';
 import { SEARCH_PATH_TRAP_VAR } from './business-tables';
 import { SchemaResolverService } from './schema-resolver.service';
 import { TenantContextService } from './tenant-context.service';
@@ -43,11 +42,12 @@ function replicaStub(route: ReplicaRoute, retry = true) {
   } as unknown as PgReplicaService;
 }
 
-/** C2-0: a canonical workspace id; the HWS-on schema below (workspace_deadbeef…) is its registry name, as businessTables requires. */
+/** C2-0: a canonical workspace id; the schema below (workspace_deadbeef…) is its registry name, as businessTables requires. */
 const WS_ID = 'deadbeef-dead-beef-dead-beefdeadbeef';
-const env = (hws: boolean) => ({ get: jest.fn().mockReturnValue(hws) }) as unknown as EnvironmentService;
 const resolver = () => ({ resolve: jest.fn().mockResolvedValue('workspace_deadbeefdeadbeefdeadbeefdeadbeef') }) as unknown as SchemaResolverService;
 const CTX = { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' };
+/** Part C4: the cases that ran with the HWS switch off now run with no workspace, which binds 'core' exactly as off mode did. */
+const CORE_CTX = { ...CTX, workspaceId: null };
 
 describe('TenantContextService useReplica (B4)', () => {
   // C2-7: the bound search_path values below are pinned with the test-only trap OFF (the trap CI job sets it for every suite;
@@ -65,8 +65,8 @@ describe('TenantContextService useReplica (B4)', () => {
   it('without the option nothing changes: primary, no READ ONLY, replica never consulted', async () => {
     const primary = side('primary');
     const replica = replicaStub({ dataSource: side('replica').dataSource });
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false), replica);
-    await service.runInTenantContext(CTX, async () => 1);
+    const service = new TenantContextService(primary.dataSource, resolver(), replica);
+    await service.runInTenantContext(CORE_CTX, async () => 1);
     expect(replica.routeRead).not.toHaveBeenCalled();
     expect(primary.calls[0]).toBe('RESET ROLE'); // pool safety (G-09): first statement of every tenant transaction
     expect(primary.calls[1]).toMatch(/^SELECT set_config\('rab.organisation_id'/);
@@ -76,12 +76,11 @@ describe('TenantContextService useReplica (B4)', () => {
   it('routes an opted-in read to the replica: READ ONLY first, then the same transaction-local GUC bind with search_path folded in (T-1)', async () => {
     const primary = side('primary');
     const rep = side('replica');
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false), replicaStub({ dataSource: rep.dataSource }));
-    const result = await service.runInWorkspaceContext(CTX, async (m, schema) => {
+    const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: rep.dataSource }));
+    const result = await service.runInTenantContext(CORE_CTX, async (m) => {
       // C2-1: the replica transaction's manager, schema-bound to the same schema as its search_path.
       expect(Object.getPrototypeOf(m)).toBe(rep.manager);
-      expect((m as unknown as { boundSchema: string }).boundSchema).toBe('core');
-      return schema;
+      return (m as unknown as { boundSchema: string }).boundSchema;
     }, { useReplica: true });
     expect(result).toBe('core');
     expect(primary.dataSource.transaction).not.toHaveBeenCalled();
@@ -98,11 +97,11 @@ describe('TenantContextService useReplica (B4)', () => {
     expect(databaseMetrics.snapshot().replica.reads).toBe(1);
   });
 
-  it('HWS: the workspace schema is resolved on the PRIMARY (finished first), then bound on the replica', async () => {
+  it('a workspace: its schema is resolved on the PRIMARY (finished first), then bound on the replica', async () => {
     const primary = side('primary');
     const rep = side('replica');
     const schemaResolver = resolver();
-    const service = new TenantContextService(primary.dataSource, schemaResolver, env(true), replicaStub({ dataSource: rep.dataSource }));
+    const service = new TenantContextService(primary.dataSource, schemaResolver, replicaStub({ dataSource: rep.dataSource }));
     await service.runInWorkspaceContext(CTX, async () => undefined, { useReplica: true });
     expect((schemaResolver.resolve as jest.Mock).mock.calls[0][0]).toBe(primary.manager);
     expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
@@ -119,8 +118,8 @@ describe('TenantContextService useReplica (B4)', () => {
     'falls back to the primary (still READ ONLY) when the replica is %s',
     async (reason) => {
       const primary = side('primary');
-      const service = new TenantContextService(primary.dataSource, resolver(), env(false), replicaStub({ dataSource: null, reason }));
-      await service.runInTenantContext(CTX, async () => undefined, { useReplica: true });
+      const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: null, reason }));
+      await service.runInTenantContext(CORE_CTX, async () => undefined, { useReplica: true });
       expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
       const fallbacks = databaseMetrics.snapshot().replica.fallbacks as Record<string, number>;
       if (reason === 'not-configured') expect(Object.values(fallbacks).every((n) => n === 0)).toBe(true);
@@ -130,8 +129,8 @@ describe('TenantContextService useReplica (B4)', () => {
 
   it('no replica service at all (Worker, CLI, older wiring): primary READ ONLY', async () => {
     const primary = side('primary');
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false));
-    await service.runInTenantContext(CTX, async () => 7, { useReplica: true });
+    const service = new TenantContextService(primary.dataSource, resolver());
+    await service.runInTenantContext(CORE_CTX, async () => 7, { useReplica: true });
     expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
   });
 
@@ -139,8 +138,8 @@ describe('TenantContextService useReplica (B4)', () => {
     const primary = side('primary');
     const rep = side('replica', Object.assign(new Error('Connection terminated unexpectedly'), { code: undefined }));
     const replica = replicaStub({ dataSource: rep.dataSource }, true);
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false), replica);
-    await expect(service.runInTenantContext(CTX, async () => 'from-primary', { useReplica: true })).resolves.toBe('from-primary');
+    const service = new TenantContextService(primary.dataSource, resolver(), replica);
+    await expect(service.runInTenantContext(CORE_CTX, async () => 'from-primary', { useReplica: true })).resolves.toBe('from-primary');
     expect(replica.shouldRetryOnPrimary).toHaveBeenCalledTimes(1);
     expect(primary.dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(databaseMetrics.snapshot().replica.fallbacks['replica-error']).toBe(1);
@@ -150,25 +149,25 @@ describe('TenantContextService useReplica (B4)', () => {
     const primary = side('primary');
     const readOnly = Object.assign(new Error('cannot execute INSERT in a read-only transaction'), { code: '25006' });
     const rep = side('replica', readOnly);
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false), replicaStub({ dataSource: rep.dataSource }, false));
-    await expect(service.runInTenantContext(CTX, async () => undefined, { useReplica: true })).rejects.toBe(readOnly);
+    const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: rep.dataSource }, false));
+    await expect(service.runInTenantContext(CORE_CTX, async () => undefined, { useReplica: true })).rejects.toBe(readOnly);
     expect(primary.dataSource.transaction).not.toHaveBeenCalled();
   });
 
   it('application errors from the read itself propagate unchanged (no retry)', async () => {
     const primary = side('primary');
     const rep = side('replica');
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false), replicaStub({ dataSource: rep.dataSource }, false));
+    const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: rep.dataSource }, false));
     const notFound = new Error('Shift not found.');
-    await expect(service.runInTenantContext(CTX, async () => { throw notFound; }, { useReplica: true })).rejects.toBe(notFound);
+    await expect(service.runInTenantContext(CORE_CTX, async () => { throw notFound; }, { useReplica: true })).rejects.toBe(notFound);
     expect(primary.dataSource.transaction).not.toHaveBeenCalled();
   });
 
   it('counts query timeouts per pool without storing the error', async () => {
     const timeout = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
     const primary = side('primary', timeout);
-    const service = new TenantContextService(primary.dataSource, resolver(), env(false));
-    await expect(service.runInTenantContext(CTX, async () => undefined)).rejects.toBe(timeout);
+    const service = new TenantContextService(primary.dataSource, resolver());
+    await expect(service.runInTenantContext(CORE_CTX, async () => undefined)).rejects.toBe(timeout);
     expect(databaseMetrics.snapshot().pools.find((p) => p.name === 'primary')).toMatchObject({ queryTimeouts: 1 });
   });
 });

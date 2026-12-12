@@ -4,7 +4,6 @@ import { DataSource, EntityManager } from 'typeorm';
 import { installSessionRoleResetOnDataSource, RESET_ROLE_SQL } from '../../../database/postgres/session-role-reset';
 import { databaseMetrics, DbPoolName } from '../../../database/runtime/database-metrics';
 import { PgReplicaService } from '../../../database/runtime/replica/pg-replica.service';
-import { EnvironmentService } from '../environment/environment.service';
 import { timeStage } from '../../observability/request-context';
 import { AuthContext } from './auth-context.interface';
 import { bindBusinessSchema, BusinessTablesError, businessSearchPath, CORE_BUSINESS_SCHEMA, peekBusinessSchema, withBusinessSchema, withBusinessSchemaScope } from './business-tables';
@@ -22,18 +21,16 @@ import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws
  * `dataSource.manager` call.
  *
  * HWS runtime cutover (Part 2): search_path is ALWAYS set explicitly here, transaction-local, never left to whatever a
- * pooled connection happened to have before. There are exactly three cases, and they are mutually exclusive — never a
- * fallback chain like 'workspace, core':
- *   1. HWS_RUNTIME_ENABLED is false (legacy/compat deployments): search_path = 'core'. This is the same effective
- *      routing the removed DataSource-level `schema: 'core'` default gave every unqualified entity before Part 2.
- *   2. HWS_RUNTIME_ENABLED is true and ctx.workspaceId is set: the trusted physical schema is resolved from the
- *      registry (SchemaResolverService — FORCE RLS, fail closed if the workspace is missing, not READY, or an
- *      unsupported version) and search_path is set to EXACTLY that schema. No core fallback: a not-READY workspace
- *      throws here, before any business query runs.
- *   3. HWS_RUNTIME_ENABLED is true and ctx.workspaceId is null (a workspace-less actor — CEO/admin, pre-onboarding
- *      Manager, login/session resolution): search_path = 'core'. Such a caller was never routable to a workspace
- *      table in the first place (RequireWorkspaceGuard already refuses those endpoints); this only keeps core-only
- *      entity calls (ManagerProfile, ManagerWorkspace, ...) resolving exactly as before.
+ * pooled connection happened to have before. Part C4: one schema per workspace is the only mode (the HWS_RUNTIME_ENABLED
+ * switch and its off path are gone; the variable now refuses to boot, never-in-runtime-env.ts). There are exactly two
+ * cases, and they are mutually exclusive — never a fallback chain like 'workspace, core':
+ *   1. ctx.workspaceId is set: the trusted physical schema is resolved from the registry (SchemaResolverService — FORCE
+ *      RLS, fail closed if the workspace is missing, not READY, or an unsupported version) and search_path is set to
+ *      EXACTLY that schema. No core fallback: a not-READY workspace throws here, before any business query runs.
+ *   2. ctx.workspaceId is null (a workspace-less actor — CEO/admin, pre-onboarding Manager, login/session resolution):
+ *      search_path = 'core'. Such a caller was never routable to a workspace table in the first place
+ *      (RequireWorkspaceGuard already refuses those endpoints); this only keeps core-only entity calls (ManagerProfile,
+ *      ManagerWorkspace, ...) resolving exactly as before.
  *
  * Core entities (explicit `schema: 'core'`) and explicitly `core.`-qualified raw SQL are never affected by any of this.
  *
@@ -46,7 +43,7 @@ import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws
  * `runInTenantContext` is the general-purpose entry point (core/global services, and anything that may legitimately
  * run with no workspace bound). `runInWorkspaceContext` (below) is the stricter boundary for the 15 physical
  * workspace-business tables: it requires a workspace and fails closed if one isn't bound, so a workspace-domain
- * service can never silently fall through to case 3 and operate on `core` because no workspace happened to be set.
+ * service can never silently fall through to case 2 and operate on `core` because no workspace happened to be set.
  *
  * Phase B (B4/P5) — `{ useReplica: true }` (both entry points). Opt-in ONLY for the reads in the replica register
  * (src/database/runtime/replica/replica-read-register.ts; its spec fails on any other call site). Such a read:
@@ -55,7 +52,7 @@ import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws
  *     fails with 25006 everywhere (development without a replica included), never only in production;
  *   - binds exactly the same transaction-local GUCs (set_config(..., true)) and search_path, so RLS (FORCE) applies on
  *     the replica exactly as on the primary; nothing session-scoped is ever set;
- *   - with HWS_RUNTIME_ENABLED and a workspace, resolves the workspace schema on the PRIMARY first (a short read-only
+ *   - with a workspace, resolves the workspace schema on the PRIMARY first (a short read-only
  *     transaction, finished before the replica one opens — sequential, never nested), so a replica-lagged registry row is
  *     never what fills the workspace-metadata cache or picks the schema;
  *   - is re-run once on the primary when the replica transaction fails with a connection, recovery-conflict or
@@ -137,7 +134,7 @@ async function runBindStatement(query: BindQuery, ctx: BindIdentity, extras: Bin
  *
  * Unlike TenantContextService's own binder it does NOT run RESET ROLE and does not require current_user = session_user:
  * those sessions are not pooled request connections, and the orphan check's connection deliberately acts as `crewflow`
- * through a session-level SET ROLE on the owner login (workspace-provisioning.loops.ts actAsProvisioningRole) that RESET
+ * through a session-level SET ROLE on the owner login (rab-worker workspace-daily-checks.loops.ts actAsProvisioningRole) that RESET
  * ROLE would silently drop for the rest of the connection. It changes no role, opens no transaction and sets no search_path.
  * Never call it from a request path: those use runInTenantContext / runInWorkspaceContext.
  */
@@ -150,7 +147,6 @@ export class TenantContextService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly schemaResolver: SchemaResolverService,
-    private readonly environment: EnvironmentService,
     @Optional() private readonly replica?: PgReplicaService,
   ) {
     // Owner login: RESET ROLE on every checkout of this DataSource's pool (database/postgres/session-role-reset.ts). The
@@ -160,12 +156,10 @@ export class TenantContextService {
 
   /**
    * Part D (owner D2/D3): whether a workspace is blocked by a failed upgrade step, read inside the caller's tenant transaction
-   * (the registry row is visible only to its organisation). Same rule as SchemaResolverService: only where workspaces are
-   * routed to their schemas (HWS_RUNTIME_ENABLED); otherwise the workspace schema serves nothing and nothing is blocked.
-   * For Worker jobs that must DEFER (not fail) before they claim anything.
+   * (the registry row is visible only to its organisation). Same rule as SchemaResolverService. For Worker jobs that must
+   * DEFER (not fail) before they claim anything.
    */
   async isWorkspaceUpgradeBlocked(manager: EntityManager, workspaceId: string): Promise<boolean> {
-    if (!this.environment.get('HWS_RUNTIME_ENABLED')) return false;
     // Part C3 (review H-1b): same fail-closed cutover rule as SchemaResolverService (hws-cutover-routing.ts).
     const rows: Array<{ migration_error: string | null; cutover_state: string | null; cutover_active: boolean }> = await manager.query(
       // sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts); the only value is $1
@@ -188,14 +182,15 @@ export class TenantContextService {
       // START TRANSACTION run before it, and COMMIT after the callback; none of them is inside it.
       await timeStage('tenant_context_setup', async () => {
         await this.enforceInspectReadOnly(manager, ctx);
-        if (this.environment.get('HWS_RUNTIME_ENABLED') && ctx.workspaceId) {
-          // HWS on with a workspace: the registry is FORCE RLS and needs the GUCs bound first, so search_path stays its own
+        if (ctx.workspaceId) {
+          // With a workspace: the registry is FORCE RLS and needs the GUCs bound first, so search_path stays its own
           // statement after resolve().
           await this.bindGucs(manager, ctx, { readOnly });
           await this.bindBusinessSchemaAndPath(manager, ctx, await this.schemaResolver.resolve(manager, ctx.workspaceId));
           return;
         }
-        // ST-01: the schema is the constant 'core', bound in the same SELECT as the identity GUCs (C2-0: recorded first).
+        // ST-01: no workspace, the schema is the constant 'core', bound in the same SELECT as the identity GUCs (C2-0:
+        // recorded first).
         bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, ctx.workspaceId);
         await this.bindGucs(manager, ctx, { searchPath: businessSearchPath(CORE_BUSINESS_SCHEMA), readOnly });
       });
@@ -212,12 +207,10 @@ export class TenantContextService {
    * here rather than silently defaulting to 'core' and running the mutation against the legacy table instead of the
    * caller's actual physical schema.
    *
-   * Two modes, same as `runInTenantContext`, but the business/core split for workspace-domain services never
-   * ambiguously falls through to case 3 (no-workspace → core) — that case doesn't exist here, by construction:
-   *   - `HWS_RUNTIME_ENABLED=false`: search_path = 'core' (workspace business tables still physically live in core
-   *     — this is the documented "legacy runtime may remain for controlled compatibility" case).
-   *   - `HWS_RUNTIME_ENABLED=true`: search_path = the resolved physical workspace schema, fail-closed via
-   *     `SchemaResolverService` (missing registry row, not-READY, unsupported version all throw before `fn` runs).
+   * Unlike `runInTenantContext`, the business/core split for workspace-domain services never falls through to case 2
+   * (no-workspace → core) — that case doesn't exist here, by construction: search_path = the resolved physical workspace
+   * schema, fail-closed via `SchemaResolverService` (missing registry row, not-READY, unsupported version all throw before
+   * `fn` runs).
    *
    * Returns the resolved schema alongside the manager so callers that need it (e.g. to build a schema-qualified
    * reference for a cross-schema audit log entry) don't have to re-derive it.
@@ -233,17 +226,11 @@ export class TenantContextService {
     return this.observe('primary', () => this.dataSource.transaction((manager) => withBusinessSchemaScope(manager, async () => {
       const schema = await timeStage('tenant_context_setup', async () => {
         await this.enforceInspectReadOnly(manager, ctx);
-        if (this.environment.get('HWS_RUNTIME_ENABLED')) {
-          // HWS on: the registry is FORCE RLS and needs the GUCs bound first, so search_path stays its own statement.
-          await this.bindGucs(manager, ctx, { readOnly });
-          const resolved = await this.schemaResolver.resolve(manager, ctx.workspaceId);
-          await this.bindBusinessSchemaAndPath(manager, ctx, resolved);
-          return resolved;
-        }
-        // ST-01: HWS off, the schema is the constant 'core', bound in the same SELECT as the identity GUCs (C2-0: recorded first).
-        bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, ctx.workspaceId);
-        await this.bindGucs(manager, ctx, { searchPath: businessSearchPath(CORE_BUSINESS_SCHEMA), readOnly });
-        return CORE_BUSINESS_SCHEMA;
+        // The registry is FORCE RLS and needs the GUCs bound first, so search_path stays its own statement.
+        await this.bindGucs(manager, ctx, { readOnly });
+        const resolved = await this.schemaResolver.resolve(manager, ctx.workspaceId);
+        await this.bindBusinessSchemaAndPath(manager, ctx, resolved);
+        return resolved;
       });
       return this.handOut(manager, ctx, (bound) => fn(bound, schema));
     })));
@@ -258,8 +245,7 @@ export class TenantContextService {
     const route = this.replica?.routeRead() ?? ({ dataSource: null, reason: 'not-configured' } as const);
     if (route.dataSource) {
       const replicaDataSource = route.dataSource;
-      const hws = this.environment.get('HWS_RUNTIME_ENABLED') && ctx.workspaceId;
-      const schema = hws ? await this.resolveSchemaOnPrimary(ctx) : CORE_BUSINESS_SCHEMA;
+      const schema = ctx.workspaceId ? await this.resolveSchemaOnPrimary(ctx) : CORE_BUSINESS_SCHEMA;
       try {
         const value = await this.observe('replica', () => this.readOnlyTransaction(replicaDataSource, ctx, schema, fn));
         databaseMetrics.recordReplicaRead();
@@ -285,8 +271,8 @@ export class TenantContextService {
       const bound = await timeStage('tenant_context_setup', async () => {
         await manager.query('SET TRANSACTION READ ONLY');
         // ST-01: a schema known before the bind (resolved and validated on the primary already, or 'core') is folded into
-        // the binding SELECT; one resolved here (HWS on with a workspace, on the primary) needs the GUCs first.
-        const known = schema ?? (this.environment.get('HWS_RUNTIME_ENABLED') && ctx.workspaceId ? null : CORE_BUSINESS_SCHEMA);
+        // the binding SELECT; one resolved here (a workspace, on the primary) needs the GUCs first.
+        const known = schema ?? (ctx.workspaceId ? null : CORE_BUSINESS_SCHEMA);
         if (known !== null) {
           bindBusinessSchema(manager, known, ctx.workspaceId); // C2-0: validated and recorded before it reaches set_config
           await this.bindGucs(manager, ctx, { searchPath: businessSearchPath(known) });

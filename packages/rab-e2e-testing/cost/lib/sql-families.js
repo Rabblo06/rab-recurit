@@ -18,7 +18,7 @@
 const fs = require('fs');
 
 const FAMILIES = [
-  // The in-process provisioner's role switch on its crewflow_owner session (workspace-provisioning.loops.ts actAsCrewflow).
+  // The in-process provisioner's role switch on its crewflow_owner session (was workspace-provisioning.loops.ts; since Part C4 only the daily checks, workspace-daily-checks.loops.ts).
   // Before framing: `SET LOCAL ROLE` must not fall into the `set local` framing rule.
   ['provisioner-set-role', /^set (local |session )?role\b/i],
   // Transaction and tenant-context framing (TenantContextService, the pool-checkout RESET ROLE, READ ONLY transactions).

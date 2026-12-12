@@ -31,11 +31,10 @@ import { runShiftReportSchedulerCycle } from '../../queues/rab-reports/shift-rep
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
-import { hwsRuntimeOn } from './helpers/hws-fixtures';
 import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 
 /**
- * REPORT EMAIL SAFETY under HWS routing (security review S-2). With `HWS_RUNTIME_ENABLED=true` the workspace business
+ * REPORT EMAIL SAFETY under HWS routing (security review S-2). With one schema per workspace (the only mode) the workspace business
  * tables (`venue`, `manager_venue`, `shift`, `shift_assignment`, `shift_report`, `staff_profile`, ...) live in the
  * workspace's OWN physical schema, provisioned to READY by the real provisioner here. The legacy `core.*` copies may
  * still hold stale rows. The enqueue side and the send-time re-check must both read the workspace schema:
@@ -46,8 +45,7 @@ import { businessTables } from '@rab/server/engine/core-modules/tenant/business-
  *    both PDFs — reading `core` would wrongly cancel them;
  *  - fail closed: when the row's workspace cannot be routed, nothing is sent (the attempt ends FAILED, not SENT).
  *
- * Real Postgres (FORCE RLS), real `SchemaResolverService`, a real `TenantContextService` with HWS on (the only difference
- * from the app's instance — the test database's app config runs HWS off), real jobs and Playwright; only the email
+ * Real Postgres (FORCE RLS), real `SchemaResolverService`, a real `TenantContextService`, real jobs and Playwright; only the email
  * provider is a mock.
  */
 const RUN = integrationTestDatabaseReady();
@@ -114,9 +112,7 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
     await app.init();
     dataSource = app.get(DataSource);
     appTenant = app.get(TenantContextService);
-    const env = app.get(EnvironmentService);
-    const hwsEnv = { get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? true : env.get(key as never)) } as unknown as EnvironmentService;
-    hwsTenant = new TenantContextService(dataSource, app.get(SchemaResolverService), hwsEnv);
+    hwsTenant = new TenantContextService(dataSource, app.get(SchemaResolverService));
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({ app, dataSource, adminDataSource, tenantContext: appTenant, passwordHashing: app.get(PasswordHashingService) });
@@ -154,17 +150,9 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
           workspaceId,
         ]);
       }
-      // Part C1: with HWS on (the default) the fixture factory already wrote this Staff member's profile into the workspace
-      // schema; with HWS off it wrote it to core, and the workspace copy is created here as before.
-      const [sp] = hwsRuntimeOn()
-        ? await (async () => {
-            await m.query(`UPDATE ${businessTables(m).staff_profile} SET employment_status = 'active' WHERE id = $1`, [staff.profileId]);
-            return m.query(`SELECT id FROM ${businessTables(m).staff_profile} WHERE id = $1`, [staff.profileId]);
-          })()
-        : await m.query(
-            `INSERT INTO ${businessTables(m).staff_profile} (organisation_id, user_id, staff_ref, created_by, workspace_id, employment_status) VALUES ($1, $2, $3, $4, $5, 'active') RETURNING id`,
-            [organisationId, staff.userId, `STF-${randomUUID().slice(0, 8)}`, owner.userId, workspaceId],
-          );
+      // The fixture factory already wrote this Staff member's profile into the workspace schema (the only mode, Part C4).
+      await m.query(`UPDATE ${businessTables(m).staff_profile} SET employment_status = 'active' WHERE id = $1`, [staff.profileId]);
+      const [sp] = await m.query(`SELECT id FROM ${businessTables(m).staff_profile} WHERE id = $1`, [staff.profileId]);
       const jobRole = await m.save(JobRole, { organisationId, name: `Role ${randomUUID().slice(0, 6)}`, defaultRatePence: 1500, createdBy: owner.userId, workspaceId });
       const shift = await m.save(Shift, {
         organisationId,
@@ -201,7 +189,7 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
 
     // ---- produce both reports through the real jobs, routed by the HWS tenant context
     const files = app.get(FileService);
-    const reportAvailableBefore = env.get('REPORT_AVAILABLE_BEFORE_MINUTES');
+    const reportAvailableBefore = app.get(EnvironmentService).get('REPORT_AVAILABLE_BEFORE_MINUTES');
     const roster = await runShiftReportSchedulerCycle(adminDataSource, hwsTenant, app.get(AttendanceQrService), app.get(QrImageService), app.get(EmailOutboxService), files, reportAvailableBefore, { organisationId });
     expect(roster).toMatchObject({ generated: 1, failed: 0 });
     await hwsTenant.runInTenantContext(ownerCtx(), (m) =>
@@ -259,10 +247,8 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
   }, 120_000);
 
   it('fail closed: if the row workspace cannot be routed, nothing is sent and the attempt ends FAILED', async () => {
-    const env = app.get(EnvironmentService);
-    const hwsEnv = { get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? true : env.get(key as never)) } as unknown as EnvironmentService;
     const refusingResolver = { resolve: async () => { throw new WorkspaceRoutingError('not-ready'); } } as unknown as SchemaResolverService;
-    const { sends, run } = processor(new TenantContextService(dataSource, refusingResolver, hwsEnv));
+    const { sends, run } = processor(new TenantContextService(dataSource, refusingResolver));
     const theirs = rows.filter((r) => r.target_user_id === unroutable.userId);
     for (const row of theirs) await expect(run(row.id)).rejects.toThrow();
     expect(sends).toHaveLength(0);
