@@ -22,7 +22,7 @@ import { buildReportCsv, ReportExportJob } from '../../modules/reports/services/
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessSchema, businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema, businessTable } from './helpers/hws-fixtures';
 import { overrideCutoverState } from './helpers/workspace-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
@@ -296,8 +296,7 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     // schema (Part C1: fail closed before any query).
     const forged = () => tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: a.userId, role: '' } as AuthContext,
       (m) => m.query(`SELECT id FROM core.payroll_adjustment`));
-    if (hwsRuntimeOn()) await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-    else expect(await forged()).toEqual([]);
+    await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
     // HTTP list: payroll.view only; Venue Manager refused.
     const list = await http().get('/rest/v1/payroll/adjustments?status=approved').set(auth(tokenA));
     expect(list.status).toBe(200);

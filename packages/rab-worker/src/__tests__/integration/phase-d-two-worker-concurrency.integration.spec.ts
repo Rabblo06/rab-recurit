@@ -17,7 +17,6 @@ import { SmtpDriver } from '@rab/server/engine/core-modules/email/drivers/smtp.d
 import { EmailQueueJobData } from '@rab/server/engine/core-modules/email/email-queue.constants';
 import { EmailQueueService } from '@rab/server/engine/core-modules/email/email-queue.service';
 import { EmailService } from '@rab/server/engine/core-modules/email/email.service';
-import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
 import { PushSendError } from '@rab/server/engine/core-modules/push/drivers/interfaces/push-driver.interface';
 import { PushDeviceService } from '@rab/server/engine/core-modules/push/push-device.service';
 import { PushQueueJobData } from '@rab/server/engine/core-modules/push/push-queue.constants';
@@ -416,7 +415,7 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
     listener.on('notification', () => (heard += 1)); // heard — and deliberately DROPPED (not forwarded to the coordinator)
     await listener.query('LISTEN crewflow_worker_wake');
     try {
-      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService), app.get(EnvironmentService));
+      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService));
       const id = await seedRealtimeVia(eventTenant, orgs[0]!);
       const writtenAt = Date.now();
       for (let i = 0; i < 20 && heard === 0; i += 1) await sleep(50);
@@ -480,7 +479,7 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
       measure('listener-reconnect', connectedAt[1]! - killedAt);
       const [{ pid: newPid }] = await admin.query<[{ pid: number }]>(`SELECT pid FROM pg_stat_activity WHERE application_name = 'crewflow-it-wake-listener' AND datname = current_database()`);
       expect(newPid).not.toBe(pid);
-      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService), app.get(EnvironmentService));
+      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService));
       await seedRealtimeVia(eventTenant, orgs[0]!);
       for (let i = 0; i < 40 && !wakes.includes('realtime'); i += 1) await sleep(50);
       expect(wakes).toContain('realtime');

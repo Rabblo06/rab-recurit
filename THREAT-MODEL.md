@@ -13548,6 +13548,65 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
+
+## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
+- **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
+  `hws-runtime-default.ts`) chose at runtime whether workspace business data was served from `core` or from
+  `workspace_<uuid>`, every `if HWS_RUNTIME_ENABLED` branch in rab-server and rab-worker kept a second data path alive, the
+  0.7.0 cutover command had an off-mode branch, `assertNoCutoverWhileHwsOff` and the `hws:backfill` command copied rows
+  between the two, and CI ran every suite twice (`test-hws-off`). A second path is a second set of tenancy bugs:
+  a request routed to the wrong copy reads or writes data no RLS predicate on the other copy protects. Separately, the
+  Worker still built workspace schemas in a background cycle (woken by an API job, with a safety sweep), as the owner login
+  acting as `crewflow`, beside the server path in the create request.
+- **Change (switch):** the switch and every off branch are deleted. `TenantContextService` always resolves a workspace
+  context through `core.workspace_schema_registry` and binds that schema; a context with no workspace binds `core` (the
+  identity tables), exactly as before. `hws-startup-guard` keeps its five invariants, now checked on every start of the API
+  and the Worker. `hws-cutover-policy.ts`, `hws:backfill` (`HwsBackfillService`, its copy-only resolver route
+  `resolveForCutoverCopy`) and their docs are deleted. The registered `0.7.0_HwsCutover` step and its HWS-on logic are kept
+  unchanged (a fresh install records it completed); only its off-mode branch is removed.
+- **Change (provisioning):** the Worker's provisioning cycle, its `crewflow-workspace-provisioning` wake queue (API module,
+  contract, registry entry, consumer), the safety sweep, the cached schema check and `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`
+  are deleted. A workspace schema is built only by `core.provision_workspace` in its owner's own create request; a
+  `CREATING` or `FAILED` workspace is retried only when its owner repeats the same idempotent request (the setup screen does
+  it once per mount; "Try again" after a failure). No background retry anywhere (owner decision). The daily, report-only
+  drift and core-orphan checks move unchanged to `workspace-daily-checks.loops.ts` (same `SET ROLE crewflow` identity, same
+  cluster lease); the start-up identity gate the provisioning boot step had stays with them (session-affinity probe, then one
+  short-lived session runs `actAsProvisioningRole`; a login that cannot act as crewflow refuses to start). The daily
+  `workspace-provisioning-health` scan (counts only) is unchanged and is the stuck-workspace signal. The TypeScript builder
+  `provisionWorkspaceSchema` stays as the parity reference and test-fixture builder, with no runtime caller.
+- **Fail closed on the retired names:** `HWS_RUNTIME_ENABLED` and `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` are on
+  `NEVER_IN_RUNTIME_ENV`: the API, the Worker and the provisioner role refuse to start while either is set, whatever its
+  value ("true" and "300" included; a blank value counts as absent, the rule of the whole list), naming the variable and
+  never echoing the value. `api-prestart.sh` refuses both before Node starts; the compose lint (`compose-owner-login.cjs`)
+  and the image-compose verifier refuse both on any service. Silently ignoring them would let an operator believe a switch
+  they set still means something.
+- **Threats considered:** (1) a request served from the stale `core` copy of a business table: impossible, there is no code
+  path that binds `core` for a workspace context; the old core copies are still in the database (dropped by a follow-up PR,
+  SQL owner-reviewed) and nothing reads them. (2) A missing or not-READY registry row: the resolver refuses
+  (`WorkspaceRoutingError`, fail closed), with no fallback to `core`. (3) An attacker setting the retired switch to force the
+  off path: every process refuses to start. (4) A workspace stuck `CREATING`/`FAILED` because nothing retries it: an
+  availability matter for that one owner, not a disclosure; it stays non-routable, the owner's own request retries it, and the
+  daily health alert counts it. (5) Losing a security check with the Worker cycle: the per-cycle identity re-check guarded the
+  long-lived provisioning session, which no longer exists; the daily checks open a fresh session per run that
+  `actAsProvisioningRole` verifies after `SET ROLE`, and the start-up gate is kept. The server path's five layers
+  (`ManagerWorkspaceService` guard, `assertCallerMayProvision`, the org-scoped ownership read, RLS, the function's own
+  predicate) are unchanged.
+- **Residual:** a workspace whose owner never returns stays `CREATING`/`FAILED` for good (owner decision; health alert
+  only). The posture goldens keep `core.worker_list_pending_workspace_schemas` and crewflow's EXECUTE on the TS-path
+  definers (still used by test fixtures and the fingerprint script); dropping them is a separate, SQL-reviewed change.
+  The seed logbook bug (DECISIONS-PENDING 2026-12-10) is not fixed here.
+- **Tests:** `never-in-runtime-env.spec.ts` (both names refused in api/worker/provisioner, any value, by the in-process guard
+  and api-prestart.sh, value never echoed), `compose-owner-login.test.cjs`, `verify-image-compose.test.cjs`,
+  `hws-startup-guard.spec.ts` (unconditional), `tenant-context.service.spec.ts` / `tenant-context.replica.spec.ts` /
+  `business-tables.spec.ts` (workspace context always resolved; no-workspace context binds `core`),
+  `upgrade-ledger/server-path-structure-level.integration.spec.ts` (NEW: a fresh empty database comes up HWS-only on first
+  start with migrate-on-start and no manual step; a CEO's POST is READY in the request at the code's structure level, drift
+  OK, fingerprint = the declared one), `hws-c3-cutover` (HWS-on cutover unchanged; the retired switch is refused),
+  `workspace-daily-checks.*.spec.ts` and `workspace-daily-checks-owner-login.integration.spec.ts` (identity gate, lease,
+  refused logins), `workspace-schema-ts-builder.integration.spec.ts` (re-homed: an unprovisioned workspace stays CREATING;
+  the builder's safe-error contract). Server-path coverage of the deleted Worker cases: `server-path-provisioning-db`
+  (§12.1, §12.9-§12.16) and `server-path-provisioning-api` (races, lost connection, FAILED retry, restart).
+
 ## 2026-12-09 — Decision 101: a CEO profile with NULL workspace_id sees no workspace data (branch test/d101-ceo-no-workspace; no SQL)
 
 - **Owner rule:** a CEO profile with `workspace_id IS NULL` is allowed, but sees NO workspace data until explicitly given a

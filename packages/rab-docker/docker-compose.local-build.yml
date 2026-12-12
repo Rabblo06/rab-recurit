@@ -80,7 +80,6 @@ services:
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://rab-redis:6379
-      HWS_RUNTIME_ENABLED: "false"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -158,9 +157,6 @@ services:
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://rab-redis:6379
-      HWS_RUNTIME_ENABLED: "false"
-      # Idle-quiet G: the in-process provisioner's SAFETY SWEEP (the API wakes it on demand after each workspace commit).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "300"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

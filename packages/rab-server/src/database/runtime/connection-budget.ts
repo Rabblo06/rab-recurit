@@ -23,7 +23,8 @@
  * Per Worker container, from the code (Phase B audit; file:line in the A3/A4 report):
  *   runtime pool PG_EXPECTED_WORKER_POOL_MAX + direct/lock pool 6 (5 lock-holding scans + 1) + BullMQ scan-lock client 1
  *   + storage-reconcile lock client 1 + in-process provisioner 2 (provisioning client + drift client,
- *   workspace-provisioning.loops.ts; owner-login T4 moved it from a child process into the Worker, on the Worker's login).
+ *   workspace-provisioning.loops.ts; owner-login T4 moved it from a child process into the Worker, on the Worker's login;
+ *   Part C4 removed the provisioning client, so this row now over-counts by one per Worker: kept, a safe upper bound).
  * Boot probes are short-lived and sequential (runtime guard, boot gates, session probe); BOOT_PROBE_ALLOWANCE covers
  * the probes of one starting process plus one operator session.
  *

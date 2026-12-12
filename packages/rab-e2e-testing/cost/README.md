@@ -430,7 +430,7 @@ The results directory receives:
   `TRUSTED_PROXY_CIDRS` set for the load generator's distinct client IPs. Scan, dispatch and notification settings are
   production's (above).
 - **Runtime mode.** `NODE_ENV=development`, because production mode refuses the LOGGER email driver and loopback
-  URLs. The caches are off, at their defaults. `HWS_RUNTIME_ENABLED=false`, and since P0-H `WORKER_SCHEDULER=bullmq`
+  URLs. The caches are off, at their defaults. One schema per workspace (Part C4: the only mode), and since P0-H `WORKER_SCHEDULER=bullmq`
   (production's mode; the old audit and every run before P0-H used `interval`, so idle numbers across that line are not
   like for like).
 - **Postgres** has no CPU limit, so its CPU % is measured, not capped.
