@@ -21,6 +21,10 @@ const ALLOWED_PREFIXES = [
   'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts',
   'database/typeorm/core/upgrade-migration-ledger-sql.spec.ts',
   'modules/manager-workspace/services/manager-workspace.service.ts',
+  // Owner decision 2026-12-12: the dev/QA seed writes its new workspace's is_initial logbook row (refused in production).
+  'command/seed-qa.command.ts',
+  // Owner decision 2026-12-12: the dev-only AI demo seed writes its new workspace's is_initial logbook row (refused in production).
+  'command/seed-ai-demo.command.ts',
 ];
 
 const IMPORT_RE = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"]([^'"]+)['"]/g;
