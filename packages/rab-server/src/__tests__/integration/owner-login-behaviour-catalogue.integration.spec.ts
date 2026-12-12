@@ -84,7 +84,7 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
     );
     expect(m).toEqual({ secure: true, crewflow: true });
     await rolledBack(owner, async () => {
-      await owner.query(`ALTER TABLE core.shift NO FORCE ROW LEVEL SECURITY`);
+      await owner.query(`ALTER TABLE core.staff_role_rate NO FORCE ROW LEVEL SECURITY`);
       await owner.query(`ALTER POLICY user_select ON core."user" USING (true)`);
     });
   });
@@ -222,7 +222,7 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
   it('BC-12: ACCEPTED (owner, 2026-11-05) — no logical backup — row_security = off (what pg_dump sets) is refused for the NOBYPASSRLS owner', async () => {
     await rolledBack(owner, async () => {
       await owner.query('SET LOCAL row_security = off');
-      await expect(owner.query('SELECT count(*) FROM core.shift')).rejects.toThrow(/row-level security/);
+      await expect(owner.query('SELECT count(*) FROM core.staff_role_rate')).rejects.toThrow(/row-level security/);
     });
   });
 

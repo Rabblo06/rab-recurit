@@ -84,7 +84,7 @@ test('the harness roles are configurable (a cluster whose superuser has another 
   expect(summarize(rows, 240, ['rab', 'ci_bootstrap']).topLevelCalls).toBe(summarize(ROWS, 240).topLevelCalls);
 });
 
-test('global claims, the provisioner role switch and core.shift scans have their own families', () => {
+test('global claims, the provisioner role switch and shift scans have their own families', () => {
   expect(family('SELECT * FROM core.worker_claim_email_dispatch($1, $2)')).toBe('global-claim-email');
   expect(family('SELECT * FROM core.worker_claim_push_dispatch($1, $2)')).toBe('global-claim-push');
   expect(family('SELECT * FROM core.worker_claim_realtime_publish($1, $2)')).toBe('global-claim-realtime');
@@ -93,8 +93,11 @@ test('global claims, the provisioner role switch and core.shift scans have their
   expect(family('SET ROLE crewflow')).toBe('provisioner-set-role');
   expect(family('SET LOCAL ROLE crewflow')).toBe('provisioner-set-role');
   expect(family('RESET ROLE')).toBe('framing');
-  expect(family('SELECT s.id FROM core.shift s WHERE s.status = $1')).toBe('shift-scans');
-  expect(family('SELECT "Shift"."id" AS "Shift_id" FROM "core"."shift" "Shift" WHERE "Shift"."id" = $1')).toBe('shift-scans');
+  // §84 C5: the shift table exists only in each workspace's own schema.
+  expect(family('SELECT s.id FROM "workspace_0123456789abcdef0123456789abcdef".shift s WHERE s.status = $1')).toBe('shift-scans');
+  expect(family('SELECT s.id FROM workspace_0123456789abcdef0123456789abcdef.shift s WHERE s.status = $1')).toBe('shift-scans');
+  expect(family('SELECT s.id FROM shift s WHERE s.status = $1')).toBe('shift-scans');
+  expect(family('SELECT "Shift"."id" AS "Shift_id" FROM "workspace_0123456789abcdef0123456789abcdef"."shift" "Shift" WHERE "Shift"."id" = $1')).toBe('shift-scans');
 });
 
 test('classification uses the full statement text, not a display truncation', () => {

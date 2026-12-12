@@ -11,7 +11,7 @@ import { AuthContext, AuthSecuritySnapshot } from '../../engine/core-modules/ten
 import { ShiftTeamService } from '../../modules/attendance/services/shift-team.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
-import { businessTable } from './helpers/hws-fixtures';
+import { businessTable, readyBusinessTables } from './helpers/hws-fixtures';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
@@ -164,8 +164,10 @@ describe('Staff same-shift Teams (real Postgres/RLS/HTTP)', () => {
     await roster(callerToken);
     const rows = await tenant.runInWorkspaceContext(ctx(caller), m => m.query(`SELECT id FROM ${businessTables(m).staff_profile}`));
     expect(rows.map((r: { id: string }) => r.id)).toEqual([caller.profileId]);
-    const none = await tenant.runInTenantContext({ ...ctx(caller), organisationId: null, workspaceId: null }, m => m.query('SELECT id FROM core.staff_profile'));
-    expect(none).toEqual([]);
+    for (const table of await readyBusinessTables(owner, 'staff_profile')) {
+      const none = await tenant.runInTenantContext({ ...ctx(caller), organisationId: null, workspaceId: null }, m => m.query(`SELECT id FROM ${table}`));
+      expect(none).toEqual([]);
+    }
   });
   it.each(['cancelled', 'declined', 'offered', 'completed'])('excludes %s assignments immediately', async status => {
     await tenant.runInWorkspaceContext(ctx(manager), m => m.query(`UPDATE ${businessTables(m).shift_assignment} SET status=$1 WHERE id=$2`, [status, peerAssignment]));

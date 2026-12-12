@@ -97,6 +97,22 @@ function psql(sql) {
   return run(sql);
 }
 
+/**
+ * §84 C5: the staffing rows (shift, staff_profile, venue, attendance, ...) live only in each workspace's own schema
+ * `workspace_<32 hex>`; the old core copies are dropped. The READY workspace schemas, validated by name.
+ */
+function workspaceSchemas() {
+  const list = psql(`select string_agg(schema_name, ',' order by schema_name) from core.workspace_schema_registry where status = 'READY'`).split(',').filter(Boolean);
+  for (const s of list) if (!/^workspace_[0-9a-f]{32}$/.test(s)) throw new Error(`unexpected workspace schema name ${s}`);
+  if (!list.length) throw new Error('no READY workspace schema (run the seed first)');
+  return list;
+}
+/** One relation over every workspace's copy of `table` (superuser reads across tenants, the harness's own measurement). */
+function allWorkspaces(table, schemas = workspaceSchemas()) {
+  if (!/^[a-z_]+$/.test(table)) throw new Error(`bad table name ${table}`);
+  return `(${schemas.map((s) => `select * from "${s}".${table}`).join(' union all ')})`;
+}
+
 function redis(...args) {
   return execFileSync('docker', ['exec', 'costaudit-redis', 'redis-cli', ...args], { encoding: 'utf8', env: dockerEnv, maxBuffer: 1 << 28 }).replace(/\r/g, '').trim();
 }
@@ -154,4 +170,4 @@ const median = (a) => pct(a, 50);
 const writeJson = (name, obj) => { fs.writeFileSync(path.join(OUT, name), JSON.stringify(obj, null, 2)); return path.join(OUT, name); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-module.exports = { BASE, OUT, secrets, dockerEnv, harnessDocker, harnessDockerAsync, assertHarnessContainer, HARNESS_LABEL_ARGS, loginWeb, loginMobile, call, requestLog, psql, redis, redisInfo, cgroupUsec, cgroupMem, noisePng, pct, median, nextIp, authHeaders, writeJson, sleep };
+module.exports = { BASE, OUT, secrets, dockerEnv, harnessDocker, harnessDockerAsync, assertHarnessContainer, HARNESS_LABEL_ARGS, loginWeb, loginMobile, call, requestLog, psql, workspaceSchemas, allWorkspaces, redis, redisInfo, cgroupUsec, cgroupMem, noisePng, pct, median, nextIp, authHeaders, writeJson, sleep };

@@ -55,6 +55,16 @@ node_env() { local s="$1"; shift; COST_SECRETS="$(hostpath "$COST_SECRETS")" COS
 # Superuser psql INSIDE the disposable Postgres container (unix socket; no host client needed, never another DB).
 psql_su() { docker exec -i costaudit-pg psql -X -v ON_ERROR_STOP=1 -U rab -d rab -Atq "$@"; }
 q() { psql_su -c "$1"; }
+# §84 C5: the staffing rows live in each workspace's own schema (the old core copies are dropped). The READY workspace
+# schemas, and one relation over every workspace's copy of a table (the harness's superuser measurement reads).
+ws_schemas() { q "select schema_name from core.workspace_schema_registry where status = 'READY' and schema_name ~ '^workspace_[0-9a-f]{32}\$' order by 1"; }
+ws_all() { # table
+  local t="$1" w sql=""
+  [[ "$t" =~ ^[a-z_]+$ ]] || die "ws_all: bad table name $t"
+  for w in $(ws_schemas); do sql="${sql:+$sql union all }select * from \"$w\".$t"; done
+  [ -n "$sql" ] || die "ws_all: no READY workspace schema (seed first)"
+  printf '(%s)' "$sql"
+}
 # The application's roles as an SQL list ('crewflow_owner','crewflow',...): ONE definition, lib/sql-families.js
 # APPLICATION_ROLES, shared with every JS filter.
 app_roles_sql() { node -e 'process.stdout.write(require(process.argv[1]).APPLICATION_ROLES_SQL)' "$(hostpath "$COST_DIR/lib/sql-families.js")"; }

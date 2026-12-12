@@ -696,6 +696,10 @@ CREATE POLICY shift_tenant ON core.shift
 
 `WITH CHECK` matters as much as `USING` — `USING` alone stops reads but still lets a bug _write_ a row into another tenant. Staff- and venue-scoped tables (attendance, payslip, bank_detail) get a second, tighter predicate layered on top, matching the shape in §7's role matrix — e.g. a staff member's own row, or a venue manager's assigned venues only, `OR`'d with the manager/admin roles. `VENUE_MANAGER` is deliberately absent from the payroll and payslip policies at the SQL level, not just the permission-flag level — venue managers must never reach agency pay data even through a bug.
 
+(2026-12-12, Part C5 §84: workspace business tables such as `shift` now exist only in each workspace's own
+`workspace_<hex>` schema, with the same policy shape; `DropCoreWorkspaceCopies1786724500000` deleted their old `core`
+copies. `core.shift` above is the historical example.)
+
 ### 5.8 Reporting formats (added 2026-08-14)
 
 **Security finding**, used any time a review turns one up:

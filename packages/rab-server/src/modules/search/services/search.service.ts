@@ -6,7 +6,7 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { ResourceScopeService, ResourceScope } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { MemberAccessPolicyService, ObjectAccessPolicy } from '../../identity/member-access/member-access-policy.service';
-import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { boundBusinessSchema, businessTables, CORE_BUSINESS_SCHEMA } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { SearchDto } from '../dto/search.dto';
 import { buildSearchQuery, SearchQuery } from './search-query';
@@ -124,14 +124,18 @@ export class SearchService {
       const venuePolicy = await this.memberAccess.resolveTx(manager, ctx, 'venue');
       const shiftPolicy = await this.memberAccess.resolveTx(manager, ctx, 'shift');
       const delegated = scope.kind === 'owner' && scope.delegated;
+      // §84 C5 / Decision 101: a caller with no workspace is bound to `core`, which holds no workspace table any more, and
+      // sees no workspace data: the staff, shift, offer and venue searches are skipped (the same empty result the RLS on
+      // the dropped core copies gave), never a 42P01.
+      const inWorkspace = boundBusinessSchema(manager) !== CORE_BUSINESS_SCHEMA;
 
       // Sequential on one connection (a transaction's queries are serialised anyway).
-      const staff = canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
+      const staff = inWorkspace && canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
       const managers = canViewManagers ? await this.searchManagers(manager, ctx, query, limit) : [];
-      const shifts = canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
+      const shifts = inWorkspace && canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
       // Offers are not a workspace-member object (members' offer lists are empty too) — never searched for them.
-      const offers = canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
-      const venues = canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
+      const offers = inWorkspace && canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
+      const venues = inWorkspace && canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
 
       return [...staff, ...managers, ...shifts, ...offers, ...venues];
     }, { useReplica: true });

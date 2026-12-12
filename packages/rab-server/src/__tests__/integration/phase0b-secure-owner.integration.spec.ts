@@ -126,7 +126,7 @@ describeIfDb('Phase 0b: rab_secure_owner owns schema core and the helpers it exe
     try {
       await app.query('BEGIN');
       await app.query(`SELECT set_config('rab.organisation_id', gen_random_uuid()::text, true), set_config('rab.workspace_id', gen_random_uuid()::text, true)`);
-      const plan = (await app.query('EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM core.venue')).rows.map((r) => r['QUERY PLAN']).join('\n');
+      const plan = (await app.query('EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM core.staff_role_rate')).rows.map((r) => r['QUERY PLAN']).join('\n');
       expect(plan).toContain("current_setting('rab.organisation_id'");
       expect(plan).not.toMatch(/current_org\(\)/);
       await app.query('ROLLBACK');
@@ -147,7 +147,7 @@ describeIfDb('Phase 0b: rab_secure_owner owns schema core and the helpers it exe
       expect(await sqlState(c, 'ALTER FUNCTION core.immutable_unaccent(text) VOLATILE')).toBe('42501');
       expect(await sqlState(c, 'DROP SCHEMA core CASCADE')).toBe('42501');
       // Its own tenant tables are untouched by Phase 0b (R4 territory): it still owns them.
-      expect((await c.query(`SELECT pg_get_userbyid(relowner) AS o FROM pg_class WHERE oid = 'core.venue'::regclass`)).rows[0].o).toBe('crewflow');
+      expect((await c.query(`SELECT pg_get_userbyid(relowner) AS o FROM pg_class WHERE oid = 'core.staff_role_rate'::regclass`)).rows[0].o).toBe('crewflow');
     });
   });
 

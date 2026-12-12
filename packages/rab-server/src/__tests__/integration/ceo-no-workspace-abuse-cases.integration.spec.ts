@@ -15,6 +15,7 @@ import { workspaceSchemaName } from '../../database/typeorm/workspace-schema/pro
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { countInEveryWorkspace } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { ManagerService } from '../../modules/manager/services/manager.service';
 import { VenueManagerService } from '../../modules/manager/services/venue-manager.service';
@@ -231,7 +232,7 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     it('ABUSE: with only the CEO role, every read and every write is 404 (never 403), nothing of the other Manager returned, nothing changed', async () => {
       await setOverride(null);
       const token = await factory.login(ceo);
-      const venueLinksBefore = await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId]);
+      const venueLinksBefore = await countInEveryWorkspace(admin, 'manager_venue', 'manager_profile_id = $1', [vm.profileId]);
       for (const path of reads()) {
         const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
         expect({ path, status: res.status, leaks: leaks(res.body) }).toEqual({ path, status: 404, leaks: [] });
@@ -240,7 +241,7 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
         const res = await call().set('Authorization', `Bearer ${token}`);
         expect({ name, status: res.status }).toEqual({ name, status: 404 });
       }
-      expect(await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId])).toEqual(venueLinksBefore);
+      expect(await countInEveryWorkspace(admin, 'manager_venue', 'manager_profile_id = $1', [vm.profileId])).toBe(venueLinksBefore);
       expect(await usersCreated()).toBe(0);
     });
 

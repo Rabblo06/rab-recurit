@@ -6,22 +6,34 @@
  *
  *   Release 0.8.0 (strict upgrade from 0.7.0; lead ruling on #353, test restatement): the code version is 0.8.0, and the
  *   child-process start path cannot be pinned to an older one (CREWFLOW_APP_VERSION must equal package.json). So:
- *   - PINNED to 0.7.0: LU-2a, the 0.7.0 upgrade itself (0.6.0-complete -> 0.7.0, HwsCutover with and without the backup),
- *     through the REAL start path IN PROCESS with the code pinned by the testUpgrade seam (Cluster.start070);
- *   - REWRITTEN against a "0.7.0-COMPLETE" baseline (Cluster.build070Complete: a 0.6.0-complete copy that ONE real 0.7.0
- *     start upgraded with a verified backup: cutover done, one activation row, every workspace at level 27,
- *     0.7.0's logbook): LU-2b, LU-4, LU-5, LU-6, LU-7, LU-8, LU-9, LU-10, LU-11, LU-12 (the --force cases), LU-13, LU-14;
+ *   - PINNED to 0.7.0: LU-2a, the 0.7.0 upgrade itself (0.6.0-complete -> 0.7.0), through the REAL start path IN PROCESS
+ *     with the code pinned by the testUpgrade seam (Cluster.start070 / start070Published);
+ *   - REWRITTEN against a "0.7.0-COMPLETE" baseline (Cluster.build070Complete: a 0.6.0-complete copy whose seeded staffing
+ *     rows are in the workspace schemas, that ONE 0.7.0 start upgraded: cutover done, one activation row, every workspace
+ *     at level 27, 0.7.0's logbook): LU-2b, LU-4, LU-5, LU-6, LU-7, LU-8, LU-9, LU-10, LU-11, LU-12 (the --force cases),
+ *     LU-13, LU-14;
  *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database is refused with 65 (behind, serve=false), and LU-16 a database that
- *     is not 0.7.0-complete (0.7.0's cutover refused: no backup marker) is refused with 65;
+ *     is not 0.7.0-complete (0.7.0's cutover refused) is refused with 65;
  *   - UNCHANGED (no version-specific baseline): LU-1, LU-3, LU-12 (superuser, BYPASSRLS).
- *   Every start carries a backup marker the cutover's REAL checks accept (Cluster.backupEnv). No seam skips the cutover.
+ *   §84 C5 (DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration): this code's 0.7.0 HwsCutover is the reduced step: it
+ *   refuses while any old core copy table exists, so a 0.7.0 start of THIS code never completes its cutover (LU-2a, LU-16).
+ *   The published 0.7.0 copied the core rows; that copy is gone from the code. The 0.7.0-complete baseline therefore starts
+ *   from the state the copy left once the core copies are empty (Cluster.buildWorkspaceData060: the seeded rows moved into
+ *   the workspace schemas by a superuser fixture) and runs 0.7.0 with the published step's "nothing to copy" path
+ *   (Cluster.start070Published, which answers the reduced step's table probe only after reading all 23 copies empty).
+ *   C5's own cases: LU-17 (owner rule) a database whose core copies still hold rows and that never cut over: the migration
+ *   refuses with exactly "this database still holds pre-HWS data: run the 0.7.0 cutover first", nothing dropped; LU-18 (R4)
+ *   a statement pointer still naming a core row refuses too; LU-2b the 0.7.0-complete baseline (copies empty) drops them.
+ *   (Fresh install, no data: fresh-install-replay.integration.spec.ts FR-1.)
  *   The 0.6.0 adoption rules themselves are pinned by the pure decision specs (ledger-decision.spec, upgrade-version-check.spec).
  *   LU-1   the code version never adopts: an R254 / R256 history (no logbook) on a production target is refused with 65.
- *   LU-2a  (pinned 0.7.0) from a 0.6.0-complete database: without the backup the cutover step fails (70, serves, nothing
- *          copied); with it one start applies 0.7.0, every step recorded once, every workspace verified at level 27 (lead
- *          decision (e) on a real 0.7.0 schema), seeded core facts identical, a restart adds NO row.
- *   LU-2b  from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0, its one instance step recorded once, every
- *          workspace at the code level, seeded core facts identical, a restart adds NO row.
+ *   LU-2a  (pinned 0.7.0) from a 0.6.0-complete database whose rows are still in core: this code's cutover step refuses
+ *          (CORE_COPIES_PRESENT: 70, serves, nothing written, no activation); from the same database with its rows in the
+ *          workspaces, the published step's path: one start applies 0.7.0, every step recorded once, every workspace
+ *          verified at level 27 (lead decision (e) on a real 0.7.0 schema), seeded facts identical, a restart adds NO row.
+ *   LU-2b  from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0 (DropCoreWorkspaceCopies1786724500000 included:
+ *          the 23 copies and the checkpoint table gone), its one instance step recorded once, every workspace at the code
+ *          level, seeded facts identical, a restart adds NO row.
  *   LU-3   an older history (R254 minus its last four) and a holed one -> 65, nothing applied, no logbook row.
  *   LU-4   a failed upgrade COMMAND -> `failed` attempt 1, the next start attempt 2, fixed -> completed 3; never `started`.
  *   LU-5   a crash inside the migrations step (SIGKILL on the ledger migration's start event) -> no row; the next start
@@ -36,8 +48,12 @@
  *   LU-12  security refusals stay fatal, also under --force: the superuser login, BYPASSRLS, RLS disabled (post-check 68),
  *          NO FORCE (the API boot gate; the migrate child checks ENABLE only).
  *   LU-15  a 0.6.0-complete database under 0.8.0: 65 (behind, serve=false), nothing applied, nothing recorded.
- *   LU-16  a database whose 0.7.0 did not complete (its cutover refused without a backup marker: 70, workspaces pending): 0.8.0
- *          refuses with 65.
+ *   LU-16  a database whose 0.7.0 did not complete (its cutover refused: 70, workspaces pending): 0.8.0 refuses with 65.
+ *   LU-17  §84 C5 owner rule: seeded core rows and no cutover (a 0.6.0-complete database): a migrations-only release step and
+ *          `upgrade --force` both reach DropCoreWorkspaceCopies1786724500000, which refuses with the owner's exact message;
+ *          the migration is not recorded, the 23 copies stay, every seeded fact identical.
+ *   LU-18  §84 C5 R4: a 0.7.0-complete database (copies empty) holding a statement pointer that names a core row: the 0.8.0
+ *          start refuses at the migration (66), nothing dropped; the pointer removed, the next start applies it.
  *          (PG < 16: the container suite, L10, with a real PostgreSQL 15 image.)
  *
  * Gated on b1() (B1's modules on the branch) and an owner-login disposable cluster (crewflow.disposable_cluster=on).
@@ -48,6 +64,7 @@ import { Client } from 'pg';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
+import { CORE_WORKSPACE_COPY_TABLES, DROPPED_OTHER_TABLES, PRE_HWS_DATA_REFUSAL } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { apiBootGateRefusal, b1, EXIT, LedgerRow, loginOf, migrationsStep, Query, urls, withDatabase } from './ledger-contract';
 import { attemptProblems, Cluster, factDifferences, R254_LAST, R256_LAST, V070 } from './ledger-fixtures';
@@ -78,9 +95,17 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   const cl = new Cluster(env.appUrl, env.adminUrl, randomBytes(4).toString('hex'));
   const TPL254 = cl.dbName('tpl254');
   const TPL256 = cl.dbName('tpl256');
-  /** 0.6.0-complete (every 0.6.0 migration, 0.6.0's logbook), and 0.7.0-complete (that, upgraded by ONE real 0.7.0 start). */
+  /**
+   * 0.6.0-complete (every 0.6.0 migration, 0.6.0's logbook, the seeded rows in the core copies); the same with the seeded
+   * staffing rows moved into the workspace schemas (§84 C5); and 0.7.0-complete (that, upgraded by ONE 0.7.0 start).
+   */
   const TPL060 = cl.dbName('tpl060');
+  const TPL060W = cl.dbName('tpl060w');
   const TPL070 = cl.dbName('tpl070');
+  const C5 = 'DropCoreWorkspaceCopies1786724500000';
+  /** The 23 old core copies and the checkpoint table that still exist in `db` (superuser catalog read). */
+  const coreCopiesLeft = async (db: string) =>
+    (await cl.admin<{ t: string }>(db, `SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL ORDER BY 1`, [[...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES]])).map((r) => r.t);
   const V = B1.currentVersion;
   const commands = B1.upgradeCommands();
   /** §78: 0.8.0's organisation command's instance step (§75 StaffDocumentPermissionsBackfill). */
@@ -123,7 +148,10 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect([await cl.ledgerExists(TPL254), await cl.ledgerExists(TPL256)]).toEqual([false, false]);
     expect(V).toBe('0.8.0');
     await cl.build060Complete(TPL060);
-    await cl.build070Complete(TPL070, TPL060);
+    expect((await cl.nonEmptyCoreCopies(TPL060)).length).toBeGreaterThan(0);
+    await cl.buildWorkspaceData060(TPL060W, TPL060);
+    await cl.build070Complete(TPL070, TPL060W);
+    expect(await cl.nonEmptyCoreCopies(TPL070)).toEqual([]);
     // The 0.8.0 start of a 0.7.0-complete copy has migrations to apply (0.8.0's own), for the migrations-step cases.
     const names070 = await cl.migrationNames(TPL070);
     expect(codeMigrationNames().filter((n) => !names070.includes(n)).length).toBeGreaterThan(0);
@@ -131,17 +159,10 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
   afterAll(async () => {
     await cl.dropAll();
-    cl.removeBackups();
   });
 
-  /** Per database: the backup marker env (made once, the first time a start needs it). */
-  const backups = new Map<string, Record<string, string>>();
-  const backupOf = async (db: string) => {
-    if (!backups.has(db)) backups.set(db, { ...(await cl.backupEnv(db)) });
-    return backups.get(db)!;
-  };
-  /** The start path with this database's verified backup marker (the HwsCutover refuses to copy without one). */
-  const start = async (db: string, opts: Parameters<typeof B1.start>[1] = {}) => B1.start(db, { ...opts, env: { ...(await backupOf(db)), ...(opts?.env ?? {}) } });
+  /** The start path (§84 C5: no backup marker any more; the reduced cutover copies nothing). */
+  const start = async (db: string, opts: Parameters<typeof B1.start>[1] = {}) => B1.start(db, opts);
   /** A per-case copy of a template (default: 0.7.0-complete, what 0.8.0 upgrades from). */
   async function from070(kind: string, template: string = TPL070): Promise<string> {
     const db = cl.dbName(kind);
@@ -173,43 +194,56 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     });
   }
 
-  it('LU-2a (pinned to 0.7.0) from a 0.6.0-complete database: no backup -> the cutover step fails (70, serves); with it one 0.7.0 start applies 0.7.0, every step once, every workspace verified at level 27, core facts identical, a restart adds nothing', async () => {
-    const db = await from070('from060', TPL060);
-    const before = { facts: await cl.facts(db), ids: ids(await cl.ledger(db)) };
+  it('LU-2a (pinned to 0.7.0) rows still in core: the cutover step refuses (CORE_COPIES_PRESENT, 70, nothing written); rows in the workspaces: one 0.7.0 start applies 0.7.0, every step once, every workspace verified at level 27, facts identical, a restart adds nothing', async () => {
     const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
     expect(cutoverStep).toBeTruthy();
+    // This code's reduced step, on a database whose seeded rows are still in the core copies: refused before anything is
+    // written (no activation, no state, nothing moved); the step is recorded failed and the API serves (70).
+    const inCore = await from070('from060core', TPL060);
+    const coreFacts = await cl.facts(inCore);
+    const refused = await cl.start070(inCore);
+    expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
+    expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep, errorName: 'HwsCutoverRefused' });
+    const failedRow = await cl.admin<{ m: string }>(inCore, 'SELECT error_message AS m FROM core.upgrade_migration WHERE name = $1', [cutoverStep]);
+    expect(failedRow).toHaveLength(1);
+    expect(failedRow[0]!.m).toMatch(/old core copy table\(s\) still exist/);
+    expect(of(await cl.ledger(inCore), cutoverStep)).toEqual([['failed', 1]]);
+    expect(await cl.admin(inCore, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    expect(await cl.admin(inCore, 'SELECT count(*)::int AS n FROM core.hws_cutover_state')).toEqual([{ n: 0 }]);
+    expect(factDifferences(coreFacts, await cl.facts(inCore))).toEqual([]);
+    expect(await complete(inCore, V070)).toBe(false);
+
+    // The same database with its staffing rows in the workspaces (core copies empty): the published step's path.
+    const db = await from070('from060', TPL060W);
+    const before = { facts: await cl.facts(db), ids: ids(await cl.ledger(db)) };
+    // The move kept every seeded fact (data-facts.sql reads core and the workspaces together).
+    expect(factDifferences(coreFacts, before.facts)).toEqual([]);
     const workspaces = (await cl.admin<{ id: string }>(db, 'SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).map((r) => r.id);
     expect(workspaces.length).toBeGreaterThan(0);
-    // Without the backup marker: the cutover refuses to copy (owner rule), the step fails, the API serves (70).
-    const refused = await cl.start070(db);
-    expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
-    expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
-    expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
-    // With the verified backup: the release completes in one start.
-    const first = await cl.start070(db, await backupOf(db));
+    const first = await cl.start070Published(db);
     expect([first.outcome, first.serve]).toEqual(['ok', true]);
     expect(first.upgrade).toMatchObject({ codeVersion: V070, adoptedFrom: null, forced: false });
     const rows = await cl.ledger(db);
     expect(instanceInitial(rows)).toEqual([]);
     expect(of(rows, migrationsStep(V070))).toEqual([['completed', 1]]);
-    expect(of(rows, cutoverStep)).toEqual([['failed', 1], ['completed', 2]]);
+    expect(of(rows, cutoverStep)).toEqual([['completed', 1]]);
     expect(attemptProblems(rows)).toEqual([]);
     expect(await complete(db, V070)).toBe(true);
-    // Lead decision (e), on a real 0.7.0 schema: the level-22 workspaces 0.6.0 provisioned are verified (no column gap
-    // below 0.7.0's core columns) and the workspace pass brings each to 0.7.0's level 27.
+    // Lead decision (e), on a real 0.7.0 schema: the level-22 workspaces 0.6.0 provisioned are verified and the workspace
+    // pass brings each to 0.7.0's level 27.
     expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
     expect(
       await cl.admin(db, `SELECT r.module_version, r.status, s.state FROM core.workspace_schema_registry r LEFT JOIN core.hws_cutover_state s USING (workspace_id) WHERE r.workspace_id = ANY ($1::uuid[]) ORDER BY r.workspace_id`, [workspaces]),
     ).toEqual(workspaces.map(() => ({ module_version: 27, status: 'READY', state: 'verified' })));
-    // The core copies are never written by the cutover: every seeded fact is identical, except the ONE insert-only audit
-    // record per verified workspace the cutover writes by design (C3: workspace.hws_cutover_verified; one per seeded org).
+    // Every seeded fact is identical, except the ONE insert-only audit record per verified workspace the cutover writes by
+    // design (C3: workspace.hws_cutover_verified; one per seeded org).
     const diff = factDifferences(before.facts, await cl.facts(db));
     expect(diff.filter((d) => !d.startsWith('rows|audit_log|'))).toEqual([]);
     expect(diff.filter((d) => d.startsWith('rows|audit_log|')).map((d) => d.replace(/^(rows\|audit_log\|[^:]+): 0:- -> 1:[0-9a-f]{32}$/, '$1 +1'))).toEqual(
       diff.filter((d) => d.startsWith('rows|audit_log|')).map((d) => `${d.split(':')[0]} +1`),
     );
     expect(before.ids.every((id) => ids(rows).includes(id))).toBe(true);
-    const again = await cl.start070(db, await backupOf(db));
+    const again = await cl.start070Published(db);
     expect([again.outcome, again.serve]).toEqual(['ok', true]);
     expect(ids(await cl.ledger(db))).toEqual(ids(rows));
   });
@@ -225,6 +259,9 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     const pending = codeMigrationNames().filter((n) => !before.names.includes(n));
     expect(pending.length).toBeGreaterThan(0);
     expect(await cl.migrationNames(db)).toEqual([...before.names, ...pending]);
+    // §84 C5: the copies were empty, so 0.8.0's DropCoreWorkspaceCopies1786724500000 dropped them (and the checkpoint table).
+    expect(pending).toContain(C5);
+    expect(await coreCopiesLeft(db)).toEqual([]);
     const rows = await cl.ledger(db);
     expect(instanceInitial(rows)).toEqual([]);
     // §78: 0.8.0's one instance command is the organisation command StaffDocumentPermissionsBackfill (§75); its instance row
@@ -278,17 +315,16 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
     expect(cutoverStep).toBeTruthy();
     expect((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.manager_workspace'))[0].n).toBeGreaterThan(0);
-    // The real 0.7.0 start on this POPULATED database without its verified backup marker: the cutover refuses to copy (the
-    // owner rule, as in LU-2a), the step is recorded failed, the API serves (70), nothing is copied; so 0.7.0 is not
-    // complete. (Part C4: the former way to get here, the HWS-off refusal, is gone with the off path; the state and
-    // every assertion below are unchanged.)
+    // A 0.7.0 start of this code on this POPULATED database: the reduced cutover refuses (the old core copies exist, as in
+    // LU-2a), the step is recorded failed, the API serves (70), nothing is written; so 0.7.0 is not complete. (§84 C5: the
+    // former refusal here, no backup marker, went with the copy; the state and the 0.8.0 assertions below are unchanged.)
     const refused = await cl.start070(db);
     expect([refused.outcome, refused.serve]).toEqual(['degradedContinue', true]);
     expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep });
     expect(of(await cl.ledger(db), cutoverStep)).toEqual([['failed', 1]]);
-    // The 0.7.0 step writes its one-way sentinel (step 0) before the backup check, so the refusal leaves exactly one row.
+    // The reduced step refuses before its one-way sentinel (step 0), so the refusal leaves no activation row.
     const sentinelAfterRefusal = await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
-    expect(sentinelAfterRefusal).toEqual([{ n: 1 }]);
+    expect(sentinelAfterRefusal).toEqual([{ n: 0 }]);
     expect(await complete(db, V070)).toBe(false);
     const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)) };
     const out = await start(db);
@@ -297,6 +333,46 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(ids(await cl.ledger(db))).toEqual(before.ledger);
     // Nothing applied by the refused 0.8.0 start: the activation count is the one the 0.7.0 refusal left.
     expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual(sentinelAfterRefusal);
+  });
+
+  // ---------------------------------------------------------------------------------------------- LU-17 / LU-18 (§84 C5)
+  it('LU-17 §84 C5 owner rule: core rows and no cutover -> DropCoreWorkspaceCopies refuses with the exact message, nothing dropped, facts identical (deploy-prepare and upgrade --force)', async () => {
+    // A migrations-only release step (deploy-prepare: no version gate, no logbook hooks) on a 0.6.0-complete database whose
+    // seeded rows are in the core copies and that never ran a cutover (no activation, no state).
+    const db = await from070('c5core', TPL060);
+    expect(await cl.admin(db, 'SELECT (SELECT count(*) FROM core.hws_cutover_activation)::int AS a, (SELECT count(*) FROM core.hws_cutover_state)::int AS s')).toEqual([{ a: 0, s: 0 }]);
+    const before = { facts: await cl.facts(db) };
+    // deploy-prepare propagates a failed migration (its CLI exits non-zero): the refusal is the owner's exact message.
+    await expect(cl.deployPrepare(db)).rejects.toThrow(PRE_HWS_DATA_REFUSAL);
+    expect(await cl.migrationNames(db)).toEqual(appliedBefore(await cl.migrationNames(TPL060), C5));
+    // Nothing dropped: every copy (0.8.0's two new ones created by the migrations before it) and the checkpoint table remain.
+    expect(await coreCopiesLeft(db)).toEqual([...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES].sort());
+    expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
+    // The forced start path reaches the same migration and is refused the same way (66: a migration failed, never serves).
+    const forced = await B1.forceUpgrade(db);
+    expect(forced.exitCode).toBe(EXIT.migrationFailed);
+    expect(forced.lines.some((l) => l.includes(PRE_HWS_DATA_REFUSAL))).toBe(true);
+    expect(await cl.migrationNames(db)).not.toContain(C5);
+    expect(await cl.nonEmptyCoreCopies(db)).not.toEqual([]);
+    expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
+  });
+
+  it('LU-18 §84 C5 R4: a statement pointer that still names a core row refuses the drop (66), nothing dropped; removed, the next start applies it', async () => {
+    const db = await from070('c5pointer');
+    expect(await cl.nonEmptyCoreCopies(db)).toEqual([]);
+    const [{ org, ws }] = await cl.admin<{ org: string; ws: string }>(db, "SELECT w.organisation_id::text AS org, w.id::text AS ws FROM core.manager_workspace w JOIN core.organisation o ON o.id = w.organisation_id WHERE o.slug = 'dot-seed-a'");
+    await cl.admin(db, "INSERT INTO core.worker_dispatch_pointer (queue, subject_id, organisation_id, workspace_id, due_at, source_schema) VALUES ('statement', gen_random_uuid(), $1::uuid, $2::uuid, now(), 'core')", [org, ws]);
+    const before = await cl.migrationNames(db);
+    const refused = await start(db);
+    expect([refused.exitCode, refused.serve]).toEqual([EXIT.migrationFailed, false]);
+    expect(refused.lines.join('\n')).toMatch(/statement pointer\(s\) to core rows/);
+    expect(await cl.migrationNames(db)).toEqual(appliedBefore(before, C5));
+    expect(await coreCopiesLeft(db)).not.toEqual([]);
+    await cl.admin(db, "DELETE FROM core.worker_dispatch_pointer WHERE source_schema = 'core'");
+    const applied = await start(db);
+    expect([applied.exitCode, applied.serve]).toEqual([EXIT.ok, true]);
+    expect(await cl.migrationNames(db)).toContain(C5);
+    expect(await coreCopiesLeft(db)).toEqual([]);
   });
 
   // ------------------------------------------------------------------------------------------------------------ LU-3
@@ -412,8 +488,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   // ------------------------------------------------------------------------------------------------------------ LU-6
   it('LU-6 two starts at once never duplicate an attempt (the count is taken under the migration lock)', async () => {
     const db = await from070('race');
-    const env = await backupOf(db);
-    const [a, b] = await Promise.all([B1.start(db, { env }), B1.start(db, { env })]);
+    const [a, b] = await Promise.all([B1.start(db), B1.start(db)]);
     expect([a.serve, b.serve]).toEqual([true, true]);
     const rows = await cl.ledger(db);
     expect(attemptProblems(rows)).toEqual([]);
@@ -424,7 +499,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   it('LU-6 two FAILING starts at once: attempts 1 and 2, never two attempt-1 rows', async () => {
     const command = lastCommand();
     const db = await from070('racefail');
-    const env = { ...(await backupOf(db)), ...failEnv };
+    const env = { ...failEnv };
     await Promise.all([B1.start(db, { env }), B1.start(db, { env })]);
     expect(of(await cl.ledger(db), command).map((x) => x[1]).sort()).toEqual([1, 2]);
     expect(attemptProblems(await cl.ledger(db))).toEqual([]);
@@ -478,7 +553,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       expect(await cl.migrationNames(db)).toEqual(before.names);
       expect(ids(await cl.ledger(db))).toEqual(before.ledger);
 
-      const forced = await B1.forceUpgrade(db, { env: await backupOf(db) });
+      const forced = await B1.forceUpgrade(db);
       expect(forced.exitCode).toBe(EXIT.ok);
       const added = (await cl.ledger(db)).filter((r) => !before.ledger.includes(r.id));
       expect(added.length).toBeGreaterThan(0);
@@ -531,7 +606,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
 
     it('LU-12 --force never skips a security refusal: RLS disabled on a tenant table -> the post-check refuses (68), nothing completed', async () => {
       const db = await skippedRelease('forcesec');
-      await cl.admin(db, 'ALTER TABLE core.payroll_record DISABLE ROW LEVEL SECURITY');
+      await cl.admin(db, 'ALTER TABLE core.payroll_adjustment DISABLE ROW LEVEL SECURITY');
       const before = ids(await cl.ledger(db));
       const out = await B1.forceUpgrade(db);
       expect(out.exitCode).toBe(EXIT.postCheck);
@@ -541,7 +616,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       expect(await apiBootGateRefusal(db)).toBe('force-rls');
       // A FORCED run that failed does not open the previous-version check for normal starts (its rows are forced):
       // repaired, a normal start is still refused 65 and needs --force again.
-      await cl.admin(db, 'ALTER TABLE core.payroll_record ENABLE ROW LEVEL SECURITY');
+      await cl.admin(db, 'ALTER TABLE core.payroll_adjustment ENABLE ROW LEVEL SECURITY');
       const normal = await B1.start(db);
       expect([normal.exitCode, normal.serve]).toEqual([EXIT.behind, false]);
     });
@@ -551,7 +626,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       // Worker boot gate (database-boot-gate-rules.ts assertForceRlsGate, main.js after the child). --force skips neither:
       // the start is refused at the gate whatever the upgrade did.
       const db = await skippedRelease('forcenoforce');
-      await cl.admin(db, 'ALTER TABLE core.payroll_record NO FORCE ROW LEVEL SECURITY');
+      await cl.admin(db, 'ALTER TABLE core.payroll_adjustment NO FORCE ROW LEVEL SECURITY');
       expect(await apiBootGateRefusal(db)).toBe('force-rls');
       const out = await B1.forceUpgrade(db);
       expect([EXIT.ok, EXIT.postCheck]).toContain(out.exitCode);
@@ -573,7 +648,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(await apiBootGateRefusal(db)).toBeNull();
     // A loosened known security object: the start is refused at the API boot gate (the FORCE spot check), with or without
     // a successful migrate child.
-    await cl.admin(db, 'ALTER TABLE core.payroll_record NO FORCE ROW LEVEL SECURITY');
+    await cl.admin(db, 'ALTER TABLE core.payroll_adjustment NO FORCE ROW LEVEL SECURITY');
     const child = await B1.start(db);
     expect([EXIT.ok, EXIT.postCheck]).toContain(child.exitCode);
     expect(await apiBootGateRefusal(db)).toBe('force-rls');

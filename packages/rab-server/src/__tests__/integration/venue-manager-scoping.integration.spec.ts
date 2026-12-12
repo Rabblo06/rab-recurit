@@ -24,7 +24,7 @@ import { BootstrapTimer } from './helpers/bootstrap-trace';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessSchema, businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTableOf, readyBusinessTables, siblingTable } from './helpers/hws-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
@@ -1736,7 +1736,7 @@ describeIfDb('venue manager scoping (integration)', () => {
     it('shift_staff_review returns zero rows with no tenant context, and RLS hides a review from a manager outside the shift scope', async () => {
       const s = await seedReviewable();
       expect((await review(s.vmToken, s.shift1, s.staff).send(ratings)).status).toBe(200);
-      expect(await dataSource.query(`SELECT id FROM core.shift_staff_review`)).toHaveLength(0);
+      for (const table of await readyBusinessTables(adminDataSource, 'shift_staff_review')) expect(await dataSource.query(`SELECT id FROM ${table}`)).toHaveLength(0);
       const [{ id: workspaceId }] = await adminDataSource.query(`SELECT workspace_id AS id FROM ${await businessTableOf(adminDataSource, 'shift', s.shift1)} WHERE id = $1`, [s.shift1]);
       const stranger = await tenantContext.runInTenantContext({ organisationId: s.organisation.id, workspaceId, userId: randomUUID(), role: '' },
         (m) => m.query(`SELECT id FROM ${businessTables(m).shift_staff_review} WHERE shift_id = $1`, [s.shift1]));

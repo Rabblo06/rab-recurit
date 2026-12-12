@@ -131,6 +131,13 @@ const files = (extra = []) => ['--env-file', EMPTY_ENV_FILE, '-p', PROJECT, '--p
 const compose = (args, opts = {}) => docker(['compose', ...files(opts.extra), ...args], opts);
 const psql = (sql, opts = {}) => compose(['exec', '-T', 'pg', 'psql', '-U', 'rab', '-d', 'rab', '-v', 'ON_ERROR_STOP=1', '-qAt'], { input: sql, quiet: opts.quiet, timeout: 60_000 });
 const sql1 = (sql) => psql(sql, { quiet: true }).out.trim();
+/** §84 C5: the READY workspace schema that holds the QA fixture venue (the old core copies, core.venue included, are dropped). */
+function qaVenueSchema() {
+  const probe = sql1(`SELECT string_agg(format('SELECT %L FROM %I.venue WHERE name = %L', schema_name, schema_name, 'ADOLPHUS QA Venue'), ' UNION ALL ') FROM core.workspace_schema_registry WHERE status = 'READY' AND schema_name ~ '^workspace_[0-9a-f]{32}$'`);
+  const w = probe ? sql1(probe).split('\n')[0] : '';
+  if (!/^workspace_[0-9a-f]{32}$/.test(w)) throw new Error('the QA fixture venue is in no READY workspace schema');
+  return w;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(label, predicate, timeoutMs, everyMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -438,13 +445,14 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     assert(boot.code === 0 && /Platform Admin bootstrapped/.test(boot.out), 'bootstrap-admin failed');
     const seed = cli('seed', `postgres://crewflow_app:${SECRETS.S_APP_PASSWORD}@pg:5432/rab`, { SEED_QA_PASSWORD: SECRETS.S_FIXTURE_PASSWORD }, ['seed-qa', '--admin-email', admin]);
     assert(/Seeded QA fixture/.test(seed.out), 'seed-qa fixture failed');
-    const ids = sql1(`SELECT v.id || '|' || v.organisation_id || '|' || v.workspace_id || '|' || (SELECT id FROM core.job_role WHERE organisation_id = v.organisation_id LIMIT 1) || '|' || (SELECT id FROM core."user" WHERE email = 'manager.qa@example.test') FROM core.venue v WHERE v.name = 'ADOLPHUS QA Venue' LIMIT 1`).split('|');
+    const W = qaVenueSchema();
+    const ids = sql1(`SELECT v.id || '|' || v.organisation_id || '|' || v.workspace_id || '|' || (SELECT id FROM "${W}".job_role WHERE organisation_id = v.organisation_id LIMIT 1) || '|' || (SELECT id FROM core."user" WHERE email = 'manager.qa@example.test') FROM "${W}".venue v WHERE v.name = 'ADOLPHUS QA Venue' LIMIT 1`).split('|');
     const [venueId, orgId, wsId, jobRoleId, managerId] = ids;
-    const shiftId = sql1(`SELECT set_config('rab.organisation_id','${orgId}',false); INSERT INTO core.shift(organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by, published_at)
+    const shiftId = sql1(`SELECT set_config('rab.organisation_id','${orgId}',false); INSERT INTO "${W}".shift(organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by, published_at)
       VALUES ('${orgId}', '${wsId}', '${venueId}', '${jobRoleId}', now() + interval '20 minutes', now() + interval '4 hours', 1, 1200, 'open', '${managerId}', now()) RETURNING id;`).split('\n').pop();
     write(`fixture shift ${shiftId} (organisation ${orgId})`);
     compose(['restart', '-t', '60', 'rab-worker']); // the scheduler runs its first cycle at start
-    await waitFor('report ready', () => /^ready\|true$/.test(sql1(`SELECT status || '|' || (pre_shift_pdf_generated_at IS NOT NULL) FROM core.shift_report WHERE shift_id = '${shiftId}'`)), 300_000, 3000);
+    await waitFor('report ready', () => /^ready\|true$/.test(sql1(`SELECT status || '|' || (pre_shift_pdf_generated_at IS NOT NULL) FROM "${W}".shift_report WHERE shift_id = '${shiftId}'`)), 300_000, 3000);
     const file = sql1(`SELECT sf.status || '|' || coalesce(sf.size_bytes::text,'?') || '|' || sf.object_key FROM core.stored_file sf WHERE sf.organisation_id = '${orgId}' AND sf.mime_type = 'application/pdf' ORDER BY sf.created_at DESC LIMIT 1`);
     const [status, size, key] = file.split('|');
     const cols = sql1("SELECT string_agg(data_type, ' ') FROM information_schema.columns WHERE table_schema = 'core' AND table_name = 'stored_file'");

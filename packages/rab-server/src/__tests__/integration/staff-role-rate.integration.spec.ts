@@ -1077,10 +1077,7 @@ describeIfDb(
      * transaction that is rolled back (nothing persists): the tenant GUCs bound, the cutover state set, a shift planted in
      * that transaction (session_replication_role = replica skips the foreign keys of the planted row), then the definer.
      */
-    const inCutoverState = async (
-      state: 'verified' | 'started',
-      plantIn: 'core' | 'workspace',
-    ) => {
+    const inCutoverState = async (state: 'verified' | 'started') => {
       const qr = admin.createQueryRunner();
       await qr.connect();
       await qr.startTransaction();
@@ -1095,10 +1092,7 @@ describeIfDb(
           [a.workspaceId, a.organisationId, state],
         );
         await qr.query(`SET LOCAL session_replication_role = replica`);
-        const table =
-          plantIn === 'core'
-            ? 'core.shift'
-            : businessTable(a.workspaceId!, 'shift');
+        const table = businessTable(a.workspaceId!, 'shift');
         const [{ id }] = await qr.query(
           `INSERT INTO ${table} (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, created_by, status)
            VALUES ($1, $2, $3, $4, now() + interval '30 days', now() + interval '30 days 2 hours', 1, 1500, $5, 'draft') RETURNING id`,
@@ -1125,13 +1119,10 @@ describeIfDb(
     };
 
     it(
-      'L1 cut over (verified): a shift planted in the CORE copy is refused; only the workspace copy counts',
+      'L1 cut over (verified): the workspace copy counts (§84 C5 dropped the core copy)',
       async () => {
-        expect(await inCutoverState('verified', 'core')).toEqual({
-          code: '42501',
-          marked: 0,
-        });
-        expect(await inCutoverState('verified', 'workspace')).toEqual({
+        expect((await admin.query(`SELECT to_regclass('core.shift') AS r`))[0].r).toBeNull();
+        expect(await inCutoverState('verified')).toEqual({
           code: undefined,
           marked: 1,
         });
@@ -1141,7 +1132,7 @@ describeIfDb(
     it(
       'L1 mid-upgrade (started): refused (42501) even for a shift in the workspace copy',
       async () => {
-        expect(await inCutoverState('started', 'workspace')).toEqual({
+        expect(await inCutoverState('started')).toEqual({
           code: '42501',
           marked: 0,
         });

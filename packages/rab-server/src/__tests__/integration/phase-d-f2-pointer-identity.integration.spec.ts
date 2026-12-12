@@ -8,11 +8,10 @@ import { integrationTestDatabase, integrationTestDatabaseReady } from '../../dat
 
 /**
  * Phase D, finding F2 (owner-approved 2026-11-01, option C; migration StatementPointerPhysicalIdentity1786721350000).
- * A payroll_record can exist twice with ONE id and ONE workspace: in core and in workspace_<hex> (the HWS backfill keeps
- * ids). A dispatch pointer must belong to exactly one physical row, so a write to one copy (terminal update, delete,
- * backfill rollback, TRUNCATE core) never removes the pointer another copy still needs, and a record id reused in
- * another workspace never touches that workspace's pointer. Written failing-first against the approved
- * `(queue, subject_id)` key.
+ * A dispatch pointer belongs to exactly one physical row, so a record id reused in another workspace never touches that
+ * workspace's pointer, and a generated statement retires only its own workspace's copies. Written failing-first against the
+ * approved `(queue, subject_id)` key. §84 C5 dropped core.payroll_record: the cases of a record held twice in one workspace
+ * (core + workspace_<hex>, the HWS backfill's copy) went with it.
  *
  * OPT-IN (PHASE_D_SQL_APPROVED=true and TEST_DATABASE_WORKER_URL on the same disposable database). Synthetic payroll rows
  * are written by the bootstrap superuser inside transactions that are ALWAYS rolled back, with only the FOREIGN KEY / guard
@@ -95,40 +94,6 @@ describeIfApproved('Phase D F2: dispatch-pointer identity is the physical source
     for (const c of [app, worker, admin]) await c?.end().catch(() => undefined);
   });
 
-  it('(a) a stale copy made terminal does not remove the live copy\'s pointer (core + workspace copy, one id)', async () => {
-    const id = randomUUID();
-    const wsT = `${a.schema}.payroll_record`;
-    await rolledBackPayroll(['core.payroll_record', wsT], async () => {
-      await insertDue('core.payroll_record', a, id);
-      await insertDue(wsT, a, id); // the HWS backfill copy: same id, same workspace
-      expect((await pointers(id)).length).toBe(2); // one pointer per physical row
-      await makeTerminal('core.payroll_record', id); // the stale core copy ends
-      expect(await pointers(id)).toEqual([{ workspace_id: a.id, due: true }]); // the live copy keeps its pointer
-    });
-  });
-
-  it('(b) the backfill rollback deleting the workspace copy does not remove the core copy\'s pointer', async () => {
-    const id = randomUUID();
-    const wsT = `${a.schema}.payroll_record`;
-    await rolledBackPayroll(['core.payroll_record', wsT], async () => {
-      await insertDue('core.payroll_record', a, id);
-      await insertDue(wsT, a, id);
-      await admin.query(`DELETE FROM ${wsT} WHERE id = $1`, [id]); // privileged-copy.ts rollback path
-      expect(await pointers(id)).toEqual([{ workspace_id: a.id, due: true }]);
-    });
-  });
-
-  it('(c) TRUNCATE core.payroll_record removes only core-source pointers; a workspace copy keeps its pointer', async () => {
-    const id = randomUUID();
-    const wsT = `${a.schema}.payroll_record`;
-    await rolledBackPayroll(['core.payroll_record', wsT], async () => {
-      await insertDue('core.payroll_record', a, id);
-      await insertDue(wsT, a, id);
-      await admin.query('TRUNCATE core.payroll_record CASCADE');
-      expect(await pointers(id)).toEqual([{ workspace_id: a.id, due: true }]);
-    });
-  });
-
   it('(d) an id reused in another workspace gets its own pointer; its delete or terminal update never touches the first', async () => {
     const id = randomUUID();
     const aT = `${a.schema}.payroll_record`;
@@ -144,45 +109,14 @@ describeIfApproved('Phase D F2: dispatch-pointer identity is the physical source
     });
   });
 
-  it('claim: two copies of one record (two sources) are each claimed exactly once, each with its own token', async () => {
-    const id = randomUUID();
-    const wsT = `${a.schema}.payroll_record`;
-    await rolledBackPayroll(['core.payroll_record', wsT], async () => {
-      await insertDue('core.payroll_record', a, id);
-      await insertDue(wsT, a, id);
-      // As the Worker login, inside the same (rolled-back) transaction; loop because other organisations' due rows may come first.
-      await admin.query('SET LOCAL ROLE crewflow_worker');
-      const mine: Array<{ subject_id: string; claim_token: string }> = [];
-      for (let i = 0; i < 20 && mine.length < 2; i += 1) {
-        const { rows } = await admin.query('SELECT * FROM core.worker_claim_statement_dispatch(200)');
-        mine.push(...rows.filter((r) => r.subject_id === id));
-        if (rows.length === 0) break;
-      }
-      await admin.query('RESET ROLE');
-      expect(mine).toHaveLength(2);
-      expect(new Set(mine.map((r) => r.claim_token)).size).toBe(2);
-      const { rows: after } = await admin.query(
-        `SELECT source_schema, claim_count, claim_token FROM core.worker_dispatch_pointer
-          WHERE queue = 'statement' AND subject_id = $1 ORDER BY source_schema`,
-        [id],
-      );
-      expect(after.map((r) => [r.source_schema, r.claim_count])).toEqual([
-        ['core', 1],
-        [a.schema, 1],
-      ]);
-      expect(new Set(after.map((r) => r.claim_token))).toEqual(new Set(mine.map((r) => r.claim_token)));
-    });
-  });
-
   it('sibling retirement: a generated statement retires the same record\'s other copies in the SAME workspace only', async () => {
     const id = randomUUID();
     const aT = `${a.schema}.payroll_record`;
     const bT = `${b.schema}.payroll_record`;
-    await rolledBackPayroll(['core.payroll_record', aT, bT], async () => {
-      await insertDue('core.payroll_record', a, id); // stale core copy of A's record
-      await insertDue(aT, a, id); // live copy
+    await rolledBackPayroll([aT, bT], async () => {
+      await insertDue(aT, a, id); // A's record
       await insertDue(bT, b, id); // another workspace reusing the id
-      expect(await pointers(id)).toHaveLength(3);
+      expect(await pointers(id)).toHaveLength(2);
       await admin.query(
         `UPDATE ${aT} SET statement_status = 'generated', statement_file_id = gen_random_uuid(), statement_generated_at = now(), updated_at = now() WHERE id = $1`,
         [id],

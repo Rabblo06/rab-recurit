@@ -39,10 +39,10 @@ describe('payroll maker-checker backstop SQL (decision 5)', () => {
     expect(payrollRecordGuardSql(PAYROLL_RECORD_GUARD_BODY_AFTER)).not.toMatch(/SECURITY DEFINER|OWNER TO|GRANT|REVOKE/);
   });
 
-  it('the semantic goldens (PG 16 / 17 / 18) pin the new body; the run policy is unchanged in this PR', () => {
+  it('the semantic goldens (PG 16 / 17 / 18) pin the new body; §84 C5: no core payroll_run policy is left', () => {
     for (const golden of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
       expect(golden.some((l) => l.startsWith('function|payroll_record_guard()|owner=crewflow|definer=false|') && l.endsWith(`|body=${H.guardBodyAfter}`))).toBe(true);
-      expect(golden).toContain('policy|payroll_run|payroll_run_update|PERMISSIVE|public|w|using=de27c66e727763f94d047d16e9656077|check=de27c66e727763f94d047d16e9656077');
+      expect(golden.filter((l) => l.startsWith('policy|payroll_run|'))).toEqual([]);
     }
   });
 });

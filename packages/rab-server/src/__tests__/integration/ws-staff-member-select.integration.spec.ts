@@ -459,11 +459,10 @@ describeIfDb('Part D 0b: money fields are hidden from a staff.view member withou
     managerA = seeded.managers[0]!;
     tokenA = await factory.login(managerA);
     staff = await factory.createStaff(seeded.organisation, { owner: managerA, label: 'ws0b-pay' });
-    // The pay rate is set where the row lives: core with HWS off, the workspace schema with HWS on (one of them matches).
-    await owner.query(`UPDATE core.staff_profile SET default_pay_rate_pence = 1550 WHERE id = $1`, [staff.profileId]);
+    // The pay rate is set where the row lives: the workspace schema (§84 C5 dropped the core copy).
     const schema = `workspace_${String(managerA.workspaceId).replace(/-/g, '')}`;
-    const [{ present }] = await owner.query(`SELECT to_regclass($1) IS NOT NULL AS present`, [`${schema}.staff_profile`]);
-    if (present) await owner.query(`UPDATE ${schema}.staff_profile SET default_pay_rate_pence = 1550 WHERE id = $1`, [staff.profileId]);
+    const [{ n }] = await owner.query(`WITH u AS (UPDATE ${schema}.staff_profile SET default_pay_rate_pence = 1550 WHERE id = $1 RETURNING 1) SELECT count(*)::int AS n FROM u`, [staff.profileId]);
+    expect(n).toBe(1);
   });
 
   afterAll(async () => {

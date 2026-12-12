@@ -11,6 +11,7 @@ import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { FileKind } from '../../engine/core-modules/storage/file-kinds';
 import { FileService } from '../../engine/core-modules/storage/file.service';
+import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { Organisation } from '../../modules/identity/entities';
 import { ShiftReport } from '../../modules/attendance/entities/shift-report.entity';
@@ -134,7 +135,7 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       });
       reportFileId = stored.id;
       reportObjectKey = stored.objectKey;
-      await m.query(`UPDATE core.shift_report SET pre_shift_file_id = $1 WHERE id = $2`, [stored.id, report.id]);
+      await m.query(`UPDATE ${businessTables(m).shift_report} SET pre_shift_file_id = $1 WHERE id = $2`, [stored.id, report.id]);
       return report.id;
     });
   }, 120_000);

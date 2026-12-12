@@ -20,8 +20,8 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * the live baseline. Nothing is committed; no migration runs.
  *
  * Proves secure-owner-invariants.ts still rejects:
- *   (a) an unrelated rab_secure_owner function reading a protected crewflow-owned business table — each of the four
- *       exempt tables and two ordinary ones — whether it is a DEFINER or an INVOKER helper a definer would run as
+ *   (a) an unrelated rab_secure_owner function reading a protected crewflow-owned core table — each exempt table still
+ *       in core (§84 C5 dropped core.payroll_record) and two ordinary ones — whether it is a DEFINER or an INVOKER helper a definer would run as
  *       rab_secure_owner, and even when it carries the exact `TG_TABLE_NAME IS DISTINCT FROM '<table>'` literal;
  *   (b) a function with the SAME NAME as one of the four exempt trigger functions that reads another table, reads its
  *       own table outside the binding literal, lives in another schema, is an overload, or is attached as a trigger to a
@@ -40,6 +40,13 @@ const PAIRS = [
   { fn: 'worker_dispatch_pointer_realtime_trg', table: 'realtime_event' },
   { fn: 'worker_dispatch_pointer_statement_trg', table: 'payroll_record' },
 ] as const;
+/**
+ * §84 C5 dropped core.payroll_record (the statement pair's table now exists only in the workspace schemas), so every probe
+ * that needs the pair's table IN core uses the three pairs whose table is still there. R4 inspects core tables only; an
+ * ORDINARY crewflow-owned core table stands in for the dropped core.shift / core.venue.
+ */
+const CORE_PAIRS = PAIRS.filter((p) => p.table !== 'payroll_record');
+const ORDINARY_CORE_TABLES = ['staff_role_rate', 'payroll_adjustment'] as const;
 const binding = (table: string) => `TG_TABLE_NAME IS DISTINCT FROM '${table}'`;
 const r4Added = (table: string) => `r4-table-added|${table}|not in the reviewed list`;
 const dynAdded = (fn: string) => `dynamic-sql-definer-added|${fn}|not in the reviewed list`;
@@ -104,13 +111,13 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
   });
 
   describe('(a) an unrelated rab_secure_owner function reading a protected crewflow-owned table is rejected', () => {
-    it.each([...PAIRS.map((p) => p.table), 'shift', 'venue'])('definer reading core.%s', async (table) => {
+    it.each([...CORE_PAIRS.map((p) => p.table), ...ORDINARY_CORE_TABLES])('definer reading core.%s', async (table) => {
       expect(
         await added((c) => secureFn(c, 'core.pd_r4a_probe()', { returns: 'integer', lang: 'sql', body: `SELECT count(*)::int FROM core.${table}` })),
       ).toEqual([r4Added(table)]);
     });
 
-    it.each(PAIRS.map((p) => p.table))('an unrelated definer that also carries the exact binding literal for %s is still rejected', async (table) => {
+    it.each(CORE_PAIRS.map((p) => p.table))('an unrelated definer that also carries the exact binding literal for %s is still rejected', async (table) => {
       expect(
         await added((c) =>
           secureFn(c, 'core.pd_r4a_probe()', {
@@ -121,17 +128,19 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
       ).toEqual([r4Added(table)]);
     });
 
-    it('an INVOKER helper owned by rab_secure_owner (runs as rab_secure_owner when a definer calls it) reading core.shift', async () => {
+    it('an INVOKER helper owned by rab_secure_owner (runs as rab_secure_owner when a definer calls it) reading core.staff_role_rate', async () => {
       expect(
-        await added((c) => secureFn(c, 'core.pd_r4a_helper()', { returns: 'integer', lang: 'sql', definer: false, body: 'SELECT count(*)::int FROM core.shift' })),
-      ).toEqual([r4Added('shift')]);
+        await added((c) =>
+          secureFn(c, 'core.pd_r4a_helper()', { returns: 'integer', lang: 'sql', definer: false, body: 'SELECT count(*)::int FROM core.staff_role_rate' }),
+        ),
+      ).toEqual([r4Added('staff_role_rate')]);
     });
   });
 
   describe('(b) a function with the SAME NAME as an exempt trigger function gains nothing from the name', () => {
     const trgBody = (own: string, extra = '') => `BEGIN IF ${binding(own)} THEN RAISE EXCEPTION 'probe'; END IF; ${extra} RETURN NULL; END`;
 
-    it.each(PAIRS.map((p, i) => [p.fn, p.table, PAIRS[(i + 1) % PAIRS.length]!.table] as const))(
+    it.each(PAIRS.map((p, i) => [p.fn, p.table, CORE_PAIRS[(i + 1) % CORE_PAIRS.length]!.table] as const))(
       'core.%s() bound to %s but reading core.%s',
       async (fn, own, other) => {
         expect(await added((c) => secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own, `PERFORM count(*) FROM core.${other};`) }))).toEqual([
@@ -140,34 +149,34 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
       },
     );
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() reading core.shift', async (fn, own) => {
-      expect(await added((c) => secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own, 'PERFORM count(*) FROM core.shift;') }))).toEqual([
-        r4Added('shift'),
-      ]);
+    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() reading core.staff_role_rate', async (fn, own) => {
+      expect(
+        await added((c) => secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own, 'PERFORM count(*) FROM core.staff_role_rate;') })),
+      ).toEqual([r4Added('staff_role_rate')]);
     });
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() reading its OWN table %s outside the binding literal', async (fn, own) => {
+    it.each(CORE_PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() reading its OWN table %s outside the binding literal', async (fn, own) => {
       expect(await added((c) => secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own, `PERFORM count(*) FROM core.${own};`) }))).toEqual([
         r4Added(own),
       ]);
     });
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('public.%s() (same name, another schema) reading %s', async (fn, own) => {
+    it.each(CORE_PAIRS.map((p) => [p.fn, p.table] as const))('public.%s() (same name, another schema) reading %s', async (fn, own) => {
       expect(await added((c) => secureFn(c, `public.${fn}()`, { returns: 'trigger', body: trgBody(own, `PERFORM count(*) FROM core.${own};`) }))).toEqual([
         r4Added(own),
       ]);
     });
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('core.%s(integer) (same name, an overload) reading %s', async (fn, own) => {
+    it.each(CORE_PAIRS.map((p) => [p.fn, p.table] as const))('core.%s(integer) (same name, an overload) reading %s', async (fn, own) => {
       expect(
         await added((c) => secureFn(c, `core.${fn}(integer)`, { returns: 'integer', lang: 'sql', body: `SELECT count(*)::int FROM core.${own}` })),
       ).toEqual([r4Added(own)]);
     });
 
-    it.each(PAIRS.map((p, i) => [p.fn, p.table, PAIRS[(i + 1) % PAIRS.length]!.table] as const))(
+    it.each(PAIRS.map((p, i) => [p.fn, p.table, CORE_PAIRS[(i + 1) % CORE_PAIRS.length]!.table] as const))(
       'core.%s() (binding %s, no reads) attached to core.%s under that table\'s reviewed trigger name',
       async (fn, own, other) => {
-        const trg = other === 'payroll_record' ? 'payroll_record_statement_pointer_ins' : `${other}_dispatch_pointer_ins`;
+        const trg = `${other}_dispatch_pointer_ins`;
         const got = await added(async (c) => {
           await secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own) });
           await c.query(`DROP TRIGGER IF EXISTS ${trg} ON core.${other}`);
@@ -179,7 +188,7 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
       },
     );
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() attached to its own table %s under an unreviewed trigger name', async (fn, own) => {
+    it.each(CORE_PAIRS.map((p) => [p.fn, p.table] as const))('core.%s() attached to its own table %s under an unreviewed trigger name', async (fn, own) => {
       const got = await added(async (c) => {
         await secureFn(c, `core.${fn}()`, { returns: 'trigger', body: trgBody(own) });
         await c.query(`CREATE TRIGGER pd_r4_unreviewed AFTER INSERT ON core.${own} FOR EACH ROW EXECUTE FUNCTION core.${fn}()`);
@@ -189,10 +198,10 @@ describeIfDb('Phase D R4 regression: secure-owner invariants still reject (rolle
       ]);
     });
 
-    it.each(PAIRS.map((p) => [p.fn, p.table] as const))(
+    it.each(CORE_PAIRS.map((p) => [p.fn, p.table] as const))(
       'public.%s() (same name, another schema) attached to its pair table %s under the reviewed trigger name',
       async (fn, own) => {
-        const trg = own === 'payroll_record' ? 'payroll_record_statement_pointer_ins' : `${own}_dispatch_pointer_ins`;
+        const trg = `${own}_dispatch_pointer_ins`;
         const got = await added(async (c) => {
           await secureFn(c, `public.${fn}()`, { returns: 'trigger', body: trgBody(own) });
           await c.query(`DROP TRIGGER IF EXISTS ${trg} ON core.${own}`);

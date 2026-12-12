@@ -6,7 +6,6 @@ import { WorkspaceStaffWriteGuard1786723620000 } from '../../database/typeorm/co
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
 import { LEVEL_28_COUNTS } from '../../database/typeorm/workspace-schema/structure-level-28';
-import { LEVEL_29_WORKSPACES_SQL } from '../../database/typeorm/workspace-schema/structure-level-29';
 import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
@@ -20,7 +19,6 @@ import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/up
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { GuardFixture, registerStaffWriteGuardCases, seedStaffWriteGuardFixture } from './helpers/staff-write-guard-fixture';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
@@ -203,20 +201,7 @@ describeIfDb('ATT-REF-01: the staff write guard in workspace schemas, structure 
     registerStaffWriteGuardCases({ app: () => app, admin: () => admin, w: () => w, fx: () => fx });
   });
 
-  it('up() refuses a provision body that is not the level-28 predecessor, and a core guard that is not in place; down() of both migrations refuses while a level-29 workspace exists', async () => {
-    await admin.query('BEGIN');
-    try {
-      await expect(new WorkspaceStaffWriteGuard1786723620000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    await admin.query('BEGIN');
-    try {
-      await admin.query('ALTER TABLE core.venue DISABLE TRIGGER staff_write_guard');
-      await expect(new WorkspaceStaffWriteGuard1786723620000().up(runnerOf(admin))).rejects.toThrow(/the core guard is not StaffWriteGuard1786723610000's state/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
+  it('down() of both migrations refuses while a level-29 workspace exists (up() cannot re-run: §84 C5 dropped the core tables it checks)', async () => {
     await make('down', 'level29');
     await admin.query('BEGIN');
     try {
@@ -230,22 +215,5 @@ describeIfDb('ATT-REF-01: the staff write guard in workspace schemas, structure 
     } finally {
       await admin.query('ROLLBACK');
     }
-  });
-
-  it('down() with no level-29 workspace left (rolled back) restores the level-28 provision body; up() restores level 29', async () => {
-    const prosrc = async () => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows[0].prosrc as string;
-    const before = await prosrc();
-    await admin.query('BEGIN');
-    try {
-      await takeAttendanceLevelsDownTo(admin, 28);
-      expect((await admin.query(LEVEL_29_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      expect((await prosrc()).includes(ATTENDANCE_BREAKS_RECEIPTS.structure!.provisionFunctionLiteral!)).toBe(true);
-      expect(await prosrc()).not.toContain('staff_write_guard');
-      await new WorkspaceStaffWriteGuard1786723620000().up(runnerOf(admin));
-      expect((await prosrc()).includes(STAFF_WRITE_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect(await prosrc()).toBe(before);
   });
 });

@@ -5,7 +5,9 @@
  * afterwards (core.migrations, core.upgrade_migration, core.hws_cutover_activation), never only the exit code.
  *
  *   FR-1  a fresh 0.8.0 install: one start replays 0.7.0's HwsCutover; exactly 1 hws_cutover_activation row; the 0.7.0
- *         instance steps and 0.8.0's migrations step recorded once each. (Part C4: one schema per workspace is the only mode,
+ *         instance steps and 0.8.0's migrations step recorded once each. §84 C5 (fresh install, no data): the empty old core
+ *         copies are dropped by DropCoreWorkspaceCopies1786724500000 (applied, recorded), before the replayed step (which
+ *         refuses while any exists) runs. (Part C4: one schema per workspace is the only mode,
  *         so a brand-new database comes up HWS-only on its first migrate-on-start with no manual step. The former FR-2, the
  *         HWS-off deferral, is gone with the off path.)
  *   FR-3  an interrupted fresh install (the child SIGKILLed mid-chain) resumes: the next start completes the chain and the
@@ -40,6 +42,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
+import { CORE_WORKSPACE_COPY_TABLES, DROPPED_OTHER_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { b1, EXIT, LedgerRow, loginOf, migrationsStep, urls } from './ledger-contract';
 import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
@@ -80,7 +83,6 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
 
   afterAll(async () => {
     await cl.dropAll();
-    cl.removeBackups();
   });
 
   it('FR-1 a fresh 0.8.0 install replays 0.7.0\'s cutover: exactly 1 activation row, every instance step once', async () => {
@@ -91,6 +93,11 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
+    // §84 C5 on a fresh install: the migration ran (nothing to refuse) and none of the 23 copies or the checkpoint table exists.
+    expect(await cl.migrationNames(db)).toContain('DropCoreWorkspaceCopies1786724500000');
+    expect(
+      await cl.admin(db, `SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL`, [[...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES]]),
+    ).toEqual([]);
     // A restart records nothing new.
     const again = await B1.start(db, {});
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
