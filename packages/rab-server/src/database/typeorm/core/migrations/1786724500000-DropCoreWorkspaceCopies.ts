@@ -10,7 +10,10 @@ import {
   DROP_COPIES_LOCK_SQL,
   DROP_COPIES_LOCK_TIMEOUT_SQL,
   DROP_COPIES_NO_FORCE_SQL,
+  DROP_COPIES_ACTIVATED_SQL,
   DROP_COPIES_NON_EMPTY_SQL,
+  DROP_COPIES_UNVERIFIED_ORGS_SQL,
+  DROP_COPIES_WOULD_BE_LOST_SQL,
   DropCopiesEndState,
   dropCopiesEndStateProblems,
   PRE_HWS_DATA_REFUSAL,
@@ -23,9 +26,9 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  * tables, the nine 0.7.0 cutover functions that only read or fenced them, and core.hws_backfill_checkpoint. The SQL and its
  * reasoning live in ../drop-core-workspace-copies-sql.ts.
  *
- * Refuses (throws, the whole transaction rolls back, NO FORCE included) when any of the 23 holds a row — exactly
- * "this database still holds pre-HWS data: run the 0.7.0 cutover first" — or while a statement pointer still names a core
- * row (R4). down() refuses unconditionally.
+ * Refuses (throws, the whole transaction rolls back, NO FORCE included) when any of the 23 holds a row that a verified 0.7.0
+ * cutover did not cover (owner's rule (b), 2026-12-12) — exactly "this database still holds pre-HWS data: run the 0.7.0
+ * cutover first" — or while a statement pointer still names a core row (R4). down() refuses unconditionally.
  *
  * Identity: the CF-41 bootstrap identity (the owner login, or a superuser on a disposable cluster), able to act as crewflow
  * and to SET ROLE rab_secure_owner.
@@ -43,11 +46,17 @@ export class DropCoreWorkspaceCopies1786724500000 implements MigrationInterface 
     await queryRunner.query(DROP_COPIES_LOCK_SQL);
     for (const sql of DROP_COPIES_NO_FORCE_SQL) await queryRunner.query(sql);
 
-    // U3 the owner's rule: any row in any of the 23 refuses.
+    // U3 (owner's rule (b)): refuse rows a verified cutover did not cover. Rows present without the 0.7.0
+    // activation, or any row outside a verified workspace (user_note: outside a fully verified organisation), refuses.
+    await queryRunner.query('SET LOCAL ROLE rab_secure_owner');
+    const unverifiedOrgs = ((await queryRunner.query(DROP_COPIES_UNVERIFIED_ORGS_SQL)) as Array<{ organisation_id: string }>).map((r) => r.organisation_id);
+    await queryRunner.query('RESET ROLE');
     await queryRunner.query('SET LOCAL ROLE crewflow');
     const nonEmpty = (await queryRunner.query(DROP_COPIES_NON_EMPTY_SQL)) as Array<{ tbl: string }>;
+    const lost = (await queryRunner.query(DROP_COPIES_WOULD_BE_LOST_SQL, [unverifiedOrgs])) as Array<{ tbl: string; n: string }>;
+    const [{ activated }] = (await queryRunner.query(DROP_COPIES_ACTIVATED_SQL)) as Array<{ activated: boolean }>;
     await queryRunner.query('RESET ROLE');
-    if (nonEmpty.length) throw new Error(PRE_HWS_DATA_REFUSAL);
+    if ((nonEmpty.length && activated !== true) || lost.length) throw new Error(PRE_HWS_DATA_REFUSAL);
 
     // U4 (R4) no statement pointer may still name a core source row.
     await queryRunner.query('SET LOCAL ROLE rab_secure_owner');

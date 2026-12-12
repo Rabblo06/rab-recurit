@@ -6,9 +6,13 @@
  * old core copies below are no longer read or written by any code path. This migration drops them, with the 0.7.0 cutover
  * machinery that only ever read or fenced them (nine functions) and the old backfill checkpoint table. Delete, don't archive.
  *
- * SAFETY RULE (the owner's, 2026-12-12, replacing R1–R3 of the draft): the drop refuses when ANY of the 23 tables holds a
- * row, with exactly PRE_HWS_DATA_REFUSAL. R4 stays (stricter): it also refuses while core.worker_dispatch_pointer holds a
- * statement pointer whose source is a core row.
+ * SAFETY RULE (owner decision 2026-12-12, rule (b): the verified cutover, keeping refuse-if-rows): the drop refuses, with
+ * exactly PRE_HWS_DATA_REFUSAL, when any of the 23 tables holds a row that a verified 0.7.0 cutover did not cover: any row
+ * while the cutover was never released (no core.hws_cutover_activation row), a row of a workspace whose cutover state is not
+ * 'verified' (user_note, which has no workspace column: of an organisation with any workspace not verified), and any row of
+ * attendance_break / attendance_sync_receipt (created after the cutover, so never covered by it). An empty database (a fresh
+ * install) drops; a database whose every workspace was cut over and verified drops, its copied rows with it. R4 stays: it
+ * also refuses while core.worker_dispatch_pointer holds a statement pointer whose source is a core row.
  *
  * WHY NO FORCE BEFORE THE COUNT. The 23 tables are ENABLE + FORCE ROW LEVEL SECURITY with tenant predicates. Under FORCE a
  * session with no tenant bound sees zero rows even as the owner, so a plain count would read 0 and PASS on a database full
@@ -90,6 +94,38 @@ export const DROP_COPIES_NO_FORCE_SQL: readonly string[] = Object.freeze(
 export const DROP_COPIES_NON_EMPTY_SQL = `SELECT x.tbl FROM (\n${CORE_WORKSPACE_COPY_TABLES.map(
   (t) => `  SELECT '${t}'::text AS tbl, EXISTS (SELECT 1 FROM core.${t}) AS has_rows`,
 ).join('\n  UNION ALL\n')}\n) x WHERE x.has_rows ORDER BY 1`;
+
+/**
+ * Rule (b) (owner decision 2026-12-12): after a real 0.7.0 cutover the copies still hold the rows that were copied, so a
+ * plain "any row refuses" would refuse every database that cut over. U3a-U3c refuse only rows a verified cutover did not
+ * cover (see the header); U3 above says whether any row exists at all.
+ */
+/** U3a — as rab_secure_owner: organisations with any workspace whose cutover is not verified. */
+export const DROP_COPIES_UNVERIFIED_ORGS_SQL = `SELECT DISTINCT w.organisation_id::text AS organisation_id
+  FROM core.manager_workspace w
+  LEFT JOIN core.hws_cutover_state s ON s.workspace_id = w.id AND s.state = 'verified'
+ WHERE s.workspace_id IS NULL`;
+
+const WORKSPACE_KEYED = CORE_WORKSPACE_COPY_TABLES.filter((t) => t !== 'user_note' && t !== 'attendance_break' && t !== 'attendance_sync_receipt');
+
+/** U3b — as crewflow (NO FORCE now): per table, rows that would be lost ($1 = uuid[] of U3a). */
+export const DROP_COPIES_WOULD_BE_LOST_SQL = `WITH v AS (SELECT s.workspace_id, s.organisation_id FROM core.hws_cutover_state s WHERE s.state = 'verified')
+SELECT x.tbl, x.n FROM (
+${WORKSPACE_KEYED.map(
+  (t) => `  SELECT '${t}'::text AS tbl, (SELECT pg_catalog.count(*) FROM core.${t} r
+     WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.workspace_id = r.workspace_id AND v.organisation_id = r.organisation_id))::bigint AS n`,
+).join('\n  UNION ALL\n')}
+  UNION ALL
+  SELECT 'user_note', (SELECT pg_catalog.count(*) FROM core.user_note r
+     WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.organisation_id = r.organisation_id) OR r.organisation_id = ANY ($1::uuid[]))::bigint
+  UNION ALL
+  SELECT 'attendance_break', (SELECT pg_catalog.count(*) FROM core.attendance_break)::bigint
+  UNION ALL
+  SELECT 'attendance_sync_receipt', (SELECT pg_catalog.count(*) FROM core.attendance_sync_receipt)::bigint
+) x WHERE x.n > 0 ORDER BY 1`;
+
+/** U3c — the 0.7.0 cutover released (any role may read it). */
+export const DROP_COPIES_ACTIVATED_SQL = `SELECT EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS activated`;
 
 /** U4 (R4) — run as rab_secure_owner (the pointer table's owner; its definer policy admits only that role). */
 export const DROP_COPIES_CORE_STATEMENT_POINTERS_SQL = `SELECT pg_catalog.count(*)::int AS n
