@@ -70,13 +70,14 @@ export const VENUE_MANAGER_STAFF_WORKER_SCAN_USING =
 
 /**
  * The policy's catalog shape on one table (read-only; the migrations' end-state check). $1 = the table's regclass text
- * ('core.venue_manager_staff'). Zero rows = no such policy.
+ * ('core.venue_manager_staff'). Zero rows = no such policy. The policy name is written out (it equals
+ * VENUE_MANAGER_STAFF_WORKER_SCAN_POLICY), so this read is static text with one bound parameter.
  */
 export const VENUE_MANAGER_STAFF_WORKER_SCAN_STATE_SQL = `SELECT p.polpermissive AS permissive, p.polcmd::text AS cmd,
        p.polroles = ARRAY[0]::pg_catalog.oid[] AS to_public, p.polwithcheck IS NULL AS no_check,
        pg_catalog.regexp_replace(pg_catalog.pg_get_expr(p.polqual, p.polrelid), '\\s+', ' ', 'g') AS using_expr
   FROM pg_catalog.pg_policy p
- WHERE p.polrelid = $1::pg_catalog.regclass AND p.polname = '${VENUE_MANAGER_STAFF_WORKER_SCAN_POLICY}'`;
+ WHERE p.polrelid = $1::pg_catalog.regclass AND p.polname = 'venue_manager_staff_worker_scan'`;
 
 export interface VenueManagerStaffWorkerScanStateRow {
   permissive: boolean;
