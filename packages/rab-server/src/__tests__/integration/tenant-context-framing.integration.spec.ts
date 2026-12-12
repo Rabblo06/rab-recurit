@@ -131,8 +131,8 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
     try {
       expect(await tenant.runInTenantContext(CTX, (m) => jit(m))).toBe('off');
       expect(await tenant.runInTenantContext(CTX, (m) => jit(m), { readOnly: true })).toBe('off');
-      expect(await tenant.runInWorkspaceContext(CTX, (m) => jit(m))).toBe('off');
-      expect(await tenant.runInWorkspaceContext(CTX, (m) => jit(m), { readOnly: true })).toBe('off');
+      expect(await tenant.runInWorkspaceContext(WS_CTX, (m) => jit(m))).toBe('off');
+      expect(await tenant.runInWorkspaceContext(WS_CTX, (m) => jit(m), { readOnly: true })).toBe('off');
       expect(await dataSource.transaction(async (m) => (await tenant.bindCoreIdentityGucs(m, CTX), jit(m)))).toBe('off');
       expect(await jit(dataSource)).toBe('on');
       const boom = new Error('roll back');
