@@ -13559,6 +13559,24 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
 
+## 2026-12-12 — seed-qa / seed-ai-demo may write the upgrade logbook; both are refused in production (owner decision 2026-12-12; branch fix/seed-workspace-initial-setup; no SQL)
+
+- **What:** a workspace created by `seed-qa` or `seed-ai-demo` gets the same setup as a normal create: its standard objects,
+  then its `is_initial` upgrade-logbook row, in the seed's own transaction. Both commands therefore import
+  `upgrade-migration.service`, and the owner added exactly these two files to the reviewed import list of
+  `upgrade-imports.spec.ts` (security review L2a), each with its reason. The logbook's `workspace_init` policy still admits
+  only a workspace of the bound organisation.
+- **Condition (owner):** both commands are refused in production. `seed-ai-demo` already refused anything but the development
+  declaration on a local database. `seed-qa` now refuses at the top of `run()` on ANY production declaration (`NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET`, trimmed and case-insensitive; `isProductionRuntime`), before it reads or writes anything.
+  This supersedes the X1.3 accepted risk for `seed-qa`; `seed` (which writes no logbook row) is unchanged.
+- **Actor → action → consequence closed:** an operator holding the production gates runs `seed-qa` against production by
+  mistake → QA fixture accounts sharing one password and a fixture workspace with a logbook row land in production. Now
+  refused, nothing written.
+- **Tests:** `seed-production-refusal.spec.ts` (pure rule; each production signal refuses `seed-qa` and `seed-ai-demo` before
+  any dependency is touched); `seed-qa-restricted-runtime.integration.spec.ts` (the seeded workspace's `is_initial` row);
+  `upgrade-imports.spec.ts` (only the reviewed paths import the logbook helpers).
+
 ## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
 - **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
   `hws-runtime-default.ts`) chose at runtime whether workspace business data was served from `core` or from

@@ -9,6 +9,8 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { businessTable } from './helpers/hws-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { trackFixtureOrganisation } from './helpers/fixture-workspace-tracker';
+import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
+import { readAppVersion } from '../../engine/core-modules/upgrade/upgrade-version';
 
 const describeIfDb = integrationTestDatabaseReady() ? describe : describe.skip;
 const QA_ORGANISATION_SLUG = 'adolphus-qa';
@@ -75,8 +77,7 @@ describeIfDb('seed-qa under the restricted runtime role (integration)', () => {
 
   afterAll(async () => {
     // The QA organisation this file's seed-qa runs created (beforeAll asserts it did not exist): the per-file environment drops
-    // its workspace's schema and READY registry row when the file is done. seed-qa writes no logbook row for that workspace,
-    // so left behind it reads as not adopted and turns the upgrade status of every later file to failed.
+    // its workspace's schema and READY registry row when the file is done.
     if (admin?.isInitialized) for (const o of await qaOrganisations().catch(() => [])) trackFixtureOrganisation(o.id);
     await admin?.destroy();
     await moduleRef?.close();
@@ -147,6 +148,19 @@ describeIfDb('seed-qa under the restricted runtime role (integration)', () => {
       [1, 2, 3, 4, 5].map((i) => ({ staff_ref: `QA-STF-0${i}` })),
     );
     expect(await admin.query(`SELECT name FROM ${businessTable(workspace.id, 'venue')} WHERE organisation_id = $1`, [organisationId])).toEqual([{ name: 'ADOLPHUS QA Venue' }]);
+  });
+
+  it('the seeded workspace gets the same setup as a normal create: its standard objects and one is_initial logbook row at the current version', async () => {
+    const [workspace] = await admin.query(
+      `SELECT w.id FROM core.manager_workspace w JOIN core.organisation o ON o.id = w.organisation_id WHERE o.slug = $1`,
+      [QA_ORGANISATION_SLUG],
+    );
+    const version = readAppVersion();
+    expect(await admin.query(`SELECT name, status, is_initial, executed_by_version FROM core.upgrade_migration WHERE workspace_id = $1`, [workspace.id])).toEqual([
+      { name: lastStepOfVersion(version), status: 'completed', is_initial: true, executed_by_version: version },
+    ]);
+    const [{ n }] = await admin.query(`SELECT count(*)::int AS n FROM core.object_metadata WHERE workspace_id = $1`, [workspace.id]);
+    expect(n).toBeGreaterThan(0);
   });
 
   it('is idempotent: a second run finds the organisation (no second organisation, account or audit entry)', async () => {
