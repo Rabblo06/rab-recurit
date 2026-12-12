@@ -8,7 +8,7 @@ import { Client } from 'pg';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { HWS_CUTOVER_TABLES } from '../../database/typeorm/workspace-schema/backfill/hws-cutover-sql';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
-import { assertHwsStartupInvariants, HwsStartupError } from '../../database/typeorm/core/hws-startup-guard';
+import { runtimeEnvRefusal } from '../../database/typeorm/core/never-in-runtime-env';
 import { SchemaResolverService, WorkspaceRoutingError } from '../../engine/core-modules/tenant/schema-resolver.service';
 import type { WorkspaceMetadataCacheService } from '../../engine/core-modules/entity-cache/workspace-metadata-cache.service';
 import { createUpgradeCommandHost } from '../../engine/core-modules/upgrade/upgrade-command-host';
@@ -33,7 +33,7 @@ import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
  * business rows seeded in the core copies by the cluster superuser (the shape of deploy-order-tests/seed-organisations.sql).
  * Proves:
  *  - abuse cases of every new function (no lock, another tenant, a table outside the list, limits, not READY, crewflow_app);
- *  - HWS off → refused, nothing blocked or copied; no backup → refused, the workspace BLOCKED (resolver: 'upgrading' = 503),
+ *  - (Part C4: the HWS-off refusal is gone with the off path) no backup → refused, the workspace BLOCKED (resolver: 'upgrading' = 503),
  *    nothing copied;
  *  - copy correctness on seeded data (every table: counts, rows, money and minutes equal), statement pointers reconciled;
  *  - a kill (pg_terminate_backend) partway through, then a resume: no duplicate, no gap, FORCE never left off;
@@ -248,8 +248,8 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     };
     writeFileSync(join(backupDir, 'marker.json'), JSON.stringify(marker));
   };
-  const host = (opts: { backup?: boolean; hws?: boolean } = {}): UpgradeCommandHost =>
-    createUpgradeCommandHost({ env: opts.backup === false ? {} : { [CUTOVER_BACKUP_MARKER_ENV]: join(backupDir, 'marker.json') }, hwsRuntimeEnabled: opts.hws ?? true });
+  const host = (opts: { backup?: boolean } = {}): UpgradeCommandHost =>
+    createUpgradeCommandHost({ env: opts.backup === false ? {} : { [CUTOVER_BACKUP_MARKER_ENV]: join(backupDir, 'marker.json') } });
   /**
    * The cutover writes the one-way activation sentinel. In production it is never removed; this database is SHARED with every
    * other spec of the in-band run, so the cluster superuser removes it after each run (it would turn fail-closed routing on
@@ -437,16 +437,15 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
   let corePointersBefore: string[] = [];
   let noPointerRecord = '';
 
-  it('HWS off: refused (HWS_RUNTIME_OFF); nothing blocked, nothing copied', async () => {
+  it('setup: W1 seeded with its backup marker; before any cutover nothing is blocked and nothing copied', async () => {
     w1 = await seedBusiness(await make('main'));
     writeBackup();
-    await expect(cutover(app, [w1.id], host({ hws: false }))).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'HWS_RUNTIME_OFF' });
     expect(await migrationError(w1)).toBeNull();
     expect(await wsTotal(w1)).toBe(0);
     expect(await verifiedRows(w1)).toBe(0);
   });
 
-  it('review C-1 (release gate): HWS on but the core.payroll_run guard disabled → refused (PAYROLL_RUN_GUARD_MISSING) before anything is written', async () => {
+  it('review C-1 (release gate): the core.payroll_run guard disabled → refused (PAYROLL_RUN_GUARD_MISSING) before anything is written', async () => {
     // Committed for the duration of this case only (the disposable test database; re-enabled in finally).
     await admin.query('ALTER TABLE core.payroll_run DISABLE TRIGGER payroll_run_transition_guard');
     try {
@@ -797,7 +796,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     expect(await verifiedRows(w3)).toBe(1);
   });
 
-  it('release 0.7.0 no-op fix: HWS off with nothing pending is DEFERRED (no logbook row, no sentinel), never completed; the first start with HWS on completes and writes the sentinel', async () => {
+  it('release 0.7.0 no-op fix: a start with nothing pending completes the step and writes the sentinel; a later start does not run it again', async () => {
     const NOOP_TIMESTAMP = 1786721549998;
     const step = `0.7.0_HwsCutover_${NOOP_TIMESTAMP}`;
     const session = upgradeSessionOf(app);
@@ -823,29 +822,20 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
       }
     };
     try {
-      // (a) HWS off, zero workspaces in scope: deferred, nothing recorded, no sentinel.
-      const a = await start([], host({ hws: false }));
-      expect(a.report.deferred).toEqual([step]);
-      expect(a.report.commandFailure).toBeNull();
-      expect(a.activated).toBe(false);
-      expect(await ledgerRows()).toEqual([]);
-      // (b) HWS off, every workspace in scope already verified (created while the cutover was active): deferred the same way.
+      // Every workspace in scope already verified (created while the cutover was active): nothing pending. (Part C4: the former
+      // HWS-off deferral of this case is gone with the off path.)
       await admin.query('INSERT INTO core.hws_cutover_activation DEFAULT VALUES ON CONFLICT DO NOTHING');
       const v = await make('noop-verified');
       await deactivate();
       expect(await stateOf(v)).toBe('verified');
-      const b = await start([v.id], host({ hws: false }));
-      expect(b.report.deferred).toEqual([step]);
-      expect(b.activated).toBe(false);
-      expect(await ledgerRows()).toEqual([]);
-      // (c) The next start with HWS ON, still nothing pending: completed (attempt 1) AND the one-way sentinel written.
-      const c = await start([v.id], host({ hws: true, backup: false }));
+      // The start, still nothing pending: completed (attempt 1) AND the one-way sentinel written.
+      const c = await start([v.id], host({ backup: false }));
       expect(c.report.deferred).toEqual([]);
       expect(c.report.commandFailure).toBeNull();
       expect(c.activated).toBe(true);
       expect(await ledgerRows()).toEqual([{ status: 'completed', attempt: 1 }]);
-      // Completed now: a later HWS-off start does not run it again (and an HWS-off API refuses to boot once activated).
-      const d = await start([v.id], host({ hws: false }));
+      // Completed now: a later start does not run it again.
+      const d = await start([v.id], host());
       expect(d.report.deferred).toEqual([]);
       expect(await ledgerRows()).toEqual([{ status: 'completed', attempt: 1 }]);
     } finally {
@@ -853,23 +843,21 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     }
   });
 
-  it('security review L1: a deferral STOPS the release (no later step runs), so the next release refuses (65) without --force; also with the real HwsCutover deferred', async () => {
+  it('security review L1: a deferral STOPS the release (no later step runs), so the next release refuses (65) without --force', async () => {
     const session = upgradeSessionOf(app);
     const T_DEFER = 1786721549990;
     const T_LATER = 1786721549991;
     const deferring = { name: 'L1Deferring', timestamp: T_DEFER, run: async () => ({ deferred: 'test: not applicable in this configuration' }) };
     let laterRan = false;
     const laterNoop = { name: 'L1LaterNoop', timestamp: T_LATER, run: async () => void (laterRan = true) };
-    const realDeferred = { ...createHwsCutoverCommand({ workspaceIds: [] }), timestamp: T_DEFER - 5 }; // before laterNoop (steps run by timestamp)
-    const names = [`0.7.0_L1Deferring_${T_DEFER}`, `0.7.0_L1LaterNoop_${T_LATER}`, `0.7.0_HwsCutover_${T_DEFER - 5}`];
+    const names = [`0.7.0_L1Deferring_${T_DEFER}`, `0.7.0_L1LaterNoop_${T_LATER}`];
     const rowsOf = async (name: string) => (await admin.query(`SELECT status FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [name])).rows;
     try {
       for (const [label, registry] of [
         ['a deferring test command before a no-op one', { '0-7': [deferring, laterNoop] }],
-        ['the real HwsCutover deferred (HWS off, nothing pending)', { '0-7': [realDeferred, laterNoop] }],
       ] as const) {
         laterRan = false;
-        const run = new UpgradeRun({ codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], force: true, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host({ hws: false }) });
+        const run = new UpgradeRun({ codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], force: true, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
         await run.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true });
         try {
           await run.afterApply(session);
@@ -881,7 +869,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
         // The next release, without --force: 0.7.0 is not complete, so its previous-version check refuses (65).
         // A 0.8.0 release upgrades from 0.7.0: its CREWFLOW_UPGRADE_FROM_VERSIONS entry ships in the 0.8.0 release PR, so this
         // test supplies it (without it the start refuses earlier, AppVersionError 64, before the previous-version check).
-        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host({ hws: true }) });
+        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
         await expect(next.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true })).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
       }
     } finally {
@@ -905,7 +893,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
   const tenant = (ws: SeededWorkspace, user?: string) =>
     `SELECT set_config('rab.organisation_id', '${ws.org}', true), set_config('rab.workspace_id', '${ws.id}', true), set_config('rab.user_id', '${user ?? ''}', true)`;
 
-  it('review M-3: once W is cut over its core copy is read-only for the runtime login (fence), and an HWS-off process refuses to boot', async () => {
+  it('review M-3: once W is cut over its core copy is read-only for the runtime login (fence), and the retired HWS switch refuses to boot', async () => {
     expect(await stateOf(w1)).toBe('verified');
     const c = new Client({ connectionString: appUrl });
     await c.connect();
@@ -933,8 +921,9 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     } finally {
       await c.end();
     }
-    const asDataSource = { query: (sql: string) => app.query(sql).then((r) => r.rows) } as never;
-    await expect(assertHwsStartupInvariants(asDataSource, false)).rejects.toBeInstanceOf(HwsStartupError);
+    // Part C4: there is no HWS-off process any more; setting the retired switch at all (any value) refuses to start every
+    // process before it connects (never-in-runtime-env.ts; its own spec covers every process and value).
+    for (const processName of ['api', 'worker', 'provisioner'] as const) expect(runtimeEnvRefusal({ HWS_RUNTIME_ENABLED: 'false' }, processName)?.name).toBe('HWS_RUNTIME_ENABLED');
   });
 
   it('review L-2: the runtime login and crewflow_app cannot write the cutover state; a forged audit row does not make W verified', async () => {

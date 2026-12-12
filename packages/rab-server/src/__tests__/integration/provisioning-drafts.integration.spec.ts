@@ -494,7 +494,7 @@ describe('Phase B P8 provisioning guards + counts-only health (migrations 178672
       const worker = new Client({ connectionString: appUrl });
       await worker.connect();
       try {
-        // Exactly the worker provisioner's statement (workspace-provisioning.job.ts).
+        // Exactly the former Worker provisioner's statement (removed in Part C4): any session lock on this key still makes the API wait.
         const [{ locked }] = (await worker.query(`SELECT pg_try_advisory_lock(hashtext('rab_workspace_provisioning')) AS locked`)).rows;
         expect(locked).toBe(true);
         const pending = provisionAs(m.id, ws);

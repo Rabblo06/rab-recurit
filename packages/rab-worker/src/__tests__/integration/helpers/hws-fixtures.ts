@@ -1,10 +1,9 @@
-import { resolveHwsRuntimeEnabled } from '@rab/server/engine/core-modules/environment/hws-runtime-default';
 import { workspaceSchemaName } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 import { assertJestNodeEnv, DISPOSABLE_TEST_DATABASE_SETTING, probeDatabaseIdentity, resolveIntegrationTestDatabase, TestDatabaseConfigError } from '@rab/server/database/typeorm/core/test-database-guard';
 
 /**
- * Part C1 fixture helpers: HWS runtime routing is ON by default outside production, so a business row a suite seeds must land
- * where the application reads it — the workspace's own schema with HWS on, the `core` copy with HWS off (the OFF CI job).
+ * Part C1 fixture helpers (Part C4: one schema per workspace is the only mode): a business row a suite seeds must land where
+ * the application reads it, the workspace's own schema.
  *
  * Prefer seeding through the tenant context with UNQUALIFIED table names (the product's own routing). Use `businessTable`
  * only where a fixture must write through the superuser fixture connection (adminDataSource, search_path core), e.g. to
@@ -18,14 +17,9 @@ const BUSINESS_TABLES = new Set([
   'shift_request_staff', 'shift_staff_review', 'staff_profile', 'user_note', 'venue', 'venue_manager_staff', 'venue_role_rate',
 ]);
 
-/** The effective mode of THIS test process, by the same rule as the environment class (unset = on outside production). */
-export function hwsRuntimeOn(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolveHwsRuntimeEnabled(env.HWS_RUNTIME_ENABLED, { ...env, NODE_ENV: env.NODE_ENV ?? 'test' }) === true;
-}
-
-/** The schema that holds `workspaceId`'s business rows in this mode: `workspace_<32 hex>` (HWS on) or `core` (HWS off). */
+/** The schema that holds `workspaceId`'s business rows: `workspace_<32 hex>`. */
 export function businessSchema(workspaceId: string): string {
-  return hwsRuntimeOn() ? workspaceSchemaName(workspaceId) : 'core';
+  return workspaceSchemaName(workspaceId);
 }
 
 /** `"<schema>"."<table>"` for a fixture statement. Only the 21 business tables; the schema name is derived, never input. */
@@ -40,14 +34,14 @@ export interface FixtureQueryable {
 }
 
 /**
- * For a superuser fixture statement that knows only a row id (not its workspace): the qualified table that holds the row in
- * this mode. HWS off → `core.<table>`. HWS on → the READY workspace schema that contains the id, newest workspace first (the
- * fixture usually just created it); `core.<table>` when no schema has it (a pre-cutover-only row). The schema name comes from
+ * For a superuser fixture statement that knows only a row id (not its workspace): the qualified table that holds the row: the
+ * READY workspace schema that contains the id, newest workspace first (the fixture usually just created it); `core.<table>`
+ * when no schema has it (a pre-cutover-only row) or there is no id. The schema name comes from
  * the registry and must match the derived `workspace_<32 hex>` form.
  */
 export async function businessTableOf(admin: FixtureQueryable, table: string, id: string | null | undefined): Promise<string> {
   if (!BUSINESS_TABLES.has(table)) throw new Error(`businessTableOf: "${table}" is not a workspace business table`);
-  if (!hwsRuntimeOn() || !id) return `"core"."${table}"`;
+  if (!id) return `"core"."${table}"`;
   const schemas = (await admin.query(
     `SELECT schema_name FROM core.workspace_schema_registry WHERE status = 'READY' ORDER BY created_at DESC`,
   )) as Array<{ schema_name: string }>;

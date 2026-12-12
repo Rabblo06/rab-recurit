@@ -1,17 +1,17 @@
 import 'reflect-metadata';
 import { DataSource, EntityManager } from 'typeorm';
 
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { SEARCH_PATH_TRAP_VAR } from '../../engine/core-modules/tenant/business-tables';
-import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
+import { SchemaResolverService, workspaceSchemaName } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { integrationTestDatabase } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
  * T-1 (ST-01 / ST-02) on REAL PostgreSQL (disposable PG16 / PG18 built the owner-login way), as crewflow_owner, through
  * one pooled connection (pool max 1, so every transaction below provably reuses the same backend):
- *   - the folded binding SELECT sets search_path = 'core' (and, with `readOnly`, transaction_read_only = on) inside the
- *     transaction, and nothing of it survives COMMIT or ROLLBACK on that connection;
+ *   - the folded binding SELECT of a workspace-less context sets search_path = 'core' (and, with `readOnly`,
+ *     transaction_read_only = on) inside the transaction, and nothing of it survives COMMIT or ROLLBACK on that connection
+ *     (Part C4: a context with a workspace always resolves its own schema; `WS_CTX` covers that path for ST-02);
  *   - a write after the folded read-only flag fails with 25006 (INSERT, UPDATE of zero rows, inside a SAVEPOINT too), and
  *     the same write without the option does not;
  *   - a poisoned session (a session-level role left behind and COMMITTED) never reaches the next tenant transaction:
@@ -28,7 +28,10 @@ if (!OWNER) console.warn('[tenant-context framing] SKIPPED: TEST_DATABASE_URL is
 
 const ORG = '00000000-0000-4000-8000-0000000000e1';
 const WS = '00000000-0000-4000-8000-0000000000e2';
-const CTX = { organisationId: ORG, workspaceId: WS, userId: '00000000-0000-4000-8000-0000000000e3', role: '', actorType: 'worker' as const };
+// The organisation-level (workspace-less) context: the one whose binding SELECT folds search_path 'core' (Part C4).
+const CTX = { organisationId: ORG, workspaceId: null, userId: '00000000-0000-4000-8000-0000000000e3', role: '', actorType: 'worker' as const };
+// A workspace context (runInWorkspaceContext requires one): its schema comes from the resolver below.
+const WS_CTX = { ...CTX, workspaceId: WS };
 
 type Snapshot = { pid: number; search_path: string; read_only: string; org: string | null; role_guc: string | null; cu: string; su: string };
 const SNAPSHOT_SQL = `SELECT pg_backend_pid() AS pid, current_setting('search_path') AS search_path, current_setting('transaction_read_only') AS read_only,
@@ -45,9 +48,11 @@ const unset = (value: string | null) => value === null || value === '';
 function makeDataSource(): DataSource {
   return new DataSource({ type: 'postgres', url: process.env.TEST_DATABASE_URL, entities: [], synchronize: false, logging: false, extra: { max: 1 } });
 }
-const environment = (hws: boolean) => ({ get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? hws : undefined) }) as unknown as EnvironmentService;
-// HWS is off in every case here (production shape); the resolver is never reached, and is refused loudly if it were.
-const noResolver = { resolve: async () => Promise.reject(new Error('resolver must not be called with HWS off')) } as unknown as SchemaResolverService;
+// Only WS_CTX reaches the resolver: it answers the derived name a READY workspace would have (no business table is read
+// here; every statement is core-qualified). Any other workspace is refused loudly.
+const resolver = {
+  resolve: async (_m: unknown, workspaceId: string) => (workspaceId === WS ? workspaceSchemaName(WS) : Promise.reject(new Error('unexpected workspace'))),
+} as unknown as SchemaResolverService;
 
 suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 1)', () => {
   let dataSource: DataSource;
@@ -69,7 +74,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
   beforeAll(async () => {
     dataSource = makeDataSource();
     await dataSource.initialize();
-    tenant = new TenantContextService(dataSource, noResolver, environment(false)); // installs the checkout RESET ROLE hook
+    tenant = new TenantContextService(dataSource, resolver); // installs the checkout RESET ROLE hook
     baseline = await snapshot(dataSource);
     expect(baseline.cu).toBe('crewflow_owner');
     expect(baseline.read_only).toBe('off');
@@ -126,7 +131,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
 
     it('UPDATE (even of zero rows) and INSERT are refused with 25006', async () => {
       expect(await codeOf(tenant.runInTenantContext(CTX, update, { readOnly: true }))).toBe('25006');
-      expect(await codeOf(tenant.runInWorkspaceContext(CTX, update, { readOnly: true }))).toBe('25006');
+      expect(await codeOf(tenant.runInWorkspaceContext(WS_CTX, update, { readOnly: true }))).toBe('25006');
       expect(await codeOf(tenant.runInTenantContext(CTX, insert, { readOnly: true }))).toBe('25006');
     });
 
@@ -165,7 +170,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
   it('poisoned session, layer 2 alone (no checkout hook): the per-transaction RESET ROLE still resets it', async () => {
     const bare = makeDataSource();
     // Built BEFORE initialize: the constructor installs the checkout hook only on an initialized DataSource.
-    const layer2Only = new TenantContextService(bare, noResolver, environment(false));
+    const layer2Only = new TenantContextService(bare, resolver);
     await bare.initialize();
     try {
       await bare.transaction(async (m) => {

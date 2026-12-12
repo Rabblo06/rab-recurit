@@ -17,7 +17,7 @@ import { businessTables, BusinessTables } from '../../engine/core-modules/tenant
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import { businessSchema, businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema, businessTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -215,10 +215,8 @@ describeIfDb('GET /attendance list: same rows as the former statements, sane pla
     // condition alone would match it (superuser fixture write; the product never writes this).
     await sql(`UPDATE ${businessTable(m2.workspaceId!, 'staff_profile')} SET created_by = $1 WHERE id = $2`, [manager.userId, s2]);
 
-    if (hwsRuntimeOn()) {
-      const schema = businessSchema(manager.workspaceId!);
-      for (const table of ['attendance', 'shift_assignment', 'shift', 'venue', 'job_role', 'staff_profile']) await sql(`ANALYZE "${schema}"."${table}"`);
-    }
+    const schema = businessSchema(manager.workspaceId!);
+    for (const table of ['attendance', 'shift_assignment', 'shift', 'venue', 'job_role', 'staff_profile']) await sql(`ANALYZE "${schema}"."${table}"`);
   });
 
   afterAll(async () => {
@@ -425,7 +423,7 @@ describeIfDb('GET /attendance list: same rows as the former statements, sane pla
     }
   });
 
-  (hwsRuntimeOn() ? it : it.skip)('plan shape: the role check keeps the row estimate within 10x of the real count; the former COALESCE join did not', async () => {
+  it('plan shape: the role check keeps the row estimate within 10x of the real count; the former COALESCE join did not', async () => {
     // The defect is a planner estimate, independent of who runs it: the statement text comes from the service's own
     // builders (bound to the manager's workspace), and EXPLAIN runs on the fixture connection so the estimate reflects the
     // workspace schema's ANALYZEd statistics alone (RLS predicates on shared core tables would collapse any small fixture
