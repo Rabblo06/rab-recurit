@@ -20,7 +20,6 @@ const WRITE_TOOLS = 'packages/rab-server/src/modules/ai/actions/ai-write-tools.t
 const REVIEWED_APPLY_CALLS: Record<string, string[]> = {
   'packages/rab-server/src/app.module.ts': ['consumer.apply(', 'consumer.apply('],
   'packages/rab-server/src/engine/core-modules/workspace-host/workspace-host.module.ts': ['consumer.apply('],
-  'packages/rab-server/src/command/hws-backfill.command.ts': ['this.backfill.apply('],
   // The migration's own private up/down helper (decision 5 backstop), not an AI write tool.
   'packages/rab-server/src/database/typeorm/core/migrations/1786723020000-PayrollMakerCheckerBackstop.ts': ['this.apply(', 'this.apply('],
   [EXECUTOR]: ['tool.apply('],

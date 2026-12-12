@@ -694,7 +694,7 @@ describeIfDb('workspace schema SUPERSEDED fencing (SQL-level, integration)', () 
     expect(row.schema_status).toBe('SUPERSEDED');
   });
 
-  it('handles an absent registry row safely (no registration has run yet — pre-Worker, or dev with HWS_RUNTIME_ENABLED=false)', async () => {
+  it('handles an absent registry row safely (no registration has run yet: the workspace row committed, its schema not provisioned)', async () => {
     const ws = await createWorkspace();
     const [registryBefore] = await adminDataSource.manager.query(`SELECT 1 FROM core.workspace_schema_registry WHERE workspace_id = $1`, [ws.workspaceId]);
     expect(registryBefore).toBeUndefined();

@@ -8,9 +8,9 @@ import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { WorkspaceRoutingError } from '../../engine/core-modules/tenant/schema-resolver.service';
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { WORKER_HEARTBEAT_KEY } from '../../engine/worker-shared/heartbeat.constants';
 import { Organisation } from '../../modules/identity/entities';
@@ -21,15 +21,14 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { withServerProvisioningDeferred } from '../../modules/manager-workspace/services/workspace-provisioning-test-seam';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { withCutoverInactive } from './helpers/hws-fixtures';
 
 /**
  * Phase B P8 — the owner's own request is the only provisioning path (no privileged background builder):
  *  1. Initial Manager: invite creates NO workspace row; an owner who never signs in has none (nothing to strand); after
  *     activation + sign-in the owner reaches onboarding (GET me = 404), creates, and the same request provisions READY.
- *  2. HWS_RUNTIME_ENABLED=true (inv-p8 finding 4): an owner whose session already routes through its own CREATING
- *     workspace can poll (GET me), complete the profile step and resume (re-POST) — never a 404 — and `schemaRequired`
- *     (navigation only) is true exactly then; false with HWS off.
+ *  2. (inv-p8 finding 4; Part C4: one schema per workspace is the only mode) an owner whose session already routes through
+ *     its own CREATING workspace can poll (GET me), complete the profile step and resume (re-POST) — never a 404 — and
+ *     `schemaRequired` (navigation only) is true exactly then.
  *  3. Backend permissions hold whatever the navigation says: a non-owner cannot create/resume/provision someone else's
  *     workspace; a suspended organisation or an inactive account is refused at the SERVICE layer (no guard involved).
  *  4. The create / resume route has its own throttle (429).
@@ -40,15 +39,12 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 
 describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => {
-  let restoreCutover: (() => Promise<void>) | undefined;
   jest.setTimeout(180_000);
 
   let app: INestApplication;
   let admin: DataSource;
   let factory: TestIdentityFactory;
   let org: Organisation;
-  let environment: EnvironmentService;
-  let hwsOn = false;
 
   const http = () => request(app.getHttpServer());
   const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
@@ -80,9 +76,6 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
     await app.init();
     admin = createAdminDataSource();
     await admin.initialize();
-    // Release 0.7.0, why pre-cutover: the flow runs mostly HWS OFF and seeds into workspaces that are still CREATING (not READY),
-    // i.e. the pre-cutover provisioning world; an activated database marks them verified and fences their core copy. Restored after.
-    restoreCutover = await withCutoverInactive(admin);
     factory = new TestIdentityFactory({
       app,
       dataSource: app.get(DataSource),
@@ -93,11 +86,6 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
     org = await factory.createOrganisation('p8-owner-flow');
     // Invitation e-mail is queued only while a Worker heartbeat is fresh (same as initial-manager-invitation.integration.spec.ts).
     await app.get(ThrottlerRedisClientProvider).client.set(WORKER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 300);
-    // HWS_RUNTIME_ENABLED is read per call (TenantContextService, ManagerWorkspaceService): toggle it per test on the one
-    // shared EnvironmentService instance, exactly as the real env var would set it at boot.
-    environment = app.get(EnvironmentService);
-    const realGet = environment.get.bind(environment) as (key: string) => unknown;
-    jest.spyOn(environment, 'get').mockImplementation(((key: string) => (key === 'HWS_RUNTIME_ENABLED' ? hwsOn : realGet(key))) as never);
     const [{ current_user: who }] = await app.get(DataSource).query('SELECT current_user');
     // BC-02 (owner-login architecture), merged with Agent 2's deferral-seam change: the suite runs as the CONFIGURED runtime
     // login (crewflow_owner on the owner-login CI database; crewflow_app only on a separated fixture) and never as the admin
@@ -106,12 +94,7 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
     expect(who).not.toBe(integrationTestDatabase().admin.login);
   }, 180_000);
 
-  afterEach(() => {
-    hwsOn = false;
-  });
-
   afterAll(async () => {
-    await restoreCutover?.();
     await admin?.destroy();
     await app?.close();
   });
@@ -146,17 +129,18 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
       const b = body();
       const created = await http().post('/rest/v1/manager-workspaces').set(auth(access)).send(b);
       expect(created.status).toBe(201);
-      expect(created.body).toMatchObject({ schemaStatus: 'READY', schemaRequired: false });
+      // Part C4: requests always route through the owner's own workspace, so schemaRequired is true (as in section 2); the
+      // former `false` was the HWS-off value.
+      expect(created.body).toMatchObject({ schemaStatus: 'READY', schemaRequired: true });
       expect((await http().post('/rest/v1/manager-workspaces/me/complete-onboarding').set(auth(access))).status).toBe(200);
       const me = await http().get('/rest/v1/manager-workspaces/me?fresh=1').set(auth(access));
-      expect(me.body).toMatchObject({ id: created.body.id, schemaStatus: 'READY', schemaRequired: false });
+      expect(me.body).toMatchObject({ id: created.body.id, schemaStatus: 'READY', schemaRequired: true });
       expect(await workspaceRows(user.id)).toEqual([{ id: created.body.id, schema_status: 'READY' }]);
     });
   });
 
-  describe('2. HWS_RUNTIME_ENABLED=true: poll, profile step and resume never 404 for the owner of a CREATING workspace', () => {
+  describe('2. poll, profile step and resume never 404 for the owner of a CREATING workspace', () => {
     it('CREATING (deferred) → GET me 200 schemaRequired=true → complete-onboarding 200 → resume re-POST → READY', async () => {
-      hwsOn = true;
       const m = await newManager();
       const b = body();
       const first = await withProvisioningUnavailable(() => http().post('/rest/v1/manager-workspaces').set(auth(m.token)).send(b));
@@ -181,14 +165,6 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
       expect(after.body).toMatchObject({ schemaStatus: 'READY', schemaRequired: true });
       expect(await workspaceRows(m.id.userId)).toEqual([{ id: first.body.id, schema_status: 'READY' }]);
     });
-
-    it('HWS off: the same CREATING workspace reports schemaRequired=false (console access unchanged, no redirect)', async () => {
-      const m = await newManager();
-      const created = await withProvisioningUnavailable(() => http().post('/rest/v1/manager-workspaces').set(auth(m.token)).send(body()));
-      expect(created.body).toMatchObject({ schemaStatus: 'CREATING', schemaRequired: false });
-      const me = await http().get('/rest/v1/manager-workspaces/me?fresh=1').set(auth(m.token));
-      expect(me.body).toMatchObject({ schemaStatus: 'CREATING', schemaRequired: false });
-    });
   });
 
   describe('3. backend permissions are enforced independently of navigation', () => {
@@ -198,8 +174,19 @@ describeIfDb('workspace provisioning — owner-driven flow (Phase B P8)', () => 
       const created = await withProvisioningUnavailable(() => http().post('/rest/v1/manager-workspaces').set(auth(owner.token)).send(b));
       expect(created.body.schemaStatus).toBe('CREATING');
 
-      // Staff: every route answers as if it did not exist; nothing is written.
-      const staff = await factory.createStaff(org, { owner: { userId: owner.id.userId, workspaceId: created.body.id }, label: 'p8-staff' });
+      // Part C4: every write routes through the workspace's own schema, so no Staff member can be seeded into the owner's
+      // still-CREATING workspace (the former insider case): refused before any write (registry-missing), nothing written.
+      const usersBefore = (await admin.query(`SELECT count(*)::int AS n FROM core."user" WHERE organisation_id = $1`, [org.id]))[0].n;
+      const insider = await factory.createStaff(org, { owner: { userId: owner.id.userId, workspaceId: created.body.id }, label: 'p8-insider' }).catch((e) => e);
+      expect(insider).toBeInstanceOf(WorkspaceRoutingError);
+      expect((insider as WorkspaceRoutingError).code).toBe('registry-missing');
+      expect((await admin.query(`SELECT count(*)::int AS n FROM core."user" WHERE organisation_id = $1`, [org.id]))[0].n).toBe(usersBefore);
+      expect(await workspaceRows(owner.id.userId)).toEqual([{ id: created.body.id, schema_status: 'CREATING' }]);
+
+      // Staff: every route answers as if it did not exist; nothing is written. This Staff member belongs to another
+      // Manager's READY workspace and is not the owner of `created`.
+      const staffHome = await factory.createInternalManager(org, { permissions: 'production', label: 'p8-staff-home' });
+      const staff = await factory.createStaff(org, { owner: staffHome, label: 'p8-staff' });
       const staffToken = await factory.login(staff);
       // A Staff session is refused by application access (403) before the route; never a workspace answer.
       expect([403, 404]).toContain((await http().get('/rest/v1/manager-workspaces/me').set(auth(staffToken))).status);

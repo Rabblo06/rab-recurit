@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import { sql } from '../lib/db';
-import { HWS_ON, RUN_ID, SYNTHETIC_PASSWORD, managerOrigin } from '../lib/env';
+import { RUN_ID, SYNTHETIC_PASSWORD, managerOrigin } from '../lib/env';
 import { ApiClient, expectStatus, rows } from '../lib/http';
 import { tokenFrom, waitForLink } from '../lib/mail';
 import { shiftQrToken } from '../lib/qr';
@@ -15,7 +15,7 @@ import { scope, tbl } from '../lib/tenant';
  * from the worker email log, shift, offer, staff accepts on the mobile API, manager confirms, check-in → clock-in →
  * clock-out with location evidence, attendance review, report finalise (timesheet), payroll record approval, payroll run,
  * and the staff member's own payslip (processing → provider PDF available and downloadable → paid). Then: every row is
- * where this mode puts it (HWS on: workspace A's schema; HWS off: `core`, organisation A) and none is B's.
+ * in workspace A's own schema (the only mode since Part C4) and none is B's.
  */
 const tag = RUN_ID.toLowerCase();
 const uniq = Date.now().toString(36).slice(-5);
@@ -235,20 +235,18 @@ test.describe.serial('S2 Manager A business flow in workspace A', () => {
     });
   });
 
-  test("2.6 every business row is where this mode puts it (HWS on: workspace A schema; HWS off: core, organisation A), none is B's", async () => {
+  test("2.6 every business row is in workspace A's own schema (the only mode since Part C4), none is B's", async () => {
     const s = loadState();
     const tables = ['venue', 'job_role', 'staff_profile', 'shift', 'shift_assignment', 'job_offer', 'attendance', 'attendance_correction', 'shift_report', 'payroll_record', 'payroll_run', 'payroll_run_line', 'payslip'];
     const tableIn = async (schema: string, t: string) => (await sql(`select 1 from information_schema.tables where table_schema = $1 and table_name = $2`, [schema, t])).length > 0;
-    // `other` = the home this mode does NOT use: HWS on → core rows tagged with workspace A; HWS off → workspace A's schema.
+    // `other` = the home the runtime does NOT use: core rows tagged with workspace A (recorded as evidence).
     const counts: Record<string, { A: number; B: number; other: number | null }> = {};
     for (const t of tables) {
       const a = Number((await sql(`select count(*)::int as n from ${tbl(s.A, t)} where ${scope(s.A)}`))[0].n);
       const b = Number((await sql(`select count(*)::int as n from ${tbl(s.B, t)} where ${scope(s.B)}`))[0].n);
       let other: number | null = null;
-      if (HWS_ON && (await tableIn('core', t))) {
+      if (await tableIn('core', t)) {
         other = Number((await sql(`select count(*)::int as n from core.${t} where workspace_id = $1`, [s.A.workspaceId]).catch(() => [{ n: -1 }]))[0].n);
-      } else if (!HWS_ON && s.A.schema && (await tableIn(s.A.schema, t))) {
-        other = Number((await sql(`select count(*)::int as n from ${s.A.schema}.${t}`))[0].n);
       }
       counts[t] = { A: a, B: b, other };
     }
@@ -256,8 +254,6 @@ test.describe.serial('S2 Manager A business flow in workspace A', () => {
       expect(counts[t]!.A, `${t} in A`).toBeGreaterThan(0);
       expect(counts[t]!.B, `${t} in B`).toBe(0);
     }
-    // Production parity: the provisioned workspace schema exists, but the HWS-off runtime never writes into it.
-    if (!HWS_ON) for (const t of tables) expect(counts[t]!.other ?? 0, `${t} in workspace A's schema with HWS off`).toBe(0);
     const shiftInB = await sql(`select count(*)::int as n from ${tbl(s.B, 'shift')} where ${scope(s.B)} and id = $1`, [s.A.shiftId]);
     expect(shiftInB[0].n).toBe(0);
     updateState((st) => {

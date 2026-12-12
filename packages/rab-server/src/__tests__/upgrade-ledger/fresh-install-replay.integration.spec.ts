@@ -4,12 +4,12 @@
  * process on per-case disposable databases of the test cluster, as crewflow_owner. Every case asserts the database
  * afterwards (core.migrations, core.upgrade_migration, core.hws_cutover_activation), never only the exit code.
  *
- *   FR-1  a fresh 0.8.0 install with HWS on: one start replays 0.7.0's HwsCutover; exactly 1 hws_cutover_activation row;
- *         the 0.7.0 instance steps and 0.8.0's migrations step recorded once each.
- *   FR-2  HWS off: the replayed cutover DEFERS as on a fresh 0.7.0 install (exit 0, no sentinel, only 0.7.0's migrations
- *         step recorded); the next start with HWS on completes it (1 row).
+ *   FR-1  a fresh 0.8.0 install: one start replays 0.7.0's HwsCutover; exactly 1 hws_cutover_activation row; the 0.7.0
+ *         instance steps and 0.8.0's migrations step recorded once each. (Part C4: one schema per workspace is the only mode,
+ *         so a brand-new database comes up HWS-only on its first migrate-on-start with no manual step. The former FR-2, the
+ *         HWS-off deferral, is gone with the off path.)
  *   FR-3  an interrupted fresh install (the child SIGKILLed mid-chain) resumes: the next start completes the chain and the
- *         replay, with exactly 1 hws_cutover_activation row (HWS on).
+ *         replay, with exactly 1 hws_cutover_activation row.
  *   FR-4  refused-populated: a populated (0.6.0-complete) database whose whole logbook was deleted is refused with 65,
  *         nothing applied, nothing recorded.
  *   FR-5  refused-prior-upgrade-rows: the same database with only its INSTANCE rows deleted (the workspace cursors remain)
@@ -21,7 +21,7 @@
  *         the testUpgrade seam, 0.8.0 published before it): fresh-replay, 0.7.0's steps before the 0.8.0 and 0.8.1 migrations
  *         steps, exactly 1 activation row.
  *   FR-8  lead ruling on #353 (deploy-prepare): on an empty database a migrations-only deploy-prepare run applies every
- *         migration with no logbook row (exit 0); the API's migrate-on-start that follows (HWS on, B1's child start path) is a
+ *         migration with no logbook row (exit 0); the API's migrate-on-start that follows (B1's child start path) is a
  *         fresh install: fresh-replay, 0.7.0's instance steps before 0.8.0's migrations step, exactly 1 activation, exit 0.
  *         D6 (the gap #353 flagged): that start declares its deployment (test/<id>) and auto-binds the identity marker to it,
  *         exactly as a normal fresh install does; the marker was unbound after deploy-prepare.
@@ -62,8 +62,6 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
   const instance = (rows: LedgerRow[]) => rows.filter((r) => r.workspace_id === null).map((r) => `${r.name}:${r.status}:${r.attempt}`);
   const activations = async (db: string) => Number((await cl.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation'))[0]!.n);
   const decisionLines = (lines: string[]) => lines.filter((l) => l.includes('upgrade fresh-install decision:'));
-  const HWS_ON = { HWS_RUNTIME_ENABLED: 'true' };
-  const HWS_OFF = { HWS_RUNTIME_ENABLED: 'false' };
   /** D6: the deployment identity marker of `db` (null: unbound), read as the cluster superuser. */
   const marker = async (db: string) =>
     (await cl.admin<{ environment: string; deployment_id: string }>(db, 'SELECT environment, deployment_id::text AS deployment_id FROM core.deployment_identity'))[0] ?? null;
@@ -85,46 +83,30 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     cl.removeBackups();
   });
 
-  it('FR-1 a fresh 0.8.0 install with HWS on replays 0.7.0\'s cutover: exactly 1 activation row, every instance step once', async () => {
+  it('FR-1 a fresh 0.8.0 install replays 0.7.0\'s cutover: exactly 1 activation row, every instance step once', async () => {
     const db = cl.dbName('fr1');
     await cl.createDatabase(db);
-    const out = await B1.start(db, { env: HWS_ON });
+    const out = await B1.start(db, {});
     expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     // A restart records nothing new.
-    const again = await B1.start(db, { env: HWS_ON });
+    const again = await B1.start(db, {});
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
   });
 
-  it('FR-2 HWS off: the replayed cutover defers as on a fresh 0.7.0 install; the next start with HWS on completes it', async () => {
-    const db = cl.dbName('fr2');
-    await cl.createDatabase(db);
-    const off = await B1.start(db, { env: HWS_OFF });
-    expect(off.exitCode).toBe(EXIT.ok);
-    expect(await activations(db)).toBe(0);
-    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep('0.7.0')}:completed:1`]);
-    const offAgain = await B1.start(db, { env: HWS_OFF });
-    expect(offAgain.exitCode).toBe(EXIT.ok);
-    expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep('0.7.0')}:completed:1`]);
-    const on = await B1.start(db, { env: HWS_ON });
-    expect([on.exitCode, on.serve]).toEqual([EXIT.ok, true]);
-    expect(await activations(db)).toBe(1);
-    expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
-  });
-
-  it('FR-3 an interrupted fresh install resumes and completes with exactly 1 activation row (HWS on)', async () => {
+  it('FR-3 an interrupted fresh install resumes and completes with exactly 1 activation row', async () => {
     const db = cl.dbName('fr3');
     await cl.createDatabase(db);
     const chain = codeMigrationNames();
     const killAt = chain[Math.floor(chain.length / 2)]!;
-    const killed = await B1.start(db, { env: HWS_ON, killOnMigration: killAt });
+    const killed = await B1.start(db, { killOnMigration: killAt });
     expect(killed.killed).toBe(true);
     expect((await cl.migrationNames(db)).length).toBeLessThan(chain.length);
     expect(instance(await cl.ledger(db))).toEqual([]);
-    const resumed = await B1.start(db, { env: HWS_ON });
+    const resumed = await B1.start(db, {});
     expect([resumed.exitCode, resumed.serve]).toEqual([EXIT.ok, true]);
     expect(decisionLines(resumed.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
@@ -137,18 +119,18 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.createDatabase(db);
     const chain = codeMigrationNames();
     const last = chain[chain.length - 1]!;
-    const failed = await B1.start(db, { env: { ...HWS_ON, ...B1.seams.failMigrationEnv(last) } });
+    const failed = await B1.start(db, { env: { ...B1.seams.failMigrationEnv(last) } });
     expect([failed.exitCode, failed.serve]).toEqual([EXIT.migrationFailed, false]);
     expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`]);
     expect(await activations(db)).toBe(0);
-    const next = await B1.start(db, { env: HWS_ON });
+    const next = await B1.start(db, {});
     expect([next.exitCode, next.serve]).toEqual([EXIT.ok, true]);
     expect(decisionLines(next.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`, ...steps070().map((n) => `${n}:completed:1`), `${migrationsStep(V)}:completed:2`, `${ORG_STEP}:completed:1`]);
     // A restart records nothing new.
-    const again = await B1.start(db, { env: HWS_ON });
+    const again = await B1.start(db, {});
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toHaveLength(steps070().length + 3);
@@ -158,10 +140,10 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     const db = cl.dbName('fr7');
     await cl.createDatabase(db);
     const chain = codeMigrationNames();
-    const failed = await B1.start(db, { env: { ...HWS_ON, ...B1.seams.failMigrationEnv(chain[chain.length - 1]!) } });
+    const failed = await B1.start(db, { env: { ...B1.seams.failMigrationEnv(chain[chain.length - 1]!) } });
     expect([failed.exitCode, failed.serve]).toEqual([EXIT.migrationFailed, false]);
     expect(instance(await cl.ledger(db))).toEqual([`${migrationsStep(V)}:failed:1`]);
-    const hotfix = await cl.startAs(db, RELEASE_081, HWS_ON);
+    const hotfix = await cl.startAs(db, RELEASE_081);
     expect([hotfix.outcome, hotfix.serve]).toEqual(['ok', true]);
     expect(decisionLines(hotfix.lines).some((l) => l.includes('upgrade fresh-install decision: fresh-replay'))).toBe(true);
     expect((await cl.migrationNames(db)).length).toBe(chain.length);
@@ -175,7 +157,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     ]);
   });
 
-  it('FR-8 deploy-prepare on an empty database, then the API start with HWS on: fresh-replay, 0.7.0 then 0.8.0, exactly 1 activation, exit 0', async () => {
+  it('FR-8 deploy-prepare on an empty database, then the API start: fresh-replay, 0.7.0 then 0.8.0, exactly 1 activation, exit 0', async () => {
     const db = cl.dbName('fr8');
     await cl.createDatabase(db);
     const chain = codeMigrationNames();
@@ -189,7 +171,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(await marker(db)).toBeNull();
     const deploymentId = randomUUID();
     const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: deploymentId };
-    const out = await B1.start(db, { env: { ...HWS_ON, ...declared } });
+    const out = await B1.start(db, { env: { ...declared } });
     expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
     expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`))).toBe(true);
     expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
@@ -202,7 +184,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(await marker(db)).toEqual({ environment: 'test', deployment_id: deploymentId });
     // A restart (and a second deploy-prepare run, nothing pending) records nothing new; the marker keeps its binding.
     expect((await cl.deployPrepare(db)).exitCode).toBe(0);
-    const again = await B1.start(db, { env: { ...HWS_ON, ...declared } });
+    const again = await B1.start(db, { env: { ...declared } });
     expect([again.exitCode, again.serve]).toEqual([EXIT.ok, true]);
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
@@ -217,22 +199,23 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.createDatabase(populated);
     expect((await cl.deployPrepare(populated)).exitCode).toBe(0);
     await cl.admin(populated, "INSERT INTO core.organisation (name, slug) VALUES ('fr9 probe', 'fr9-probe')");
-    const a = await B1.start(populated, { env: { ...HWS_ON, ...declared } });
+    const a = await B1.start(populated, { env: { ...declared } });
     expect([a.exitCode, a.serve]).toEqual([EXIT.behind, false]);
     expect(decisionLines(a.lines).some((l) => l.includes('upgrade fresh-install decision: refused-populated'))).toBe(true);
     expect(a.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
     expect(await marker(populated)).toBeNull();
     expect(await cl.ledger(populated)).toEqual([]);
-    // (b) a logbook row: the HWS-off variant of FR-8 leaves 0.7.0's migrations step recorded; deleting nothing else, the
-    // next declaring start is the CURRENT chain WITH a logbook row (decision continue): never the FR-8 path, never bound.
+    // (b) a logbook row: a first start that declares nothing records the logbook (Part C4: the former HWS-off variant of
+    // FR-8, which left only 0.7.0's migrations step, no longer exists); the next declaring start is the CURRENT chain WITH a
+    // logbook row (decision continue): never the FR-8 path, never bound.
     const withRow = cl.dbName('fr9b');
     await cl.createDatabase(withRow);
     expect((await cl.deployPrepare(withRow)).exitCode).toBe(0);
-    const off = await B1.start(withRow, { env: HWS_OFF });
-    expect(off.exitCode).toBe(EXIT.ok);
-    expect(instance(await cl.ledger(withRow))).toEqual([`${migrationsStep('0.7.0')}:completed:1`]);
+    const first = await B1.start(withRow);
+    expect(first.exitCode).toBe(EXIT.ok);
+    expect(instance(await cl.ledger(withRow))).toEqual([...steps070(), migrationsStep(V), ORG_STEP].map((n) => `${n}:completed:1`));
     expect(await marker(withRow)).toBeNull();
-    const b = await B1.start(withRow, { env: { ...HWS_OFF, ...declared } });
+    const b = await B1.start(withRow, { env: { ...declared } });
     expect(b.exitCode).toBe(EXIT.ok);
     expect(b.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(false);
     expect(b.lines.some((l) => l.includes(NOT_AUTO_BOUND))).toBe(true);
@@ -254,7 +237,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
         `VALUES ('${step}', 'completed', 1, '0.6.0', true, '${randomUUID()}'::uuid, false); COMMIT;`,
     );
     expect((await cl.ledger(db)).map((r) => r.workspace_id === null)).toEqual([false]);
-    const out = await B1.start(db, { env: { ...HWS_ON, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: randomUUID() } });
+    const out = await B1.start(db, { env: { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: randomUUID() } });
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: refused-prior-upgrade-rows'))).toBe(true);
     expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(false);
@@ -271,7 +254,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.createDatabase(db);
     expect((await cl.deployPrepare(db)).exitCode).toBe(0);
     expect(await marker(db)).toBeNull();
-    const out = await cl.startProductionDeclared(db, HOST, { ...HWS_ON, ...declared });
+    const out = await cl.startProductionDeclared(db, HOST, { ...declared });
     expect([out.outcome, out.serve]).toEqual(['ok', true]);
     expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(true);
     expect(out.lines.some((l) => l.includes(`upgrade check (${V}): fresh:`))).toBe(true);
@@ -286,7 +269,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.createDatabase(populated);
     expect((await cl.deployPrepare(populated)).exitCode).toBe(0);
     await cl.admin(populated, "INSERT INTO core.organisation (name, slug) VALUES ('fr10 probe', 'fr10-probe')");
-    const refused = await cl.startProductionDeclared(populated, HOST, { ...HWS_ON, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: randomUUID() });
+    const refused = await cl.startProductionDeclared(populated, HOST, { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: randomUUID() });
     expect([refused.outcome, refused.serve]).toEqual(['behind', false]);
     expect(refused.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
     expect(await marker(populated)).toBeNull();
@@ -301,7 +284,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
       await cl.createDatabase(db);
       if (path === 'deploy-prepare') expect((await cl.deployPrepare(db)).exitCode).toBe(0);
       const id = randomUUID();
-      const out = await B1.start(db, { env: { ...HWS_ON, ...failCutover, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: id } });
+      const out = await B1.start(db, { env: { ...failCutover, CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: id } });
       expect(instance(await cl.ledger(db)).some((r) => /_HwsCutover_[0-9]{13}:failed:1$/.test(r))).toBe(true);
       results.push({ path, exitCode: out.exitCode, serve: out.serve, bound: await marker(db) });
       expect(await marker(db)).toEqual({ environment: 'test', deployment_id: id });
@@ -317,7 +300,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.createDatabase(db, TPL060);
     await cl.admin(db, 'DELETE FROM core.upgrade_migration');
     const before = await cl.migrationNames(db);
-    const out = await B1.start(db, { env: HWS_ON });
+    const out = await B1.start(db, {});
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: refused-populated'))).toBe(true);
     expect(await cl.migrationNames(db)).toEqual(before);
@@ -331,7 +314,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     await cl.admin(db, 'DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL');
     const before = { migrations: await cl.migrationNames(db), ledger: (await cl.ledger(db)).map((r) => r.id).sort() };
     expect(before.ledger.length).toBeGreaterThan(0);
-    const out = await B1.start(db, { env: HWS_ON });
+    const out = await B1.start(db, {});
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     expect(decisionLines(out.lines).some((l) => l.includes('upgrade fresh-install decision: refused-prior-upgrade-rows'))).toBe(true);
     expect({ migrations: await cl.migrationNames(db), ledger: (await cl.ledger(db)).map((r) => r.id).sort() }).toEqual(before);

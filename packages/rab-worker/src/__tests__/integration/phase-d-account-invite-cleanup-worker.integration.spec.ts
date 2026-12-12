@@ -9,7 +9,6 @@ import { TenantContextService } from '@rab/server/engine/core-modules/tenant/ten
 import { runAccountInviteCleanupCycle } from '../../queues/rab-maintenance/account-invite-cleanup.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { createTestIdentityFactory, TestIdentity, TestIdentityFactory } from './helpers/test-identities';
-import { hwsRuntimeOn } from './helpers/hws-fixtures';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 
@@ -136,7 +135,7 @@ describeIfApproved('Phase D F-1 account-invite cleanup on the runtime data sourc
     await tickUntil(worker, async () => Boolean(await skipped()));
     // Part C1: with HWS on the shift lives in the workspace's physical schema, which the job reports as `shift_physical`
     // (account-invite-cleanup.job.ts, the Part 11 physical-schema pass); with HWS off it is the core copy (`shift`).
-    expect(await skipped()).toBe(hwsRuntimeOn() ? 'shift_physical' : 'shift');
+    expect(await skipped()).toBe('shift_physical');
     expect(await status(id)).toBe('invite_expired');
   });
 
