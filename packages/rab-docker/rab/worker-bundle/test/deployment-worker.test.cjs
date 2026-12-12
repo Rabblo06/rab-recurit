@@ -208,9 +208,10 @@ test('Part F2 (security review L3): dev and QA size db-setup and the Worker exac
   }
 });
 
-test('production and image compose: the Worker provisions in-process, woken on demand, with the 300 s safety sweep', { skip }, () => {
+test('production and image compose: no WORKSPACE_PROVISIONER_INTERVAL_SECONDS (Part C4: the Worker no longer provisions and refuses it)', { skip }, () => {
   for (const rel of ['packages/rab-docker/docker-compose.production.yml', 'packages/rab-docker/docker-compose.image.yml']) {
-    assert.equal(serviceEnv(rel, 'rab-worker').env.WORKSPACE_PROVISIONER_INTERVAL_SECONDS, '300', rel);
+    assert.equal(serviceEnv(rel, 'rab-worker').env.WORKSPACE_PROVISIONER_INTERVAL_SECONDS, undefined, rel);
+    assert.equal(serviceEnv(rel, 'rab-api').env.WORKSPACE_PROVISIONER_INTERVAL_SECONDS, undefined, rel);
   }
 });
 

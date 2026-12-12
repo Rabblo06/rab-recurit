@@ -11,7 +11,7 @@ import { TenantContextService } from '@rab/server/engine/core-modules/tenant/ten
 import { runTokenCleanupCycle } from '../../queues/rab-maintenance/token-cleanup.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
-import { businessSchema, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema } from './helpers/hws-fixtures';
 import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 
 /**
@@ -152,8 +152,7 @@ describe('worker runtime cutover (integration)', () => {
         );
       // Part C1: with HWS on, organisation B cannot even resolve workspace A's schema (the registry row is not visible to it),
       // so the transaction is refused before any query (fail closed, 404). With HWS off the core copy shows zero rows.
-      if (hwsRuntimeOn()) await expect(attempt()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-      else expect(await attempt()).toHaveLength(0);
+      await expect(attempt()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
     });
 
     it('ABUSE (review L3): workspace A\'s real schema bound with organisation B\'s GUCs (routing bypassed) sees zero Staff rows', async () => {

@@ -100,8 +100,8 @@ export const coreDataSourceOptions: DataSourceOptions = defineConnectionGetters(
     type: 'postgres',
     // No DataSource-level default schema (HWS runtime cutover, Part 2). Core entities each declare `schema: 'core'`
     // explicitly; the 14 workspace entities declare none and resolve through whatever search_path TenantContextService
-    // bound for the current transaction — 'core' when HWS_RUNTIME_ENABLED is false or the caller has no workspace, or the
-    // caller's resolved physical workspace schema when HWS_RUNTIME_ENABLED is true and ctx.workspaceId is set. Raw SQL is
+    // bound for the current transaction — 'core' when the caller has no workspace, or the caller's resolved physical
+    // workspace schema when ctx.workspaceId is set (Part C4: there is no runtime switch any more). Raw SQL is
     // never affected either way: every occurrence in this codebase already schema-qualifies explicitly, and the postgres
     // driver never issues its own SET search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
     synchronize: false,

@@ -51,9 +51,9 @@ async function bootstrap(): Promise<void> {
     refuseStartup(error);
   }
   const environmentService = app.get(EnvironmentService);
-  // HWS runtime cutover (Part 26): no-op unless HWS_RUNTIME_ENABLED=true, in which case a hole in the registry, the
-  // entity/schema classification, or the migrations-table qualification is refused here, before any request or job.
-  await assertHwsStartupInvariants(app.get(DataSource), environmentService.get('HWS_RUNTIME_ENABLED')).catch(refuseStartup);
+  // HWS runtime cutover (Part 26; Part C4: on every start, HWS is the only mode): a hole in the registry, the entity/schema
+  // classification, or the migrations-table qualification is refused here, before any request or job.
+  await assertHwsStartupInvariants(app.get(DataSource)).catch(refuseStartup);
   // SIGTERM/SIGINT -> stop accepting connections, let in-flight requests finish, then close Postgres/Redis/BullMQ
   // (each provider's onModuleDestroy). Without this Node exits immediately and drops in-flight requests and connections.
   // XR-09: in THAT order. Nest's own enableShutdownHooks() quits the Redis/queue clients first and closes HTTP last, so the

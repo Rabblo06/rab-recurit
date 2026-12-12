@@ -95,7 +95,7 @@ export class WorkspaceProvisioningService {
   async provisionOwnWorkspace(ctx: AuthContext, workspaceId: string): Promise<WorkspaceProvisioningOutcome> {
     if (!ctx.organisationId) throw new NotFoundException('Workspace not found.');
     // Provisioning is a core-only operation: never route it through the (not yet READY) workspace schema, which
-    // HWS_RUNTIME_ENABLED=true would refuse for a CREATING workspace.
+    // the schema resolver refuses for a CREATING workspace.
     const provisioningCtx: AuthContext = { ...ctx, workspaceId: null };
 
     let outcome: WorkspaceProvisioningOutcome;

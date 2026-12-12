@@ -21,7 +21,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { provisionFixtureWorkspace } from './helpers/test-identities';
-import { businessSchema, businessTable, hwsRuntimeOn, withCutoverInactive } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, withCutoverInactive } from './helpers/hws-fixtures';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -462,7 +462,7 @@ describeIfDb('workspace cross-tenant RLS attack (integration)', () => {
  * and nothing in B's; B the reverse; no workspace bound sees neither schema's row. HWS-off runs skip it (that state does not
  * exist with HWS off).
  */
-const describeActivated = RUN && hwsRuntimeOn() ? describe : describe.skip;
+const describeActivated = RUN ? describe : describe.skip;
 
 describeActivated('workspace cross-tenant RLS attack, activated (post-cutover) state (integration)', () => {
   let dataSource: DataSource;

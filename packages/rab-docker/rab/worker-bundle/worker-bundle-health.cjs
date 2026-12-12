@@ -44,8 +44,9 @@ const ROLES = Object.freeze({
     uid: 10001,
     gid: 10001,
     file: `${HEALTH_ROOT}/provisioner/heartbeat.json`,
-    // One loop, every WORKSPACE_PROVISIONER_INTERVAL_SECONDS (Phase A: default 60 s, at most 120 s — so a settled cycle
-    // always fits this 5-minute window, a lock-busy skip included).
+    // The retired separated-mode child (X5.1): one loop, every 60 s at most 120 s in Phase A, so a settled cycle fitted
+    // this 5-minute window. (Part C4: the Worker no longer provisions at all, and WORKSPACE_PROVISIONER_INTERVAL_SECONDS is
+    // refused by name.)
     settledMaxAgeMs: 5 * 60 * 1000,
     succeededMaxAgeMs: 5 * 60 * 1000,
     // A batch is at most 10 workspaces, each a few seconds of DDL.

@@ -3,7 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
 import { codeWorkspaceStructureLevel } from '../upgrade/workspace-structure-level';
-import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverCopyRefused, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
+import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
 import { isUpgradeBlocked } from '../upgrade/workspace-upgrade-block';
 import { CachedResolvedSchema, WorkspaceMetadataCacheService } from '../entity-cache/workspace-metadata-cache.service';
 import { workspaceSchemaName } from './workspace-schema-name';
@@ -71,24 +71,6 @@ export class SchemaResolverService {
 
   constructor(private readonly workspaceMetadataCache: WorkspaceMetadataCacheService) {}
 
-  /**
-   * #356, the OWNER-LOGIN CUTOVER COPY ONLY (`hws:backfill --apply --hws-cutover`, via HwsBackfillService's 'cutover-copy'
-   * route); never serving traffic. The copy runs in exactly the window serving routing refuses: block → cutover state
-   * 'started' → copy → verify → 'verified'. Same validated Postgres read and the same checks as resolve() (registry row
-   * visible to the bound organisation, derived name, READY, supported schema version, module-version floor), except the
-   * cutover rule: cutoverCopyRefused() admits ONLY state 'started' with no block marker or the cutover's own marker, and
-   * refuses everything resolve() would serve ('verified', no row). The workspace metadata cache is neither read nor written:
-   * a 'started' resolution must never be cached where serving routing could pick it up.
-   */
-  async resolveForCutoverCopy(manager: EntityManager, workspaceId: string | null | undefined): Promise<string> {
-    if (!workspaceId) throw new WorkspaceRoutingError('missing-context');
-    const expected = workspaceSchemaName(workspaceId);
-    const row = await this.readRoutingRow(manager, workspaceId, expected);
-    if (cutoverCopyRefused(row.cutover_state, row.migration_error)) throw new WorkspaceRoutingError('upgrading');
-    assertCompatibleModuleVersion(Number(row.module_version));
-    return row.schema_name;
-  }
-
   /** The registry row with its cutover columns, checked for presence, derived name, READY and schema version (both paths). */
   private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string): Promise<RoutingRow> {
     const rows: RoutingRow[] = await manager.query(
@@ -146,8 +128,6 @@ export class SchemaResolverService {
       // Phase B: below the floor is refused here, so it is never cached.
       assertCompatibleModuleVersion(moduleVersion);
       // Review C-1a: HWS on and below this code's structure level: refused here, so it is never cached either.
-      // MERGE NOTE (#356): this stays in resolve() (serving) only, never in a routing-row reader shared with the cutover-copy
-      // route (resolveForCutoverCopy): the copy runs before the workspace pass raises the level (fleet-wide deadlock otherwise).
       assertHwsServingLevel(moduleVersion, row.cutover_active);
       return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion };
     };

@@ -12,8 +12,8 @@ import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 /**
  * Unit tests (no database) for Phase B P8 on the owner's own workspace endpoints:
- *  - `schemaRequired` (navigation info only) is derived server-side: HWS_RUNTIME_ENABLED on AND the session's own resolved
- *    workspace is this workspace; never true with HWS off or for a purely additive personal workspace;
+ *  - `schemaRequired` (navigation info only) is derived server-side: the session's own resolved workspace is this
+ *    workspace (Part C4: HWS is the only mode); never true for a purely additive personal workspace;
  *  - getMine / create (every transaction) / completeOnboarding never route the tenant context to the caller's own
  *    not-yet-READY workspace (inv-p8 finding 4: the HWS-on resume 404);
  *  - layer 2 (service) refuses a suspended organisation or an inactive account before any row is written or any DDL runs.
@@ -40,7 +40,6 @@ function workspaceRow(overrides: Partial<ManagerWorkspace> = {}): ManagerWorkspa
 }
 
 function harness(opts: {
-  hws: boolean;
   workspace?: ManagerWorkspace | null;
   gate?: { org_active: boolean | null; account_status: string | null };
   /** The caller's profile: an internal Manager (unbound until create binds it) or a Venue Manager bound elsewhere. */
@@ -74,7 +73,6 @@ function harness(opts: {
   };
   const entityCache = { invalidate: jest.fn(async () => undefined), getOrFetch: jest.fn(async () => null) };
   const provisioning = { provisionOwnWorkspace: jest.fn(async () => 'READY' as const) };
-  const environment = { get: jest.fn((key: string) => (key === 'HWS_RUNTIME_ENABLED' ? opts.hws : undefined)) };
   const service = new ManagerWorkspaceService(
     tenantContext as never,
     { assignOwnWorkspace: jest.fn(async () => undefined) } as never,
@@ -83,26 +81,23 @@ function harness(opts: {
     {} as never,
     entityCache as never,
     provisioning as never,
-    undefined,
-    environment as never,
   );
   return { service, manager, contexts, provisioning, entityCache };
 }
 
 describe('ManagerWorkspaceResponse.schemaRequired (server-derived navigation info)', () => {
   it.each([
-    ['HWS on, the session routes through this workspace', true, WS_ID, true],
-    ['HWS off (legacy core routing): never required', false, WS_ID, false],
-    ['HWS on, but the session routes through ANOTHER workspace (inert personal workspace of a Venue Manager / CEO)', true, 'ws-elsewhere', false],
-    ['HWS on, no resolved workspace (membership not resolved / suspended)', true, null, false],
-  ])('%s', async (_label, hws, sessionWorkspace, expected) => {
-    const { service } = harness({ hws });
+    ['the session routes through this workspace', WS_ID, true],
+    ['the session routes through ANOTHER workspace (inert personal workspace of a Venue Manager / CEO)', 'ws-elsewhere', false],
+    ['no resolved workspace (membership not resolved / suspended)', null, false],
+  ])('%s', async (_label, sessionWorkspace, expected) => {
+    const { service } = harness({});
     const res = await service.getMine({ ...OWNER, workspaceId: sessionWorkspace });
     expect(res.schemaRequired).toBe(expected);
   });
 
   it('is computed per request, never served from the entity cache (session-dependent)', async () => {
-    const { service, entityCache } = harness({ hws: true });
+    const { service, entityCache } = harness({});
     entityCache.getOrFetch.mockResolvedValueOnce({
       id: WS_ID, name: 'Acme', subdomain: 'acme', logoFileId: null, status: 'active', schemaStatus: 'CREATING',
       onboardingCompletedAt: null, createdAt: '2026-10-29T09:00:00Z',
@@ -112,13 +107,13 @@ describe('ManagerWorkspaceResponse.schemaRequired (server-derived navigation inf
   });
 
   it('create(): true when this very request bound the workspace as the caller\'s operational home (ctx predates it)', async () => {
-    const { service } = harness({ hws: true, workspace: null, profile: { type: 'internal', workspaceId: null } });
+    const { service } = harness({ workspace: null, profile: { type: 'internal', workspaceId: null } });
     const res = await service.create({ ...OWNER, workspaceId: null }, { name: 'Acme', subdomain: 'acme' });
     expect(res.schemaRequired).toBe(true);
   });
 
   it('create(): false for a purely additive personal workspace (profile bound elsewhere)', async () => {
-    const { service } = harness({ hws: true, workspace: null, profile: { type: 'venue', workspaceId: 'ws-elsewhere' } });
+    const { service } = harness({ workspace: null, profile: { type: 'venue', workspaceId: 'ws-elsewhere' } });
     const res = await service.create({ ...OWNER, workspaceId: 'ws-elsewhere' }, { name: 'Acme', subdomain: 'acme' });
     expect(res.schemaRequired).toBe(false);
   });
@@ -126,14 +121,14 @@ describe('ManagerWorkspaceResponse.schemaRequired (server-derived navigation inf
 
 describe('core-only tenant context for the owner\'s own workspace lifecycle (HWS-on resume fix)', () => {
   it('getMine never routes to the session workspace', async () => {
-    const { service, contexts } = harness({ hws: true });
+    const { service, contexts } = harness({});
     await service.getMine(OWNER);
     expect(contexts).toHaveLength(1);
     expect(contexts[0]).toEqual({ ...OWNER, workspaceId: null });
   });
 
   it('create (resume / retry replay of the same body) runs every transaction core-only and passes the real ctx to provisioning', async () => {
-    const { service, contexts, provisioning } = harness({ hws: true });
+    const { service, contexts, provisioning } = harness({});
     const res = await service.create(OWNER, { name: 'Acme', subdomain: 'acme' });
     expect(res.id).toBe(WS_ID);
     expect(contexts.length).toBeGreaterThanOrEqual(2);
@@ -143,7 +138,7 @@ describe('core-only tenant context for the owner\'s own workspace lifecycle (HWS
   });
 
   it('completeOnboarding runs core-only', async () => {
-    const { service, contexts } = harness({ hws: true });
+    const { service, contexts } = harness({});
     await service.completeOnboarding(OWNER);
     expect(contexts.every((c) => c.workspaceId === null)).toBe(true);
   });
@@ -157,7 +152,7 @@ describe('layer 2: suspended organisation / inactive account (inv-security F3)',
     ['account deactivated', { org_active: true, account_status: 'deactivated' }, 'ACCOUNT_NOT_ACTIVE'],
     ['account invited (never activated)', { org_active: true, account_status: 'invited' }, 'ACCOUNT_NOT_ACTIVE'],
   ])('create() refuses (%s) before writing anything or provisioning', async (_label, gate, code) => {
-    const { service, manager, provisioning } = harness({ hws: false, workspace: null, gate });
+    const { service, manager, provisioning } = harness({ workspace: null, gate });
     const error = await service.create({ ...OWNER, workspaceId: null }, { name: 'Acme', subdomain: 'acme' }).catch((e) => e);
     expect(error).toBeInstanceOf(ForbiddenException);
     expect((error as ForbiddenException).getResponse()).toMatchObject({ code });

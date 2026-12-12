@@ -125,7 +125,7 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
     ]);
   });
 
-  it('consumer queues keep the legacy `bull` prefix, their names and concurrency 5 / 10 / 2 (+ AI Phase 1 rab-ai, 4; + D-Q4b timer triggers, 2; + X1.1 audit events, 2; + idle-quiet G provisioning wake, 1)', () => {
+  it('consumer queues keep the legacy `bull` prefix, their names and concurrency 5 / 10 / 2 (+ AI Phase 1 rab-ai, 4; + D-Q4b timer triggers, 2; + X1.1 audit events, 2; Part C4 removed the idle-quiet G provisioning wake)', () => {
     expect(Object.values(CONSUMER_QUEUES).map((q) => [q.name, q.jobName, q.prefix, q.concurrency])).toEqual([
       ['rab-email', 'send-email', LEGACY_BULL_PREFIX, 5],
       ['rab-push', 'send-push', LEGACY_BULL_PREFIX, 10],
@@ -133,7 +133,6 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
       ['rab-ai', 'ai-turn', LEGACY_BULL_PREFIX, 4],
       ['crewflow-timer-triggers', 'offer-expiry-trigger', LEGACY_BULL_PREFIX, 2],
       ['crewflow-audit-events', 'audit-event-ship', LEGACY_BULL_PREFIX, 2],
-      ['crewflow-workspace-provisioning', 'workspace-provisioning-wake', LEGACY_BULL_PREFIX, 1],
     ]);
     // No scan queue reuses a consumer queue name.
     for (const q of SCAN_QUEUE_NAMES) expect(Object.values(CONSUMER_QUEUES).map((c) => c.name)).not.toContain(q);

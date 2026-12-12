@@ -100,10 +100,10 @@ describeIfDb('real WorkerModule: discovery + every scan adapter as crewflow_app 
 
     const registry = moduleRef.get(ProcessorExplorer).explore();
     expect(() => validateHandlerRegistry(registry)).not.toThrow();
-    // By name, not just a count: exactly these 30 handlers (23 scans incl. idle-quiet E's daily-retention, workspace-provisioning-health, D-Q2's ai-stale-turn-sweep, D-Q4a's shift-scan-combined, Lane D's staff-document-expiry and decision 29's report-export + 7 consumers incl. rab-ai, D-Q4b's timer triggers, X1.1's audit events and idle-quiet G's workspace provisioning wake).
+    // By name, not just a count: exactly these 29 handlers (23 scans incl. idle-quiet E's daily-retention, workspace-provisioning-health, D-Q2's ai-stale-turn-sweep, D-Q4a's shift-scan-combined, Lane D's staff-document-expiry and decision 29's report-export + 6 consumers incl. rab-ai, D-Q4b's timer triggers and X1.1's audit events; Part C4 removed idle-quiet G's workspace provisioning wake).
     const discovered = [...registry.handlers.values()].map((h) => `${h.queue}/${h.jobName}`);
     expect(discovered.sort()).toEqual([...EXPECTED_HANDLERS].sort());
-    expect(registry.handlers.size).toBe(30); // idle-quiet E: token-cleanup, outbox-retention and ai-retention -> daily-retention; + idle-quiet G's provisioning wake
+    expect(registry.handlers.size).toBe(29); // idle-quiet E: token-cleanup, outbox-retention and ai-retention -> daily-retention; Part C4: no provisioning wake
     expect(registry.get('crewflow-scan-maintenance', 'daily-retention')).toBeDefined();
     expect(registry.get('rab-ai', 'ai-turn')).toBeDefined();
     // ...and every scan that will be scheduled is exactly the expected set.
