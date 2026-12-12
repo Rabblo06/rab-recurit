@@ -10,6 +10,8 @@ import { PermissionsModule } from '@rab/server/engine/core-modules/permissions/p
 import { PlatformAdminModule } from '@rab/server/engine/core-modules/platform-admin/platform-admin.module';
 import { PushModule } from '@rab/server/engine/core-modules/push/push.module';
 import { TimerTriggerModule } from '@rab/server/engine/core-modules/timer-trigger/timer-trigger.module';
+import { BusinessScanWakeModule } from '@rab/server/engine/worker-shared/business-scan-wake.module';
+import { OutboxDispatchWakeModule } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake.module';
 import { RealtimeEventModule } from '@rab/server/engine/core-modules/realtime/realtime-event.module';
 import { ResourceScopeModule } from '@rab/server/engine/core-modules/resource-scope/resource-scope.module';
 import { SecretEncryptionModule } from '@rab/server/engine/core-modules/secret-encryption/secret-encryption.module';
@@ -38,7 +40,6 @@ import { ShiftScanProcessor } from './queues/rab-shifts/shift.processors';
 import { AiMaintenanceProcessor, AiTurnConsumer } from './queues/rab-ai/ai.processors';
 import { TimerTriggerConsumer } from './queues/rab-timer-triggers/timer-trigger.processors';
 import { AuditEventConsumer } from './queues/rab-audit-events/audit-event.processors';
-import { WorkspaceProvisioningWakeConsumer } from './queues/rab-maintenance/workspace-provisioning-wake.processors';
 
 /**
  * BullMQ migration (Lane A M2/M3): the `@Processor` adapters for the 20 scans and the 4 consumers (AI Phase 1 added the
@@ -64,8 +65,6 @@ export const WORKER_PROCESSORS = [
   TimerTriggerConsumer,
   // Phase X Part 2, X1.1: the crewflow-audit-events consumer (its BullMQ Worker exists only when this process has a sink).
   AuditEventConsumer,
-  // Idle-quiet G: the crewflow-workspace-provisioning consumer (wakes the in-process provisioning cycle; created in every Worker).
-  WorkspaceProvisioningWakeConsumer,
 ];
 
 /**
@@ -148,6 +147,10 @@ export const WORKER_PROCESSORS = [
     // Phase D-Q4b: the timer-trigger producer (no-show / late clock-in arming) and the consumer's settings. Off by default:
     // no Redis connection, no job.
     TimerTriggerModule,
+    // Idle-quiet B2: plans each business scan's next run from its next due time, and wakes the scans the Worker's own
+    // writes feed. Planning off (interval mode, combined shift scans, WORKER_BUSINESS_SCAN_PLANNING=off): no Redis connection.
+    BusinessScanWakeModule,
+    OutboxDispatchWakeModule,
     // Waves 4+5 integration: the API's global MemberAccessModule provides FieldPolicyService, which AttendanceService,
     // ShiftReportService, PayrollService and PayrollRunService now inject (wave 5 DATA, "money follows payroll.view").
     // The worker loads those services through AttendanceModule -> PayrollModule, so it needs the same global provider,

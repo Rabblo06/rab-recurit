@@ -6,12 +6,11 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '@rab/server/app.module';
-import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
 import { SchemaResolverService } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 import { PasswordHashingService } from '@rab/server/engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
-import { SHIFT_STATEMENT_MAX_ATTEMPTS, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
+import { ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { Shift } from '@rab/server/modules/scheduling/entities/shift.entity';
 import { DispatchQueue, DispatchScopeWork, runGlobalDispatch } from '../../core/database/dispatch-claims';
 import { DispatchCoordinator, DispatchQueueBinding } from '../../core/wake/dispatch-coordinator';
@@ -21,7 +20,7 @@ import { publishRealtimeScope, runRealtimeOutboxPublishCycle } from '../../queue
 import { dispatchStatementScope, runShiftStatementDispatchCycle } from '../../queues/rab-reports/shift-statement.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { approvalGrant, enrolTotp } from './helpers/step-up-kit';
 import { AuthCacheRedisClientProvider } from '@rab/server/engine/core-modules/auth/services/auth-cache-redis-client.provider';
@@ -117,16 +116,11 @@ describeIfApproved('Phase D first cutover: pre-trigger pending work is dispatche
     ids.statement.push(await approvedRecord(seededA.organisation, orgA));
 
     // Wave 3 (b): a pending statement row in organisation B's PHYSICAL workspace schema, written with no trigger firing.
-    const env = app.get(EnvironmentService);
-    const hwsEnv = { get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? true : env.get(key as never)) } as unknown as EnvironmentService;
-    hwsTenant = new TenantContextService(runtime, app.get(SchemaResolverService), hwsEnv);
+    hwsTenant = new TenantContextService(runtime, app.get(SchemaResolverService));
     coreSourceOfWsStatement = await approvedRecord(seededB.organisation, orgB); // a real approved record as the template
-    // Part C1: the template lives where the app wrote it — organisation B's workspace schema with HWS on (the default outside
-    // production), the core copy with it off.
-    const sourceTable = businessTable(orgB.workspaceId!, 'payroll_record');
     orgOf.delete(coreSourceOfWsStatement);
     // Part C1: the identity factory already built B's schema on the server path (core.provision_workspace, as the API does;
-    // needed with HWS on), so the separate TypeScript provisioner has nothing to do (it refuses to re-register a READY
+    // needed: one schema per workspace is the only mode), so the separate TypeScript provisioner has nothing to do (it refuses to re-register a READY
     // workspace). The schema is the one the trusted registry reports READY for B.
     const [registry] = await admin.query<[{ status: string; schema_name: string }]>(
       `SELECT status, schema_name FROM core.workspace_schema_registry WHERE workspace_id = $1`,
@@ -135,25 +129,10 @@ describeIfApproved('Phase D first cutover: pre-trigger pending work is dispatche
     expect(registry.status).toBe('READY');
     wsSchema = registry.schema_name;
     expect(wsSchema).toMatch(/^workspace_[0-9a-f]{32}$/);
-    if (hwsRuntimeOn()) {
-      // Part C1: with HWS on the app already wrote B's approved record into B's physical schema (payroll_record is UNIQUE
-      // per attendance, so it cannot be copied beside itself). It IS the pending workspace-schema statement row; removing
-      // its pointer below (with every other subject's) makes it exactly a row written before the pointer triggers existed.
-      wsStatementId = coreSourceOfWsStatement;
-    } else {
-      wsStatementId = randomUUID();
-      await admin.transaction(async (m) => {
-        await m.query('SET LOCAL session_replication_role = replica'); // no trigger fires: a "pre-trigger" row
-        await m.query(
-          `INSERT INTO "${wsSchema}".payroll_record
-             SELECT * FROM jsonb_populate_record(NULL::"${wsSchema}".payroll_record,
-               (SELECT to_jsonb(c) || jsonb_build_object('id', $2::uuid) FROM ${sourceTable} c WHERE c.id = $1))`,
-          [coreSourceOfWsStatement, wsStatementId],
-        );
-        // The core template must not be due itself.
-        await m.query(`UPDATE ${sourceTable} SET statement_status = 'failed', statement_attempts = $2 WHERE id = $1`, [coreSourceOfWsStatement, SHIFT_STATEMENT_MAX_ATTEMPTS]);
-      });
-    }
+    // The app already wrote B's approved record into B's physical schema (payroll_record is UNIQUE per attendance, so it
+    // cannot be copied beside itself). It IS the pending workspace-schema statement row; removing its pointer below (with
+    // every other subject's) makes it exactly a row written before the pointer triggers existed.
+    wsStatementId = coreSourceOfWsStatement;
     const [wsRow] = await admin.query<[{ statement_status: string; workspace_id: string }]>(
       `SELECT statement_status, workspace_id FROM "${wsSchema}".payroll_record WHERE id = $1`,
       [wsStatementId],
@@ -362,11 +341,6 @@ describeIfApproved('Phase D first cutover: pre-trigger pending work is dispatche
     expect(dispatched.find((d) => d.subjectId === wsStatementId)).toMatchObject({ organisationId: orgB.organisationId, workspaceId: orgB.workspaceId });
     const [wsAfter] = await admin.query<[{ statement_status: string }]>(`SELECT statement_status FROM "${wsSchema}".payroll_record WHERE id = $1`, [wsStatementId]);
     expect(wsAfter.statement_status).toBe('queued');
-    if (!hwsRuntimeOn()) {
-      // HWS off only: the separate core template (with HWS on the template IS the workspace-schema row checked above).
-      const [coreAfter] = await admin.query<[{ statement_status: string }]>(`SELECT statement_status FROM core.payroll_record WHERE id = $1`, [coreSourceOfWsStatement]);
-      expect(coreAfter.statement_status).toBe('failed');
-    }
     // Both organisations really were processed (the per-scope sweep walked each scope separately).
     expect(new Set(dispatched.map((d) => d.organisationId))).toEqual(new Set([orgA.organisationId, orgB.organisationId]));
     // Any of our subjects that ALSO came through the global claim in this tick (its state change re-created a pointer)

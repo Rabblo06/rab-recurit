@@ -20,7 +20,7 @@ import { payrollDate } from '../../modules/payroll/services/payroll-allocation';
 import { Shift } from '../../modules/scheduling/entities/shift.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
-import { businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessTable } from './helpers/hws-fixtures';
 import { approvalGrant, ApprovalAction, dropApprovalGrant, enrolTotp } from './helpers/step-up-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -280,8 +280,7 @@ describeIfDb('rolled-up holiday pay (integration, owner decision 4)', () => {
     // before any query), as in payroll-adjustments.
     const forged = () => tenantContext.runInTenantContext({ organisationId: randomUUID(), workspaceId: a.workspaceId, userId: c.userId, role: '' } as AuthContext,
       (m) => m.query(`SELECT 1 FROM core.payroll_record_holiday_pay`));
-    if (hwsRuntimeOn()) await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-    else expect(await forged()).toEqual([]);
+    await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
   });
 
   it('runs: view and CSV show each frozen line; a finalised run never changes (late lines refused by the database, setting changes ignored)', async () => {

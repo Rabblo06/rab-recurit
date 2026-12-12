@@ -10,13 +10,12 @@ export type { WorkspaceDriftCycleResult, WorkspaceDriftFinding } from '@rab/serv
 
 /**
  * Wave 2 lane S2 (B4): the scheduled, ALERT-ONLY workspace-schema drift detector (registered by the Worker's in-process
- * provisioning loops, workspace-provisioning.loops.ts, daily; the separate provisioner process was removed in X5.1).
+ * daily checks, workspace-daily-checks.loops.ts; Part C4 removed the Worker's provisioning cycle, X5.1 the separate process).
  * The detection logic is shared with the CLI and lives in
  * `@rab/server/database/typeorm/workspace-schema/workspace-schema-drift.ts` (see its header for the findings).
  *
- * Runs on the in-process provisioner's identity (a session acting as `crewflow`). Uses its OWN short-lived connection per
- * cycle, never the provisioning client: that client runs BEGIN/COMMIT pairs, and two loops sharing one connection would
- * interleave transactions. It never changes routing state (SchemaResolverService is unaffected by drift — gate G3).
+ * Runs as `crewflow` (the owner login's session after SET ROLE). Uses its OWN short-lived connection per cycle, opened
+ * and ended by this function. It never changes routing state (SchemaResolverService is unaffected by drift — gate G3).
  *
  * Phase B: takes a pg ClientConfig from the connection factory (`pgClientConfig(pg, { endpoint, purpose: 'drift',
  * sessionAffinity: true, statementTimeoutMs: 60_000 })`: explicit target, TLS object, application_name), never a URL. The
@@ -24,7 +23,7 @@ export type { WorkspaceDriftCycleResult, WorkspaceDriftFinding } from '@rab/serv
  */
 export async function runWorkspaceSchemaDriftCycle(
   config: ClientConfig,
-  /** Owner-login architecture: the in-process provisioner's session identity (workspace-provisioning.loops.ts). */
+  /** Owner-login architecture: the daily-check session identity (workspace-daily-checks.loops.ts, SET ROLE crewflow). */
   onConnect?: (client: Client) => Promise<void>,
 ): Promise<WorkspaceDriftCycleResult> {
   const client = new Client({ ...config, connectionTimeoutMillis: config.connectionTimeoutMillis ?? 10_000, statement_timeout: 60_000 });

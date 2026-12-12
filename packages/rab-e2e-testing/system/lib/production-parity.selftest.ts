@@ -19,13 +19,11 @@ const YAML = require(require.resolve('yaml', { paths: [REPO] })) as { parse: (s:
 const read = (rel: string) => readFileSync(join(REPO, rel), 'utf8');
 
 /** The keys that decide what runs and how often: scans, dispatch, notifications, the lifecycle switches, pool, flags. */
-const CHECKED = /^(WORKER_[A-Z_]+|WORKSPACE_PROVISIONER_INTERVAL_SECONDS|DISABLE_DB_MIGRATIONS|DISABLE_CRON_JOBS_REGISTRATION|CREWFLOW_MIGRATE_ON_START|CREWFLOW_MIGRATION_APPROVAL_MODE|CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS|PG_POOL_MAX_CONNECTIONS|HWS_RUNTIME_ENABLED|AI_ENABLED|PUSH_ENABLED|REALTIME_ENABLED)$/;
+const CHECKED = /^(WORKER_[A-Z_]+|DISABLE_DB_MIGRATIONS|DISABLE_CRON_JOBS_REGISTRATION|CREWFLOW_MIGRATE_ON_START|CREWFLOW_MIGRATION_APPROVAL_MODE|CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS|PG_POOL_MAX_CONNECTIONS|AI_ENABLED|PUSH_ENABLED|REALTIME_ENABLED)$/;
 
 /** Documented deliberate differences: `<harness>/<service>/<KEY>` -> reason. Keep this list short and explained. */
 const ALLOWED: Record<string, string> = {
-  // Idle-quiet G: production sweeps every 300 s and is woken on demand; 05-resilience 5.3 needs a provisioning cycle to
-  // succeed within 30 s of a connection blip, so the system stack keeps a 5 s sweep (backing off to at most 20 s).
-  'system-parity/worker/WORKSPACE_PROVISIONER_INTERVAL_SECONDS': '5.3 needs a provisioning cycle within 30 s of a DB blip',
+  // (Part C4 removed the one entry, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: the Worker no longer provisions and refuses it.)
 };
 
 /** Code defaults for keys production leaves unset (the value production therefore runs). */
@@ -148,8 +146,8 @@ test("the API health-check interval is production's (the health ping is part of 
 
 test('the guard itself fails on a drifted value, a worker-only setting and an unknown extra key', () => {
   const cost = read('packages/rab-e2e-testing/cost/docker-compose.cost.yml');
-  const drifted = [YAML.parse(cost.replace("WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30'", "WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '2'"), { merge: true })];
-  expect(driftOf('cost', drifted, 'api', 'rab-api')).toEqual(['WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: production 30 / harness 2']);
+  const drifted = [YAML.parse(cost.replace("WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300'", "WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '2'"), { merge: true })];
+  expect(driftOf('cost', drifted, 'api', 'rab-api')).toEqual(['WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: production 300 / harness 2']);
   // A setting only the worker has (the api would register another schedule) is a difference on the api.
   const workerOnly = [YAML.parse(cost.replace("<<: [*app-env, *scan-env]\n      PORT: '3000'", "<<: *app-env\n      PORT: '3000'"), { merge: true })];
   expect(driftOf('cost', workerOnly, 'api', 'rab-api').join(' ')).toContain('WORKER_TIMER_TRIGGERS: production on / harness off');
