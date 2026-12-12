@@ -225,18 +225,6 @@ export class AdminQueuesService implements OnModuleDestroy {
         idKeys: ['auditLogId', 'organisationId'],
         lockedReason: 'Security audit events are read-only here: the event stays in the audit log, and the off-host copy is best effort.',
       },
-      {
-        // Idle-quiet G: listed for health (counts, metrics, failed job ids) but READ-ONLY. A wake only lets the Worker's
-        // provisioning cycle run earlier; the workspace row is the record and the safety sweep provisions anything a lost or
-        // failed wake left pending, so an admin action adds nothing (no D7 action is extended to a new queue).
-        name: CONSUMER_QUEUES.workspaceProvisioning.name,
-        kind: 'consumer',
-        prefix: LEGACY_BULL_PREFIX,
-        retryStates: [],
-        deleteStates: [],
-        idKeys: ['workspaceId', 'organisationId'],
-        lockedReason: 'Workspace provisioning wakes are read-only here: the Worker provisioning sweep picks up any workspace a lost wake left waiting.',
-      },
     ];
     if (scheduler) {
       for (const name of SCAN_QUEUE_NAMES) {

@@ -39,7 +39,6 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { provisionFixtureWorkspace } from './helpers/test-identities';
-import { hwsRuntimeOn } from './helpers/hws-fixtures';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -288,20 +287,17 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       // unknown workspace has no registry row, so the binder refuses before ANY business SQL runs (WorkspaceRoutingError
       // 'registry-missing', matched by name + code). Before C2-7 the hand-built harness pointed search_path at a schema that
       // does not exist and the service's own SELECT failed with 42P01 / 3F000; the refusal now happens one layer earlier.
-      // With HWS off the binder binds core and the service sees 0 rows (RLS).
       const foreign = () => withContext({...ctx,organisationId:randomUUID(),workspaceId:randomUUID()},m=>new PostShiftLifecycleService(auditService).advance(m,id));
-      if (hwsRuntimeOn()) await expect(foreign()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
-      else expect(await foreign()).toBe(0);
+      await expect(foreign()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
       // The real attack (review L3): the row's OWN workspace schema bound with another organisation's GUCs. The row is due
       // again (clock-out reset to 3 h ago), so a non-zero result would be a real cross-tenant write.
       await withContext(ctx,m=>m.query(`UPDATE ${businessTables(m).attendance} SET clock_out_at=now()-interval '3 hours' WHERE id=$1`,[id]));
       // (a) The real binder with the other organisation's context. HWS on: the registry is FORCE RLS, so the other organisation
       //     cannot resolve the workspace at all ('registry-missing', nothing runs) — unless the resolution is served from the
       //     workspace metadata cache (WORKSPACE_METADATA_CACHE_ENABLED, off by default), which binds the row's schema and
-      //     leaves the row to RLS: (b) proves that leg deterministically. HWS off: core bound, RLS hides the row (0).
+      //     leaves the row to RLS: (b) proves that leg deterministically.
       const wrongOrg = () => withContext({...ctx,organisationId:randomUUID()},m=>new PostShiftLifecycleService(auditService).advance(m,id));
-      if (!hwsRuntimeOn()) expect(await wrongOrg()).toBe(0);
-      else if (!app.get(EnvironmentService).get('WORKSPACE_METADATA_CACHE_ENABLED')) await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
+      if (!app.get(EnvironmentService).get('WORKSPACE_METADATA_CACHE_ENABLED')) await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
       else await expect(wrongOrg().catch((e: unknown) => (e instanceof WorkspaceRoutingError && e.code === 'registry-missing' ? 0 : Promise.reject(e)))).resolves.toBe(0);
       // (b) The L3 shape exactly, on the real binding: the row's own workspace schema resolved and bound by runInTenantContext,
       //     then only the identity GUC re-pointed at another organisation (right schema, wrong tenant). RLS and the service's

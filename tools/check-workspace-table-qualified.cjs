@@ -97,6 +97,9 @@ const SEARCH_PATH_BINDERS = Object.freeze([
   // transactions to the constant 'pg_catalog, pg_temp' (every name it uses is core.-qualified or pg_catalog.); it binds no
   // business schema and never calls businessTables.
   'packages/rab-server/src/engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover.ts',
+  // Not a business-table binder: the per-organisation command bind pins search_path to 'pg_catalog, pg_temp' (approved §78)
+  // so a command body can never resolve an unqualified name; owner-approved 2026-12-11.
+  'packages/rab-server/src/engine/core-modules/upgrade/organisation-command-runner.ts',
   // Not a business-table binder: the semantic posture read pins its own read-only transaction to the constant
   // 'pg_catalog, public, pg_temp' so rendered catalog names never depend on a session search_path, and restores a caller's
   // value; it reads pg_catalog only and binds no business schema (#253, review of #251 F5).

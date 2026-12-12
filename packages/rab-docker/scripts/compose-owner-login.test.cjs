@@ -56,6 +56,9 @@ test('forbidden names: every second database identity, role password, authority 
   }
   assert.match(forbiddenReason('CREWFLOW_MIGRATION_APPROVED'), /approval mode none; there is no token/);
   assert.match(forbiddenReason('CREWFLOW_DB_MODE'), /no mode switch/);
+  // Part C4: the retired HWS runtime switch is forbidden in every service and env file, whatever its value.
+  assert.match(forbiddenReason('HWS_RUNTIME_ENABLED'), /retired \(Part C4.*"true" included/);
+  assert.match(forbiddenReason('WORKSPACE_PROVISIONER_INTERVAL_SECONDS'), /retired \(Part C4.*built only on the server/);
 });
 
 // rab-ops removal (PR 2, plan §2.6): the separated operations container is gone, but every one of its variables stays
@@ -142,6 +145,8 @@ test('database env: a second database URL under any name is refused', () => {
 test('database env: libpq variables, the mode switch, committed keys, duplicates and foreign keys are refused', () => {
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nPGPASSWORD=x`), /PGPASSWORD: a libpq variable/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nCREWFLOW_DB_MODE=twenty`), /CREWFLOW_DB_MODE: there is no mode switch/);
+  for (const value of ['true', 'false']) assertRefused(lintEnvText('runtime', `HWS_RUNTIME_ENABLED=${value}`), /HWS_RUNTIME_ENABLED: retired \(Part C4/);
+  for (const value of ['300', '5']) assertRefused(lintEnvText('runtime', `WORKSPACE_PROVISIONER_INTERVAL_SECONDS=${value}`), /WORKSPACE_PROVISIONER_INTERVAL_SECONDS: retired \(Part C4/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nCREWFLOW_MIGRATE_ON_START=true`), /CREWFLOW_MIGRATE_ON_START: committed/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nPG_EXPECTED_DATABASE_NAME=other`), /set more than once/);
   assertRefused(lintEnvText('database', `${DATABASE_OK}\nAPP_SECRET=x`), /APP_SECRET: does not belong in the shared database file/);
@@ -467,25 +472,26 @@ test('O3 / Part B3: the removed upgrade-failure choices, the scheduler keys and 
 
 test('notification delivery (owner decision 2026-11-06): committed in compose, never re-entered in an env file', () => {
   for (const key of ['WORKER_FAST_PUBLISH_NOTIFY', 'WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS']) {
-    for (const value of ['true', 'false', '2', '30']) {
+    for (const value of ['true', 'false', '2', '30', '300']) {
       assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout
 ${key}=${value}`), new RegExp(`${key}: committed in the compose files`));
       assertRefused(lintEnvText('database', `${DATABASE_OK}
 ${key}=${value}`), new RegExp(`${key}: committed in the compose files`));
     }
   }
-  assert.deepEqual({ ...gate.NOTIFICATION_DELIVERY }, { WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '30' });
+  assert.deepEqual({ ...gate.NOTIFICATION_DELIVERY }, { WORKER_FAST_PUBLISH_NOTIFY: 'true', WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '300' });
 });
 
 test('notification delivery: the committed values are valid for the code (bounds and switch read from the TypeScript source)', () => {
   const intervals = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/worker-scan-intervals.ts'), 'utf8');
-  const m = /WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS:\s*s\('email-dispatch',\s*(\d+),\s*(\d+),\s*(\d+)\)/.exec(intervals);
+  const m = /WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS:\s*s\('email-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(intervals);
   assert.ok(m, 'email-dispatch interval setting not found in worker-scan-intervals.ts');
-  const [, def, min, max] = m.map(Number);
+  const [def, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
   const committed = Number(gate.NOTIFICATION_DELIVERY.WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS);
-  assert.ok(committed >= min && committed <= max, `30 s must lie within the code bounds ${min}-${max}`);
-  // The code defaults stay as they are (development and tests keep 2 s and false); production commits its own values.
-  assert.equal(def, 2);
+  assert.ok(committed >= min && committed <= max, `300 s must lie within the code bounds ${min}-${max}`);
+  // Idle-quiet B1: the code default is the 300 s safety sweep too (interval mode, development and tests, keeps the old 2 s
+  // poll: rab-worker scheduler-plan.ts); fast publish stays false by default.
+  assert.equal(def, 300);
   const vars = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/environment-variables.ts'), 'utf8');
   // X3.1: strict (exactly true / false; a typo refuses to boot), default still false.
   assert.match(vars, /@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)\s*@IsBoolean\(\{ message: STRICT_BOOLEAN_MESSAGE \}\)\s*WORKER_FAST_PUBLISH_NOTIFY: boolean = false;/);
@@ -561,7 +567,7 @@ test('Phase D switches: the committed values are valid for the code (bounds, mod
 });
 
 test('pay-statement sweep (owner decision 2026-11-11, J1a): committed in compose, never re-entered in an env file', () => {
-  assert.deepEqual({ ...gate.STATEMENT_DISPATCH }, { WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '30' });
+  assert.deepEqual({ ...gate.STATEMENT_DISPATCH }, { WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '300' });
   // Every value, the committed one and the 5 s code default included: an env-file copy would duplicate or silently undo it.
   for (const value of ['1', '5', '30', '300']) {
     assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout
@@ -571,14 +577,14 @@ WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS=${value}`), /WORKER_SHIFT_STATE
   }
 });
 
-test('pay-statement sweep: 30 s is valid for the code (bounds read from the TypeScript source; the 5 s default stays)', () => {
+test('pay-statement sweep: 300 s is valid for the code (bounds read from the TypeScript source; idle-quiet B1 default 300 s)', () => {
   const intervals = fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment/worker-scan-intervals.ts'), 'utf8');
   const m = /WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS:\s*s\('shift-statement-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(intervals);
   assert.ok(m, 'shift-statement-dispatch interval setting not found in worker-scan-intervals.ts');
   const [def, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
   const committed = Number(gate.STATEMENT_DISPATCH.WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS);
-  assert.ok(Number.isInteger(committed) && committed >= min && committed <= max, `30 s must lie within the code bounds ${min}-${max}`);
-  assert.equal(def, 5, 'development and tests keep the 5 s code default');
+  assert.ok(Number.isInteger(committed) && committed >= min && committed <= max, `300 s must lie within the code bounds ${min}-${max}`);
+  assert.equal(def, 300, 'idle-quiet B1: the code default is the safety sweep (interval mode keeps the old 5 s poll)');
 });
 
 test('Phase D switches: the gate and the image-compose verifier enforce the same values', () => {
@@ -833,21 +839,21 @@ test('SJ-05: the gate and production env validation refuse the same claim / disp
 });
 
 // Phase X J2 (S0-J SJ-03): the push / realtime sweep rule once the feature is switched on.
-test('J2: the rule values (push 30 s by the owner rule 2026-11-06; realtime not pinned) and the verifier mirrors them', () => {
+test('J2: the rule values (push 300 s: owner rule 2026-11-06 + idle-quiet B1 safety sweep; realtime not pinned) and the verifier mirrors them', () => {
   assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.key, 'WORKER_PUSH_DISPATCH_INTERVAL_SECONDS');
-  assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.value, '30');
+  assert.equal(gate.FEATURE_SWEEPS.PUSH_ENABLED.value, '300');
   assert.equal(gate.FEATURE_SWEEPS.REALTIME_ENABLED.key, 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS');
   assert.equal(gate.FEATURE_SWEEPS.REALTIME_ENABLED.value, null);
   const verifier = require('../staging/verify-image-compose.cjs');
   assert.deepEqual(JSON.parse(JSON.stringify(verifier.FEATURE_SWEEPS)), JSON.parse(JSON.stringify(gate.FEATURE_SWEEPS)));
 });
 
-test('J2: 30 s lies within the push sweep bounds read from the TypeScript source; the switches parse exactly as the code does', () => {
+test('J2: 300 s lies within the push sweep bounds read from the TypeScript source; the switches parse exactly as the code does', () => {
   const src = (rel) => fs.readFileSync(path.join(__dirname, '../../rab-server/src/engine/core-modules/environment', rel), 'utf8');
-  const m = /WORKER_PUSH_DISPATCH_INTERVAL_SECONDS:\s*s\('push-dispatch',\s*(\d+),\s*(\d+),\s*(\d+)\)/.exec(src('worker-scan-intervals.ts'));
+  const m = /WORKER_PUSH_DISPATCH_INTERVAL_SECONDS:\s*s\('push-dispatch',\s*([\d_]+),\s*([\d_]+),\s*([\d_]+)\)/.exec(src('worker-scan-intervals.ts'));
   assert.ok(m, 'push-dispatch interval setting not found');
-  const [, , min, max] = m.map(Number);
-  assert.ok(30 >= min && 30 <= max);
+  const [, min, max] = m.slice(1).map((x) => Number(x.replace(/_/g, '')));
+  assert.ok(300 >= min && 300 <= max);
   const vars = src('environment-variables.ts');
   for (const flag of ['PUSH_ENABLED', 'REALTIME_ENABLED']) {
     // X3.1: strictBoolean (exactly true / false), the same values SWITCH_VALUES accepts.
@@ -855,7 +861,7 @@ test('J2: 30 s lies within the push sweep bounds read from the TypeScript source
   }
 });
 
-test('J2 featureSweepProblems: push on needs 30 s on BOTH services; the switch must match; off enforces nothing', () => {
+test('J2 featureSweepProblems: push on needs 300 s on BOTH services; the switch must match; off enforces nothing', () => {
   const f = gate.featureSweepProblems;
   assert.deepEqual(f({}, {}), []);
   assert.deepEqual(f({ PUSH_ENABLED: 'false' }, { PUSH_ENABLED: 'false' }), []);
@@ -865,21 +871,21 @@ test('J2 featureSweepProblems: push on needs 30 s on BOTH services; the switch m
     assertRefused(f({ PUSH_ENABLED: 'false' }, { REALTIME_ENABLED: bad }), /rab-worker: REALTIME_ENABLED must be exactly true or false/);
   }
   const on = { PUSH_ENABLED: 'true' };
-  assertRefused(f(on, on), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30" committed in the compose files \(owner rule 2026-11-06\); it is ""/);
-  assertRefused(f(on, on), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="30"/);
-  assertRefused(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '2' }), /rab-worker: PUSH_ENABLED=true needs .*it is "2"/);
+  assertRefused(f(on, on), /rab-api: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300" committed in the compose files \(owner rule 2026-11-06, idle-quiet B1\); it is ""/);
+  assertRefused(f(on, on), /rab-worker: PUSH_ENABLED=true needs WORKER_PUSH_DISPATCH_INTERVAL_SECONDS="300"/);
+  assertRefused(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }), /rab-worker: PUSH_ENABLED=true needs .*it is "30"/);
   assertRefused(f(on, {}), /PUSH_ENABLED differs between rab-api and rab-worker/);
-  assert.deepEqual(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '30' }), []);
+  assert.deepEqual(f({ ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }, { ...on, WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '300' }), []);
   const rt = { REALTIME_ENABLED: 'true' };
   assertRefused(f({ ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '2' }, { ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '10' }), /REALTIME_ENABLED=true: WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs between rab-api and rab-worker/);
   assertRefused(f({ ...rt, WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '5' }, rt), /WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS differs/);
-  assert.deepEqual(f(rt, rt), []); // unset on both = the same 2 s default on both (the value itself is the owner's decision)
+  assert.deepEqual(f(rt, rt), []); // unset on both = the same 300 s default on both (the value itself is the owner's decision)
   assertRefused(f(rt, {}), /REALTIME_ENABLED differs between rab-api and rab-worker/);
 });
 
 test('J2: the push and realtime sweep intervals are never accepted from an env file', () => {
   for (const key of ['WORKER_PUSH_DISPATCH_INTERVAL_SECONDS', 'WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS']) {
-    for (const value of ['2', '30']) {
+    for (const value of ['2', '30', '300']) {
       assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${key}=${value}`), new RegExp(`${key}: commit it in the compose files on rab-api and rab-worker`));
     }
   }
@@ -952,22 +958,24 @@ test('X3.1: strictSwitchProblems checks what each service receives (names only, 
 });
 
 // Review of #169: the switch list is read from environment-variables.ts, never retyped.
-test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.ts (every strictBoolean property, plus HWS)', () => {
+test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.ts (every strictBoolean property)', () => {
   const source = fs.readFileSync(gate.ENVIRONMENT_VARIABLES_TS, 'utf8');
   // A different method from the gate's: one multi-line regex over the whole file (decorators may sit between the
   // transform and the property).
-  const re = /@Transform\(\(\{ value(?:, obj)? \}\) => (?:strictBoolean\(value\)|resolveHwsRuntimeEnabled\([^\n]*)\)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*([A-Z][A-Z0-9_]*)[?!]?\s*:/g;
+  const re = /@Transform\(\(\{ value(?:, obj)? \}\) => strictBoolean\(value\)\)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*([A-Z][A-Z0-9_]*)[?!]?\s*:/g;
   const independent = [...source.matchAll(re)].map((m) => m[1]).sort();
   assert.deepEqual([...gate.STRICT_SWITCHES], independent);
   // The switches that were strict before X3.1 are linted now as well.
   for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER',
-    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE', 'HWS_RUNTIME_ENABLED']) {
+    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
     assert.ok(gate.STRICT_SWITCHES.includes(key), key);
   }
   // AI_AGENTS_ENABLED stays loose on purpose (any value but true is off, never a boot refusal): never linted.
   assert.ok(!gate.STRICT_SWITCHES.includes('AI_AGENTS_ENABLED'));
   // Every strictBoolean transform in the file is accounted for (no property the scan could not attach to).
-  assert.equal(independent.length, (source.match(/@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)/g) ?? []).length + 1);
+  assert.equal(independent.length, (source.match(/@Transform\(\(\{ value \}\) => strictBoolean\(value\)\)/g) ?? []).length);
+  // Part C4: the retired HWS switch is no strict switch any more; it is a forbidden name everywhere.
+  assert.ok(!gate.STRICT_SWITCHES.includes('HWS_RUNTIME_ENABLED'));
   // The scan is pure and attaches a transform to the next property only.
   assert.deepEqual(gate.scanStrictSwitches("  @Type(() => String)\n  @Transform(({ value }) => strictBoolean(value))\n  @IsBoolean()\n  A_ON: boolean = false;\n  B_LOOSE?: string;\n"), ['A_ON']);
 });

@@ -3,7 +3,7 @@ import { firstRunDelayFromStamp } from './bullmq-scheduler';
 /**
  * D-Q5a (docs/PHASE_DQ4_DQ5_PLAN_2026-11-03.md §5.3; audit §13 #9 "daily-stamp starvation").
  *
- * The three daily housekeeping scans (token-cleanup, storage-cleanup, workspace-provisioning-health) are
+ * The three daily housekeeping scans (daily-retention — formerly token-cleanup —, storage-cleanup, workspace-provisioning-health) are
  * `firstRunAfterInterval`; in interval mode main.ts times their first run from the `last<Loop>At` stamp in the Redis stats
  * hash (`firstRunDelayFromStamp`). With the stamp present the D3 fix holds: an overdue scan runs at start. With NO stamp
  * (Redis wiped) every boot used to wait one full interval again, so a Worker restarting more often than once per interval

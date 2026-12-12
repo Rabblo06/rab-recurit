@@ -81,6 +81,7 @@ import { mapAttendanceGuardError } from './attendance-guard-errors';
 import { AttendanceQrService } from './attendance-qr.service';
 import { isPastClockOutGrace } from './missing-clock-out-policy';
 import { ATTENDANCE_VERSION_SQL, ShiftReportDetail, ShiftReportService } from './shift-report.service';
+import { attendanceListCountSql, attendanceListHydrateSql, attendanceListKeysSql, attendanceListRoleVisibleSql } from './attendance-list-sql';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. Raw SQL column expressions, never a client-supplied string. */
@@ -1328,6 +1329,8 @@ export class AttendanceService {
       if (workedVisible && dto.workedMinutesMax !== undefined) conditions.push(`a.worked_minutes <= ${nextParam(dto.workedMinutesMax)}`);
       if (earningsVisible && dto.earnedPenceMin !== undefined) conditions.push(`a.earned_pence >= ${nextParam(dto.earnedPenceMin)}`);
       if (earningsVisible && dto.earnedPenceMax !== undefined) conditions.push(`a.earned_pence <= ${nextParam(dto.earnedPenceMax)}`);
+      // The inner join to the effective job role, as a per-row check (attendance-list-sql.ts says why): same rows, sane estimate.
+      conditions.push(attendanceListRoleVisibleSql(manager));
 
       // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
       const where = `WHERE ${conditions.join(' AND ')}`;
@@ -1335,39 +1338,44 @@ export class AttendanceService {
       const sortColumn = ATTENDANCE_SORT_COLUMNS[sortKey ?? 'clockInAt'] ?? ATTENDANCE_SORT_COLUMNS.clockInAt;
       const direction = (dto.direction ?? 'desc').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
+      // JIT off for this transaction only, as in listMyHistory / OfferService.listMine / SearchService (decision 49 a):
+      // the RLS sub-plans inflate every estimate here past jit_above_cost, and compiling (~0.14-0.24 s per statement,
+      // measured, plus LLVM memory in every backend) can never pay off for a page of 50. Planner setting only: no RLS,
+      // role, scope or search_path change.
+      await manager.query(`SELECT set_config('jit', 'off', true)`);
+
       // Owner decision 60 (21 Nov): the exact total is counted for page 1 only. Counting every matching row was 9% of
       // database time at the load-test spike, and a later page only needs to know whether another page follows, which
       // the one extra row fetched below answers. Page 2+ answers `total: null` ("50 of many" in a client).
-      const t = businessTables(manager);
       const firstPage = (dto.page ?? 1) === 1;
       let total: number | null = null;
       if (firstPage) {
-        const [{ count }] = await manager.query(
-          // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-          `SELECT count(*)::int AS count FROM ${t.attendance} a
-             JOIN ${t.shift} s ON s.id = a.shift_id
-             JOIN ${t.venue} v ON v.id = s.venue_id
-             ${staffRoleJoinSql('a')}
-             JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
-             JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
-             JOIN core."user" u ON u.id = sp.user_id
-           ${where}`,
-          params,
-        );
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; the WHERE holds literal fragments and $n placeholders only.
+        const [{ count }] = await manager.query(attendanceListCountSql(manager, where), params);
         total = count;
       }
 
+      // Two steps, as listMyHistory: the page's ids (same FROM and WHERE as the count, in the requested order), then the
+      // summary row of exactly those ids, in that order. Same rows, same order as the former single statement.
       const { skip, take } = paginationSkipTake(dto);
       const takeIdx = nextParam(take + 1);
       const skipIdx = nextParam(skip);
-      const fetched = await manager.query(
-        // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
-        `${ATTENDANCE_SUMMARY_SELECT(manager)} ${where} ORDER BY ${sortColumn} ${direction}, a.id ${direction} LIMIT ${takeIdx} OFFSET ${skipIdx}`,
+      const keys: Array<{ id: string }> = await manager.query(
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; ORDER BY uses allow-listed columns and a fixed direction; every request value is a bound $n parameter.
+        attendanceListKeysSql(manager, where, `${sortColumn} ${direction}, a.id ${direction}`, takeIdx, skipIdx),
         params,
       );
-      const hasMore = fetched.length > take;
-      const rows = hasMore ? fetched.slice(0, take) : fetched;
-      return { data: rows.map((r: Record<string, unknown>) => this.fieldPolicy.omit(fields, toAttendanceSummary(r))), total, hasMore };
+      const hasMore = keys.length > take;
+      const pageIds = (hasMore ? keys.slice(0, take) : keys).map((k) => k.id);
+      if (pageIds.length === 0) return { data: [], total, hasMore };
+      const hydrateParams: unknown[] = [pageIds];
+      const nextHydrateParam = (value: unknown) => { hydrateParams.push(value); return `$${hydrateParams.length}`; };
+      const rows: Array<Record<string, unknown>> = await manager.query(
+        // sql-injection-reviewed: code-constant SQL from attendance-list-sql.ts; the scope condition is a literal fragment with $n placeholders.
+        attendanceListHydrateSql(ATTENDANCE_SUMMARY_SELECT(manager), attendanceReadScopeCondition(scope, ctx, nextHydrateParam)),
+        hydrateParams,
+      );
+      return { data: rows.map((r) => this.fieldPolicy.omit(fields, toAttendanceSummary(r))), total, hasMore };
     });
   }
 

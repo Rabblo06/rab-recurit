@@ -20,7 +20,7 @@ import { redisIndicator } from './indicators/redis.indicator';
 import { schedulerIndicator } from './indicators/scheduler.indicator';
 import { HealthQueueRef, heartbeatAgeSeconds, workerIndicator } from './indicators/worker.indicator';
 import { PlatformAdminService } from './platform-admin.service';
-import { UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
+import { HeldBackStep, UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
 /** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. */
 export type AdminHealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
@@ -144,7 +144,10 @@ export class AdminHealthService {
     ]);
     // OWNER-DB-ULTIMATE Part B: the upgrade card (state, step, versions, attempt; never error_message), bounded like a probe.
     const upgrade = this.upgrades ? await withTimeout(this.upgrades.status(), ADMIN_HEALTH_PROBE_TIMEOUT_MS).catch(() => undefined) : undefined;
-    if (upgrade) cards.push(upgradeCard(upgrade));
+    // §81: organisations held back by an organisation command (step names and counts only), read only here, after report()
+    // asserted an active platform admin; bounded like a probe, and left out when it is not readable.
+    const heldBack = upgrade && this.upgrades ? await withTimeout(this.upgrades.heldBackOrganisations(), ADMIN_HEALTH_PROBE_TIMEOUT_MS).catch(() => null) : null;
+    if (upgrade) cards.push(upgradeCard(upgrade, heldBack));
     const report: AdminHealthReport = {
       checkedAt: new Date().toISOString(),
       cards,
@@ -307,7 +310,24 @@ export function auditEventsHealthCard(report: { enabled: boolean; total: number 
  * OWNER-DB-ULTIMATE Part B3: the upgrade card (the admin banner). Fixed text built from the logbook's fields only: the step
  * name, versions and attempt, never error_message.
  */
-export function upgradeCard(u: UpgradeStatus): AdminHealthCard {
+export function upgradeCard(u: UpgradeStatus, heldBack: readonly HeldBackStep[] | null = null): AdminHealthCard {
+  const card = upgradeStateCard(u);
+  const held = (heldBack ?? []).filter((h) => h.organisations > 0);
+  if (!held.length) return card;
+  // §81 (owner decision 2): "N organisations held back on step X" plus the retry hint; at least a warning (never lowers a
+  // degraded or unavailable card). Step names and counts only.
+  const line =
+    ' · ' +
+    held
+      .slice(0, 5)
+      .map((h) => `${h.organisations} organisation(s) held back on step ${h.step}`)
+      .join(', ') +
+    (held.length > 5 ? ` (+${held.length - 5} more step(s))` : '') +
+    '. They are retried on every start: fix the cause, then restart the API or run `upgrade`.';
+  return { ...card, status: card.status === 'healthy' ? 'warning' : card.status, detail: card.detail + line };
+}
+
+function upgradeStateCard(u: UpgradeStatus): AdminHealthCard {
   const blocked = (u.workspaces ?? []).filter((w) => w.blocked);
   const failedServed = (u.workspaces ?? []).filter((w) => !w.blocked);
   // Owner D2/D3: which workspace and why (workspace id, step, error class; never a message).

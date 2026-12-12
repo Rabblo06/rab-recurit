@@ -25,8 +25,6 @@ import type { Query } from '../upgrade-migration.service';
 export interface UpgradeCommandHost {
   /** A read-only snapshot of the process environment (never logged). */
   readonly env: Readonly<Record<string, string | undefined>>;
-  /** HWS_RUNTIME_ENABLED as the environment class resolves it (hws-runtime-default.ts); an invalid value counts as off. */
-  readonly hwsRuntimeEnabled: boolean;
   /** Whether `path` is absolute on this host. */
   isAbsolutePath(path: string): boolean;
   /** `fileName` in the directory of `path`. */
