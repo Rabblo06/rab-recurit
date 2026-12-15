@@ -13724,7 +13724,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
 
-## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); new migration DropCoreWorkspaceCopies1786724500000, SQL logged as §84a; no merged migration edited)
+## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724500000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
 - **Problem:** after C4 nothing served workspace business data from `core`, but the 23 `core` copies of the workspace
   tables, `core.hws_backfill_checkpoint` and nine cutover functions that read or fenced them were still in every database.
   A dormant copy of payroll, attendance and staff data is a second place for a bug, a stale grant or a misdirected
