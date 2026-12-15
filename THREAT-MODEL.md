@@ -10553,6 +10553,47 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   DB_TARGET is treated as development (residual; every deploy sets NODE_ENV=production). Whatever gate reads the switch
   later must read the validated EnvironmentService value, never `process.env`.
   `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` is capped at 300 (the design's 5 minutes is the loosest). Tests added for both signals.
+## M4 shared rules: break-aware worked time, offline punch time bounds, two transition edges (branch feat/m4-shared-duration-bounds, 2026-11-21; no SQL; owner-approved design D3 / D4 / D5 / D6 / D7 / D9)
+- **What changed (`@rab/shared`, the one place these rules live).**
+  - `duration.ts` (D9): recorded breaks are clamped to [clockIn, clockOut], overlapping breaks throw `RangeError` (two
+    breaks at once is bad data, never a double deduction), break milliseconds are summed and rounded once.
+    `computeWorkedDuration` returns milliseconds; `computeWorkedMinutes` is built on it, so a live total and the payslip
+    come from the same code. With no recorded break the result is unchanged (proved by a seconds-level test).
+  - D7: `minimumUnpaidBreakMinutes` makes the deduction max(recorded unpaid, minimum), so an offline break can never
+    lower the deduction below the scheduled break.
+  - `offline-punch-time.ts` (D2 / D3 / D4 / D5): `boundOfflinePunchTime` derives the anchored punch time C = ticket issue
+    time (server) + boot-clock elapsed, trusted only within the capture age, with C <= arrival and a non-decreasing
+    sequence; a late sync is `too_late`. `applyOfflinePunchTime` is the pay-safe table: clock-in never before the
+    scheduled start, clock-out never after the scheduled end, an untrusted clock-out never applied, untrusted breaks
+    refused. `offlinePunchFlags` raises clock_skew / clock_changed / late_sync / clamped_to_schedule and never moves a time.
+    The phone's wall clock is never an input to pay.
+  - Transitions: `on_break -> missing_clock_out` (A10: an abandoned break is flagged like a missing clock-out, never left
+    open); `no_show -> confirmed` only in the separate `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` table (D6), so no manager action
+    or job can use it; the general assignment table still refuses it (tested).
+- **Abuse cases covered by unit tests.** Backdating / forward-dating: C > arrival is untrusted with no tolerance; a reboot,
+  a missing ticket, a negative or too-long elapsed time and a backwards sequence are untrusted; a 73 h sync is SYNC_TOO_LATE;
+  an exhaustive grid proves S <= clockIn <= clockOut <= E for every applied trusted pair (pay can never exceed the
+  schedule); overlapping breaks throw; a short offline break still deducts the scheduled break.
+- **Clock-in bound = the database guard (Decision 106, refined 2026-12-08; owner 2026-12-09, brought up to date).** The
+  earlier assumption (an UNTRUSTED clock-in raised to the scheduled start) is withdrawn: it disagreed with the merged staff
+  punch guard (AttendanceStaffPunchGuardOffline1786723540000), which requires an untrusted clock-in within ±120 s of the
+  server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
+  time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
+  OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
+- **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
+  (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
+- **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
+  ('offline' when a break's start or end was recorded offline) makes duration.ts itself deduct max(recorded unpaid,
+  scheduled break); the caller-supplied `minimumUnpaidBreakMinutes` option is removed. A manager-confirmed break
+  (`confirmedBreakMinutes`) beats recorded breaks and the schedule (D7 precedence). A negative or fractional
+  `scheduledBreakMinutes` / `confirmedBreakMinutes` throws `RangeError` (a negative break used to inflate worked time).
+  Worked time is rounded once and the break figure is derived, so gross − break = worked exactly in whole minutes.
+  `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` is deep-frozen and a static test allows importing it only from
+  `modules/attendance/services/offline-sync.service.ts`.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
@@ -10966,6 +11007,63 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   invisible).
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
+
+## Payroll: a rejected record goes back to draft; the finaliser and the staff member are told (decision 6, part 1; branch feat/payroll-reject-to-draft, 2026-11-21; DRAFT, new SQL)
+
+- **What:** `PayrollService.reject` now, in one transaction: pending_approval → rejected (who / when / why, audited) →
+  draft (`payroll_record.returned_to_draft`, audited; both edges via assertTransition and the existing
+  `payroll_record_guard` trigger). The record keeps the rejection reason and shows as "rejected" in the payroll period
+  view until it is re-checked. A draft can only move to pending_approval: it can never be approved, put in a run or paid as
+  it is (tested through the API and the DB guard).
+- **Notices (same transaction as the decision):**
+  - the manager who finalised (approved) those hours, `shift_report.finalised_by` (`payroll_record_rejected`): in-app with
+    the staff member's name, venue, date and the reason only when that manager could read the record in payroll: an active
+    (not archived) manager profile in the organisation AND the same layer-2 check the payroll routes use, resolved
+    server-side for that user (`PayrollService.canAccessPayroll`: `payroll.view` with overrides, never a venue scope;
+    review of #338, LOW). Anyone else (a Venue Manager, a manager without `payroll.view`, an archived profile, a role this
+    tenant binding cannot read: fail closed) gets only "<name>'s hours at <venue> on <date> need re-checking", never the
+    reason; by email only "a payroll record for hours you approved needs
+    re-checking, sign in" (never the reason, name or hours: the finaliser can be a Venue Manager, who must never see pay
+    data, and mailboxes keep copies). Not sent when that is the rejecting manager. Recipient comes from the record's own
+    report row, never from the request.
+  - the staff member: in-app only by default (`payroll_hours_rechecked`), venue and date, "being re-checked", never the
+    reason (it may mention other people).
+- **SQL:** `PayrollRejectionNotificationTypes1786724320000` widens `notification_preference_notification_type_check` by the
+  two new types (the same mechanism as ReportExport1786723410000 step 3). Its BEFORE list is main's latest list, imported
+  (never copied), and the live CHECK is compared exactly before and after, so no value main already allows
+  (`staff_document_expiring`, `report_export_ready`) can be dropped. Renumbered from 1786723010000 when brought up to date
+  (an older timestamp would break the upgrade floor's contiguity rule). `core.notification.type` has no CHECK. No grant /
+  policy change.
+- **Not built (needs a database design + owner SQL review, and the 0.7.0 chain for the workspace copies):** re-opening the
+  finalised timesheet for that one seat and re-snapshotting the corrected figures (draft → pending_approval with new
+  minutes / amount). Today the runtime role cannot update `worked_minutes` / `pay_rate_pence` / `amount_pence` (immutable
+  money snapshot) and `approved` attendance is terminal in ATTENDANCE_TRANSITIONS. Until then the draft is a safe dead end
+  (never payable) and corrections go through adjustments (decision 3).
+- **Tests:** payroll-approval (12): draft + reason kept, both audit rows, finaliser (Venue Manager) notified in-app and by email,
+  neither with the reason, staff notice neutral and not emailed, rejecter not notified, re-reject 409, DB guard refuses
+  draft → approved, staff History shows draft, period view stage "rejected"; (4) and (8) follow the new status. (12b): an
+  internal finaliser with `payroll.view` sees the reason in-app but never by email; with `payroll.view` revoked, or the
+  profile archived, no reason; the AI approval-queue count (`payroll-assistant.service.ts`) still counts a draft with a
+  rejection as rejected (it read `status = 'rejected'` only, which is now always 0; review of #338, LOW).
+- **Owner answers to #338 (2026-12-12):**
+  - *No pay figures in the reason.* The reason is shown in-app to a finaliser and kept on the record and in the audit log,
+    so a figure typed into it would put pay data where the notices otherwise keep it out. `PayrollService.reject` (layer 2,
+    for every caller, not only the UI or DTO) refuses a reason carrying a money figure with 400
+    `REJECTION_REASON_HAS_MONEY_FIGURE` before any statement runs: nothing is written, and the person rewrites it. Never
+    stripped silently. The rule (`rejection-reason-money.ts`): a number next to £ / $ / € / GBP / USD / EUR, a number followed
+    by p, pence, pounds, quid, ph, /hr, p/h, "per hour", "an hour", a number in words followed by a money word, a number with
+    exactly two decimals that is not a dotted date or followed by am/pm or a duration unit, and a number with thousands
+    separators. Plain integers, one-decimal durations, `14:30`, `2pm`, `9.30am` and dates are accepted. A bare `9.30` is
+    refused (it cannot be told apart from £9.30): the message asks for `09:30` or `9.30am`. Residual risk: a figure written
+    without any marker (e.g. "1250" alone) is accepted as a plain number.
+  - *Finalised means approved and every later state.* Only pending_approval can be rejected (assertTransition, 409);
+    approved, processing, paid and corrected change only through a correction entry, never back to draft. The existing
+    `core.payroll_record_guard()` already refuses every move into `rejected` or `draft` except pending_approval → rejected
+    and rejected → draft (23514), so no new SQL.
+  - Tests: payroll-approval (12c) now covers approved, processing, paid and corrected (route 409, raw → rejected and raw →
+    draft 23514, record unchanged, no audit, no notice); (12e) the owner's five example reasons are refused 400 through the
+    route and by a direct service call, with nothing written, and a reason with a date, times, hours and a shift count is
+    accepted; rejection-reason-money.spec pins the rule both ways.
 
 ## Payslip email is a pointer only; payslips kept 6 years (decision 7, branch feat/payslip-email-link-only, 2026-11-21; no SQL)
 
@@ -13744,7 +13842,85 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
+## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
+- **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.
+- **102.1, submission (b):** `SchedulingService.submitRequest` now prices every per-person role (core.shift_staff_role) at
+  submission with the same rule as approval and confirmation (`resolveRequestRolePayRate`: the venue rate in force on
+  THAT person's start, organisation-local, decision 40 → the role default; £0 or none → 409 `REQUEST_ROLE_UNPRICED`,
+  decision 39), exactly as the request's own role was already priced there (409 `PAY_RATE_REQUIRED`). Nothing is written
+  on a refusal (no shift, no request staff, no role rows, no audit). Approval and confirmation keep refusing as defence
+  in depth. Nothing is stored at submission: the rate is still snapshotted at confirmation only (§1 A6).
+  Consequence: a role a Venue Manager creates from the request form (#364, unpriced by design) can be named on a request
+  only after a manager prices it.
+- **102.2, cross-day replacement / standby (c):** `applyOfferConfirmation` keeps judging the rate window on the seat's
+  booked start before the replacement/standby trim (#311's choice, one implementation). When the trim moved the start
+  (`UPDATE ... RETURNING lower(period)`), the seat rate is resolved on the trimmed start too; if the two differ the
+  confirmation is refused with 409 `SEAT_RATE_DAY_AMBIGUOUS` and the whole transaction (offer claim, seat claim, trim)
+  rolls back. A refusal on the later day (no rate in force) propagates as a refusal. Same organisation-local day gives the
+  same rate by construction; undated sources (the shift's own rate) can never differ. No payroll rule is invented: when
+  two candidate rates disagree, nothing is picked.
+- **Actor → action → consequence closed:** a manager confirming a replacement after local midnight on a seat whose rate
+  changes at that midnight would have frozen the earlier day's rate without anyone choosing it; now they must align the
+  rate dates first. A Venue Manager can no longer submit a request whose per-person role has no pay rate.
+- **SQL:** none new. The one changed runtime statement is the existing trim `UPDATE`, which now also returns
+  `lower(period) AS starts_at` (`RETURNING` only; same `WHERE`, same `SET`).
+- **Tests:** `request-party-roles.spec.ts`: submission refused for a £0 default, no default, and a £0 venue rate in force
+  (nothing written, no audit); the per-person role is priced on that person's own start; confirmation refused with
+  `SEAT_RATE_DAY_AMBIGUOUS` when the rates differ across the local midnight (both days priced, no snapshot); the agree
+  case confirms at the common rate; a later-day refusal refuses; an untrimmed replacement is priced once.
+
+## 2026-12-12 — seed-qa / seed-ai-demo may write the upgrade logbook; both are refused in production (owner decision 2026-12-12; branch fix/seed-workspace-initial-setup; no SQL)
+
+- **What:** a workspace created by `seed-qa` or `seed-ai-demo` gets the same setup as a normal create: its standard objects,
+  then its `is_initial` upgrade-logbook row, in the seed's own transaction. Both commands therefore import
+  `upgrade-migration.service`, and the owner added exactly these two files to the reviewed import list of
+  `upgrade-imports.spec.ts` (security review L2a), each with its reason. The logbook's `workspace_init` policy still admits
+  only a workspace of the bound organisation.
+- **Condition (owner):** both commands are refused in production. `seed-ai-demo` already refused anything but the development
+  declaration on a local database. `seed-qa` now refuses at the top of `run()` on ANY production declaration (`NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET`, trimmed and case-insensitive; `isProductionRuntime`), before it reads or writes anything.
+  This supersedes the X1.3 accepted risk for `seed-qa`; `seed` (which writes no logbook row) is unchanged.
+- **Actor → action → consequence closed:** an operator holding the production gates runs `seed-qa` against production by
+  mistake → QA fixture accounts sharing one password and a fixture workspace with a logbook row land in production. Now
+  refused, nothing written.
+- **Tests:** `seed-production-refusal.spec.ts` (pure rule; each production signal refuses `seed-qa` and `seed-ai-demo` before
+  any dependency is touched); `seed-qa-restricted-runtime.integration.spec.ts` (the seeded workspace's `is_initial` row);
+  `upgrade-imports.spec.ts` (only the reviewed paths import the logbook helpers).
+## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786724330000; NEW SQL §62, owner-approved 2026-12-09)
+
+- **Asset:** every workspace member's name and email (`GET /rest/v1/members/directory`, `core.workspace_member_directory`).
+- **Threat (actor → action → consequence):** code running as the runtime login with a Staff member's tenant context bound
+  (a job, a CLI command, another service, or a future route that skips `PermissionGuard(ROLE_VIEW)` and
+  `MembersService.directory`) calls the SECURITY DEFINER function directly → before this change the function only checked
+  that the caller was an active member of the bound workspace, so a Staff member, a Venue Manager or a custom member
+  without `role.view` received the whole workspace's member list. Owner rule: "Staff must not browse everyone."
+- **Layers:** 1 route `PermissionGuard(ROLE_VIEW)` (unchanged); 2 `MembersService.directory` re-checks `role.view` (403,
+  unchanged); 3 the definer now refuses with 42501 unless the bound user holds `role.view` in the bound organisation, with
+  the service's precedence (a `revoke` override denies; a `grant` override allows; otherwise a role of the bound
+  organisation must carry the key). The check runs after the membership check and before the pagination check, so a
+  refused caller never reaches `rab.member_directory = 'on'` or the read. 4-5 RLS unchanged: the gated
+  `workspace_directory_definer_select` policy still limits the read to the bound organisation and workspace.
+- **Privilege change (reviewed):** `GRANT SELECT ON core.user_permission_override TO rab_secure_owner` (NOLOGIN; reached only
+  through its own definers). The table keeps FORCE RLS; its tenant SELECT policy (`organisation_id = core.current_org()`)
+  applies to rab_secure_owner too. `permission`, `role_permission` and `user_permission_override` — crewflow-owned tables a
+  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITION_PAIRS` in `secure-owner-invariants.ts`:
+  allowed for exactly (`core.workspace_member_directory(text, int4, int4)`, table) — any other rab_secure_owner function
+  naming one of them, an overload included, is still `r4-table-added` — but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
+  this one still pass their invariant check on a fresh install; any other table still fails). This widens the
+  accepted R4 residual (crewflow can attach expressions to these tables that would run as rab_secure_owner when the definer
+  reads them) until `crewflow` stops being a runtime login (E6 / Phase B), exactly as for the tables already listed.
+  No runtime login gains a privilege; owner, SECURITY DEFINER, VOLATILE, `search_path = pg_catalog, pg_temp` and the ACL
+  (EXECUTE crewflow_app only) are asserted by the migration's post-condition before commit.
+- **Residual:** none new beyond the R4 widening above. A user whose role carrying `role.view` sits in another organisation,
+  or whose override row names another organisation, is refused (both predicates pin `core.current_org()`).
+- **Tests:** `workspace-member-directory-role-view-sql.spec.ts` (the block is byte-for-byte the approved SQL; the new body
+  is the previous body plus that block only; down() restores the previous body exactly; ordering membership → role.view →
+  pagination → setting → read; pre-flight and post-condition report every drift; the three tables are allowed-not-required R4 additions, fresh install and upgrade both pass, any other table still fails),
+  `member-directory.integration.spec.ts` (ABUSE: Staff gets 403 on the route and from the service and 42501 from the
+  definer itself; custom members with and without `staff.view` get 42501; a `revoke` override on the workspace owner is
+  refused by the definer and the service; a `grant` override lets a member without the role in, in both; an override or
+  role in another organisation never counts; the manager is served).
 ## MFA enforced for platform admins in production (owner decision 2, 2026-11-21; branch chore/mfa-platform-admin-production-default; no SQL; the only server change is the Admin panel Security tab text)
 - **Finding:** every `AUTH_MFA_ENFORCE_*` switch was off in production, so a platform administrator (cross-organisation
   read and admin actions, MFA reset of other users) could sign in with a password alone unless they had enrolled
@@ -13974,3 +14150,140 @@ Regression:   auth.service.single-connection.spec.ts and
   `VenueManagerService.bulkEmail` gives the same counts (no double counting after the second filter).
 - **Residual:** the count reveals how many of the sent ids were out of reach, which the caller can already work out from
   `queued`. `ManagerProfile.type` / `workspace_id` invariants are the same ones #248's pins rely on.
+
+## Semantic posture — policy role lists sorted by name, so a restored database is not "drift" (branch fix/posture-policy-role-order, 2026-11-21; app-side catalog reads only, no migration, goldens unchanged)
+- **Finding (restore drill, M9 RESTORE-DRILL.md, MEDIUM, availability / recovery):** the semantic-posture renderer listed a
+  policy's roles with `string_agg(<role>, ',' ORDER BY 1)`. Inside an aggregate `ORDER BY 1` sorts by the constant 1, so the
+  list followed `pg_policy.polroles` storage order. A `pg_dump` / restore onto a new cluster (disaster recovery, provider
+  move) stores the roles in another order, the three multi-role core policies (`deployment_identity_runtime_deny`,
+  `deployment_identity_history_runtime_deny`, `worker_dispatch_pointer_runtime_deny`) rendered differently, and the
+  fail-closed boot gate refused to start the API and the Worker on a database that had not changed.
+- **Control:** both renderers that read policy roles at boot sort the names (`ORDER BY name COLLATE "C"`): the semantic
+  posture (`semantic-posture.ts`) and the owner-login pre-auth definer-policy check (`owner-login-posture.ts`, which only
+  affected the drift message). The rendered lines are byte-identical to the committed goldens (they were captured on fresh
+  installs where storage order happened to be alphabetical), so no golden changes and nothing is loosened: a role added to
+  or removed from a policy still changes the line. A static guard (`aggregate-order-by-constant.spec.ts`) fails on any new
+  aggregate `ORDER BY <integer>` in production SQL.
+- **Not changed (stated):** `core.workspace_schema_fingerprint_lines` has the same pattern but is frozen with its migration
+  and every workspace policy is `TO PUBLIC` (one role), so its output and every released structure-level fingerprint are
+  already independent of storage order; a multi-role workspace policy must fix it first (the guard lists it). Migrations
+  are frozen and run once, not at boot.
+- **Tests:** integration (real PostgreSQL, rolled back): the same policy created with its roles stored in opposite orders
+  renders identically in both renderers, and the stored orders really differ; unit: the detector, both SQL texts, a source
+  scan of `packages/rab-server/src`.
+- **Residual:** other restore-sensitive values (OIDs elsewhere) are not part of the posture lines; the restore drill's
+  round trip is the evidence that nothing else differs.
+
+## Global search — statement timeout answered 422, offer candidates scoped and capped (branch fix/search-timeout-4xx-candidate-cap, 2026-11-21; runtime SQL, no migration)
+- **Finding (M9 load test §4.4, availability):** a term matching every record made the offer search join and rank all
+  119,581 offers to return 20 (1.1-1.2 s idle); under load it ran into the search's own 5 s `statement_timeout`, which
+  surfaced as an unhandled 500 (the 11 manager-read errors of the final peak) and was retried once by the console.
+- **Control:** a genuine statement timeout (57014 with PostgreSQL's "canceling statement due to statement timeout") raised by
+  one of the per-type search statements is `SearchTooBroadException` (422, code `SEARCH_TOO_BROAD`, fixed message, never
+  the term or a row), counted and logged (term length only). An administrator's `pg_cancel_backend` (57014 "due to user
+  request"), a timeout in the permission / scope lookups and every other error propagate unchanged. Each offer-search match branch now applies
+  the SAME organisation / workspace pin and `offerReadScopeCondition` as the final query, then stops after
+  `OFFER_SEARCH_CANDIDATE_CAP` (500) matches; the final query keeps its own scope. Scoping inside the branch is what makes
+  the cap safe: out-of-scope rows (still RLS-visible in the tenant, e.g. another manager's offers) can never fill the cap
+  and hide the caller's own matches, and nothing the caller could not list becomes searchable (search stays tighter than
+  or equal to the list, SF-6).
+- **Assumption (product, not payroll/compliance):** for a term matching more than 500 in-scope offers through one branch,
+  ranking runs over an arbitrary 500 of them (LIMIT without ORDER BY: an exact-name match is not guaranteed to be among
+  them), not over all matches; a real name matches far fewer and is ranked as before.
+- **Tests:** `search-load-bounds.spec.ts`: 57014 (pg error and QueryFailedError) -> 422 body; 42501 / pool timeout
+  propagate; both branches carry the organisation pin, the owner and the venue scope and `LIMIT <cap>`; the final query
+  keeps its scope and the per-type limit. Existing `sf6-search-scope` / `w5-search` integration suites cover the rows.
+- **Residual:** no real-database test seeds more than 500 out-of-scope matching offers (each offer needs its own
+  assignment); the scope-before-cap property is pinned on the generated SQL only. A timeout caused by database degradation
+  rather than a broad term is now a 422, not a 5xx: watch the `search statement timeout answered 422` warn log.
+
+## JIT off for every runtime connection — transaction-local in every binding statement, plus a startup option (branch perf/tenant-binder-jit-off, PR #322, 2026-11-21, extended 2026-12-09 "JIT off everywhere"; runtime SQL, no migration)
+- **Finding (M9 load test §4.1, availability):** the FORCE RLS sub-plans push ordinary list queries (attendance page, offers
+  manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
+  JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
+  peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
+- **Control (database/postgres/jit-off.ts, one value, two layers):**
+  1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
+     runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
+     bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
+     list (OrganisationOnboardingService), and the account-invite cleanup's advisory-lock statement. Transaction-local, so it
+     ends with COMMIT / ROLLBACK and is correct behind a transaction pooler; a constant (no request value). No extra round trip.
+  2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
+     direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
+     monitor, the provisioner and drift sessions, the upgrade runner.
+- **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
+  GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
+- **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
+  migration privilege drift and the owner-login lifecycle checks (it would be drift until every golden recorded it); it needs
+  CREATEROLE / ADMIN on the runtime role, which the migrator lacks in owner-login installs; and the runtime role name differs
+  per install. A startup option alone was not enough either: transaction poolers may drop or refuse startup options.
+- **Tests:** `jit-off.spec.ts` (the constant; all four binding variants; the own-binder files name it in code; every factory
+  connection kind starts with jit=off); exact texts in `tenant-context.service.spec.ts`, `create-pg-pool.spec.ts`,
+  `pg-config.spec.ts`, `core-datasource-connection.spec.ts`, `account-invite-cleanup.job.spec.ts`; real PostgreSQL:
+  `tenant-context-framing.integration.spec.ts` (session explicitly ON: off inside both binders, read-only, core-identity;
+  back ON after COMMIT and ROLLBACK on the same backend) and `workspace-execution-context.integration.spec.ts` (same).
+- **Residual:** an autocommit statement, or a transaction with no binding statement (the Worker's workspace-discovery pages,
+  `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
+  startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
+  on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
+  touches attendance code).
+
+## Shift-report lists — page first, aggregate the page (branch perf/shift-report-list-page-first, 2026-11-21; runtime SQL, no migration)
+- **Finding (M9 load test §4.4, availability):** `GET /attendance/report/shifts` aggregated every shift of the caller's
+  scope with its assignments and attendance (67,596 shifts, 119,346 joined rows, a 22 MB on-disk sort) before the bucket
+  filter and the page; the list was 41 % of database time at the 2x spike.
+- **Control:** the same scope (Venue Manager: assigned venues; Manager: shifts they created), status exclusion, bucket
+  predicate (REPORT_IN_HISTORY_SQL / REPORT_NEEDS_ATTENTION_SQL), order and window total select the page first; staff and
+  attendance counts are aggregated for the page's shifts only. Same rows, order and columns; every table is still read
+  under the caller's tenant context and RLS; no request value is interpolated (scope values and LIMIT / OFFSET are bound).
+  `report.view` is still asserted in the service before anything is read.
+- **Tests:** `shift-report-list-page-first.spec.ts` (scope, bucket, order and LIMIT / OFFSET precede every
+  shift_assignment / attendance read; total computed before LIMIT; final rows keep the page order); the bucket boundaries
+  and Venue Manager scoping run against real rows in `venue-manager-scoping` / `sf2-layer2-venue-reports-workspace`;
+  `shift-report-list-equivalence.integration.spec.ts` runs the previous and the new statement in one
+  transaction as the runtime role for both buckets, both scopes and every page and requires identical rows and totals;
+  its abuse case requires that another creator's shift never reaches a Manager's page or total, that another tenant's
+  outbox row naming this tenant's final timesheet never changes its delivery counts, and that a forged organisation
+  parameter under another tenant's context returns nothing.
+- **Residual:** the final-timesheet delivery counts (email_outbox) are still read for every finalised report in scope
+  (index of #312); removing that needs the persisted delivery time proposed in LOAD-TEST.md §4.4 (migration, owner review).
+## #334 L4: a Venue-Manager-created shift suggests that Venue Manager's team pool (branch fix/334-l4-venue-manager-team-pool, 2026-12-09; owner-approved SQL §72; core migration VenueManagerStaffWorkerScan1786724000000 + workspace structure level 30, WorkspaceVenueManagerStaffWorkerScan1786724010000, release 0.8.0)
+- **Gap closed (functional, with a data-access widening).** The replacement-suggestion job
+  (`rab-worker/src/queues/rab-offers/replacement-staff.job.ts`) only considered Staff whose `staff_profile.created_by` is
+  the shift's creator. A shift created by a Venue Manager therefore got no suggestions, since Venue Managers draw from
+  their saved team pool (`venue_manager_staff`), which is how the send path chooses staff. Owner-approved rule (§72): a
+  shift created by a Venue Manager draws suggestions from that Venue Manager's own team pool in the same workspace, as
+  well as the Staff that Venue Manager created.
+- **Another person's data: what the Worker can now read.** The Worker runs with `rab.actor_type = 'worker'` and no user.
+  No existing `venue_manager_staff` policy admitted it, so the policy `venue_manager_staff_worker_scan` (PERMISSIVE, FOR
+  SELECT, TO PUBLIC, `USING (current_setting('rab.actor_type', true) = 'worker' AND organisation_id = core.current_org()
+  AND workspace_id = core.current_workspace())`, no WITH CHECK because it is SELECT only) goes on `core.venue_manager_staff`
+  and on every `workspace_<hex>.venue_manager_staff` (structure level 30, folded into `core.provision_workspace`). The
+  Worker can read the pool rows (manager_profile_id, staff_profile_id) of every Venue Manager in the bound organisation
+  and workspace, and nothing else. The job's join narrows that to the shift creator's own manager_profile
+  (`mp.user_id = $7`, `mp.type = 'venue'`, the same organisation and workspace), and the API narrows what it returns to
+  the caller's scope (ReplacementRequestService), which is unchanged.
+- **Five layers.** (1) guard and (2) service: unchanged. The suggestion list is still read only through
+  ReplacementRequestService, which scopes it to the caller. (3) org-scope query: the EXISTS binds `vt.organisation_id = $3`,
+  `vt.workspace_id = $8`, `mp.organisation_id = $3`, `mp.workspace_id = $8`. (4) RLS: the new policy binds organisation
+  and workspace to the session's tenant context and admits only the worker actor, for SELECT only. Every write stays
+  under the existing `venue_manager_staff` policies. (5) the tighter predicate is the creator binding in the join.
+- **Residual (unchanged, BC-01).** `rab.actor_type` is a GUC that the runtime login role can set itself. A
+  session with a bug or under attacker control that sets `rab.actor_type = 'worker'` and keeps its tenant context could
+  read the pool membership of every Venue Manager in its own workspace. It could not read another workspace or
+  organisation, and it could not write. This is the same trust boundary that the other worker-only policies already
+  accept (worker_due_work, the staff write guard's Worker pass). It is not newly introduced, and it is not fixed here.
+- **New SQL beyond the approved policy text (owner review):** the DO block that creates the policy only if it is not in
+  `pg_policy` already (re-run safety); the `core.verify_workspace_schema_v1` policy-count line (47 below level 30, 48 at
+  and above, either one while `module_version` is unset); `core.provision_workspace` re-created at level 30; down:
+  `DROP POLICY IF EXISTS venue_manager_staff_worker_scan ON <schema>.venue_manager_staff`. The workspace down refuses
+  while any workspace still carries the policy.
+- **Tests.** `ws-venue-manager-staff-worker-scan.integration.spec.ts` covers both the core and the workspace copies. The
+  Worker reads only its own workspace's rows. Another workspace or organisation reads nothing. A session without the worker
+  actor reads 0 rows, a session with no tenant context reads 0 rows, and the Worker cannot write. It also checks the
+  runner's move from level 29 to 30, provisioning parity, the verify policy count, and the migration guards and down/up.
+  `structure-level-30.spec.ts` checks byte-identity with the approved text. In the worker's
+  `replacement-staff-workflow.integration.spec.ts`: C6 shows a VM-created shift lists that VM's pool and never another
+  VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
+  shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
+  with an empty org or workspace sees nothing.
