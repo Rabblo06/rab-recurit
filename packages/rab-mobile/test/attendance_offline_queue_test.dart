@@ -8,11 +8,11 @@ import 'package:http/testing.dart';
 import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/models/offer.dart';
 import 'package:rab_staff/features/home/attendance_provider.dart';
-import 'package:rab_staff/features/offline_sync/offline_entry.dart';
-import 'package:rab_staff/features/offline_sync/offline_messages.dart';
-import 'package:rab_staff/features/offline_sync/offline_queue_store.dart';
-import 'package:rab_staff/features/offline_sync/offline_sync_client.dart';
-import 'package:rab_staff/features/offline_sync/offline_sync_controller.dart';
+import 'package:rab_staff/core/offline_sync/offline_entry.dart';
+import 'package:rab_staff/core/offline_sync/offline_messages.dart';
+import 'package:rab_staff/core/offline_sync/offline_queue_store.dart';
+import 'package:rab_staff/core/offline_sync/offline_sync_client.dart';
+import 'package:rab_staff/core/offline_sync/offline_sync_controller.dart';
 
 import 'support/biometric_test_support.dart';
 import 'support/offline_test_support.dart';

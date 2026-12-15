@@ -3,8 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import '../../core/push/push_device_store.dart';
-import '../../core/storage/secure_storage.dart';
+import '../push/push_device_store.dart';
+import '../storage/secure_storage.dart';
 import 'offline_config.dart';
 import 'offline_entry.dart';
 import 'offline_ticket.dart';

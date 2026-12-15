@@ -4,10 +4,10 @@ import 'dart:io' show HandshakeException, SocketException;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
-import '../../core/api/api_client.dart';
-import '../../core/polling/single_flight.dart';
-import '../../core/push/push_device_store.dart';
-import '../../core/services/location_service.dart';
+import '../api/api_client.dart';
+import '../polling/single_flight.dart';
+import '../push/push_device_store.dart';
+import '../services/location_service.dart';
 import 'boot_clock.dart';
 import 'entry_signer.dart';
 import 'integrity_signal.dart' as integrity;

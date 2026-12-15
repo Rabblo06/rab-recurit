@@ -17,8 +17,8 @@ import 'core/theme/tokens.dart';
 import 'features/auth_flow/auth_flow_shell.dart';
 import 'features/welcome/premium_splash.dart';
 import 'features/home/attendance_provider.dart';
-import 'features/offline_sync/offline_sync_client.dart';
-import 'features/offline_sync/offline_sync_controller.dart';
+import 'core/offline_sync/offline_sync_client.dart';
+import 'core/offline_sync/offline_sync_controller.dart';
 import 'features/notifications/notifications_provider.dart';
 import 'features/offers/offers_provider.dart';
 import 'navigation/app_shell.dart';
@@ -245,7 +245,7 @@ class _RabMaterialAppState extends State<_RabMaterialApp>
               ),
               // M4 offline queue, per signed-in staff member (keyed by user id, disposed with this subtree on logout or
               // account switch). It never queues anything today: offline mode is off (owner HARD RULE) and the device
-              // key signer is a placeholder (features/offline_sync/offline_config.dart).
+              // key signer is a placeholder (core/offline_sync/offline_config.dart).
               if (auth.presentation == AppPresentation.staff)
                 ChangeNotifierProvider(
                   create: (_) => OfflineSyncController(

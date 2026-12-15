@@ -1,4 +1,4 @@
-import '../../core/api/api_client.dart';
+import '../api/api_client.dart';
 import 'offline_entry.dart';
 
 /// One per-item outcome from `POST /rest/v1/attendance/me/sync` (DESIGN §7.2, §4.6).
