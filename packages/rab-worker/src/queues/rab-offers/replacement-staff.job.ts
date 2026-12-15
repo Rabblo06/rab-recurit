@@ -50,7 +50,10 @@ import { CandidateFacts, buildReplacementCandidates } from './replacement-candid
  * the list is in name order and the manager chooses. The rules and their
  * columns are in `replacement-candidates.ts`. This file only loads the
  * population: the SHIFT OWNER's own staff (`created_by`, the staff list's
- * rule; security review), ACTIVE employment + ACTIVE account, never the staff
+ * rule; security review) or, for a shift a Venue Manager created, that Venue
+ * Manager's saved team pool (`venue_manager_staff`, the send path's rule;
+ * #334 L4, owner-approved §72), always in the shift's own workspace, ACTIVE
+ * employment + ACTIVE account, never the staff
  * member who just declined/let it expire. The API then narrows the list to
  * the caller's own scope (a Venue Manager: their team pool).
  */
@@ -144,8 +147,19 @@ export async function runReplacementStaffCycle(
           AND u.status = $5
           AND sp.id != $6
           -- Security review: the shift owner's own staff only (the staff list's rule), never another manager's staff in
-          -- the organisation. A Venue Manager additionally sees only their team pool of these (ReplacementRequestService).
-          AND sp.created_by = $7
+          -- the organisation. #334 L4 (owner-approved §72): a shift created by a Venue Manager draws from that Venue
+          -- Manager's saved team pool (venue_manager_staff of this workspace), the send path's rule; read through the
+          -- worker-only policy venue_manager_staff_worker_scan. Another Venue Manager's pool, or another workspace's, never
+          -- matches. The API then narrows the list to the caller's own scope (ReplacementRequestService).
+          AND (
+            sp.created_by = $7
+            OR EXISTS (
+              SELECT 1 FROM ${t.venue_manager_staff} vt
+                JOIN core.manager_profile mp ON mp.id = vt.manager_profile_id
+               WHERE vt.staff_profile_id = sp.id AND vt.organisation_id = $3 AND vt.workspace_id = $8
+                 AND mp.user_id = $7 AND mp.organisation_id = $3 AND mp.workspace_id = $8 AND mp.type = 'venue'
+            )
+          )
           -- #334 review L3 (layer 5, defence in depth): the shift's own workspace, not only the bound RLS context. A shift
           -- without a workspace matches nobody (fails closed).
           AND sp.workspace_id = $8

@@ -315,7 +315,7 @@ describe('pg-config: `options=-c role=…` (the M2 restricted-migrator harness) 
     expect(r.allowSessionRole).toBe(true);
     expect(r.elevated?.target.sessionRoleOption).toBe('-c role=rab_owner');
     expect(pgClientConfig(r, { endpoint: 'elevated', purpose: 'runtime' }).options).toBe(
-      '-c role=rab_owner -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000',
+      '-c role=rab_owner -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
     );
   });
 
