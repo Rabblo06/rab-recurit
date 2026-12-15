@@ -2,6 +2,7 @@ import { AiModelLevel, AiSetupNeededV2, AiUnavailableReason, AiUnavailableReason
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 
+import { ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL } from '../../../database/typeorm/core/role-wide-categories-sql';
 import { DISPOSABLE_TEST_DATABASE_SETTING } from '../../../database/typeorm/core/test-database-guard';
 import { AiLevelPinsFacts, AiLevelResolutionFacts, AiModelPolicyFacts, levelPinsFromRows, policyFromRow } from '../../../engine/core-modules/ai/ai-levels';
 import { AiModelPins, AiResolutionSource } from '../../../engine/core-modules/ai/ai-readiness';
@@ -244,7 +245,8 @@ export class AiAccessService {
    * same columns as `SecurityVersionService.readVector`), the session's revocation and expiry, the account status, the
    * organisation's suspension and maintenance, the organisation's AI row (enabled, synthetic_data, updated_at) and model
    * pins, the user's role set and role→permission grants (a direct `role_permission` edit has no version bump), and the
-   * user's `user_permission_override` rows (count + content hash: the table has no version and no timestamp). The
+   * user's `user_permission_override` rows (count + content hash: the table has no version and no timestamp), the role-wide
+   * catalogue (§76a: which keys are role-wide is not versioned either; ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL). The
    * in-process kill switch and the turn's model usability are prefixed. A change means "re-run the full check"
    * (`assertStillAllowed`), it is never itself a decision. Any error propagates (the caller counts it; 3 in a row abort the
    * turn with AI_SERVICE_UNAVAILABLE — fail closed).
@@ -254,6 +256,7 @@ export class AiAccessService {
     const hash = await this.tenantContext.runInTenantContext(ctx, async (m) => {
       await m.query('SET TRANSACTION READ ONLY');
       const [row] = await m.query<Array<{ fp: string | null }>>(
+        // sql-injection-reviewed: the only interpolation is ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL, a module constant; every request value is a bound $n parameter.
         `SELECT md5(concat_ws('|',
                   coalesce((SELECT concat_ws(',', s.security_version, s.revoked_at, s.absolute_expires_at) FROM core.user_session s WHERE s.id = $1), '-'),
                   coalesce((SELECT concat_ws(',', u.security_version, u.status) FROM core."user" u WHERE u.id = $2), '-'),
@@ -267,7 +270,8 @@ export class AiAccessService {
                   coalesce((SELECT concat_ws(',', a.enabled, a.synthetic_data, a.updated_at) FROM core.organisation_ai_setting a WHERE a.organisation_id = $3), '-'),
                   coalesce((SELECT md5(string_agg(p.tier || '=' || p.model_id, ',' ORDER BY p.tier)) FROM core.organisation_ai_model_preference p WHERE p.organisation_id = $3), '-'),
                   (SELECT count(*)::text || ':' || coalesce(md5(string_agg(o.permission_id::text || o.effect, ',' ORDER BY o.permission_id)), '')
-                     FROM core.user_permission_override o WHERE o.user_id = $2)
+                     FROM core.user_permission_override o WHERE o.user_id = $2),
+                  ${ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL}
                 )) AS fp`,
         [actor.sessionId, actor.userId, actor.organisationId, actor.workspaceId],
       );

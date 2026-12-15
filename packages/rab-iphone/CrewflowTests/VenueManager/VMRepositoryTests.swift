@@ -153,6 +153,51 @@ final class VMRepositoryPagingTests: XCTestCase {
         XCTAssertTrue(URLProtocolStub.server.requests.allSatisfy { ($0.url?.query ?? "").contains("limit=100") })
     }
 
+    /// Owner decision 60: `GET /offers` counts on page 1 only; pages 2+ answer
+    /// `total: null` and every page says `hasMore`.
+    func testAllFollowsHasMoreWhenLaterPagesHaveANullTotal() async throws {
+        URLProtocolStub.server.setHandler { request in
+            let query = request.url?.query ?? ""
+            if query.contains("page=1&") { return .json(200, #"{"data":[{"id":"j1","name":"Bar"}],"total":3,"hasMore":true}"#) }
+            if query.contains("page=2&") { return .json(200, #"{"data":[{"id":"j2","name":"Floor"}],"total":null,"hasMore":true}"#) }
+            return .json(200, #"{"data":[{"id":"j3","name":"Door"}],"total":null,"hasMore":false}"#)
+        }
+        let roles = try await vmRepository().all("/offers", as: JobRoleSummary.self)
+        XCTAssertEqual(roles.map(\.id), ["j1", "j2", "j3"])
+        XCTAssertEqual(URLProtocolStub.server.requests.count, 3)
+    }
+
+    func testHasMoreFalseEndsTheListEvenBelowTheTotal() async throws {
+        URLProtocolStub.server.setHandler { _ in .json(200, #"{"data":[{"id":"j1","name":"Bar"}],"total":5,"hasMore":false}"#) }
+        let roles = try await vmRepository().all("/offers", as: JobRoleSummary.self)
+        XCTAssertEqual(roles.map(\.id), ["j1"])
+        XCTAssertEqual(URLProtocolStub.server.requests.count, 1)
+    }
+
+    func testEmptyPageWhileHasMoreFailsInsteadOfShowingAShortList() async {
+        URLProtocolStub.server.setHandler { request in
+            (request.url?.query ?? "").contains("page=1&")
+                ? .json(200, #"{"data":[{"id":"j1","name":"Bar"}],"total":3,"hasMore":true}"#)
+                : .json(200, #"{"data":[],"total":null,"hasMore":true}"#)
+        }
+        do {
+            _ = try await vmRepository().all("/offers", as: JobRoleSummary.self)
+            XCTFail("expected listChanged")
+        } catch {
+            XCTAssertEqual(error as? VenueManagerError, .listChanged)
+        }
+    }
+
+    func testPageWithNeitherHasMoreNorTotalIsRefused() async {
+        URLProtocolStub.server.setHandler { _ in .json(200, #"{"data":[{"id":"j1","name":"Bar"}],"total":null}"#) }
+        do {
+            _ = try await vmRepository().all("/offers", as: JobRoleSummary.self)
+            XCTFail("expected a refusal, never a guessed end of list")
+        } catch {
+            XCTAssertNotEqual(error as? VenueManagerError, .listChanged)
+        }
+    }
+
     func testPlainArrayStopsAtOnePage() async throws {
         URLProtocolStub.server.setHandler { _ in .json(200, #"[{"id":"j1","name":"Bar"}]"#) }
         let roles = try await vmRepository().all("/job-roles", as: JobRoleSummary.self)

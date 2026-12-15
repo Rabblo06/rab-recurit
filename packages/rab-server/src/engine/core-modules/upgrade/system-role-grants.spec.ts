@@ -141,7 +141,8 @@ describe('§78 organisation command: declaration', () => {
   });
 
   it('0.8.0 registers StaffDocumentPermissionsBackfill as its organisation (instance) command with 0.7.0 StaffDocumentPermissions defaults; no workspace command of it', () => {
-    expect(UPGRADE_COMMANDS['0-8']).toEqual([STAFF_DOCUMENT_PERMISSIONS_BACKFILL]);
+    expect(UPGRADE_COMMANDS['0-8']!.map((c) => c.name)).toEqual(['StaffDocumentPermissionsBackfill', 'FlagCeoRoleWideCategories']);
+    expect(UPGRADE_COMMANDS['0-8']![0]).toBe(STAFF_DOCUMENT_PERMISSIONS_BACKFILL);
     expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.map((c) => c.name)).not.toContain('StaffDocumentPermissionsBackfill');
     expect(STAFF_DOCUMENT_PERMISSIONS_BACKFILL.grants).toEqual({
       manager: ['staff_document.view', 'staff_document.manage', 'staff_document.configure'],

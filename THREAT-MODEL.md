@@ -10738,6 +10738,61 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   filtered page 1 count; the shared offset-walk helper no longer relies on `total` after page 1);
   `pagination.spec.ts` (null total on later pages walks to the end, stops on `hasMore: false`).
 
+## Front Referrer-Policy at the final edge (X6.2b, branch fix/x62b-referrer-policy-edge; no SQL, no server code)
+- **Gap:** `Referrer-Policy` was set only by `packages/rab-front/vercel.json` (the temporary deploy). The final front
+  edge (Cloudflare static assets) and any other host sent none, so the browser default applied: an older browser
+  (`no-referrer-when-downgrade`) sends the full page URL, query string included, to every third-party request
+  (fonts.googleapis.com, fonts.gstatic.com). XA-08: the forgot-password page carries the email address in its query.
+- **Control:** two layers, the same value. `index.html` `<meta name="referrer" content="strict-origin-when-cross-origin">`
+  (before any stylesheet or script, holds on every host) and `public/_headers` `Referrer-Policy:
+  strict-origin-when-cross-origin` for `/*` (Cloudflare reads it from the build output). A cross-origin Referer is the
+  origin only, never a path or query.
+- **Why not `no-referrer` (vercel.json):** under it a browser sends `Origin: null` on every non-CORS POST (Fetch, "append
+  a request Origin header"), including the cross-origin step-up re-authentication form POST (`StepUpHost.tsx` →
+  `POST /auth/<provider>/reauthenticate`), whose server-side Origin check refuses `null`. (`same-origin` would null only
+  cross-origin non-CORS POSTs, which that form is; the dev-only same-origin `/rest` proxy is unaffected either way.)
+- **Where it applies today:** nothing in this repository deploys `public/_headers` to an edge yet, so the meta tag is the
+  effective control; `_headers` takes effect once Cloudflare static assets / Pages serve the build.
+- **Finding for the temporary deploy (not changed, the Vercel deploy is out of scope):** `vercel.json` sends
+  `Referrer-Policy: no-referrer`, so on that deploy the step-up re-authentication form POST carries `Origin: null`. The
+  new meta tag now overrides the header there too (a later `<meta name="referrer">` updates the document's policy).
+- **Tests:** `rab-front/src/shared/lib/referrer-policy.spec.ts`: exactly one meta with the value, before fonts and
+  scripts; `_headers` has `/*` with exactly that policy; `no-referrer`, `same-origin`, `unsafe-url`,
+  `no-referrer-when-downgrade` refused in both files, and fixtures carrying each of them prove the parsers detect it.
+- **Residual:** the API's own responses keep helmet's default (`no-referrer`); they are JSON, not documents, so no
+  subresource request inherits it.
+## Realtime SSE: an instance-wide stream cap; both caps documented as per instance (C1 review F7, branch fix/c1-f7-realtime-instance-cap; no SQL)
+- **Finding (C1 review F7, Low):** `REALTIME_MAX_CONNECTIONS_PER_USER` is counted in an in-memory registry per API
+  process, so with N API instances one user can hold N × 3 streams, and nothing bounded the streams of one process
+  across users (memory, file descriptors, one heartbeat query per stream every 30 s).
+- **Actor → action → consequence:** an authenticated user (or many accounts) → opens SSE streams against one API
+  instance → that instance's memory, descriptors and heartbeat database load grow without a ceiling.
+- **Control:** `REALTIME_MAX_CONNECTIONS_PER_INSTANCE` (default 1000, 1-100000, refused at boot outside that range),
+  checked before the per-user cap, before the stream opens, and re-checked with the slot reservation at subscribe time
+  (two handlers in the same tick cannot both take the last slot). Over the cap: 429 + `Retry-After: 30`, code
+  `REALTIME_INSTANCE_LIMIT`. Then `REALTIME_MAX_CONNECTIONS_PER_ORGANISATION` (default 250, applied as min(it, the
+  instance cap)), checked and re-checked the same way, code `REALTIME_ORGANISATION_LIMIT`: one tenant's accounts can never
+  take the whole instance pool and starve realtime for every other tenant on that instance (review of #301: with one
+  global pool, about 334 accounts of one organisation could). The clients already treat 429 as "wait Retry-After with
+  jitter", and polling keeps their data correct meanwhile. All three caps are documented as per instance
+  (environment-variables.ts, the controller, rab-docs) and settable in docker-compose.production.yml (empty = defaults).
+- **SECURITY TRADE-OFF (vetoable): per instance, not cluster-wide.** A cluster-wide count would need a shared Redis
+  counter (sorted set with heartbeat expiry) on the connect path, and a decision on Redis being down (refuse every stream,
+  or allow uncounted). Per instance fails closed without that dependency. Exposure: one user can still hold
+  N instances × 3 streams, and four organisations at their share can still fill one instance (the share cap stops one
+  tenant, not a coalition).
+  **Residual, at the defaults (1000 per instance / 250 per organisation): four organisations can still fill one
+  instance.** That matters only if organisations can be created self-serve; polling keeps every client's data correct
+  meanwhile, and realtime stays off in production. Each stream is still authenticated, revalidated every heartbeat and limited to that user's own
+  id-only events. `REALTIME_ENABLED` stays false in production; nothing here enables it.
+- **Assumption (flagged):** 1000 per instance and 250 per organisation per instance are operational defaults, not
+  measured capacities.
+- **Tests:** `realtime-gateway.controller.spec.ts`: different users cannot exceed the instance cap (429, Retry-After,
+  nothing registered); re-check at subscribe time; a closed stream frees its slot; the per-user cap still applies
+  below the instance cap; organisation A at its share is refused and organisation B still connects; the same-tick
+  organisation race; the share is clamped to the instance cap. `env.validation.realtime-instance-cap.spec.ts`: defaults,
+  empty = unset, range, refusals.
+
 ## Replacement staff — eligible staff with the reasons shown, no score, no ranking (owner decision 8, branch feat/replacement-eligible-with-reasons, 2026-11-21; no SQL)
 - **Finding (rule, not an exploit):** the replacement-staff Worker job (`replacement-staff.job.ts`) gave each candidate a
   point score (role +50, worked this venue +20, skill text +10, few commitments up to +9), sorted named people by it
@@ -10891,6 +10946,33 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Payslip email is a pointer only; payslips kept 6 years (decision 7, branch feat/payslip-email-link-only, 2026-11-21; no SQL)
+
+- **What:** when a provider payslip is uploaded (new version), the staff member gets the existing in-app notice AND now an
+  email through the existing email outbox (`NotificationService.notify`, `forceEmail`: sent unless the staff member saved
+  "email off" for payslip notices). The email says the payslip for <period> (payday <date>) is ready, "Open the Crewflow
+  app and sign in to view it", and that payslips are never attached to emails.
+- **What the email never carries:** the PDF (no `attachment_file_id` / `attachment_key`), a link to the file, a token, a
+  file id, or any amount (gross or net). Opening the payslip needs a signed-in staff session; the PDF then opens through
+  the short-lived file link checked by `PayslipFilePolicy` (own current version only). A mailbox compromise therefore
+  discloses that a payslip exists and its pay dates, nothing else.
+- **Whose data:** the staff member's. Sent only to the account's live address (read under RLS at send time, SC-01).
+- **Tests:** `payslip-email.spec.ts` (text has no link / token / file id / money); payroll-runs upload test: one email per
+  new version, NOTIFICATION, no attachment, no file id, no pay figures, the sign-in sentence.
+
+**Retention (decision 7: "keep payslips and payroll records 6 years", matching A11).** Policy, not yet a job: nothing in
+Crewflow can reach 6 years before 2032 (the first payslips date from 2026), so no deletion code ships now. Recorded so the
+job is built to this rule, with these owner calls first:
+1. **6 years from what:** the payslip's payday, the upload date, or the end of the UK tax year the payday falls in (HMRC's
+   own minimum is 3 years after the tax year)? Recommended: end of the tax year of the payday + 6 years.
+2. **What is deleted:** recommended: the payslip PDF files (`payslip_document` versions and their stored files) are
+   deleted; the `payslip` / `payroll_run_line` / `payroll_record` rows (money snapshot, paid confirmation) are kept or
+   anonymised under A11, never silently dropped (they are the financial record; audit_log is insert-only).
+3. **A deletion request inside the 6 years:** A11 says anonymise personal details, keep the financial record. The payslip
+   PDF itself contains personal details (name, NI number on the provider's document): keep until the retention date, or
+   delete on request? Needs the owner's / payroll adviser's call.
+When built, the job runs in the Worker per organisation with the worker marker, deletes files only through FileService
+(audited, one audit row per deleted version), never touches a payslip inside its period, and gets its own entry here.
 ## Payroll: nobody administers their own pay record, upload and net pay too (decision 51, branch fix/payroll-own-pay-upload-net, 2026-11-21; no SQL)
 
 - **Who can call this:** a workspace manager holding `payroll.calculate` (payslip upload, net pay) or `payroll.mark_paid`
@@ -11705,6 +11787,22 @@ workspace-table shape (structure level 27) is the reviewed alternative.
   holiday insert racing a finalise waits, re-reads 'processing' and is refused.
 - **Decision 5 proof (with #335):** changing the setting uses `assertFreshSecondFactorForAction(ctx,
   'payroll.holiday_pay.update')`: an enrolled authenticator and a single-use proof made for this action on this session.
+
+## Offers list total on page 1 only — decision 60, offers part (branch perf/offers-total-first-page, 2026-11-24; no SQL)
+- **Change:** `GET /rest/v1/offers` counts the exact total for page 1 only; later pages answer `total: null`, and every
+  page carries `hasMore` (one extra row fetched and dropped). The console's footer shows "N of many" on later pages and
+  its pager follows `hasMore`; `fetchAllPages` stops on `hasMore: false` (the same change as #333).
+- **Threats and controls:** a performance change only. The read scope (`offerReadScopeCondition`) is still the first
+  condition of both the count and the page query, unchanged; the extra row is never returned. No new input is accepted.
+- **Tests:** `offers-total-first-page.integration.spec.ts` (page 1 total, later pages null, hasMore on every page, no
+  row repeated or leaked across pages, filters still narrow the count, another manager sees none of the offers);
+  `Offers.paging.spec.tsx` ("107 records", then "100 of many" / "Page 2" / Next enabled, then Next disabled on the last
+  page); the c1 keyset walk tolerates a null total.
+- **Phone clients:** the Venue Manager apps read every page of this list (`rab-mobile` `VenueManagerProvider.all()`,
+  `rab-iphone` `VenueManagerRepository.all()`). They used to cast `total` to a number on every page, so a null total
+  crashed the refresh. Both now stop on `hasMore: false`, fall back to `total` only on a route that sends no `hasMore`,
+  still fail on an empty page while more are expected, and refuse a page that carries neither (never a guessed short
+  list). Tests: `rab-mobile/test/venue_manager_paging_test.dart`; `VMRepositoryTests.swift` (null total on pages 2+).
 
 ## 2026-11-24 — Shift headcount increase while sending offers (new web UI; lane UI, from the crewflow-ui checkout)
 
@@ -13330,6 +13428,51 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
     context, `core.worker_list_organisations` lists the organisation; the check passes on the tree. Passed in the production
     owner-login layout (HWS off) and the post-HWS-cutover layout.
 
+## 2026-12-09 — role-wide CEO permission categories (branch feat/role-wide-ceo-categories; migration RoleWideCategories1786724250000 + 0.8.0 instance command FlagCeoRoleWideCategories_1786724260000; §76a revision-2 SQL, owner-approved)
+- **What changes.** A catalogue key may declare a role-wide category (`core.permission.role_wide_category`, `settings` or
+  `ai`, NULL by default), and the organisation's system CEO role holds categories (`core.role.role_wide_categories`). A
+  categorised key then reaches every flagged CEO without a per-organisation `role_permission` row. Today exactly three keys
+  are categorised: `settings.view`, `ai.use`, `ai.agents.manage`; all three are explicit CEO grants already, so no CEO's
+  effective permissions change. Effective permissions now have ONE definition, `core.effective_permission_keys(uuid)`
+  (SECURITY INVOKER, search_path pinned, EXECUTE for crewflow and crewflow_app only), called by PermissionsService (the
+  memoised set, the per-flag check, `assertPermissionTx`) and by the request security snapshot.
+- **Actor → action → consequence, and the controls (denial first).**
+  - A later migration categorises a money, pay, AI-spend or authority key (so every CEO silently gains it) → refused
+    (23514) by three CHECKs on `core.permission`: the prefix denylist (payroll, payslip, manager, venue_manager, user, role,
+    attendance, offer, venue, staff, staff_document, report, audit, schedule, staffing_request, review, dashboard), the
+    explicit list (`settings.edit`, `ai.settings`) and the money / AI-spend word patterns; the category must equal the key's
+    prefix. Proven over every catalogue key (role-wide-categories.integration.spec.ts T2: only the three approved keys can
+    be categorised).
+  - The runtime login (a request, a job, an AI tool; crewflow_owner in the owner-login layout, crewflow_app separated)
+    widens or narrows a CEO role's categories → refused (42501) by `core.role_wide_categories_guard()`: only
+    `current_user = 'crewflow'` (a migration or the upgrade command, which SET ROLE crewflow) may change the column, and
+    every change bumps `permission_version` by +1. An INSERT gets `{settings, ai}` for the organisation's system CEO role and
+    `{}` for every other role, whatever it asked for. Any role other than the organisation-level, non-agent, system `ceo`
+    role is refused categories by `role_wide_categories_ceo_only`.
+  - A per-user revoke must still win → a revoke of a key removes it; a revoke of any key of a category also switches that
+    category's role-wide expansion off for that user (owner decision Q4), never explicit grants and never the other
+    category (T5, T6).
+  - A stale cached grant after a catalogue change (no version counter moves when a key joins or leaves a category, or is
+    deleted) → the content fingerprint of the categorised catalogue rows (`ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL`) is a term of
+    the auth-context cache key, the realtime re-admission vector and the AI access fingerprint (T9: the key changes and the
+    CEO loses a key that left the category on the next read).
+  - Cross-tenant reach → the function reads under the caller's RLS; another organisation bound, or none, returns zero rows
+    (T10). Role-wide keys are guard/service checks only: no RLS policy or SQL function checks a categorised key by literal
+    (T12 scans every core and workspace policy and function; `manager.manage`, the one key checked by literal, can never be
+    categorised, so D101 / F1 are unchanged).
+  - The upgrade command run by the wrong session → it is an organisation command on Agent 4's runner (one transaction per
+    organisation as crewflow, organisation bound, writes limited to `core.role`); in any other role its UPDATE is refused by
+    the guard (42501) and nothing changes (T16). It only fills CEO roles with no category (never narrows a later decision),
+    with an explicit `organisation_id = $1` in every statement, per organisation (enumerated through
+    `core.worker_list_organisations`, so an organisation with no workspace is covered), checks its own post-condition
+    (`UNFLAGGED` refusal), and a failed organisation is rolled back and held back on its own by the runner
+    (`core.upgrade_organisation_step`) until a later start succeeds.
+- **Security trade-off (accepted by the owner, §76a §8).** A categorised catalogue row reaches every flagged CEO without a
+  reviewed per-key grant step. Residual: the CHECK patterns are a tripwire, not a classifier; a pay- or spend-related key
+  with an innocent name inside `ai.*` / `settings.*` would pass the CHECK and relies on review. In the owner-login layout
+  the runtime login is a member of crewflow and could `SET ROLE crewflow` explicitly, so there the guard stops accidental
+  writes by application code, at the same trust level as every other crewflow-only control in that layout.
+
 ## 2026-12-08 — One daily retention job with per-type windows; read-only size report (branch feat/daily-retention, idle-quiet E; no new SQL function, no grant change)
 
 - **Asset:** other people's data that the Worker deletes on a timer: refresh and password-reset tokens (security evidence
@@ -13581,6 +13724,143 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
 
+## 2026-12-12 — seed-qa / seed-ai-demo may write the upgrade logbook; both are refused in production (owner decision 2026-12-12; branch fix/seed-workspace-initial-setup; no SQL)
+
+- **What:** a workspace created by `seed-qa` or `seed-ai-demo` gets the same setup as a normal create: its standard objects,
+  then its `is_initial` upgrade-logbook row, in the seed's own transaction. Both commands therefore import
+  `upgrade-migration.service`, and the owner added exactly these two files to the reviewed import list of
+  `upgrade-imports.spec.ts` (security review L2a), each with its reason. The logbook's `workspace_init` policy still admits
+  only a workspace of the bound organisation.
+- **Condition (owner):** both commands are refused in production. `seed-ai-demo` already refused anything but the development
+  declaration on a local database. `seed-qa` now refuses at the top of `run()` on ANY production declaration (`NODE_ENV`,
+  `RAB_RUNTIME_ENV` or `DB_TARGET`, trimmed and case-insensitive; `isProductionRuntime`), before it reads or writes anything.
+  This supersedes the X1.3 accepted risk for `seed-qa`; `seed` (which writes no logbook row) is unchanged.
+- **Actor → action → consequence closed:** an operator holding the production gates runs `seed-qa` against production by
+  mistake → QA fixture accounts sharing one password and a fixture workspace with a logbook row land in production. Now
+  refused, nothing written.
+- **Tests:** `seed-production-refusal.spec.ts` (pure rule; each production signal refuses `seed-qa` and `seed-ai-demo` before
+  any dependency is touched); `seed-qa-restricted-runtime.integration.spec.ts` (the seeded workspace's `is_initial` row);
+  `upgrade-imports.spec.ts` (only the reviewed paths import the logbook helpers).
+## 2026-12-09 — Decision 103: `role.view` re-checked inside core.workspace_member_directory (branch feat/d103-member-directory-role-view; core migration WorkspaceMemberDirectoryRoleView1786724330000; NEW SQL §62, owner-approved 2026-12-09)
+
+- **Asset:** every workspace member's name and email (`GET /rest/v1/members/directory`, `core.workspace_member_directory`).
+- **Threat (actor → action → consequence):** code running as the runtime login with a Staff member's tenant context bound
+  (a job, a CLI command, another service, or a future route that skips `PermissionGuard(ROLE_VIEW)` and
+  `MembersService.directory`) calls the SECURITY DEFINER function directly → before this change the function only checked
+  that the caller was an active member of the bound workspace, so a Staff member, a Venue Manager or a custom member
+  without `role.view` received the whole workspace's member list. Owner rule: "Staff must not browse everyone."
+- **Layers:** 1 route `PermissionGuard(ROLE_VIEW)` (unchanged); 2 `MembersService.directory` re-checks `role.view` (403,
+  unchanged); 3 the definer now refuses with 42501 unless the bound user holds `role.view` in the bound organisation, with
+  the service's precedence (a `revoke` override denies; a `grant` override allows; otherwise a role of the bound
+  organisation must carry the key). The check runs after the membership check and before the pagination check, so a
+  refused caller never reaches `rab.member_directory = 'on'` or the read. 4-5 RLS unchanged: the gated
+  `workspace_directory_definer_select` policy still limits the read to the bound organisation and workspace.
+- **Privilege change (reviewed):** `GRANT SELECT ON core.user_permission_override TO rab_secure_owner` (NOLOGIN; reached only
+  through its own definers). The table keeps FORCE RLS; its tenant SELECT policy (`organisation_id = core.current_org()`)
+  applies to rab_secure_owner too. `permission`, `role_permission` and `user_permission_override` — crewflow-owned tables a
+  rab_secure_owner definer now reads (decision 103 a) — become `R4_REVIEWED_LATER_ADDITION_PAIRS` in `secure-owner-invariants.ts`:
+  allowed for exactly (`core.workspace_member_directory(text, int4, int4)`, table) — any other rab_secure_owner function
+  naming one of them, an overload included, is still `r4-table-added` — but not required (the frozen Phase 0b list stays exactly as it was, so the migrations before
+  this one still pass their invariant check on a fresh install; any other table still fails). This widens the
+  accepted R4 residual (crewflow can attach expressions to these tables that would run as rab_secure_owner when the definer
+  reads them) until `crewflow` stops being a runtime login (E6 / Phase B), exactly as for the tables already listed.
+  No runtime login gains a privilege; owner, SECURITY DEFINER, VOLATILE, `search_path = pg_catalog, pg_temp` and the ACL
+  (EXECUTE crewflow_app only) are asserted by the migration's post-condition before commit.
+- **Residual:** none new beyond the R4 widening above. A user whose role carrying `role.view` sits in another organisation,
+  or whose override row names another organisation, is refused (both predicates pin `core.current_org()`).
+- **Tests:** `workspace-member-directory-role-view-sql.spec.ts` (the block is byte-for-byte the approved SQL; the new body
+  is the previous body plus that block only; down() restores the previous body exactly; ordering membership → role.view →
+  pagination → setting → read; pre-flight and post-condition report every drift; the three tables are allowed-not-required R4 additions, fresh install and upgrade both pass, any other table still fails),
+  `member-directory.integration.spec.ts` (ABUSE: Staff gets 403 on the route and from the service and 42501 from the
+  definer itself; custom members with and without `staff.view` get 42501; a `revoke` override on the workspace owner is
+  refused by the definer and the service; a `grant` override lets a member without the role in, in both; an override or
+  role in another organisation never counts; the manager is served).
+## MFA enforced for platform admins in production (owner decision 2, 2026-11-21; branch chore/mfa-platform-admin-production-default; no SQL; the only server change is the Admin panel Security tab text)
+- **Finding:** every `AUTH_MFA_ENFORCE_*` switch was off in production, so a platform administrator (cross-organisation
+  read and admin actions, MFA reset of other users) could sign in with a password alone unless they had enrolled
+  voluntarily. A phished or reused platform-admin password was a full platform takeover.
+- **Control:** `docker-compose.production.yml` defaults `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` to `true` and
+  `env/runtime.env.example` (the image deployment's rab-api/rab-worker runtime file) sets it. A platform admin without an
+  authenticator is made to enrol during their next sign-in (`LoginSecondFactorPolicyService`), never locked out. The
+  first-admin bootstrap already refuses to run without it, so the template now matches the only supported way to create
+  the first admin. The Admin panel Security tab warns when platform admins are not forced (it used to warn when anyone
+  was forced). The code default stays `false` (development and tests); the other three enforcement switches keep their
+  `false` defaults: organisation owners and the Initial Manager are switched on by the owner at the DigitalOcean move,
+  other web users about 4 weeks later, mobile stays exempt (deploy checklist in OWNER-LOGIN-DEPLOYMENT.md section 7).
+- **Tests (boot):** `platform-admin-mfa-production.spec.ts` (the problem function; `validate()` refuses false and missing
+  in production, accepts true, accepts false only with a 20+ character reason, development unaffected; the override is
+  logged once and audited once with the truncated reason, nothing is reported when the switch is on or outside
+  production, and an unwritable audit event throws); `admin-config-mfa-tone.spec.ts` (the Security tab row: ok when
+  platform admins are forced, warn otherwise, strict true only, 403 before any setting is read for a non-admin).
+- **Tests:** `compose-owner-login.test.cjs` pins the five production defaults (platform admin `true`, the other three
+  `false`, mobile `exempt`), that the runtime template assigns only the platform-admin switch, and that the lint accepts
+  it.
+- **Fail closed at boot (review of #327, Medium):** `env.validation.ts` refuses a production boot (API and Worker share it)
+  with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` off or missing (`platform-admin-mfa-production.ts`; production = any of NODE_ENV,
+  RAB_RUNTIME_ENV or DB_TARGET, the rate-limit rule's `isProductionRuntime`, in env validation and in main.ts), so a server whose
+  `runtime.env` predates this change, or a platform variable set to false, no longer starts silently without platform-admin
+  MFA. The only exception is the break-glass override `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<written reason, 20+
+  characters>`: the process starts, and rab-api logs a WARNING line and sends a critical
+  `security.mfa.platform_admin_enforcement_overridden` event (with the reason, truncated to 200) to the external audit sink
+  at every start; an event that cannot be written refuses the start. `--lint-env-file runtime` refuses a runtime.env
+  without the switch set to exactly `true`, unless the override with a reason is present; the override is refused in any
+  other env file. Break-glass recovery when the only platform admin lost the authenticator and recovery codes (the switch
+  does not help: an enrolled account is always challenged) is documented in OWNER-LOGIN-DEPLOYMENT.md section 7:
+  `grant-platform-admin` on a second account, which enrols and runs the audited reset; keep two enrolled platform admins.
+- **Residual:** an operator with write access to the server can still set the override; that is visible (log line, critical
+  audit event every start) rather than silent.
+- **Gate (lead request, same PR):** `scripts/compose-owner-login.cjs` refuses any committed
+  `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` other than `${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}` or a literal `true` in the deploy
+  compose files (`false`, `:-false`, `:-`, a bare `${...}`, `:?`, the list form and a quoted key are refused), requires
+  docker-compose.production.yml to carry exactly that expression, and refuses the key in any env file unless it is exactly
+  `true` (an empty value would mean the code default, false). Messages name the key, never the value. Tests: two cases
+  in `compose-owner-login.test.cjs` (every refused form, the accepted forms, the committed production file passes and the
+  same file turned off fails; env-file values; the other three switches still accept false).
+## Auth refresh, password reset and report-PDF access no longer take a second pool connection inside their transaction (branch fix/auth-refresh-pool-deadlock, 2026-11-21; no SQL)
+
+**Security finding (§5.8).** Found by the load test (open PR #313, `packages/rab-docker/docs/hardening/LOAD-TEST.md` §4.3).
+
+```
+[HIGH] (availability; §5.8 has no availability row: ranked by blast radius, every tenant of an API instance)
+Failure:      any holder of a valid refresh token (also ordinary devices refreshing together) → concurrent
+              refreshes could exhaust the connection pool → every connection is held by a transaction waiting for
+              one more connection → the whole API instance (all tenants) returns 500 / times out until pg-pool's
+              connection timeout, and again on the next such burst
+Actor:        any authenticated staff-app session; no special role
+Location:     packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts:247
+              (was :238); the same pattern on rarer paths: auth.service.ts resetPassword (:1123, was :1109, and the
+              organisation password-flag read behind passwordProviderPermits, :999) and
+              modules/attendance/files/report-file.policy.ts:34 (was :32, report-PDF download; actor narrowed to a
+              holder of report.view)
+Root cause:   a method running inside a transaction (holding that connection, and in rotate() the token's row lock)
+              asked a question through a helper that opens its OWN transaction on a second pool connection:
+              PlatformAdminService.isPlatformAdmin() (rotate, resetPassword),
+              OrganisationAuthProvidersService.getEffective() (resetPassword) and
+              PermissionsService.userHasPermission() (ReportFilePolicy.canRead, inside FilesController's transaction).
+              With enough concurrent callers each holds one connection and waits for another: a pool deadlock
+              broken only by the connection timeout.
+Fix:          service layer: every such lookup runs on the open transaction's own manager:
+              isPlatformAdminTx(manager, { userId }) in rotate() and resetPassword(); the new
+              OrganisationAuthProvidersService.getEffectiveTx(manager, organisationId) (getEffective delegates to it);
+              userHasPermissionTx(manager, ctx, REPORT_VIEW) in ReportFilePolicy. core.is_active_platform_admin(uuid)
+              is SECURITY DEFINER on an explicit user id, so its answer does not depend on the caller's tenant GUCs;
+              the organisation flags and the permission are read under the same tenant context as before. Same
+              results, same denials, no second connection. No SQL changed.
+Regression:   auth.service.single-connection.spec.ts and
+              modules/attendance/__tests__/report-file-policy.single-connection.spec.ts (the real services over a
+              fake one-connection pool that throws on any checkout while a transaction is open; the existing denials
+              are re-asserted: suspended organisation, platform-admin exemption, CF-06, report.view / venue scope →
+              404 + audit); refresh-token.service.spec.ts (rotate() uses its own manager);
+              refresh-pool-deadlock.integration.spec.ts (real Postgres with a deliberately small pool: a concurrent
+              refresh burst completes with no 5xx and the API keeps serving).
+```
+
+- **Residual:** the rule "a method handed a `manager` never opens its own transaction" is enforced by these tests for
+  the three paths, not by a lint. A heuristic scan of rab-server and rab-worker for the pattern found no other site. Re-run on 2026-12-09 against current main (security review): still no other site.
+  The scan is textual: a helper reached through an alias or a named callback would not be seen, and no lint enforces the
+  rule beyond these three paths. resetPassword and the report-PDF download are proven by the one-connection unit specs,
+  not by a real small-pool test (only refresh has one).
+
 ## 2026-12-11 — Part C4: the HWS off path is deleted, and workspace schemas are built only on the server (branch feat/hws-c4-only-mode; owner-approved 2026-12-11; no new or changed SQL, no migration edited)
 - **Problem:** one schema per workspace (HWS) still had an off path. `HWS_RUNTIME_ENABLED` (default rule
   `hws-runtime-default.ts`) chose at runtime whether workspace business data was served from `core` or from
@@ -13821,3 +14101,43 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   parameter under another tenant's context returns nothing.
 - **Residual:** the final-timesheet delivery counts (email_outbox) are still read for every finalised report in scope
   (index of #312); removing that needs the persisted delivery time proposed in LOAD-TEST.md §4.4 (migration, owner review).
+## #334 L4: a Venue-Manager-created shift suggests that Venue Manager's team pool (branch fix/334-l4-venue-manager-team-pool, 2026-12-09; owner-approved SQL §72; core migration VenueManagerStaffWorkerScan1786724000000 + workspace structure level 30, WorkspaceVenueManagerStaffWorkerScan1786724010000, release 0.8.0)
+- **Gap closed (functional, with a data-access widening).** The replacement-suggestion job
+  (`rab-worker/src/queues/rab-offers/replacement-staff.job.ts`) only considered Staff whose `staff_profile.created_by` is
+  the shift's creator. A shift created by a Venue Manager therefore got no suggestions, since Venue Managers draw from
+  their saved team pool (`venue_manager_staff`), which is how the send path chooses staff. Owner-approved rule (§72): a
+  shift created by a Venue Manager draws suggestions from that Venue Manager's own team pool in the same workspace, as
+  well as the Staff that Venue Manager created.
+- **Another person's data: what the Worker can now read.** The Worker runs with `rab.actor_type = 'worker'` and no user.
+  No existing `venue_manager_staff` policy admitted it, so the policy `venue_manager_staff_worker_scan` (PERMISSIVE, FOR
+  SELECT, TO PUBLIC, `USING (current_setting('rab.actor_type', true) = 'worker' AND organisation_id = core.current_org()
+  AND workspace_id = core.current_workspace())`, no WITH CHECK because it is SELECT only) goes on `core.venue_manager_staff`
+  and on every `workspace_<hex>.venue_manager_staff` (structure level 30, folded into `core.provision_workspace`). The
+  Worker can read the pool rows (manager_profile_id, staff_profile_id) of every Venue Manager in the bound organisation
+  and workspace, and nothing else. The job's join narrows that to the shift creator's own manager_profile
+  (`mp.user_id = $7`, `mp.type = 'venue'`, the same organisation and workspace), and the API narrows what it returns to
+  the caller's scope (ReplacementRequestService), which is unchanged.
+- **Five layers.** (1) guard and (2) service: unchanged. The suggestion list is still read only through
+  ReplacementRequestService, which scopes it to the caller. (3) org-scope query: the EXISTS binds `vt.organisation_id = $3`,
+  `vt.workspace_id = $8`, `mp.organisation_id = $3`, `mp.workspace_id = $8`. (4) RLS: the new policy binds organisation
+  and workspace to the session's tenant context and admits only the worker actor, for SELECT only. Every write stays
+  under the existing `venue_manager_staff` policies. (5) the tighter predicate is the creator binding in the join.
+- **Residual (unchanged, BC-01).** `rab.actor_type` is a GUC that the runtime login role can set itself. A
+  session with a bug or under attacker control that sets `rab.actor_type = 'worker'` and keeps its tenant context could
+  read the pool membership of every Venue Manager in its own workspace. It could not read another workspace or
+  organisation, and it could not write. This is the same trust boundary that the other worker-only policies already
+  accept (worker_due_work, the staff write guard's Worker pass). It is not newly introduced, and it is not fixed here.
+- **New SQL beyond the approved policy text (owner review):** the DO block that creates the policy only if it is not in
+  `pg_policy` already (re-run safety); the `core.verify_workspace_schema_v1` policy-count line (47 below level 30, 48 at
+  and above, either one while `module_version` is unset); `core.provision_workspace` re-created at level 30; down:
+  `DROP POLICY IF EXISTS venue_manager_staff_worker_scan ON <schema>.venue_manager_staff`. The workspace down refuses
+  while any workspace still carries the policy.
+- **Tests.** `ws-venue-manager-staff-worker-scan.integration.spec.ts` covers both the core and the workspace copies. The
+  Worker reads only its own workspace's rows. Another workspace or organisation reads nothing. A session without the worker
+  actor reads 0 rows, a session with no tenant context reads 0 rows, and the Worker cannot write. It also checks the
+  runner's move from level 29 to 30, provisioning parity, the verify policy count, and the migration guards and down/up.
+  `structure-level-30.spec.ts` checks byte-identity with the approved text. In the worker's
+  `replacement-staff-workflow.integration.spec.ts`: C6 shows a VM-created shift lists that VM's pool and never another
+  VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
+  shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
+  with an empty org or workspace sees nothing.
