@@ -10946,6 +10946,63 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
 
+## Payroll: a rejected record goes back to draft; the finaliser and the staff member are told (decision 6, part 1; branch feat/payroll-reject-to-draft, 2026-11-21; DRAFT, new SQL)
+
+- **What:** `PayrollService.reject` now, in one transaction: pending_approval → rejected (who / when / why, audited) →
+  draft (`payroll_record.returned_to_draft`, audited; both edges via assertTransition and the existing
+  `payroll_record_guard` trigger). The record keeps the rejection reason and shows as "rejected" in the payroll period
+  view until it is re-checked. A draft can only move to pending_approval: it can never be approved, put in a run or paid as
+  it is (tested through the API and the DB guard).
+- **Notices (same transaction as the decision):**
+  - the manager who finalised (approved) those hours, `shift_report.finalised_by` (`payroll_record_rejected`): in-app with
+    the staff member's name, venue, date and the reason only when that manager could read the record in payroll: an active
+    (not archived) manager profile in the organisation AND the same layer-2 check the payroll routes use, resolved
+    server-side for that user (`PayrollService.canAccessPayroll`: `payroll.view` with overrides, never a venue scope;
+    review of #338, LOW). Anyone else (a Venue Manager, a manager without `payroll.view`, an archived profile, a role this
+    tenant binding cannot read: fail closed) gets only "<name>'s hours at <venue> on <date> need re-checking", never the
+    reason; by email only "a payroll record for hours you approved needs
+    re-checking, sign in" (never the reason, name or hours: the finaliser can be a Venue Manager, who must never see pay
+    data, and mailboxes keep copies). Not sent when that is the rejecting manager. Recipient comes from the record's own
+    report row, never from the request.
+  - the staff member: in-app only by default (`payroll_hours_rechecked`), venue and date, "being re-checked", never the
+    reason (it may mention other people).
+- **SQL:** `PayrollRejectionNotificationTypes1786724320000` widens `notification_preference_notification_type_check` by the
+  two new types (the same mechanism as ReportExport1786723410000 step 3). Its BEFORE list is main's latest list, imported
+  (never copied), and the live CHECK is compared exactly before and after, so no value main already allows
+  (`staff_document_expiring`, `report_export_ready`) can be dropped. Renumbered from 1786723010000 when brought up to date
+  (an older timestamp would break the upgrade floor's contiguity rule). `core.notification.type` has no CHECK. No grant /
+  policy change.
+- **Not built (needs a database design + owner SQL review, and the 0.7.0 chain for the workspace copies):** re-opening the
+  finalised timesheet for that one seat and re-snapshotting the corrected figures (draft → pending_approval with new
+  minutes / amount). Today the runtime role cannot update `worked_minutes` / `pay_rate_pence` / `amount_pence` (immutable
+  money snapshot) and `approved` attendance is terminal in ATTENDANCE_TRANSITIONS. Until then the draft is a safe dead end
+  (never payable) and corrections go through adjustments (decision 3).
+- **Tests:** payroll-approval (12): draft + reason kept, both audit rows, finaliser (Venue Manager) notified in-app and by email,
+  neither with the reason, staff notice neutral and not emailed, rejecter not notified, re-reject 409, DB guard refuses
+  draft → approved, staff History shows draft, period view stage "rejected"; (4) and (8) follow the new status. (12b): an
+  internal finaliser with `payroll.view` sees the reason in-app but never by email; with `payroll.view` revoked, or the
+  profile archived, no reason; the AI approval-queue count (`payroll-assistant.service.ts`) still counts a draft with a
+  rejection as rejected (it read `status = 'rejected'` only, which is now always 0; review of #338, LOW).
+- **Owner answers to #338 (2026-12-12):**
+  - *No pay figures in the reason.* The reason is shown in-app to a finaliser and kept on the record and in the audit log,
+    so a figure typed into it would put pay data where the notices otherwise keep it out. `PayrollService.reject` (layer 2,
+    for every caller, not only the UI or DTO) refuses a reason carrying a money figure with 400
+    `REJECTION_REASON_HAS_MONEY_FIGURE` before any statement runs: nothing is written, and the person rewrites it. Never
+    stripped silently. The rule (`rejection-reason-money.ts`): a number next to £ / $ / € / GBP / USD / EUR, a number followed
+    by p, pence, pounds, quid, ph, /hr, p/h, "per hour", "an hour", a number in words followed by a money word, a number with
+    exactly two decimals that is not a dotted date or followed by am/pm or a duration unit, and a number with thousands
+    separators. Plain integers, one-decimal durations, `14:30`, `2pm`, `9.30am` and dates are accepted. A bare `9.30` is
+    refused (it cannot be told apart from £9.30): the message asks for `09:30` or `9.30am`. Residual risk: a figure written
+    without any marker (e.g. "1250" alone) is accepted as a plain number.
+  - *Finalised means approved and every later state.* Only pending_approval can be rejected (assertTransition, 409);
+    approved, processing, paid and corrected change only through a correction entry, never back to draft. The existing
+    `core.payroll_record_guard()` already refuses every move into `rejected` or `draft` except pending_approval → rejected
+    and rejected → draft (23514), so no new SQL.
+  - Tests: payroll-approval (12c) now covers approved, processing, paid and corrected (route 409, raw → rejected and raw →
+    draft 23514, record unchanged, no audit, no notice); (12e) the owner's five example reasons are refused 400 through the
+    route and by a direct service call, with nothing written, and a reason with a date, times, hours and a shift count is
+    accepted; rejection-reason-money.spec pins the rule both ways.
+
 ## Payslip email is a pointer only; payslips kept 6 years (decision 7, branch feat/payslip-email-link-only, 2026-11-21; no SQL)
 
 - **What:** when a provider payslip is uploaded (new version), the staff member gets the existing in-app notice AND now an
