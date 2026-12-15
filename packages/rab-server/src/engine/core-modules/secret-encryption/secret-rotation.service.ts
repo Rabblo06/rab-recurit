@@ -7,22 +7,11 @@ import { SecretEncryptionService } from './secret-encryption.service';
 
 export type SecretClassification = 'active' | 'needs-rotation' | 'unreadable';
 
-export interface SecretRecord {
-  organisationId: string;
-  classification: SecretClassification;
-  kid?: string;
-}
-
-export interface RotationOutcome extends SecretRecord {
-  action: 'rotated' | 'skipped-already-active' | 'skipped-concurrent-change' | 'skipped-unreadable';
-}
-
 // ------------------------------------------------------------------------------------------------ wave 5 (all columns)
 
 /**
  * Every column `SecretEncryptionService` writes, re-audited for wave 5 (grep of `.encrypt(` callers + `_encrypted`
  * columns in core and every workspace template: none of these tables has a workspace copy):
- *   - `smtp_password`: `core.platform_config.smtp_password_encrypted` (AdminPanelService) — one row per organisation;
  *   - `push_token`:    `core.push_device.push_token_encrypted` (PushDeviceService) — many rows per organisation;
  *   - `totp_secret`:   `core.user.totp_secret_encrypted` (wave 4 MFA). `crewflow_app` cannot SELECT this column; the
  *                      ONLY read path is `core.mfa_totp_state(user_id)` (DB5 contract §1.3) and the ONLY write path for an
@@ -30,7 +19,10 @@ export interface RotationOutcome extends SecretRecord {
  *                      ships it, apply reports `skipped-unsupported` for TOTP rows and `--verify` stays NOT SAFE (fail
  *                      closed: a kid is never declared retirable while any TOTP row still uses it).
  */
-export const ENCRYPTED_COLUMN_TARGETS = ['smtp_password', 'push_token', 'totp_secret'] as const;
+// Decision 105 (owner, 2026-12-09): the SMTP password is no longer a target: its core.platform_config column is dropped
+// (DropSmtpPasswordEncrypted1786724300000). A checkpoint saved at the old target resumes nothing (a full, idempotent pass),
+// and naming it in `--target` is refused as unknown.
+export const ENCRYPTED_COLUMN_TARGETS = ['push_token', 'totp_secret'] as const;
 export type EncryptedColumnTarget = (typeof ENCRYPTED_COLUMN_TARGETS)[number];
 
 export type RowAction =
@@ -139,30 +131,6 @@ async function functionExists(manager: EntityManager, signature: string): Promis
   return Boolean(rows[0]?.p);
 }
 
-const SMTP_ADAPTER: TargetAdapter = {
-  name: 'smtp_password',
-  installed: async () => true,
-  writable: async () => true,
-  async readBatch(manager, organisationId, after) {
-    if (after !== null) return { rows: [], next: null }; // one row per organisation
-    const rows: Array<{ smtp_password_encrypted: Buffer | null }> = await manager.query(
-      'SELECT smtp_password_encrypted FROM core.platform_config WHERE organisation_id = $1',
-      [organisationId],
-    );
-    const encrypted = rows[0]?.smtp_password_encrypted;
-    return { rows: encrypted ? [{ rowId: organisationId, encrypted }] : [], next: null };
-  },
-  async writeIfUnchanged(manager, organisationId, _rowId, expected, next) {
-    const result = await manager.query(
-      `UPDATE core.platform_config SET smtp_password_encrypted = $1
-        WHERE organisation_id = $2 AND smtp_password_encrypted = $3
-        RETURNING organisation_id`,
-      [next, organisationId, expected],
-    );
-    return updatedRows(result).length === 1;
-  },
-};
-
 const PUSH_ADAPTER: TargetAdapter = {
   name: 'push_token',
   installed: async () => true,
@@ -224,7 +192,6 @@ const TOTP_ADAPTER: TargetAdapter = {
 };
 
 const ADAPTERS: Readonly<Record<EncryptedColumnTarget, TargetAdapter>> = {
-  smtp_password: SMTP_ADAPTER,
   push_token: PUSH_ADAPTER,
   totp_secret: TOTP_ADAPTER,
 };
@@ -235,8 +202,8 @@ const ADAPTERS: Readonly<Record<EncryptedColumnTarget, TargetAdapter>> = {
  *
  * Wave 5 lane OPS: covers every encrypted column (`ENCRYPTED_COLUMN_TARGETS`), in bounded batches, resumable:
  *  - `rotateAll({ dryRun })` re-encrypts every readable row that is not a RAB2 envelope on the active kid. Every write is
- *    a compare-and-set on the exact bytes just read, so a value changed concurrently (a new SMTP password, a refreshed
- *    push token, a re-enrolled TOTP) is never clobbered — it is skipped and picked up by the next run.
+ *    a compare-and-set on the exact bytes just read, so a value changed concurrently (a refreshed push token, a
+ *    re-enrolled TOTP) is never clobbered — it is skipped and picked up by the next run.
  *  - Progress is checkpointed after every committed batch (ids only). Correctness never depends on the checkpoint — the
  *    pass is idempotent (rows already on the active kid are skipped) — it only avoids rescanning after an interruption.
  *    A checkpoint written under a different active kid is ignored.
@@ -404,76 +371,6 @@ export class SecretRotationService {
       result.retireKid = { kid, safe: reasons.length === 0, reasons };
     }
     return result;
-  }
-
-  // ---------------------------------------------------------------------------------------------- legacy (smtp only)
-
-  /** Reads and classifies every platform_config row with a non-null smtp_password_encrypted. Never yields the ciphertext or plaintext itself. */
-  async *scan(): AsyncGenerator<SecretRecord> {
-    for await (const organisationId of organisationIds(this.dataSource)) {
-      const encrypted = await this.readOne(organisationId);
-      if (!encrypted) continue;
-      yield this.classify(organisationId, encrypted);
-    }
-  }
-
-  /**
-   * SMTP-only pass (the original Checkpoint 3 API, kept for its callers/tests). `rotateAll` is the wave-5 entry point the
-   * `secret:rotate` command uses. Same compare-and-set semantics.
-   */
-  async *rotate(options: { dryRun: boolean }): AsyncGenerator<RotationOutcome> {
-    for await (const organisationId of organisationIds(this.dataSource)) {
-      const encrypted = await this.readOne(organisationId);
-      if (!encrypted) continue;
-      const record = this.classify(organisationId, encrypted);
-
-      if (record.classification === 'unreadable') {
-        yield { ...record, action: 'skipped-unreadable' };
-        continue;
-      }
-      if (record.classification === 'active') {
-        yield { ...record, action: 'skipped-already-active' };
-        continue;
-      }
-      if (options.dryRun) {
-        yield { ...record, action: 'rotated' }; // "would rotate" — dry-run never writes
-        continue;
-      }
-
-      const plaintext = this.secretEncryption.decrypt(encrypted);
-      const reEncrypted = this.secretEncryption.encrypt(plaintext);
-      const wrote = await this.writeIfUnchanged(organisationId, encrypted, reEncrypted);
-      yield { ...record, action: wrote ? 'rotated' : 'skipped-concurrent-change' };
-    }
-  }
-
-  /** SMTP-only count (legacy API). The wave-5 gate is `verify()`. */
-  async countNeedingRotation(): Promise<{ total: number; needsRotation: number; unreadable: number }> {
-    let total = 0;
-    let needsRotation = 0;
-    let unreadable = 0;
-    for await (const record of this.scan()) {
-      total += 1;
-      if (record.classification === 'needs-rotation') needsRotation += 1;
-      if (record.classification === 'unreadable') unreadable += 1;
-    }
-    return { total, needsRotation, unreadable };
-  }
-
-  private classify(organisationId: string, encrypted: Buffer): SecretRecord {
-    const c = this.classifyBuffer(encrypted);
-    return c.classification === 'unreadable' ? { organisationId, classification: 'unreadable' } : { organisationId, classification: c.classification, kid: c.kid };
-  }
-
-  private async readOne(organisationId: string): Promise<Buffer | undefined> {
-    return this.runScopedForOrg(organisationId, async (manager) => {
-      const batch = await SMTP_ADAPTER.readBatch(manager, organisationId, null, 1);
-      return batch.rows[0]?.encrypted;
-    });
-  }
-
-  private async writeIfUnchanged(organisationId: string, expectedCurrent: Buffer, next: Buffer): Promise<boolean> {
-    return this.runScopedForOrg(organisationId, (manager) => SMTP_ADAPTER.writeIfUnchanged(manager, organisationId, organisationId, expectedCurrent, next));
   }
 
   // Local copy of rab-worker's runScopedForOrg helper's exact semantics (actorType 'worker': a system execution context, not

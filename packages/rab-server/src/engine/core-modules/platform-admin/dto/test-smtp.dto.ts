@@ -3,9 +3,9 @@ import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLen
 
 /**
  * Tested against UNSAVED form values, so an admin can verify a connection
- * before persisting it — `password` optional here too, meaning "use the
- * already-stored password" (re-testing an unchanged credential shouldn't
- * require re-entering it).
+ * before persisting it. `password` is optional at validation time only:
+ * AdminPanelService.testSmtp refuses (400, audited) a test without one,
+ * because no SMTP password is stored (Decision 105, 2026-12-09).
  */
 export class TestSmtpDto {
   @IsString()
