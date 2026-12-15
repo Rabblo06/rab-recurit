@@ -72,7 +72,7 @@ describe('create-pg-pool: explicit target, TLS and session settings as pg sees t
     });
     expect(p.password).toBe(SECRET);
     expect(p.application_name).toBe('crewflow-api');
-    expect(p.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000');
+    expect(p.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off');
     expect(p.query_timeout).toBe(30_000);
     expect(p.connect_timeout).toBe(10);
     expect(p.keepalives).toBe(1);
@@ -105,7 +105,7 @@ describe('create-pg-pool: explicit target, TLS and session settings as pg sees t
     const config = pgClientConfig(resolvePgEnvironment({ PG_DATABASE_URL: url }, { processRole: 'api' }), { purpose: 'runtime' });
     expect(config.enableChannelBinding).toBe(true);
     expect(new ConnectionParameters(config).options).toBe(
-      'endpoint=ep-cool-darkness-123456 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000',
+      'endpoint=ep-cool-darkness-123456 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
     );
   });
 
@@ -123,7 +123,7 @@ describe('create-pg-pool: explicit target, TLS and session settings as pg sees t
   it('review L-3 (PR #257): pinnedSearchPath adds -c search_path=pg_catalog,pg_temp as a STARTUP option (the boot gates), nothing else does', () => {
     const r = resolvePgEnvironment({ PG_DATABASE_URL: LOCAL }, { processRole: 'api' });
     const pinned = new ConnectionParameters(pgClientConfig(r, { purpose: 'boot-gates', pinnedSearchPath: true }));
-    expect(pinned.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c search_path=pg_catalog,pg_temp');
+    expect(pinned.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off -c search_path=pg_catalog,pg_temp');
     expect(pgTypeOrmConnectionOptions(r, { purpose: 'boot-gates', max: 1, pinnedSearchPath: true }).extra).toMatchObject({ options: expect.stringMatching(/-c search_path=pg_catalog,pg_temp$/) });
     expect(new ConnectionParameters(pgClientConfig(r, { purpose: 'runtime' })).options).not.toMatch(/search_path/);
   });
@@ -131,10 +131,10 @@ describe('create-pg-pool: explicit target, TLS and session settings as pg sees t
   it('per-call timeouts: lock connections keep 5 s; 0 disables (only where the old code had none)', () => {
     const r = resolvePgEnvironment({ PG_DATABASE_URL: LOCAL }, { processRole: 'cli' });
     const lock = new ConnectionParameters(pgClientConfig(r, { endpoint: 'lock', purpose: 'storage-lock', statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }));
-    expect(lock.options).toBe('-c statement_timeout=5000 -c idle_in_transaction_session_timeout=60000');
+    expect(lock.options).toBe('-c statement_timeout=5000 -c idle_in_transaction_session_timeout=60000 -c jit=off');
     expect(lock.query_timeout).toBe(5_000);
     const none = pgClientConfig(r, { purpose: 'backfill', statementTimeoutMs: 0, queryTimeoutMs: 0 });
-    expect(none.options).toBe('-c statement_timeout=0 -c idle_in_transaction_session_timeout=60000');
+    expect(none.options).toBe('-c statement_timeout=0 -c idle_in_transaction_session_timeout=60000 -c jit=off');
     expect(none).not.toHaveProperty('query_timeout');
   });
 
@@ -169,7 +169,7 @@ describe('create-pg-pool: explicit target, TLS and session settings as pg sees t
     const p = new ConnectionParameters(typeOrmDriverConfig(o));
     expect(p.ssl).toEqual({ rejectUnauthorized: true });
     expect(p.host).toBe('db-postgresql-lon1-1.db.ondigitalocean.com');
-    expect(p.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000');
+    expect(p.options).toBe('-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off');
     expect(o.extra).toMatchObject({ max: 10, application_name: 'crewflow-api', query_timeout: 30_000 });
   });
 });

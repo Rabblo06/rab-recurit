@@ -137,8 +137,8 @@ structural changes.
   session_user` (`database/postgres/session-role-reset.ts`). Never use
   `DISCARD ALL` inside a transaction.
   - **One reviewed exception (2026-11-04):** the Worker's workspace
-    provisioning and drift connections
-    (`rab-worker/.../workspace-provisioning.loops.ts`,
+    daily-check (drift and orphan) connections
+    (`rab-worker/.../workspace-daily-checks.loops.ts`,
     `actAsProvisioningRole`) run a session-level `SET ROLE crewflow`. This
     is allowed only because each one is a dedicated `pg.Client`, never a
     pool. It is private to that module, runs only that module's fixed

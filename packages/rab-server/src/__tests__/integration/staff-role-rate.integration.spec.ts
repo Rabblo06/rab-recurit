@@ -809,8 +809,31 @@ describeIfDb(
         'staff_role_rate.updated',
         'staff_role_rate.deleted',
       ]);
-      for (const row of audit)
-        expect(JSON.stringify(row.metadata)).not.toMatch(/1777|1888/);
+      // No amount in the audit, checked value by value. Ids and timestamps are random hex and dates that can contain the
+      // digits 1777 or 1888 by chance (a jobRoleId ending ...b74866177736 tripped the old whole-JSON regex), so they are
+      // taken out of strings first. Any other string or number carrying either amount (as pence or as pounds), and any key
+      // named for pay, fails.
+      const leaks: string[] = [];
+      const visit = (value: unknown, path: string): void => {
+        if (typeof value === 'number' && [1777, 1888, 17.77, 18.88].includes(value)) leaks.push(path);
+        if (typeof value === 'string') {
+          const text = value
+            .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' ')
+            .replace(/\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:?\d{2})?)?/g, ' ');
+          if (/(?<![\d.])(1777|1888|17\.77|18\.88)(?!\d)/.test(text)) leaks.push(path);
+        }
+        if (value !== null && typeof value === 'object') {
+          for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+            if (/pence|amount|rate|pay/i.test(key)) leaks.push(`${path}.${key} (key)`);
+            visit(child, `${path}.${key}`);
+          }
+        }
+      };
+      for (const row of audit) visit(row.metadata, row.action);
+      expect(leaks).toEqual([]);
+      // The check itself bites: a planted amount is caught in every form, and an id holding the digits is not.
+      visit({ x: 1777, y: '18.88', z: 'rate 1888 set', payRatePence: 1, id: '00000000-0000-4000-8000-b74866177736' }, 'probe');
+      expect(leaks).toEqual(['probe.x', 'probe.y', 'probe.z', 'probe.payRatePence (key)']);
     });
 
     // ------------------------------------------------------------------------------------------------ orphans (no foreign key by design)
