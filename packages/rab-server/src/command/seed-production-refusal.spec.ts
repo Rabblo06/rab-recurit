@@ -77,7 +77,6 @@ describe('seed commands are refused in production (owner decision 2026-12-12)', 
       untouchable('tenantContext'),
       untouchable('accountLifecycle'),
       untouchable('audit'),
-      untouchable('env'),
     );
     await expect(command.run([], { adminEmail: 'admin@example.test' })).rejects.toThrow(/^seed-ai-demo refused \(nothing was changed\)/);
   });
