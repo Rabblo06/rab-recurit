@@ -57,10 +57,10 @@ describe('M4 §13 PR 2: attendance breaks and sync receipts (structure level 28)
 
   it('release 0.8.0 registers it as level 28 (the first structure command of its 0-8 bucket, first), additive, with its provision literal mapped to 28; 0.7.0 does not', () => {
     // Item C (7c39cc0dd): 0.8.0's SyncStandardObjects (data, no structure) follows it in the same bucket; ATT-REF-01's level 29
-    // (StaffWriteGuard, triggers only) comes last.
-    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.map((c) => c.name)).toEqual(['AttendanceBreaksReceipts', 'SyncStandardObjects', 'StaffWriteGuard']);
+    // (StaffWriteGuard, triggers only) follows, then #334 L4's level 30 (VenueManagerStaffWorkerScan, one policy).
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.map((c) => c.name)).toEqual(['AttendanceBreaksReceipts', 'SyncStandardObjects', 'StaffWriteGuard', 'VenueManagerStaffWorkerScan']);
     expect(WORKSPACE_UPGRADE_COMMANDS['0-8']![0]).toBe(ATTENDANCE_BREAKS_RECEIPTS);
-    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.filter((c) => c.structure).map((c) => c.structure!.level)).toEqual([28, 29]);
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8']!.filter((c) => c.structure).map((c) => c.structure!.level)).toEqual([28, 29, 30]);
     expect(WORKSPACE_UPGRADE_COMMANDS['0-7']).not.toContain(ATTENDANCE_BREAKS_RECEIPTS);
     expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(28);
     expect(declaredProvisionLiterals()['db:provision_workspace@WorkspaceAttendanceBreaksReceipts1786723530000']).toBe(28);

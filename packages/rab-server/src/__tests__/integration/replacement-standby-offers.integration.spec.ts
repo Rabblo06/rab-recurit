@@ -357,6 +357,95 @@ describeIfDb('replacement & standby offers on the original shift (integration)',
     });
   });
 
+  /**
+   * Owner decision 102.2 (c), "refuse when unsure", on the REAL driver and REAL dates (the unit spec mocks both): a
+   * replacement whose booked window started on an earlier organisation-local day is approved now, so the confirmation
+   * trims the seat start to now() (`UPDATE ... RETURNING lower(period)`). The shift's rate was resolved (decisions 41/97
+   * marker), so the staff member's own rate in force on each day applies, else the shift's rate. Differing rates on the two
+   * days refuse the confirmation and roll the whole transaction back (trim included); agreeing rates confirm at that rate.
+   */
+  describe('decision 102.2 (c): a replacement approved on a later local day than its booked start', () => {
+    async function crossDaySeat() {
+      // The shift started 26 hours ago and runs 30 hours, so it is still running; 26 hours back is always an earlier local day.
+      const fx = await seedBookedShift({ noShow: 'confirmed', startedAgoMin: 26 * 60, durationH: 30 });
+      const c1 = await activeStaff(fx.org, fx.manager, 'xday');
+      expect((await sendReplacement(fx.managerToken, fx.shiftId, [c1.profileId])).status).toBe(201);
+      const offer = await offerFor(fx.shiftId, c1.profileId);
+      expect((await accept(await factory.login(c1), offer.id)).status).toBe(201);
+      // The offer went out "yesterday": the booked window starts with the shift.
+      await adminDataSource.query(`UPDATE ${businessTable(fx.manager.workspaceId!, 'shift_assignment')} SET period = tstzrange($2, upper(period), '[)') WHERE id = $1`, [
+        offer.shift_assignment_id,
+        fx.startsAt,
+      ]);
+      expect(await adminDataSource.query(`SELECT 1 FROM core.shift_resolved_rate WHERE shift_id = $1`, [fx.shiftId])).toHaveLength(1);
+      const [days] = await adminDataSource.query(
+        `SELECT to_char($2::timestamptz AT TIME ZONE o.timezone, 'YYYY-MM-DD') AS booked_day,
+                to_char(($2::timestamptz AT TIME ZONE o.timezone)::date + 1, 'YYYY-MM-DD') AS next_day,
+                to_char(now() AT TIME ZONE o.timezone, 'YYYY-MM-DD') AS today
+           FROM core.organisation o WHERE o.id = $1`,
+        [fx.org.id, fx.startsAt],
+      );
+      expect(days.booked_day < days.today).toBe(true);
+      const staffRate = (pence: number, from: string, to: string | null) =>
+        adminDataSource.query(
+          `INSERT INTO core.staff_role_rate (organisation_id, workspace_id, staff_profile_id, job_role_id, pay_rate_pence, effective_from, effective_to, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6::date, $7::date, $8)`,
+          [fx.org.id, fx.manager.workspaceId, c1.profileId, fx.jobRoleId, pence, from, to, fx.manager.userId],
+        );
+      const seat = async () =>
+        (
+          await adminDataSource.query(
+            `SELECT sa.status, sa.pay_rate_snapshot_pence, lower(sa.period) AS starts_at, o.status AS offer_status
+               FROM ${businessTable(fx.manager.workspaceId!, 'shift_assignment')} sa JOIN ${businessTable(fx.manager.workspaceId!, 'job_offer')} o ON o.shift_assignment_id = sa.id
+              WHERE sa.id = $1`,
+            [offer.shift_assignment_id],
+          )
+        )[0];
+      return { fx, offer, bookedDay: days.booked_day as string, nextDay: days.next_day as string, staffRate, seat };
+    }
+
+    async function expectRefusedAndRolledBack(x: Awaited<ReturnType<typeof crossDaySeat>>) {
+      const before = await x.seat();
+      const res = await confirm(x.fx.managerToken, x.offer.id);
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('SEAT_RATE_DAY_AMBIGUOUS');
+      // Nothing confirmed, nothing priced, and the trim rolled back with the rest of the transaction.
+      const after = await x.seat();
+      expect(after).toMatchObject({ status: 'staff_accepted', offer_status: 'staff_accepted' });
+      expect(new Date(after.starts_at).getTime()).toBe(x.fx.startsAt.getTime());
+      expect(after.pay_rate_snapshot_pence).toBe(before.pay_rate_snapshot_pence);
+      expect(await occupied(x.fx.shiftId)).toBe(1);
+      expect(await adminDataSource.query(`SELECT 1 FROM core.audit_log WHERE action = 'offer.confirmed' AND entity_id = $1`, [x.offer.id])).toHaveLength(0);
+    }
+
+    it('X1: the staff rate changes at the local midnight between the booked start and the approval: refused (409 SEAT_RATE_DAY_AMBIGUOUS), nothing written', async () => {
+      const x = await crossDaySeat();
+      await x.staffRate(1800, '2020-01-01', x.bookedDay);
+      await x.staffRate(2500, x.nextDay, null);
+      await expectRefusedAndRolledBack(x);
+    });
+
+    it('X2: a staff rate in force on the booked day only (the later day falls back to the shift rate): refused, nothing written', async () => {
+      const x = await crossDaySeat();
+      await x.staffRate(1800, '2020-01-01', x.bookedDay);
+      await expectRefusedAndRolledBack(x);
+    });
+
+    it('X3: the same rate on both days confirms at that rate, the start trimmed to the approval (the real UPDATE ... RETURNING shape)', async () => {
+      const x = await crossDaySeat();
+      await x.staffRate(1800, '2020-01-01', null);
+      const approvedFrom = Date.now();
+      const res = await confirm(x.fx.managerToken, x.offer.id);
+      expect(res.status).toBe(201);
+      const after = await x.seat();
+      expect(after).toMatchObject({ status: 'confirmed', offer_status: 'manager_confirmed' });
+      expect(Number(after.pay_rate_snapshot_pence)).toBe(1800);
+      expect(new Date(after.starts_at).getTime()).toBeGreaterThan(x.fx.startsAt.getTime());
+      expect(new Date(after.starts_at).getTime()).toBeGreaterThanOrEqual(approvedFrom - 5 * MIN);
+      expect(await occupied(x.fx.shiftId)).toBe(2);
+    });
+  });
+
   describe('scope and capability', () => {
     it('R11: another workspace\'s manager (same org) and another org\'s manager get 404 — context and send', async () => {
       const fx = await seedBookedShift({ noShow: 'confirmed' });
