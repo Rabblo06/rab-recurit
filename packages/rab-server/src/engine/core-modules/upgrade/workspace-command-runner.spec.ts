@@ -69,15 +69,18 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
   });
 
-  it('0.8.0 has four workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard; then level 30, #334 L4: the worker-only venue_manager_staff read) and one organisation instance command (§75: the staff-document grants)', () => {
+  it('0.8.0 has four workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard; then level 30, #334 L4: the worker-only venue_manager_staff read) and two organisation instance commands (§75: the staff-document grants; §76a: the CEO role-wide categories)', () => {
     expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck), c.writesWorkspaceMetadata])).toEqual([
       ['AttendanceBreaksReceipts', 1786723530000, 28, false, false, undefined],
       ['SyncStandardObjects', 1786723550000, undefined, false, false, true],
       ['StaffWriteGuard', 1786723620000, 29, false, false, undefined],
       ['VenueManagerStaffWorkerScan', 1786724010000, 30, false, false, undefined],
     ]);
-    expect(UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, (c as { kind?: string }).kind])).toEqual([['StaffDocumentPermissionsBackfill', 1786724200000, 'organisation']]);
-    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_StaffDocumentPermissionsBackfill_1786724200000');
+    expect(UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, (c as { kind?: string }).kind])).toEqual([
+      ['StaffDocumentPermissionsBackfill', 1786724200000, 'organisation'],
+      ['FlagCeoRoleWideCategories', 1786724260000, 'organisation'],
+    ]);
+    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_FlagCeoRoleWideCategories_1786724260000');
     expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_VenueManagerStaffWorkerScan_1786724010000');
   });
 

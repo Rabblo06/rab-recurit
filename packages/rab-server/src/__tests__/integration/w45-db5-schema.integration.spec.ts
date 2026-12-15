@@ -813,18 +813,15 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       for (const bad of [Buffer.from('ExponentPushToken[abc]'), randomBytes(60), Buffer.from('RAB2'), Buffer.from('RAB2\u0000' + 'x'.repeat(40)), Buffer.concat([Buffer.from('RAB2'), Buffer.from([200]), randomBytes(40)])]) {
         expect(await sqlstateOf(push(bad))).toBe('23514');
       }
-      await admin.query(`INSERT INTO core.platform_config (organisation_id) VALUES ($1)`, [org]);
-      expect(await sqlstateOf(admin.query(`UPDATE core.platform_config SET smtp_password_encrypted = $2 WHERE organisation_id = $1`, [org, Buffer.from('hunter2')]))).toBe('23514');
-      await admin.query(`UPDATE core.platform_config SET smtp_password_encrypted = $2 WHERE organisation_id = $1`, [org, rab2('k2026')]);
       // These fake envelopes are undecryptable on purpose: remove them so suites that scan every encrypted row (secret:rotate)
       // never see them.
-      await admin.query(`UPDATE core.platform_config SET smtp_password_encrypted = NULL WHERE organisation_id = $1`, [org]);
       await admin.query(`DELETE FROM core.push_device WHERE user_id = $1`, [user]);
       const v = (await admin.query(
         `SELECT conname, convalidated FROM pg_constraint WHERE conname LIKE '%envelope_check' ORDER BY 1`,
       )).rows;
+      // Decision 105 (DropSmtpPasswordEncrypted1786724300000): platform_config.smtp_password_encrypted and its envelope
+      // CHECK are dropped; the other two encrypted columns keep theirs.
       expect(v).toEqual([
-        { conname: 'platform_config_smtp_password_envelope_check', convalidated: true },
         { conname: 'push_device_push_token_envelope_check', convalidated: true },
         { conname: 'user_totp_secret_envelope_check', convalidated: true },
       ]);

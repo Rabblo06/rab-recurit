@@ -11,7 +11,7 @@ import { Column, CreateDateColumn, Entity, Index, UpdateDateColumn, PrimaryGener
  * `UNIQUE (user_id, device_id)` constraint.
  *
  * `pushTokenEncrypted` is `bytea`/`select:false`, encrypted via `SecretEncryptionService`, same
- * convention as `User.totpSecretEncrypted`/`PlatformConfig.smtpPasswordEncrypted` — never
+ * convention as `User.totpSecretEncrypted` — never
  * returned by an ordinary `find()`, never logged.
  */
 @Entity({ name: 'push_device', schema: 'core' })
