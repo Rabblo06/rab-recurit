@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../core/theme/schedule_tokens.dart';
-import '../../core/widgets/schedule_feedback.dart';
+import '../theme/schedule_tokens.dart';
+import '../widgets/schedule_feedback.dart';
 import 'offline_entry.dart';
 import 'offline_messages.dart';
 import 'offline_sync_controller.dart';

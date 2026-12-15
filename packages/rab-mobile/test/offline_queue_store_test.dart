@@ -5,14 +5,14 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:rab_staff/features/offline_sync/boot_clock.dart';
-import 'package:rab_staff/features/offline_sync/canonical_json.dart';
-import 'package:rab_staff/features/offline_sync/entry_signer.dart';
-import 'package:rab_staff/features/offline_sync/integrity_signal.dart';
-import 'package:rab_staff/features/offline_sync/offline_config.dart';
-import 'package:rab_staff/features/offline_sync/offline_entry.dart';
-import 'package:rab_staff/features/offline_sync/offline_queue_store.dart';
-import 'package:rab_staff/features/offline_sync/offline_ticket.dart';
+import 'package:rab_staff/core/offline_sync/boot_clock.dart';
+import 'package:rab_staff/core/offline_sync/canonical_json.dart';
+import 'package:rab_staff/core/offline_sync/entry_signer.dart';
+import 'package:rab_staff/core/offline_sync/integrity_signal.dart';
+import 'package:rab_staff/core/offline_sync/offline_config.dart';
+import 'package:rab_staff/core/offline_sync/offline_entry.dart';
+import 'package:rab_staff/core/offline_sync/offline_queue_store.dart';
+import 'package:rab_staff/core/offline_sync/offline_ticket.dart';
 
 import 'support/biometric_test_support.dart';
 import 'support/offline_test_support.dart';

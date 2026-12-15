@@ -14,12 +14,12 @@ import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/home/attendance_provider.dart';
 import 'package:rab_staff/features/home/schedule_clock_screen.dart';
 import 'package:rab_staff/features/offers/offers_provider.dart';
-import 'package:rab_staff/features/offline_sync/logout_guard.dart';
-import 'package:rab_staff/features/offline_sync/offline_entry.dart';
-import 'package:rab_staff/features/offline_sync/offline_queue_store.dart';
-import 'package:rab_staff/features/offline_sync/offline_sync_controller.dart';
-import 'package:rab_staff/features/offline_sync/offline_widgets.dart';
-import 'package:rab_staff/features/offline_sync/saved_actions_screen.dart';
+import 'package:rab_staff/core/offline_sync/logout_guard.dart';
+import 'package:rab_staff/core/offline_sync/offline_entry.dart';
+import 'package:rab_staff/core/offline_sync/offline_queue_store.dart';
+import 'package:rab_staff/core/offline_sync/offline_sync_controller.dart';
+import 'package:rab_staff/core/offline_sync/offline_widgets.dart';
+import 'package:rab_staff/core/offline_sync/saved_actions_screen.dart';
 
 import 'support/biometric_test_support.dart';
 import 'support/location_stream_stub.dart';

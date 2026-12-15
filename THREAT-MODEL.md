@@ -10533,7 +10533,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
 ## M4 offline clock-in, staff phone (Flutter): punches stored on the device (branch feat/m4-mobile-offline-queue, 2026-11-21; no SQL; offline stays OFF, owner HARD RULE)
-- **What is new:** `packages/rab-mobile/lib/features/offline_sync/` can hold attendance punches (check-in, clock-in,
+- **What is new:** `packages/rab-mobile/lib/core/offline_sync/` (moved from `lib/features/offline_sync/` so the home and profile features use it through `core/`, never another feature; mobile-feature-to-feature import boundary) can hold attendance punches (check-in, clock-in,
   break start/end, clock-out) that could not reach the server, exactly as `docs/plans/m4-offline/DESIGN.md` §3 defines
   them, until they are sent to `POST /rest/v1/attendance/me/sync` (not built yet). Whose data: the signed-in staff
   member's own attendance evidence (shift id, the scanned QR text, an optional location fix, boot-clock readings and the

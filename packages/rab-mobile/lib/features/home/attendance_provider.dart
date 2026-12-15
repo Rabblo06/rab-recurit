@@ -9,8 +9,8 @@ import '../../core/models/attendance.dart';
 import '../../core/models/offer.dart';
 import '../../core/polling/keyset_pages.dart';
 import '../../core/services/location_service.dart';
-import '../offline_sync/offline_entry.dart';
-import '../offline_sync/offline_sync_controller.dart';
+import '../../core/offline_sync/offline_entry.dart';
+import '../../core/offline_sync/offline_sync_controller.dart';
 import 'shift_team_member.dart';
 
 /// Real Clock In/Out state — every timestamp displayed comes from the

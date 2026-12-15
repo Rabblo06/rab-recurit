@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:rab_staff/features/offline_sync/boot_clock.dart';
-import 'package:rab_staff/features/offline_sync/entry_signer.dart';
-import 'package:rab_staff/features/offline_sync/offline_entry.dart';
+import 'package:rab_staff/core/offline_sync/boot_clock.dart';
+import 'package:rab_staff/core/offline_sync/entry_signer.dart';
+import 'package:rab_staff/core/offline_sync/offline_entry.dart';
 
 /// A boot clock the test moves by hand. `null` [reading] = the platform cannot say.
 class FakeBootClock implements BootClock {

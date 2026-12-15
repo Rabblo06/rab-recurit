@@ -10,9 +10,9 @@ import '../../core/widgets/schedule_nav_header.dart';
 import '../../navigation/app_shell.dart';
 import '../notifications/notifications_provider.dart';
 import '../notifications/notifications_screen.dart';
-import '../offline_sync/logout_guard.dart';
-import '../offline_sync/offline_sync_controller.dart';
-import '../offline_sync/saved_actions_screen.dart';
+import '../../core/offline_sync/logout_guard.dart';
+import '../../core/offline_sync/offline_sync_controller.dart';
+import '../../core/offline_sync/saved_actions_screen.dart';
 import '../payslips/payslips_screen.dart';
 import 'security_screen.dart';
 

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:rab_staff/features/offline_sync/canonical_json.dart';
+import 'package:rab_staff/core/offline_sync/canonical_json.dart';
 
 /// M4 offline queue: entries are signed (DESIGN §6.2) and hashed for idempotency (§7.3) over RFC 8785 canonical JSON,
 /// so the phone must produce exactly the bytes the server produces.
