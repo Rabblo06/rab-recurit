@@ -3,6 +3,7 @@ import { Client } from 'pg';
 import { DataSourceOptions, MigrationInterface } from 'typeorm';
 
 import { BootGateReport, DatabaseBootGateError, runDatabaseBootGates, RunBootGatesOptions } from '../../database/boot-checks/database-boot-gates';
+import { FORCE_RLS_SPOT_CHECK_TABLES } from '../../database/boot-checks/database-boot-gate-rules';
 import { coreDataSourceOptions } from '../../database/typeorm/core/core.datasource';
 import { assertDbTarget, DbTargetError } from '../../database/typeorm/core/database-target';
 import { assertRuntimeDatabaseIdentity, RuntimeDbError } from '../../database/typeorm/core/runtime-database-guard';
@@ -87,7 +88,9 @@ describe('database boot gates (integration, migrations-only test database)', () 
   it('the API runtime login passes every gate: crewflow_owner, PostgreSQL 16+, extensions, FORCE RLS, no pending migration', () => {
     expect(report.role).toBe('crewflow_owner');
     expect(report.serverVersionNum).toBeGreaterThanOrEqual(160000);
-    expect(report.forceRlsTables).toBeGreaterThanOrEqual(10);
+    // §84 C5: the spot list is the 9 core tenant tables that remain (owner-approved 2026-12-15), every one checked.
+    expect(report.forceRlsTables).toBe(FORCE_RLS_SPOT_CHECK_TABLES.length);
+    expect(report.forceRlsTables).toBeGreaterThanOrEqual(9);
     // The marker migration is applied on the harness-built database but never left bound: unbound (absent on an older build).
     expect(['absent', 'unbound']).toContain(report.identity);
     expect(report.warnings.filter((w) => w.startsWith('BC-08 (DBA-01'))).toHaveLength(1);
