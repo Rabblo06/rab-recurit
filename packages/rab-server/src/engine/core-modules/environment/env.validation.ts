@@ -12,6 +12,7 @@ import { ConnectionBudgetError, readDeploymentShape } from '../../../database/ru
 import { parseTimerTriggerKinds } from '../../worker-shared/timer-trigger.contract';
 import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-db-config';
 import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { platformAdminMfaProductionProblem } from './platform-admin-mfa-production';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
 import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
@@ -261,18 +262,24 @@ ${(error as Error).message}`);
   // M4 HARD RULE (security review of #308): the same runtime signals, so RAB_RUNTIME_ENV / DB_TARGET = production with NODE_ENV
   // development or unset still refuses OFFLINE_ATTENDANCE_ENABLED=true.
   const offlineProblem = offlineAttendanceRuntimeProblem(validated, config as Record<string, string | undefined>);
+  // Owner decision 2 + review of #327: platform-admin MFA on, or the audited break-glass override (names only). Production =
+  // ANY of NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET (the same any-signal predicate as the rate-limit rule, read from the RAW
+  // configuration), so a half-declared production cannot start without it.
+  const platformAdminMfaProblem = isProductionRuntime(config as Record<string, string | undefined>) ? platformAdminMfaProductionProblem(validated) : null;
   if (validated.NODE_ENV === 'production') {
     const problems = [
       ...productionConfigurationProblems(validated),
       ...(databaseProblem ? [databaseProblem] : []),
       ...(rateLimitBypassProblem ? [rateLimitBypassProblem] : []),
+      ...(platformAdminMfaProblem ? [platformAdminMfaProblem] : []),
     ];
     if (problems.length > 0) {
       throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
     }
-  } else if (rateLimitBypassProblem || offlineProblem) {
+  } else if (rateLimitBypassProblem || offlineProblem || platformAdminMfaProblem) {
     // RAB_RUNTIME_ENV or DB_TARGET says production while NODE_ENV does not: still a production runtime for these rules.
-    throw new Error(`Invalid environment configuration for production:\n${[rateLimitBypassProblem, offlineProblem].filter((p) => p).join('\n')}`);
+    const problems = [rateLimitBypassProblem, offlineProblem, platformAdminMfaProblem].filter((p): p is string => Boolean(p));
+    throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
   } else if (databaseProblem) {
     throw new Error(`Invalid environment configuration:\n${databaseProblem}`);
   }

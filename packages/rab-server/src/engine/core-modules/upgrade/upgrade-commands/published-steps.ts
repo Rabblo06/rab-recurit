@@ -28,6 +28,8 @@ export const PUBLISHED_VERSION_STEPS: Readonly<Record<string, readonly string[]>
     '0.8.0_TypeOrmMigrations',
     // §75 (owner decision 2026-12-09): the staff-document grants for existing organisations, an organisation (instance) step.
     '0.8.0_StaffDocumentPermissionsBackfill_1786724200000',
+    // §76a (owner decision 2026-12-09): the existing CEO roles' role-wide categories, an organisation (instance) step.
+    '0.8.0_FlagCeoRoleWideCategories_1786724260000',
     '0.8.0_AttendanceBreaksReceipts_1786723530000',
     '0.8.0_SyncStandardObjects_1786723550000',
     // ATT-REF-01: workspace structure level 29, the staff write guard (0.8.0 still being prepared).
