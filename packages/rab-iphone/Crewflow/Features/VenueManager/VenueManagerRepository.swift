@@ -43,8 +43,10 @@ struct VenueManagerRepository {
     }
 
     /// Flutter `all()`: `page=N&limit=100` from page 1. A plain array ends
-    /// it; a page envelope is read until `total`; an empty page before
-    /// `total` means the list changed underneath (fail, never a short list).
+    /// it; a page envelope is read until `hasMore` is false (or, on a route
+    /// that sends no `hasMore`, until `total`; `total` is `null` after page 1
+    /// on `GET /offers`); an empty page while more are expected means the list
+    /// changed underneath (fail, never a short list).
     func all<Item: Decodable>(_ path: String, as type: Item.Type, options: RequestOptions? = nil) async throws -> [Item] {
         var result: [Item] = []
         var page = 1
@@ -55,9 +57,13 @@ struct VenueManagerRepository {
             switch response {
             case .list(let items):
                 return result + items
-            case .page(let items, let total):
+            case .page(let items, let total, let hasMore):
                 result += items
-                if result.count >= total { return result }
+                if let hasMore {
+                    if !hasMore { return result }
+                } else if let total, result.count >= total {
+                    return result
+                }
                 if items.isEmpty { throw VenueManagerError.listChanged }
             }
             page += 1

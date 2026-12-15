@@ -1,0 +1,11 @@
+{
+  // Cloudflare Workers static-assets config for the web app (rab-front).
+  // The deploy command (Cloudflare Workers Builds) is:
+  //   npx wrangler deploy --assets=../../dist/packages/rab-front --name=crewflow-front --compatibility-date=2026-11-01
+  // Without this file, any deep link (for example /activate-account?token=...) returns an empty 404 because the
+  // app is a single-page app. This makes Cloudflare serve index.html for unknown paths so client-side routing works.
+  "assets": {
+    "directory": "../../dist/packages/rab-front",
+    "not_found_handling": "single-page-application"
+  }
+}

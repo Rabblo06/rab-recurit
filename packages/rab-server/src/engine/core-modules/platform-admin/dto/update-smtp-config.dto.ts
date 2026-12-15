@@ -1,7 +1,11 @@
 import { SmtpEncryption, SmtpEncryptionType } from '@rab/shared';
 import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
-/** `password` omitted means "keep the existing stored password" — never returned to the client, only a `hasPassword` boolean is. */
+/**
+ * Decision 105 (owner, 2026-12-09): the SMTP password is no longer stored. Real sends use EMAIL_SMTP_* from the environment
+ * and the admin SMTP test takes the password in its own request (TestSmtpDto), so this DTO has no `password` field: a body
+ * carrying one is a 400 under the global `forbidNonWhitelisted` validation, never silently ignored.
+ */
 export class UpdateSmtpConfigDto {
   @IsString()
   @MinLength(1)
@@ -20,11 +24,6 @@ export class UpdateSmtpConfigDto {
   @IsOptional()
   @IsString()
   username?: string;
-
-  @IsOptional()
-  @IsString()
-  @MinLength(1)
-  password?: string;
 
   @IsOptional()
   @IsString()
