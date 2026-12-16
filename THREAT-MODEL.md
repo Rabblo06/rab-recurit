@@ -10594,6 +10594,18 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   Worked time is rounded once and the break figure is derived, so gross − break = worked exactly in whole minutes.
   `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` is deep-frozen and a static test allows importing it only from
   `modules/attendance/services/offline-sync.service.ts`.
+
+## Attendance monitor flags an abandoned break (branch feat/m4-monitor-on-break, stacked on #307, 2026-11-21; no SQL)
+- **Gap closed (M4 design §1 / §8.2, A10 fail closed).** The monitor flagged only `status = 'clocked_in'`, so once breaks
+  exist a staff member who starts a break and never clocks out would never be flagged and the attendance would stay open
+  for ever (no missing-clock-out recovery, no manager notification, the report could never be reviewed cleanly).
+- **Change.** Discovery, the per-scope candidate query and the per-candidate re-check accept `clocked_in` and `on_break`
+  (`OPEN_ATTENDANCE_STATUSES`); the status change uses the new `on_break -> missing_clock_out` edge through
+  `assertTransition`. Same grace (`QR_POST_SHIFT_GRACE_MINUTES` after the staff member's own end), same worker_event
+  idempotency, same notification and audit; clock-out time, worked minutes and pay are never touched. No row is `on_break`
+  today (breaks ship later), so nothing changes until then.
+- **Tests.** `worker-event-idempotency.integration.spec.ts`: an `on_break` attendance past the grace is flagged once
+  (worker_event completed, status missing_clock_out, clock-out still null); one still on a break inside the grace is left alone.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
