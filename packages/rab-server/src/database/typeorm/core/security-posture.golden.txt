@@ -250,6 +250,8 @@ execute|deployment_identity_bind(text,uuid,text,text,uuid,text[])|crewflow|false
 execute|deployment_identity_check()|PUBLIC|false
 execute|deployment_identity_check()|crewflow_app|true
 execute|deployment_identity_check()|crewflow|true
+execute|effective_permission_keys(uuid)|crewflow_app|true
+execute|effective_permission_keys(uuid)|crewflow|true
 execute|email_outbox_scrub_secret_body()|crewflow_app|false
 execute|email_outbox_scrub_secret_body()|crewflow|true
 execute|email_registered_in_another_organisation(text)|PUBLIC|false
@@ -506,6 +508,8 @@ execute|resolve_released_host_label(text)|crewflow|false
 execute|resolve_workspace_by_host_label(text)|PUBLIC|false
 execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
+execute|role_wide_categories_guard()|crewflow_app|false
+execute|role_wide_categories_guard()|crewflow|true
 execute|staff_document_guard()|crewflow_app|false
 execute|staff_document_guard()|crewflow|true
 execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
@@ -672,6 +676,7 @@ owner|function|current_uid()|rab_secure_owner|definer=false
 owner|function|current_workspace()|rab_secure_owner|definer=false
 owner|function|deployment_identity_bind(text,uuid,text,text,uuid,text[])|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|deployment_identity_check()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|effective_permission_keys(uuid)|crewflow|definer=false
 owner|function|email_outbox_scrub_secret_body()|crewflow|definer=false
 owner|function|email_registered_in_another_organisation(text)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|enforce_member_role_permission_allowlist()|crewflow|definer=false
@@ -769,6 +774,7 @@ owner|function|resolve_membership_for_session(uuid)|rab_secure_owner|definer=tru
 owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|role_wide_categories_guard()|crewflow|definer=false
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -1647,6 +1653,7 @@ ws|policy|venue_manager_staff|venue_manager_staff_org_admin|PERMISSIVE|{public}|
 ws|policy|venue_manager_staff|venue_manager_staff_owner|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_workspace w WHERE ((w.id = venue_manager_staff.workspace_id) AND (w.organisation_id = core.current_org()) AND (w.owner_user_id = core.current_uid())))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM core.manager_workspace w WHERE ((w.id = venue_manager_staff.workspace_id) AND (w.organisation_id = core.current_org()) AND (w.owner_user_id = core.current_uid())))) AND (EXISTS ( SELECT 1 FROM core.manager_profile tp WHERE ((tp.id = venue_manager_staff.manager_profile_id) AND (tp.type = 'venue'::text) AND (tp.organisation_id = core.current_org()) AND (tp.workspace_id = core.current_workspace())))))
 ws|policy|venue_manager_staff|venue_manager_staff_vm_select|PERMISSIVE|{public}|SELECT|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM ((core.manager_profile mp JOIN workspace_*.manager_venue mv ON ((mv.manager_profile_id = mp.id))) JOIN workspace_*.venue v ON ((v.id = mv.venue_id))) WHERE ((mp.id = venue_manager_staff.manager_profile_id) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.workspace_id = core.current_workspace()) AND (mp.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (v.workspace_id = core.current_workspace()) AND (v.organisation_id = core.current_org())))))|check=<none>
 ws|policy|venue_manager_staff|venue_manager_staff_vm_update|PERMISSIVE|{public}|UPDATE|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM ((core.manager_profile mp JOIN workspace_*.manager_venue mv ON ((mv.manager_profile_id = mp.id))) JOIN workspace_*.venue v ON ((v.id = mv.venue_id))) WHERE ((mp.id = venue_manager_staff.manager_profile_id) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.workspace_id = core.current_workspace()) AND (mp.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (v.workspace_id = core.current_workspace()) AND (v.organisation_id = core.current_org())))))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (EXISTS ( SELECT 1 FROM ((core.manager_profile mp JOIN workspace_*.manager_venue mv ON ((mv.manager_profile_id = mp.id))) JOIN workspace_*.venue v ON ((v.id = mv.venue_id))) WHERE ((mp.id = venue_manager_staff.manager_profile_id) AND (mp.user_id = core.current_uid()) AND (mp.type = 'venue'::text) AND (mp.workspace_id = core.current_workspace()) AND (mp.organisation_id = core.current_org()) AND (mv.workspace_id = core.current_workspace()) AND (mv.organisation_id = core.current_org()) AND (v.workspace_id = core.current_workspace()) AND (v.organisation_id = core.current_org())))))
+ws|policy|venue_manager_staff|venue_manager_staff_worker_scan|PERMISSIVE|{public}|SELECT|using=((current_setting('rab.actor_type'::text, true) = 'worker'::text) AND (organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=<none>
 ws|policy|venue_role_rate|venue_role_rate_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|policy|venue|venue_tenant|PERMISSIVE|{public}|ALL|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()))
 ws|rls|attendance_break|enable=true|force=true

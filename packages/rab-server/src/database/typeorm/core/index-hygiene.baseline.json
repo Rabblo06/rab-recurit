@@ -170,10 +170,6 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },
     {
-      "key": "core.email_outbox(attachment_file_id) -> core.stored_file",
-      "reason": "pre-existing on 2026-11-21 (index-fix list): unindexed foreign key (index-fix L5, awaiting the owner's decision)"
-    },
-    {
       "key": "core.email_outbox(created_by) -> core.user",
       "reason": "pre-existing on 2026-11-21 (index-fix list): user-reference foreign key (index-fix IDX-C / H5, awaiting the owner's decision)"
     },

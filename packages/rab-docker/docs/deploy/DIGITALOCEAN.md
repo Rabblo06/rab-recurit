@@ -741,7 +741,7 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
 | Worker pool | `PG_POOL_MAX_CONNECTIONS: "12"` | committed on rab-worker | unchanged |
 | Instances | one API, one Worker (`PG_EXPECTED_*_INSTANCES=1`) | runtime.env | stop-then-start (C5) |
 | Connection budget | 40 of 47 (2 GiB plan) | the API's boot check; `verify-digitalocean.cjs` | the 1 GiB plan (22) is refused; 4 GiB has 97 |
-| Two indexes | `attendance_workspace_clock_in_idx`, `email_outbox_attachment_file_idx` | draft #312 (owner SQL review) | must be in the image before go-live |
+| One index | `email_outbox_attachment_file_idx` (the core.attendance index was dropped from #312 after C4: the runtime reads attendance from the workspace schemas) | #312, Batch D (owner-approved, §11) | must be in the image before go-live |
 | Refresh pool-deadlock fix | `isPlatformAdminTx(manager, ...)` in `rotate()` | its own PR (HIGH) | must be in the image before go-live |
 | Database CPU | 2 vCPU at the modelled peak | the cluster plan | §2 finding 2: start on 2 GiB / 1 vCPU, resize to 4 GiB / 2 vCPU early |
 | API memory | 1024m (the load test's API used 0.8 GB with the fixes) | compose.env | unchanged |

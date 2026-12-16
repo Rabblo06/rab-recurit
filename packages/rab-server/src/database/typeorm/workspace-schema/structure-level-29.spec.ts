@@ -40,10 +40,11 @@ describe('staff write guard in workspace schemas (structure level 29)', () => {
     expect(t29).not.toMatch(/\$(template|provision)\$/);
   });
 
-  it('release 0.8.0 registers it as level 29, last, additive (no drop), with its provision literal mapped to 29 and a v2 fingerprint per major', () => {
+  it('release 0.8.0 registers it as level 29, after the sync, additive (no drop), with its provision literal mapped to 29 and a v2 fingerprint per major', () => {
+    // #334 L4: level 30 (VenueManagerStaffWorkerScan, one policy) follows it in the same bucket.
     const list = WORKSPACE_UPGRADE_COMMANDS['0-8']!;
-    expect(list[list.length - 1]).toBe(STAFF_WRITE_GUARD);
-    expect(codeWorkspaceStructureLevel()).toBe(29);
+    expect(list.indexOf(STAFF_WRITE_GUARD)).toBe(2);
+    expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(29);
     expect(STAFF_WRITE_GUARD).toMatchObject({ kind: 'workspace', name: 'StaffWriteGuard', timestamp: 1786723620000 });
     expect(STAFF_WRITE_GUARD.structure).toMatchObject({ level: 29, provisionFunctionLiteral: 'db:provision_workspace@WorkspaceStaffWriteGuard1786723620000' });
     expect(STAFF_WRITE_GUARD.structure?.mayDrop).toBeUndefined();
