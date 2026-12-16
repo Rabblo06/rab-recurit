@@ -10635,6 +10635,49 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   full queue, per-user isolation, 72 h too-old, dismiss, discard, logout clear), `test/offline_ui_test.dart` (fixed card,
   no ticking, clock-out after a saved clock-in, saved clock-out disables the action; logout guard stay / discard / no
   queue; banner and saved-actions rows, dismiss only for refused rows).
+
+## M4 offline clock-in, staff phone (Flutter): sync client for POST /attendance/me/sync (branch feat/m4-mobile-offline-sync, on top of feat/m4-mobile-offline-wiring, 2026-11-21; no SQL; offline stays OFF; the endpoint is not built yet)
+- **What is new:** `OfflineSyncClient` + `OfflineSyncController.syncNow` send saved punches to the DESIGN §7.2 contract
+  (`{entries: [...]}` → `{serverNow, results[], offlineTicket}`). Exercised only in tests against a mocked server; with
+  offline off nothing is ever saved, so nothing is ever sent.
+- **Threats and controls:**
+  - *Deleting a punch the server never recorded.* An entry is deleted only on a per-item `applied` / `duplicate` /
+    `replayed` (without a code) for a key that was in that request. A rejected entry is kept (with its code) until the
+    staff member dismisses it; an unanswered entry, an unknown outcome, a malformed 200 body, or any error keeps the
+    entry pending. A rejection code that is not `^[A-Z][A-Z_]{2,48}$` is stored as `UNKNOWN` (server text is never
+    shown).
+  - *Sending someone else's punches / sending across sessions.* The controller only reads the signed-in user's queue
+    (keyed by user id); the shared `ApiClient` attaches the current session's token, refreshes once on a 401 and never
+    replays a request across a logout (CF-36 / P0.1 generation checks). A dead session stops the run with every entry
+    kept for that user only.
+  - *Punches overtaking each other (security review L5).* The run stops at the first entry a response leaves
+    unanswered (also inside a 400 one-at-a-time resend), so nothing later in `clientSeq` order is sent before it. An
+    online punch never overtakes saved ones: when it cannot be saved behind them (offline now off, ticket expired, no
+    device key), the saved ones are sent first. That never stops online punching (re-review M): the punch is held back
+    only when the send found genuinely no connection (the online request would fail too). A flag-off build, a sync
+    route answering 5xx / 403 / 404 / 429, or an unanswered entry lets the punch go online (the server decides; out of
+    order can only pay less, D3). Saved actions has a visible "Discard saved actions" button, with confirmation, as
+    the way out when saved actions can never be sent.
+  - *Sending in the wrong session, or from a flag-off build (security review L6).* Before every request the session
+    user stored by the API client must equal the queue's user (fails closed when unknown), closing the account-switch
+    window. A build without the offline flag never calls the sync endpoint, even for leftovers (they stay visible and
+    the logout guard offers the explicit discard).
+  - *Hammering the server / retry storms.* One request at a time (single-flight), at most 25 entries, `clientSeq` order;
+    429 waits for `Retry-After` (60 s default, capped at 15 min) even for "Send now";
+    5xx / 403 / 404 / network / timeout back off exponentially 1 s → 5 min (reset on success). A 400 or 413 for a batch
+    resends one at a time and parks only the entry refused alone (never resent).
+  - *Stale or slow tickets.* A fresh `offlineTicket` in the response is stored only while offline is on, with the boot
+    reading at receipt, and only if the request took ≤ 10 s.
+  - *Too-late punches.* Entries older than 72 h are marked too old before every run and never sent (the server also
+    refuses with `SYNC_TOO_LATE`).
+  - *Logout without sending (D18).* The guard now offers "Send now": logout proceeds only when nothing is left unsent;
+    otherwise the staff member stays signed in and is told.
+- **Tests:** `test/offline_sync_client_test.dart` (order and 25-entry batches, forbidden fields never sent; partial
+  success; replayed refusal; 400 bisect and park; 429 Retry-After honoured by "Send now"; backoff 1 s / 2 s / capped at
+  5 min, nothing lost, reset on success; malformed body deletes nothing; 401 refresh-and-retry and dead session; fresh
+  ticket stored; > 72 h never sent; D3 notice; another user's queue never sent; single-flight; /me/active triggers
+  sync; response parsing), `test/attendance_offline_queue_test.dart` (the real attendance is re-read only after the
+  server acknowledges), `test/offline_ui_test.dart` (logout guard "Send now" success and failure).
 - **Security review fix (2026-12-09, M-1).** Logout no longer deletes a punch the server never received. Before: only
   `pending` blocked logout, so a punch marked too old (72 h) or parked (refused as malformed even alone) was deleted
   silently at logout and the pay it carried was lost with no trace. Now `clearIfNothingUnsent` / `clearForLogout` keep
@@ -10644,6 +10687,20 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   waiting ones) is unchanged. Tests: a too-old and a parked punch block logout until discardAll; refused-only clears.
 - **Residual (review L-1).** A Keystore reset (`resetOnError`) wipes secure storage, unsent punches included, without
   warning; the logout guard then sees an empty queue. Tracked for the sync PR; the server never received them either way.
+- **Security review (2026-12-09, sync client).** L-2 fixed: a run that stops early (an entry left unanswered, or the
+  session belongs to another user) backs off like a failure instead of resetting the backoff. "Send now" in the logout
+  guard is offered only when something is waiting to send. M-2 (saved punches are still sent after the server switched
+  offline off) is **kept on purpose, a trade-off for the lead / owner**: holding them would block every online punch
+  behind them (an online punch never overtakes a saved one), so a staff member could not clock out at all. Each refusal
+  (`OFFLINE_NOT_ENABLED`) is kept on the phone as a visible refused result with its code until dismissed, never silently
+  dropped; the server's per-item result is its record. Stricter alternative: keep them pending while the server says off
+  and let online punches overtake them (an ordering change the design forbids). Tests: server off = sent once, kept as
+  refused results with the code, not blocking, shown; an incomplete run sets the next attempt 1 s later. Two tests that
+  used the real clock (sample punches turned "too old" 72 h after 2026-11-21) now pin it.
+- **Residual (review L-3).** The session check and the token read are two steps; an account switch between them could
+  send user A's signed entries under B's token. The server must refuse them (the ticket and device key are bound to A);
+  `/me/sync` (design PR 6) carries that check and its test. Also for PR 6: an online punch that timed out is queued under
+  the same idempotency key, which is safe only if the online routes and `/me/sync` share one idempotency store.
 ## M4 offline clock-in kill switch, enforced off (branch feat/m4-offline-kill-switch, 2026-11-21; no SQL)
 - **Owner HARD RULE (2026-11-21).** Offline clock-in stays OFF in production and at every venue until M5 payroll adjustments
   exist AND `/attendance/me/sync` has been pen-tested (docs/plans/m4-offline/DESIGN.md, ROLLOUT-CHECKLIST.md). Reason (D12):

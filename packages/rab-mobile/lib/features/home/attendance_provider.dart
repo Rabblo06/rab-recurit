@@ -10,6 +10,7 @@ import '../../core/models/offer.dart';
 import '../../core/polling/keyset_pages.dart';
 import '../../core/services/location_service.dart';
 import '../../core/offline_sync/offline_entry.dart';
+import '../../core/offline_sync/offline_messages.dart';
 import '../../core/offline_sync/offline_sync_controller.dart';
 import 'shift_team_member.dart';
 
@@ -22,7 +23,15 @@ import 'shift_team_member.dart';
 class AttendanceProvider extends ChangeNotifier {
   AttendanceProvider(this._api, {OfflineSyncController? offline})
     : _offline = offline {
+    // M4: once the server acknowledges saved punches, re-read the real attendance (server timer, history).
+    offline?.onApplied = _onOfflineApplied;
     refreshActive();
+  }
+
+  void _onOfflineApplied() {
+    if (_disposed) return;
+    unawaited(refreshActive(silent: true));
+    unawaited(loadHistory(silent: true));
   }
 
   final ApiClient _api;
@@ -162,6 +171,28 @@ class AttendanceProvider extends ChangeNotifier {
     );
   }
 
+  /// Security review L5: an online punch should not overtake punches still saved on this phone. When it cannot be
+  /// saved behind them (offline mode now off, ticket expired, no device key), the saved ones are sent first.
+  ///
+  /// Re-review M: this must never stop online punching. It holds the punch back ONLY when that send found genuinely no
+  /// connection (so the online request would fail too, and the message is clearer). A flag-off build (which never
+  /// sends), a sync route answering 5xx / 403 / 404 / 429, an entry the server left unanswered, or any other failure
+  /// lets the punch go online: the server decides, and a punch arriving out of order can only pay less (D3).
+  Future<bool> _blockedByUnsent() async {
+    final offline = _offline;
+    if (offline == null ||
+        !offline.hasUnsent ||
+        offline.mayQueue ||
+        !offline.canSend) {
+      return false;
+    }
+    await offline.syncNow(userInitiated: true);
+    if (!offline.hasUnsent || !offline.lastSyncHadNoNetwork) return false;
+    errorMessage = OfflineMessages.sendSavedFirst;
+    errorCode = 'OFFLINE_UNSENT';
+    return true;
+  }
+
   /// Saves the punch on this phone (never shown as confirmed). Always returns false: only a server answer is a
   /// success. A refused capture shows why (or the original connection error when offline mode is simply off).
   Future<bool> _saveOffline(
@@ -228,6 +259,7 @@ class AttendanceProvider extends ChangeNotifier {
     notifyListeners();
     final attempt = _offlineAttempt(shiftId);
     try {
+      if (await _blockedByUnsent()) return false;
       if (attempt.saveFirst) {
         return await _saveOffline(
           attempt,
@@ -398,6 +430,7 @@ class AttendanceProvider extends ChangeNotifier {
     notifyListeners();
     final attempt = _offlineAttempt(shiftId);
     try {
+      if (await _blockedByUnsent()) return false;
       if (attempt.saveFirst) {
         return await _saveOffline(
           attempt,
@@ -457,6 +490,7 @@ class AttendanceProvider extends ChangeNotifier {
     final shiftId = clockOutShiftId;
     final attempt = _offlineAttempt(shiftId);
     try {
+      if (await _blockedByUnsent()) return false;
       if (attempt.saveFirst) {
         return await _saveOffline(
           attempt,
@@ -555,6 +589,7 @@ class AttendanceProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_offline?.onApplied == _onOfflineApplied) _offline?.onApplied = null;
     stopGeofenceMonitoring();
     super.dispose();
   }

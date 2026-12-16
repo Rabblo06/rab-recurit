@@ -16,7 +16,9 @@ import 'package:rab_staff/features/home/schedule_clock_screen.dart';
 import 'package:rab_staff/features/offers/offers_provider.dart';
 import 'package:rab_staff/core/offline_sync/logout_guard.dart';
 import 'package:rab_staff/core/offline_sync/offline_entry.dart';
+import 'package:rab_staff/core/offline_sync/offline_messages.dart';
 import 'package:rab_staff/core/offline_sync/offline_queue_store.dart';
+import 'package:rab_staff/core/offline_sync/offline_sync_client.dart';
 import 'package:rab_staff/core/offline_sync/offline_sync_controller.dart';
 import 'package:rab_staff/core/offline_sync/offline_widgets.dart';
 import 'package:rab_staff/core/offline_sync/saved_actions_screen.dart';
@@ -56,7 +58,11 @@ void main() {
   late Map<String, String> secure;
   setUp(() {
     stubLocationStream();
-    secure = {'rab.accessToken': 'a', 'rab.refreshToken': 'r'};
+    secure = {
+      'rab.accessToken': 'a',
+      'rab.refreshToken': 'r',
+      'rab.sessionUserId': 'user-a',
+    };
     stubSecureStorageChannel(secure);
   });
   tearDown(() {
@@ -64,13 +70,18 @@ void main() {
     clearSecureStorageChannel();
   });
 
-  OfflineSyncController controller({DateTime Function()? deviceNow}) =>
+  OfflineSyncController controller({
+    OfflineSyncClient? client,
+    DateTime Function()? deviceNow,
+  }) =>
       OfflineSyncController(
         userId: 'user-a',
         bootClock: FakeBootClock(),
         signer: FakeEntrySigner(),
         buildFlag: true,
-        deviceNow: deviceNow,
+        client: client,
+        // Pinned to the sample punches' day: with the real clock they turn "too old" 72 h later and the tests rot.
+        deviceNow: deviceNow ?? () => DateTime.utc(2026, 11, 21, 10),
       );
 
   group('clock screen', () {
@@ -236,8 +247,10 @@ void main() {
       );
     }
 
-    Future<OfflineSyncController> withPending() async {
-      final c = controller();
+    Future<OfflineSyncController> withPending({
+      OfflineSyncClient? client,
+    }) async {
+      final c = controller(client: client);
       await c.ingestActive({
         'offline': {'enabled': true},
         'offlineTicket': 'tkt',
@@ -283,6 +296,55 @@ void main() {
       expect(c.entries, isEmpty);
       expect(secure.containsKey(OfflineQueueStore.queueKey('user-a')), isFalse);
     });
+
+    OfflineSyncClient syncServer({required bool up}) => OfflineSyncClient(
+      ApiClient(
+        httpClient: MockClient((request) async {
+          if (!up) throw http.ClientException('Network is unreachable');
+          final entries = ((jsonDecode(request.body) as Map)['entries'] as List)
+              .cast<Map<String, dynamic>>();
+          return http.Response(
+            jsonEncode({
+              'results': [
+                for (final e in entries)
+                  {'idempotencyKey': e['idempotencyKey'], 'outcome': 'applied'},
+              ],
+            }),
+            200,
+          );
+        }),
+      ),
+    );
+
+    testWidgets('"Send now" sends, then logs out once nothing is left', (
+      tester,
+    ) async {
+      final c = await withPending(client: syncServer(up: true));
+      var logouts = 0;
+      await pumpGuard(tester, c, (n) => logouts = n);
+      await tester.tap(find.text('Log out'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('offline-logout-send')));
+      await tester.pumpAndSettle();
+      expect(logouts, 1);
+      expect(c.entries, isEmpty);
+    });
+
+    testWidgets(
+      '"Send now" with no connection: stays signed in, says so, keeps the punch',
+      (tester) async {
+        final c = await withPending(client: syncServer(up: false));
+        var logouts = 0;
+        await pumpGuard(tester, c, (n) => logouts = n);
+        await tester.tap(find.text('Log out'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('offline-logout-send')));
+        await tester.pumpAndSettle();
+        expect(logouts, 0);
+        expect(c.hasUnsent, isTrue);
+        expect(find.text(OfflineMessages.stillNotSent), findsOneWidget);
+      },
+    );
 
     testWidgets(
       'security review L3: start-up could not read the store; logout shows the guard and keeps the stored queue',
@@ -432,6 +494,41 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    're-review M: Saved actions has a visible "Discard saved actions" button that asks first',
+    (tester) async {
+      await OfflineQueueStore().append('user-a', samplePunch());
+      final c = controller();
+      await c.ready;
+      await tester.pumpWidget(
+        ChangeNotifierProvider<OfflineSyncController>.value(
+          value: c,
+          child: const MaterialApp(home: SavedActionsScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('offline-discard-all')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('offline-discard-confirm')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('offline-discard-cancel')));
+      await tester.pumpAndSettle();
+      expect(c.hasUnsent, isTrue, reason: 'cancel keeps everything');
+
+      await tester.tap(find.byKey(const ValueKey('offline-discard-all')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('offline-discard-confirm-yes')),
+      );
+      await tester.pumpAndSettle();
+      expect(c.entries, isEmpty);
+      expect(secure.containsKey(OfflineQueueStore.queueKey('user-a')), isFalse);
+      expect(find.byKey(const ValueKey('offline-discard-all')), findsNothing);
+    },
+  );
 }
 
 /// A store whose first [load] fails (secure storage unavailable at start-up), then works.
