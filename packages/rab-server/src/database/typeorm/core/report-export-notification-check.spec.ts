@@ -27,8 +27,9 @@ describe('ReportExport1786723410000 notification type CHECK (static)', () => {
     expect(Object.isFrozen(NOTIFICATION_TYPES_AFTER_1786723410000)).toBe(true);
   });
 
-  it('AFTER (the latest widened CHECK) holds exactly every NotificationType: none missing, none extra', () => {
-    expect([...NOTIFICATION_TYPES_AFTER_1786723410000].sort()).toEqual(Object.values(NotificationType).sort());
+  it('AFTER holds exactly every NotificationType that existed at this migration (the latest list: payroll-rejection-notification-sql.spec.ts)', () => {
+    const later = [NotificationType.PAYROLL_RECORD_REJECTED, NotificationType.PAYROLL_HOURS_RECHECKED] as string[];
+    expect([...NOTIFICATION_TYPES_AFTER_1786723410000].sort()).toEqual(Object.values(NotificationType).filter((v) => !later.includes(v)).sort());
   });
 
   it('parses the deparsed CHECK (as PostgreSQL 16 / 18 print it) and compares exactly', () => {

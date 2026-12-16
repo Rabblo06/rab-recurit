@@ -2,6 +2,7 @@ import { codeWorkspaceStructureLevel } from '@rab/server/engine/core-modules/upg
 import { WORKSPACE_CORE_FOREIGN_KEYS } from '@rab/server/engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import { V1_EXPECTED } from '@rab/server/database/typeorm/workspace-schema/provision-workspace-schema';
 import { LEVEL_28_COUNTS } from '@rab/server/database/typeorm/workspace-schema/structure-level-28';
+import { LEVEL_30_COUNTS } from '@rab/server/database/typeorm/workspace-schema/structure-level-30';
 import { expectedWorkspaceIndexCount } from '@rab/server/database/typeorm/workspace-schema/v1/server-path-template-archive-search';
 import { expectedWorkspacePolicyCount } from '@rab/server/database/typeorm/workspace-schema/v1/server-path-template-venue-team-admin';
 import { LATEST_WORKSPACE_MODULE_VERSION } from '@rab/server/database/typeorm/workspace-schema/workspace-schema-modules';
@@ -32,8 +33,12 @@ export function expectedIndexCountAtCodeLevel(): number {
   return AT_LEVEL_28 ? LEVEL_28_COUNTS.indexes : expectedWorkspaceIndexCount(LATEST_WORKSPACE_MODULE_VERSION);
 }
 
-/** The workspace policy count at the code's structure level (41 at module 20, 42 from level 21, 47 from level 28). */
+/**
+ * The workspace policy count at the code's structure level (41 at module 20, 42 from level 21, 47 from level 28, 48 from level
+ * 30: #334 L4's venue_manager_staff_worker_scan, structure-level-30.ts LEVEL_30_COUNTS).
+ */
 export function expectedPolicyCountAtCodeLevel(): number {
+  if (CODE_STRUCTURE_LEVEL >= 30) return LEVEL_30_COUNTS.policies;
   if (AT_LEVEL_28) return LEVEL_28_COUNTS.policies;
   let n = expectedWorkspacePolicyCount(LATEST_WORKSPACE_MODULE_VERSION);
   for (let level = LATEST_WORKSPACE_MODULE_VERSION + 1; level <= CODE_STRUCTURE_LEVEL; level++) n += POLICIES_ADDED_BY_LEVEL[level] ?? 0;

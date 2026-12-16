@@ -168,6 +168,83 @@ describeIfDb('member directory (integration)', () => {
     expect(own.data.map((m) => m.userId)).toEqual(expect.arrayContaining([a.userId, withStaffView, withoutStaffView]));
   });
 
+  /** Calls the definer as the runtime login with `userId` bound in a's organisation and workspace; the error, or the row count. */
+  const callDefinerAs = async (userId: string): Promise<{ code?: string; rows?: number }> =>
+    runtime.transaction(async (m) => {
+      await m.query(`SELECT pg_catalog.set_config('rab.user_id', $1, true), pg_catalog.set_config('rab.organisation_id', $2, true), pg_catalog.set_config('rab.workspace_id', $3, true)`, [userId, a.organisationId, a.workspaceId]);
+      return m.query(`SELECT core.workspace_member_directory('', 1, 100) AS r`).then(
+        (r: Array<{ r: { data: unknown[] } }>) => ({ rows: r[0]!.r.data.length }),
+        (e: { code?: string }) => ({ code: e.code }),
+      );
+    });
+  const override = async (userId: string, effect: 'grant' | 'revoke') =>
+    owner.query(`INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, $3 FROM core.permission WHERE key = 'role.view'`, [
+      userId,
+      a.organisationId,
+      effect,
+    ]);
+  const dropOverride = async (userId: string) => owner.query(`DELETE FROM core.user_permission_override WHERE user_id = $1 AND organisation_id = $2`, [userId, a.organisationId]);
+
+  it('ABUSE (decision 103): Staff cannot browse everyone: route 403, service 403, and the definer itself refuses (42501)', async () => {
+    const staff = await factory.createStaff({ id: a.organisationId }, { owner: a, label: 'mdirstaff' });
+    expect((await http().get('/rest/v1/members/directory').set(bearer(await factory.login(staff)))).status).toBe(403);
+    await expect(members.directory(ctxFor(staff.userId, a.organisationId, a.workspaceId), {})).rejects.toBeInstanceOf(ForbiddenException);
+    // Layer 3: code that reaches the function directly with a Staff member's tenant context (an active member) gets nothing.
+    expect(await callDefinerAs(staff.userId)).toEqual({ code: '42501' });
+    for (const userId of [withStaffView, withoutStaffView]) expect(await callDefinerAs(userId)).toEqual({ code: '42501' });
+    // The workspace owner (role.view through a role) is served.
+    expect((await callDefinerAs(a.userId)).rows).toBeGreaterThanOrEqual(3);
+  });
+
+  it('ABUSE (decision 103): the definer follows the per-user override precedence: revoke denies a role holder, grant allows a member without it', async () => {
+    try {
+      await override(a.userId, 'revoke');
+      expect(await callDefinerAs(a.userId)).toEqual({ code: '42501' });
+      await expect(members.directory(ctxFor(a.userId, a.organisationId, a.workspaceId), {})).rejects.toBeInstanceOf(ForbiddenException);
+
+      await override(withoutStaffView, 'grant');
+      expect((await callDefinerAs(withoutStaffView)).rows).toBeGreaterThanOrEqual(3);
+      expect((await members.directory(ctxFor(withoutStaffView, a.organisationId, a.workspaceId), { limit: 100 })).data.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      await dropOverride(a.userId);
+      await dropOverride(withoutStaffView);
+    }
+    expect((await callDefinerAs(a.userId)).rows).toBeGreaterThanOrEqual(3);
+    expect(await callDefinerAs(withoutStaffView)).toEqual({ code: '42501' });
+  });
+
+  it('ABUSE (decision 103): rab_secure_owner reads zero override rows with no tenant context bound (FORCE RLS applies to it)', async () => {
+    await override(a.userId, 'revoke');
+    try {
+      const counts = await owner.transaction(async (m) => {
+        await m.query(`SELECT pg_catalog.set_config('rab.user_id', '', true), pg_catalog.set_config('rab.organisation_id', '', true), pg_catalog.set_config('rab.workspace_id', '', true)`);
+        await m.query('SET LOCAL ROLE rab_secure_owner');
+        const [none] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM core.user_permission_override`);
+        await m.query(`SELECT pg_catalog.set_config('rab.organisation_id', $1, true)`, [a.organisationId]);
+        const [bound] = await m.query(`SELECT pg_catalog.count(*)::int AS n FROM core.user_permission_override WHERE user_id = $1`, [a.userId]);
+        return { none: none.n as number, bound: bound.n as number };
+      });
+      expect(counts).toEqual({ none: 0, bound: 1 });
+    } finally {
+      await dropOverride(a.userId);
+    }
+  });
+
+  it('ABUSE (decision 103): an override in ANOTHER organisation never satisfies the check (and a foreign member is refused first)', async () => {
+    // b holds role.view in organisation B only; bound to a's organisation and workspace it is refused at the membership check (42501).
+    expect(await callDefinerAs(b.userId)).toEqual({ code: '42501' });
+    // A grant override recorded for the member under organisation B does not count in organisation A.
+    try {
+      await owner.query(`INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'grant' FROM core.permission WHERE key = 'role.view'`, [
+        withoutStaffView,
+        b.organisationId,
+      ]);
+      expect(await callDefinerAs(withoutStaffView)).toEqual({ code: '42501' });
+    } finally {
+      await owner.query(`DELETE FROM core.user_permission_override WHERE user_id = $1`, [withoutStaffView]);
+    }
+  });
+
   it('the four other rab_secure_owner definers reading workspace_membership return unchanged output with a second member present, rab.member_directory off or on', async () => {
     await factory.login(a);
     const [family] = (await owner.query(

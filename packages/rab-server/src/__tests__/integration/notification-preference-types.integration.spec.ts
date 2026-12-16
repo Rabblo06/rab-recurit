@@ -60,6 +60,8 @@ describeIfDb('notification preference types: database CHECK equals NotificationT
     // The two values the review named, explicitly.
     expect(allowed).toContain('staff_document_expiring');
     expect(allowed).toContain('report_export_ready');
+    expect(allowed).toContain('payroll_record_rejected');
+    expect(allowed).toContain('payroll_hours_rechecked');
   });
 
   it('PATCH /profile/notification-preferences returns 200 for every NotificationType value, and stores each one', async () => {
