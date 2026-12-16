@@ -14,6 +14,9 @@ import { PasswordHashingService } from '../engine/core-modules/auth/services/pas
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
+import { isProductionRuntime } from '../engine/core-modules/throttler/rate-limit-bypass';
+import { markNewWorkspaceInitial } from '../engine/core-modules/upgrade/upgrade-migration.service';
+import { syncStandardObjectsForNewWorkspace } from '../engine/metadata/standard-objects/standard-objects-new-workspace';
 import { ManagerWorkspace } from '../modules/manager-workspace/entities/manager-workspace.entity';
 import { ROLE_DEFS } from '../modules/manager/services/manager.service';
 import { STAFF_ROLE_KEY, STAFF_ROLE_PERMISSIONS } from '../modules/staff/services/staff.service';
@@ -23,6 +26,17 @@ import { Venue } from '../modules/venue/entities/venue.entity';
 const SEED_ACTOR_ID = '00000000-0000-0000-0000-000000000000';
 export const QA_ORGANISATION_NAME = 'ADOLPHUS QA';
 export const QA_ORGANISATION_SLUG = 'adolphus-qa';
+
+/**
+ * Owner decision 2026-12-12: seed-qa is a QA fixture command and is refused in production (fail closed on ANY production
+ * declaration: NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET, trimmed and case-insensitive; `isProductionRuntime`, the predicate
+ * the other dev-only switches use). Supersedes the X1.3 accepted risk for this command. Pure; exported for its unit test.
+ * Null when the process is not a production runtime.
+ */
+export function seedQaProductionRefusal(env: Record<string, string | undefined>): string | null {
+  if (!isProductionRuntime(env)) return null;
+  return 'seed-qa refused: this is a production runtime (NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET says production). QA fixtures are never written to production. Nothing was changed.';
+}
 
 interface SeedQaOptions {
   adminEmail?: string;
@@ -97,7 +111,9 @@ export class SeedQaCommand extends CommandRunner {
   }
 
   async run(_params: string[] = [], options: SeedQaOptions = {}): Promise<void> {
-    // Every refusal comes before the first write.
+    // Every refusal comes before the first write. Production first (owner decision 2026-12-12), before anything is read.
+    const production = seedQaProductionRefusal(process.env);
+    if (production) throw new Error(production);
     // No default: QA accounts take a generated per-run credential from the operator, never a shared literal.
     const password = process.env.SEED_QA_PASSWORD;
     if (!password || password.length < 12) {
@@ -165,6 +181,11 @@ export class SeedQaCommand extends CommandRunner {
           // As ManagerWorkspaceService.create writes it: the schema is built next, on the server path.
           schemaStatus: 'CREATING',
         });
+        // The same setup as a normal create (ManagerWorkspaceService.createFor): its standard objects, then its is_initial
+        // logbook row, in this transaction, so the seeded workspace reads as adopted at the current version.
+        const query = (sql: string, parameters?: unknown[]) => m.query(sql, parameters) as Promise<unknown[]>;
+        await syncStandardObjectsForNewWorkspace(query, workspace);
+        await markNewWorkspaceInitial(query, workspace);
       }
       workspaceId = workspace.id;
       // Part C1: the workspace's schema, built the way the API builds it (core.provision_workspace, server path; the same

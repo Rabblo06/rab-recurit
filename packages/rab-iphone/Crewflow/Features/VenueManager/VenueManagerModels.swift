@@ -60,13 +60,16 @@ struct VMListPage<Item: Decodable & Hashable>: Decodable, Hashable {
     let total: Int
 }
 
-/// A list route that answers either a plain array or a `{data, total}` page
-/// (Flutter `VenueManagerProvider.all()` handles both).
+/// A list route that answers either a plain array or a `{data, total, hasMore}`
+/// page (Flutter `VenueManagerProvider.all()` handles both). `total` may be
+/// `null` after page 1 (owner decision 60: `GET /offers` counts on page 1
+/// only) and `hasMore` may be absent on routes that predate it; a page with
+/// neither cannot say where the list ends and fails to decode.
 enum VMListOrPage<Item: Decodable>: Decodable {
     case list([Item])
-    case page([Item], total: Int)
+    case page([Item], total: Int?, hasMore: Bool?)
 
-    private enum CodingKeys: String, CodingKey { case data, total }
+    private enum CodingKeys: String, CodingKey { case data, total, hasMore }
 
     init(from decoder: Decoder) throws {
         if let items = try? decoder.singleValueContainer().decode([Item].self) {
@@ -74,7 +77,13 @@ enum VMListOrPage<Item: Decodable>: Decodable {
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self = .page(try c.decode([Item].self, forKey: .data), total: try c.decode(Int.self, forKey: .total))
+        let total = try c.decodeIfPresent(Int.self, forKey: .total)
+        let hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
+        if total == nil && hasMore == nil {
+            throw DecodingError.dataCorruptedError(forKey: .total, in: c,
+                                                   debugDescription: "A list page carries neither hasMore nor total.")
+        }
+        self = .page(try c.decode([Item].self, forKey: .data), total: total, hasMore: hasMore)
     }
 }
 

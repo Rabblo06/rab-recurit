@@ -7,7 +7,7 @@
  *   - ssl: the explicit object from pg-tls.ts;
  *   - application_name: the URL's own, else `crewflow-<process>[-<purpose>][-replica]`, so connections can be told apart
  *     in pg_stat_activity;
- *   - startup `options`: `-c statement_timeout=<ms> -c idle_in_transaction_session_timeout=60000` (plus
+ *   - startup `options`: `-c statement_timeout=<ms> -c idle_in_transaction_session_timeout=60000 -c jit=off` (plus
  *     `-c default_transaction_read_only=on` for a replica), prefixed by an allow-listed Neon `endpoint=<id>` token when
  *     the URL had one. libpq option syntax: space-separated `-c name=value` pairs; values here are integers or `on`, so
  *     no escaping is needed. Server-side these equal the previous `statement_timeout` startup parameter;
@@ -34,6 +34,7 @@ import {
   resolvePgEnvironment,
   ResolvedPgEnvironment,
 } from './pg-config';
+import { JIT_OFF_STARTUP_OPTION } from './jit-off';
 import { buildPgSsl } from './pg-tls';
 import { parsePgUrl, PgConfigError } from './pg-url-policy';
 import { installSessionRoleResetOnAcquire, installSessionRoleResetOnDataSource } from './session-role-reset';
@@ -128,6 +129,8 @@ export function pgStartupOptions(endpoint: PgEndpoint, request: PgConnectionRequ
   if (endpoint.target.providerOptions) parts.push(endpoint.target.providerOptions);
   if (endpoint.target.sessionRoleOption) parts.push(endpoint.target.sessionRoleOption);
   parts.push(`-c statement_timeout=${statement}`, `-c idle_in_transaction_session_timeout=${idle}`);
+  // jit-off.ts layer 2: the session default on a direct connection (layer 1, the transaction-local binding, covers poolers).
+  parts.push(JIT_OFF_STARTUP_OPTION);
   const readOnly = request.role === 'replica' || request.readOnly === true;
   if (readOnly) parts.push('-c default_transaction_read_only=on');
   // Phase D (E-1): see ResolvedPgEnvironment.dispatchNotify. Writable sessions only; absent (not 'off') otherwise.

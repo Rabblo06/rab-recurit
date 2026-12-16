@@ -73,10 +73,16 @@ describeIfDb('AI access control (integration)', () => {
     expect((await kit.http().post('/rest/v1/ai/conversations').set(bearer(initial.token)).send({})).status).toBe(404);
   });
 
-  it('missing ai.use (a CEO whose role lacks it, or a per-user revoke) is refused with the uniform 404', async () => {
+  it('missing ai.use (a CEO role with neither the ai.use row nor the role-wide ai category, or a per-user revoke) is refused with the uniform 404', async () => {
     const org = await kit.factory.createOrganisation('ai-noperm');
     await setOrgAi(kit, org.id, true);
     const ceo = await kit.factory.createCeo(org, { permissions: ['schedule.view', 'attendance.view'] });
+    // §76a: a new CEO role holds the role-wide categories {settings, ai}, so ai.use reaches it without a role_permission row.
+    // The "role lacks it" case is a CEO role whose categories are cleared (only a migration / upgrade command, as crewflow).
+    await kit.owner.transaction(async (m) => {
+      await m.query(`SELECT set_config('role', 'crewflow', true), set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', '', true)`, [org.id]);
+      await m.query(`UPDATE core.role SET role_wide_categories = '{}' WHERE organisation_id = $1 AND key = 'ceo' AND workspace_id IS NULL`, [org.id]);
+    });
     await expectAllUnavailable(await kit.factory.login(ceo), randomUUID());
     const full = await aiOrganisation(kit, 'ai-revoke');
     await kit.owner.query(

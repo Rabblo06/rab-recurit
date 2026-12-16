@@ -101,7 +101,7 @@ describeIfDb('replacement-staff workflow (integration)', () => {
     return { organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId, role: 'manager' };
   }
 
-  async function createManager(organisationId: string, workspaceId: string, label: string): Promise<string> {
+  async function createManager(organisationId: string, workspaceId: string, label: string, type: (typeof ManagerType)[keyof typeof ManagerType] = ManagerType.INTERNAL): Promise<string> {
     return withContext({ organisationId, workspaceId, userId: randomUUID() }, async (manager) => {
       let role = await manager.findOne(Role, { where: { organisationId, key: 'manager' } });
       if (!role) {
@@ -126,8 +126,40 @@ describeIfDb('replacement-staff workflow (integration)', () => {
       });
       const userId = userResult.identifiers[0]!.id as string;
       await manager.insert(UserRole, { userId, roleId: role.id, organisationId });
-      await manager.insert(ManagerProfile, { organisationId, userId, type: ManagerType.INTERNAL, workspaceId });
+      await manager.insert(ManagerProfile, { organisationId, userId, type, workspaceId });
       return userId;
+    });
+  }
+
+  /** The manager_profile id of `userId` in `workspaceId` (superuser read). */
+  async function managerProfileId(userId: string, workspaceId: string): Promise<string> {
+    const rows = await adminDataSource.query<Array<{ id: string }>>(`SELECT id FROM core.manager_profile WHERE user_id = $1 AND workspace_id = $2`, [userId, workspaceId]);
+    return rows[0]!.id;
+  }
+
+  /** #334 L4: puts `staffProfileId` into the saved team pool of the Venue Manager profile `vmProfileId` (superuser write). */
+  async function addToTeamPool(organisationId: string, workspaceId: string, vmProfileId: string, staffProfileId: string): Promise<void> {
+    await adminDataSource.query(
+      `INSERT INTO ${businessTable(workspaceId, 'venue_manager_staff')} (organisation_id, workspace_id, manager_profile_id, staff_profile_id) VALUES ($1, $2, $3, $4)`,
+      [organisationId, workspaceId, vmProfileId, staffProfileId],
+    );
+  }
+
+  /** A second READY workspace of the SAME organisation (G5's shape), owned by a new manager of that organisation. */
+  async function seedSecondWorkspace(fx: OrgFixture, label: string): Promise<string> {
+    return withContext({ organisationId: fx.organisationId, workspaceId: null, userId: randomUUID() }, async (manager) => {
+      const hash = await passwordHashing.hash(FIXTURE_PASSWORD);
+      const userResult = await manager.insert(User, { organisationId: fx.organisationId, email: `${label}-${randomUUID()}@example.test`, passwordHash: hash, firstName: label, lastName: 'Owner', status: UserStatus.ACTIVE });
+      const userId = userResult.identifiers[0]!.id as string;
+      const managerRole = await manager.findOneByOrFail(Role, { organisationId: fx.organisationId, key: 'manager' });
+      await manager.insert(UserRole, { userId, roleId: managerRole.id, organisationId: fx.organisationId });
+      await manager.query(`SELECT set_config('rab.user_id', $1, true)`, [userId]);
+      const workspace = await manager.save(ManagerWorkspace, { organisationId: fx.organisationId, ownerUserId: userId, name: `${label} Workspace ${userId}`, subdomain: `${label}-${userId.slice(0, 8)}`, status: 'active' });
+      await provisionFixtureWorkspace(manager, workspace.id);
+      await manager.query(`SELECT set_config('search_path', $1, true)`, [businessSchema(workspace.id)]);
+      await manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspace.id]);
+      await manager.insert(ManagerProfile, { organisationId: fx.organisationId, userId, type: ManagerType.INTERNAL, workspaceId: workspace.id });
+      return workspace.id;
     });
   }
 
@@ -249,7 +281,7 @@ describeIfDb('replacement-staff workflow (integration)', () => {
   async function seedDeclinedOfferShift(
     fx: OrgFixture,
     decliningStaff: StaffFixture,
-    opts?: { startsAt?: Date; endsAt?: Date; offerStatus?: OfferStatusType; requiredCount?: number; filledCount?: number; assignedBy?: string | null; shiftStatus?: ShiftStatusType },
+    opts?: { startsAt?: Date; endsAt?: Date; offerStatus?: OfferStatusType; requiredCount?: number; filledCount?: number; assignedBy?: string | null; shiftStatus?: ShiftStatusType; createdBy?: string },
   ): Promise<DeclinedOfferFixture> {
     const startsAt = opts?.startsAt ?? new Date(Date.now() + 3 * 3600 * 1000);
     const endsAt = opts?.endsAt ?? new Date(startsAt.getTime() + 8 * 3600 * 1000);
@@ -265,7 +297,7 @@ describeIfDb('replacement-staff workflow (integration)', () => {
         filledCount: opts?.filledCount ?? 0,
         payRatePence: 1500,
         status: opts?.shiftStatus ?? ShiftStatus.OPEN,
-        createdBy: fx.managerUserId,
+        createdBy: opts?.createdBy ?? fx.managerUserId,
         workspaceId: fx.workspaceId,
       });
       const assignment = await manager.save(ShiftAssignment, {
@@ -698,6 +730,90 @@ describeIfDb('replacement-staff workflow (integration)', () => {
       const row = await requestFor(fx, fixture);
       expect(entryFor(row, own.staffProfileId)).toMatchObject({ eligible: true });
       expect(entryFor(row, foreign.staffProfileId)).toBeUndefined();
+    });
+
+    it("C6 (#334 L4, owner-approved §72): a shift a Venue Manager created lists that Venue Manager's team pool, never another Venue Manager's pool, another workspace's pool or the owner's other staff", async () => {
+      const fx = await seedOrgFixture('poolC6');
+      const vmUser = await createManager(fx.organisationId, fx.workspaceId, 'poolVm', ManagerType.VENUE);
+      const otherVmUser = await createManager(fx.organisationId, fx.workspaceId, 'poolVm2', ManagerType.VENUE);
+      const [vm, otherVm] = [await managerProfileId(vmUser, fx.workspaceId), await managerProfileId(otherVmUser, fx.workspaceId)];
+      const declining = await seedStaff(fx, 'declining');
+      const inPool = await seedStaff(fx, 'inPool');
+      const inPoolByVm = await seedStaff(fx, 'inPoolVmMade', { createdBy: vmUser });
+      const otherPool = await seedStaff(fx, 'otherPool');
+      const noPool = await seedStaff(fx, 'noPool');
+      await addToTeamPool(fx.organisationId, fx.workspaceId, vm, inPool.staffProfileId);
+      await addToTeamPool(fx.organisationId, fx.workspaceId, vm, inPoolByVm.staffProfileId);
+      await addToTeamPool(fx.organisationId, fx.workspaceId, otherVm, otherPool.staffProfileId);
+      // ANOTHER workspace of the same organisation, with a Venue Manager of its own and a pool of that workspace's staff (one
+      // manager profile per user, so it is another user).
+      const w2 = await seedSecondWorkspace(fx, 'poolC6w2');
+      const w2VmUser = await adminDataSource.query<Array<{ id: string }>>(
+        `INSERT INTO core."user" (organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'w2Vm', 'Manager', 'active') RETURNING id`,
+        [fx.organisationId, `w2vm-${randomUUID()}@example.test`],
+      );
+      await adminDataSource.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'venue', $3)`, [fx.organisationId, w2VmUser[0]!.id, w2]);
+      const w2User = await adminDataSource.query<Array<{ id: string }>>(
+        `INSERT INTO core."user" (organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'w2Pool', 'Staff', 'active') RETURNING id`,
+        [fx.organisationId, `w2pool-${randomUUID()}@example.test`],
+      );
+      const w2Profile = await adminDataSource.query<Array<{ id: string }>>(
+        `INSERT INTO ${businessTable(w2, 'staff_profile')} (organisation_id, workspace_id, user_id, staff_ref, employment_status, created_by) VALUES ($1, $2, $3, $4, 'active', $5) RETURNING id`,
+        [fx.organisationId, w2, w2User[0]!.id, `STF-w2-${randomUUID().slice(0, 8)}`, vmUser],
+      );
+      const w2Staff = { staffProfileId: w2Profile[0]!.id, userId: w2User[0]!.id };
+      await addToTeamPool(fx.organisationId, w2, await managerProfileId(w2VmUser[0]!.id, w2), w2Staff.staffProfileId);
+
+      const fixture = await seedDeclinedOfferShift(fx, declining, { createdBy: vmUser, assignedBy: vmUser });
+      await runReplacementStaffCycle(adminDataSource, tenantContext, notificationService, auditService);
+      const row = await requestFor(fx, fixture);
+      expect(row.status).toBe(ReplacementRequestStatus.AWAITING_APPROVAL);
+      expect(entryFor(row, inPool.staffProfileId)).toMatchObject({ eligible: true });
+      expect(entryFor(row, inPoolByVm.staffProfileId)).toMatchObject({ eligible: true });
+      expect(entryFor(row, otherPool.staffProfileId)).toBeUndefined();
+      expect(entryFor(row, noPool.staffProfileId)).toBeUndefined();
+      expect(entryFor(row, w2Staff.staffProfileId)).toBeUndefined();
+      expect(entryFor(row, declining.staffProfileId)).toBeUndefined();
+      expect(row.candidatesSnapshot.map((c) => c.staffProfileId).sort()).toEqual([inPool.staffProfileId, inPoolByVm.staffProfileId].sort());
+    });
+
+    it('C7 (#334 L4): a shift the owner created behaves as before: the owner-created staff only, a Venue Manager pool never widens it', async () => {
+      const fx = await seedOrgFixture('poolC7');
+      const vmUser = await createManager(fx.organisationId, fx.workspaceId, 'poolVm', ManagerType.VENUE);
+      const vm = await managerProfileId(vmUser, fx.workspaceId);
+      const declining = await seedStaff(fx, 'declining');
+      const own = await seedStaff(fx, 'ownStaff');
+      const pooledOwn = await seedStaff(fx, 'pooledOwn');
+      const vmMade = await seedStaff(fx, 'vmMadePooled', { createdBy: vmUser });
+      await addToTeamPool(fx.organisationId, fx.workspaceId, vm, pooledOwn.staffProfileId);
+      await addToTeamPool(fx.organisationId, fx.workspaceId, vm, vmMade.staffProfileId);
+      const fixture = await seedDeclinedOfferShift(fx, declining);
+      await runReplacementStaffCycle(adminDataSource, tenantContext, notificationService, auditService);
+      const row = await requestFor(fx, fixture);
+      expect(entryFor(row, own.staffProfileId)).toMatchObject({ eligible: true });
+      expect(entryFor(row, pooledOwn.staffProfileId)).toMatchObject({ eligible: true });
+      expect(entryFor(row, vmMade.staffProfileId)).toBeUndefined();
+    });
+
+    it('C8 (#334 L4, layer 4): the team pool is read only through the worker-only policy: the same read without rab.actor_type = worker, or with no tenant context, returns zero rows', async () => {
+      const fx = await seedOrgFixture('poolC8');
+      const vmUser = await createManager(fx.organisationId, fx.workspaceId, 'poolVm', ManagerType.VENUE);
+      const pooled = await seedStaff(fx, 'pooled');
+      await addToTeamPool(fx.organisationId, fx.workspaceId, await managerProfileId(vmUser, fx.workspaceId), pooled.staffProfileId);
+      const read = (bind: { org: string; ws: string; actor: string } | null) =>
+        dataSource.transaction(async (m) => {
+          if (bind) {
+            await m.query(
+              `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', '', true), set_config('rab.actor_type', $3, true)`,
+              [bind.org, bind.ws, bind.actor],
+            );
+          }
+          return m.query<Array<{ staff_profile_id: string }>>(`SELECT staff_profile_id FROM ${businessTable(fx.workspaceId, 'venue_manager_staff')}`);
+        });
+      expect((await read({ org: fx.organisationId, ws: fx.workspaceId, actor: 'worker' })).map((r) => r.staff_profile_id)).toEqual([pooled.staffProfileId]);
+      expect(await read({ org: fx.organisationId, ws: fx.workspaceId, actor: '' })).toEqual([]);
+      expect(await read(null)).toEqual([]);
+      expect(await read({ org: '', ws: '', actor: 'worker' })).toEqual([]);
     });
 
     it('C4: a legacy row with stored scores is shown without them, in NAME order (never the stored score order), and stays approvable', async () => {

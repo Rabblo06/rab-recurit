@@ -74,7 +74,7 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
   it('expire: one definer call (bounded 500) instead of SELECT+UPDATE on core."user"; one invite_expired audit per user, under the advisory lock', async () => {
     const h = harness({ usable: true, expired: [{ user_id: U(1), organisation_id: ORG }, { user_id: U(2), organisation_id: ORG }] });
     const result = await runAccountInviteCleanupCycle(h.dataSource as never, ON);
-    expect(h.statements[0]!.sql).toBe(`SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup'))`);
+    expect(h.statements[0]!.sql).toBe(`SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup')), set_config('jit', 'off', true)`);
     const expire = h.statements.find((s) => s.sql.includes('FROM core.worker_expire_account_invites('))!;
     expect(expire.sql).toBe('SELECT user_id, organisation_id FROM core.worker_expire_account_invites($1::integer)');
     expect(expire.params).toEqual([500]);
@@ -215,7 +215,7 @@ describe('account invite cleanup — legacy path (flag ON but the role cannot EX
     const h = harness({ usable: false });
     await runAccountInviteCleanupCycle(h.dataSource as never, ON);
     expect(h.statements.map((s) => s.sql)).toEqual([
-      `SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup'))`,
+      `SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup')), set_config('jit', 'off', true)`,
       expect.stringContaining('has_function_privilege'),
       MAIN_EXPIRE_SQL,
       MAIN_CLEANUP_SQL,
