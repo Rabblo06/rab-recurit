@@ -279,6 +279,10 @@ class QueuedPunch {
   String get idempotencyKey => entry.idempotencyKey;
   bool get isPending => state == QueuedPunchState.pending;
 
+  /// The server holds no record of this entry: waiting to send, too old to send, or parked. Only a server-`rejected`
+  /// entry is known to the server. Logout never deletes an unacknowledged entry without asking (security review M-1).
+  bool get isUnacknowledged => state != QueuedPunchState.rejected;
+
   QueuedPunch withState(
     QueuedPunchState state, {
     String? code,

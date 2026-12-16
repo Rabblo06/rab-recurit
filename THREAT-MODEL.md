@@ -10533,7 +10533,7 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
 ## M4 offline clock-in, staff phone (Flutter): punches stored on the device (branch feat/m4-mobile-offline-queue, 2026-11-21; no SQL; offline stays OFF, owner HARD RULE)
-- **What is new:** `packages/rab-mobile/lib/features/offline_sync/` can hold attendance punches (check-in, clock-in,
+- **What is new:** `packages/rab-mobile/lib/core/offline_sync/` (moved from `lib/features/offline_sync/` so the home and profile features use it through `core/`, never another feature; mobile-feature-to-feature import boundary) can hold attendance punches (check-in, clock-in,
   break start/end, clock-out) that could not reach the server, exactly as `docs/plans/m4-offline/DESIGN.md` §3 defines
   them, until they are sent to `POST /rest/v1/attendance/me/sync` (not built yet). Whose data: the signed-in staff
   member's own attendance evidence (shift id, the scanned QR text, an optional location fix, boot-clock readings and the
@@ -10590,6 +10590,60 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   sequence refused; unreadable queue never overwritten; update cannot add entries; sequence never reused, corrupt
   counter fails closed; concurrent appends; ticket capture window: same boot and <= 16 h only; boot clock channel fails
   closed), `test/offline_canonical_json_test.dart` (RFC 8785 sample, key order, numbers, escapes, refusals).
+
+## M4 offline clock-in, staff phone (Flutter): Clock In / Out fall back to the queue; fixed "not yet confirmed" card; logout guard (branch feat/m4-mobile-offline-wiring, on top of feat/m4-mobile-offline-queue, 2026-11-21; no SQL; offline stays OFF)
+- **What changes:** `AttendanceProvider.checkIn` / `clockIn` / `clockOut` may save the punch on the phone
+  (`OfflineSyncController.capture`) instead of showing "Connection lost", and the clock screen, Profile and logout
+  show what is saved. Whose data: the staff member's own attendance.
+- **Threats and controls:**
+  - *A dropped request recorded twice (once by the server, once from the queue).* Only a request that got NO response
+    is queued (socket / DNS / TLS / client error, or THIS CLIENT giving up waiting: `ApiTimeoutException`,
+    `TimeoutException`); any HTTP response, a 5xx or a server/proxy-sent 408 included, is shown as an error and never
+    queued (`isNoResponseFailure`; security review L2: a real 408 used to be indistinguishable from the client's own
+    timeout). When queueing is possible the online request carries an `Idempotency-Key` and the queued entry reuses the
+    same key (D17), so the server either reports the first attempt as applied or applies it once. With offline mode off
+    there is no key and no header: the request is byte-for-byte what it was before M4 (tested). `ApiClient.post` accepts
+    no extra header except `Idempotency-Key` (allowlist; anything else throws).
+  - *A fake or client-driven timer (CLAUDE.md "no mock production logic"; D10).* A saved punch never sets `active` or
+    any local attendance; the clock card shows a fixed "Clocked in 09:02 · Not yet confirmed" (`OfflinePendingCard`,
+    no `Timer`, tested to stay identical after 5 s) and the server timer appears only once the server confirms. The
+    09:02 is the server-anchored estimate at the tap, display only; it is never sent and never used as a time.
+  - *Punches arriving out of order.* While anything is waiting, a new punch is saved behind it instead of going online
+    first (so a clock-out never reaches the server before its clock-in). Every entry names its shift (never "the
+    current shift"); clock-out uses the open attendance's shift or the saved clock-in's.
+  - *Losing unsent punches on logout, or leaving them at rest (D18).* Logout from Profile is blocked while punches are
+    unsent: "Stay signed in" keeps them; "Discard and log out" deletes them (never sent; the manager is not told). With
+    nothing unsent, logout deletes whatever is left (refused / too-old results, the ticket) before signing out. Session
+    expiry does not delete the queue: it stays keyed to that user and is never readable by another account.
+    That decision is made on the STORED queue, re-read under the store's lock, never on memory alone: if start-up could
+    not read secure storage (memory empty) or the queue is unreadable, logout shows the guard and deletes nothing
+    unless the staff member explicitly discards (security review L3).
+    If that explicit discard itself fails (broken store), logout still runs; whatever could not be deleted stays keyed
+    to that user (re-review Low).
+  - *Server text in the UI.* Refusals are shown by code through `offline_messages.dart`; server text is never shown.
+- **Still off, by construction:** the controller is created per staff session but `mayQueue` needs the build flag,
+  `offline.enabled == true` from the server, a fresh ticket from this boot and an available device key; the shipped
+  signer is a placeholder that is never available, so every punch behaves exactly as before.
+- **Not built (later):** `break_start` / `break_end` capture exists in the model but no break UI ships in this app
+  yet; geofence-exit auto clock-out is never queued (D14); the sync client is the next PR.
+- **Tests:** `test/attendance_offline_queue_test.dart` (off: dropped connection = the old error, nothing saved, no
+  header, with and without a controller, server not enabling; on: success sends one request with a key; no response
+  and 408 save with the same key; 409/500/503 never saved; next punch saved behind the first without a request;
+  clock-out keeps the open server attendance untouched; offline check-in satisfies the Check In step without a server
+  time; a stale ticket refuses with "Connect once"), `test/offline_sync_controller_test.dart` (switches, ticket fetch
+  limit, capture contents and signature, reboot / 16 h refusal, UX dependency checks, signing failure stores nothing,
+  full queue, per-user isolation, 72 h too-old, dismiss, discard, logout clear), `test/offline_ui_test.dart` (fixed card,
+  no ticking, clock-out after a saved clock-in, saved clock-out disables the action; logout guard stay / discard / no
+  queue; banner and saved-actions rows, dismiss only for refused rows).
+- **Security review fix (2026-12-09, M-1).** Logout no longer deletes a punch the server never received. Before: only
+  `pending` blocked logout, so a punch marked too old (72 h) or parked (refused as malformed even alone) was deleted
+  silently at logout and the pay it carried was lost with no trace. Now `clearIfNothingUnsent` / `clearForLogout` keep
+  the queue while any entry is pending, too old or parked (`QueuedPunch.isUnacknowledged`), and the guard asks ("could
+  not be sent. Tell your manager ... If you log out now it will be discarded"); only the explicit discard deletes them.
+  Server-refused results (the server has them) are still deleted without asking. `hasUnsent` (new punches saved after the
+  waiting ones) is unchanged. Tests: a too-old and a parked punch block logout until discardAll; refused-only clears.
+- **Residual (review L-1).** A Keystore reset (`resetOnError`) wipes secure storage, unsent punches included, without
+  warning; the logout guard then sees an empty queue. Tracked for the sync PR; the server never received them either way.
 ## M4 offline clock-in kill switch, enforced off (branch feat/m4-offline-kill-switch, 2026-11-21; no SQL)
 - **Owner HARD RULE (2026-11-21).** Offline clock-in stays OFF in production and at every venue until M5 payroll adjustments
   exist AND `/attendance/me/sync` has been pen-tested (docs/plans/m4-offline/DESIGN.md, ROLLOUT-CHECKLIST.md). Reason (D12):
