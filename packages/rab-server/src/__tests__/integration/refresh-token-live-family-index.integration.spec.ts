@@ -140,6 +140,9 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
   /** Without the new index: dropped inside the rolled-back transaction (superuser; the lock ends with the savepoint). */
   const withoutIndex = async <T>(body: () => Promise<T>): Promise<T> =>
     inSavepoint(async () => {
+      // ACCESS EXCLUSIVE on core.refresh_token until the savepoint ends: fail fast rather than wait behind (or block) another
+      // session sharing this database.
+      await admin.query(`SET LOCAL lock_timeout = '5s'`);
       await admin.query(`DROP INDEX core.${INDEX}`);
       return body();
     });
@@ -261,6 +264,9 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
     // eslint-disable-next-line no-console
     if (report.length) console.log(`refresh_token family checks (${FAMILIES} families x ${ROUNDS} rows):\n${report.join('\n')}`);
     await admin?.query('ROLLBACK').catch(() => undefined);
+    // ANALYZE writes relpages/reltuples in place (not undone by the rollback): refresh them for the suites that follow.
+    await admin?.query('ANALYZE core.refresh_token').catch(() => undefined);
+    await admin?.query('ANALYZE core.user_session').catch(() => undefined);
     await admin?.end().catch(() => undefined);
   });
 
@@ -339,6 +345,23 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
       expect(before.scans.reduce((n, s) => n + s.buffers, 0)).toBeGreaterThan(after.scans.reduce((n, s) => n + s.buffers, 0));
     },
   );
+
+  it('denial is unchanged with the index: once the live row is revoked, resolve_membership_for_session finds nothing and both checks refuse', async () => {
+    await inSavepoint(async () => {
+      // Revoke the family's one live row (superuser fixture write), then ask as the executing roles.
+      await admin.query(`SET LOCAL session_replication_role = replica`);
+      await admin.query(`UPDATE core.refresh_token SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL`, [FAMILY]);
+      await admin.query(`SET LOCAL session_replication_role = origin`);
+      await admin.query('SET LOCAL ROLE crewflow_owner');
+      const resolved = await admin.query('SELECT user_id, organisation_id, workspace_id FROM core.resolve_membership_for_session($1)', [FAMILY]);
+      expect(resolved.rows).toEqual([]);
+      await admin.query(bindGucsSql(), [ORG, '', USER, '', '']);
+      const service = new SessionValidityService({ get: () => false } as unknown as EnvironmentService);
+      const manager = { query: async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows };
+      await expect(service.assertActive(manager as never, { userId: USER, organisationId: ORG, sid: FAMILY })).rejects.toThrow('Please sign in again.');
+      await expect(service.assertActiveReadOnly(manager as never, { userId: USER, organisationId: ORG, sid: FAMILY })).rejects.toThrow('Please sign in again.');
+    });
+  });
 
   it('the seeded session is really live for the runtime login: assertActive (real statement, no EXPLAIN) accepts it', async () => {
     await inSavepoint(async () => {

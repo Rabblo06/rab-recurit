@@ -1,25 +1,27 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * Backend speed work, Step 1 (owner brief 2026-12-17; SQL owner-approved verbatim): refresh_token_live_family_idx, a partial
- * index on core.refresh_token (family_id) WHERE revoked_at IS NULL.
+ * Slow-after-days fix (load test 2026-12-17): the per-request session check slows down as a session gets older.
  *
- * Every authenticated request checks that its session's refresh-token family is still live (`family_id = sid AND
- * revoked_at IS NULL AND family_expires_at > now()`): twice inside core.resolve_membership_for_session (SECURITY DEFINER,
- * rab_secure_owner) and once more in SessionValidityService.assertActive (the runtime login). Each 15-minute refresh
- * rotation leaves one more REVOKED row in the family, and the only index with family_id led to every row of the family,
- * so the check read the whole history of the session: a 10-day session read ~325 pages per check instead of ~3. The
- * partial index holds only the live rows (one per family in normal operation), so the probe no longer grows with the
- * session's age. revokeFamily (`family_id = $1 AND revoked_at IS NULL`) and the Devices list's EXISTS use it too.
+ * session-validity.service.ts checks, on EVERY authenticated request (the `live` CTE; core.resolve_membership_for_session
+ * runs the same family predicate twice more, as rab_secure_owner), that the token family still has a live member:
+ *   SELECT 1 FROM core.refresh_token WHERE family_id = $1 AND user_id = … AND organisation_id = …
+ *     AND revoked_at IS NULL AND family_expires_at > now() LIMIT 1
+ * A refresh (every ~15 minutes while an app is open) revokes the old row and inserts a new one in the SAME family
+ * (refresh-token.service.ts rotate), and dead rows are kept 181 days (token-cleanup). The only family index,
+ * refresh_token_family_idx (family_id), returns every row the family ever had, so the check reads one heap page per
+ * refresh the session has ever done:
+ *   - new session (1 row):            5 buffers, 0.05 ms
+ *   - 10-day session (321 rows):    325 buffers, 1.39 ms   (×2 per request; 90-day sessions ~2,900 rows)
+ *   - with this index, any age:       3 buffers, 0.03 ms
+ * End to end (realistic k6, 900 people on screen, 2 vCPU): fresh sessions p95 210 ms / p99 303 ms; the same load with
+ * 10-day sessions p95 1,127 ms / p99 1,839 ms.
  *
- * core.refresh_token is a pre-auth table owned by rab_secure_owner (FORCE RLS since M-T1); the index is owned by the table
- * owner. Same CONCURRENTLY / INVALID-retry handling and `transaction = false` as RefreshTokenReplacedByIndex1786721450000,
- * with LoadTestListIndexes1786724310000's refusal: up() REFUSES to run inside a transaction (no plain-CREATE fallback: it
- * would hold a SHARE lock on core.refresh_token for the build and block every login and refresh); only down() keeps the
- * plain locking DROP when TypeORM forces a transaction (migration:revert). An INVALID leftover of a failed concurrent build
- * is dropped (CONCURRENTLY) and rebuilt; the build must end VALID or the migration throws (and stays unrecorded, so the
- * next run retries). Listed in NON_TRANSACTIONAL_MIGRATIONS. No table, column, RLS, FORCE, grant, ownership, function or
- * template change. Not in production-migration-approval.ts: production approval is a separate owner gate.
+ * Partial on the live rows only: a family has at most one non-revoked row, so the index stays one entry per live
+ * session however long the history. It changes no policy, function, trigger, grant or RLS flag; it adds a read path
+ * only. Owned by the table owner like every core.refresh_token index. Same CONCURRENTLY-only / INVALID-retry handling and
+ * `transaction = false` as LoadTestListIndexes1786724310000. Listed in NON_TRANSACTIONAL_MIGRATIONS. Not in
+ * production-migration-approval.ts: production approval is a separate owner gate.
  */
 const INDEXES: ReadonlyArray<{ name: string; definition: string }> = Object.freeze([
   { name: 'refresh_token_live_family_idx', definition: 'ON core.refresh_token (family_id) WHERE revoked_at IS NULL' },
@@ -32,9 +34,8 @@ export class RefreshTokenLiveFamilyIndex1786724340000 implements MigrationInterf
   transaction = false;
 
   public async up(queryRunner: QueryRunner): Promise<void> {
-    // Never the plain locking form here: inside a forced transaction (e.g. a CLI run with `-t all`) CREATE INDEX would hold
-    // a SHARE lock on core.refresh_token for the whole build and block every login, refresh and logout. Refuse instead; the
-    // migration stays unrecorded and the normal (non-transactional) run builds it CONCURRENTLY.
+    // Never the plain locking form (same rule as LoadTestListIndexes1786724310000): inside a forced transaction a plain
+    // CREATE INDEX would hold a SHARE lock on core.refresh_token for the whole build and block every login and refresh.
     if (queryRunner.isTransactionActive) {
       throw new Error(`${this.name} must run outside a transaction (CREATE INDEX CONCURRENTLY); refusing the locking form on core.refresh_token`);
     }
