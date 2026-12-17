@@ -15,7 +15,10 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
  *   - a write after the folded read-only flag fails with 25006 (INSERT, UPDATE of zero rows, inside a SAVEPOINT too), and
  *     the same write without the option does not;
  *   - a poisoned session (a session-level role left behind and COMMITTED) never reaches the next tenant transaction:
- *     reset by the checkout hook, and by the per-transaction RESET ROLE alone when no hook is installed;
+ *     reset by the checkout hook, and by the per-transaction role reset alone when no hook is installed. TO-1 (owner
+ *     2026-12-17): that per-transaction reset is folded into the binding SELECT and is transaction-local, so it is proved
+ *     here for every binder shape, together with what transaction-local means (the session role is back after COMMIT and
+ *     ROLLBACK, which is what the checkout reset is for). CI runs this file on PG 16, 17 and 18;
  *   - injection payloads sent as role / organisationId / userId are bound values: search_path stays 'core', nothing
  *     session-scoped changes, the session stays the login.
  * Skipped (NOT a pass) unless TEST_DATABASE_URL is the owner login.
@@ -50,8 +53,12 @@ function makeDataSource(): DataSource {
 }
 // Only WS_CTX reaches the resolver: it answers the derived name a READY workspace would have (no business table is read
 // here; every statement is core-qualified). Any other workspace is refused loudly.
+// M5: the binders call resolveAndBindSearchPath; this stub answers like a routing-cache hit (no registry row exists here),
+// so the binder sets search_path with its own statement.
 const resolver = {
   resolve: async (_m: unknown, workspaceId: string) => (workspaceId === WS ? workspaceSchemaName(WS) : Promise.reject(new Error('unexpected workspace'))),
+  resolveAndBindSearchPath: async (_m: unknown, workspaceId: string) =>
+    workspaceId === WS ? { schema: workspaceSchemaName(WS), searchPathBound: false } : Promise.reject(new Error('unexpected workspace')),
 } as unknown as SchemaResolverService;
 
 suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 1)', () => {
@@ -186,7 +193,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
     expect(inside).toMatchObject({ pid: baseline.pid, cu: 'crewflow_owner', su: 'crewflow_owner' });
   });
 
-  it('poisoned session, layer 2 alone (no checkout hook): the per-transaction RESET ROLE still resets it', async () => {
+  it('poisoned session, layer 2 alone (no checkout hook): the per-transaction role reset still resets it', async () => {
     const bare = makeDataSource();
     // Built BEFORE initialize: the constructor installs the checkout hook only on an initialized DataSource.
     const layer2Only = new TenantContextService(bare, resolver);
@@ -203,6 +210,77 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
       await bare.query('RESET ROLE').catch(() => undefined);
       await bare.destroy();
     }
+  });
+
+  describe('TO-1: the role reset folded into the binding SELECT (transaction-local), on a poisoned connection with no checkout hook', () => {
+    let bare: DataSource;
+    let layer2Only: TenantContextService;
+    const poison = async () => {
+      await bare.transaction(async (m) => {
+        await m.query(`SELECT set_config('role', 'rab_secure_owner', false)`);
+      });
+      expect((await snapshot(bare)).cu).toBe('rab_secure_owner'); // control: the poisoned role survives COMMIT and the checkout
+    };
+    beforeAll(async () => {
+      bare = makeDataSource();
+      layer2Only = new TenantContextService(bare, resolver); // built BEFORE initialize: no checkout hook
+      await bare.initialize();
+    });
+    afterAll(async () => {
+      await bare?.query('RESET ROLE').catch(() => undefined);
+      await bare?.destroy();
+    });
+    afterEach(async () => {
+      await bare.query('RESET ROLE');
+    });
+
+    it.each([
+      ['runInTenantContext, no workspace', () => layer2Only.runInTenantContext(CTX, (m) => snapshot(m))],
+      ['runInTenantContext, no workspace, readOnly', () => layer2Only.runInTenantContext(CTX, (m) => snapshot(m), { readOnly: true })],
+      ['runInWorkspaceContext', () => layer2Only.runInWorkspaceContext(WS_CTX, (m) => snapshot(m))],
+      ['runInWorkspaceContext, readOnly', () => layer2Only.runInWorkspaceContext(WS_CTX, (m) => snapshot(m), { readOnly: true })],
+      ['useReplica (no replica: primary, READ ONLY from the bind, M7)', () => layer2Only.runInTenantContext(CTX, (m) => snapshot(m), { useReplica: true })],
+      ['Admin Inspect (its own SET TRANSACTION READ ONLY first)', () => layer2Only.runInTenantContext({ ...CTX, inspectedBy: 'admin-1' } as never, (m) => snapshot(m))],
+      ['bindCoreIdentityGucs', () => bare.transaction(async (m) => (await layer2Only.bindCoreIdentityGucs(m, CTX), snapshot(m)))],
+    ] as const)('%s: the callback runs as the login; after COMMIT the session role is the poisoned one again (transaction-local)', async (_label, run) => {
+      await poison();
+      const inside = await run();
+      expect(inside).toMatchObject({ cu: 'crewflow_owner', su: 'crewflow_owner' });
+      // Transaction-local: the reset reverted at COMMIT. Layer 1 (the checkout RESET ROLE, absent here on purpose) is what
+      // cleans the connection itself; every tenant transaction resets again (next case).
+      expect((await snapshot(bare)).cu).toBe('rab_secure_owner');
+    });
+
+    it('every transaction resets again on the same poisoned connection, and after ROLLBACK the session role is back too', async () => {
+      await poison();
+      for (let i = 0; i < 3; i++) expect((await layer2Only.runInTenantContext(CTX, (m) => snapshot(m))).cu).toBe('crewflow_owner');
+      const boom = new Error('roll back');
+      await expect(
+        layer2Only.runInTenantContext(CTX, async (m) => {
+          expect((await snapshot(m)).cu).toBe('crewflow_owner');
+          throw boom;
+        }),
+      ).rejects.toBe(boom);
+      expect((await snapshot(bare)).cu).toBe('rab_secure_owner');
+    });
+
+    it('the reset and the identity check are ONE statement: no RESET ROLE is sent, and the bind itself already reads the login', async () => {
+      await poison();
+      const sent: string[] = [];
+      const seen = await bare.transaction(async (m) => {
+        const query = m.query.bind(m);
+        m.query = ((sql: string, params?: unknown[]) => {
+          sent.push(sql);
+          return query(sql, params);
+        }) as typeof m.query;
+        await layer2Only.bindCoreIdentityGucs(m, CTX);
+        return snapshot(m);
+      });
+      expect(sent).toHaveLength(2); // the bind, then the snapshot above
+      expect(sent[0]).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', 'none', true\), /);
+      expect(sent).not.toContain('RESET ROLE');
+      expect(seen.cu).toBe('crewflow_owner');
+    });
   });
 
   it.each(["'; DROP SCHEMA core CASCADE; --", "x'); SET ROLE rab_secure_owner; --", "' OR '1'='1", 'core, public', 'workspace_x, core'])(
