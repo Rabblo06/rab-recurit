@@ -14512,8 +14512,16 @@ Regression:   auth.service.single-connection.spec.ts and
 - **Unchanged:** all five enforcement layers; FORCE RLS and the transaction-local tenant binding in every transaction;
   `current_user = session_user`; the checkout reset; Admin Inspect's READ ONLY; the REPEATABLE READ snapshot and its 40001
   retry; the bump threshold (5 minutes) and its UPDATE; `bindMaintenanceSessionGucs` (byte-identical, no role reset).
+- **Layer 1 fails closed (lead decision 2026-12-17, from the security review of this change).** Since layer 2 is
+  transaction-local, the checkout `RESET ROLE` is the only control that cleans the connection itself. If it fails, the
+  client is ended inside the reset's own callback (Terminate goes out before the caller's first statement, so PostgreSQL
+  runs nothing after the failed reset), the caller's statements fail with "Connection terminated", and pg-pool drops the
+  client on release; the next checkout gets a new backend. Before, the failure was only logged and the connection was used.
+  Nothing is retried (an outage gives errors, not a retry storm). No new SQL statement.
+  Tests: `session-role-reset.spec.ts`, `checkout-role-reset-fail-closed.integration.spec.ts` (pg Pool and TypeORM: a
+  checkout whose reset fails with 25P02 never yields a usable connection; a backend killed while idle).
 - **Residual.** Named in TO-1 (CLAUDE.md): a poisoned role reappears on the connection after each tenant transaction until
-  the next checkout, exactly where layer 1 already acts. `MEMBERSHIP_BIND_SQL` is exported for tests; it is not pinned to
+  the next checkout, exactly where layer 1 acts, and layer 1 now refuses the connection when it cannot reset it. `MEMBERSHIP_BIND_SQL` is exported for tests; it is not pinned to
   its callers by `tenant-binder-callers.spec.ts` (its parameters are a session id and a filter, it binds no actor type).
 - **Tests:** `tenant-context.service.spec.ts`, `tenant-context.replica.spec.ts`, `schema-resolver.service.spec.ts` (M5,
   every refusal code identical to `resolve()`), `business-tables.spec.ts`, `jit-off.spec.ts`,

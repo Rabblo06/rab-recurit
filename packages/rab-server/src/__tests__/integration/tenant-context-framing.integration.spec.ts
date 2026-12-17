@@ -18,7 +18,8 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
  *     reset by the checkout hook, and by the per-transaction role reset alone when no hook is installed. TO-1 (owner
  *     2026-12-17): that per-transaction reset is folded into the binding SELECT and is transaction-local, so it is proved
  *     here for every binder shape, together with what transaction-local means (the session role is back after COMMIT and
- *     ROLLBACK, which is what the checkout reset is for). CI runs this file on PG 16, 17 and 18;
+ *     ROLLBACK, which is what the checkout reset is for). CI runs this file on PG 16 (ci-server) and on PG 16, 17 and 18
+ *     (ci-twenty-tests, "TO-1 role reset" step);
  *   - injection payloads sent as role / organisationId / userId are bound values: search_path stays 'core', nothing
  *     session-scoped changes, the session stays the login.
  * Skipped (NOT a pass) unless TEST_DATABASE_URL is the owner login.

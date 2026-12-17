@@ -165,10 +165,15 @@ structural changes.
                 PostgreSQL ever read current_user before the inner
                 set_config, the check sees the un-reset role and refuses
                 (availability, never escalation).
-    Mitigation: Layer 1 (session-role-reset.ts) is unchanged, and so is the
-                current_user = session_user check. Poisoned-connection tests
-                (tenant-context-framing, auth-security-snapshot integration
-                specs) run in CI on PG 16, 17 and 18. They cover every binder
+    Mitigation: Layer 1 (session-role-reset.ts) still resets on every
+                checkout and now fails closed: if that reset fails, the
+                client is ended before the caller's first statement and
+                dropped by the pool (lead decision 2026-12-17). The
+                current_user = session_user check is unchanged.
+                Poisoned-connection tests (tenant-context-framing,
+                auth-security-snapshot, checkout-role-reset-fail-closed
+                integration specs) run in CI on PG 16, 17 and 18
+                (ci-twenty-tests "TO-1 role reset" step). They cover every binder
                 shape, the M2 statement, and the reverts after COMMIT and
                 ROLLBACK. Measured identical on PG 16.15, 17.12 and 18.6. If a
                 version behaves differently, that version keeps the separate

@@ -411,7 +411,9 @@ describeIfDb('AuthSecuritySnapshotService — consolidated security snapshot cor
       const [{ login }] = (await dataSource.query(`SELECT session_user::text AS login`)) as Array<{ login: string }>;
       if (login !== 'crewflow_owner') {
         // Only the owner login can hold another role; the runtime login has nothing to poison. Covered for the binders on
-        // every PG version by tenant-context-framing.integration.spec.ts (owner login).
+        // every PG version by tenant-context-framing.integration.spec.ts (owner login). The CI step that proves TO-1 on
+        // PG 16 / 17 / 18 sets TO1_REQUIRE_OWNER_LOGIN=true, so there a non-owner login fails instead of passing silently.
+        if (process.env.TO1_REQUIRE_OWNER_LOGIN === 'true') throw new Error(`TO1_REQUIRE_OWNER_LOGIN: the login is ${login}, not crewflow_owner`);
         console.warn('[layer 1 M2 poison] not the owner login: the poisoned-role half is not exercised here (NOT a pass).'); // eslint-disable-line no-console
         return;
       }
