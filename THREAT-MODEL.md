@@ -10532,6 +10532,249 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
 - **Residual:** anyone with write access can push a `rab/v*` tag (no tag ruleset). On a commit of `main` that only
   drafts a release; a publish still needs a person to publish it and a `release` reviewer's approval.
 
+## M4 offline clock-in, staff phone (Flutter): punches stored on the device (branch feat/m4-mobile-offline-queue, 2026-11-21; no SQL; offline stays OFF, owner HARD RULE)
+- **What is new:** `packages/rab-mobile/lib/core/offline_sync/` (moved from `lib/features/offline_sync/` so the home and profile features use it through `core/`, never another feature; mobile-feature-to-feature import boundary) can hold attendance punches (check-in, clock-in,
+  break start/end, clock-out) that could not reach the server, exactly as `docs/plans/m4-offline/DESIGN.md` §3 defines
+  them, until they are sent to `POST /rest/v1/attendance/me/sync` (not built yet). Whose data: the signed-in staff
+  member's own attendance evidence (shift id, the scanned QR text, an optional location fix, boot-clock readings and the
+  server-signed offline ticket).
+- **Threats and controls:**
+  - *Lost or stolen phone reads the queue.* The queue is one JSON value per user in the app's single secure storage
+    (`appSecureStorage`: Android AES-GCM data key wrapped by an Android Keystore RSA key; iOS Keychain
+    `AfterFirstUnlockThisDeviceOnly`, never synchronised), device-only and out of backups (`android:allowBackup="false"`),
+    wiped on a reinstall by `SecureStorageBootstrap`. It holds no name, no token, no money and no server-derived field.
+    It is capped at 30 entries / 48 KB per user (a 31st capture or a larger queue is refused and nothing is written),
+    acknowledged entries are deleted, and an empty queue deletes the stored value. No new dependency (no database, no
+    file store).
+  - *Editing the queue on the phone to change a time, a shift or the QR.* Entries are immutable and carry a signature
+    over the RFC 8785 canonical JSON of every other field (`canonical_json.dart`, tested against the RFC sample); the
+    server rejects any change (`SIGNATURE_INVALID`). The phone never decides a time: it records boot-clock readings and
+    a ticket; the server bounds the time (DESIGN §4, `@rab/shared` `offline-punch-time.ts`) and the phone never computes
+    worked minutes or pay (`duration.ts` stays the only place).
+  - *Another user on the same phone sends or sees someone else's punches.* The queue and ticket are keyed by user id
+    (`rab.offline.queue.<userId>`); a different user never reads or sends them (the server would also reject the ticket
+    subject).
+  - *Replaying or reordering entries.* `clientSeq` is a per-install counter written before use and never reused; an
+    unreadable counter fails closed (no capture) rather than restarting. Each entry has a UUID v4 idempotency key; the
+    store refuses a duplicate key or sequence number. Replay order is `clientSeq`.
+  - *A corrupted queue silently losing a punch.* An unreadable queue is reported (`unreadable`), never overwritten by a
+    new capture and never silently dropped; only an explicit dismissal deletes it.
+  - *Deep-sleep clock drift inflating pay.* Elapsed time comes from a `rab/boot_clock` channel
+    (`SystemClock.elapsedRealtime()`, counts deep sleep), never Dart's `Stopwatch` (stops in deep sleep, which would make
+    a punch look earlier). No reading = no capture.
+  - *Passing a reboot off as the same boot session (security review M1).* The boot identity is the kernel's random
+    per-boot UUID (`/proc/sys/kernel/random/boot_id`), which no user, app or adb shell can write; an unreadable or
+    malformed value refuses the reading (no capture). It was `Settings.Global.BOOT_COUNT`, which `adb shell settings put
+    global boot_count N` rewrites without root, letting a rebooted phone whose uptime caught up with the ticket reading
+    anchor a late clock-in near the ticket time. The server-side backstop (reject `TIME_UNTRUSTED` when the wall-clock and
+    boot-clock deltas disagree in the pay-adding direction) is a ROLLOUT-CHECKLIST precondition.
+  - *A jammed queue.* The 30-entry / 48 KB limits are enforced on a new capture only; sync outcomes and dismissals
+    (which only remove entries or set a code) never fail on them, and server-supplied codes and reasons are capped at
+    49 / 32 characters before they are stored (security review L4).
+  - *Keystore failure wiping the queue.* The shared secure-storage configuration uses `resetOnError: true` (Android): if
+    the Keystore key cannot decrypt (for example after some OS or lock-screen changes), the plugin deletes the stored
+    values, the offline queue included. Unsent punches are then lost on the phone (never sent; the manager sees no
+    receipt). Accepted: the same setting protects tokens, and the alternative is an unreadable store that blocks the app.
+  - *A rooted phone.* Each entry carries `integrity.rootedSignal` (DESIGN §3.2, §6.4): a cheap `su`-binary check on
+    Android (`integrity_signal.dart`), client-asserted, recorded by the server as a flag and never used to block.
+- **Still off, by construction:** nothing can be queued unless (1) the build was made with
+  `--dart-define=OFFLINE_ATTENDANCE=true` (default false), (2) the server's last `GET /attendance/me/active` said
+  `offline.enabled == true`, (3) a ticket from this boot, received under 16 h ago, is held, and (4) a registered device
+  key can sign. The device key and its registration route do not exist yet, so the signer is a placeholder that is never
+  available (`UnavailableEntrySigner`): on a real phone the queue stays empty.
+- **Residual:** a rooted phone can read secure storage and see its own queued punches (its own data); it still cannot
+  forge a valid signature once the Keystore key exists, and the server bounds every time to the schedule (D3). The
+  boot-clock channel's values are client-asserted; the server treats them as bounded evidence, not as truth.
+- **Tests:** `test/offline_queue_store_test.dart` (forbidden fields never written; signed payload = canonical JSON
+  minus `sig`; per-user keys; replay order; 31st entry and 48 KB refused with nothing written; duplicate key or
+  sequence refused; unreadable queue never overwritten; update cannot add entries; sequence never reused, corrupt
+  counter fails closed; concurrent appends; ticket capture window: same boot and <= 16 h only; boot clock channel fails
+  closed), `test/offline_canonical_json_test.dart` (RFC 8785 sample, key order, numbers, escapes, refusals).
+
+## M4 offline clock-in, staff phone (Flutter): Clock In / Out fall back to the queue; fixed "not yet confirmed" card; logout guard (branch feat/m4-mobile-offline-wiring, on top of feat/m4-mobile-offline-queue, 2026-11-21; no SQL; offline stays OFF)
+- **What changes:** `AttendanceProvider.checkIn` / `clockIn` / `clockOut` may save the punch on the phone
+  (`OfflineSyncController.capture`) instead of showing "Connection lost", and the clock screen, Profile and logout
+  show what is saved. Whose data: the staff member's own attendance.
+- **Threats and controls:**
+  - *A dropped request recorded twice (once by the server, once from the queue).* Only a request that got NO response
+    is queued (socket / DNS / TLS / client error, or THIS CLIENT giving up waiting: `ApiTimeoutException`,
+    `TimeoutException`); any HTTP response, a 5xx or a server/proxy-sent 408 included, is shown as an error and never
+    queued (`isNoResponseFailure`; security review L2: a real 408 used to be indistinguishable from the client's own
+    timeout). When queueing is possible the online request carries an `Idempotency-Key` and the queued entry reuses the
+    same key (D17), so the server either reports the first attempt as applied or applies it once. With offline mode off
+    there is no key and no header: the request is byte-for-byte what it was before M4 (tested). `ApiClient.post` accepts
+    no extra header except `Idempotency-Key` (allowlist; anything else throws).
+  - *A fake or client-driven timer (CLAUDE.md "no mock production logic"; D10).* A saved punch never sets `active` or
+    any local attendance; the clock card shows a fixed "Clocked in 09:02 · Not yet confirmed" (`OfflinePendingCard`,
+    no `Timer`, tested to stay identical after 5 s) and the server timer appears only once the server confirms. The
+    09:02 is the server-anchored estimate at the tap, display only; it is never sent and never used as a time.
+  - *Punches arriving out of order.* While anything is waiting, a new punch is saved behind it instead of going online
+    first (so a clock-out never reaches the server before its clock-in). Every entry names its shift (never "the
+    current shift"); clock-out uses the open attendance's shift or the saved clock-in's.
+  - *Losing unsent punches on logout, or leaving them at rest (D18).* Logout from Profile is blocked while punches are
+    unsent: "Stay signed in" keeps them; "Discard and log out" deletes them (never sent; the manager is not told). With
+    nothing unsent, logout deletes whatever is left (refused / too-old results, the ticket) before signing out. Session
+    expiry does not delete the queue: it stays keyed to that user and is never readable by another account.
+    That decision is made on the STORED queue, re-read under the store's lock, never on memory alone: if start-up could
+    not read secure storage (memory empty) or the queue is unreadable, logout shows the guard and deletes nothing
+    unless the staff member explicitly discards (security review L3).
+    If that explicit discard itself fails (broken store), logout still runs; whatever could not be deleted stays keyed
+    to that user (re-review Low).
+  - *Server text in the UI.* Refusals are shown by code through `offline_messages.dart`; server text is never shown.
+- **Still off, by construction:** the controller is created per staff session but `mayQueue` needs the build flag,
+  `offline.enabled == true` from the server, a fresh ticket from this boot and an available device key; the shipped
+  signer is a placeholder that is never available, so every punch behaves exactly as before.
+- **Not built (later):** `break_start` / `break_end` capture exists in the model but no break UI ships in this app
+  yet; geofence-exit auto clock-out is never queued (D14); the sync client is the next PR.
+- **Tests:** `test/attendance_offline_queue_test.dart` (off: dropped connection = the old error, nothing saved, no
+  header, with and without a controller, server not enabling; on: success sends one request with a key; no response
+  and 408 save with the same key; 409/500/503 never saved; next punch saved behind the first without a request;
+  clock-out keeps the open server attendance untouched; offline check-in satisfies the Check In step without a server
+  time; a stale ticket refuses with "Connect once"), `test/offline_sync_controller_test.dart` (switches, ticket fetch
+  limit, capture contents and signature, reboot / 16 h refusal, UX dependency checks, signing failure stores nothing,
+  full queue, per-user isolation, 72 h too-old, dismiss, discard, logout clear), `test/offline_ui_test.dart` (fixed card,
+  no ticking, clock-out after a saved clock-in, saved clock-out disables the action; logout guard stay / discard / no
+  queue; banner and saved-actions rows, dismiss only for refused rows).
+
+## M4 offline clock-in, staff phone (Flutter): sync client for POST /attendance/me/sync (branch feat/m4-mobile-offline-sync, on top of feat/m4-mobile-offline-wiring, 2026-11-21; no SQL; offline stays OFF; the endpoint is not built yet)
+- **What is new:** `OfflineSyncClient` + `OfflineSyncController.syncNow` send saved punches to the DESIGN §7.2 contract
+  (`{entries: [...]}` → `{serverNow, results[], offlineTicket}`). Exercised only in tests against a mocked server; with
+  offline off nothing is ever saved, so nothing is ever sent.
+- **Threats and controls:**
+  - *Deleting a punch the server never recorded.* An entry is deleted only on a per-item `applied` / `duplicate` /
+    `replayed` (without a code) for a key that was in that request. A rejected entry is kept (with its code) until the
+    staff member dismisses it; an unanswered entry, an unknown outcome, a malformed 200 body, or any error keeps the
+    entry pending. A rejection code that is not `^[A-Z][A-Z_]{2,48}$` is stored as `UNKNOWN` (server text is never
+    shown).
+  - *Sending someone else's punches / sending across sessions.* The controller only reads the signed-in user's queue
+    (keyed by user id); the shared `ApiClient` attaches the current session's token, refreshes once on a 401 and never
+    replays a request across a logout (CF-36 / P0.1 generation checks). A dead session stops the run with every entry
+    kept for that user only.
+  - *Punches overtaking each other (security review L5).* The run stops at the first entry a response leaves
+    unanswered (also inside a 400 one-at-a-time resend), so nothing later in `clientSeq` order is sent before it. An
+    online punch never overtakes saved ones: when it cannot be saved behind them (offline now off, ticket expired, no
+    device key), the saved ones are sent first. That never stops online punching (re-review M): the punch is held back
+    only when the send found genuinely no connection (the online request would fail too). A flag-off build, a sync
+    route answering 5xx / 403 / 404 / 429, or an unanswered entry lets the punch go online (the server decides; out of
+    order can only pay less, D3). Saved actions has a visible "Discard saved actions" button, with confirmation, as
+    the way out when saved actions can never be sent.
+  - *Sending in the wrong session, or from a flag-off build (security review L6).* Before every request the session
+    user stored by the API client must equal the queue's user (fails closed when unknown), closing the account-switch
+    window. A build without the offline flag never calls the sync endpoint, even for leftovers (they stay visible and
+    the logout guard offers the explicit discard).
+  - *Hammering the server / retry storms.* One request at a time (single-flight), at most 25 entries, `clientSeq` order;
+    429 waits for `Retry-After` (60 s default, capped at 15 min) even for "Send now";
+    5xx / 403 / 404 / network / timeout back off exponentially 1 s → 5 min (reset on success). A 400 or 413 for a batch
+    resends one at a time and parks only the entry refused alone (never resent).
+  - *Stale or slow tickets.* A fresh `offlineTicket` in the response is stored only while offline is on, with the boot
+    reading at receipt, and only if the request took ≤ 10 s.
+  - *Too-late punches.* Entries older than 72 h are marked too old before every run and never sent (the server also
+    refuses with `SYNC_TOO_LATE`).
+  - *Logout without sending (D18).* The guard now offers "Send now": logout proceeds only when nothing is left unsent;
+    otherwise the staff member stays signed in and is told.
+- **Tests:** `test/offline_sync_client_test.dart` (order and 25-entry batches, forbidden fields never sent; partial
+  success; replayed refusal; 400 bisect and park; 429 Retry-After honoured by "Send now"; backoff 1 s / 2 s / capped at
+  5 min, nothing lost, reset on success; malformed body deletes nothing; 401 refresh-and-retry and dead session; fresh
+  ticket stored; > 72 h never sent; D3 notice; another user's queue never sent; single-flight; /me/active triggers
+  sync; response parsing), `test/attendance_offline_queue_test.dart` (the real attendance is re-read only after the
+  server acknowledges), `test/offline_ui_test.dart` (logout guard "Send now" success and failure).
+- **Security review fix (2026-12-09, M-1).** Logout no longer deletes a punch the server never received. Before: only
+  `pending` blocked logout, so a punch marked too old (72 h) or parked (refused as malformed even alone) was deleted
+  silently at logout and the pay it carried was lost with no trace. Now `clearIfNothingUnsent` / `clearForLogout` keep
+  the queue while any entry is pending, too old or parked (`QueuedPunch.isUnacknowledged`), and the guard asks ("could
+  not be sent. Tell your manager ... If you log out now it will be discarded"); only the explicit discard deletes them.
+  Server-refused results (the server has them) are still deleted without asking. `hasUnsent` (new punches saved after the
+  waiting ones) is unchanged. Tests: a too-old and a parked punch block logout until discardAll; refused-only clears.
+- **Residual (review L-1).** A Keystore reset (`resetOnError`) wipes secure storage, unsent punches included, without
+  warning; the logout guard then sees an empty queue. Tracked for the sync PR; the server never received them either way.
+- **Security review (2026-12-09, sync client).** L-2 fixed: a run that stops early (an entry left unanswered, or the
+  session belongs to another user) backs off like a failure instead of resetting the backoff. "Send now" in the logout
+  guard is offered only when something is waiting to send. M-2 (saved punches are still sent after the server switched
+  offline off) is **kept on purpose, a trade-off for the lead / owner**: holding them would block every online punch
+  behind them (an online punch never overtakes a saved one), so a staff member could not clock out at all. Each refusal
+  (`OFFLINE_NOT_ENABLED`) is kept on the phone as a visible refused result with its code until dismissed, never silently
+  dropped; the server's per-item result is its record. Stricter alternative: keep them pending while the server says off
+  and let online punches overtake them (an ordering change the design forbids). Tests: server off = sent once, kept as
+  refused results with the code, not blocking, shown; an incomplete run sets the next attempt 1 s later. Two tests that
+  used the real clock (sample punches turned "too old" 72 h after 2026-11-21) now pin it.
+- **Residual (review L-3).** The session check and the token read are two steps; an account switch between them could
+  send user A's signed entries under B's token. The server must refuse them (the ticket and device key are bound to A);
+  `/me/sync` (design PR 6) carries that check and its test. Also for PR 6: an online punch that timed out is queued under
+  the same idempotency key, which is safe only if the online routes and `/me/sync` share one idempotency store.
+## M4 offline clock-in kill switch, enforced off (branch feat/m4-offline-kill-switch, 2026-11-21; no SQL)
+- **Owner HARD RULE (2026-11-21).** Offline clock-in stays OFF in production and at every venue until M5 payroll adjustments
+  exist AND `/attendance/me/sync` has been pen-tested (docs/plans/m4-offline/DESIGN.md, ROLLOUT-CHECKLIST.md). Reason (D12):
+  a punch refused because the shift was cancelled or reassigned while the phone was offline can only be paid through a
+  manager payroll adjustment, which does not exist yet.
+- **Control.** `OFFLINE_ATTENDANCE_ENABLED` (strict boolean, default false). In production `true` refuses to boot
+  (`productionConfigurationProblems`). There is deliberately no approval constant or environment variable that could allow
+  it; building the owner-set release flag is ROLLOUT-CHECKLIST.md section B, a separate reviewed change. The offline limits
+  (`OFFLINE_MAX_CAPTURE_AGE_HOURS` <= 16, `OFFLINE_SYNC_MAX_DELAY_HOURS` <= 72, `OFFLINE_SYNC_MAX_BATCH` <= 25,
+  `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` 30-3600) accept only values at or stricter than the owner-approved D5 maxima.
+- **Nothing reads the switch yet.** No offline endpoint exists; the per-venue flag ships with the schema PR, with no route,
+  command or migration that sets it to true.
+- **Tests.** `env.validation.offline-attendance.spec.ts`: default false, strict parsing, production + true refused through
+  `validate()`, no approval constant in env.validation.ts, looser limits refused, stricter ones accepted.
+- **Security review fix (2026-11-21).** The refusal also covers a production runtime that NODE_ENV does not announce:
+  `RAB_RUNTIME_ENV=production` or `DB_TARGET=production` (`isProductionRuntime`, the same signals as the rate-limit switch;
+  trimmed, any case) with `OFFLINE_ATTENDANCE_ENABLED=true` refuses to boot even with NODE_ENV development or unset. There
+  is no database-URL signal: a production runtime that announces itself through none of NODE_ENV, RAB_RUNTIME_ENV and
+  DB_TARGET is treated as development (residual; every deploy sets NODE_ENV=production). Whatever gate reads the switch
+  later must read the validated EnvironmentService value, never `process.env`.
+  `OFFLINE_CLOCK_SKEW_FLAG_SECONDS` is capped at 300 (the design's 5 minutes is the loosest). Tests added for both signals.
+## M4 shared rules: break-aware worked time, offline punch time bounds, two transition edges (branch feat/m4-shared-duration-bounds, 2026-11-21; no SQL; owner-approved design D3 / D4 / D5 / D6 / D7 / D9)
+- **What changed (`@rab/shared`, the one place these rules live).**
+  - `duration.ts` (D9): recorded breaks are clamped to [clockIn, clockOut], overlapping breaks throw `RangeError` (two
+    breaks at once is bad data, never a double deduction), break milliseconds are summed and rounded once.
+    `computeWorkedDuration` returns milliseconds; `computeWorkedMinutes` is built on it, so a live total and the payslip
+    come from the same code. With no recorded break the result is unchanged (proved by a seconds-level test).
+  - D7: `minimumUnpaidBreakMinutes` makes the deduction max(recorded unpaid, minimum), so an offline break can never
+    lower the deduction below the scheduled break.
+  - `offline-punch-time.ts` (D2 / D3 / D4 / D5): `boundOfflinePunchTime` derives the anchored punch time C = ticket issue
+    time (server) + boot-clock elapsed, trusted only within the capture age, with C <= arrival and a non-decreasing
+    sequence; a late sync is `too_late`. `applyOfflinePunchTime` is the pay-safe table: clock-in never before the
+    scheduled start, clock-out never after the scheduled end, an untrusted clock-out never applied, untrusted breaks
+    refused. `offlinePunchFlags` raises clock_skew / clock_changed / late_sync / clamped_to_schedule and never moves a time.
+    The phone's wall clock is never an input to pay.
+  - Transitions: `on_break -> missing_clock_out` (A10: an abandoned break is flagged like a missing clock-out, never left
+    open); `no_show -> confirmed` only in the separate `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` table (D6), so no manager action
+    or job can use it; the general assignment table still refuses it (tested).
+- **Abuse cases covered by unit tests.** Backdating / forward-dating: C > arrival is untrusted with no tolerance; a reboot,
+  a missing ticket, a negative or too-long elapsed time and a backwards sequence are untrusted; a 73 h sync is SYNC_TOO_LATE;
+  an exhaustive grid proves S <= clockIn <= clockOut <= E for every applied trusted pair (pay can never exceed the
+  schedule); overlapping breaks throw; a short offline break still deducts the scheduled break.
+- **Clock-in bound = the database guard (Decision 106, refined 2026-12-08; owner 2026-12-09, brought up to date).** The
+  earlier assumption (an UNTRUSTED clock-in raised to the scheduled start) is withdrawn: it disagreed with the merged staff
+  punch guard (AttendanceStaffPunchGuardOffline1786723540000), which requires an untrusted clock-in within ±120 s of the
+  server time and every offline clock-in inside [effective start, effective end]. Now: untrusted is applied at the arrival
+  time only when that is inside [S, E] (never raised), and a trusted claim whose clamped time passes E (inside the grace) is
+  OUTSIDE_WINDOW. Tests: every applied clock-in of either trust lies in [S, E]; the boundaries at S, E and E + 1 ms.
+- **Security review fixes (2026-12-09).** `applyOfflinePunchTime` fails closed on an Invalid Date anywhere in its input (window,
+  arrival, clock-in: OUTSIDE_WINDOW; a claimed time: TIME_UNTRUSTED), so a NaN can never skip a bound and apply an Invalid
+  Date. An offline clock-out after a clock-in already past the scheduled end (a live clock-in in the grace) is OUTSIDE_WINDOW,
+  never applied at the clock-in (the database guard requires an offline clock-out at or before the end).
+- **Not changed.** No endpoint, no SQL, no app behaviour: nothing calls the offline functions yet and offline mode stays OFF
+  (HARD RULE, DESIGN.md / ROLLOUT-CHECKLIST.md).
+- **Security review fixes (2026-11-21).** The D7 floor no longer depends on the caller: `BreakRecordInput.source`
+  ('offline' when a break's start or end was recorded offline) makes duration.ts itself deduct max(recorded unpaid,
+  scheduled break); the caller-supplied `minimumUnpaidBreakMinutes` option is removed. A manager-confirmed break
+  (`confirmedBreakMinutes`) beats recorded breaks and the schedule (D7 precedence). A negative or fractional
+  `scheduledBreakMinutes` / `confirmedBreakMinutes` throws `RangeError` (a negative break used to inflate worked time).
+  Worked time is rounded once and the break figure is derived, so gross − break = worked exactly in whole minutes.
+  `OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS` is deep-frozen and a static test allows importing it only from
+  `modules/attendance/services/offline-sync.service.ts`.
+
+## Attendance monitor flags an abandoned break (branch feat/m4-monitor-on-break, stacked on #307, 2026-11-21; no SQL)
+- **Gap closed (M4 design §1 / §8.2, A10 fail closed).** The monitor flagged only `status = 'clocked_in'`, so once breaks
+  exist a staff member who starts a break and never clocks out would never be flagged and the attendance would stay open
+  for ever (no missing-clock-out recovery, no manager notification, the report could never be reviewed cleanly).
+- **Change.** Discovery, the per-scope candidate query and the per-candidate re-check accept `clocked_in` and `on_break`
+  (`OPEN_ATTENDANCE_STATUSES`); the status change uses the new `on_break -> missing_clock_out` edge through
+  `assertTransition`. Same grace (`QR_POST_SHIFT_GRACE_MINUTES` after the staff member's own end), same worker_event
+  idempotency, same notification and audit; clock-out time, worked minutes and pay are never touched. No row is `on_break`
+  today (breaks ship later), so nothing changes until then.
+- **Tests.** `worker-event-idempotency.integration.spec.ts`: an `on_break` attendance past the grace is flagged once
+  (worker_event completed, status missing_clock_out, clock-out still null); one still on a break inside the grace is left alone.
 ## Reports page and async export — five CSV reports built by the Worker, single-use 60-second links, files deleted after 24 h (owner decision 29, branch feat/reports-async-export, 2026-11-21; NEW SQL, DRAFT for owner review)
 - **Assets:** hours, pay, attendance exceptions and payroll-run figures for many people at once, in one downloadable file.
 - **Actors and threats:** a manager reading another manager's (or organisation's) export; a Venue Manager reaching pay or
@@ -10945,6 +11188,63 @@ or RLS change. Owner decision: the iPhone (`Money.formatPence`, `ValueFormatting
   invisible).
 - **Residual:** engine still names domain tables in raw SQL in several places (e.g. `core.manager_profile`,
   `core.manager_workspace`); the ratchet sees imports, not table names.
+
+## Payroll: a rejected record goes back to draft; the finaliser and the staff member are told (decision 6, part 1; branch feat/payroll-reject-to-draft, 2026-11-21; DRAFT, new SQL)
+
+- **What:** `PayrollService.reject` now, in one transaction: pending_approval → rejected (who / when / why, audited) →
+  draft (`payroll_record.returned_to_draft`, audited; both edges via assertTransition and the existing
+  `payroll_record_guard` trigger). The record keeps the rejection reason and shows as "rejected" in the payroll period
+  view until it is re-checked. A draft can only move to pending_approval: it can never be approved, put in a run or paid as
+  it is (tested through the API and the DB guard).
+- **Notices (same transaction as the decision):**
+  - the manager who finalised (approved) those hours, `shift_report.finalised_by` (`payroll_record_rejected`): in-app with
+    the staff member's name, venue, date and the reason only when that manager could read the record in payroll: an active
+    (not archived) manager profile in the organisation AND the same layer-2 check the payroll routes use, resolved
+    server-side for that user (`PayrollService.canAccessPayroll`: `payroll.view` with overrides, never a venue scope;
+    review of #338, LOW). Anyone else (a Venue Manager, a manager without `payroll.view`, an archived profile, a role this
+    tenant binding cannot read: fail closed) gets only "<name>'s hours at <venue> on <date> need re-checking", never the
+    reason; by email only "a payroll record for hours you approved needs
+    re-checking, sign in" (never the reason, name or hours: the finaliser can be a Venue Manager, who must never see pay
+    data, and mailboxes keep copies). Not sent when that is the rejecting manager. Recipient comes from the record's own
+    report row, never from the request.
+  - the staff member: in-app only by default (`payroll_hours_rechecked`), venue and date, "being re-checked", never the
+    reason (it may mention other people).
+- **SQL:** `PayrollRejectionNotificationTypes1786724320000` widens `notification_preference_notification_type_check` by the
+  two new types (the same mechanism as ReportExport1786723410000 step 3). Its BEFORE list is main's latest list, imported
+  (never copied), and the live CHECK is compared exactly before and after, so no value main already allows
+  (`staff_document_expiring`, `report_export_ready`) can be dropped. Renumbered from 1786723010000 when brought up to date
+  (an older timestamp would break the upgrade floor's contiguity rule). `core.notification.type` has no CHECK. No grant /
+  policy change.
+- **Not built (needs a database design + owner SQL review, and the 0.7.0 chain for the workspace copies):** re-opening the
+  finalised timesheet for that one seat and re-snapshotting the corrected figures (draft → pending_approval with new
+  minutes / amount). Today the runtime role cannot update `worked_minutes` / `pay_rate_pence` / `amount_pence` (immutable
+  money snapshot) and `approved` attendance is terminal in ATTENDANCE_TRANSITIONS. Until then the draft is a safe dead end
+  (never payable) and corrections go through adjustments (decision 3).
+- **Tests:** payroll-approval (12): draft + reason kept, both audit rows, finaliser (Venue Manager) notified in-app and by email,
+  neither with the reason, staff notice neutral and not emailed, rejecter not notified, re-reject 409, DB guard refuses
+  draft → approved, staff History shows draft, period view stage "rejected"; (4) and (8) follow the new status. (12b): an
+  internal finaliser with `payroll.view` sees the reason in-app but never by email; with `payroll.view` revoked, or the
+  profile archived, no reason; the AI approval-queue count (`payroll-assistant.service.ts`) still counts a draft with a
+  rejection as rejected (it read `status = 'rejected'` only, which is now always 0; review of #338, LOW).
+- **Owner answers to #338 (2026-12-12):**
+  - *No pay figures in the reason.* The reason is shown in-app to a finaliser and kept on the record and in the audit log,
+    so a figure typed into it would put pay data where the notices otherwise keep it out. `PayrollService.reject` (layer 2,
+    for every caller, not only the UI or DTO) refuses a reason carrying a money figure with 400
+    `REJECTION_REASON_HAS_MONEY_FIGURE` before any statement runs: nothing is written, and the person rewrites it. Never
+    stripped silently. The rule (`rejection-reason-money.ts`): a number next to £ / $ / € / GBP / USD / EUR, a number followed
+    by p, pence, pounds, quid, ph, /hr, p/h, "per hour", "an hour", a number in words followed by a money word, a number with
+    exactly two decimals that is not a dotted date or followed by am/pm or a duration unit, and a number with thousands
+    separators. Plain integers, one-decimal durations, `14:30`, `2pm`, `9.30am` and dates are accepted. A bare `9.30` is
+    refused (it cannot be told apart from £9.30): the message asks for `09:30` or `9.30am`. Residual risk: a figure written
+    without any marker (e.g. "1250" alone) is accepted as a plain number.
+  - *Finalised means approved and every later state.* Only pending_approval can be rejected (assertTransition, 409);
+    approved, processing, paid and corrected change only through a correction entry, never back to draft. The existing
+    `core.payroll_record_guard()` already refuses every move into `rejected` or `draft` except pending_approval → rejected
+    and rejected → draft (23514), so no new SQL.
+  - Tests: payroll-approval (12c) now covers approved, processing, paid and corrected (route 409, raw → rejected and raw →
+    draft 23514, record unchanged, no audit, no notice); (12e) the owner's five example reasons are refused 400 through the
+    route and by a direct service call, with nothing written, and a reason with a date, times, hours and a shift count is
+    accepted; rejection-reason-money.spec pins the rule both ways.
 
 ## Payslip email is a pointer only; payslips kept 6 years (decision 7, branch feat/payslip-email-link-only, 2026-11-21; no SQL)
 

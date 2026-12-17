@@ -901,6 +901,21 @@ describeIfDb('late clock-in correctness (integration)', () => {
         }
       });
 
+      it('missing clock-out, M4: an attendance left ON A BREAK is due exactly like one left clocked in (next-due and discovery agree)', async () => {
+        const fx = await seedOrgFixture('parityClockOutOnBreak');
+        const grace = settings.clockOutGraceMinutes * 60_000;
+        const end0 = at(OFFSETS_MS[0]! - grace);
+        const ids = await seedAssignment(fx, ShiftAssignmentStatus.CONFIRMED, new Date(end0.getTime() - 4 * 3600_000), end0);
+        await withContext(ctxOf(fx), (m) =>
+          m.save(Attendance, { organisationId: fx.organisationId, workspaceId: fx.workspaceId, shiftId: ids.shiftId, shiftAssignmentId: ids.assignmentId, staffProfileId: fx.staffProfileId, clockInAt: new Date(end0.getTime() - 4 * 3600_000), status: 'on_break' as never }),
+        );
+        for (const offset of OFFSETS_MS) {
+          const end = at(offset - grace);
+          await retime(fx, ids, new Date(end.getTime() - 4 * 3600_000), end);
+          await expectParity('attendance-monitor', fx, offset, (m) => discoverMissingClockOutInWorkspace(m, settings.clockOutGraceMinutes));
+        }
+      });
+
       it('pre-shift report: shift not started or running, no up-to-date report, threshold start - window', async () => {
         const fx = await seedOrgFixture('parityReport');
         const window = settings.reportAvailableBeforeMinutes * 60_000;
