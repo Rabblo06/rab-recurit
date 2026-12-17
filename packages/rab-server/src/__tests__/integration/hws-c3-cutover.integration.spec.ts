@@ -25,7 +25,10 @@ import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
  * database, through the one runtime login (TEST_DATABASE_URL = crewflow_owner) holding the migration lock, exactly as the
  * migrate-on-start child runs an upgrade command. DropCoreWorkspaceCopies1786724500000 dropped the 23 old core copies, so the
  * step has nothing to copy any more; it stays registered under its 0.7.0 name because a fresh install replays it. Proves:
- *  - C5 precondition: with any old core copy present the step refuses (CORE_COPIES_PRESENT) before anything is written;
+ *  - C5 precondition (owner condition 3, 2026-12-17): with any of the 23 old core copies present WITH ROWS the step refuses
+ *    (CORE_COPIES_PRESENT, naming the table) before anything is written, also when the table is FORCE ROW LEVEL SECURITY
+ *    with a policy that hides every row (the U2 trap); present and empty, or absent, passes; one row in one of all 23
+ *    refuses naming only that one; a check that cannot run (crewflow does not own the table) refuses (CORE_COPIES_UNCHECKED);
  *  - review C-1 (release gate): a provision body without the payroll_run guard is refused before anything is written;
  *  - a READY workspace with no state is verified ("nothing to copy"), audited once, served; a re-run changes nothing; this
  *    step's own block is lifted; a workspace not READY, or blocked by another step, fails only itself and the step fails;
@@ -165,6 +168,8 @@ describeIfDb('C3 HWS cutover, reduced by §84 C5 (nothing left to copy)', () => 
   const NOOP_CASE_TIMESTAMP = 1786721549998;
   /** The name a case plants to stand for an old core copy left behind (dropped again in that case's finally). */
   const PLANTED_COPY = CORE_WORKSPACE_COPY_TABLES[CORE_WORKSPACE_COPY_TABLES.length - 1]!;
+  /** Only the tables a case planted (never a real one) are dropped by afterAll if a case's own finally did not run. */
+  const planted = new Set<string>();
 
   let sentinelAtStart = false;
   /** Puts back the instance rows executed by versions newer than 0.7.0 that beforeAll hid (release 0.8.0, see the header). */
@@ -185,7 +190,7 @@ describeIfDb('C3 HWS cutover, reduced by §84 C5 (nothing left to copy)', () => 
 
   afterAll(async () => {
     await app?.query('SELECT pg_advisory_unlock_all()').catch(() => undefined);
-    await admin?.query(`DROP TABLE IF EXISTS core.${PLANTED_COPY}`).catch(() => undefined);
+    for (const t of planted) await admin?.query(`DROP TABLE IF EXISTS core."${t}"`).catch(() => undefined);
     for (const ws of created) {
       await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', migration_error = NULL WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
@@ -207,24 +212,121 @@ describeIfDb('C3 HWS cutover, reduced by §84 C5 (nothing left to copy)', () => 
     expect((await app.query(HWS_CUTOVER_CORE_COPIES_SQL, [[...CORE_WORKSPACE_COPY_TABLES]])).rows).toEqual([]);
   });
 
-  it('C5: an old core copy present → refused (CORE_COPIES_PRESENT) before anything is written', async () => {
-    const w = await make('copy-present');
-    // Committed for this case only (the disposable test database; dropped in finally): an empty table under a dropped name.
-    await admin.query(`CREATE TABLE core.${PLANTED_COPY} (id uuid)`);
-    let sentinelWrites = 0;
+  /**
+   * Owner condition 3: plants old core copies (committed on this disposable test database, dropped again by the case), each
+   * shaped as the real ones were: owned by crewflow, ENABLE + FORCE ROW LEVEL SECURITY, here with a policy that hides EVERY
+   * row, so a plain count by anyone but a superuser reads 0 (the U2 trap). `rows` of them get one row (inserted by the
+   * superuser, whom RLS does not bind). `owner` overrides the owner (the fail-closed case).
+   */
+  const plant = async (tables: readonly string[], rows: readonly string[], owner = 'crewflow') => {
+    for (const t of tables) {
+      await admin.query(`CREATE TABLE core."${t}" (id uuid)`);
+      planted.add(t);
+      await admin.query(`ALTER TABLE core."${t}" OWNER TO ${owner}`);
+      await admin.query(`ALTER TABLE core."${t}" ENABLE ROW LEVEL SECURITY`);
+      await admin.query(`ALTER TABLE core."${t}" FORCE ROW LEVEL SECURITY`);
+      await admin.query(`CREATE POLICY hide_all ON core."${t}" USING (false) WITH CHECK (false)`);
+      if (rows.includes(t)) await admin.query(`INSERT INTO core."${t}" (id) VALUES (gen_random_uuid())`);
+    }
+  };
+  const unplant = async (tables: readonly string[]) => {
+    for (const t of tables) {
+      await admin.query(`DROP TABLE IF EXISTS core."${t}"`);
+      planted.delete(t);
+    }
+  };
+  /** The step's writes seen through its session: none may happen before a refusal. */
+  const watchingWrites = () => {
+    const seen = { sentinelWrites: 0 };
     const query: Q = async (sql, params) => {
-      if (/hws_cutover_activation/.test(sql)) sentinelWrites += 1;
+      if (/hws_cutover_activation/.test(sql)) seen.sentinelWrites += 1;
       return appQuery(sql, params);
     };
-    try {
-      await expect(cutover([w.id], query)).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_PRESENT' });
-    } finally {
-      await admin.query(`DROP TABLE IF EXISTS core.${PLANTED_COPY}`);
-    }
-    expect(sentinelWrites).toBe(0);
+    return { seen, query };
+  };
+  const nothingWritten = async (w: SeededWorkspace, seen: { sentinelWrites: number }) => {
+    expect(seen.sentinelWrites).toBe(0);
     expect(await stateOf(w)).toBeNull();
     expect(await verifiedRows(w)).toBe(0);
     expect(await migrationError(w)).toBeNull();
+  };
+  const forced = async (t: string) =>
+    (await admin.query(`SELECT relforcerowsecurity AS f FROM pg_class WHERE oid = to_regclass($1)`, [`core."${t}"`])).rows[0]?.f as boolean | undefined;
+
+  it('condition 3: an old core copy present WITH a row → refused (CORE_COPIES_PRESENT) naming it, though FORCE RLS hides the row from crewflow', async () => {
+    const w = await make('copy-rows');
+    await plant([PLANTED_COPY], [PLANTED_COPY]);
+    const { seen, query } = watchingWrites();
+    try {
+      // The trap is real on this table: crewflow (its owner) counts 0 under FORCE with no exemption; the superuser counts 1.
+      await app.query('BEGIN');
+      await app.query('SET LOCAL ROLE crewflow');
+      expect((await app.query(`SELECT count(*)::int AS n FROM core."${PLANTED_COPY}"`)).rows[0].n).toBe(0);
+      await app.query('ROLLBACK');
+      expect((await admin.query(`SELECT count(*)::int AS n FROM core."${PLANTED_COPY}"`)).rows[0].n).toBe(1);
+      const refusal = cutover([w.id], query);
+      await expect(refusal).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_PRESENT' });
+      await expect(refusal).rejects.toThrow(`core.${PLANTED_COPY}`);
+      // The check lifted FORCE only inside its rolled-back transaction.
+      expect(await forced(PLANTED_COPY)).toBe(true);
+    } finally {
+      await app.query('ROLLBACK').catch(() => undefined);
+      await unplant([PLANTED_COPY]);
+    }
+    await nothingWritten(w, seen);
+  });
+
+  it('condition 3: an old core copy present but EMPTY → not refused: the workspace is verified (nothing to copy)', async () => {
+    const w = await make('copy-empty');
+    await plant([PLANTED_COPY], []);
+    try {
+      const report = await cutover([w.id]);
+      expect(report.workspaces).toEqual([{ workspaceId: w.id, status: 'nothing-to-copy' }]);
+      expect(await forced(PLANTED_COPY)).toBe(true);
+    } finally {
+      await unplant([PLANTED_COPY]);
+    }
+    expect(await stateOf(w)).toBe('verified');
+    expect(lines.some((l) => l.includes(`core.${PLANTED_COPY}`) && l.includes('empty'))).toBe(true);
+  });
+
+  it('condition 3: no old core copy at all → not refused: the workspace is verified (nothing to copy)', async () => {
+    const w = await make('copy-absent');
+    expect((await app.query(HWS_CUTOVER_CORE_COPIES_SQL, [[...CORE_WORKSPACE_COPY_TABLES]])).rows).toEqual([]);
+    const report = await cutover([w.id]);
+    expect(report.workspaces).toEqual([{ workspaceId: w.id, status: 'nothing-to-copy' }]);
+    expect(await stateOf(w)).toBe('verified');
+  });
+
+  it('condition 3: all 23 old core copies present, ONE row in only one of them → refused naming exactly that one', async () => {
+    const w = await make('copy-one-of-23');
+    const holder = CORE_WORKSPACE_COPY_TABLES[7]!;
+    await plant(CORE_WORKSPACE_COPY_TABLES, [holder]);
+    const { seen, query } = watchingWrites();
+    try {
+      const refusal = cutover([w.id], query);
+      await expect(refusal).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_PRESENT' });
+      await expect(refusal).rejects.toThrow(`1 old core copy table(s) still hold rows (core.${holder})`);
+      for (const t of CORE_WORKSPACE_COPY_TABLES) expect(await forced(t)).toBe(true);
+    } finally {
+      await unplant(CORE_WORKSPACE_COPY_TABLES);
+    }
+    await nothingWritten(w, seen);
+  });
+
+  it('condition 3, fail closed: the row check cannot run (a copy crewflow does not own) → refused (CORE_COPIES_UNCHECKED), nothing written', async () => {
+    const w = await make('copy-unchecked');
+    // Empty and owned by the superuser: crewflow may not lift its FORCE, so the check errors, and an error refuses.
+    const owner = (await admin.query('SELECT current_user::text AS u')).rows[0].u as string;
+    await plant([PLANTED_COPY], [], `"${owner}"`);
+    const { seen, query } = watchingWrites();
+    try {
+      await expect(cutover([w.id], query)).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_UNCHECKED' });
+      expect(await forced(PLANTED_COPY)).toBe(true);
+    } finally {
+      await unplant([PLANTED_COPY]);
+    }
+    await nothingWritten(w, seen);
   });
 
   it('review C-1 (release gate): a provision body without the payroll_run guard → refused (PAYROLL_RUN_GUARD_MISSING) before anything is written', async () => {

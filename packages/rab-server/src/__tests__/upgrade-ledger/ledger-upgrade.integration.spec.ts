@@ -211,7 +211,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(refused.upgrade?.commandFailure).toMatchObject({ name: cutoverStep, errorName: 'HwsCutoverRefused' });
     const failedRow = await cl.admin<{ m: string }>(inCore, 'SELECT error_message AS m FROM core.upgrade_migration WHERE name = $1', [cutoverStep]);
     expect(failedRow).toHaveLength(1);
-    expect(failedRow[0]!.m).toMatch(/old core copy table\(s\) still exist/);
+    expect(failedRow[0]!.m).toMatch(/old core copy table\(s\) still hold rows \(core\./);
     expect(of(await cl.ledger(inCore), cutoverStep)).toEqual([['failed', 1]]);
     expect(await cl.admin(inCore, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
     expect(await cl.admin(inCore, 'SELECT count(*)::int AS n FROM core.hws_cutover_state')).toEqual([{ n: 0 }]);

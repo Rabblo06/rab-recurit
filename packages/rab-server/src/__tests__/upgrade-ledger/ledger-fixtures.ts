@@ -227,11 +227,11 @@ export class Cluster {
 
   /**
    * §84 C5: ONE start of release 0.7.0 as start070, but with the PUBLISHED 0.7.0 HwsCutover's "nothing to copy" behaviour
-   * in place of the reduced step this code carries. The reduced step refuses while any old core copy table EXISTS (they do
-   * through V070_LAST: only DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration, drops them), so a 0.7.0 start of this
-   * code can never complete its cutover. The published 0.7.0 marked a workspace verified with nothing copied when its core
-   * rows were absent; this stand-in answers the reduced step's table-existence probe with "none" ONLY after the cluster
-   * superuser (RLS does not apply to it) has read every one of the 23 copies empty, and throws otherwise. Every other step,
+   * in place of the reduced step this code carries. The copy tables exist through V070_LAST (only
+   * DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration, drops them); the reduced step refuses while any holds a row
+   * (owner condition 3). The published 0.7.0 marked a workspace verified with nothing copied when its core rows were
+   * absent; this stand-in answers the reduced step's table-existence probe with "none" ONLY after the cluster superuser
+   * (RLS does not apply to it) has read every one of the 23 copies empty, and throws otherwise. Every other step,
    * the activation, the per-workspace verification, the audit record and the logbook are the code's own.
    */
   async start070Published(db: string): Promise<MigrateOnStartResult & { lines: string[] }> {

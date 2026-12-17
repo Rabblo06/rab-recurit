@@ -1,10 +1,11 @@
 import { HWS_CUTOVER_EXPECTED_STATE, HWS_CUTOVER_FUNCTIONS, HWS_CUTOVER_TABLES, hwsCutoverStateProblems } from '../../../database/typeorm/workspace-schema/backfill/hws-cutover-sql';
-import { CORE_WORKSPACE_COPY_TABLES } from '../../../database/typeorm/core/drop-core-workspace-copies-sql';
+import { CORE_WORKSPACE_COPY_TABLES, DROP_COPIES_LOCK_TIMEOUT_SQL, DROP_COPIES_NO_FORCE_SQL } from '../../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
 import {
   createHwsCutoverCommand,
   HWS_CUTOVER_BLOCK_PREFIX,
   HWS_CUTOVER_CORE_COPIES_SQL,
+  HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL,
   HWS_CUTOVER_NAME,
   HWS_CUTOVER_PAYROLL_GUARD_SQL,
   hwsCutoverBlockMarker,
@@ -111,27 +112,73 @@ describe('review C-1: the HWS cutover refuses without the payroll_run guard (rel
   });
 });
 
-describe('§84 C5: the reduced cutover never verifies a workspace while an old core copy exists', () => {
-  it('reads the catalog only, for every one of the 23 dropped tables', () => {
+describe('§84 C5 + owner condition 3: the reduced cutover never verifies a workspace while an old core copy holds a row', () => {
+  it('step 1 reads the catalog only, for every one of the 23 dropped tables', () => {
     expect(HWS_CUTOVER_CORE_COPIES_SQL).toMatch(/^SELECT /);
     expect(HWS_CUTOVER_CORE_COPIES_SQL).toMatch(/to_regclass\('core\.' \|\| pg_catalog\.quote_ident\(t\)\) IS NOT NULL/);
     expect(HWS_CUTOVER_CORE_COPIES_SQL).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT)\b/);
   });
 
-  it('refuses CORE_COPIES_PRESENT before anything is written (no activation, no state, no audit)', async () => {
+  it('step 2 is one static, read-only statement: no SQL built in TypeScript, the table name quoted by format(%I) under core.', () => {
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).toMatch(/^SELECT /);
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).not.toContain('${');
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).toContain("pg_catalog.format('SELECT EXISTS (SELECT 1 FROM core.%I) AS has_rows', t)");
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL.replace(/'[^']*'/g, "''")).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT|TRUNCATE)\b/);
+  });
+
+  /** A scripted session: step 1 answers `present`, step 2 answers `withRows` (or throws `fail` at the named statement). */
+  const session = (present: string[], withRows: string[] | Error, guard = false) => {
     const seen: string[] = [];
-    const query = async (sql: string) => {
+    const query = async (sql: string, params?: unknown[]) => {
       seen.push(sql);
       if (sql.includes('worker_list_workspaces')) return [];
-      if (sql === HWS_CUTOVER_CORE_COPIES_SQL) return [{ tbl: 'payroll_record' }];
+      if (sql === HWS_CUTOVER_CORE_COPIES_SQL) return present.map((tbl) => ({ tbl }));
+      if (sql === 'BEGIN' || sql === 'ROLLBACK' || sql === DROP_COPIES_LOCK_TIMEOUT_SQL || DROP_COPIES_NO_FORCE_SQL.includes(sql)) return [];
+      if (/AS allowed/.test(sql)) return [{ allowed: false, can_set: true }];
+      if (/set_config\('(role|search_path)'/.test(sql)) return [];
+      if (sql === HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL) {
+        expect(params).toEqual([present]);
+        if (withRows instanceof Error) throw withRows;
+        return withRows.map((tbl) => ({ tbl }));
+      }
+      if (sql === HWS_CUTOVER_PAYROLL_GUARD_SQL) return [{ provision_guard: guard }];
       throw new Error(`unexpected query: ${sql.slice(0, 80)}`);
     };
-    const host = {} as UpgradeCommandHost;
-    await expect(createHwsCutoverCommand().run({ query, log: () => undefined, host } as never)).rejects.toMatchObject({
-      name: 'HwsCutoverRefused',
-      errorClass: 'CORE_COPIES_PRESENT',
-    });
-    expect(seen.some((q) => /hws_cutover_activation|hws_cutover_state|audit_log/.test(q))).toBe(false);
+    const run = () => createHwsCutoverCommand().run({ query, log: () => undefined, host: {} as UpgradeCommandHost } as never);
+    const wrote = () => seen.some((q) => /hws_cutover_activation|hws_cutover_state|audit_log/.test(q));
+    return { seen, run, wrote };
+  };
+
+  it('a copy WITH rows refuses CORE_COPIES_PRESENT naming it, before anything is written; FORCE is lifted only inside a rolled-back transaction', async () => {
+    const s = session(['payroll_record', 'venue'], ['payroll_record']);
+    await expect(s.run()).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_PRESENT', message: expect.stringContaining('core.payroll_record') });
+    expect(s.wrote()).toBe(false);
+    const noForce = s.seen.filter((q) => DROP_COPIES_NO_FORCE_SQL.includes(q));
+    expect(noForce).toEqual([DROP_COPIES_NO_FORCE_SQL[CORE_WORKSPACE_COPY_TABLES.indexOf('payroll_record')], DROP_COPIES_NO_FORCE_SQL[CORE_WORKSPACE_COPY_TABLES.indexOf('venue')]]);
+    const at = (q: string) => s.seen.indexOf(q);
+    expect(at('BEGIN')).toBeLessThan(at("SELECT pg_catalog.set_config('role', 'crewflow', true)"));
+    expect(at(noForce[1]!)).toBeLessThan(at(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL));
+    expect(at(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL)).toBeLessThan(at('ROLLBACK'));
+    expect(s.seen).not.toContain('COMMIT');
+  });
+
+  it('existing but EMPTY copies pass the check (the next gate runs); no copy at all skips step 2', async () => {
+    const empty = session(['payroll_record', 'venue'], []);
+    await expect(empty.run()).rejects.toMatchObject({ errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    expect(empty.seen).toContain('ROLLBACK');
+    const absent = session([], new Error('step 2 must not run'));
+    await expect(absent.run()).rejects.toMatchObject({ errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    expect(absent.seen).not.toContain(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL);
+    expect(absent.seen).not.toContain('BEGIN');
+  });
+
+  it('fail closed: a query error refuses CORE_COPIES_UNCHECKED (rolled back, nothing written); an unreadable answer too', async () => {
+    const s = session(['venue'], Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+    await expect(s.run()).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_UNCHECKED', message: expect.stringContaining('55P03') });
+    expect(s.seen).toContain('ROLLBACK');
+    expect(s.wrote()).toBe(false);
+    const odd = session(['venue'], [undefined as unknown as string]);
+    await expect(odd.run()).rejects.toMatchObject({ errorClass: 'CORE_COPIES_UNCHECKED' });
   });
 
   it('keeps no copy, probe, backup or verification code (owner Q4: delete the dead 0.7.0 code)', () => {

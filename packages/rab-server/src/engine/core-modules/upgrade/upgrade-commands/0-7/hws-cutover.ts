@@ -8,8 +8,9 @@
  * registered under its 0.7.0 name and timestamp because a fresh 0.8.0 install REPLAYS 0.7.0's instance commands
  * (fresh-install-replay.ts), and a 0.7.0 database whose step ended failed retries it on the next start. What remains is the
  * part that does not read the copies:
- *   C5. Any of the 23 old core copies still present → refuse (CORE_COPIES_PRESENT) before anything is written: verifying a
- *       workspace with nothing copied is only right once that migration has proved them empty and dropped them.
+ *   C5. Any of the 23 old core copies still holding a row → refuse (CORE_COPIES_PRESENT) before anything is written:
+ *       verifying a workspace with nothing copied is only right while no pre-HWS row is left in core. An existing but empty
+ *       copy does not refuse (owner condition 3, 2026-12-17); a check that cannot run refuses (CORE_COPIES_UNCHECKED).
  *   0a. (review C-1, release gate) core.provision_workspace does not build the payroll_run transition guard into new
  *       workspaces (structure level 27) → refuse (PAYROLL_RUN_GUARD_MISSING) before anything is written. (The core half of the
  *       gate checked core.payroll_run, which C5 dropped.)
@@ -27,7 +28,11 @@
 import type { Query } from '../../upgrade-migration.service';
 import type { UpgradeCommand, UpgradeCommandContext } from '../upgrade-command';
 import { HWS_CUTOVER_WORKSPACE_LOCK_SQL, workspaceSchemaName } from '../../../tenant/workspace-schema-name';
-import { CORE_WORKSPACE_COPY_TABLES } from '../../../../../database/typeorm/core/drop-core-workspace-copies-sql';
+import {
+  CORE_WORKSPACE_COPY_TABLES,
+  DROP_COPIES_LOCK_TIMEOUT_SQL,
+  DROP_COPIES_NO_FORCE_SQL,
+} from '../../../../../database/typeorm/core/drop-core-workspace-copies-sql';
 
 export const HWS_CUTOVER_NAME = 'HwsCutover';
 export const HWS_CUTOVER_TIMESTAMP = 1786721540100;
@@ -46,13 +51,30 @@ export const HWS_CUTOVER_PAYROLL_GUARD_SQL = `SELECT coalesce((SELECT pg_catalog
                    FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')), false) AS provision_guard`;
 
 /**
- * Fail closed: the old core copies that still exist. This reduced step may only mark a workspace verified with nothing copied
- * because DropCoreWorkspaceCopies1786724500000 (same release, migrations run first) proved the copies empty and dropped them.
- * Any of them still present (a run with that migration not applied) → refuse (CORE_COPIES_PRESENT) before anything is
- * written. Catalog only.
+ * Step 1 of the old-core-copy check: which of the 23 old core copies still exist ($1 = CORE_WORKSPACE_COPY_TABLES). Catalog
+ * only, any role. None (every database DropCoreWorkspaceCopies1786724500000 has run on) → the check passes here.
  */
 export const HWS_CUTOVER_CORE_COPIES_SQL = `SELECT t::text AS tbl FROM pg_catalog.unnest($1::text[]) t
  WHERE pg_catalog.to_regclass('core.' || pg_catalog.quote_ident(t)) IS NOT NULL ORDER BY 1`;
+
+/**
+ * Step 2 (owner condition 3, 2026-12-17): which of the given existing old core copies hold at least one row ($1 = the names
+ * step 1 returned, each one of CORE_WORKSPACE_COPY_TABLES). One statement, no SQL built in TypeScript: each table is read
+ * through query_to_xml(format('… core.%I', t)), the name quoted by format('%I'). A table that vanished meanwhile counts as
+ * empty (absent passes).
+ *
+ * THE FORCE TRAP (C5's U2 header): the copies are ENABLE + FORCE ROW LEVEL SECURITY with tenant predicates, so with no tenant
+ * bound even their owner reads 0 rows and a plain count would PASS on a full table. checkCoreCopiesEmpty() therefore runs
+ * this as crewflow (the copies' owner) inside a transaction that first turns FORCE off on exactly these tables (C5's own
+ * reviewed DROP_COPIES_NO_FORCE_SQL statements): the owner is then exempt from RLS and sees every row. The transaction is
+ * always rolled back, so FORCE is never left off. Proved by the cutover spec with a FORCE table whose policy hides every row.
+ */
+export const HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL = `SELECT t::text AS tbl FROM pg_catalog.unnest($1::text[]) t
+ WHERE CASE WHEN pg_catalog.to_regclass('core.' || pg_catalog.quote_ident(t)) IS NULL THEN false
+            ELSE (pg_catalog.xpath('/table/row/has_rows/text()',
+                    pg_catalog.query_to_xml(pg_catalog.format('SELECT EXISTS (SELECT 1 FROM core.%I) AS has_rows', t), false, false, '')))[1]::text = 'true'
+       END
+ ORDER BY 1`;
 
 /** Pure: what HWS_CUTOVER_PAYROLL_GUARD_SQL's row says is missing (empty = the gate passes). An unreadable row fails closed. */
 export function payrollGuardGateProblems(row: { provision_guard?: boolean | null } | undefined): string[] {
@@ -107,6 +129,14 @@ const blockedByOther = (marker: string | null) => typeof marker === 'string' && 
 
 /** Role crewflow (as the Part D runner's enterWorkspace, M-T2), search_path pg_catalog, tenant bound. Inside a transaction. */
 async function enter(q: Query, organisationId: string, workspaceId: string): Promise<void> {
+  await becomeCrewflow(q);
+  await q(`SELECT pg_catalog.set_config('rab.organisation_id', $1, true), pg_catalog.set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
+  // Review A-2: the same per-workspace lock key as every other writer of the workspace (tenant/workspace-schema-name.ts).
+  await q(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(workspaceId)]);
+}
+
+/** Role crewflow (transaction-local) and search_path pg_catalog. Inside a transaction. */
+async function becomeCrewflow(q: Query): Promise<void> {
   const [r] = (await q(
     `SELECT (current_user IN ('crewflow'::name, 'rab_secure_owner'::name)
              OR coalesce((SELECT x.rolsuper FROM pg_catalog.pg_roles x WHERE x.rolname = current_user), false)) AS allowed,
@@ -117,9 +147,51 @@ async function enter(q: Query, organisationId: string, workspaceId: string): Pro
     await q(`SELECT pg_catalog.set_config('role', 'crewflow', true)`);
   }
   await q(`SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`);
-  await q(`SELECT pg_catalog.set_config('rab.organisation_id', $1, true), pg_catalog.set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
-  // Review A-2: the same per-workspace lock key as every other writer of the workspace (tenant/workspace-schema-name.ts).
-  await q(HWS_CUTOVER_WORKSPACE_LOCK_SQL, [workspaceSchemaName(workspaceId)]);
+}
+
+/**
+ * Owner condition 3 (2026-12-17), the one check that replaces the 0.7.0 copy checks C5 removed: refuse while any of the 23 old
+ * core copies still exists WITH ROWS; an existing but empty copy, or none, passes. Fail closed: a session that cannot become
+ * crewflow refuses NO_MIGRATION_ROLE (as everywhere in this step); any other error (a lock timeout, a table crewflow does not
+ * own, an unreadable answer) refuses CORE_COPIES_UNCHECKED. Nothing is written: the FORCE-off of step 2 is rolled back in
+ * every case. Returns the existing (empty) copies, for the log.
+ */
+export async function checkCoreCopiesEmpty(q: Query): Promise<string[]> {
+  let withRows: string[];
+  let present: string[];
+  try {
+    present = ((await q(HWS_CUTOVER_CORE_COPIES_SQL, [[...CORE_WORKSPACE_COPY_TABLES]])) as Array<{ tbl: string }>).map((r) => String(r.tbl));
+    if (!present.length) return [];
+    await q('BEGIN');
+    try {
+      await becomeCrewflow(q);
+      await q(DROP_COPIES_LOCK_TIMEOUT_SQL);
+      for (const t of present) {
+        const i = (CORE_WORKSPACE_COPY_TABLES as readonly string[]).indexOf(t);
+        if (i < 0) throw new Error(`unexpected table ${t}`);
+        await q(DROP_COPIES_NO_FORCE_SQL[i]!);
+      }
+      const rows = (await q(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL, [present])) as Array<{ tbl: unknown }>;
+      if (!Array.isArray(rows) || rows.some((r) => typeof r?.tbl !== 'string')) throw new Error('unreadable answer');
+      withRows = rows.map((r) => r.tbl as string);
+    } finally {
+      await q('ROLLBACK').catch(() => undefined);
+    }
+  } catch (error) {
+    if (error instanceof HwsCutoverRefused) throw error;
+    const cls = (error as { code?: unknown })?.code;
+    throw new HwsCutoverRefused(
+      'CORE_COPIES_UNCHECKED',
+      `hws cutover refused: the old core copy tables could not be checked for rows (${typeof cls === 'string' ? `SQLSTATE ${cls}` : 'error'}); nothing was written.`,
+    );
+  }
+  if (withRows.length) {
+    throw new HwsCutoverRefused(
+      'CORE_COPIES_PRESENT',
+      `hws cutover refused: ${withRows.length} old core copy table(s) still hold rows (${withRows.map((t) => `core.${t}`).join(', ')}); run DropCoreWorkspaceCopies1786724500000 (which refuses while they hold pre-HWS data). Nothing was written.`,
+    );
+  }
+  return present;
 }
 
 async function inTenant<T>(q: Query, organisationId: string, workspaceId: string, fn: () => Promise<T>): Promise<T> {
@@ -214,14 +286,9 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
   for (const w of all.filter((x) => x.cutoverState === 'verified')) report.workspaces.push({ workspaceId: w.workspaceId, status: 'already-verified' });
   log(`hws cutover: ${all.length} workspace(s), ${pending.length} pending`);
 
-  // C5: nothing may be marked verified while an old core copy exists. Nothing written yet.
-  const present = (await q(HWS_CUTOVER_CORE_COPIES_SQL, [[...CORE_WORKSPACE_COPY_TABLES]])) as Array<{ tbl: string }>;
-  if (present.length) {
-    throw new HwsCutoverRefused(
-      'CORE_COPIES_PRESENT',
-      `hws cutover refused: ${present.length} old core copy table(s) still exist (${present.map((r) => `core.${r.tbl}`).join(', ')}); DropCoreWorkspaceCopies1786724500000 must run first. Nothing was written.`,
-    );
-  }
+  // C5 / owner condition 3: nothing may be marked verified while an old core copy holds a row. Nothing written yet.
+  const emptyCopies = await checkCoreCopiesEmpty(q);
+  if (emptyCopies.length) log(`hws cutover: ${emptyCopies.length} old core copy table(s) still exist but are empty (${emptyCopies.map((t) => `core.${t}`).join(', ')}): not refused`);
   // 0a. Review C-1 (release gate). Nothing written yet.
   const [guard] = (await q(HWS_CUTOVER_PAYROLL_GUARD_SQL)) as Array<{ provision_guard: boolean }>;
   const guardProblems = payrollGuardGateProblems(guard);
