@@ -34,7 +34,7 @@ import {
   resolvePgEnvironment,
   ResolvedPgEnvironment,
 } from './pg-config';
-import { JIT_OFF_STARTUP_OPTION } from './jit-off';
+import { JIT_OFF_STARTUP_OPTION } from '../../engine/worker-shared/jit-off.constants';
 import { buildPgSsl } from './pg-tls';
 import { parsePgUrl, PgConfigError } from './pg-url-policy';
 import { installSessionRoleResetOnAcquire, installSessionRoleResetOnDataSource } from './session-role-reset';
@@ -129,7 +129,7 @@ export function pgStartupOptions(endpoint: PgEndpoint, request: PgConnectionRequ
   if (endpoint.target.providerOptions) parts.push(endpoint.target.providerOptions);
   if (endpoint.target.sessionRoleOption) parts.push(endpoint.target.sessionRoleOption);
   parts.push(`-c statement_timeout=${statement}`, `-c idle_in_transaction_session_timeout=${idle}`);
-  // jit-off.ts layer 2: the session default on a direct connection (layer 1, the transaction-local binding, covers poolers).
+  // jit-off.constants.ts layer 2: the session default on a direct connection (layer 1, the transaction-local binding, covers poolers).
   parts.push(JIT_OFF_STARTUP_OPTION);
   const readOnly = request.role === 'replica' || request.readOnly === true;
   if (readOnly) parts.push('-c default_transaction_read_only=on');
