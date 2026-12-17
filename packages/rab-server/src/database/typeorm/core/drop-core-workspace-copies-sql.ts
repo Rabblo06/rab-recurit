@@ -83,15 +83,19 @@ const COPY_LIST_SQL = CORE_WORKSPACE_COPY_TABLES.map((t) => `core.${t}`).join(',
 export const DROP_COPIES_LOCK_TIMEOUT_SQL = `SET LOCAL lock_timeout = '5s'`;
 
 /** U1. */
+// sql-injection-reviewed: COPY_LIST_SQL is the frozen CORE_WORKSPACE_COPY_TABLES (23 code literals above), each prefixed core.; no input reaches it
 export const DROP_COPIES_LOCK_SQL = `LOCK TABLE ${COPY_LIST_SQL} IN ACCESS EXCLUSIVE MODE`;
 
 /** U2 — before the count (see the header: under FORCE the count would read 0). */
 export const DROP_COPIES_NO_FORCE_SQL: readonly string[] = Object.freeze(
+  // sql-injection-reviewed: t is one entry of the frozen CORE_WORKSPACE_COPY_TABLES list (code literals); no input reaches it
   CORE_WORKSPACE_COPY_TABLES.map((t) => `ALTER TABLE core.${t} NO FORCE ROW LEVEL SECURITY`),
 );
 
 /** U3 — run as crewflow (the owner; NO FORCE now). One row per table that holds at least one row. */
+// sql-injection-reviewed: the only interpolation is the UNION of the per-table selects below, built from the frozen CORE_WORKSPACE_COPY_TABLES
 export const DROP_COPIES_NON_EMPTY_SQL = `SELECT x.tbl FROM (\n${CORE_WORKSPACE_COPY_TABLES.map(
+  // sql-injection-reviewed: t is one entry of the frozen CORE_WORKSPACE_COPY_TABLES list, used as a text literal and a table name; no input
   (t) => `  SELECT '${t}'::text AS tbl, EXISTS (SELECT 1 FROM core.${t}) AS has_rows`,
 ).join('\n  UNION ALL\n')}\n) x WHERE x.has_rows ORDER BY 1`;
 
@@ -109,9 +113,11 @@ export const DROP_COPIES_UNVERIFIED_ORGS_SQL = `SELECT DISTINCT w.organisation_i
 const WORKSPACE_KEYED = CORE_WORKSPACE_COPY_TABLES.filter((t) => t !== 'user_note' && t !== 'attendance_break' && t !== 'attendance_sync_receipt');
 
 /** U3b — as crewflow (NO FORCE now): per table, rows that would be lost ($1 = uuid[] of U3a). */
+// sql-injection-reviewed: the only interpolation is the UNION built from WORKSPACE_KEYED (frozen list minus 3 literals); the org ids are bound as $1
 export const DROP_COPIES_WOULD_BE_LOST_SQL = `WITH v AS (SELECT s.workspace_id, s.organisation_id FROM core.hws_cutover_state s WHERE s.state = 'verified')
 SELECT x.tbl, x.n FROM (
 ${WORKSPACE_KEYED.map(
+  // sql-injection-reviewed: t is one entry of WORKSPACE_KEYED (the frozen CORE_WORKSPACE_COPY_TABLES minus 3 literals), text and table name; no input
   (t) => `  SELECT '${t}'::text AS tbl, (SELECT pg_catalog.count(*) FROM core.${t} r
      WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.workspace_id = r.workspace_id AND v.organisation_id = r.organisation_id))::bigint AS n`,
 ).join('\n  UNION ALL\n')}
@@ -133,13 +139,16 @@ export const DROP_COPIES_CORE_STATEMENT_POINTERS_SQL = `SELECT pg_catalog.count(
  WHERE p.queue = 'statement' AND p.source_schema = 'core'`;
 
 /** U5. */
+// sql-injection-reviewed: COPY_LIST_SQL is the frozen CORE_WORKSPACE_COPY_TABLES (23 code literals above), each prefixed core.; no input reaches it
 export const DROP_COPIES_DROP_TABLES_SQL = `DROP TABLE ${COPY_LIST_SQL} RESTRICT`;
 
 /** U6 — crewflow part, then (as rab_secure_owner) the secure part, then the checkpoint table. */
 export const DROP_COPIES_DROP_CREWFLOW_FUNCTIONS_SQL: readonly string[] = Object.freeze(
+  // sql-injection-reviewed: f is one of the 7 frozen DROPPED_CREWFLOW_FUNCTIONS signatures (code literals above); no input reaches it
   DROPPED_CREWFLOW_FUNCTIONS.map((f) => `DROP FUNCTION ${f} RESTRICT`),
 );
 export const DROP_COPIES_DROP_SECURE_FUNCTIONS_SQL: readonly string[] = Object.freeze(
+  // sql-injection-reviewed: f is one of the 2 frozen DROPPED_SECURE_FUNCTIONS signatures (code literals above); no input reaches it
   DROPPED_SECURE_FUNCTIONS.map((f) => `DROP FUNCTION ${f} RESTRICT`),
 );
 export const DROP_COPIES_DROP_CHECKPOINT_SQL = `DROP TABLE core.hws_backfill_checkpoint RESTRICT`;
@@ -150,6 +159,7 @@ const NAMES_COPY_REGEX = `core\\.(${DROPPED_RELATIONS.join('|')})\\M`;
 const textArray = (xs: readonly string[]) => `ARRAY[${xs.map((x) => `'${x}'`).join(', ')}]::text[]`;
 
 /** U7 — the end state, read after the drops. */
+// sql-injection-reviewed: textArray and NAMES_COPY_REGEX are built only from the frozen DROPPED_* lists and CORE_WORKSPACE_COPY_TABLES; no input
 export const DROP_COPIES_END_STATE_SQL = `SELECT
   (SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c
     WHERE c.relnamespace = 'core'::pg_catalog.regnamespace AND c.relname = ANY (${textArray(DROPPED_RELATIONS)}))::int AS tables_left,

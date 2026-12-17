@@ -162,6 +162,33 @@ test('flags core.<table>, any other qualifier, a QueryBuilder string table and a
   assert.deepEqual(rules("q('SELECT 1 FROM core.shift');", posture), ['core-qualified']); // only the search_path pin is waived
 });
 
+test('§84 C5: REVIEWED_CORE_QUALIFIED admits exactly its (file, core.<table>, count) entries, for core-qualified only', () => {
+  const drop = 'packages/rab-server/src/database/typeorm/core/drop-core-workspace-copies-sql.ts';
+  const disp = 'packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql.ts';
+  // Exactly the four owner-approved entries (2026-12-17), each with a written reason; a fifth is a reviewed change.
+  assert.deepEqual(
+    check.REVIEWED_CORE_QUALIFIED.map((e) => `${e.file}|${e.ref}|${e.count}`).sort(),
+    [`${drop}|core.attendance_break|1`, `${drop}|core.attendance_sync_receipt|1`, `${drop}|core.user_note|1`, `${disp}|core.payroll_record|1`].sort(),
+  );
+  for (const e of check.REVIEWED_CORE_QUALIFIED) assert.ok(typeof e.reason === 'string' && e.reason.length >= 40, `${e.ref}: a written reason`);
+  assert.ok(Object.isFrozen(check.REVIEWED_CORE_QUALIFIED) && check.REVIEWED_CORE_QUALIFIED.every((e) => Object.isFrozen(e)));
+  assert.deepEqual(rules("q('SELECT count(*) FROM core.user_note UNION ALL SELECT count(*) FROM core.attendance_break UNION ALL SELECT count(*) FROM core.attendance_sync_receipt');", drop), []);
+  // One more occurrence, another table, the quoted form or another file is still a new site.
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note'); q('SELECT 1 FROM core.user_note');", drop), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.shift');", drop), ['core-qualified']);
+  assert.deepEqual(rules('q(`SELECT 1 FROM "core".user_note`);', drop), ['core-qualified']);
+  assert.deepEqual(rules("q(`SELECT to_regclass('core.payroll_record') IS NOT NULL AS present`);", disp), []);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.payroll_record'); q('SELECT 1 FROM core.payroll_record');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');"), ['core-qualified']);
+  // Every other rule still applies in the reviewed files.
+  assert.deepEqual(rules('q(`SELECT 1 FROM ${schema}.shift`);', drop), ['other-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM shift');", drop), ['unqualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.payroll_record');", drop), ['core-qualified']); // the dispatch entry is not the drop file's
+  assert.deepEqual(rules("q('SELECT 1 FROM core.venue');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');", 'packages/rab-server/src/database/typeorm/core/other-sql.ts'), ['core-qualified']);
+});
+
 test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
   const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));
