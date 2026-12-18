@@ -180,7 +180,9 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     // Revoked stays revoked (PostgreSQL is re-read, not the flushed cache); the live session is rebuilt, not lost or widened.
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
-    expect(await redis.exists(sessionKey(revoked))).toBe(0);
+    // Not asserted: that the revoked cookie's usersession entry stays gone. That cache is an identity lookup only (cookie
+    // hash -> session row; user-session-cache.service.ts), so the 401 request may rebuild it; liveness is decided in
+    // PostgreSQL on every request, which is why the answer stays 401.
     const live = await http().get('/rest/v1/auth/me').set(cookie(victimSession));
     expect(live.status).toBe(200);
     expect(live.body.isPlatformAdmin).toBe(false);

@@ -16,7 +16,7 @@ import { platformAdminMfaProductionProblem } from './platform-admin-mfa-producti
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
 import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
-import { redisUrlProductionProblem, redisUrlProductionWarning, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
+import { redisUrlProductionProblem, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -352,17 +352,9 @@ export function redisProductionProblems(env: Pick<EnvironmentVariables, 'REDIS_U
   return problems.filter((p): p is string => Boolean(p));
 }
 
-/**
- * Step 6, owner decision 5d: the production Redis WARNINGS (a private Redis without a password, a password shorter than 32
- * characters) — logged once at boot by the API and the Worker, never a refusal. Empty outside a production runtime. Names
- * and rules only.
- */
-export function redisProductionWarnings(raw: Record<string, string | undefined>): string[] {
-  if (!isProductionRuntime(raw)) return [];
-  const warnings = [redisUrlProductionWarning('REDIS_URL', raw.REDIS_URL)];
-  if (raw.REDIS_QUEUE_URL?.trim()) warnings.push(redisUrlProductionWarning('REDIS_QUEUE_URL', raw.REDIS_QUEUE_URL));
-  return warnings.filter((w): w is string => Boolean(w));
-}
+// Step 6, owner decision 5d: the production Redis boot warnings live with the other Redis rules (the Worker reads them from
+// its surface, engine/worker-shared/); re-exported here for the API and this file's spec.
+export { redisProductionWarnings } from '../../worker-shared/redis-connection-profiles';
 
 /** Exported for its unit test. Pure: reads only the validated configuration. */
 export function productionConfigurationProblems(env: EnvironmentVariables): string[] {

@@ -1,5 +1,7 @@
 import type { RedisOptions } from 'ioredis';
 
+import { isProductionRuntime } from '../core-modules/throttler/rate-limit-bypass';
+
 /**
  * Step 6 (Redis set up properly): the two Redis client profiles, and the URL rules, in ONE place for the API and the Worker.
  *
@@ -177,6 +179,18 @@ export function redisUrlProductionWarning(name: RedisUrlName, value: string | un
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters. Use 32+ random characters (openssl rand -hex 32).`;
   }
   return null;
+}
+
+/**
+ * Step 6, owner decision 5d: the production Redis WARNINGS (a private Redis without a password, a password shorter than 32
+ * characters) — logged once at boot by the API and the Worker, never a refusal. Empty outside a production runtime. Names
+ * and rules only.
+ */
+export function redisProductionWarnings(raw: Record<string, string | undefined>): string[] {
+  if (!isProductionRuntime(raw)) return [];
+  const warnings = [redisUrlProductionWarning('REDIS_URL', raw.REDIS_URL)];
+  if (raw.REDIS_QUEUE_URL?.trim()) warnings.push(redisUrlProductionWarning('REDIS_QUEUE_URL', raw.REDIS_QUEUE_URL));
+  return warnings.filter((w): w is string => Boolean(w));
 }
 
 /** Every environment: a redis:// or rediss:// URL with a host and no surrounding whitespace. Null when it is (or unset). */
