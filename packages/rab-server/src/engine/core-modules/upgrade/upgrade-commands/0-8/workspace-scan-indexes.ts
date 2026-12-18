@@ -142,12 +142,13 @@ export const WORKSPACE_SCAN_INDEXES_TIMESTAMP = 1786724360000;
 
 /**
  * Expected `core.workspace_schema_fingerprint_v2` of a level-31 workspace per PostgreSQL major. Measured, never derived
- * (`[l31-fp]` of ws-scan-indexes.integration.spec.ts on local disposable builds of the CI-pinned images).
+ * (16: `[l31-fp]` of ws-scan-indexes.integration.spec.ts on a local disposable build of the CI-pinned image; 17 and 18: the
+ * "v20 -> structure level 31" measurement of ci-migration-security owner-login (fingerprints) on the CI-pinned images, PR #435).
  */
 export const WORKSPACE_SCAN_INDEXES_FINGERPRINTS_V2: Readonly<Partial<Record<16 | 17 | 18, string>>> = Object.freeze({
   16: 'd3c2d6dc30ba076a1469885abe8e379f94768e4a26141b0cbc55ba9560cc9a2a',
-  17: '0000000000000000000000000000000000000000000000000000000000000031',
-  18: '0000000000000000000000000000000000000000000000000000000000000031',
+  17: '21adb559d361abe8d8bb1cf26d496d2bd4e96afdcfe52689f5ae7d6d6e38719c',
+  18: '53a27602ed7ee6ba46d1cc5c06d9f2ff145396d8aea6682aa035e8f1ab47d3f3',
 });
 
 export const WORKSPACE_SCAN_INDEXES_PROVISION_LITERAL = 'db:provision_workspace@WorkspaceScanIndexes1786724360000';
