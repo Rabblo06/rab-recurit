@@ -884,7 +884,7 @@ async function bootstrap(): Promise<void> {
         });
   if (auditShipSweeper) {
     refusalHold.onRefusal(() => auditShipSweeper.stop());
-    logger.log('security audit events: durable sweep every 5 min from core.audit_ship_cursor (re-ships what the live copy may have missed)');
+    logger.log('security audit events: durable sweep in the maintenance slots (hh:00 / hh:30 UTC) from core.audit_ship_cursor (re-ships what the live copy may have missed)');
   }
 
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,

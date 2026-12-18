@@ -346,10 +346,10 @@ worker switches. The production refusals (`env.validation.ts`, `security-audit-s
 `TRUSTED_PROXY_CIDRS` is set and narrow, and `CREWFLOW_AUDIT_SINK=stdout`.
 
 **Security events reach the log shipper even when Redis fails.** Live events go through the audit queue (Redis). On
-top of that, every 5 minutes the Worker re-ships, from PostgreSQL, every security audit row and every pre-sign-in
+top of that, in each maintenance slot (hh:00 and hh:30 UTC) the Worker re-ships, from PostgreSQL, every security audit row and every pre-sign-in
 failed login after its last shipped position (`core.audit_ship_cursor`, one row per sink and stream). It never comes
 closer than 10 minutes to the present. A row whose live event was refused or lost (Redis full or down) therefore
-still reaches stdout, normally 10–15 minutes later. The re-shipped line has the same `auditLogId` / `loginHistoryId`
+still reaches stdout, 10–40 minutes later. The re-shipped line has the same `auditLogId` / `loginHistoryId`
 as the live line and says `"reshipped": true`, so set your log store to dedupe by that id (or accept the duplicate).
 Nothing to configure. With `CREWFLOW_AUDIT_SINK=none` (development only) the sweep is off.
 

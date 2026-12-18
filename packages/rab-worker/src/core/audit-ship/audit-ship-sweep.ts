@@ -28,7 +28,20 @@ import { AUDIT_SHIP_LOGIN_FAILURES_MAX, AuditShipSink, AuditShipStream } from '@
  * password row is re-shipped as `invalid_credentials` (an `ambiguous_accounts` failure included) and a provider row as
  * `provider_sign_in_refused` without the provider's refusal code. The live copy carries the exact reason.
  */
-export const AUDIT_SHIP_SWEEP_INTERVAL_MS = 5 * 60_000;
+/**
+ * The sweep is the re-send SAFETY NET, not the live path, so it runs in the shared maintenance slots (owner plan item 9:
+ * maintenance grouped at hh:00 / hh:30 UTC; only time-critical work keeps its own timers). Same convention as the
+ * maintenance window of #431 (perf/idle-and-restart-backoff): slots on the epoch grid of the 1800 s default window, so a
+ * Neon-style database is woken once per slot for all maintenance together, never by this sweep on its own.
+ */
+export const AUDIT_SHIP_SWEEP_INTERVAL_MS = 30 * 60_000;
+
+/** Milliseconds from `nowMs` to the next slot on the epoch grid of `intervalMs` (a full interval when exactly on a slot). */
+export function msUntilNextSlot(nowMs: number, intervalMs: number): number {
+  if (!Number.isInteger(intervalMs) || intervalMs <= 0) throw new Error('audit ship sweep: the interval must be positive whole milliseconds');
+  const rest = nowMs % intervalMs;
+  return rest === 0 ? intervalMs : intervalMs - rest;
+}
 /** Rows read per organisation per batch (one more is read to see whether the organisation has more). */
 export const AUDIT_SHIP_PER_ORG_LIMIT = 500;
 /** Pre-auth failures per batch (the definer clamps to the same maximum). */
@@ -282,7 +295,7 @@ export async function runAuditShipSweep(deps: AuditShipSweepDeps): Promise<{ emi
   return { emitted, failed };
 }
 
-/** The Worker's timer: one run at a time, every AUDIT_SHIP_SWEEP_INTERVAL_MS, stopped (and drained) on shutdown. */
+/** The Worker's timer: one run at a time, on each maintenance slot (hh:00 / hh:30 UTC at the default), stopped (and drained) on shutdown. */
 export class AuditShipSweeper {
   private timer: NodeJS.Timeout | null = null;
   private running: Promise<unknown> | null = null;
@@ -292,12 +305,22 @@ export class AuditShipSweeper {
   constructor(
     private readonly deps: AuditShipSweepDeps,
     private readonly intervalMs: number = AUDIT_SHIP_SWEEP_INTERVAL_MS,
+    private readonly clock: () => number = Date.now,
   ) {}
 
+  /** Arms a one-shot timer for the next slot on the epoch grid; each run re-arms for the slot after it. */
   start(): void {
     if (this.timer || this.stopped) return;
-    this.timer = setInterval(() => void this.tick(), this.intervalMs);
-    this.timer.unref?.();
+    const arm = () => {
+      if (this.stopped) return;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.tick();
+        arm();
+      }, msUntilNextSlot(this.clock(), this.intervalMs));
+      this.timer.unref?.();
+    };
+    arm();
   }
 
   /** One run unless one is already running (or the sweeper is stopped). */
@@ -323,7 +346,7 @@ export class AuditShipSweeper {
   /** No new run; waits for the one in flight (its transaction commits or rolls back on its own). */
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     await this.running?.catch(() => undefined);
   }

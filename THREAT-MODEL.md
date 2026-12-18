@@ -14475,7 +14475,7 @@ Regression:   auth.service.single-connection.spec.ts and
 
 - **What changed:** the off-host security-event copy (X1.1) is no longer lost when Redis refuses or loses the live job.
   A new table `core.audit_ship_cursor` holds, per sink (`stdout`, `file`) and per stream (`audit_row`,
-  `login_failed`), the key `(created_at, id)` of the last row shipped. Every 5 minutes the Worker (only when
+  `login_failed`), the key `(created_at, id)` of the last row shipped. In each shared maintenance slot (hh:00 / hh:30 UTC, owner plan item 9; the same epoch-grid convention as #431's maintenance window) the Worker (only when
   `CREWFLOW_AUDIT_SINK` is not `none`) locks the cursor row (`FOR UPDATE SKIP LOCKED`), reads every shipped-category
   `core.audit_log` row after the cursor, organisation by organisation under that organisation's tenant context (READ
   ONLY, the same RLS as the live consumer), and every pre-sign-in failed login in `core.login_history` after the cursor
@@ -14540,9 +14540,10 @@ Regression:   auth.service.single-connection.spec.ts and
      call `audit_ship_login_failures` and read the raw e-mail addresses of pre-sign-in failures after the cursor
      (at most 500 per call), or move the cursor forward within the lag limits. That actor can already read
      `login_history` through the owner login (PT-01), so this adds no new reach.
-  5. *Periodic database work.* The sweep runs every 5 minutes on every Worker, even when idle: one lock query, one
-     query per organisation, one reader call. This keeps the database awake (idle-quiet initiative). The owner may
-     want a longer interval.
+  5. *Periodic database work.* The sweep runs in the shared maintenance slots (hh:00 / hh:30 UTC) on every Worker: one
+     lock query, one query per organisation and one reader call per slot, at the same instant as the other maintenance
+     work, so it never wakes an idle database on its own (owner plan item 9). A re-sent event therefore arrives 10-40
+     minutes after its commit (lag window plus the wait for the next slot).
   6. *No backfill.* The cursor starts at migration time. Rows from before it are not re-shipped.
 - **Security review (separate reviewer, 2026-12-18): approve with fixes; all fixed except F2, which is accepted.**
   - F1 (Medium) is fixed. The cursor lock's connection sat idle in its transaction during long per-organisation loops,

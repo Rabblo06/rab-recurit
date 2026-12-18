@@ -7,6 +7,7 @@ import {
   CURSOR_ADVANCE_SQL,
   CURSOR_LOCK_SQL,
   LOGIN_FAILURES_SQL,
+  msUntilNextSlot,
   Queryable,
   runAuditShipSweep,
   shipAuditRowBatch,
@@ -274,5 +275,28 @@ describe('durable audit ship sweep (owner decision 3a)', () => {
     await sweeper.tick();
     await sweeper.stop();
     expect(auditIds(m.events)).toEqual([uuid(1)]);
+  });
+
+  it('runs in the shared maintenance slots (hh:00 / hh:30 UTC), never on its own cadence', async () => {
+    expect(msUntilNextSlot(Date.parse('2026-12-18T10:07:00Z'), 30 * 60_000)).toBe(23 * 60_000);
+    expect(msUntilNextSlot(Date.parse('2026-12-18T10:30:00Z'), 30 * 60_000)).toBe(30 * 60_000);
+    expect(() => msUntilNextSlot(0, 0)).toThrow();
+    jest.useFakeTimers({ now: Date.parse('2026-12-18T10:07:00Z') });
+    try {
+      const m = model();
+      const runAt: string[] = [];
+      const withTransaction = m.deps.withTransaction;
+      m.deps.withTransaction = async (fn) => {
+        runAt.push(new Date(Date.now()).toISOString());
+        return withTransaction(fn);
+      };
+      const sweeper = new AuditShipSweeper(m.deps);
+      sweeper.start();
+      await jest.advanceTimersByTimeAsync(60 * 60_000);
+      await sweeper.stop();
+      expect([...new Set(runAt)]).toEqual(['2026-12-18T10:30:00.000Z', '2026-12-18T11:00:00.000Z']);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
