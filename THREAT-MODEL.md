@@ -14499,3 +14499,17 @@ Regression:   auth.service.single-connection.spec.ts and
 - **Residual / follow-up:** a notification DELETE path does not exist today; one added later MUST add a DELETE trigger, or
   the list ETag would keep answering 304 for a changed list (stated in the migration). `notifunread` goes on the
   `cache:flush` allow-list once #430 merges (owner decision 5a).
+- **Security review (separate reviewer, 2026-12-18): no critical / high / medium; three low residuals, kept and stated:**
+  - `SET CONSTRAINTS ... IMMEDIATE` (or a disabled trigger) in a transaction that writes notifications would skip the
+    bump (the deferred flush then fires before the statement trigger records the inbox), leaving a stale 304 until the
+    next write. No runtime code does it; `notification-inbox-revision-guard.spec.ts` fails the build if any source adds
+    `SET CONSTRAINTS`, and a disabled trigger shows in the semantic posture goldens (enabled state per core trigger).
+  - The bump runs at COMMIT under the session's own tenant binding (SECURITY INVOKER, WITH CHECK): a transaction that
+    writes notifications for organisation A and is re-bound to another organisation before COMMIT fails the whole commit
+    (fails closed, an availability coupling). Rule: notifications are committed under their own organisation binding;
+    no notification writer re-binds today. The pending list is a string, so one transaction notifying thousands of
+    distinct users costs O(n^2) string work (sub-second at 5,000).
+  - DELETE / TRUNCATE are not tracked (above). Not added now: a DELETE trigger would also fire inside the user /
+    organisation cascades, and its deferred bump would then insert a revision row for a user or organisation deleted in
+    the same transaction (a foreign-key failure that would block the deletion). A future purge adds a bump that skips
+    deleted owners, with its own SQL review.
