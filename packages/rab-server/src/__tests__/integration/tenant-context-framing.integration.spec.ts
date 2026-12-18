@@ -54,12 +54,10 @@ function makeDataSource(): DataSource {
 }
 // Only WS_CTX reaches the resolver: it answers the derived name a READY workspace would have (no business table is read
 // here; every statement is core-qualified). Any other workspace is refused loudly.
-// M5: the binders call resolveAndBindSearchPath; this stub answers like a routing-cache hit (no registry row exists here),
-// so the binder sets search_path with its own statement.
+// M5: this stub never calls the binder's folded registry read (like a routing-cache hit), so the binder sets search_path
+// with its own statement.
 const resolver = {
   resolve: async (_m: unknown, workspaceId: string) => (workspaceId === WS ? workspaceSchemaName(WS) : Promise.reject(new Error('unexpected workspace'))),
-  resolveAndBindSearchPath: async (_m: unknown, workspaceId: string) =>
-    workspaceId === WS ? { schema: workspaceSchemaName(WS), searchPathBound: false } : Promise.reject(new Error('unexpected workspace')),
 } as unknown as SchemaResolverService;
 
 suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 1)', () => {
@@ -278,9 +276,40 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
         return snapshot(m);
       });
       expect(sent).toHaveLength(2); // the bind, then the snapshot above
-      expect(sent[0]).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', 'none', true\), /);
+      expect(sent[0]).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', NULL, true\), /);
       expect(sent).not.toContain('RESET ROLE');
       expect(seen.cu).toBe('crewflow_owner');
+    });
+
+    // The reset returns the role to its DEFAULT (set_config's NULL = RESET ROLE), never to 'none': a login whose default
+    // role is another role (here `-c role=crewflow` at connect) still acts as that role inside the transaction, so the
+    // current_user = session_user check refuses it, exactly as with the separate RESET ROLE before TO-1.
+    it('a login started as another role (-c role=crewflow) is still refused by every binder shape; nothing of the callback runs', async () => {
+      const started = new DataSource({
+        type: 'postgres',
+        url: process.env.TEST_DATABASE_URL,
+        entities: [],
+        synchronize: false,
+        logging: false,
+        extra: { max: 1, options: '-c role=crewflow' },
+      });
+      const service = new TenantContextService(started, resolver); // no checkout hook: RESET ROLE would also keep crewflow
+      await started.initialize();
+      try {
+        expect((await snapshot(started)).cu).toBe('crewflow'); // control
+        const callback = jest.fn(async () => 'ran');
+        for (const run of [
+          () => service.runInTenantContext(CTX, callback),
+          () => service.runInTenantContext(CTX, callback, { readOnly: true }),
+          () => service.runInWorkspaceContext(WS_CTX, callback),
+          () => started.transaction(async (m) => (await service.bindCoreIdentityGucs(m, CTX), callback())),
+        ]) {
+          await expect(run()).rejects.toThrow(/session acts as "crewflow"/);
+        }
+        expect(callback).not.toHaveBeenCalled();
+      } finally {
+        await started.destroy();
+      }
     });
   });
 

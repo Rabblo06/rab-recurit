@@ -17,8 +17,8 @@ import {
   withBusinessSchema,
   withBusinessSchemaScope,
 } from './business-tables';
-import { SchemaResolverService, workspaceSchemaName } from './schema-resolver.service';
-import { TenantContextService } from './tenant-context.service';
+import { type RegistryReadWithSearchPath, SchemaResolverService, workspaceSchemaName } from './schema-resolver.service';
+import { REGISTRY_READ_WITH_SEARCH_PATH_SQL, TenantContextService } from './tenant-context.service';
 import { WorkspaceExecutionContext } from './workspace-execution-context';
 
 // C2-1: these binder fakes have no real QueryRunner/DataSource, so the entity-metadata binding is the identity here (the
@@ -62,18 +62,20 @@ function dataSourceOf(managers: Array<ReturnType<typeof liveManager>>) {
 }
 
 /**
- * `resolve` answers `schema`. `resolveAndBindSearchPath` (M5, the binders' path since layer 1) behaves like the real resolver
- * on a registry read: ONE statement carrying search_path = the path of the name DERIVED from the workspace id (stand-in text
- * REGISTRY_READ below), then answers `schema` — so a resolver answer that is not the canonical name is still caught by
- * bindBusinessSchema, and never reaches any set_config.
+ * `resolve` answers `schema` after reading the registry through the binder's own folded read (M5, the production default:
+ * routing cache off), exactly as the real resolver does: ONE statement, REGISTRY_READ (the binder's
+ * REGISTRY_READ_WITH_SEARCH_PATH_SQL), carrying search_path = the path of the name DERIVED from the workspace id. So a
+ * resolver answer that is not the canonical name is still caught by bindBusinessSchema, and never reaches any set_config.
  */
-const REGISTRY_READ = `SELECT r.schema_name /* registry read */, set_config('search_path', $2, true) AS search_path`;
+const REGISTRY_READ = REGISTRY_READ_WITH_SEARCH_PATH_SQL;
 const resolverFor = (schema: string) =>
   ({
-    resolve: jest.fn().mockResolvedValue(schema),
-    resolveAndBindSearchPath: jest.fn(async (m: EntityManager, workspaceId: string, searchPathOf: (s: string) => string) => {
-      await m.query(REGISTRY_READ, [workspaceId, searchPathOf(workspaceSchemaName(workspaceId))]);
-      return { schema, searchPathBound: true };
+    resolve: jest.fn(async (m: EntityManager, workspaceId: string, folded?: RegistryReadWithSearchPath) => {
+      if (folded) {
+        await folded.read(m, workspaceId);
+        folded.used = true;
+      }
+      return schema;
     }),
   }) as unknown as SchemaResolverService;
 const CTX = { organisationId: '22222222-3333-4444-8555-666666666666', workspaceId: WS, userId: '33333333-4444-4555-8666-777777777777', role: 'manager' };

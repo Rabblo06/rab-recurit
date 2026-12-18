@@ -153,10 +153,14 @@ structural changes.
     and the auth snapshot's membership bind still reset and check the role.
     ```
     SECURITY TRADE-OFF (TO-1)
-    Decision:   G-09 layer 2 is set_config('role', 'none', true) inside the
+    Decision:   G-09 layer 2 is set_config('role', NULL, true) inside the
                 binding SELECT (a fenced OFFSET 0 subquery). The outer query
                 then reads current_user / session_user, and the transaction
-                fails closed (TenantSessionRoleError) if they differ.
+                fails closed (TenantSessionRoleError) if they differ. NULL
+                is set_config's reset request: the role returns to its
+                DEFAULT exactly as RESET ROLE did, so a login started with
+                another role (-c role=..., ALTER ROLE ... SET role) is still
+                refused ('none' would have run it as the login itself).
     Reason:     Saves one round trip per tenant transaction (two per request).
     Risk:       The reset is transaction-local. A poisoned session-level role
                 is back on the connection after COMMIT or ROLLBACK. Layer 1

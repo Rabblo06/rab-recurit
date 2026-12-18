@@ -14,10 +14,13 @@ import {
   assertCompatibleModuleVersion,
   assertHwsServingLevel,
   hwsMinServingLevel,
+  type RegistryReadWithSearchPath,
+  type RoutingRow,
   SchemaResolverService,
   WorkspaceRoutingError,
   workspaceSchemaName,
 } from './schema-resolver.service';
+import { REGISTRY_READ_WITH_SEARCH_PATH_SQL } from './tenant-context.service';
 
 describe('workspaceSchemaName (Phase 1 SchemaResolver)', () => {
   const WS_A = '11111111-1111-4111-8111-111111111111';
@@ -375,8 +378,9 @@ describe('#356: serving routing refuses a started cutover (C4: the owner-login c
   });
 });
 
-// M5 (SQL-5, layer 1 2026-12-17): the registry read also sets search_path when a binder asks for it.
-describe('M5: resolveAndBindSearchPath folds search_path into the registry read', () => {
+// M5 (SQL-5, layer 1 2026-12-17): the binder (TenantContextService) hands resolve() its own registry read that also sets
+// search_path; resolve() reads through it and validates the row exactly as its own read.
+describe('M5: resolve() reads the registry through the binder\'s folded read (search_path in the same statement)', () => {
   const WS = '44444444-4444-4444-8444-444444444444';
   const SCHEMA = workspaceSchemaName(WS);
   const OTHER = workspaceSchemaName('55555555-5555-4555-8555-555555555555');
@@ -396,7 +400,12 @@ describe('M5: resolveAndBindSearchPath folds search_path into the registry read'
       resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => cached ?? fetch(),
       invalidate: async () => undefined,
     };
-    return { service: new SchemaResolverService(cache as never), manager, calls };
+    // The binder's folded read, as TenantContextService builds it ($2 = the path of the DERIVED name).
+    const folded: RegistryReadWithSearchPath = {
+      used: false,
+      read: async (m, id) => (await m.query(REGISTRY_READ_WITH_SEARCH_PATH_SQL, [id, `path:${workspaceSchemaName(id)}`])) as RoutingRow[],
+    };
+    return { service: new SchemaResolverService(cache as never), manager, calls, folded };
   }
   const ready = (over: Record<string, unknown> = {}) => ({
     schema_name: SCHEMA,
@@ -408,32 +417,36 @@ describe('M5: resolveAndBindSearchPath folds search_path into the registry read'
     cutover_active: false,
     ...over,
   });
-  const pathOf = (s: string) => `path:${s}`;
 
-  it('cache off or miss: ONE statement reads the row and sets search_path ($2 = the value for the DERIVED name)', async () => {
+  it('cache off or miss: ONE statement, the binder\'s, reads the row and sets search_path; `used` is set', async () => {
     const s = setup([ready()]);
-    await expect(s.service.resolveAndBindSearchPath(s.manager, WS, pathOf)).resolves.toEqual({ schema: SCHEMA, searchPathBound: true });
+    await expect(s.service.resolve(s.manager, WS, s.folded)).resolves.toBe(SCHEMA);
+    expect(s.folded.used).toBe(true);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]![0]).toMatch(READ_WITH_PATH);
     expect(s.calls[0]![1]).toEqual([WS, `path:${SCHEMA}`]);
   });
 
-  it('resolve() (no binder) keeps the read without set_config', async () => {
+  it('the binder\'s read selects exactly the columns of resolve()\'s own read (plus search_path)', async () => {
     const s = setup([ready()]);
-    await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
-    expect(s.calls[0]![0]).not.toContain('set_config');
+    await s.service.resolve(s.manager, WS);
+    const own = s.calls[0]![0];
+    expect(own).not.toContain('set_config');
     expect(s.calls[0]![1]).toEqual([WS]);
+    expect(REGISTRY_READ_WITH_SEARCH_PATH_SQL.replace(/,\s+set_config\('search_path', \$2, true\) AS search_path/, '')).toBe(own);
   });
 
-  it('cache hit: no statement at all, searchPathBound false (the binder sets search_path itself)', async () => {
+  it('cache hit: no statement at all, `used` stays false (the binder sets search_path itself)', async () => {
     const s = setup([], { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: SERVING });
-    await expect(s.service.resolveAndBindSearchPath(s.manager, WS, pathOf)).resolves.toEqual({ schema: SCHEMA, searchPathBound: false });
+    await expect(s.service.resolve(s.manager, WS, s.folded)).resolves.toBe(SCHEMA);
+    expect(s.folded.used).toBe(false);
     expect(s.calls).toHaveLength(0);
   });
 
   it('a planted cached name is dropped and the registry read (with search_path) decides', async () => {
     const s = setup([ready()], { schemaName: `${SCHEMA}, core`, schemaVersion: 1, moduleVersion: SERVING });
-    await expect(s.service.resolveAndBindSearchPath(s.manager, WS, pathOf)).resolves.toEqual({ schema: SCHEMA, searchPathBound: true });
+    await expect(s.service.resolve(s.manager, WS, s.folded)).resolves.toBe(SCHEMA);
+    expect(s.folded.used).toBe(true);
     expect(s.calls[0]![1]).toEqual([WS, `path:${SCHEMA}`]);
   });
 
@@ -447,23 +460,18 @@ describe('M5: resolveAndBindSearchPath folds search_path into the registry read'
     ['an upgrade block', [ready({ migration_error: 'upgrade-blocked: step.x (STRUCTURE_BEHIND)' })], 'upgrading'],
     ['a started cutover', [ready({ cutover_state: 'started' })], 'upgrading'],
     ['a module below the floor', [ready({ module_version: 0 })], 'incompatible-module'],
-  ] as const)('refuses %s with the same code as resolve()', async (_label, rows, code) => {
+  ] as const)('refuses %s with the same code as resolve() without it', async (_label, rows, code) => {
     const folded = setup(rows as never);
     const plain = setup(rows as never);
     const codeOf = async (p: Promise<unknown>) => p.then(() => 'resolved', (e) => (e instanceof WorkspaceRoutingError ? e.code : `other: ${(e as Error).message}`));
-    expect(await codeOf(folded.service.resolveAndBindSearchPath(folded.manager, WS, pathOf))).toBe(code);
+    expect(await codeOf(folded.service.resolve(folded.manager, WS, folded.folded))).toBe(code);
     expect(await codeOf(plain.service.resolve(plain.manager, WS))).toBe(code);
   });
 
-  it('the path function runs (and may refuse) before any statement; missing context refuses before it', async () => {
+  it('missing context refuses before the binder\'s read is called', async () => {
     const s = setup([ready()]);
-    const refuse = () => {
-      throw new Error('invalid-schema');
-    };
-    await expect(s.service.resolveAndBindSearchPath(s.manager, WS, refuse)).rejects.toThrow('invalid-schema');
+    await expect(s.service.resolve(s.manager, null, s.folded)).rejects.toThrow(WorkspaceRoutingError);
     expect(s.calls).toHaveLength(0);
-    const seen: string[] = [];
-    await expect(s.service.resolveAndBindSearchPath(s.manager, null, (x) => (seen.push(x), x))).rejects.toThrow(WorkspaceRoutingError);
-    expect(seen).toEqual([]);
+    expect(s.folded.used).toBe(false);
   });
 });

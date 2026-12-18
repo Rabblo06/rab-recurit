@@ -49,7 +49,7 @@ const CTX = { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', rol
 /** Part C4: the cases that ran with the HWS switch off now run with no workspace, which binds 'core' exactly as off mode did. */
 const CORE_CTX = { ...CTX, workspaceId: null };
 /** Layer 1 (2026-12-17): the binding SELECT, with the transaction-local role reset (TO-1) as the subquery's first item. */
-const FOLDED_BIND = /^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', 'none', true\), set_config\('rab.organisation_id', \$1, true\)/;
+const FOLDED_BIND = /^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', NULL, true\), set_config\('rab.organisation_id', \$1, true\)/;
 /** M7: READ ONLY is set by the binding SELECT (ST-02), the transaction's first statement. */
 const READ_ONLY_ITEM = `set_config('transaction_read_only', 'on', true)`;
 

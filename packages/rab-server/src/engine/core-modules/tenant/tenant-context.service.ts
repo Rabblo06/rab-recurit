@@ -8,7 +8,7 @@ import { PgReplicaService } from '../../../database/runtime/replica/pg-replica.s
 import { timeStage } from '../../observability/request-context';
 import { AuthContext } from './auth-context.interface';
 import { bindBusinessSchema, BusinessTablesError, businessSearchPath, CORE_BUSINESS_SCHEMA, peekBusinessSchema, withBusinessSchema, withBusinessSchemaScope } from './business-tables';
-import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
+import { type RegistryReadWithSearchPath, ROUTING_COLUMNS_SQL, type RoutingRow, SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from './schema-resolver.service';
 import { bindEntityManagerToSchema } from './schema-bound-entity-manager';
 import { isUpgradeBlocked } from '../upgrade/workspace-upgrade-block';
 import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
@@ -101,11 +101,22 @@ export interface BindExtras {
 }
 
 /**
- * TO-1: G-09 layer 2's role reset, folded into the binding statement. Transaction-local (is_local = true): it resets a
- * session-level SET ROLE for the rest of THIS transaction and reverts at COMMIT / ROLLBACK, so the connection still goes
- * back to the pool with whatever it had; layer 1 (RESET ROLE on every checkout, session-role-reset.ts) cleans that.
+ * TO-1: G-09 layer 2's role reset, folded into the binding statement. A NULL value is set_config's reset request (the
+ * function is not strict): the role goes back to its DEFAULT, exactly what RESET ROLE did, so a login started with a role
+ * of its own (`-c role=…`, ALTER ROLE … SET role) still acts as that role and is still refused by the current_user =
+ * session_user check, while a session-level SET ROLE is undone. Transaction-local (is_local = true): it reverts at
+ * COMMIT / ROLLBACK, so the connection goes back to the pool with whatever it had; layer 1 (RESET ROLE on every checkout,
+ * session-role-reset.ts, fail closed) cleans that. Measured identical on PostgreSQL 16.15, 17.12 and 18.6.
  */
-export const TX_ROLE_RESET_ITEM = `set_config('role', 'none', true)`;
+export const TX_ROLE_RESET_ITEM = `set_config('role', NULL, true)`;
+
+/**
+ * The identity items every binding SELECT sets, with $1..$5 = organisation, workspace, user, role, actor type. The ONE
+ * place the rab.* identity GUCs are spelled (worker-actor-type-trusted-only.spec.ts counts them); MEMBERSHIP_BIND_SQL
+ * reuses it with its own value expressions.
+ */
+// sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); every value is a $n placeholder.
+const IDENTITY_BIND_ITEMS = `set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), ${JIT_OFF_SET_CONFIG}`;
 
 /**
  * T-1: the one binding statement. The GUC names and the `'on'` literal are constants; every request-derived value is a
@@ -118,8 +129,7 @@ export const TX_ROLE_RESET_ITEM = `set_config('role', 'none', true)`;
  */
 export function bindGucsSql(extras: BindExtras = {}): string {
   const items =
-    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); every value is a bound $n parameter.
-    `set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), ${JIT_OFF_SET_CONFIG}` +
+    IDENTITY_BIND_ITEMS +
     (extras.searchPath !== undefined ? `, set_config('search_path', $6, true)` : '') +
     (extras.readOnly ? `, set_config('transaction_read_only', 'on', true)` : '');
   // TO-1: the role reset and every set_config run inside a fenced subquery (OFFSET 0 is never flattened), and current_user /
@@ -141,12 +151,32 @@ export function bindGucsSql(extras: BindExtras = {}): string {
  * writers. The bound values come from the function's row, never from the token: rab.role and rab.actor_type are '' and the
  * team / admin / upgrade scopes are reset, exactly as bindCoreIdentityGucs binds them.
  */
+/** M2: the value expressions MEMBERSHIP_BIND_SQL binds in place of IDENTITY_BIND_ITEMS' $1..$5 (all from the membership row). */
+const MEMBERSHIP_BIND_VALUES: Record<string, string> = {
+  '1': 'm.organisation_id::text',
+  '2': "COALESCE(m.workspace_id::text, '')",
+  '3': 'm.user_id::text',
+  '4': "''",
+  '5': "''",
+};
 export const MEMBERSHIP_BIND_SQL =
-  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM and JIT_OFF_SET_CONFIG, both code constants; every value is a bound $n parameter.
-  `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, ${TX_ROLE_RESET_ITEM}, set_config('rab.organisation_id', m.organisation_id::text, true), set_config('rab.workspace_id', COALESCE(m.workspace_id::text, ''), true), set_config('rab.user_id', m.user_id::text, true), set_config('rab.role', '', true), set_config('rab.actor_type', '', true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), ${JIT_OFF_SET_CONFIG} FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`;
+  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM and IDENTITY_BIND_ITEMS (code constants) with $1..$5 replaced by the code constants above; every value is a bound $n parameter.
+  `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, ${TX_ROLE_RESET_ITEM}, ${IDENTITY_BIND_ITEMS.replace(/\$([1-5])\b/g, (_, n: string) => MEMBERSHIP_BIND_VALUES[n]!)} FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`;
 
 /** The search_path statement used when the schema was not bound in the registry read (cache hit). Exported for tests. */
 export const SEARCH_PATH_SQL = `SELECT set_config('search_path', $1, true)`;
+
+/**
+ * M5 (SQL-5): the workspace registry read that also sets search_path, run by this binder and validated by
+ * SchemaResolverService.resolve() exactly like its own read. `$2` is businessSearchPath() of the name DERIVED from the
+ * server-side workspace id, computed (and validated) before the statement. set_config runs per returned row: a workspace
+ * the caller's tenant cannot see (FORCE RLS) returns no row and sets nothing ('registry-missing', 404).
+ */
+export const REGISTRY_READ_WITH_SEARCH_PATH_SQL =
+  // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (schema-resolver.service.ts); the values are $1 and $2.
+  `SELECT ${ROUTING_COLUMNS_SQL},
+              set_config('search_path', $2, true) AS search_path
+         FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`;
 
 /** A session's live membership, as core.resolve_membership_for_session returned it (and as it is now bound). */
 export interface SessionMembership {
@@ -419,7 +449,7 @@ export class TenantContextService {
   private async bindGucs(manager: EntityManager, ctx: BindIdentity, extras: Omit<BindExtras, 'resetRole'> = {}): Promise<void> {
     // Owner-login pool safety (G-09): a session-level SET ROLE / set_config('role', …, false) left behind by an earlier
     // request on this pooled connection must not carry into this tenant transaction. TO-1 (owner 2026-12-17): the binding
-    // SELECT itself resets the role transaction-locally (set_config('role', 'none', true), inside a fenced subquery; allowed
+    // SELECT itself resets the role transaction-locally (set_config('role', NULL, true), inside a fenced subquery; allowed
     // in READ ONLY transactions, never DISCARD ALL), then returns current_user / session_user, and the transaction fails
     // closed if they differ. Layer 1 (RESET ROLE on every pool checkout) is unchanged and cleans the connection itself.
     // Reset the optional read-only roster capability and the org-admin Assigned Staff scope (VenueManagerService) on every
@@ -467,9 +497,14 @@ export class TenantContextService {
    * name by construction. The enclosing withBusinessSchemaScope puts the entry binding back when the callback settles.
    */
   private async resolveAndBindWorkspaceSchema(manager: EntityManager, ctx: Pick<AuthContext, 'workspaceId'>): Promise<string> {
-    const { schema, searchPathBound } = await this.schemaResolver.resolveAndBindSearchPath(manager, ctx.workspaceId, (s) => businessSearchPath(s));
+    const folded: RegistryReadWithSearchPath = {
+      used: false,
+      // Called by resolve() only after it accepted the workspace id; the path is derived and validated before the statement.
+      read: async (m, workspaceId) => (await m.query(REGISTRY_READ_WITH_SEARCH_PATH_SQL, [workspaceId, businessSearchPath(workspaceSchemaName(workspaceId))])) as RoutingRow[],
+    };
+    const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId, folded);
     bindBusinessSchema(manager, schema, ctx.workspaceId);
-    if (!searchPathBound) await manager.query(SEARCH_PATH_SQL, [businessSearchPath(schema)]);
+    if (!folded.used) await manager.query(SEARCH_PATH_SQL, [businessSearchPath(schema)]);
     return schema;
   }
 }

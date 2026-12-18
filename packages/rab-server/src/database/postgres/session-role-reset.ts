@@ -21,7 +21,7 @@ import { recordSqlQuery } from '../../engine/observability/request-context';
  *     waits in the client's queue for this statement's ReadyForQuery. It is counted in `request_complete.sqlCount`
  *     (ST-05, below); pg_stat_statements top-level calls remain the ground truth for statement counts.
  *  2. inside every tenant-context transaction — TenantContextService's binding SELECT resets the role transaction-locally
- *     (TO-1, owner 2026-12-17: `set_config('role', 'none', true)` in a fenced subquery, no separate statement) and asserts
+ *     (TO-1, owner 2026-12-17: `set_config('role', NULL, true)` in a fenced subquery, no separate statement) and asserts
  *     `current_user = session_user` before anything else runs (fails closed: throws, nothing runs). Being transaction-local,
  *     it does not clean the connection itself (the role comes back at COMMIT / ROLLBACK); layer 1 does that.
  *

@@ -14474,9 +14474,10 @@ Regression:   auth.service.single-connection.spec.ts and
 
 - **Change.** Seven merges cut the statements every authenticated request sends; each check still reads PostgreSQL on every
   request, in the same transaction and snapshot as before:
-  - M1 (SQL-1, TO-1): G-09 layer 2's role reset moves into the binding SELECT as `set_config('role', 'none', true)` inside
+  - M1 (SQL-1, TO-1): G-09 layer 2's role reset moves into the binding SELECT as `set_config('role', NULL, true)` inside
     a fenced `OFFSET 0` subquery; the outer query reads `current_user` / `session_user` and the transaction fails closed
-    (`TenantSessionRoleError`) when they differ. Transaction-local, as the owner required.
+    (`TenantSessionRoleError`) when they differ. Transaction-local, as the owner required. NULL is set_config's reset request
+    (the role's DEFAULT, exactly what RESET ROLE did): a login whose default role is another role is still refused, as before.
   - M2 (SQL-2): the security snapshot's `core.resolve_membership_for_session`, the role reset and the core identity bind are
     one statement. The token's `sub` / `org` only filter the membership row (text equality, as the previous JavaScript
     comparison); a disagreeing or missing membership binds nothing and the guard answers 401.

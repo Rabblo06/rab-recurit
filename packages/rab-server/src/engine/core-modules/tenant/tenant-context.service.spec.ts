@@ -2,7 +2,8 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { SEARCH_PATH_TRAP_VAR } from './business-tables';
 import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
-import { bindGucsSql, MEMBERSHIP_BIND_SQL, TenantContextService, TenantSessionRoleError } from './tenant-context.service';
+import { bindGucsSql, MEMBERSHIP_BIND_SQL, REGISTRY_READ_WITH_SEARCH_PATH_SQL, TenantContextService, TenantSessionRoleError } from './tenant-context.service';
+import type { RegistryReadWithSearchPath } from './schema-resolver.service';
 
 /** C2-0: a canonical workspace id; the HWS-on schema below (workspace_deadbeef…) is its registry name, as businessTables requires. */
 const WS_ID = 'deadbeef-dead-beef-dead-beefdeadbeef';
@@ -32,9 +33,9 @@ describe('TenantContextService', () => {
   // client-supplied parameter.
   // Owner-login pool safety: the same round trip also returns current_user / session_user (asserted equal). TO-1 (owner
   // 2026-12-17): G-09 layer 2's role reset is the first item of the same statement, transaction-local
-  // (set_config('role', 'none', true)), inside a fenced subquery read before current_user / session_user.
+  // (set_config('role', NULL, true)), inside a fenced subquery read before current_user / session_user.
   const ITEMS = `set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true)`;
-  const folded = (items: string) => `SELECT current_user::text AS cu, session_user::text AS su FROM (SELECT set_config('role', 'none', true), ${items} OFFSET 0) AS bind`;
+  const folded = (items: string) => `SELECT current_user::text AS cu, session_user::text AS su FROM (SELECT set_config('role', NULL, true), ${items} OFFSET 0) AS bind`;
   const BIND_GUCS_SQL = folded(ITEMS);
   // T-1 / ST-01: when the schema is known before the bind (no workspace: 'core') search_path is the
   // sixth set_config of the SAME SELECT, bound as $6 — never a separate statement. ST-02 adds transaction_read_only.
@@ -61,23 +62,32 @@ describe('TenantContextService', () => {
   }
 
   /**
-   * M5: the binder calls resolveAndBindSearchPath. `searchPathBound` true = the registry read set search_path itself (the
-   * routing cache off or missed: the production default); false = a routing-cache hit, so the binder sets it separately.
-   * `requested` records the search_path value the binder asked the registry read to set.
+   * M5: the binder passes resolve() its own registry read that also sets search_path (REGISTRY_READ_WITH_SEARCH_PATH_SQL).
+   * `searchPathBound` true = the resolver reads the registry through it (the routing cache off or missed: the production
+   * default); false = a routing-cache hit (not called), so the binder sets search_path separately. `requested` records the
+   * search_path value ($2) the binder's read carried; the read itself runs on a recording stand-in, not on `manager`.
    */
   function buildSchemaResolver(resolved?: string | Error, options: { searchPathBound?: boolean } = {}) {
     const requested: string[] = [];
     const schemaOf = () => (typeof resolved === 'string' ? resolved : 'workspace_deadbeefdeadbeefdeadbeefdeadbeef');
-    const resolve = resolved instanceof Error ? jest.fn().mockRejectedValue(resolved) : jest.fn().mockResolvedValue(schemaOf());
-    const resolveAndBindSearchPath =
+    const resolve =
       resolved instanceof Error
         ? jest.fn().mockRejectedValue(resolved)
-        : jest.fn(async (_manager: EntityManager, _workspaceId: string, searchPathOf: (schema: string) => string) => {
-            const schema = schemaOf();
-            requested.push(searchPathOf(schema));
-            return { schema, searchPathBound: options.searchPathBound ?? true };
+        : jest.fn(async (_manager: EntityManager, workspaceId: string, folded?: RegistryReadWithSearchPath) => {
+            if (folded && (options.searchPathBound ?? true)) {
+              const recorder = {
+                query: async (sql: string, params: string[]) => {
+                  expect([sql, params[0]]).toEqual([REGISTRY_READ_WITH_SEARCH_PATH_SQL, workspaceId]);
+                  requested.push(params[1]!);
+                  return [];
+                },
+              } as unknown as EntityManager;
+              await folded.read(recorder, workspaceId);
+              folded.used = true; // what the real resolver does once its read has run
+            }
+            return schemaOf();
           });
-    return Object.assign({ resolve, resolveAndBindSearchPath } as unknown as SchemaResolverService, { requested });
+    return Object.assign({ resolve } as unknown as SchemaResolverService, { requested });
   }
 
   it('binds organisationId, workspaceId, userId, role and actorType via set_config inside the transaction, in one round trip', async () => {
@@ -166,7 +176,7 @@ describe('TenantContextService', () => {
         { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
         async () => undefined,
       );
-      expect(schemaResolver.resolveAndBindSearchPath).toHaveBeenCalledWith(manager, WS_ID, expect.any(Function));
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, expect.objectContaining({ read: expect.any(Function) }));
       expect((manager.query as jest.Mock).mock.calls.some(([, params]) => Array.isArray(params) && params.includes('core'))).toBe(false);
     });
 
@@ -178,7 +188,6 @@ describe('TenantContextService', () => {
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: null, userId: 'ceo-1', role: 'CEO' }, async () => undefined);
 
       expect(schemaResolver.resolve).not.toHaveBeenCalled();
-      expect(schemaResolver.resolveAndBindSearchPath).not.toHaveBeenCalled();
       expect(manager.query).toHaveBeenNthCalledWith(1, BIND_WITH_PATH_SQL, ['org-1', '', 'ceo-1', 'CEO', '', 'core']);
       expect(manager.query).toHaveBeenCalledTimes(1);
     });
@@ -190,7 +199,7 @@ describe('TenantContextService', () => {
 
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' }, async () => undefined);
 
-      expect(schemaResolver.resolveAndBindSearchPath).toHaveBeenCalledWith(manager, WS_ID, expect.any(Function));
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, expect.objectContaining({ read: expect.any(Function) }));
       // The registry is FORCE RLS: the GUCs are bound first (no path); M5: the registry read then sets search_path to
       // exactly the resolved schema's path (no separate statement).
       expect(manager.query).toHaveBeenNthCalledWith(1, BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']);
@@ -271,9 +280,9 @@ describe('TenantContextService', () => {
       const [first] = (manager.query as jest.Mock).mock.calls[0] as [string];
       expect(first).toBe(BIND_WITH_PATH_SQL);
       // The reset is the subquery's first item, transaction-local, and the identity is read by the OUTER query.
-      expect(first).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', 'none', true\), /);
+      expect(first).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', NULL, true\), /);
       expect(first).toMatch(/ OFFSET 0\) AS bind$/);
-      expect(first).not.toContain(`set_config('role', 'none', false)`);
+      expect(first).not.toContain(`set_config('role', NULL, false)`);
       expect((manager.query as jest.Mock).mock.calls.some(([sql]) => sql === 'RESET ROLE')).toBe(false);
     });
 
@@ -316,7 +325,6 @@ describe('TenantContextService', () => {
       // connection is taken from the pool for a request this boundary is going to refuse anyway.
       expect(dataSource.transaction).not.toHaveBeenCalled();
       expect(schemaResolver.resolve).not.toHaveBeenCalled();
-      expect(schemaResolver.resolveAndBindSearchPath).not.toHaveBeenCalled();
     });
 
     it('resolves and binds the physical workspace schema, and hands it to the callback (never core)', async () => {
@@ -329,7 +337,7 @@ describe('TenantContextService', () => {
         async (_manager, schema) => schema,
       );
 
-      expect(schemaResolver.resolveAndBindSearchPath).toHaveBeenCalledWith(manager, WS_ID, expect.any(Function));
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, expect.objectContaining({ read: expect.any(Function) }));
       expect(manager.query).toHaveBeenNthCalledWith(1, BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']);
       expect(manager.query).toHaveBeenCalledTimes(1);
       expect(schemaResolver.requested).toEqual(['workspace_deadbeefdeadbeefdeadbeefdeadbeef']);
@@ -375,14 +383,16 @@ describe('TenantContextService', () => {
         return isBind(sql) ? [{ cu: 'crewflow_owner', su: 'crewflow_owner' }] : undefined;
       });
       const schemaResolver = {
-        resolveAndBindSearchPath: jest.fn(async (_m: EntityManager, _ws: string, searchPathOf: (s: string) => string) => {
-          order.push(`<registry read + search_path ${searchPathOf(WS_SCHEMA)}>`);
-          return { schema: WS_SCHEMA, searchPathBound: true };
+        resolve: jest.fn(async (m: EntityManager, ws: string, folded: RegistryReadWithSearchPath) => {
+          await folded.read(m, ws); // the real resolver reads the registry through the binder's statement, on this manager
+          folded.used = true;
+          return WS_SCHEMA;
         }),
       } as unknown as SchemaResolverService;
       const service = new TenantContextService(buildDataSource(manager), schemaResolver);
       await service.runInTenantContext(CTX, async () => undefined);
-      expect(order).toEqual([BIND_GUCS_SQL, `<registry read + search_path ${WS_SCHEMA}>`]);
+      expect(order).toEqual([BIND_GUCS_SQL, REGISTRY_READ_WITH_SEARCH_PATH_SQL]);
+      expect(calls(manager)[1]).toEqual([REGISTRY_READ_WITH_SEARCH_PATH_SQL, [WS_ID, WS_SCHEMA]]);
     });
 
     it('readOnly (no workspace): transaction_read_only is in the SAME SELECT as the identity GUCs and the path', async () => {
@@ -439,7 +449,7 @@ describe('TenantContextService', () => {
 
     it('M2: resolveMembershipAndBindCoreIdentity is ONE statement (membership, role reset, identity bind); the claim is a filter only', async () => {
       expect(MEMBERSHIP_BIND_SQL).toBe(
-        `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, set_config('role', 'none', true), set_config('rab.organisation_id', m.organisation_id::text, true), set_config('rab.workspace_id', COALESCE(m.workspace_id::text, ''), true), set_config('rab.user_id', m.user_id::text, true), set_config('rab.role', '', true), set_config('rab.actor_type', '', true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true) FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`,
+        `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, set_config('role', NULL, true), set_config('rab.organisation_id', m.organisation_id::text, true), set_config('rab.workspace_id', COALESCE(m.workspace_id::text, ''), true), set_config('rab.user_id', m.user_id::text, true), set_config('rab.role', '', true), set_config('rab.actor_type', '', true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true) FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`,
       );
       const row = { user_id: 'u-1', organisation_id: 'o-1', workspace_id: null, cu: 'crewflow_app', su: 'crewflow_app' };
       const manager = { query: jest.fn(async () => [row]) } as unknown as EntityManager;
@@ -527,7 +537,7 @@ describe('TenantContextService', () => {
       await service.runInTenantContext({ ...CTX, workspaceId: null }, body, options);
       expect(c.framing).toHaveLength(3);
       expect(c.framing[0]).toBe('START TRANSACTION');
-      expect(c.framing[1]).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', 'none', true\), set_config\('rab.organisation_id'.*set_config\('search_path', \$6, true\)/);
+      expect(c.framing[1]).toMatch(/^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', NULL, true\), set_config\('rab.organisation_id'.*set_config\('search_path', \$6, true\)/);
       expect(c.framing[2]).toBe('COMMIT');
       expect(c.framing).not.toContain('RESET ROLE');
       expect(c.framing).not.toContain('SET TRANSACTION READ ONLY');
