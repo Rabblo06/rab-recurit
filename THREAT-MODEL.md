@@ -14468,3 +14468,63 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-18 — Perf step 7: one maintenance window, a growing back-off after a refused API start, the Neon CREATEROLE text, and a bundled db that stays off (branch perf/idle-and-restart-backoff; no SQL, no migration)
+
+- **What changed:** (1) Under the bullmq scheduler with business-scan planning on (production), the five housekeeping
+  scans (account-invite clean-up, login-handoff clean-up, storage clean-up, workspace-provisioning health, daily retention)
+  run on the multiples of the business fallback interval on the epoch (default 1800 s: hh:00 / hh:30 UTC; the daily ones at
+  00:00 UTC), never more often than before (their interval is rounded UP to whole windows: invite and handoff clean-ups 15
+  -> 30 min). The outbox safety sweeps tick on their own 300 s epoch grid and, fully backed off, sweep only on the window's
+  slots (worst case 30 min instead of 40 min at the defaults); a window longer than the B1 ladder's own maximum (a short
+  tick, an event-mode backstop, or a 3600 s window over 300 s ticks) keeps the B1 ladder, so the gap is never longer than
+  before (security review L1, tested over every tick / window pair). The running security-posture check (API and Worker) runs on the multiples of
+  its interval on the epoch instead of at its own boot phase (never later than one interval after start, as before).
+  NOT changed: offer expiry, manager confirmation, replacement staff, shift / attendance monitors, late clock-in,
+  cancellation follow-up, shift report, final timesheet (still planned at their due time, fallback 1800 s), payroll-period
+  attention and staff-document expiry (cadence unchanged, already aligned), the AI stale-turn sweep. (2) A refused API start
+  waits min(base x 2^(n-1), 30 min) before exiting (base = CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS, default 15; 0 = no
+  wait; 5 min when Redis cannot count), counted in Redis (`<scan prefix>:boot-refusal:api`, INCR + EXPIRE 3900 s, deleted
+  after a successful listen), in main.js and in api-prestart.sh's migrate-child failures (boot-refusal-wait.js). Every
+  failure that reaches main.js's bootstrap() takes this path (before, an error outside the explicit refusals was an
+  unhandled rejection that exited at once); a failure INSIDE NestFactory.create (module / provider init, environment
+  validation) still exits 1 at once through Nest's default abortOnError, as before (not covered by the back-off). (3) In production on a `*.neon.tech` host, the CREATEROLE refusal (and warning) ends
+  with "run these two lines in Neon's SQL Editor (as neondb_owner)" and the two statements the gate already named. (4)
+  CREWFLOW_BUNDLED_DB=0 on a platform that ignores `deploy.replicas`: the db entrypoint starts nothing and waits until it
+  is stopped (no PostgreSQL, no volume, no password needed, no restart loop).
+- **Security checks: unchanged.** Every boot gate, its order and every decision are unchanged; the Neon text changes only
+  a message (tested: still refused, still silent outside production, no new SQL). The refusal still never opens a
+  listener. The posture monitor compares exactly as before; only its timer phase moved. The db guard runs before the
+  password check and the volume lock only when compose rendered CREWFLOW_BUNDLED_DB=0; 1 / unset runs the entrypoint
+  byte-for-byte as before (tested), and the compose security gates (profiles refused, replicas, hardening, password check,
+  TLS-only pg_hba, one-server lock, four-file parity) all still pass.
+- **Data in Redis (secrets / PII):** one integer per deployment and process (the count of consecutive refusals), with a
+  TTL. No URL, no error text, no tenant data. The logs name only the delay and the count, never REDIS_URL, the key or an
+  error message (tested).
+- **Abuse cases considered:** (a) Someone able to write to Redis can raise the count, which makes a REFUSED start wait up
+  to 30 min longer before it exits; it never delays a start that passes (the wait happens only after a refusal), and that
+  actor can already delete every queue. (b) Redis down at the same time as a refusal: the fixed 5 min applies (fails toward
+  fewer restarts, never toward a storm). (c) A hung Redis: every step is bounded (3 s), the client never reconnects, and it
+  is closed before the sleep. (d) SIGTERM/SIGINT during the wait still exits at once (the early boot signal guard). (e) A
+  refusal after Nest was created closes the app (bounded 10 s) before the wait; if that close fails or hangs, the process
+  exits at once without waiting (security review L3), so the wait never holds a database or Redis connection. (f) The
+  refusing boot-gate run opens exactly ONE database connection (pool max 1, one session; tested on real PostgreSQL by
+  counting pg client connects), and the back-off opens none. A whole refused API start also runs, one after another, the
+  prestart's pending-migration check or migrate child and main.js's identity probe (each its own short connection) before
+  the gates; the back-off bounds how often that whole sequence repeats. (g) Someone able to write to Redis could also
+  DELETE the count, which only brings back the base wait (15 s); the Dockerfile asserts the helper is in the image, and a
+  missing helper falls back to the fixed wait (tested).
+- **Residual / security trade-off:** login-handoff rows (short-lived, single-use tokens, already invalid once expired or
+  consumed: the redemption checks the live row) may stay in the table up to 15 minutes longer before the clean-up deletes
+  them; expired account invites likewise (display bookkeeping; redemption checks the live row). Daily retention and storage
+  clean-up move to 00:00 UTC: on the first deploy one run can come up to a day earlier or later than it would have; the
+  retention windows themselves are unchanged. A repaired deployment may wait up to 30 min (the back-off) before its next
+  automatic restart; a manual restart starts at once (the wait only follows a refusal). Owner may veto by setting
+  WORKER_BUSINESS_SCAN_PLANNING=off (restores every cadence) or CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS=0.
+- **Tests:** `maintenance-window.spec.ts`, `scheduler-plan.spec.ts`, `outbox-sweep.spec.ts` (window ladder 1/2/4/6 ticks,
+  gap bound under any phase/stride, unchanged ladder without a window), `business-scan-planning.spec.ts`,
+  `scheduler-registration.spec.ts`, `semantic-posture-monitor.spec.ts` (aligned slot, one check per slot, stop),
+  `boot-refusal-backoff.spec.ts`, `boot-refusal-connections.integration.spec.ts` (real PostgreSQL: one connection for the
+  production CREATEROLE refusal, none for the back-off), `database-boot-gate-rules.spec.ts` (Neon text, denial unchanged),
+  `compose-owner-login.test.cjs` (the db guard run for real with sh; four-file parity), `run-prestart-shell-tests.cjs`
+  (8l2-8l4: helper waits, helper failure falls back, 0 = no wait).

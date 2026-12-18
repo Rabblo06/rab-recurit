@@ -73,6 +73,15 @@ services:
       - -c
       - |
         set -eu
+        # Perf step 7: CREWFLOW_BUNDLED_DB=0 (your own database) on a platform that ignores deploy.replicas: 0 still creates
+        # this container. It then starts no PostgreSQL, touches no volume and needs no password: it only waits until it is
+        # stopped (no restart loop). The value is compose.env's, rendered by compose (db's environment has no copy of it).
+        if [ "${CREWFLOW_BUNDLED_DB:-1}" = 0 ]; then
+          echo 'crewflow-db: CREWFLOW_BUNDLED_DB=0 (your own database): the bundled database is off; this container starts nothing and waits until it is stopped.' >&2
+          crewflow_idle=''
+          trap 'if [ -n "$$crewflow_idle" ]; then kill "$$crewflow_idle" 2>/dev/null || true; fi; exit 0' INT TERM
+          while :; do sleep 86400 & crewflow_idle=$$!; wait "$$crewflow_idle" || true; done
+        fi
         # BEGIN crewflow-db password check
         # PG_DATABASE_PASSWORD (this service's POSTGRES_PASSWORD) is REQUIRED while this bundled db runs. Checked here, at start,
         # not with a compose `:?` (that would demand it with your own database too, CREWFLOW_BUNDLED_DB=0, where this service
@@ -176,7 +185,9 @@ services:
     # database in PG_DATABASE_URL (+ PG_ADMIN_URL): no db container is created. In docker-compose.production.yml and
     # docker-compose.image.yml nothing depends on db (owner instruction 2026-11-18, Twenty's Helm wait-for-db): db-setup waits
     # for the database itself (OpenShip skips a dependent of a service without a container). OpenShip ignores
-    # deploy.replicas: there, switch the db service off in OpenShip itself. 0 without your own database fails closed: db-setup
+    # deploy.replicas: there the container is created anyway, and with 0 its entrypoint starts nothing (no PostgreSQL, no
+    # volume use, no password needed, no restart loop) and waits until it is stopped; switch the db service off in OpenShip
+    # itself to drop the container too. 0 without your own database fails closed: db-setup
     # refuses (exit 64: PG_DATABASE_URL still names the bundled host db) and rab-api never starts. The compose.env lint and the
     # --environment preflight accept only 0 or 1, and 0 only with a PG_DATABASE_URL (and any PG_ADMIN_URL) whose host is
     # not `db`.

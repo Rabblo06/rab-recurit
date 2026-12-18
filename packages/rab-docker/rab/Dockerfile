@@ -264,6 +264,7 @@ RUN set -eu; \
     test -f /app/packages/rab-worker/dist/main.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/workspace-schema/provision-workspace-schema.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/boot-refusal-wait.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \

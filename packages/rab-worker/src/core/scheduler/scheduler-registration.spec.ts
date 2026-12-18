@@ -170,7 +170,13 @@ describe('idle-quiet B2: aligned fallback schedulers for the business timers', (
     }
     expect(calls.add).toBe(PLANNED.length); // the boot runs (crewflow-boot.<job>.<slot>)
     expect(byName('payroll-period-attention').next % byName('payroll-period-attention').every).toBe(0);
-    expect(report.aligned).toHaveLength(PLANNED.length + 2);
+    // + payroll attention and staff-document expiry (B2), + the five housekeeping scans and the three enabled outbox
+    // sweeps (perf step 7: the maintenance window; push and realtime are off in this plan).
+    expect(report.aligned).toHaveLength(PLANNED.length + 2 + 5 + 3);
+    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health', 'email-dispatch']) {
+      expect([name, byName(name).next % byName(name).every]).toEqual([name, 0]);
+    }
+    expect(calls.add).toBe(PLANNED.length); // no boot run for a housekeeping scan or a sweep
     // A second pass (restart, another replica): already aligned — nothing re-timed, no second boot run.
     clock += 60_000;
     const again = await managerOf(p).reconcile();
