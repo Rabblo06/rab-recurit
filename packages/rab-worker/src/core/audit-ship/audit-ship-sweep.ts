@@ -1,7 +1,15 @@
-import { formatSecurityAuditEvent, SecurityAuditEvent, SecurityAuditSink } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
-import { AuditLogShippingRow, buildAuditRowSecurityEvent, buildLoginFailedSecurityEvent } from '@rab/server/engine/core-modules/audit-events/build-security-audit-event';
-import { SHIPPED_AUDIT_ACTIONS } from '@rab/server/engine/core-modules/audit-events/security-audit-event-catalogue';
-import { AUDIT_SHIP_LOGIN_FAILURES_MAX, AuditShipSink, AuditShipStream } from '@rab/server/database/typeorm/core/audit-ship-cursor-sql';
+import {
+  AUDIT_SHIP_LOGIN_FAILURES_MAX,
+  AuditLogShippingRow,
+  AuditShipSink,
+  AuditShipStream,
+  buildAuditRowSecurityEvent,
+  buildLoginFailedSecurityEvent,
+  formatSecurityAuditEvent,
+  SecurityAuditEvent,
+  SecurityAuditSink,
+  SHIPPED_AUDIT_ACTIONS,
+} from '@rab/server/engine/worker-shared/audit-ship';
 
 /**
  * Owner decision 3a (2026-12-18): the DURABLE half of the off-host security audit copy. The live copy (API/Worker → BullMQ →

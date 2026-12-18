@@ -136,8 +136,9 @@ describe('durable audit-shipping cursor (integration, migration AuditShipCursor1
 
   it('advance is forward-only, never past now() - lag, and refuses NULL arguments', async () => {
     await inRolledBackTx(async (c) => {
-      const [{ t0 }] = (await c.query(`SELECT (now() - interval '1 hour') AS t0`)).rows;
-      await c.query(`UPDATE core.audit_ship_cursor SET shipped_through_at = $1, shipped_through_id = $2::uuid WHERE sink = 'stdout' AND stream = 'audit_row'`, [t0, AUDIT_SHIP_ZERO_ID]);
+      // As text, not a JS Date: a Date keeps milliseconds only, so the stored key would sit just BEFORE now() - 1 hour.
+      const [{ t0 }] = (await c.query(`SELECT (now() - interval '1 hour')::text AS t0`)).rows;
+      await c.query(`UPDATE core.audit_ship_cursor SET shipped_through_at = $1::timestamptz, shipped_through_id = $2::uuid WHERE sink = 'stdout' AND stream = 'audit_row'`, [t0, AUDIT_SHIP_ZERO_ID]);
       await c.query('SET LOCAL ROLE crewflow_app');
       const move = async (at: string, id = AUDIT_SHIP_ZERO_ID) => (await c.query(ADVANCE, ['stdout', 'audit_row', at, id])).rows[0].moved as boolean;
       const iso = async (expr: string) => (await c.query(`SELECT (${expr})::text AS v`)).rows[0].v as string;
