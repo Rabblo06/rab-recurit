@@ -25,7 +25,7 @@ function harness(opts: {
   expired?: Array<{ user_id: string; organisation_id: string }>;
   candidates?: Array<{ user_id: string; organisation_id: string; cleanup_at: Date; blocking_reason: string | null }>;
   deleteOutcome?: Record<string, string>;
-  workspaceDependency?: string; // user id that has a `shift.created_by` row in WS
+  workspaceDependency?: string; // user id that has a `shift.created_by` row in WS (its physical schema; §84 C5: core holds no shift)
 }) {
   const statements: Array<{ sql: string; params: unknown[] }> = [];
   let candidatesServed = false;
@@ -49,7 +49,12 @@ function harness(opts: {
       ];
     }
     if (sql.startsWith('SELECT current_setting')) return [{ org: null, workspace: null }];
-    if (sql === `SELECT 1 FROM "core"."shift" WHERE created_by = $1 LIMIT 1`) return params[0] === opts.workspaceDependency ? [{ '?column?': 1 }] : [];
+    // §84 C5 (DropCoreWorkspaceCopies1786724500000): the workspace history lives only in WS's physical schema, which the
+    // trusted registry reports READY (supported schema_version, derived name); the job checks it there and nowhere else.
+    if (sql === `SELECT 1 FROM "${workspaceSchemaName(WS)}"."shift" WHERE created_by = $1 LIMIT 1`) return params[0] === opts.workspaceDependency ? [{ '?column?': 1 }] : [];
+    if (sql.startsWith('SELECT schema_name, status, schema_version, migration_error FROM core.workspace_schema_registry') && params[0] === WS) {
+      return [{ schema_name: workspaceSchemaName(WS), status: 'READY', schema_version: 1, migration_error: null }];
+    }
     if (sql.includes('workspace_schema_registry')) return [];
     return [];
   };
@@ -122,7 +127,7 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
       ['user.invite_cleanup_skipped', U(10), { reason: 'platform_admin' }],
       ['user.invite_cleaned_up', null, { deletedUserId: U(11) }],
       ['user.invite_cleanup_skipped', U(12), { reason: 'referenced' }],
-      ['user.invite_cleanup_skipped', U(13), { reason: 'shift' }],
+      ['user.invite_cleanup_skipped', U(13), { reason: 'shift_physical' }],
     ]);
     expect(result).toEqual({ expired: 0, deleted: 1, retained: 3 });
   });

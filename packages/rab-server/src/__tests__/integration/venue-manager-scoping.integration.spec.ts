@@ -924,7 +924,10 @@ describeIfDb('venue manager scoping (integration)', () => {
       expect(cancelled.counters.confirmed).toBe(false);
       expect(cancelled.filters).toContain('cancelled');
       expect(cancelled.offerCounts.cancelled).toBe(1);
-      const flags = await adminDataSource.query("SELECT relrowsecurity,relforcerowsecurity FROM pg_class JOIN pg_namespace n ON n.oid=relnamespace WHERE n.nspname='core' AND relname IN ('shift','shift_assignment','job_offer')");
+      // §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies are gone; the workspace tables holding these rows keep RLS forced.
+      const gone = await adminDataSource.query("SELECT to_regclass('core.shift') AS a,to_regclass('core.shift_assignment') AS b,to_regclass('core.job_offer') AS c");
+      expect(gone).toEqual([{a:null,b:null,c:null}]);
+      const flags = await adminDataSource.query("SELECT relrowsecurity,relforcerowsecurity FROM pg_class JOIN pg_namespace n ON n.oid=relnamespace WHERE n.nspname=$1 AND relname IN ('shift','shift_assignment','job_offer')",[businessSchema(seed.ctx.workspaceId)]);
       expect(flags).toHaveLength(3); expect(flags.every((r:any)=>r.relrowsecurity&&r.relforcerowsecurity)).toBe(true);
     }, 60_000); // Five staff through approval, responses and full confirmation: measured over the 5 s default on the shared validation DB.
     it('Sent Shifts retains declined responses and denies foreign IDs, even another manager of the same venue', async()=>{

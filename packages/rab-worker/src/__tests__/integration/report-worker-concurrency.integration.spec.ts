@@ -58,6 +58,7 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
   let attendanceQr: AttendanceQrService;
   let qrImage: QrImageService;
   let reportAvailableBefore: number;
+  let rlsSchema: string;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -74,6 +75,10 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({ app, dataSource, adminDataSource, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
+    // §84 C5: a workspace provisioned before the first test, so the per-test RLS check below always has a real workspace
+    // schema to prove (a fresh CI database has none until a fixture is seeded).
+    const rlsOrg = await factory.createOrganisation('rpt-rls');
+    rlsSchema = businessSchema((await factory.createInternalManager(rlsOrg)).workspaceId!);
   }, 30_000);
 
   afterAll(async () => {
@@ -84,7 +89,8 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
   const protectedTables = ['shift_report', 'shift', 'shift_assignment', 'attendance'] as const;
   /**
    * §84 C5 (DropCoreWorkspaceCopies1786724500000): the four tables exist only in the workspace schemas. Core holds none of
-   * them, and in EVERY workspace schema all four are present with RLS enabled and FORCED.
+   * them, and in EVERY workspace schema (at least the one provisioned in beforeAll) all four are present with RLS enabled
+   * and FORCED.
    */
   async function assertRls() {
     expect(await dataSource.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [protectedTables])).toEqual([]);
@@ -92,7 +98,7 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relkind = 'r' AND c.relname = ANY($1) ORDER BY 1, 2`, [protectedTables]);
     const schemas = new Set(rows.map((r: { schema: string }) => r.schema));
-    expect(schemas.size).toBeGreaterThan(0);
+    expect(schemas).toContain(rlsSchema);
     expect(rows).toHaveLength(schemas.size * protectedTables.length);
     for (const row of rows) expect(row).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
   }
