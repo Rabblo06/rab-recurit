@@ -1,6 +1,3 @@
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { swcJestTransform } = require('../../tools/jest-swc-transform.cjs');
-
 export default {
   displayName: 'rab-server',
   preset: '../../jest.preset.js',
@@ -10,7 +7,7 @@ export default {
     // --noEmit` over BOTH tsconfig.app.json and tsconfig.spec.json (project.json), which ci-server runs before the suites.
     // SWC keeps legacy decorators and their reflected metadata (design:type, design:paramtypes), which NestJS dependency
     // injection and TypeORM read; src/__tests__/swc-transform-parity.spec.ts proves it on real classes of this package.
-    '^.+\\.[tj]s$': swcJestTransform(),
+    '^.+\\.[tj]s$': '<rootDir>/../../tools/jest-swc-transform.cjs',
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
   // Fails the whole run before any fixture is written unless TEST_DATABASE_URL / TEST_DATABASE_ADMIN_URL (or its deprecated

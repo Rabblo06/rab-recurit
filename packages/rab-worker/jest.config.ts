@@ -1,6 +1,3 @@
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { swcJestTransform } = require('../../tools/jest-swc-transform.cjs');
-
 export default {
   displayName: 'rab-worker',
   preset: '../../jest.preset.js',
@@ -11,7 +8,7 @@ export default {
     // without the second pass a type error in a spec, e.g. reading a column the query never selected, was never reported
     // by anything). That split, "test = jest, types = tsc", is the one this monorepo's other packages already use (see
     // rab-server's own README entry for `yarn lint` vs `yarn test`).
-    '^.+\\.[tj]s$': swcJestTransform(),
+    '^.+\\.[tj]s$': '<rootDir>/../../tools/jest-swc-transform.cjs',
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
   // @react-pdf/renderer is ESM-only; Jest 29's module runtime cannot load it. The mapping hands specs the same package

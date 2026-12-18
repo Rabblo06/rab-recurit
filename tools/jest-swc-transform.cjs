@@ -19,9 +19,8 @@ const swcOptions = {
   swcrc: false,
   jsc: {
     parser: { syntax: 'typescript', decorators: true, tsx: false, dynamicImport: true },
-    // hidden.jest (hoists jest.mock above the imports) is what @swc/jest adds anyway; written here so @swc/jest has nothing
-    // left to add: it writes its defaults into this object, which Jest also hashes into its transform cache key, so a
-    // missing default would make the first test file's cache entries unreachable for every later one.
+    // hidden.jest (hoists jest.mock above the imports) is what @swc/jest adds anyway; written out so the options shown
+    // here are the options used.
     transform: { legacyDecorator: true, decoratorMetadata: true, useDefineForClassFields: true, hidden: { jest: true } },
     target: 'es2022',
     keepClassNames: true,
@@ -30,10 +29,13 @@ const swcOptions = {
   sourceMaps: 'inline',
 };
 
-/** The transform entry for a jest.config.ts: `transform: { '^.+\\.[tj]s$': swcJestTransform() }`. */
-function swcJestTransform() {
-  // A copy: @swc/jest writes its own defaults into the object it is given.
-  return ['@swc/jest', JSON.parse(JSON.stringify(swcOptions))];
+/**
+ * A Jest transformer module (jest.config.ts: `transform: { '^.+\\.[tj]s$': '<rootDir>/../../tools/jest-swc-transform.cjs' }`).
+ * Named by path rather than imported, so jest.config.ts stays free of require/import: Nx loads it as an ES module.
+ * Every call gets its own copy of the options (@swc/jest writes its defaults into the object it is given).
+ */
+function createTransformer() {
+  return require('@swc/jest').createTransformer(JSON.parse(JSON.stringify(swcOptions)));
 }
 
-module.exports = { swcJestTransform, swcOptions };
+module.exports = { createTransformer, swcOptions };
