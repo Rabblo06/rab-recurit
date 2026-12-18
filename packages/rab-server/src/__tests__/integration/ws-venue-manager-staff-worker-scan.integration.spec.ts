@@ -27,6 +27,7 @@ import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-m
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
+import { workspaceScanIndexesDownSql } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/workspace-scan-indexes';
 
 /**
  * #334 review L4 (owner-approved policy SQL, §72; throwaway databases only): VenueManagerStaffWorkerScan1786724000000 (core),
@@ -211,6 +212,9 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     }
     await admin.query('BEGIN');
     try {
+      // Level 31 (SW-4/5/6) added three indexes; a level-29 row must also have the level-29 index count, so the policy
+      // count is what this case isolates.
+      if (codeWorkspaceStructureLevel() >= 31) await admin.query(workspaceScanIndexesDownSql(w.schema));
       await admin.query(`UPDATE core.workspace_schema_registry SET module_version = 29 WHERE workspace_id = $1`, [w.id]);
       expect(await verify()).toBe('policy count');
     } finally {
