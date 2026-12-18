@@ -737,7 +737,8 @@ export class WorkspaceCommandRunner {
     const [outside] = (await q(OUTSIDE_TRANSACTION_SQL)) as Array<{ outside: boolean }>;
     // sql-injection-reviewed: not SQL: an error message; name is the code step name, never executed
     if (outside?.outside !== true) throw new WorkspaceStepRefused('CONCURRENT_INDEX_IN_TRANSACTION', `${name}: the session is inside a transaction; CREATE INDEX CONCURRENTLY cannot run there`);
-    // The registry row, under the per-schema lock: still READY under the derived name and still one level below.
+    // The registry row, read under the per-schema lock (released at COMMIT; the builds are serialised by the single locked
+    // migration session): still READY under the derived name and still one level below.
     let level: number;
     await q('BEGIN');
     try {
@@ -784,8 +785,15 @@ export class WorkspaceCommandRunner {
         if (state.owner !== 'crewflow') throw new WorkspaceStepRefused('CONCURRENT_INDEX_OWNER', `${name}: ${index.name} is owned by ${state.owner}, not crewflow`);
       }
     } finally {
-      await q(`SELECT pg_catalog.set_config('role', 'none', false)`).catch(() => undefined);
-      await q(`SELECT pg_catalog.set_config('search_path', $1, false), pg_catalog.set_config('lock_timeout', $2, false)`, [saved!.search_path, saved!.lock_timeout]).catch(() => undefined);
+      // Review L1: a session that cannot be put back (role, search_path, lock_timeout) stops the run (fail closed); the
+      // session-clean check does not read lock_timeout, so this is where a leaked 60 s value would otherwise go unseen.
+      const restored = await q(`SELECT pg_catalog.set_config('role', 'none', false)`)
+        .then(() => q(`SELECT pg_catalog.set_config('search_path', $1, false), pg_catalog.set_config('lock_timeout', $2, false)`, [saved!.search_path, saved!.lock_timeout]))
+        .then(
+          () => true,
+          () => false,
+        );
+      if (!restored) throw new WorkspaceRunFault(`${name}: the migration session could not be restored after the concurrent index builds. Refusing to continue.`);
     }
   }
 

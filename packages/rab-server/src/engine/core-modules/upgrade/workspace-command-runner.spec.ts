@@ -591,6 +591,19 @@ describe('SW-4/5/6: concurrent workspace indexes (pure parts and refusals; no da
     expect(calls[calls.length - 1]).toMatch(/set_config\('search_path', \$1, false\), pg_catalog.set_config\('lock_timeout', \$2, false\)/);
   });
 
+  it('a session that cannot be put back after the builds stops the run (WorkspaceRunFault), never a clean step', async () => {
+    const { run } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => {
+      if (sql === OUTSIDE_TRANSACTION_SQL) return [{ outside: true }];
+      if (/FOR UPDATE/.test(sql)) return [{ status: 'READY', schema_name: W, module_version: 30 }];
+      if (/AS allowed/.test(sql)) return [{ allowed: false, can_set: true }];
+      if (/AS search_path/.test(sql)) return [{ search_path: 'x', lock_timeout: '0' }];
+      if (sql === CONCURRENT_INDEX_STATE_SQL) return [{ present: true, is_index_on_table: true, valid: true, ready: true, def: `CREATE INDEX shift_live_ends_idx ${concurrentIndexDefinition(WORKSPACE_SCAN_INDEXES[0]!, W)}`, owner: 'crewflow' }];
+      if (/set_config\('search_path', \$1, false\)/.test(sql)) throw new Error('connection lost');
+      return [];
+    });
+    await expect(run).rejects.toBeInstanceOf(WorkspaceRunFault);
+  });
+
   it('a relation of that name that is not an index on the declared table is refused, never dropped', async () => {
     const calls: string[] = [];
     const { run } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => {
