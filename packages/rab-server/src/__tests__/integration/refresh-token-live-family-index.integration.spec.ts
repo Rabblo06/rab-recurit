@@ -52,6 +52,8 @@ type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
 interface ScanFact {
   nodeType: string;
   index: string | null;
+  /** Index names in this scan's own subtree: an Index Scan names itself; a Bitmap Heap Scan names its Bitmap Index Scan children. */
+  indexes: string[];
   rows: number;
   loops: number;
   buffers: number;
@@ -82,6 +84,7 @@ function factsOf(label: string, explainJson: unknown): PlanFact {
     .map((n) => ({
       nodeType: String(n['Node Type']),
       index: (n['Index Name'] as string | undefined) ?? null,
+      indexes: indexNamesIn(n),
       rows: Number(n['Actual Rows'] ?? 0),
       loops: Number(n['Actual Loops'] ?? 0),
       buffers: buffersOf(n),
@@ -92,13 +95,17 @@ function factsOf(label: string, explainJson: unknown): PlanFact {
 /** A bitmap scan names its index on the child Bitmap Index Scan, not on the heap node: collect index names over the subtree. */
 function indexNamesOf(explainJson: unknown): string[] {
   const doc = (typeof explainJson === 'string' ? JSON.parse(explainJson) : explainJson) as Array<{ Plan: PlanNode }>;
-  return walk(doc[0]!.Plan)
+  return indexNamesIn(doc[0]!.Plan);
+}
+
+function indexNamesIn(node: PlanNode): string[] {
+  return walk(node)
     .map((n) => n['Index Name'] as string | undefined)
     .filter((n): n is string => Boolean(n));
 }
 
 function show(f: PlanFact): string {
-  const scans = f.scans.map((s) => `${s.nodeType}${s.index ? ` using ${s.index}` : ''} rows=${s.rows} loops=${s.loops} buffers=${s.buffers}`).join('; ');
+  const scans = f.scans.map((s) => `${s.nodeType}${s.indexes.length ? ` using ${s.indexes.join(' + ')}` : ''} rows=${s.rows} loops=${s.loops} buffers=${s.buffers}`).join('; ');
   return `${f.label}: statement buffers=${f.totalBuffers} exec=${f.ms.toFixed(3)} ms | indexes=[${f.indexes.join(', ')}] | refresh_token: ${scans}`;
 }
 
@@ -220,7 +227,10 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
   const expectFast = (f: PlanFact) => {
     expect(f.scans.length).toBeGreaterThan(0);
     for (const s of f.scans) {
-      expect(s.index).toBe(INDEX);
+      // The planner may read the index through an Index Scan or a Bitmap Heap Scan (CI's shared DB statistics
+      // pick the bitmap form, whose index is named on the Bitmap Index Scan child): either way the index must be
+      // under this refresh_token scan, and the buffer count below includes the child index reads.
+      expect(s.indexes).toContain(INDEX);
       expect(s.rows * s.loops).toBe(1); // exactly the one live row of the family
       expect(s.buffers).toBeLessThan(MAX_BUFFERS);
     }
