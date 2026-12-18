@@ -135,10 +135,14 @@ describeIfDb('C2-1 schema-bound EntityManager: the 14 workspace entities issue s
     return rows[0]!.n;
   }
 
-  /** The row is in this workspace's schema, not in core and not in the other workspace's schema. */
+  /**
+   * The row is in this workspace's schema, not in core and not in the other workspace's schema. §84 C5 dropped the core copy
+   * of every workspace table: "not in core" is now the table's absence there (to_regclass IS NULL), not a zero count.
+   */
   async function expectLandedOnlyIn(ws: Ws, other: Ws, table: string, where: string, params: unknown[]): Promise<void> {
     expect(await countIn(ws.schema, table, where, params)).toBe(1);
-    expect(await countIn('core', table, where, params)).toBe(0);
+    const [{ absent }]: Array<{ absent: boolean }> = await admin.query(`SELECT to_regclass(format('core.%I', $1::text)) IS NULL AS absent`, [table]);
+    expect({ table: `core.${table}`, absent }).toEqual({ table: `core.${table}`, absent: true });
     expect(await countIn(other.schema, table, where, params)).toBe(0);
   }
 

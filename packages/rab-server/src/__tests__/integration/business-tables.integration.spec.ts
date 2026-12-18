@@ -106,13 +106,20 @@ describeIfDb('C2-0 businessTables(manager) and the search_path trap (integration
     expect(() => kept!.t.shift).toThrow(BusinessTablesError);
   });
 
-  it('a workspace-less tenant context is bound to "core"', async () => {
-    const names = await tenantContext.runInTenantContext({ ...ctx(), workspaceId: null }, async (m) => {
+  it('a workspace-less tenant context is bound to "core", where (§84 C5) no business table exists: a query through it fails closed with 42P01', async () => {
+    const out = await tenantContext.runInTenantContext({ ...ctx(), workspaceId: null }, async (m) => {
       const t = businessTables(m);
-      await m.query(`SELECT count(*) FROM ${t.shift_assignment}`);
-      return t.shift_assignment;
+      const [{ absent }] = await m.query<Array<{ absent: boolean }>>(`SELECT to_regclass('core.shift_assignment') IS NULL AS absent`);
+      // Savepoint: the refused read must not abort the surrounding transaction before it returns.
+      await m.query('SAVEPOINT c5_core_gone');
+      const code = await m.query(`SELECT count(*) FROM ${t.shift_assignment}`).then(
+        () => 'ACCEPTED',
+        (e: { code?: string; driverError?: { code?: string } }) => e.driverError?.code ?? e.code ?? 'NO-CODE',
+      );
+      await m.query('ROLLBACK TO SAVEPOINT c5_core_gone');
+      return { name: t.shift_assignment, absent, code };
     });
-    expect(names).toBe('"core"."shift_assignment"');
+    expect(out).toEqual({ name: '"core"."shift_assignment"', absent: true, code: '42P01' });
   });
 
   it('trap on: search_path is empty, qualified names and built-ins work, an unqualified business table is 42P01', async () => {

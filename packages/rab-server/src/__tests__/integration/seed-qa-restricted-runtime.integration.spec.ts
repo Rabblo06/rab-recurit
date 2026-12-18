@@ -177,16 +177,25 @@ describeIfDb('seed-qa under the restricted runtime role (integration)', () => {
     const rls = await admin.query(
       `SELECT c.relname AS t, c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced, pg_get_userbyid(c.relowner) AS owner
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'core' AND c.relname IN ('organisation', 'role', 'user_role', 'manager_profile', 'staff_profile', 'workspace_membership', 'audit_log')
+        WHERE n.nspname = 'core' AND c.relname IN ('organisation', 'role', 'user_role', 'manager_profile', 'workspace_membership', 'audit_log')
         ORDER BY c.relname`,
     );
     const byName = Object.fromEntries(rls.map((r: { t: string }) => [r.t, r]));
     // organisation: RLS on, owned by the NOLOGIN secure owner. M-class (M-T1 PreAuthTablesForceOwnerOnly1786721400000): FORCE
     // now, with the owner-only definer policy, because the one runtime login inherits the owner.
     expect(byName.organisation).toEqual({ t: 'organisation', enabled: true, forced: true, owner: 'rab_secure_owner' });
-    for (const t of ['role', 'user_role', 'manager_profile', 'staff_profile', 'workspace_membership', 'audit_log']) {
+    for (const t of ['role', 'user_role', 'manager_profile', 'workspace_membership', 'audit_log']) {
       expect(byName[t]).toMatchObject({ enabled: true, forced: true });
     }
+    // §84 C5: staff_profile has no core copy any more (asserted absent); every workspace schema's copy is RLS on and FORCED.
+    expect(await admin.query(`SELECT to_regclass('core.staff_profile') IS NULL AS absent`)).toEqual([{ absent: true }]);
+    const wsStaff = await admin.query(
+      `SELECT n.nspname AS s, c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relname = 'staff_profile' AND c.relkind = 'r'`,
+    );
+    expect(wsStaff.length).toBeGreaterThan(0);
+    for (const r of wsStaff) expect(r).toMatchObject({ enabled: true, forced: true });
     // With no tenant bound the runtime role still sees no organisation at all.
     expect(await runtime.query(`SELECT id FROM core.organisation WHERE slug = $1`, [QA_ORGANISATION_SLUG])).toHaveLength(0);
   });

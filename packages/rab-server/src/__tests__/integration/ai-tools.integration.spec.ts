@@ -21,6 +21,7 @@ import { AiKit, aiOrganisation, bootAiKit, manager, setOrgAi } from './helpers/a
 import { TestIdentity } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { businessTable } from './helpers/hws-fixtures';
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 
 /**
  * AI read tools against real data under RLS (Phase 1 brief §15 "AI tools"; Phase 3 docs/ai/PHASE3_TWENTY_PLAN.md §7):
@@ -366,7 +367,12 @@ describeIfDb('AI read tools (integration)', () => {
   it('T-I2 every backing table returns ZERO rows to crewflow_app with no tenant context bound', async () => {
     const tables = ['shift', 'shift_assignment', 'job_offer', 'attendance', 'staff_profile', 'venue', 'job_role', 'manager_venue', 'payroll_record', 'payroll_run', 'payroll_run_line', 'payroll_calendar_period', 'shift_report', 'organisation_ai_setting', 'user_permission_override'];
     for (const t of tables) {
-      const [row] = await kit.runtime.query(`SELECT count(*)::int AS n FROM core.${t}`);
+      // §84 C5: a workspace table has no core copy any more (asserted absent); it is read in this suite's workspace schema,
+      // which holds the seeded rows, so zero is RLS refusing them. The core-only tables are read in core.
+      const inWorkspace = (CORE_WORKSPACE_COPY_TABLES as readonly string[]).includes(t);
+      if (inWorkspace) expect((await kit.owner.query(`SELECT to_regclass(format('core.%I', $1::text)) IS NULL AS absent`, [t]))[0].absent).toBe(true);
+      const from = inWorkspace ? businessTable(ceo.workspaceId!, t) : `core.${t}`;
+      const [row] = await kit.runtime.query(`SELECT count(*)::int AS n FROM ${from}`);
       expect({ t, n: row.n }).toEqual({ t, n: 0 });
     }
   });

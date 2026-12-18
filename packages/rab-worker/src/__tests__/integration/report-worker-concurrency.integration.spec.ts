@@ -82,10 +82,18 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
   });
 
   const protectedTables = ['shift_report', 'shift', 'shift_assignment', 'attendance'] as const;
+  /**
+   * §84 C5 (DropCoreWorkspaceCopies1786724500000): the four tables exist only in the workspace schemas. Core holds none of
+   * them, and in EVERY workspace schema all four are present with RLS enabled and FORCED.
+   */
   async function assertRls() {
-    const rows = await dataSource.query(`SELECT relname, relrowsecurity, relforcerowsecurity
-      FROM pg_class WHERE relnamespace='core'::regnamespace AND relname=ANY($1) ORDER BY relname`, [protectedTables]);
-    expect(rows).toHaveLength(4);
+    expect(await dataSource.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [protectedTables])).toEqual([]);
+    const rows = await dataSource.query(`SELECT n.nspname AS schema, c.relname, c.relrowsecurity, c.relforcerowsecurity
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relkind = 'r' AND c.relname = ANY($1) ORDER BY 1, 2`, [protectedTables]);
+    const schemas = new Set(rows.map((r: { schema: string }) => r.schema));
+    expect(schemas.size).toBeGreaterThan(0);
+    expect(rows).toHaveLength(schemas.size * protectedTables.length);
     for (const row of rows) expect(row).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
   }
   let querySpies: jest.SpyInstance[] = [];
@@ -397,7 +405,9 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
           const name = table === 'stored_file' ? 'core.stored_file' : t[table];
           expect((await manager.query(`SELECT id FROM ${name} WHERE organisation_id=$1`,[f.organisation.id])).length).toBeGreaterThan(0);
           expect(await manager.query(`SELECT id FROM ${name} WHERE organisation_id=$1`,[other.organisation.id])).toEqual([]);
-          const [rows] = await manager.query(`UPDATE core.${table} SET id=id WHERE organisation_id=$1 RETURNING id`,[other.organisation.id]);
+          // §84 C5: the other tenant's rows live in ITS workspace schema (no core copy): a write aimed there finds nothing.
+          const otherName = table === 'stored_file' ? 'core.stored_file' : businessTable(other.workspaceId, table);
+          const [rows] = await manager.query(`UPDATE ${otherName} SET id=id WHERE organisation_id=$1 RETURNING id`,[other.organisation.id]);
           expect(rows).toEqual([]);
         }
         const files = await manager.query(`SELECT id FROM core.stored_file WHERE resource_type='shift_report'`);
@@ -406,7 +416,9 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
         expect(events).toHaveLength(2); expect(events.every((r:any)=>r.status==='completed')).toBe(true);
       });
     }
-    for (const table of [...protectedTables,'stored_file']) expect(await dataSource.query(`SELECT id FROM core.${table}`)).toEqual([]);
+    // No tenant bound: zero rows, in core.stored_file and in each workspace's own copy of the protected tables (§84 C5: no core copy).
+    expect(await dataSource.query(`SELECT id FROM core.stored_file`)).toEqual([]);
+    for (const f of [a,b]) for (const table of protectedTables) expect(await dataSource.query(`SELECT id FROM ${businessTable(f.workspaceId, table)}`)).toEqual([]);
   },180_000);
 
   // QR review M1: a manager rotating the Shift QR while the pre-shift PDF renders must never ship (or store) the revoked QR.
