@@ -6,6 +6,7 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from
 import { MutationCache, QueryClient, QueryClientProvider, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
 import { api, broadcastLogout, withAuthLock } from './shared/api';
 import { markUnauthenticated } from './shared/lib/auth-session';
+import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
 import { useMyWorkspace } from './shared/hooks/useMyWorkspace';
 import { SessionBootstrap, useSessionStatus } from './shared/lib/SessionProvider';
 import { RealtimeProvider } from './shared/lib/RealtimeProvider';
@@ -161,6 +162,9 @@ const qc = new QueryClient({
     },
   },
 });
+// Step 9: the cache belongs to one signed-in identity (the workspace is the host, so one per page load). Any identity
+// change, on any path, empties it before the next render (shared/lib/query-cache-scope.ts).
+bindQueryCacheToSession(qc);
 
 /**
  * Gates on the shared session store (`auth-session.ts`/`SessionBootstrap`),
