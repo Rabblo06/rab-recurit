@@ -15,6 +15,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { businessSchema } from './helpers/hws-fixtures';
 
 /**
@@ -100,7 +101,8 @@ describeIfEnabled('step 9: polled endpoints ranked by DB bytes and statements pe
       tenantContext: (tenantContext = moduleRef.get(TenantContextService)),
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
-    const statsUrl = new URL(process.env.TEST_DATABASE_URL_UNPOOLED ?? process.env.TEST_DATABASE_ADMIN_URL ?? '');
+    // The same validated admin URL as createAdminDataSource (never read from the environment directly: DEAD-07).
+    const statsUrl = new URL(resolveIntegrationTestDatabase(process.env).adminUrl);
     statsUrl.pathname = '/postgres';
     stats = new Client({ connectionString: statsUrl.toString(), application_name: 'step9-census-stats' });
     await stats.connect();
