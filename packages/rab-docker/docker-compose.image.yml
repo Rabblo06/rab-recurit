@@ -128,15 +128,20 @@ services:
       # Step 6: sized from a MEASURED peak (docs/deploy/REDIS.md): 13 queues at their retention caps (1000 completed + 1000
       # failed jobs each) plus a 900-user hold's caches peaked at 65 MiB used_memory; 256mb is ~4x that. Raise it with
       # CREWFLOW_REDIS_MAXMEMORY (keep mem_limit >= 1.5x maxmemory for the AOF rewrite fork and fragmentation).
-      - ${CREWFLOW_REDIS_MAXMEMORY:-256mb}
+      # Owner decision 5c: 512mb, noeviction, AOF. At the limit Redis REFUSES writes (OOM error), it never evicts.
+      - ${CREWFLOW_REDIS_MAXMEMORY:-512mb}
       - --aclfile
       - /run/secrets/redis-users.acl
     volumes:
       - rab-redis-data:/data
       - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/redis-users.acl:/run/secrets/redis-users.acl:ro
+    # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
+    # decision 5a). Its password is not a secret: the ACL lets that user run PING and nothing else.
+    environment:
+      REDISCLI_AUTH: healthcheck
     healthcheck:
       # PING-only ACL user; answers LOADING (unhealthy) until the AOF is loaded.
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck --pass healthcheck ping | grep -qx PONG"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 20

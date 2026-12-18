@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { EnvironmentService } from '../../environment/environment.service';
 import { ApplicationTarget } from '../application-access';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 /** A first-time provider link (Google/Microsoft) that must be written only when the session is finally issued (audit F10). */
 export type PendingProviderLink =
@@ -179,7 +180,7 @@ export class MfaChallengeService {
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`mfa challenge store unavailable (Redis): ${(error as Error)?.message ?? 'unknown'}; refused with 503`);
+    this.logger.warn(`mfa challenge store unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown')}; refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'MFA_UNAVAILABLE',

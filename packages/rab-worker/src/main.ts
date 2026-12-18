@@ -15,6 +15,7 @@ import { EmailOutboxService } from '@rab/server/engine/core-modules/email/email-
 import { EmailQueueService } from '@rab/server/engine/core-modules/email/email-queue.service';
 import { EmailService } from '@rab/server/engine/core-modules/email/email.service';
 import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
+import { redisProductionWarnings } from '@rab/server/engine/core-modules/environment/env.validation';
 import { PushDeviceService } from '@rab/server/engine/core-modules/push/push-device.service';
 import { PushQueueService } from '@rab/server/engine/core-modules/push/push-queue.service';
 import { PushService } from '@rab/server/engine/core-modules/push/push.service';
@@ -330,6 +331,8 @@ async function bootstrap(): Promise<void> {
     }),
   );
   const logger = new NestLogger('RabWorker');
+  // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a short password warns.
+  for (const warning of redisProductionWarnings(process.env)) logger.warn(warning);
 
   // Trimmed like queueRedisUrl() trims, so a trailing newline in a secret file never looks like a separate queue Redis.
   const redisUrl = process.env.REDIS_URL?.trim();

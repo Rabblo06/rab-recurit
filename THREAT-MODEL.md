@@ -14497,16 +14497,38 @@ Regression:   auth.service.single-connection.spec.ts and
     `NODE_ENV`, every key is re-checked against the namespace prefix and both BullMQ prefixes before UNLINK, and a
     `BULLMQ_PREFIX` that overlaps a cache namespace refuses the flush.
   - a developer adds a FLUSHALL / FLUSHDB to production code → every queue, limit and session lost at once. CI fails.
-- **Not changed (owner decision X1.6):** the passwordless, private-network-only bundled `rab-redis` of the production,
-  local-build, qa and dev compose files is still accepted (the boot rule only refuses a host that is not private); the
-  image compose keeps its ACL user. A Redis password for those files is listed as a conflict for the owner, not decided
-  here. Clearing `usersession` / `authctx` can only cost a database read; it never grants access (every reader treats a
-  missing key as a miss and re-reads PostgreSQL).
-- **Security trade-off (for the owner to veto):** `maxmemory` default lowered from 1gb (image compose) to 256mb, about 3.75
-  times the measured legitimate peak (~65 MiB). Pre-auth limiter keys are attacker-shaped (one per email / IP digest), so a
-  flood of distinct keys reaches `noeviction` OOM about 4 times sooner; limiters then fail closed (sign-in stops until the
-  keys expire) and new jobs are refused. A deliberate flood was not measured. Mitigation: the Health memory figure, and
-  `CREWFLOW_REDIS_MAXMEMORY` can restore the larger value.
+- **Phase 2 (owner answers 5a-5e and 6, 2026-12-18), superseding the X1.6 "no password" note and the 256mb trade-off above:**
+  - *5a password.* Every compose file now runs a passworded Redis. The image compose keeps its ACL file (default user off,
+    app user `crewflow` by SHA-256, PING-only `healthcheck` user). The production, local-build, qa and dev files use
+    `requirepass` from `CREWFLOW_REDIS_PASSWORD` (`:?` required; 32+ characters, hex, `openssl rand -hex 32`) and build
+    `REDIS_URL=redis://:<pw>@...` for the API and the Worker. The password reaches the applications only through
+    `REDIS_URL` / `REDIS_QUEUE_URL`; the health check reads it from `REDISCLI_AUTH`. Every Redis error logged by the
+    limiters, the step-up / MFA / reset services, the BullMQ scheduler and the scheduler manager passes through
+    `maskRedisSecrets` (URL credentials and the password itself replaced). The dev stack now needs `CREWFLOW_REDIS_PASSWORD`
+    in `packages/rab-docker/.env`.
+  - *5b scope.* Private = a single-label compose name, IPv4 loopback, RFC 1918, IPv4 link-local, IPv6 `::1` and
+    `fe80::/10`; everything else is public (dotted names, `fc00::/7`, octal and hex forms). Production refuses to start
+    only when a host is public AND insecure (no password, plain `redis://`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, or a query
+    parameter other than `family`). A private host with no password or a short one logs a start-up warning instead.
+    `redis-tls-verification.spec.ts` fails CI if production code ever passes a `tls` option, `rejectUnauthorized`,
+    `checkServerIdentity` or assigns `NODE_TLS_REJECT_UNAUTHORIZED`.
+  - *5c memory.* `maxmemory 512mb`, `noeviction`, AOF everysec in every compose file; the container limit is at least
+    768m (`CREWFLOW_REDIS_MEM_LIMIT`, image compose 1600m). The Health card warns at 70 % and alerts at 90 % of
+    `maxmemory`. At the limit Redis refuses writes: sign-ins fail closed (503), queue publishes fail. The e-mail outbox
+    (and the other outboxes, same machinery) keep the row in PostgreSQL and the dispatcher's safety sweep publishes it
+    after recovery (`redis-oom-outbox-fallback.integration.spec.ts`, a real Redis driven to OOM in CI); security audit
+    events are re-sent from PostgreSQL by #432 (merges first). Excluded by owner decision 3b: AI assistant turns fail
+    visibly and the user retries.
+  - *5d / 6 cache:flush.* CLI only (no HTTP / GraphQL route imports it; `cache-flush-cli-only.spec.ts`). It needs an
+    ACTIVE platform admin (`--actor-email`) and that admin's own organisation (`--organisation`) and writes one
+    `ops.cache_flushed` audit row (classified platform_admin / warning, shipped off-host) for success and failure alike.
+    It refuses wildcards, other environments and every BullMQ, lock and rate-limit key segment
+    (`isProtectedRedisKey`). It never grants access: `auth-cache-integrity.integration.spec.ts` revokes a session, flushes
+    `usersession` and `authctx`, and the revoked session stays 401 while a live session is rebuilt without new privilege.
+  - *Security trade-off (for the owner to veto):* the password sits in the Redis container's environment
+    (`REDISCLI_AUTH`) and command line (`--requirepass`); anyone who can run `docker inspect` on the host can read it.
+    Redis replaces its process title, so `ps` inside other containers does not show it. That host-level reader can
+    already read every env file.
 - **Residual risk:** "private" trusts the deployment's network: a single-label host name resolves through the container
   network's DNS, and an RFC 1918 address may still be shared with other tenants of a VPC. A compose service name that a
   hostile container on the same network could claim is outside this rule (the compose network is the boundary).

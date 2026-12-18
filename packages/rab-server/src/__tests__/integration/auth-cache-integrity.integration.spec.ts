@@ -115,4 +115,31 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     if (cached) await redis.set(`crewflow:test:usersession:${sha256(session)}`, cached, 'EX', 300); // re-plant the old entry
     expect((await http().get('/rest/v1/auth/me').set(cookie(session))).status).toBe(401);
   });
+
+  it('Step 6 (#430): cache:flush never grants access — a revoked session stays revoked after usersession and authctx are flushed', async () => {
+    const { runCacheFlush } = await import('../../database/typeorm/scripts/cache-flush');
+    const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: victim.email, password: victim.password, applicationTarget: 'manager_web' });
+    expect(login.status).toBe(200);
+    const revoked = ([] as string[]).concat(login.headers['set-cookie'] ?? []).find((c) => c.startsWith('crewflow_session='))!.split(';')[0]!.split('=')[1]!;
+    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(200); // cached now
+    expect((await http().post('/rest/v1/auth/logout').set(cookie(revoked)).send({})).status).toBeLessThan(300);
+    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+
+    // The flush the CLI runs (cache-flush.command.ts audits and then calls exactly this), both auth namespaces.
+    const lines: string[] = [];
+    for (const namespace of ['usersession', 'authctx']) {
+      const result = await runCacheFlush(namespace, process.env, (l) => lines.push(l));
+      expect(result.namespace).toBe(namespace);
+    }
+    expect(lines.join('\n')).not.toContain(process.env.REDIS_URL!); // counts only, never the URL
+    expect(await redis.exists(`crewflow:test:usersession:${sha256(revoked)}`)).toBe(0);
+
+    // Revoked stays revoked (PostgreSQL is re-read, not the flushed cache); a live session is rebuilt, not lost or widened.
+    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+    const live = await http().get('/rest/v1/auth/me').set(cookie(victimSession));
+    expect(live.status).toBe(200);
+    expect(live.body.isPlatformAdmin).toBe(false);
+    expect((await http().get('/rest/v1/admin/organisations').set(cookie(victimSession))).status).toBe(403);
+  });
 });

@@ -383,6 +383,8 @@ const PRODUCTION_REQUIRED_DUMMIES = Object.freeze({
   // Owner decision 2026-11-18: the bundled crewflow_owner password (mode a), interpolated into PG_DATABASE_URL of db-setup,
   // rab-api and rab-worker. Also not `:?` (your own database does not need it).
   PG_DATABASE_APP_PASSWORD: 'dummy-production-required-app-password-0000',
+  // Owner decision 5a: the bundled Redis password of docker-compose.production.yml (requirepass, REDIS_URL, REDISCLI_AUTH).
+  CREWFLOW_REDIS_PASSWORD: 'dummy-production-required-redis-password-0000',
   APP_SECRET: 'dummy-production-required-app-secret',
   APP_URL: 'https://app.example.com',
   ACCOUNTS_URL: 'https://app.example.com',

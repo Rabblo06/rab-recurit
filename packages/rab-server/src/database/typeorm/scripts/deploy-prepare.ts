@@ -93,7 +93,7 @@ export interface DeployPrepareDeps {
   argv?: readonly string[];
   log?: (message: string) => void;
   runner?: typeof runLockedMigrations;
-  cacheFlush?: typeof runCacheFlush;
+  cacheFlush?: (namespace: string, env: Record<string, string | undefined>) => Promise<unknown>;
   deriveGuardEnv?: typeof deriveOwnerLoginGuardEnv;
   postChecks?: typeof deployPostCheckProblems;
 }

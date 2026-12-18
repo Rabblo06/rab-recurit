@@ -9,6 +9,7 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import { MfaFactorService } from './mfa-factor.service';
 import { PasswordHashingService } from './password-hashing.service';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 type StepUpCtx = Pick<AuthContext, 'organisationId' | 'workspaceId' | 'userId'> & Partial<Pick<AuthContext, 'sessionId' | 'inspectedBy'>>;
 
@@ -542,7 +543,7 @@ export class StepUpReauthService {
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`step-up grant store unavailable (Redis): ${(error as Error)?.message ?? 'unknown'}; refused with 503`);
+    this.logger.warn(`step-up grant store unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown')}; refused with 503`);
     return new ServiceUnavailableException({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'STEP_UP_UNAVAILABLE', message: 'This is temporarily unavailable. Try again in a moment.', retryAfter: 5 });
   }
 }

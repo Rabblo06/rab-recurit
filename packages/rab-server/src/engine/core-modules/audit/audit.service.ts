@@ -442,6 +442,11 @@ export const AuditAction = {
    */
   OPS_USER_SESSION_BACKFILL_APPLIED: 'ops.user_session_backfill_applied',
   OPS_HWS_BACKFILL_APPLIED: 'ops.hws_backfill_applied',
+  /**
+   * Step 6 / owner decision 6 (2026-12-18): one run of the `cache:flush <namespace>` CLI. Actor = the platform admin named by
+   * --actor-email (checked active); metadata: namespace, environment, outcome and key counts. Never a key or a URL.
+   */
+  OPS_CACHE_FLUSHED: 'ops.cache_flushed',
 } as const;
 export type AuditActionType = (typeof AuditAction)[keyof typeof AuditAction];
 
@@ -541,6 +546,15 @@ export class AuditService {
    * trigger on `core.audit_log` enforces the same function for every
    * writer, including the Worker's direct inserts and the table owner.
    */
+  /**
+   * Step 6 `cache:flush`: the SAME identity check record() runs (assertRecordedIdentitiesExist, unchanged), exposed so a CLI
+   * can refuse BEFORE an action it cannot undo when the audit row could not be written afterwards (an actor outside the
+   * transaction's bound organisation). Throws the same error record() would.
+   */
+  async assertActorCanBeRecorded(manager: EntityManager, action: AuditActionType, actorUserId: string): Promise<void> {
+    await this.assertRecordedIdentitiesExist(manager, action, actorUserId, undefined);
+  }
+
   private async assertRecordedIdentitiesExist(
     manager: EntityManager,
     action: AuditActionType,

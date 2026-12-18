@@ -8,15 +8,17 @@ import { randomBytes } from 'node:crypto';
 
 import Redis from 'ioredis';
 
-import { CacheFlushCommand } from '../../../../command/cache-flush.command';
-import { runCacheFlush } from '../cache-flush';
+import { CacheFlushCommand, CacheFlushRunDeps, runAuditedCacheFlush } from '../../../../command/cache-flush.command';
+import { CacheFlushResult, runCacheFlush } from '../cache-flush';
 import {
   assertFlushableNamespace,
   bullmqKeyPrefixes,
   CacheFlushError,
   cacheNamespacePrefix,
   deleteCacheNamespace,
+  FLUSHABLE_CACHE_NAMESPACES,
   isFlushableKey,
+  isProtectedRedisKey,
 } from './entity-cache-flush';
 
 describe('cache:flush namespace allow-list (pure)', () => {
@@ -97,10 +99,133 @@ describe('cache:flush namespace allow-list (pure)', () => {
   });
 
   it('the nest-commander command takes exactly one namespace and refuses a crafted one', async () => {
-    const command = new CacheFlushCommand();
+    const command = new CacheFlushCommand({} as never, {} as never, {} as never);
     await expect(command.run([])).rejects.toThrow(/exactly one namespace/);
     await expect(command.run(['usersession', 'authctx'])).rejects.toThrow(/exactly one namespace/);
     await expect(command.run(['*'])).rejects.toThrow(/is not flushable/);
+  });
+
+  // Owner decision 6: every BullMQ / lock / rate-limit key family is protected, whatever the namespace.
+  it.each([
+    'bull:rab-email:1',
+    'crewflow:production:bull:crewflow-scan-offers:repeat',
+    'rab:worker:heartbeat',
+    'rab:worker:lease:scan-offers',
+    'crewflow:production:login-rate:email:digest',
+    'crewflow:production:invite-rate:org1',
+    'crewflow:production:expensive-rate:u1',
+    'crewflow:production:password-reset-email:digest',
+    'crewflow:production:mfa-challenge:hash',
+    'crewflow:production:step-up:sid',
+    'crewflow:production:ai:budget:org1',
+    'crewflow:production:rt:user:u1',
+    'crewflow:production:usersession:lock:abc',
+    'crewflow:production:usersession:clock-rate:abc',
+    'crewflow:production:authctx:scan-lease:abc',
+  ])('isProtectedRedisKey(%p) is true, so no flush can delete it', (key) => {
+    expect(isProtectedRedisKey(key)).toBe(true);
+    for (const ns of ['usersession', 'authctx', 'metadata'] as const) {
+      expect(isFlushableKey(key, cacheNamespacePrefix(ns, 'production'), bullmqKeyPrefixes('production', undefined))).toBe(false);
+    }
+  });
+
+  it.each([
+    `crewflow:production:usersession:${'a'.repeat(64)}`,
+    'crewflow:production:authctx:2b0c7d8e-1111-4222-8333-944445555666:abc123:none:1.2.3.4.5.6',
+    'crewflow:production:metadata:v1:2b0c7d8e-1111-4222-8333-944445555666:ws:7.1700000000000',
+  ])('a real cache key is not protected: %p', (key) => {
+    expect(isProtectedRedisKey(key)).toBe(false);
+  });
+
+  it('the standalone script keeps its Phase B scope: only entitycache, refused before connecting', async () => {
+    const env = { NODE_ENV: 'test', REDIS_URL: 'redis://127.0.0.1:1' };
+    for (const ns of ['usersession', 'authctx', 'metadata']) {
+      await expect(runCacheFlush(ns, env, jest.fn(), ['entitycache'])).rejects.toThrow(/not flushable here .*audited CLI/);
+    }
+  });
+});
+
+describe('cache:flush CLI audit (owner decision 6)', () => {
+  const ORG = '2b0c7d8e-1111-4222-8333-944445555666';
+  const ACTOR = '9b0c7d8e-1111-4222-8333-944445555666';
+  const RESULT: CacheFlushResult = { namespace: 'usersession', env: 'test', scannedKeys: 12, deletedKeys: 12, skippedKeys: 0, bumpedEntities: 0 };
+  const env = { NODE_ENV: 'test', REDIS_URL: 'redis://127.0.0.1:1' };
+
+  function deps(overrides: Partial<CacheFlushRunDeps> = {}) {
+    const calls: string[] = [];
+    const audits: Array<{ actor: string; org: string; metadata: Record<string, unknown> }> = [];
+    const d: CacheFlushRunDeps = {
+      resolveActor: jest.fn(async () => {
+        calls.push('resolveActor');
+        return ACTOR;
+      }),
+      assertActorInOrganisation: jest.fn(async () => {
+        calls.push('assertActorInOrganisation');
+      }),
+      flush: jest.fn(async () => {
+        calls.push('flush');
+        return RESULT;
+      }),
+      recordAudit: jest.fn(async (actor: string, org: string, metadata: Record<string, unknown>) => {
+        calls.push('recordAudit');
+        audits.push({ actor, org, metadata });
+      }),
+      log: jest.fn(),
+      ...overrides,
+    };
+    return { d, calls, audits };
+  }
+
+  it('checks the actor, flushes, then writes ONE audit row with who, the namespace and the key counts', async () => {
+    const { d, calls, audits } = deps();
+    await expect(runAuditedCacheFlush('engine:auth-session', { actorEmail: 'admin@example.com', organisation: ORG }, env, d)).resolves.toEqual(RESULT);
+    expect(calls).toEqual(['resolveActor', 'assertActorInOrganisation', 'flush', 'recordAudit']);
+    expect(audits).toEqual([
+      { actor: ACTOR, org: ORG, metadata: { namespace: 'usersession', env: 'test', via: 'cli', outcome: 'flushed', scannedKeys: 12, deletedKeys: 12, skippedKeys: 0, bumpedEntities: 0 } },
+    ]);
+    expect(JSON.stringify(audits)).not.toContain('redis://');
+  });
+
+  it.each([
+    ['a crafted namespace', '*', { actorEmail: 'a@x.io', organisation: ORG }, /is not flushable/],
+    ['no actor', 'usersession', { organisation: ORG }, /--actor-email/],
+    ['no organisation', 'usersession', { actorEmail: 'a@x.io' }, /--organisation/],
+  ])('refuses %s before anything is contacted', async (_label, ns, options, message) => {
+    const { d, calls } = deps();
+    await expect(runAuditedCacheFlush(ns, options, env, d)).rejects.toThrow(message);
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses an actor who is not an active platform admin, and an organisation that is not theirs, BEFORE the flush', async () => {
+    const notAdmin = deps({ resolveActor: jest.fn(async () => null) });
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, notAdmin.d)).rejects.toThrow(/not an active platform admin/);
+    expect(notAdmin.d.flush).not.toHaveBeenCalled();
+    expect(notAdmin.d.recordAudit).not.toHaveBeenCalled();
+
+    const otherOrg = deps({ assertActorInOrganisation: jest.fn(async () => Promise.reject(new Error('other_organisation'))) });
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, otherOrg.d)).rejects.toThrow(/not the actor's own organisation/);
+    expect(otherOrg.d.flush).not.toHaveBeenCalled();
+    expect(otherOrg.d.recordAudit).not.toHaveBeenCalled();
+  });
+
+  it('a failed flush is still recorded (outcome failed) and then reported', async () => {
+    const { d, audits } = deps({ flush: jest.fn(async () => Promise.reject(new CacheFlushError('cache:flush could not complete against Redis; details not shown.'))) });
+    await expect(runAuditedCacheFlush('authctx', { actorEmail: 'a@x.io', organisation: ORG }, env, d)).rejects.toThrow(/could not complete/);
+    expect(audits).toEqual([{ actor: ACTOR, org: ORG, metadata: { namespace: 'authctx', env: 'test', via: 'cli', outcome: 'failed' } }]);
+  });
+
+  it('a run whose audit row cannot be written fails loudly (non-zero), naming what was flushed', async () => {
+    const { d } = deps({ recordAudit: jest.fn(async () => Promise.reject(new Error('db down'))) });
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, d)).rejects.toThrow(/audit row could not be written/);
+  });
+
+  it('every namespace of the allow-list goes through the same audited path', async () => {
+    for (const ns of FLUSHABLE_CACHE_NAMESPACES) {
+      const { d, audits } = deps();
+      await runAuditedCacheFlush(ns, { actorEmail: 'a@x.io', organisation: ORG }, env, d);
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!.metadata.namespace).toBe(ns);
+    }
   });
 });
 
@@ -175,6 +300,27 @@ describeIfRedis('cache:flush namespace delete (real Redis)', () => {
     for (const [k, v] of Object.entries(keep)) {
       expect(await redis.get(k)).toBe(v);
       expect(await redis.ttl(k)).toBeGreaterThan(0);
+    }
+  });
+
+  it('no namespace flush touches a BullMQ, lock, lease or rate-limit key, even one planted under the namespace prefix', async () => {
+    const keep = {
+      ...survivors(),
+      [p('invite-rate:org1')]: '2',
+      [p('expensive-rate:u1')]: '2',
+      [p('password-reset-email:digest')]: '1',
+      [`rab:worker:${env}:lease:scan-offers`]: 'lease',
+      [p('usersession:lock:planted')]: 'planted',
+      [p('authctx:clock-rate:planted')]: 'planted',
+      [p('metadata:v1:scan-lease:planted')]: 'planted',
+    };
+    for (const [k, v] of Object.entries(keep)) await redis.set(k, v, 'EX', 600);
+    for (const ns of ['usersession', 'authctx', 'metadata'] as const) {
+      await deleteCacheNamespace(redis, ns, env, { scanCount: 50, batchSize: 10 });
+    }
+    for (const [k, v] of Object.entries(keep)) {
+      if (k.includes(':authctx:org1:') || k.includes(':metadata:v1:org1:')) continue; // ordinary cache keys: deleted
+      expect(await redis.get(k)).toBe(v);
     }
   });
 

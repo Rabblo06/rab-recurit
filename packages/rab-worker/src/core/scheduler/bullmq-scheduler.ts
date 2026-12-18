@@ -4,6 +4,7 @@ import { DelayedError, Job, MetricsTime, UnrecoverableError, Worker } from 'bull
 import * as os from 'node:os';
 import type Redis from 'ioredis';
 
+import { maskRedisSecrets } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { WORKER_SCHEDULER_STATUS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import {
   BusinessScanCadenceAdopter,
@@ -378,11 +379,11 @@ export function createConsumerWorkers(
     });
     if (def.key !== 'shiftStatements') {
       worker.on('failed', (job, err) => {
-        logger.warn(`${def.logName} job ${job?.id} failed (attempt ${job?.attemptsMade}): ${err.message}`);
+        logger.warn(`${def.logName} job ${job?.id} failed (attempt ${job?.attemptsMade}): ${maskRedisSecrets(err.message)}`);
       });
     }
     worker.on('error', (err) => {
-      logger.error(`${def.logName} worker error`, err);
+      logger.error(`${def.logName} worker error: ${maskRedisSecrets(err?.message ?? 'unknown')}`, maskRedisSecrets(err?.stack ?? ''));
     });
     workers.set(def.key, worker);
   }
@@ -636,7 +637,7 @@ async function startOnScanLock(
       },
     );
     // Throttled: during a Redis outage every reconnect attempt re-emits on every Worker sharing the connection.
-    worker.on('error', throttled(60_000, (err: Error) => logger.error(`scan worker ${queue} error: ${err.message}`)));
+    worker.on('error', throttled(60_000, (err: Error) => logger.error(`scan worker ${queue} error: ${maskRedisSecrets(err.message)}`)));
     scanWorkers.push(worker);
   }
 

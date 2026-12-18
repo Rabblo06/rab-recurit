@@ -24,7 +24,7 @@
  * matched. Never touched: rate limiters (login-rate, invite-rate, clock limiters, throttler), mfa-challenge, step-up, ai:*,
  * rt:*, cache-invalidation, worker state (rab:*), BullMQ (`bull:*` and the scan prefix, `crewflow:{env}:bull` or
  * BULLMQ_PREFIX), and every key of another NODE_ENV. As defence in depth every key is re-checked against the namespace
- * prefix and the BullMQ prefixes before it is deleted, and a BULLMQ_PREFIX that overlaps a cache namespace refuses the flush.
+ * prefix, the BullMQ prefixes and the protected key families (isProtectedRedisKey) before it is deleted, and a BULLMQ_PREFIX that overlaps a cache namespace refuses the flush.
  */
 import type Redis from 'ioredis';
 
@@ -83,9 +83,46 @@ export function bullmqKeyPrefixes(envName: string, bullmqPrefix: string | undefi
   return [`${LEGACY_BULL_PREFIX}:`, `${scan}:`];
 }
 
+/**
+ * Owner decision 6 (2026-12-18): key families a flush must NEVER touch, whatever the namespace: BullMQ, locks and leases,
+ * every rate limiter, MFA / step-up state, AI state, realtime, cache invalidation and Worker state. Matched per ':'-separated
+ * segment (and by the `rab:` / `bull:` roots), so a cache key is never refused for a substring of a UUID or hash. The cache
+ * namespaces' own keys (usersession: a sha256; authctx: org, sha256, workspace, version numbers; metadata:v1: org, workspace,
+ * version) never contain one of these segments; a key that does is skipped and counted, never deleted. Applied to the
+ * DELETE namespaces only: entitycache deletes nothing (it INCRs `<base>:epoch`, and an entity id there may be free text such
+ * as a host label `ai`).
+ */
+export const PROTECTED_KEY_SEGMENTS: readonly string[] = Object.freeze([
+  'bull',
+  'lock',
+  'locks',
+  'lease',
+  'leases',
+  'login-rate',
+  'invite-rate',
+  'expensive-rate',
+  'password-reset-email',
+  'throttler',
+  'mfa-challenge',
+  'step-up',
+  'ai',
+  'rt',
+  'cache-invalidation',
+]);
+const PROTECTED_SEGMENT_SET = new Set(PROTECTED_KEY_SEGMENTS);
+/** Any segment that names a rate limit, a lock or a lease (`clock-rate`, `x-limit`, `scan-lock`, ...). */
+const PROTECTED_SEGMENT_SUFFIX = /(?:^|[-_])(?:rate|ratelimit|limit|limiter|lock|lease)$/;
+
+/** True when `key` belongs to a protected family (queues, locks, rate limits, correctness state). Pure. */
+export function isProtectedRedisKey(key: string): boolean {
+  if (key.startsWith('rab:') || key.startsWith('bull:')) return true;
+  return key.split(':').some((segment) => PROTECTED_SEGMENT_SET.has(segment) || PROTECTED_SEGMENT_SUFFIX.test(segment));
+}
+
 /** True when `key` may be deleted by a flush of the namespace with this prefix. Pure. */
 export function isFlushableKey(key: string, namespacePrefix: string, queuePrefixes: readonly string[]): boolean {
   if (!key.startsWith(namespacePrefix)) return false;
+  if (isProtectedRedisKey(key)) return false;
   return !queuePrefixes.some((q) => key.startsWith(q));
 }
 

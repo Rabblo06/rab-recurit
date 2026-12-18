@@ -16,7 +16,7 @@ import { platformAdminMfaProductionProblem } from './platform-admin-mfa-producti
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
 import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
-import { redisUrlProductionProblem, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
+import { redisUrlProductionProblem, redisUrlProductionWarning, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -278,7 +278,7 @@ ${(error as Error).message}`);
   // Step 6: a production runtime (any of NODE_ENV, RAB_RUNTIME_ENV, DB_TARGET, the same any-signal predicate) refuses an
   // unauthenticated Redis outside a private network, and a remote Redis without TLS, for REDIS_URL and REDIS_QUEUE_URL.
   // Variable names and the rule only, never the URL, host or password (redis-connection-profiles.ts).
-  const redisProblems = isProductionRuntime(config as Record<string, string | undefined>) ? redisProductionProblems(validated) : [];
+  const redisProblems = isProductionRuntime(config as Record<string, string | undefined>) ? redisProductionProblems(validated, config as Record<string, string | undefined>) : [];
   if (validated.NODE_ENV === 'production') {
     const problems = [
       ...productionConfigurationProblems(validated),
@@ -342,13 +342,26 @@ export function offlineAttendanceRuntimeProblem(validated: EnvironmentVariables,
 }
 
 /**
- * Step 6: the production Redis rules for REDIS_URL and (when set) REDIS_QUEUE_URL. Exported for its unit test. Pure. The
- * messages name the variable and the rule only: never the URL, the host or the password.
+ * Step 6: the production Redis rules for REDIS_URL and (when set) REDIS_QUEUE_URL. Exported for its unit test. Pure. `raw`
+ * is the raw configuration (NODE_TLS_REJECT_UNAUTHORIZED is not a schema property). The messages name the variable and the
+ * rule only: never the URL, the host or the password.
  */
-export function redisProductionProblems(env: Pick<EnvironmentVariables, 'REDIS_URL' | 'REDIS_QUEUE_URL'>): string[] {
-  const problems = [redisUrlProductionProblem('REDIS_URL', env.REDIS_URL)];
-  if (env.REDIS_QUEUE_URL?.trim()) problems.push(redisUrlProductionProblem('REDIS_QUEUE_URL', env.REDIS_QUEUE_URL));
+export function redisProductionProblems(env: Pick<EnvironmentVariables, 'REDIS_URL' | 'REDIS_QUEUE_URL'>, raw: Record<string, string | undefined> = {}): string[] {
+  const problems = [redisUrlProductionProblem('REDIS_URL', env.REDIS_URL, raw)];
+  if (env.REDIS_QUEUE_URL?.trim()) problems.push(redisUrlProductionProblem('REDIS_QUEUE_URL', env.REDIS_QUEUE_URL, raw));
   return problems.filter((p): p is string => Boolean(p));
+}
+
+/**
+ * Step 6, owner decision 5d: the production Redis WARNINGS (a private Redis without a password, a password shorter than 32
+ * characters) — logged once at boot by the API and the Worker, never a refusal. Empty outside a production runtime. Names
+ * and rules only.
+ */
+export function redisProductionWarnings(raw: Record<string, string | undefined>): string[] {
+  if (!isProductionRuntime(raw)) return [];
+  const warnings = [redisUrlProductionWarning('REDIS_URL', raw.REDIS_URL)];
+  if (raw.REDIS_QUEUE_URL?.trim()) warnings.push(redisUrlProductionWarning('REDIS_QUEUE_URL', raw.REDIS_QUEUE_URL));
+  return warnings.filter((w): w is string => Boolean(w));
 }
 
 /** Exported for its unit test. Pure: reads only the validated configuration. */

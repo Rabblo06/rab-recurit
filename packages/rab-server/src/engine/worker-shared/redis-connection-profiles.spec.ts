@@ -1,11 +1,14 @@
 import {
   isPrivateRedisHost,
   isQueueRedisSplit,
+  maskRedisSecrets,
   QUEUE_CONNECTION_REDIS_OPTIONS,
   queueRedisUrl,
   queueRedisUrlOf,
   REQUEST_PATH_CACHE_REDIS_OPTIONS,
   redisUrlProductionProblem,
+  redisUrlProductionWarning,
+  redisUrlShapeProblem,
   SUBSCRIBER_REDIS_OVERRIDES,
 } from './redis-connection-profiles';
 
@@ -51,7 +54,18 @@ describe('redis-connection-profiles', () => {
     ['172.15.0.1', false],
     ['172.32.0.1', false],
     ['192.169.0.1', false],
-    ['169.254.169.254', false],
+    // Owner decision 5c: link-local IS private (169.254.0.0/16, fe80::/10).
+    ['169.254.169.254', true],
+    ['169.254.0.1', true],
+    ['[fe80::1]', true],
+    ['[febf:ffff::1]', true],
+    ['[fec0::1]', false],
+    ['169.253.0.1', false],
+    ['100.64.0.1', false],
+    ['[fc00::1]', false],
+    ['[::]', false],
+    ['[::ffff:a00:1]', false],
+    ['[fe80::1%25eth0]', false],
     ['8.8.8.8', false],
     ['999.1.1.1', false],
     ['12345', false],
@@ -82,5 +96,93 @@ describe('redis-connection-profiles', () => {
     expect(message).toMatch(/^REDIS_URL /);
     expect(message).not.toContain(secret);
     expect(message).not.toContain('redis.example.com');
+  });
+});
+
+/**
+ * Owner decisions 5c / 5d (2026-12-18), one test per case of the exact scope: private = Compose service name, loopback,
+ * RFC 1918 or link-local; anything else is public and needs a password AND rediss:// with certificate checking. Refuse only
+ * public-and-insecure; a private Redis without a password WARNS.
+ */
+describe('production Redis URL scope (owner decisions 5c / 5d)', () => {
+  const PW = 'a'.repeat(40); // a synthetic 40-character value, not a credential
+  const SECRET = ['canary', 'pw', '7f3e9a1b2c4d5e6f7a8b9c0d1e2f3a4b'].join('-'); // synthetic marker
+
+  it.each([
+    ['a Compose service name', `redis://rab-redis:6379`],
+    ['loopback IPv4', `redis://127.0.0.1:6379`],
+    ['loopback IPv6', `redis://[::1]:6379`],
+    ['RFC 1918 10/8', `redis://10.1.2.3:6379`],
+    ['RFC 1918 172.16/12', `redis://172.20.0.5:6379`],
+    ['RFC 1918 192.168/16', `redis://192.168.1.10:6379`],
+    ['link-local 169.254/16', `redis://169.254.10.20:6379`],
+    ['link-local fe80::/10', `redis://[fe80::5]:6379`],
+  ])('PRIVATE, no password (%s): accepted, with a warning', (_label, url) => {
+    expect(redisUrlProductionProblem('REDIS_URL', url)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', url)).toMatch(/carries no password/);
+  });
+
+  it('PRIVATE with a 32+ character password: accepted, no warning; a short one warns', () => {
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://:${PW}@rab-redis:6379`)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', `redis://:${PW}@rab-redis:6379`)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', 'redis://:short@rab-redis:6379')).toMatch(/shorter than 32/);
+  });
+
+  it.each([
+    ['a dotted host name', 'redis.example.com'],
+    ['a public IPv4', '203.0.113.7'],
+    ['CGNAT 100.64/10', '100.64.1.1'],
+    ['a unique-local IPv6', '[fd00::1]'],
+    ['an IPv4-mapped IPv6', '[::ffff:10.0.0.1]'],
+    ['an octal form of 10.0.0.1', '012.0.0.1'],
+  ])('PUBLIC (%s): no password → refused; password over redis:// → refused; password over rediss:// → accepted', (_label, host) => {
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://${host}:6379`)).toMatch(/public Redis host .* no password/);
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://${host}:6379`)).toMatch(/public Redis host .* no password/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://:${PW}@${host}:6379`)).toMatch(/plain redis:\/\//);
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@${host}:6380`)).toBeNull();
+  });
+
+  it('PUBLIC rediss:// with certificate checking switched off (NODE_TLS_REJECT_UNAUTHORIZED=0): refused', () => {
+    const url = `rediss://:${PW}@redis.example.com:6380`;
+    expect(redisUrlProductionProblem('REDIS_URL', url, { NODE_TLS_REJECT_UNAUTHORIZED: '0' })).toMatch(/NODE_TLS_REJECT_UNAUTHORIZED=0/);
+    expect(redisUrlProductionProblem('REDIS_URL', url, { NODE_TLS_REJECT_UNAUTHORIZED: '1' })).toBeNull();
+  });
+
+  it.each(['tls', 'rejectUnauthorized', 'checkServerIdentity', 'host', 'password'])('a query parameter (%p) is refused: ioredis would copy it into its options', (key) => {
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380/0?${key}=x`)).toMatch(/query parameter/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://rab-redis:6379?${key}=`)).toMatch(/query parameter/);
+  });
+
+  it('`family` is the one query parameter allowed', () => {
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380?family=6`)).toBeNull();
+  });
+
+  it('ioredis turns TLS on only for a literal lower-case rediss:// prefix: an upper-case scheme or surrounding whitespace is refused everywhere', () => {
+    expect(redisUrlShapeProblem('REDIS_URL', `REDISS://:${PW}@redis.example.com:6380`)).toMatch(/lower-case/);
+    expect(redisUrlShapeProblem('REDIS_URL', ` rediss://:${PW}@redis.example.com:6380`)).toMatch(/whitespace/);
+    expect(redisUrlShapeProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380\n`)).toMatch(/whitespace/);
+    expect(redisUrlProductionProblem('REDIS_URL', `Rediss://:${PW}@redis.example.com:6380`)).toMatch(/lower-case/);
+  });
+
+  it('no message or warning ever carries the URL, the host or the password', () => {
+    const urls = [`redis://u:${SECRET}@redis.example.com:6379`, `redis://:${SECRET}@203.0.113.7:6379?tls=`, `redis://:${SECRET.slice(0, 8)}@rab-redis:6379`];
+    for (const url of urls) {
+      for (const text of [redisUrlProductionProblem('REDIS_URL', url), redisUrlProductionWarning('REDIS_URL', url)]) {
+        if (!text) continue;
+        expect(text).not.toContain(SECRET.slice(0, 8));
+        expect(text).not.toMatch(/redis\.example\.com|203\.0\.113|rab-redis:/);
+        expect(text).not.toMatch(/rediss?:\/\/[A-Za-z0-9[]/);
+      }
+    }
+  });
+
+  it('maskRedisSecrets masks every Redis URL and the configured passwords in an error text', () => {
+    const url = `redis://:${SECRET}@rab-redis:6379`;
+    const text = `connect failed for ${url} (auth ${SECRET}); also rediss://other:pw@x.example:6380/0`;
+    const masked = maskRedisSecrets(text, [url]);
+    expect(masked).not.toContain(SECRET);
+    expect(masked).not.toContain('x.example');
+    expect(masked).toContain('redis://<redacted>');
+    expect(maskRedisSecrets('ECONNREFUSED', [url])).toBe('ECONNREFUSED');
   });
 });

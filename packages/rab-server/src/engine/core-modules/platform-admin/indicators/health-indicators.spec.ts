@@ -4,7 +4,7 @@ import { apiIndicator, formatUptime } from './api.indicator';
 import { DATABASE_INDICATOR_SQL, databaseIndicator } from './database.indicator';
 import type { HealthRedisReader } from './health-redis-reader';
 import { formatBytes, parseRedisMemoryInfo, readRedisInfoToken } from './parse-redis-info.util';
-import { redisIndicator } from './redis.indicator';
+import { redisIndicator, redisMemoryAlert } from './redis.indicator';
 import { schedulerIndicator } from './scheduler.indicator';
 import { formatAge, heartbeatAgeSeconds, oldestWaitingAgeSeconds, workerIndicator } from './worker.indicator';
 
@@ -189,6 +189,34 @@ describe('redis indicator (Twenty redis.health.ts + parse-redis-memory-info)', (
     expect(down.status).toBe('degraded');
     expect(down.facts).toContainEqual({ label: 'Queue Redis', value: 'Not reachable' });
     expect(JSON.stringify(down)).not.toContain('ECONNREFUSED');
+  });
+
+  // Owner decision 5e: alerts at 70 % and 90 % of maxmemory (Redis refuses writes at 100 % with noeviction).
+  const MAX = 512 * 1024 * 1024;
+  const memoryAt = (ratio: number) => `# Memory\r\nused_memory:${Math.ceil(MAX * ratio)}\r\nmaxmemory:${MAX}\r\nmaxmemory_policy:noeviction\r\n`;
+  it.each([
+    [0.5, 'healthy', null],
+    [0.69, 'healthy', null],
+    [0.7, 'warning', /memory at 70% of maxmemory \(alert at 70%\)/],
+    [0.85, 'warning', /memory at 85% of maxmemory/],
+    [0.9, 'degraded', /memory at 90% of maxmemory \(critical at 90%: Redis refuses writes at 100%\)/],
+    [1.01, 'degraded', /memory at 101% of maxmemory/],
+  ])('memory at %p of maxmemory → %s', async (ratio, status, text) => {
+    const card = await redisIndicator(fakeRedis({ info: { server: INFO_SERVER, memory: memoryAt(ratio as number) } }).client, true);
+    expect(card.status).toBe(status);
+    if (text) expect(card.detail).toMatch(text as RegExp);
+    else expect(card.detail).not.toMatch(/of maxmemory \(/);
+  });
+
+  it('memory alert: none without a maxmemory limit; the queue Redis is alerted on too', async () => {
+    expect(redisMemoryAlert({ usedMemoryBytes: 10, maxMemoryBytes: 0 })).toBeNull();
+    expect(redisMemoryAlert({ usedMemoryBytes: undefined, maxMemoryBytes: MAX })).toBeNull();
+    const card = await redisIndicator(fakeRedis({ info: { server: INFO_SERVER, memory: memoryAt(0.1) } }).client, true, {
+      client: fakeRedis({ info: { server: INFO_SERVER, memory: memoryAt(0.95) } }).client,
+      passwordSet: true,
+    });
+    expect(card.status).toBe('degraded');
+    expect(card.detail).toMatch(/queue Redis memory at 95% of maxmemory/);
   });
 });
 

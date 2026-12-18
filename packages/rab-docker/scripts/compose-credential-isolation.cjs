@@ -127,6 +127,8 @@ const DUMMY_ENV = {
   PG_DATABASE_APP_PASSWORD: APP_SENTINEL_PASSWORD,
   CREWFLOW_DEV_DB_APP_PASSWORD: APP_SENTINEL_PASSWORD,
   CREWFLOW_QA_DB_APP_PASSWORD: APP_SENTINEL_PASSWORD,
+  // Owner decision 5a: the bundled Redis password (production, local-build, QA and dev compose files), a synthetic marker.
+  CREWFLOW_REDIS_PASSWORD: 'SENTINELREDISPW5a0c1e7b9d3f2468ac', // gitleaks:allow (synthetic marker, not a credential)
 };
 
 let failures = 0;

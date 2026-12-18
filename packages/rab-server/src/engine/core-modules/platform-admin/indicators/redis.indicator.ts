@@ -11,7 +11,8 @@ import { formatBytes, parseRedisMemoryInfo, readRedisInfoInteger, readRedisInfoT
  * ... confirm aof_enabled, aof_last_write_status, maxmemory and maxmemory_policy"): four read-only commands, `INFO server`,
  * `INFO memory`, `INFO stats` and `INFO persistence`, nothing else. Numbers and allowlisted tokens only. The card warns
  * (never more) when Redis has evicted keys, refused connections, runs an evicting policy, or reports a failed AOF write:
- * each means jobs, locks or rate-limit state may already have been lost or refused. The admin report is cached for 10 s in
+ * each means jobs, locks or rate-limit state may already have been lost or refused. Owner decision 5e: memory at 70 % of maxmemory warns and
+ * at 90 % makes the card degraded (redisMemoryAlert): with noeviction Redis refuses writes at the limit. The admin report is cached for 10 s in
  * process (admin-health.service.ts), so this adds no per-request load.
  *
  * When REDIS_QUEUE_URL splits the queue Redis off, the same figures for the queue Redis are appended as "Queue Redis ..."
@@ -66,6 +67,25 @@ export function redisHealthProblems(f: RedisHealthFigures): string[] {
   return problems;
 }
 
+/** Owner decision 5e (2026-12-18): the memory alert levels, as a share of maxmemory. */
+export const REDIS_MEMORY_WARNING_RATIO = 0.7;
+export const REDIS_MEMORY_CRITICAL_RATIO = 0.9;
+
+/**
+ * The memory alert (owner decision 5e): at 70 % of maxmemory the card warns, at 90 % it is degraded. With noeviction Redis
+ * REFUSES WRITES at 100 % (OOM error replies: no job can be added, no lock or rate-limit counter written), so 90 % is the
+ * last moment to act. Null below 70 % or when maxmemory is not set (shown as "no maxmemory limit" instead). Numbers only.
+ */
+export function redisMemoryAlert(f: Pick<RedisHealthFigures, 'usedMemoryBytes' | 'maxMemoryBytes'>): { status: 'warning' | 'degraded'; text: string } | null {
+  const max = f.maxMemoryBytes ?? 0;
+  if (f.usedMemoryBytes === undefined || max <= 0) return null;
+  const ratio = f.usedMemoryBytes / max;
+  const percent = Math.round(ratio * 100); // the same rounding as the card's "(N%)" memory figure
+  if (ratio >= REDIS_MEMORY_CRITICAL_RATIO) return { status: 'degraded', text: `memory at ${percent}% of maxmemory (critical at 90%: Redis refuses writes at 100%)` };
+  if (ratio >= REDIS_MEMORY_WARNING_RATIO) return { status: 'warning', text: `memory at ${percent}% of maxmemory (alert at 70%)` };
+  return null;
+}
+
 function figureFacts(f: RedisHealthFigures, label: (name: string) => string): AdminHealthFact[] {
   const max = f.maxMemoryBytes ?? 0;
   const facts: AdminHealthFact[] = [];
@@ -112,6 +132,11 @@ export async function redisIndicator(
     detail = `Redis ${f.version} · ${memoryText} · ${f.latencyMs} ms${noPassword}`;
   }
   if (problems.length > 0) detail += ` · ${problems.join(' · ')}`;
+  const memoryAlert = redisMemoryAlert(f);
+  if (memoryAlert) {
+    status = worse(status, memoryAlert.status);
+    detail += ` · ${memoryAlert.text}`;
+  }
   const facts: AdminHealthFact[] = [{ label: 'Version', value: f.version }, ...figureFacts(f, (name) => name)];
 
   if (queue) {
@@ -125,6 +150,11 @@ export async function redisIndicator(
       const qProblems = redisHealthProblems(q);
       if (qProblems.length > 0 || !queue.passwordSet || q.usedMemoryBytes === undefined) status = worse(status, 'warning');
       detail += ` · queue Redis ${q.latencyMs} ms${queue.passwordSet ? '' : ' (no password set)'}${qProblems.length ? ` · queue Redis: ${qProblems.join(' · ')}` : ''}`;
+      const qAlert = redisMemoryAlert(q);
+      if (qAlert) {
+        status = worse(status, qAlert.status);
+        detail += ` · queue Redis ${qAlert.text}`;
+      }
       facts.push({ label: 'Queue Redis version', value: q.version }, ...figureFacts(q, (name) => `Queue Redis ${name.charAt(0).toLowerCase()}${name.slice(1)}`));
     }
   }

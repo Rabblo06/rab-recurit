@@ -5,6 +5,7 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from '../../rate-limit/token-bucket';
 import { isRateLimitBypassEnabled } from '../../throttler/rate-limit-bypass';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -221,7 +222,7 @@ export class LoginAttemptLimiterService {
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`login limiter unavailable (Redis): ${(error as Error)?.message ?? 'unknown error'}; sign-in refused with 503`);
+    this.logger.warn(`login limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; sign-in refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'RATE_LIMIT_UNAVAILABLE',

@@ -72,72 +72,148 @@ export function isQueueRedisSplit(env: Env): boolean {
 }
 
 /**
- * A "private" Redis host, defined conservatively (Step 6 item 3): loopback (`localhost`, 127.0.0.0/8, ::1), RFC 1918
- * (10/8, 172.16/12, 192.168/16) and a single-label host name (a Compose / Docker service name such as `rab-redis`; it
- * resolves only through the container network's DNS). Everything else is NOT private: any dotted host name (DNS can
- * point it anywhere), public addresses, link-local 169.254/16 (cloud metadata range), IPv6 other than ::1 (ULA included:
- * conservative), and anything unparsable.
+ * The EXACT private scope (owner decision 5c, 2026-12-18). A Redis host is private when it is one of:
+ *  - a Compose service name: a single DNS label (letters, digits, '-'; not all digits), e.g. `rab-redis`. It resolves only
+ *    through the container network's DNS. `localhost` is such a label and is loopback anyway;
+ *  - loopback: 127.0.0.0/8 or ::1;
+ *  - RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16;
+ *  - link-local: 169.254.0.0/16 or fe80::/10.
+ * EVERYTHING ELSE is public: any dotted host name (DNS can point it anywhere), every other IPv4 address (CGNAT 100.64/10
+ * included), every other IPv6 address (unique-local fc00::/7 and IPv4-mapped forms included) and anything unparsable.
  */
 export function isPrivateRedisHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!host) return false;
-  if (host === 'localhost' || host === '::1') return true;
+  if (host.includes(':')) return isPrivateIpv6(host);
   // Security review L1: redis:// is not a WHATWG special scheme, so the host is kept verbatim, and getaddrinfo (inet_aton)
   // reads a leading-zero octet as octal and a 0x label as hex: `010.1.1.1` is 8.1.1.1, `0x08080808` is 8.8.8.8. Any octet
-  // with a leading zero, and any 0x-prefixed or all-hex-digit-looking numeric label, is therefore never private.
+  // with a leading zero, and any 0x-prefixed label, is therefore never private.
   if (/(?:^|\.)0\d/.test(host) || /(?:^|\.)0x/.test(host)) return false;
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (v4) {
     const [a, b, c, d] = v4.slice(1).map(Number) as [number, number, number, number];
     if ([a, b, c, d].some((n) => n > 255)) return false;
-    if (a === 127 || a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
+    if (a === 127 || a === 10) return true; // loopback, RFC 1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+    if (a === 192 && b === 168) return true; // RFC 1918
+    if (a === 169 && b === 254) return true; // link-local
     return false;
   }
-  if (host.includes(':')) return false; // any other IPv6 literal
-  // A single DNS label (service name): letters, digits and '-', not starting or ending with '-'. A trailing dot or any
-  // dot makes it a DNS name that may resolve outside the private network.
+  // A single DNS label (Compose service name): letters, digits and '-', not starting or ending with '-', not all digits
+  // (a bare number is an IPv4 address to getaddrinfo). A trailing dot or any dot makes it a DNS name.
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host) && !/^\d+$/.test(host);
 }
 
+/** ::1 (loopback) and fe80::/10 (link-local) only. `host` is the bracket-less, lower-case literal. */
+function isPrivateIpv6(host: string): boolean {
+  if (host.includes('%')) return false; // a zone id: never produced by WHATWG URL; refuse rather than guess
+  if (host === '::1') return true;
+  if (host.startsWith(':')) return false; // ::, ::ffff:..., any other address whose first hextet is 0
+  const first = host.split(':')[0]!;
+  if (!/^[0-9a-f]{1,4}$/.test(first)) return false;
+  const value = parseInt(first, 16);
+  return value >= 0xfe80 && value <= 0xfebf;
+}
+
+/** The only query parameter a production Redis URL may carry (ioredis copies every query key into its options). */
+const ALLOWED_PRODUCTION_QUERY_KEYS: readonly string[] = ['family'];
+
+type RedisUrlName = 'REDIS_URL' | 'REDIS_QUEUE_URL';
+
 /**
  * The production boot rule for one Redis URL variable (REDIS_URL or REDIS_QUEUE_URL). Null when acceptable. The message
- * names the variable and the rule, never the URL, the host or the password.
- *  - not a redis:// or rediss:// URL                                → refused (every environment: see redisUrlShapeProblem)
- *  - production, host not private, no password                      → refused
- *  - production, host not private, password but plain redis://      → refused (owner's Redis brief §2: a remote service needs
- *                                                                     private routing, TLS and scoped credentials)
- *  - private host (with or without a password), or rediss:// + password on a remote host → accepted
+ * names the variable and the rule, never the URL, the host or the password. Owner decisions 5c / 5d (2026-12-18):
+ *  - not a redis:// or rediss:// URL, or surrounded by whitespace           → refused (every environment: redisUrlShapeProblem)
+ *  - a query parameter other than `family`                                   → refused (ioredis turns `?tls=` into a TLS
+ *                                                                              option, so a query string could switch TLS off)
+ *  - PUBLIC host (anything outside isPrivateRedisHost) without a password    → refused
+ *  - PUBLIC host over plain redis://                                         → refused (password AND TLS are both required)
+ *  - PUBLIC host while NODE_TLS_REJECT_UNAUTHORIZED=0                        → refused (TLS without certificate checking)
+ *  - PRIVATE host without a password                                         → accepted, with a boot WARNING
+ *                                                                              (redisUrlProductionWarning), never a refusal
+ * ioredis turns TLS on only for a value that starts with the lower-case `rediss://` (Redis.js `arg.startsWith("rediss://")`),
+ * while WHATWG URL lower-cases the scheme, so the check reads the literal prefix, not `url.protocol`. TLS certificate
+ * checking is ioredis' and Node's default (`tls.connect` verifies the chain and the host name); this code never passes a
+ * `tls` option (redis-tls-verification.spec.ts keeps it that way) and the query rule above keeps a URL from passing one.
  */
-export function redisUrlProductionProblem(name: 'REDIS_URL' | 'REDIS_QUEUE_URL', value: string | undefined): string | null {
+export function redisUrlProductionProblem(name: RedisUrlName, value: string | undefined, env: Env = {}): string | null {
   const shape = redisUrlShapeProblem(name, value);
   if (shape) return shape;
   // Unset / blank: REDIS_URL's own "required" rule refuses it; an unset REDIS_QUEUE_URL means "use REDIS_URL".
   if (value === undefined || value.trim() === '') return null;
-  const url = new URL(value.trim());
+  const url = new URL(value);
+  const unexpected = [...new Set(url.searchParams.keys())].filter((key) => !ALLOWED_PRODUCTION_QUERY_KEYS.includes(key));
+  if (unexpected.length > 0) {
+    return `${name} carries a query parameter other than "family". Production refuses it: ioredis copies every query parameter into its connection options (a "tls" parameter can switch TLS off). Remove the query string.`;
+  }
   if (isPrivateRedisHost(url.hostname)) return null;
   if (url.password.length === 0) {
-    return `${name} points at a Redis host that is not on a private network (loopback, RFC 1918 or a Compose service name) and carries no password. Production refuses an unauthenticated Redis outside a private network: add an ACL user and password to ${name} (rediss:// for a remote host), or use the bundled rab-redis on the Compose network.`;
+    return `${name} points at a public Redis host (not a Compose service name, loopback, RFC 1918 or link-local address) and carries no password. Production refuses it: a public Redis needs a password AND rediss:// with certificate checking, or use the bundled rab-redis on the Compose network.`;
   }
-  if (url.protocol !== 'rediss:') {
-    return `${name} points at a Redis host that is not on a private network over plain redis://, so its password and every cached session and queue payload cross that network unencrypted. Use rediss:// (TLS) for a remote Redis, or the bundled rab-redis on the Compose network.`;
+  if (!value.startsWith('rediss://')) {
+    return `${name} points at a public Redis host over plain redis://, so its password and every cached session and queue payload cross that network unencrypted. Production refuses it: use rediss:// (lower case; TLS with certificate checking), or the bundled rab-redis on the Compose network.`;
+  }
+  if (env.NODE_TLS_REJECT_UNAUTHORIZED?.trim() === '0') {
+    return `${name} points at a public Redis host while NODE_TLS_REJECT_UNAUTHORIZED=0 switches off certificate checking for every TLS connection of this process. Production refuses it: remove NODE_TLS_REJECT_UNAUTHORIZED.`;
   }
   return null;
 }
 
-/** Every environment: the value must be a redis:// or rediss:// URL with a host. Null when it is (or when unset). */
-export function redisUrlShapeProblem(name: 'REDIS_URL' | 'REDIS_QUEUE_URL', value: string | undefined): string | null {
+/** The shortest Redis password the owner accepts (decision 5a: 32+ random characters). */
+export const REDIS_PASSWORD_MIN_LENGTH = 32;
+
+/**
+ * Production boot WARNINGS for one Redis URL (owner decision 5d): a private host without a password, and a password shorter
+ * than REDIS_PASSWORD_MIN_LENGTH. Never a refusal (X1.6: a passwordless Redis on the private network is an accepted risk).
+ * Variable name and the rule only.
+ */
+export function redisUrlProductionWarning(name: RedisUrlName, value: string | undefined): string | null {
+  if (value === undefined || value.trim() === '' || redisUrlShapeProblem(name, value)) return null;
+  const url = new URL(value);
+  if (url.password.length === 0) {
+    return `${name} carries no password: this Redis is protected only by the private network it runs on (accepted risk, owner decision X1.6 / 5d). Set a 32+ character password (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+  }
+  if (decodeURIComponent(url.password).length < REDIS_PASSWORD_MIN_LENGTH) {
+    return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters. Use 32+ random characters (openssl rand -hex 32).`;
+  }
+  return null;
+}
+
+/** Every environment: a redis:// or rediss:// URL with a host and no surrounding whitespace. Null when it is (or unset). */
+export function redisUrlShapeProblem(name: RedisUrlName, value: string | undefined): string | null {
   if (value === undefined || value.trim() === '') return null;
+  // ioredis receives the value as it is: " rediss://..." would not start with "rediss://" there and would connect WITHOUT TLS.
+  if (value !== value.trim()) return `${name} must not start or end with whitespace.`;
   let url: URL;
   try {
-    url = new URL(value.trim());
+    url = new URL(value);
   } catch {
     return `${name} must be a redis:// or rediss:// URL.`;
   }
   if (url.protocol !== 'redis:' && url.protocol !== 'rediss:') return `${name} must be a redis:// or rediss:// URL.`;
+  if (!/^rediss?:\/\//.test(value)) return `${name} must start with a lower-case redis:// or rediss:// scheme.`;
   if (!url.hostname) return `${name} must name a Redis host.`;
   return null;
+}
+
+/**
+ * Masks Redis credentials in text that is about to be logged or shown (an error message, a stack): every redis:// or
+ * rediss:// URL becomes `redis://<redacted>`, and the literal passwords of the given URLs (REDIS_URL, REDIS_QUEUE_URL) are
+ * replaced wherever else they appear. Owner decision 5a: never print the URL; mask it in every error.
+ */
+export function maskRedisSecrets(text: string, urls: ReadonlyArray<string | undefined> = [process.env.REDIS_URL, process.env.REDIS_QUEUE_URL]): string {
+  let out = String(text).replace(/rediss?:\/\/[^\s'"`<>]*/gi, 'redis://<redacted>');
+  for (const raw of urls) {
+    if (!raw) continue;
+    let password = '';
+    try {
+      password = decodeURIComponent(new URL(raw.trim()).password);
+    } catch {
+      continue;
+    }
+    if (password.length >= 4) out = out.split(password).join('<redacted>');
+  }
+  return out;
 }
 
 /** queueRedisUrl over an EnvironmentService-like reader (API / Worker Nest services). */
