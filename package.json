@@ -24,6 +24,8 @@
   "devDependencies": {
     "@nx/jest": "22.7.12",
     "@nx/js": "22.7.12",
+    "@swc/core": "1.16.30",
+    "@swc/jest": "0.2.39",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.10.5",
     "@types/pg": "^8.11.10",
