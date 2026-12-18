@@ -175,7 +175,7 @@ export class MfaChallengeService {
     try {
       await this.redis.client.del(this.key(token));
     } catch (error) {
-      this.logger.warn(`mfa challenge discard failed: ${(error as Error).message}`);
+      this.logger.warn(`mfa challenge discard failed: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 

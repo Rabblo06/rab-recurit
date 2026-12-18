@@ -187,7 +187,7 @@ export class LoginAttemptLimiterService {
         .set(this.keyFor('known-ip', pair), '1', 'PX', this.env.get('AUTH_LOGIN_KNOWN_IP_TTL_DAYS') * DAY_MS)
         .exec();
     } catch (error) {
-      this.logger.warn(`login limiter: could not record a successful sign-in (${(error as Error).message})`);
+      this.logger.warn(`login limiter: could not record a successful sign-in (${maskRedisSecrets((error as Error).message)})`);
     }
   }
 

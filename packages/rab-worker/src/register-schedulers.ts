@@ -8,7 +8,7 @@ import { assertScanQueueSettings } from './core/scheduler/bullmq-scheduler';
 import { assertRedisReadyForBullmq, assertSupportedBullmqApi } from './core/scheduler/redis-preflight';
 import { buildSchedulerPlan, SchedulerPlan } from './core/scheduler/scheduler-plan';
 import { CrewflowSchedulerManager, ReconcileReport } from './core/scheduler/scheduler-manager';
-import { queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the API registers EVERY scheduled job at start-up. This is the
@@ -57,7 +57,7 @@ export interface RegistrationOutcome {
 }
 
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return maskRedisSecrets(error instanceof Error ? error.message : String(error));
 }
 
 export async function runSchedulerRegistration(deps: RegistrationDeps): Promise<RegistrationOutcome> {

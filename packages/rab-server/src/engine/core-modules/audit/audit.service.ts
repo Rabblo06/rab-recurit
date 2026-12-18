@@ -522,6 +522,15 @@ export class AuditService {
   }
 
   /**
+   * Step 6 `cache:flush`: the SAME identity check record() runs (assertRecordedIdentitiesExist, unchanged), exposed so a CLI
+   * can refuse BEFORE an action it cannot undo when the audit row could not be written afterwards (an actor outside the
+   * transaction's bound organisation). Throws the same error record() would.
+   */
+  async assertActorCanBeRecorded(manager: EntityManager, action: AuditActionType, actorUserId: string): Promise<void> {
+    await this.assertRecordedIdentitiesExist(manager, action, actorUserId, undefined);
+  }
+
+  /**
    * `actorUserId`/`targetUserId` stopped being a live FK
    * (`AuditLogImmutableHistoricalIdentifiers1786692000000` — see that
    * migration and `AuditLog`'s own doc comment for why: the FK's `ON
@@ -546,15 +555,6 @@ export class AuditService {
    * trigger on `core.audit_log` enforces the same function for every
    * writer, including the Worker's direct inserts and the table owner.
    */
-  /**
-   * Step 6 `cache:flush`: the SAME identity check record() runs (assertRecordedIdentitiesExist, unchanged), exposed so a CLI
-   * can refuse BEFORE an action it cannot undo when the audit row could not be written afterwards (an actor outside the
-   * transaction's bound organisation). Throws the same error record() would.
-   */
-  async assertActorCanBeRecorded(manager: EntityManager, action: AuditActionType, actorUserId: string): Promise<void> {
-    await this.assertRecordedIdentitiesExist(manager, action, actorUserId, undefined);
-  }
-
   private async assertRecordedIdentitiesExist(
     manager: EntityManager,
     action: AuditActionType,

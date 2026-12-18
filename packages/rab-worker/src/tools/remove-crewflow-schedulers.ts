@@ -2,7 +2,7 @@ import Redis from 'ioredis';
 
 import { resolveScanPrefix, SCAN_QUEUE_NAMES } from '../core/scheduler/queue-registry';
 import { removeCrewflowSchedulers } from '../core/scheduler/scheduler-manager';
-import { queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 
 /**
  * Operator command — rollback housekeeping after switching WORKER_SCHEDULER from `bullmq` back to `interval` (owner
@@ -40,7 +40,7 @@ async function main(): Promise<number> {
 main().then(
   (code) => process.exit(code),
   (error: unknown) => {
-    console.error(`remove-crewflow-schedulers failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+    console.error(`remove-crewflow-schedulers failed: ${maskRedisSecrets(error instanceof Error ? error.message : 'unknown error')}`);
     process.exit(1);
   },
 );

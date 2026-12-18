@@ -14503,8 +14503,10 @@ Regression:   auth.service.single-connection.spec.ts and
     `requirepass` from `CREWFLOW_REDIS_PASSWORD` (`:?` required; 32+ characters, hex, `openssl rand -hex 32`) and build
     `REDIS_URL=redis://:<pw>@...` for the API and the Worker. The password reaches the applications only through
     `REDIS_URL` / `REDIS_QUEUE_URL`; the health check reads it from `REDISCLI_AUTH`. Every Redis error logged by the
-    limiters, the step-up / MFA / reset services, the BullMQ scheduler and the scheduler manager passes through
-    `maskRedisSecrets` (URL credentials and the password itself replaced). The dev stack now needs `CREWFLOW_REDIS_PASSWORD`
+    limiters, the step-up / MFA / reset services, the metadata caches, the outbox operations service, the BullMQ
+    scheduler, the scheduler manager and the Worker scheduler tools passes through `maskRedisSecrets` (URL credentials and
+    the password itself replaced); `redis-connection-profiles.spec.ts` scans every file that imports it and fails on a
+    log line printing an error message unmasked. The dev stack now needs `CREWFLOW_REDIS_PASSWORD`
     in `packages/rab-docker/.env`.
   - *5b scope.* Private = a single-label compose name, IPv4 loopback, RFC 1918, IPv4 link-local, IPv6 `::1` and
     `fe80::/10`; everything else is public (dotted names, `fc00::/7`, octal and hex forms). Production refuses to start
@@ -14524,7 +14526,14 @@ Regression:   auth.service.single-connection.spec.ts and
     `ops.cache_flushed` audit row (classified platform_admin / warning, shipped off-host) for success and failure alike.
     It refuses wildcards, other environments and every BullMQ, lock and rate-limit key segment
     (`isProtectedRedisKey`). It never grants access: `auth-cache-integrity.integration.spec.ts` revokes a session, flushes
-    `usersession` and `authctx`, and the revoked session stays 401 while a live session is rebuilt without new privilege.
+    `usersession` and `authctx` through the real command class (real actor lookup, identity check and RLS-bound audit
+    insert), and checks: a non-admin actor, a foreign organisation and a wildcard are refused with both cache keys intact and
+    no audit row; the real run deletes the planted stale entry of the revoked session and writes exactly two audit rows
+    naming the admin; the revoked session stays 401 while a live session is rebuilt without new privilege.
+  - *Residual (cache:flush identity):* `--actor-email` is a claim, not a proof. Whoever can run a command in the API
+    container already holds the database and Redis credentials, can name any active platform admin, and the audit row then
+    records what was flushed but not reliably who ran it. Same as `outbox:replay`. The flush also runs before its audit
+    row is written; the identity pre-check and a loud non-zero exit when the row cannot be written are the mitigation.
   - *Security trade-off (for the owner to veto):* the password sits in the Redis container's environment
     (`REDISCLI_AUTH`) and command line (`--requirepass`); anyone who can run `docker inspect` on the host can read it.
     Redis replaces its process title, so `ps` inside other containers does not show it. That host-level reader can

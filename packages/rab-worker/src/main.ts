@@ -47,7 +47,7 @@ import {
 } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import { SHIFT_STATEMENT_QUEUE_NAME, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { boundedPublish, createQueueProducerConnection, QUEUE_PRODUCER_REDIS_OPTIONS } from '@rab/server/engine/worker-shared/queue-producer-connection';
-import { QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { parseWorkerShutdownTimeoutMs, WORKER_SHUTDOWN_HARD_EXIT_MARGIN_MS } from '@rab/server/engine/worker-shared/worker-shutdown-timeout.contract';
 import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
@@ -622,7 +622,7 @@ async function bootstrap(): Promise<void> {
     (demand.exceedsPool ? logger.warn.bind(logger) : logger.log.bind(logger))(describeWorkerPoolDemand(demandInput, demand));
   } catch (error) {
     // A diagnostic line never stops the Worker.
-    logger.warn(`db pool demand: not computed (${error instanceof Error ? error.message : String(error)})`);
+    logger.warn(`db pool demand: not computed (${maskRedisSecrets(error instanceof Error ? error.message : String(error))})`);
   }
 
   const runtime = new WorkerRuntime(redis, {
@@ -890,7 +890,7 @@ async function bootstrap(): Promise<void> {
   if (refusalHold.held) throw new BootRefusal(null);
   startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
     held: () => refusalHold.held,
-    onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
+    onError: (error) => logger.error(`BullMQ worker stopped running: ${maskRedisSecrets(error instanceof Error ? error.message : String(error))}`),
   });
   beat();
 

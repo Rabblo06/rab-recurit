@@ -21,7 +21,7 @@ import { OutboxKind } from './dto/outbox-operations.dto';
 import { optionalReason, refuseInspection, requireReason } from './admin-actor';
 import { recordAdminPanelAudit } from './admin-panel-audit-actions';
 import { PlatformAdminService } from './platform-admin.service';
-import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * One FAILED outbox/event row as an operator may see it: identifiers, type, counters, error CODE and timestamps.
@@ -234,7 +234,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
     // recovery still sends it later; if both run, the processor's PROCESSING compare-and-set lets exactly one send.
     if (result === 'REPLAYED' && generation !== null) {
       await this.emailQueue.republish(emailId, organisationId, generation).catch((error: Error) => {
-        this.logger.warn(`email replay: immediate publish failed (the dispatcher recovers it): ${error.message}`);
+        this.logger.warn(`email replay: immediate publish failed (the dispatcher recovers it): ${maskRedisSecrets(error.message)}`);
       });
     }
     this.logger.log(`email replay ${result}: organisation=${organisationId} email=${emailId} actor=${actor.userId}`);
@@ -295,7 +295,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
         queues.push({ name, counts });
       } catch (error) {
         queues.push({ name, counts: null, error: 'unavailable' });
-        this.logger.debug(`queue counts for ${name} failed: ${(error as Error).message}`);
+        this.logger.debug(`queue counts for ${name} failed: ${maskRedisSecrets((error as Error).message)}`);
       }
     }
     let heartbeatAgeSeconds: number | null = null;

@@ -383,7 +383,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.set(this.grantKey(sessionId), JSON.stringify({ u: userId, mfa, at: Date.now(), via: 'sign_in' } satisfies StepUpGrant), 'PX', windowMs);
     } catch (error) {
-      this.logger.warn(`sign-in step-up grant not recorded: ${(error as Error).message}`);
+      this.logger.warn(`sign-in step-up grant not recorded: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -403,7 +403,7 @@ export class StepUpReauthService {
       await this.redis.client.set(this.grantKey(targetSessionId), raw, 'PX', remaining);
       await this.redis.client.del(this.grantKey(sourceSessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant not carried over the login handoff: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant not carried over the login handoff: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -413,7 +413,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.del(this.grantKey(sessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant clear failed: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant clear failed: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -538,7 +538,7 @@ export class StepUpReauthService {
         this.audit.record(manager, ctx, AuditAction.STEP_UP_FAILED, { targetUserId: ctx.userId, metadata: action ? { reason, action } : { reason } }),
       );
     } catch (error) {
-      this.logger.warn(`step-up failure audit not written: ${(error as Error).message}`);
+      this.logger.warn(`step-up failure audit not written: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 

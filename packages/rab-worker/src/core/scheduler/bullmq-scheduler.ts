@@ -648,13 +648,13 @@ async function startOnScanLock(
         runtime.markReconcileOk();
         void writeStatus(result.report);
       } else {
-        logger.warn(`bullmq scheduler reconcile failed: ${result.error.message}`);
+        logger.warn(`bullmq scheduler reconcile failed: ${maskRedisSecrets(result.error.message)}`);
       }
     });
   } else {
     manager.startPeriodicVerify(deps.reconcileMs, (result) => {
       if (result.ok) onVerified(result.report, false);
-      else logger.warn(`bullmq scheduler verify failed (read-only; this Worker never registers): ${result.error.message}`);
+      else logger.warn(`bullmq scheduler verify failed (read-only; this Worker never registers): ${maskRedisSecrets(result.error.message)}`);
     });
   }
 

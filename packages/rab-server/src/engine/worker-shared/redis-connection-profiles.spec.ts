@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
 import {
   isPrivateRedisHost,
   isQueueRedisSplit,
@@ -184,5 +187,48 @@ describe('production Redis URL scope (owner decisions 5c / 5d)', () => {
     expect(masked).not.toContain('x.example');
     expect(masked).toContain('redis://<redacted>');
     expect(maskRedisSecrets('ECONNREFUSED', [url])).toBe('ECONNREFUSED');
+  });
+
+  it('every Redis-facing source file logs error messages only through maskRedisSecrets (review F4)', () => {
+    // A file that imports maskRedisSecrets talks to Redis; each of its log lines that prints an error message must mask it.
+    // The named files below must stay in that set, so removing the import cannot silently drop a file from the scan.
+    const roots = [join(__dirname, '..', '..'), join(__dirname, '..', '..', '..', '..', 'rab-worker', 'src')];
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) {
+          if (name !== 'node_modules' && name !== '__tests__') walk(path);
+        } else if (name.endsWith('.ts') && !name.endsWith('.spec.ts') && name !== 'redis-connection-profiles.ts') {
+          files.push(path);
+        }
+      }
+    };
+    roots.forEach(walk);
+    const redisFacing = files.filter((path) => /\bmaskRedisSecrets\b/.test(readFileSync(path, 'utf8')));
+    const names = redisFacing.map((path) => relative(join(__dirname, '..', '..', '..', '..'), path).split('\\').join('/'));
+    for (const required of [
+      'rab-server/src/engine/metadata/cache/metadata-cache.service.ts',
+      'rab-server/src/engine/core-modules/entity-cache/metadata-l1-cache.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/login-attempt-limiter.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/mfa-challenge.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/step-up-reauth.service.ts',
+      'rab-server/src/engine/core-modules/platform-admin/outbox-operations.service.ts',
+      'rab-worker/src/core/scheduler/bullmq-scheduler.ts',
+      'rab-worker/src/main.ts',
+    ]) {
+      expect(names).toContain(required);
+    }
+    const offenders: string[] = [];
+    redisFacing.forEach((path, i) => {
+      readFileSync(path, 'utf8')
+        .split('\n')
+        .forEach((line, n) => {
+          if (/\b(?:logger|console)\.(?:debug|log|warn|error|verbose)\(/.test(line) && /\.message\b/.test(line) && !/maskRedisSecrets|redactConnectionStrings/.test(line)) {
+            offenders.push(`${names[i]}:${n + 1}`);
+          }
+        });
+    });
+    expect(offenders).toEqual([]);
   });
 });

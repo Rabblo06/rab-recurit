@@ -116,30 +116,75 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     expect((await http().get('/rest/v1/auth/me').set(cookie(session))).status).toBe(401);
   });
 
-  it('Step 6 (#430): cache:flush never grants access — a revoked session stays revoked after usersession and authctx are flushed', async () => {
-    const { runCacheFlush } = await import('../../database/typeorm/scripts/cache-flush');
+  it('Step 6 (#430): the audited cache:flush CLI never grants access — refusals touch nothing, a run writes one audit row, a revoked session stays revoked', async () => {
+    const { CacheFlushCommand } = await import('../../command/cache-flush.command');
+    const { AuditService } = await import('../../engine/core-modules/audit/audit.service');
+    const { TenantContextService } = await import('../../engine/core-modules/tenant/tenant-context.service');
+    // The real command class with the API's real DataSource, tenant context and AuditService (the same three providers the
+    // CommandModule injects): the pre-auth actor lookup, the platform-admin check, the identity check and the RLS-bound audit
+    // insert all run against PostgreSQL, and the flush against this suite's Redis.
+    const command = new CacheFlushCommand(app.get(DataSource), app.get(TenantContextService), app.get(AuditService, { strict: false }));
+    const org = victim.organisationId;
+    const admin = await factory.createOrgAdmin({ id: org }, { platformAdmin: true });
+    const foreignOrg = await factory.createOrganisation('f06-foreign');
+    const flushAudits = async (organisationId: string): Promise<Array<{ actor_user_id: string; metadata: Record<string, unknown> }>> =>
+      owner.query(`SELECT actor_user_id, metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'ops.cache_flushed' ORDER BY created_at, id`, [organisationId]);
+    const sessionKey = (session: string) => `crewflow:test:usersession:${sha256(session)}`;
+
+    // A session that is cached, then revoked; its stale cache entry is planted back so the flush has something real to remove.
     const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: victim.email, password: victim.password, applicationTarget: 'manager_web' });
     expect(login.status).toBe(200);
     const revoked = ([] as string[]).concat(login.headers['set-cookie'] ?? []).find((c) => c.startsWith('crewflow_session='))!.split(';')[0]!.split('=')[1]!;
-    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(200); // cached now
+    expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(200);
+    const stale = await redis.get(sessionKey(revoked));
+    expect(stale).not.toBeNull(); // the cache really held it (not vacuous)
     expect((await http().post('/rest/v1/auth/logout').set(cookie(revoked)).send({})).status).toBeLessThan(300);
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+    await redis.set(sessionKey(revoked), stale!, 'EX', 300); // planted after the 401, so nothing else can have removed it
+    expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
+    expect(await redis.exists(sessionKey(revoked))).toBe(1);
+    expect(await redis.exists(sessionKey(victimSession))).toBe(1);
+    expect((await redis.keys('crewflow:test:authctx:*')).length).toBeGreaterThan(0);
+    const auditsBefore = (await flushAudits(org)).length;
 
-    // The flush the CLI runs (cache-flush.command.ts audits and then calls exactly this), both auth namespaces.
-    const lines: string[] = [];
-    for (const namespace of ['usersession', 'authctx']) {
-      const result = await runCacheFlush(namespace, process.env, (l) => lines.push(l));
-      expect(result.namespace).toBe(namespace);
+    // ABUSE: an actor who is not an active platform admin, and a platform admin naming a foreign organisation, are refused
+    // before Redis is touched: both keys survive and no audit row is written anywhere.
+    await expect(command.run(['usersession'], { actorEmail: victim.email.toLowerCase(), organisation: org })).rejects.toThrow(/not an active platform admin/);
+    await expect(command.run(['usersession'], { actorEmail: admin.email, organisation: foreignOrg.id })).rejects.toThrow(/not the actor's own organisation/);
+    await expect(command.run(['*'], { actorEmail: admin.email, organisation: org })).rejects.toThrow();
+    expect(await redis.exists(sessionKey(revoked))).toBe(1);
+    expect(await redis.exists(sessionKey(victimSession))).toBe(1);
+    expect(await flushAudits(org)).toHaveLength(auditsBefore);
+    expect(await flushAudits(foreignOrg.id)).toHaveLength(0);
+
+    // The real run, both auth namespaces: counts only on stdout (never the URL), one audit row per run naming the actor.
+    const printed: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void printed.push(args.map(String).join(' ')));
+    try {
+      await command.run(['usersession'], { actorEmail: admin.email, organisation: org });
+      await command.run(['authctx'], { actorEmail: admin.email, organisation: org });
+    } finally {
+      spy.mockRestore();
     }
-    expect(lines.join('\n')).not.toContain(process.env.REDIS_URL!); // counts only, never the URL
-    expect(await redis.exists(`crewflow:test:usersession:${sha256(revoked)}`)).toBe(0);
+    expect(printed.join('\n')).not.toContain(process.env.REDIS_URL!);
+    expect(await redis.exists(sessionKey(revoked))).toBe(0);
+    expect(await redis.exists(sessionKey(victimSession))).toBe(0);
+    expect(await redis.keys('crewflow:test:authctx:*')).toHaveLength(0);
+    const audits = (await flushAudits(org)).slice(auditsBefore);
+    expect(audits).toHaveLength(2);
+    expect(audits.map((a) => a.actor_user_id)).toEqual([admin.userId, admin.userId]);
+    expect(audits[0]!.metadata).toMatchObject({ namespace: 'usersession', env: 'test', via: 'cli', outcome: 'flushed' });
+    expect(audits[0]!.metadata.deletedKeys as number).toBeGreaterThanOrEqual(2);
+    expect(audits[1]!.metadata).toMatchObject({ namespace: 'authctx', env: 'test', via: 'cli', outcome: 'flushed' });
 
-    // Revoked stays revoked (PostgreSQL is re-read, not the flushed cache); a live session is rebuilt, not lost or widened.
+    // Revoked stays revoked (PostgreSQL is re-read, not the flushed cache); the live session is rebuilt, not lost or widened.
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+    expect(await redis.exists(sessionKey(revoked))).toBe(0);
     const live = await http().get('/rest/v1/auth/me').set(cookie(victimSession));
     expect(live.status).toBe(200);
     expect(live.body.isPlatformAdmin).toBe(false);
+    expect(await redis.exists(sessionKey(victimSession))).toBe(1);
     expect((await http().get('/rest/v1/admin/organisations').set(cookie(victimSession))).status).toBe(403);
   });
 });
