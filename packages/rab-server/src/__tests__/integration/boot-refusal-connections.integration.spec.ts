@@ -5,14 +5,21 @@ import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test
 import { BootRefusalRedisClient, waitAfterBootRefusal } from '../../engine/utils/boot-refusal-backoff';
 
 /**
- * Perf step 7: a refused start must not hammer the database. On the REAL test database (crewflow_owner, which the
- * migrations-only harness keeps CREATEROLE with no admin mark, like an un-hardened production database):
- *   - the API's boot gates, run with PRODUCTION decisions, refuse the CREATEROLE login at gate 1 — over exactly ONE database
- *     connection (every pg connection this process opens is counted at the client: pg.Client.prototype.connect);
+ * Perf step 7: a refused start must not hammer the database. On the REAL test database:
+ *   - the API's boot gates, run with PRODUCTION decisions against the test login (no verified TLS, the CI bootstrap's
+ *     CREATEROLE state, no production identity marker), are refused — over exactly ONE database connection (every pg
+ *     connection this process opens is counted at the client: pg.Client.prototype.connect). Which production rule refuses
+ *     first depends on how the test database was bootstrapped (CI marks crewflow_owner "createrole-until-schema-current",
+ *     so the CREATEROLE rule only warns there and a later production gate refuses); the connection count is the same for
+ *     every gate, because they all run on the one gate session. The CREATEROLE wording itself (and the Neon lines) is
+ *     pinned by database-boot-gate-rules.spec.ts;
+ *   - a deterministic refusal (the Worker with an invalid WORKER_CLAIM_MODE, refused by the gate before its first query)
+ *     is also exactly ONE connection;
  *   - the growing back-off that follows opens NO database connection at all (Redis only; a fake here).
- * The gate's connection itself is the test URL (`connectionEnv`), so no production database is involved.
+ * The gate's connection itself is the test URL (`connectionEnv`), so no production database is involved. Nothing here
+ * changes a role or any other database state.
  */
-const { appUrl, adminUrl } = resolveIntegrationTestDatabase(process.env);
+const { appUrl } = resolveIntegrationTestDatabase(process.env);
 const PROD_ENV = {
   NODE_ENV: 'production',
   RAB_RUNTIME_ENV: 'production',
@@ -25,45 +32,49 @@ function productionDecisions(extra: Partial<RunBootGatesOptions> = {}): RunBootG
   return { env: PROD_ENV, connectionEnv: { NODE_ENV: 'test', PG_DATABASE_URL: appUrl }, retry: { attempts: 1 }, log: quiet, ...extra };
 }
 
+async function refusalOf(run: Promise<unknown>): Promise<DatabaseBootGateError> {
+  let error: unknown;
+  try {
+    await run;
+  } catch (e) {
+    error = e;
+  }
+  expect(error).toBeInstanceOf(DatabaseBootGateError);
+  return error as DatabaseBootGateError;
+}
+
 describe('perf step 7: a refused start uses at most one database connection (real PostgreSQL)', () => {
   let connects: jest.SpyInstance;
-
-  beforeAll(async () => {
-    // Precondition, stated rather than assumed: the test login has CREATEROLE and no admin mark (else the gate would only warn).
-    const admin = new Client({ connectionString: adminUrl });
-    await admin.connect();
-    try {
-      const { rows } = await admin.query(
-        `SELECT r.rolcreaterole AS createrole, pg_catalog.shobj_description(r.oid, 'pg_authid') AS mark FROM pg_catalog.pg_roles r WHERE r.rolname = 'crewflow_owner'`,
-      );
-      expect(rows).toEqual([{ createrole: true, mark: null }]);
-    } finally {
-      await admin.end();
-    }
-  });
 
   beforeEach(() => {
     connects = jest.spyOn(Client.prototype, 'connect');
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it('the API boot gates with production decisions refuse the CREATEROLE login at gate 1 over exactly ONE connection', async () => {
-    let error: unknown;
-    try {
-      await runDatabaseBootGates('api', productionDecisions());
-    } catch (e) {
-      error = e;
-    }
-    expect(error).toBeInstanceOf(DatabaseBootGateError);
-    expect((error as DatabaseBootGateError).gate).toBe('role');
-    expect((error as Error).message).toMatch(/"crewflow_owner" has CREATEROLE after the schema bootstrap, and no admin marked it/);
-    expect((error as Error).message).toContain('ALTER ROLE crewflow_owner NOCREATEROLE; COMMENT ON ROLE crewflow_owner IS NULL;');
-    expect((error as Error).message).not.toMatch(/postgres(ql)?:\/\//);
+  it('the API boot gates with production decisions refuse the test login over exactly ONE connection', async () => {
+    const error = await refusalOf(runDatabaseBootGates('api', productionDecisions()));
+    // A gate DECISION, never the unreachable-database path (which is the only one that retries).
+    expect(error.gate).not.toBe('connect');
+    expect(error.message).not.toMatch(/postgres(ql)?:\/\//);
     expect(connects).toHaveBeenCalledTimes(1);
   });
 
   it('the same refusal with the default retry options is still ONE connection (a gate decision is never retried)', async () => {
-    await expect(runDatabaseBootGates('api', productionDecisions({ retry: undefined }))).rejects.toBeInstanceOf(DatabaseBootGateError);
+    const error = await refusalOf(runDatabaseBootGates('api', productionDecisions({ retry: undefined })));
+    expect(error.gate).not.toBe('connect');
+    expect(connects).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deterministic Worker refusal (invalid WORKER_CLAIM_MODE) is ONE connection and the config gate', async () => {
+    const error = await refusalOf(
+      runDatabaseBootGates('worker', {
+        env: { NODE_ENV: 'test', WORKER_CLAIM_MODE: 'not-a-mode' },
+        connectionEnv: { NODE_ENV: 'test', PG_DATABASE_URL: appUrl },
+        log: quiet,
+      }),
+    );
+    expect(error.gate).toBe('config');
+    expect(error.message).toMatch(/WORKER_CLAIM_MODE must be exactly per_scope or global/);
     expect(connects).toHaveBeenCalledTimes(1);
   });
 
@@ -89,7 +100,7 @@ describe('perf step 7: a refused start uses at most one database connection (rea
     expect(connects).not.toHaveBeenCalled();
   });
 
-  it('control: outside production the same login passes the gates (the refusal above is the production CREATEROLE rule)', async () => {
+  it('control: outside production the same login passes the gates over ONE connection (the refusals above are decisions)', async () => {
     await expect(runDatabaseBootGates('api', { connectionEnv: { NODE_ENV: 'test', PG_DATABASE_URL: appUrl }, env: { NODE_ENV: 'test' }, retry: { attempts: 1 }, log: quiet })).resolves.toMatchObject({
       role: 'crewflow_owner',
     });

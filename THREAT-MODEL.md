@@ -14524,7 +14524,8 @@ Regression:   auth.service.single-connection.spec.ts and
 - **Tests:** `maintenance-window.spec.ts`, `scheduler-plan.spec.ts`, `outbox-sweep.spec.ts` (window ladder 1/2/4/6 ticks,
   gap bound under any phase/stride, unchanged ladder without a window), `business-scan-planning.spec.ts`,
   `scheduler-registration.spec.ts`, `semantic-posture-monitor.spec.ts` (aligned slot, one check per slot, stop),
-  `boot-refusal-backoff.spec.ts`, `boot-refusal-connections.integration.spec.ts` (real PostgreSQL: one connection for the
-  production CREATEROLE refusal, none for the back-off), `database-boot-gate-rules.spec.ts` (Neon text, denial unchanged),
+  `boot-refusal-backoff.spec.ts`, `boot-refusal-connections.integration.spec.ts` (real PostgreSQL: one connection for a
+  production-decision refusal of the test login and for a deterministic Worker config refusal, none for the back-off; the
+  CREATEROLE wording is pinned by the rules spec because the CI database carries a valid CREATEROLE mark), `database-boot-gate-rules.spec.ts` (Neon text, denial unchanged),
   `compose-owner-login.test.cjs` (the db guard run for real with sh; four-file parity), `run-prestart-shell-tests.cjs`
   (8l2-8l4: helper waits, helper failure falls back, 0 = no wait).
