@@ -14493,8 +14493,8 @@ Regression:   auth.service.single-connection.spec.ts and
   CREWFLOW_BUNDLED_DB=0 on a platform that ignores `deploy.replicas`: the db entrypoint starts nothing and waits until it
   is stopped (no PostgreSQL, no volume, no password needed, no restart loop).
 - **Security checks: unchanged.** Every boot gate, its order and every decision are unchanged; the Neon text changes only
-  a message (tested: still refused, still silent outside production, no new SQL). The refusal still never opens a
-  listener. The posture monitor compares exactly as before; only its timer phase moved. The db guard runs before the
+  a message (tested: still refused, still silent outside production, no new SQL). Until the 4th refusal in a row the refusal opens no
+  listener; from then on only the 503 health responder of (h) below. The posture monitor compares exactly as before; only its timer phase moved. The db guard runs before the
   password check and the volume lock only when compose rendered CREWFLOW_BUNDLED_DB=0; 1 / unset runs the entrypoint
   byte-for-byte as before (tested), and the compose security gates (profiles refused, replicas, hardening, password check,
   TLS-only pg_hba, one-server lock, four-file parity) all still pass.
@@ -14513,7 +14513,22 @@ Regression:   auth.service.single-connection.spec.ts and
   prestart's pending-migration check or migrate child and main.js's identity probe (each its own short connection) before
   the gates; the back-off bounds how often that whole sequence repeats. (g) Someone able to write to Redis could also
   DELETE the count, which only brings back the base wait (15 s); the Dockerfile asserts the helper is in the image, and a
-  missing helper falls back to the fixed wait (tested).
+  missing helper falls back to the fixed wait (tested). (h) Owner item 8b: after more than 3 refusals in a row the waiting
+  process binds PORT (the API's own port, free because the half-started app was closed first, or main.js never ran) with
+  a minimal node:http responder for the length of the wait: EVERY request answers 503 with Retry-After (review M1: behind
+  the proxy it is the origin for every path, and clients read 404 as "not yours / gone"); GET /healthz and /readyz also
+  carry the count and the wait in seconds; nothing in the request but its method and path is read; header/request
+  timeouts checked every second, idle sockets destroyed after 5 s, at most 64 connections, 8 KB headers, Connection:
+  close, Cache-Control: no-store, every server error after the listen ignored (review L1: never an unhandled 'error'
+  ending the wait early); closed before the exit. It never answers 2xx or 4xx, never serves the app, never names the
+  refusal reason (that stays in the log), a host, a URL or an environment value (tested), so a public /healthz discloses
+  only "down, N refusals, retry in S s". A port already taken means no responder, never a throw. Review L2: an open port
+  no longer means "booted" during that wait, so probes must check for a 2xx: `yarn start` now waits on
+  http-get /healthz (was tcp:3000) and the live e2e / perf stack waits use curl -f; the compose health checks (wget)
+  already fail on 503. Nothing counted means no alert (Redis down: no count). (i) Owner item 8a: every time
+  rule was checked for action-time enforcement (the deadline table in the PR description); none with a clear boundary is enforced
+  only by a job; two behaviours that depend on job timing (provisional no-show vs. self clock-in; decline / withdraw of an
+  expired but unclaimed offer) are open owner questions, unchanged here.
 - **Residual / security trade-off:** login-handoff rows (short-lived, single-use tokens, already invalid once expired or
   consumed: the redemption checks the live row) may stay in the table up to 15 minutes longer before the clean-up deletes
   them; expired account invites likewise (display bookkeeping; redemption checks the live row). Daily retention and storage

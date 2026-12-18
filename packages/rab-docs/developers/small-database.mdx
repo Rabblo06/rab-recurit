@@ -80,6 +80,13 @@ The count is kept in Redis, so it survives restarts and works on platforms that 
 resets it, and a manual restart after a fix starts at once (the wait only follows a refusal). The refusal itself uses one
 database connection; the wait uses none. The Worker never exits on a refusal: it stays up, unhealthy and idle.
 
+Each refusal logs its reason once, then one line with the wait. After **more than 3 refusals in a row** the API also logs
+one `ALERT` line, and while it waits it answers `GET /healthz` (and `/readyz`) itself with `503` and
+`{"startup": {"status": "down", "reason": "start-refused-repeatedly", "consecutiveRefusals": N, "retryInSeconds": S}}`,
+so an uptime monitor shows why the API is down. The body has the count and the wait only; the reason stays in the log.
+Every other request answers `503` with `Retry-After` and no body during that wait (clients treat it as "down, retry").
+Health probes must check for a `2xx`, never only an open port. The alert ends with the next successful start.
+
 On Neon, the CREATEROLE refusal ends with the exact text to paste:
 
 ```text

@@ -34,7 +34,8 @@ const REFUSAL_CLOSE_TIMEOUT_MS = 10_000;
  * Refuses to start: prints a sanitised reason, closes what this start opened, waits the growing back-off (perf step 7,
  * engine/utils/boot-refusal-backoff.ts: 15 s, 30 s, 60 s ... at most 30 min, counted in Redis across restarts, so a
  * restart policy cannot turn a refusal into a restart storm against the database) and exits non-zero. Idempotent: a second
- * refusal while the first one waits returns the same promise. No listener is ever opened before a refusal.
+ * refusal while the first one waits returns the same promise. The app's listener is never opened before a refusal; after
+ * more than 3 refusals in a row the wait itself serves only a 503 health responder on PORT (owner item 8b).
  */
 function refuseStartup(error: unknown): Promise<never> {
   if (refusal) return refusal;

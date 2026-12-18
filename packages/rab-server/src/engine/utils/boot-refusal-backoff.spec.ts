@@ -1,13 +1,22 @@
+import { AddressInfo, connect, createServer } from 'node:net';
+import * as http from 'node:http';
+import { request } from 'node:http';
+
 import {
+  BOOT_REFUSAL_ALERT_AFTER,
   BOOT_REFUSAL_CAP_SECONDS,
   BOOT_REFUSAL_COUNT_TTL_SECONDS,
   BOOT_REFUSAL_NO_COUNT_SECONDS,
   bootRefusalBaseSeconds,
   bootRefusalDelaySeconds,
+  bootRefusalHealthBody,
+  bootRefusalHealthPort,
   bootRefusalKey,
   BootRefusalRedisClient,
   clearBootRefusals,
+  defaultHealthResponder,
   recordBootRefusal,
+  startBootRefusalHealthResponder,
   waitAfterBootRefusal,
 } from './boot-refusal-backoff';
 
@@ -126,5 +135,169 @@ describe('perf step 7: boot refusal back-off', () => {
     await expect(clearBootRefusals({ env: ENV, redisFactory: fakeRedis({ failConnect: true }).factory, timeoutMs: 20 })).resolves.toBeUndefined();
     await expect(clearBootRefusals({ env: ENV, redisFactory: fakeRedis({ hangConnect: true }).factory, timeoutMs: 20 })).resolves.toBeUndefined();
     await expect(clearBootRefusals({ env: {} })).resolves.toBeUndefined();
+  });
+});
+
+describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz detail), reset by a successful start', () => {
+
+  async function refusals(n: number, redis = fakeRedis(), env: Record<string, string> = ENV) {
+    const lines: string[] = [];
+    const started: Array<{ port: number; body: Record<string, unknown> }> = [];
+    const events: string[] = [];
+    const healthResponder = async (port: number, body: Record<string, unknown>) => {
+      started.push({ port, body });
+      events.push(`start ${port}`);
+      return { close: async () => void events.push('close') };
+    };
+    for (let i = 0; i < n; i++) {
+      lines.length = 0;
+      await waitAfterBootRefusal({ env, redisFactory: redis.factory, sleep: async (ms) => void events.push(`sleep ${ms}`), log: (l) => lines.push(l), healthResponder });
+    }
+    return { lines, started, events, redis };
+  }
+
+  it('refusals 1-3: the wait line only, no alert and no responder', async () => {
+    expect(BOOT_REFUSAL_ALERT_AFTER).toBe(3);
+    const r = await refusals(3);
+    expect(r.lines).toEqual([expect.stringMatching(/^rab-server: start refused \(3 in a row\); waiting 60s/)]);
+    expect(r.started).toEqual([]);
+  });
+
+  it('refusal 4 (more than 3): one ALERT line and a 503 /healthz responder for exactly the wait, then closed', async () => {
+    const r = await refusals(4);
+    expect(r.lines).toHaveLength(2);
+    expect(r.lines[0]).toMatch(/^rab-server: start refused \(4 in a row\); waiting 120s/);
+    expect(r.lines[1]).toMatch(/^rab-server: ALERT start refused 4 times in a row \(more than 3\): the API is not running\. GET \/healthz answers 503/);
+    expect(r.started).toEqual([{ port: 3000, body: bootRefusalHealthBody(4, 120) }]);
+    // Responder up before the sleep, closed after it (never left listening when the process exits).
+    expect(r.events.slice(-3)).toEqual(['start 3000', 'sleep 120000', 'close']);
+  });
+
+  it('a successful start resets it: the next refusal is 1 in a row again, no alert', async () => {
+    const r = await refusals(5);
+    expect(r.started).toHaveLength(2); // refusals 4 and 5
+    await clearBootRefusals({ env: ENV, redisFactory: r.redis.factory });
+    const after = await refusals(1, r.redis);
+    expect(after.lines).toEqual([expect.stringMatching(/start refused \(1 in a row\); waiting 15s/)]);
+    expect(after.started).toEqual([]);
+  });
+
+  it('Redis cannot count: no count, so no alert (the fixed 5-minute wait still applies)', async () => {
+    const r = await refusals(5, fakeRedis({ failConnect: true }));
+    expect(r.lines).toHaveLength(1);
+    expect(r.started).toEqual([]);
+  });
+
+  it('PORT decides where the responder listens; an unusable PORT = the alert line without a responder', async () => {
+    expect(bootRefusalHealthPort({})).toBe(3000);
+    expect(bootRefusalHealthPort({ PORT: ' 8080 ' })).toBe(8080);
+    for (const bad of ['0', '65536', 'http', '80a', '-1']) expect(bootRefusalHealthPort({ PORT: bad })).toBeNull();
+    const r = await refusals(4, fakeRedis(), { ...ENV, PORT: 'nope' });
+    expect(r.lines[1]).toMatch(/ALERT start refused 4 times in a row.*Fix the reason logged above\.$/);
+    expect(r.lines[1]).not.toMatch(/healthz/);
+    expect(r.started).toEqual([]);
+  });
+
+  it('the body is counts and seconds only (never the reason, a URL or an environment value)', () => {
+    const body = bootRefusalHealthBody(6, 480);
+    expect(body).toEqual({
+      status: 'error',
+      info: {},
+      error: { startup: { status: 'down', reason: 'start-refused-repeatedly', consecutiveRefusals: 6, retryInSeconds: 480 } },
+      details: { startup: { status: 'down', reason: 'start-refused-repeatedly', consecutiveRefusals: 6, retryInSeconds: 480 } },
+    });
+  });
+
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return port;
+  }
+
+  function call(port: number, method: string, path: string): Promise<{ status: number; body: string; headers: Record<string, unknown> }> {
+    return new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port, method, path }, (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body, headers: res.headers }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  it('the real responder: EVERY request -> 503 + Retry-After (never 2xx, never 4xx); only GET /healthz and /readyz carry the body', async () => {
+    const port = await freePort();
+    const body = bootRefusalHealthBody(4, 120);
+    const responder = await defaultHealthResponder(port, body);
+    try {
+      const healthz = await call(port, 'GET', '/healthz?probe=1');
+      expect(healthz.status).toBe(503);
+      expect(JSON.parse(healthz.body)).toEqual(body);
+      expect(healthz.headers['cache-control']).toBe('no-store');
+      expect(healthz.headers['retry-after']).toBe('120');
+      expect(JSON.parse((await call(port, 'GET', '/readyz')).body)).toEqual(body);
+      const head = await call(port, 'HEAD', '/healthz');
+      expect([head.status, head.body, head.headers['retry-after']]).toEqual([503, '', '120']);
+      // Security review M1: every other route is "down, retry" (503), never a 404 the clients read as "not yours / gone".
+      for (const [method, path] of [['POST', '/healthz'], ['GET', '/'], ['GET', '/rest/v1/auth/me'], ['DELETE', '/rest/v1/offers/x'], ['GET', '/healthz/../x']]) {
+        const other = await call(port, method, path);
+        expect([other.status, other.body, other.headers['retry-after']]).toEqual([503, '', '120']);
+      }
+    } finally {
+      await responder.close();
+    }
+    await expect(call(port, 'GET', '/healthz')).rejects.toThrow(); // closed: nothing listens any more
+  });
+
+  it('review L1: a silent socket and a partial-header socket are both closed within ~6 s; errors after the listen never escape', async () => {
+    const port = await freePort();
+    const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120));
+    try {
+      const closedWithin = (payload: string | null) =>
+        new Promise<number>((resolve, reject) => {
+          const started = Date.now();
+          const socket = connect(port, '127.0.0.1', () => {
+            if (payload !== null) socket.write(payload);
+          });
+          socket.on('error', () => undefined);
+          socket.on('close', () => resolve(Date.now() - started));
+          setTimeout(() => reject(new Error('socket still open after 9 s')), 9_000).unref();
+        });
+      const [silent, partial] = await Promise.all([closedWithin(null), closedWithin('GET /healthz HTTP/1.1\r\nHost: x\r\n')]);
+      expect(silent).toBeLessThan(7_000);
+      expect(partial).toBeLessThan(7_000);
+    } finally {
+      await responder.close();
+    }
+  }, 15_000);
+
+  it('review L1: server errors after the listen are swallowed (twice), so they can never end the wait early', async () => {
+    let captured: http.Server | undefined;
+    const factory = ((...args: unknown[]) => {
+      captured = (http.createServer as (...a: unknown[]) => http.Server)(...args);
+      return captured;
+    }) as typeof http.createServer;
+    const responder = await startBootRefusalHealthResponder(await freePort(), bootRefusalHealthBody(4, 120), factory);
+    expect(captured).toBeDefined();
+    expect(() => {
+      captured!.emit('error', new Error('EMFILE'));
+      captured!.emit('error', new Error('EMFILE again'));
+    }).not.toThrow();
+    await expect(responder.close()).resolves.toBeUndefined();
+  });
+
+  it('a port already in use: no responder, never a throw (the wait goes on)', async () => {
+    const holder = createServer();
+    await new Promise<void>((resolve) => holder.listen(0, resolve));
+    const { port } = holder.address() as AddressInfo;
+    try {
+      const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120));
+      await expect(responder.close()).resolves.toBeUndefined();
+    } finally {
+      await new Promise<void>((resolve) => holder.close(() => resolve()));
+    }
   });
 });

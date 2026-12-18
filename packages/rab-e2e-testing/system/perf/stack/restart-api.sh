@@ -8,5 +8,5 @@ for i in $(seq 1 40); do curl -s -o /dev/null --max-time 1 http://127.0.0.1:3490
 # The pid file holds the node process itself (bash execs taskset, taskset execs node).
 lf_prod_env PORT=3490 PG_POOL_MAX_CONNECTIONS=10 NODE_OPTIONS=--max-old-space-size=768 \
   nohup bash -c 'echo $$ > /data/crewtest-lanef/api.pid; exec taskset -c 0,1 node packages/rab-server/dist/main.js' > ../logs/api.log 2>&1 &
-for i in $(seq 1 120); do curl -s -o /dev/null --max-time 2 http://127.0.0.1:3490/healthz && break; sleep 1; done
+for i in $(seq 1 120); do curl -sf -o /dev/null --max-time 2 http://127.0.0.1:3490/healthz && break; sleep 1; done
 curl -s --max-time 3 http://127.0.0.1:3490/healthz | head -c 80; echo
