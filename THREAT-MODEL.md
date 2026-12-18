@@ -14480,9 +14480,13 @@ Regression:   auth.service.single-connection.spec.ts and
   (`assertPermissionTx` OFFER_RESPOND / ATTENDANCE_CLOCK; SCHEDULE_VIEW / OFFER_WITHDRAW / REPORT_VIEW / OFFER_SEND in the
   pipeline; the five dashboard flags). The user filter is the verified session's; every table is still read in the caller's
   tenant transaction under RLS. The report loader still checks the shift's organisation and the caller's ownership
-  (`assertShiftOwned`) on the reused row, and refuses a row for another shift id. Member access keeps its rules exactly:
+  (`assertShiftOwned`) on the reused row; a row for another shift id is ignored and the requested id is read again. Member access keeps its rules exactly:
   every custom role must allow the object (override or the role's baseline), a field is visible only if every role leaves
   it visible, every role's record filter is ANDed in, and anything unexpected denies; the scope is reused only inside one
   service call and transaction (no cross-request memo). No response field was removed (each is read by Flutter or iPhone).
 - **Tests:** the existing member-access, dashboard, pipeline, attendance and offer suites (unit + integration) unchanged and
-  passing; the scope / deny rules of `resolveTx` now run through `resolveManyTx`.
+  passing; the scope / deny rules of `resolveTx` now run through `resolveManyTx`. Added after the security review:
+  `member-access-resolve-many.spec.ts` (the batched result equals the pre-Step-9 per-object algorithm for conflicting role
+  overrides, one-role field overrides, record filters, rules of other objects, no roles, no workspace, non-delegated
+  scopes, duplicate keys) and `shift-report-loaded-shift.spec.ts` (a reused row from another organisation or outside the
+  caller's scope is a 404 before anything else is read; a row for another id is ignored and the requested id re-read).

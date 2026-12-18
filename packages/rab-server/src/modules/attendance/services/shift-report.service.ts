@@ -275,7 +275,7 @@ export class ShiftReportService {
   /**
    * `loaded` (Step 9, the pipeline only): the Shift row the caller already read in THIS transaction, and that
    * transaction's `now()`, so neither is read a second time. The organisation check and the ownership check below run
-   * on it exactly as on a fresh read; a row for another shift id is refused.
+   * on it exactly as on a fresh read; a row for another shift id is ignored and the requested id is read again.
    */
   async getReportWithManager(
     manager: EntityManager,
