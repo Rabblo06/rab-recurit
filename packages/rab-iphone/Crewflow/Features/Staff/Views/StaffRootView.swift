@@ -26,6 +26,9 @@ struct StaffRootView: View {
     /// net (Flutter `realtimeFallbackPollInterval`); it reverts to
     /// `reconcileInterval` as soon as the stream is anything but connected.
     static let realtimeFallbackInterval: TimeInterval = 120
+    /// The bell's own cadence: at 30 s the count rides every second
+    /// reconcile; at 120 s it rides every run.
+    static let unreadPollInterval: TimeInterval = 60
 
     /// The reconcile interval for a realtime status. Only `.connected` slows
     /// it: `.disabled` (REALTIME_ENABLED=false answers 204), `.idle`,
@@ -142,10 +145,16 @@ struct StaffRootView: View {
     private func startPolling() async {
         let store = self.store
         let api = store.repository.api
+        let poll = reconcilePoll
         await reconcilePoll.start(
             foreground: scenePhase != .background,
             identity: { await api.currentGeneration() },
-            task: { trigger in try await store.pollReconcile(background: trigger.isBackground) }
+            task: { [weak poll] trigger in
+                try await store.pollReconcile(
+                    background: trigger.isBackground,
+                    unreadEveryRun: (poll?.interval ?? StaffRootView.reconcileInterval) >= StaffRootView.unreadPollInterval
+                )
+            }
         )
         await realtime.start(
             foreground: scenePhase != .background,
