@@ -115,7 +115,11 @@ final class StaffReconcileIntervalTests: XCTestCase {
         let poll = PollScheduler(interval: StaffRootView.reconcileInterval, refreshOnResume: false, random: { 0.5 }, sleeper: pollClock.sleeper)
         await poll.start(foreground: true, identity: { generation.value }) { try await probe.run($0) }
         await waitUntil { pollClock.pending == 1 }
+        let armed = pollClock.requested.count
         poll.setInterval(StaffRootView.pollInterval(for: .connected))
+        // The re-armed timer task sleeps asynchronously: wait until its 120 s sleep is registered before moving the clock.
+        await waitUntil { pollClock.requested.count == armed + 1 && pollClock.pending == 1 }
+        XCTAssertEqual(pollClock.requested.last, 120)
 
         generation.value = 4 // signed out / another account
         pollClock.advance(120)
