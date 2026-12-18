@@ -14468,3 +14468,34 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+## Step 9 — notification inbox revision, unread-badge cache and conditional GET (branch perf/notif-revision-etag, 2026-12-18; core migration NotificationInboxRevision1786724385000; SQL in review-perf/step9-sql.md, owner approval pending)
+- **What changed:** `core.notification_inbox_revision` (one row per organisation + user, `revision bigint`) goes up by one in
+  the SAME transaction as every INSERT into / UPDATE of `core.notification`. `GET /notifications` and
+  `GET /notifications/unread-count` return an ETag built from it and answer `If-None-Match` with 304 after a primary-key
+  read, without building the list or the count. `GET /notifications/unread-count` can answer from Redis
+  (`NOTIFICATION_UNREAD_CACHE_ENABLED`, default off).
+- **Table (layers 3-5):** ENABLE + FORCE RLS in the creating migration, owner `crewflow`, one policy
+  `organisation_id = core.current_org()` USING + WITH CHECK; `crewflow_app`: SELECT, INSERT (organisation_id, user_id),
+  UPDATE (revision, updated_at) only, no DELETE / TRUNCATE. Zero rows with no tenant context; another organisation reads
+  nothing, its INSERT is refused (42501) and its UPDATE touches nothing (integration test). The bump triggers are SECURITY
+  INVOKER (never a definer), so they write only as the session's own role under that policy.
+- **Concurrency:** statement-level triggers record the touched inboxes in a transaction-local setting (a rolled-back
+  savepoint or transaction undoes it); a deferred constraint trigger bumps them once, sorted, at COMMIT. No lock is taken
+  before commit, so two notifiers in opposite order cannot deadlock (integration test) and no long queue forms on a busy
+  inbox.
+- **ETag (actor -> action -> consequence considered):** another user replaying a captured tag -> the tag is a SHA-256 of
+  environment, the verified session's organisation, workspace and user (and the Admin-Inspect admin), endpoint and
+  revision, so it never matches their own inbox -> 200 with their own data (test: same organisation and another one). A
+  revoked session -> the guards run first -> 401, never 304 (test). A stale cache in a shared proxy -> `Cache-Control:
+  private, no-cache` (never stored by a shared cache, always revalidated) and `Vary: Authorization, Cookie`. A 304 carries
+  no body, so `If-None-Match: *` (honoured, as RFC 9110 and Express already do) reveals nothing. The revision is read
+  BEFORE the body, so a tag can only be older than its body (one extra 200), never newer (a frozen list).
+- **Unread cache:** key `crewflow:{env}:notifunread:{org}:{workspace|none}:{user}:r{revision}`, built only from the
+  verified session and the revision read in the caller's tenant transaction; TTL 300 s as a backstop. A late fill from an
+  older revision is refused by a Lua high-water check (test). The value is a badge number for the caller's own inbox: it
+  never grants or denies anything; a miss, a malformed value, Redis down or the flag off reads PostgreSQL (test with
+  Redis failing). Request-path Redis client (one retry, no offline queue, 150 ms timeout). Residual: someone who can write
+  to Redis can change a badge number (no MAC: display data only, the list itself always comes from PostgreSQL).
+- **Residual / follow-up:** a notification DELETE path does not exist today; one added later MUST add a DELETE trigger, or
+  the list ETag would keep answering 304 for a changed list (stated in the migration). `notifunread` goes on the
+  `cache:flush` allow-list once #430 merges (owner decision 5a).
