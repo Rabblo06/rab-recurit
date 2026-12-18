@@ -14488,7 +14488,13 @@ Regression:   auth.service.single-connection.spec.ts and
   key. Effect: a deletion or a worker cancel that shared a transaction with a notify was rolled back. The flush now
   catches only `foreign_key_violation` and then upserts pair by pair, same order, skipping the gone ones. Nothing else is
   caught. A skipped pair has no inbox left to cache. Test: "a recipient deleted later in the same transaction never
-  fails the COMMIT" (integration), plus the rab-worker deletion-safety abuse case.
+  fails the COMMIT" (integration), plus the rab-worker deletion-safety abuse case. A forged other-organisation pair
+  still fails the COMMIT with 42501 (abuse test).
+  - Review residuals (low, kept): the fallback opens one subtransaction per pair, so a batch of more than 64 pairs with
+    a deleted recipient overflows the subtransaction cache until commit. An organisation delete racing a notifier can
+    deadlock at commit, which existed before this change; PostgreSQL aborts one side, so it fails closed. A pending pair
+    for a user that does not exist used to abort the commit and is now skipped silently, which also removes a weak
+    "does this user id exist anywhere" oracle.
 - **ETag (actor -> action -> consequence considered):** another user replaying a captured tag -> the tag is a SHA-256 of
   environment, the verified session's organisation, workspace and user (and the Admin-Inspect admin), endpoint and
   revision, so it never matches their own inbox -> 200 with their own data (test: same organisation and another one). A
