@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../core/api/api_client.dart';
 import '../core/auth/auth_provider.dart';
 import '../core/polling/poll_scheduler.dart';
 import '../core/realtime/realtime_connection_service.dart';
@@ -104,9 +105,18 @@ class AppShellState extends State<AppShell>
     ]);
     // Every provider keeps its last good state; the scheduler still needs to
     // know a read failed so it can back off (or honour Retry-After).
-    final failure =
-        offers.lastFailure ?? attendance.lastActiveFailure ?? badgeFailure;
-    if (failure != null) throw failure;
+    // A 429 from any of the reads wins, so the scheduler honours the server's
+    // Retry-After instead of an ordinary backoff.
+    final failures = [
+      offers.lastFailure,
+      attendance.lastActiveFailure,
+      badgeFailure,
+    ].whereType<Object>().toList();
+    if (failures.isEmpty) return;
+    throw failures.firstWhere(
+      (f) => f is ApiException && f.statusCode == 429,
+      orElse: () => failures.first,
+    );
   }
 
   int _index = 0;

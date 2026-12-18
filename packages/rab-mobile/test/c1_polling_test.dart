@@ -41,6 +41,7 @@ class _Server {
   final log = <_Request>[];
   final Map<String, Completer<void>> gates = {};
   final Set<String> failing = {};
+  final Set<String> rateLimited = {};
   int sentCount = 3;
   bool sendable = false;
 
@@ -117,6 +118,13 @@ class _Server {
       if (gate != null) await gate.future;
       if (failing.contains(path)) {
         return http.Response('{"message":"Unavailable"}', 503);
+      }
+      if (rateLimited.contains(path)) {
+        return http.Response(
+          '{"message":"Too many requests"}',
+          429,
+          headers: {'retry-after': '200'},
+        );
       }
       final q = r.url.queryParameters;
       Object? body;
@@ -722,6 +730,51 @@ void main() {
       );
       badge.dispose();
       auth.dispose();
+    });
+
+    testWidgets('Step 9: the badge timer resumes only when its last owner '
+        'leaves', (tester) async {
+      final server = _Server();
+      final badge = NotificationsProvider(server.api);
+      await tester.pump(const Duration(milliseconds: 10));
+      badge.setBadgeReadByScreen(true);
+      badge.setBadgeReadByScreen(true); // a new shell mounts before the old goes
+      badge.setBadgeReadByScreen(false);
+      var from = server.log.length;
+      await tester.pump(const Duration(minutes: 3));
+      expect(server.since(from), isEmpty, reason: 'still owned by a shell');
+      badge.setBadgeReadByScreen(false);
+      from = server.log.length;
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(server.since(from).map((r) => r.target), [
+        '/notifications/unread-count',
+      ]);
+      badge.dispose();
+    });
+
+    testWidgets('Step 9: a 429 on the badge read sets the reconcile wait even '
+        'when another read failed too', (tester) async {
+      final server = _Server();
+      await tester.pumpWidget(staffShell(server));
+      await tester.pumpAndSettle();
+      server.failing.add('/attendance/me/active');
+      server.rateLimited.add('/notifications/unread-count');
+      final from = server.log.length;
+      await tester.pump(const Duration(seconds: 37)); // first timer run: badge due
+      final run = server.since(from);
+      expect(run.map((r) => r.path), contains('/notifications/unread-count'));
+      server.failing.clear();
+      server.rateLimited.clear();
+      final after = server.log.length;
+      await tester.pump(const Duration(seconds: 199));
+      expect(
+        server.since(after),
+        isEmpty,
+        reason: 'Retry-After 200 s honoured, not a 60 s backoff',
+      );
+      await tester.pump(const Duration(seconds: 42));
+      expect(server.since(after), isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
     });
 
     testWidgets(
