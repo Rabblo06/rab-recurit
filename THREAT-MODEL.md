@@ -14469,7 +14469,7 @@ Regression:   auth.service.single-connection.spec.ts and
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
 
-## 2026-12-18 — Perf step 7: one maintenance window, a growing back-off after a refused API start, the Neon CREATEROLE text, and a bundled db that stays off (branch perf/idle-and-restart-backoff; no SQL, no migration)
+## 2026-12-18 — Perf step 7: one maintenance window, a growing back-off after a refused API start, and the Neon CREATEROLE text (branch perf/idle-and-restart-backoff; no SQL, no migration)
 
 - **What changed:** (1) Under the bullmq scheduler with business-scan planning on (production), the five housekeeping
   scans (account-invite clean-up, login-handoff clean-up, storage clean-up, workspace-provisioning health, daily retention)
@@ -14489,15 +14489,12 @@ Regression:   auth.service.single-connection.spec.ts and
   failure that reaches main.js's bootstrap() takes this path (before, an error outside the explicit refusals was an
   unhandled rejection that exited at once); a failure INSIDE NestFactory.create (module / provider init, environment
   validation) still exits 1 at once through Nest's default abortOnError, as before (not covered by the back-off). (3) In production on a `*.neon.tech` host, the CREATEROLE refusal (and warning) ends
-  with "run these two lines in Neon's SQL Editor (as neondb_owner)" and the two statements the gate already named. (4)
-  CREWFLOW_BUNDLED_DB=0 on a platform that ignores `deploy.replicas`: the db entrypoint starts nothing and waits until it
-  is stopped (no PostgreSQL, no volume, no password needed, no restart loop).
+  with "run these two lines in Neon's SQL Editor (as neondb_owner)" and the two statements the gate already named. The idle
+  bundled-db container first drafted here was dropped at the owner's request (item 8c): this PR changes no compose file;
+  the separate compose-split PR (perf/compose-split) replaces it.
 - **Security checks: unchanged.** Every boot gate, its order and every decision are unchanged; the Neon text changes only
   a message (tested: still refused, still silent outside production, no new SQL). Until the 4th refusal in a row the refusal opens no
-  listener; from then on only the 503 health responder of (h) below. The posture monitor compares exactly as before; only its timer phase moved. The db guard runs before the
-  password check and the volume lock only when compose rendered CREWFLOW_BUNDLED_DB=0; 1 / unset runs the entrypoint
-  byte-for-byte as before (tested), and the compose security gates (profiles refused, replicas, hardening, password check,
-  TLS-only pg_hba, one-server lock, four-file parity) all still pass.
+  listener; from then on only the 503 health responder of (h) below. The posture monitor compares exactly as before; only its timer phase moved. No compose file changes.
 - **Data in Redis (secrets / PII):** one integer per deployment and process (the count of consecutive refusals), with a
   TTL. No URL, no error text, no tenant data. The logs name only the delay and the count, never REDIS_URL, the key or an
   error message (tested).
@@ -14542,5 +14539,5 @@ Regression:   auth.service.single-connection.spec.ts and
   `boot-refusal-backoff.spec.ts`, `boot-refusal-connections.integration.spec.ts` (real PostgreSQL: one connection for a
   production-decision refusal of the test login and for a deterministic Worker config refusal, none for the back-off; the
   CREATEROLE wording is pinned by the rules spec because the CI database carries a valid CREATEROLE mark), `database-boot-gate-rules.spec.ts` (Neon text, denial unchanged),
-  `compose-owner-login.test.cjs` (the db guard run for real with sh; four-file parity), `run-prestart-shell-tests.cjs`
+  `run-prestart-shell-tests.cjs`
   (8l2-8l4: helper waits, helper failure falls back, 0 = no wait).

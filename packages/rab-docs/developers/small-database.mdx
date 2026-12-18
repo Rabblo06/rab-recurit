@@ -95,10 +95,6 @@ ALTER ROLE crewflow_owner NOCREATEROLE;
 COMMENT ON ROLE crewflow_owner IS NULL;
 ```
 
-With your own database (`CREWFLOW_BUNDLED_DB=0`) on a platform that ignores `deploy.replicas: 0`, the bundled `db`
-container is still created, but it starts no PostgreSQL, uses no volume, needs no password and does not restart in a loop:
-it waits until it is stopped. Remove it in the platform itself if you can.
-
 <Note>
   Raising an interval within its bounds is an operator setting, not a code change. Some of these timers carry a security or
   payroll meaning: the posture check, payroll-period attention and the handoff and invite clean-ups. Changing their cadence in

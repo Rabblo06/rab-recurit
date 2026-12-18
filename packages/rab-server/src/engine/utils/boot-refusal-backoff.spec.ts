@@ -142,10 +142,10 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
 
   async function refusals(n: number, redis = fakeRedis(), env: Record<string, string> = ENV) {
     const lines: string[] = [];
-    const started: Array<{ port: number; body: Record<string, unknown> }> = [];
+    const started: Array<{ port: number; body: Record<string, unknown>; retryInSeconds: number }> = [];
     const events: string[] = [];
-    const healthResponder = async (port: number, body: Record<string, unknown>) => {
-      started.push({ port, body });
+    const healthResponder = async (port: number, body: Record<string, unknown>, retryInSeconds: number) => {
+      started.push({ port, body, retryInSeconds });
       events.push(`start ${port}`);
       return { close: async () => void events.push('close') };
     };
@@ -168,7 +168,7 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
     expect(r.lines).toHaveLength(2);
     expect(r.lines[0]).toMatch(/^rab-server: start refused \(4 in a row\); waiting 120s/);
     expect(r.lines[1]).toMatch(/^rab-server: ALERT start refused 4 times in a row \(more than 3\): the API is not running\. GET \/healthz answers 503/);
-    expect(r.started).toEqual([{ port: 3000, body: bootRefusalHealthBody(4, 120) }]);
+    expect(r.started).toEqual([{ port: 3000, body: bootRefusalHealthBody(4, 120), retryInSeconds: 120 }]);
     // Responder up before the sleep, closed after it (never left listening when the process exits).
     expect(r.events.slice(-3)).toEqual(['start 3000', 'sleep 120000', 'close']);
   });
@@ -231,7 +231,7 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
   it('the real responder: EVERY request -> 503 + Retry-After (never 2xx, never 4xx); only GET /healthz and /readyz carry the body', async () => {
     const port = await freePort();
     const body = bootRefusalHealthBody(4, 120);
-    const responder = await defaultHealthResponder(port, body);
+    const responder = await defaultHealthResponder(port, body, 120);
     try {
       const healthz = await call(port, 'GET', '/healthz?probe=1');
       expect(healthz.status).toBe(503);
@@ -254,7 +254,7 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
 
   it('review L1: a silent socket and a partial-header socket are both closed within ~6 s; errors after the listen never escape', async () => {
     const port = await freePort();
-    const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120));
+    const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120), 120);
     try {
       const closedWithin = (payload: string | null) =>
         new Promise<number>((resolve, reject) => {
@@ -280,7 +280,7 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
       captured = (http.createServer as (...a: unknown[]) => http.Server)(...args);
       return captured;
     }) as typeof http.createServer;
-    const responder = await startBootRefusalHealthResponder(await freePort(), bootRefusalHealthBody(4, 120), factory);
+    const responder = await startBootRefusalHealthResponder(await freePort(), bootRefusalHealthBody(4, 120), 120, factory);
     expect(captured).toBeDefined();
     expect(() => {
       captured!.emit('error', new Error('EMFILE'));
@@ -294,7 +294,7 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
     await new Promise<void>((resolve) => holder.listen(0, resolve));
     const { port } = holder.address() as AddressInfo;
     try {
-      const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120));
+      const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120), 120);
       await expect(responder.close()).resolves.toBeUndefined();
     } finally {
       await new Promise<void>((resolve) => holder.close(() => resolve()));

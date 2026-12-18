@@ -1253,48 +1253,6 @@ test('I-2: the db entrypoint refuses an empty password always, and a weak one on
   }
 });
 
-// Perf step 7: CREWFLOW_BUNDLED_DB=0 on a platform that ignores deploy.replicas (the container is created anyway): the db
-// entrypoint starts nothing, never reaches the password check, the volume or PostgreSQL, and waits until it is stopped (no
-// restart loop); 1 (the default) runs exactly as before. Run for real (sh) from the committed production file, compose's
-// rendering applied (`${CREWFLOW_BUNDLED_DB:-1}` from compose.env, `$$` -> `$`); the four files carry the same text.
-test('perf step 7: with CREWFLOW_BUNDLED_DB=0 the db entrypoint starts nothing and waits until stopped; 1 runs as before', async (t) => {
-  const sh = 'sh';
-  try { execFileSync(sh, ['-c', 'true']); } catch { t.skip('no POSIX sh'); return; }
-  const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
-  const GUARD = /( *# Perf step 7: CREWFLOW_BUNDLED_DB=0 \(your own database\)[\s\S]*?\n *fi\n)( *# BEGIN crewflow-db password check\n)/;
-  const m = GUARD.exec(read('docker-compose.production.yml'));
-  assert.ok(m, 'the guard is in the db entrypoint, immediately before the password check');
-  for (const f of ['docker-compose.image.yml', 'docker-compose.yml', 'docker-compose.qa.yml']) assert.equal(GUARD.exec(read(f))?.[1], m[1], f);
-  const render = (bundled) => {
-    const text = m[1].split('$$').join('$');
-    return bundled === undefined ? text.split('${CREWFLOW_BUNDLED_DB:-1}').join('1') : text.split('${CREWFLOW_BUNDLED_DB:-1}').join(bundled);
-  };
-  // Passes through: the next step (the password check) runs.
-  for (const bundled of [undefined, '1']) {
-    const out = execFileSync(sh, ['-c', `set -eu\n${render(bundled)}echo NEXT-STEP\n`], { encoding: 'utf8', env: { ...process.env, POSTGRES_PASSWORD: '' } });
-    assert.match(out, /NEXT-STEP/, `CREWFLOW_BUNDLED_DB=${bundled ?? '(unset)'}`);
-  }
-  // 0: no next step, still running after a while, and a stop signal ends it with exit 0.
-  const { spawn } = require('node:child_process');
-  const child = spawn(sh, ['-c', `set -eu\n${render('0')}echo NEXT-STEP\n`], { env: { ...process.env, POSTGRES_PASSWORD: '' } });
-  let out = '';
-  child.stdout.on('data', (d) => (out += d));
-  child.stderr.on('data', (d) => (out += d));
-  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
-  await new Promise((resolve) => setTimeout(resolve, 1500));
-  assert.equal(child.exitCode, null, `still waiting after 1.5 s: ${out}`);
-  child.kill('SIGTERM');
-  const end = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve('timeout'), 5000))]);
-  if (end === 'timeout') child.kill('SIGKILL');
-  // The trap also stops the background sleep, so nothing keeps the pipes open; close ours either way.
-  child.stdout.destroy();
-  child.stderr.destroy();
-  assert.notEqual(end, 'timeout', 'a stop signal ends the wait promptly');
-  assert.ok(end.code === 0 || end.signal === 'SIGTERM', `exit 0 on SIGTERM: ${JSON.stringify(end)}`);
-  assert.doesNotMatch(out, /NEXT-STEP|REFUSED|PG_DATABASE_PASSWORD is required/);
-  assert.match(out, /CREWFLOW_BUNDLED_DB=0 \(your own database\): the bundled database is off/);
-});
-
 test('dbSettingsProblems: the shared rule of the compose.env lint and the --environment preflight', () => {
   const r = gate.dbSettingsProblems;
   assert.deepEqual(r({ bundled: '1', passwordSet: true, appPasswordSet: true }), []);

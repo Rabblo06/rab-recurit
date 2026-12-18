@@ -199,7 +199,11 @@ export interface BootRefusalHealthResponder {
 }
 
 /** Test seam: starts the refusal health responder (default: a minimal node:http server). Must never throw. */
-export type BootRefusalHealthResponderFactory = (port: number, body: Record<string, unknown>) => Promise<BootRefusalHealthResponder>;
+export type BootRefusalHealthResponderFactory = (
+  port: number,
+  body: Record<string, unknown>,
+  retryInSeconds: number,
+) => Promise<BootRefusalHealthResponder>;
 
 /**
  * EVERY request -> 503 with `Retry-After` (security review M1: behind the reverse proxy this process is the origin for every
@@ -216,12 +220,13 @@ export const BOOT_REFUSAL_RESPONDER_MAX_CONNECTIONS = 64;
 export function startBootRefusalHealthResponder(
   port: number,
   body: Record<string, unknown>,
+  /** The `Retry-After` header value (passed in, never read back out of `body`; review nit). */
+  retryInSeconds: number,
   /** Test seam: node:http's createServer (the spec wraps it to reach the server's error events). */
   serverFactory: typeof createServer = createServer,
 ): Promise<BootRefusalHealthResponder> {
   const payload = JSON.stringify(body);
-  const startup = (body as { details?: { startup?: { retryInSeconds?: unknown } } }).details?.startup;
-  const retryAfter = Number.isInteger(startup?.retryInSeconds) && (startup?.retryInSeconds as number) >= 0 ? String(startup?.retryInSeconds) : undefined;
+  const retryAfter = Number.isInteger(retryInSeconds) && retryInSeconds >= 0 ? String(retryInSeconds) : undefined;
   const server = serverFactory(
     {
       connectionsCheckingInterval: 1_000,
@@ -266,7 +271,8 @@ export function startBootRefusalHealthResponder(
   });
 }
 
-export const defaultHealthResponder: BootRefusalHealthResponderFactory = (port, body) => startBootRefusalHealthResponder(port, body);
+export const defaultHealthResponder: BootRefusalHealthResponderFactory = (port, body, retryInSeconds) =>
+  startBootRefusalHealthResponder(port, body, retryInSeconds);
 
 export interface WaitAfterBootRefusalOptions extends BootRefusalOptions {
   log?: (line: string) => void;
@@ -307,7 +313,11 @@ export async function waitAfterBootRefusal(options: WaitAfterBootRefusalOptions 
     );
     if (port !== null) {
       try {
-        responder = await (options.healthResponder ?? defaultHealthResponder)(port, bootRefusalHealthBody(count, delaySeconds));
+        responder = await (options.healthResponder ?? defaultHealthResponder)(
+          port,
+          bootRefusalHealthBody(count, delaySeconds),
+          delaySeconds,
+        );
       } catch {
         responder = undefined;
       }
