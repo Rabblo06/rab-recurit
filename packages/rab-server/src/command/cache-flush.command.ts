@@ -2,6 +2,7 @@ import { Command, CommandRunner, Option } from 'nest-commander';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../engine/core-modules/audit/audit.service';
+import { User } from '../engine/core-modules/identity/entities/user.entity';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
 import { assertCacheFlushRequest, CacheFlushResult, runCacheFlush } from '../database/typeorm/scripts/cache-flush';
 import { CacheFlushError, FLUSHABLE_CACHE_NAMESPACES } from '../database/typeorm/scripts/migrate/entity-cache-flush';
@@ -130,7 +131,14 @@ export class CacheFlushCommand extends CommandRunner {
     await runAuditedCacheFlush(namespace, options, process.env, {
       resolveActor: (email) => this.resolveActor(email),
       assertActorInOrganisation: (actorUserId, organisationId) =>
-        inActorOrganisation(actorUserId, organisationId, (manager) => this.audit.assertActorCanBeRecorded(manager, AuditAction.OPS_CACHE_FLUSHED, actorUserId)),
+        inActorOrganisation(actorUserId, organisationId, async (manager) => {
+          // The audit identity rule lets an ACTIVE platform admin be recorded in ANY organisation, so it alone would let
+          // --organisation name a tenant the admin does not belong to and put this row in that tenant's log. Require the
+          // actor's own organisation explicitly (read under the bound organisation's RLS), then the audit rule as before.
+          const own = await manager.findOne(User, { where: { id: actorUserId, organisationId }, select: { id: true } });
+          if (!own) throw new Error('other_organisation');
+          await this.audit.assertActorCanBeRecorded(manager, AuditAction.OPS_CACHE_FLUSHED, actorUserId);
+        }),
       flush: (ns, env) => runCacheFlush(ns, env),
       recordAudit: (actorUserId, organisationId, metadata) =>
         inActorOrganisation(actorUserId, organisationId, (manager) =>

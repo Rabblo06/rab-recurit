@@ -14530,6 +14530,10 @@ Regression:   auth.service.single-connection.spec.ts and
     insert), and checks: a non-admin actor, a foreign organisation and a wildcard are refused with both cache keys intact and
     no audit row; the real run deletes the planted stale entry of the revoked session and writes exactly two audit rows
     naming the admin; the revoked session stays 401 while a live session is rebuilt without new privilege.
+    That test found a real gap, now fixed: the audit identity rule lets an ACTIVE platform admin be recorded in any
+    organisation, so `--organisation` could name a tenant the admin does not belong to and put the row in that tenant's
+    audit log. The command now requires the actor's own organisation explicitly (a `core.user` lookup by id and
+    organisation id under that organisation's RLS) before Redis is touched.
   - *Residual (cache:flush identity):* `--actor-email` is a claim, not a proof. Whoever can run a command in the API
     container already holds the database and Redis credentials, can name any active platform admin, and the audit row then
     records what was flushed but not reliably who ran it. Same as `outbox:replay`. The flush also runs before its audit
