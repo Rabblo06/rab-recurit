@@ -551,7 +551,8 @@ export class OfferService {
       // Validated before anything is read, so a malformed cursor is a 400 whoever calls (no staff profile included).
       const after = legacy ? null : decodeOptionalKeysetCursor(dto.cursor);
       const paging = legacy ? null : keysetSkipTake(dto);
-      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId } });
+      // Step 9: only the id is used below — the full row was ~1.9 KB of columns read on every 30 s poll.
+      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId }, select: { id: true } });
       if (!staffProfile) return legacy ? [] : { data: [], nextCursor: null };
 
       // Two steps, same rows and order as one joined query (Phase C1, measured with EXPLAIN ANALYZE on 200k offers /
