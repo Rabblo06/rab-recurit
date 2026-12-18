@@ -59,7 +59,9 @@ export class NotificationInboxRevision1786724385000 implements MigrationInterfac
         user_id         uuid        NOT NULL REFERENCES core."user"(id) ON DELETE CASCADE,
         revision        bigint      NOT NULL DEFAULT 1,
         updated_at      timestamptz NOT NULL DEFAULT now(),
-        CONSTRAINT notification_inbox_revision_pkey PRIMARY KEY (organisation_id, user_id),
+        -- user_id first: the user-delete cascade (UserDeletionService) finds its rows through the key, so the user foreign
+        -- key is indexed (index hygiene). ON CONFLICT (organisation_id, user_id) infers the same key (a column set).
+        CONSTRAINT notification_inbox_revision_pkey PRIMARY KEY (user_id, organisation_id),
         CONSTRAINT notification_inbox_revision_positive CHECK (revision > 0)
       );
     `);
