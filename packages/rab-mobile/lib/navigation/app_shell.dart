@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../core/auth/auth_provider.dart';
 import '../core/polling/poll_scheduler.dart';
 import '../core/realtime/realtime_connection_service.dart';
+import '../features/notifications/notifications_provider.dart';
 import '../features/offers/offers_provider.dart';
 import '../features/home/attendance_provider.dart';
 import '../core/theme/schedule_tokens.dart';
@@ -36,8 +37,13 @@ class AppShellState extends State<AppShell>
   /// Staff reconcile (offers + active attendance): every 30 s ±20 % while the
   /// app is in the foreground, background traffic, one run at a time, 429 /
   /// backoff, and one immediate foreground refresh on resume ([PollScheduler]).
+  /// It is this screen's only timer: the unread badge rides it at the badge's
+  /// own cadence (every second run at 30 s, every run once the reconcile is
+  /// at least as slow as the badge), as on iOS.
   static const reconcileInterval = Duration(seconds: 30);
   PollScheduler? _reconcile;
+  NotificationsProvider? _badge;
+  int _timerRuns = 0;
 
   /// While the realtime stream is live the reconcile is only a safety net
   /// ([realtimeFallbackPollInterval]); it reverts when the stream drops.
@@ -52,10 +58,25 @@ class AppShellState extends State<AppShell>
         identity: api == null ? null : () => api.sessionGeneration,
         task: _reconcileOnce,
       )..start();
+      _badge = context.read<NotificationsProvider?>()
+        ?..setBadgeReadByScreen(true);
       _realtime = context.read<RealtimeConnectionService?>()
         ?..addListener(_realtimeChanged);
       _realtimeChanged();
     }
+  }
+
+  /// The badge is due on any non-timer run (resume, visible, manual), on
+  /// every run once the reconcile is at least as slow as the badge, and on
+  /// every second timer run otherwise.
+  bool _badgeDue(PollTrigger trigger) {
+    final badge = _badge;
+    final reconcile = _reconcile;
+    if (badge == null || reconcile == null) return false;
+    if (trigger != PollTrigger.timer) return true;
+    final run = _timerRuns++;
+    if (reconcile.interval >= badge.badgeInterval) return true;
+    return run.isEven;
   }
 
   void _realtimeChanged() => _reconcile?.setInterval(
@@ -69,13 +90,22 @@ class AppShellState extends State<AppShell>
     final offers = context.read<OffersProvider>();
     final attendance = context.read<AttendanceProvider>();
     final background = trigger.isBackground;
+    final badge = _badgeDue(trigger) ? _badge : null;
+    Object? badgeFailure;
     await Future.wait([
       offers.load(silent: true, background: background, joinInFlight: true),
       attendance.refreshActive(silent: true, background: background),
+      if (badge != null)
+        badge
+            .pollUnreadCount(background: background)
+            .catchError((Object error) {
+              badgeFailure = error;
+            }),
     ]);
-    // Both providers keep their last good state; the scheduler still needs to
+    // Every provider keeps its last good state; the scheduler still needs to
     // know a read failed so it can back off (or honour Retry-After).
-    final failure = offers.lastFailure ?? attendance.lastActiveFailure;
+    final failure =
+        offers.lastFailure ?? attendance.lastActiveFailure ?? badgeFailure;
     if (failure != null) throw failure;
   }
 
@@ -100,6 +130,7 @@ class AppShellState extends State<AppShell>
   void dispose() {
     _realtime?.removeListener(_realtimeChanged);
     _reconcile?.dispose();
+    _badge?.setBadgeReadByScreen(false);
     _tabTransition.dispose();
     super.dispose();
   }

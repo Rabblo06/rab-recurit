@@ -609,6 +609,121 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    Widget staffShell(
+      _Server server, {
+      AuthProvider? auth,
+      NotificationsProvider? badge,
+    }) => MultiProvider(
+          providers: [
+            if (auth != null)
+              ChangeNotifierProvider.value(value: auth)
+            else
+              ChangeNotifierProvider(
+                create: (_) => AuthProvider(apiClient: server.api),
+              ),
+            ChangeNotifierProvider(create: (_) => OffersProvider(server.api)),
+            if (badge != null)
+              ChangeNotifierProvider.value(value: badge)
+            else
+              ChangeNotifierProvider(
+                create: (_) => NotificationsProvider(server.api),
+              ),
+            ChangeNotifierProvider(
+              create: (_) => AttendanceProvider(server.api),
+            ),
+          ],
+          child: MaterialApp(theme: buildLightTheme(), home: const AppShell()),
+        );
+
+    testWidgets('Step 9: AppShell is the only timer: the badge rides the '
+        'reconcile every 60 s ±20 %, never on a timer of its own', (
+      tester,
+    ) async {
+      final server = _Server();
+      await tester.pumpWidget(staffShell(server));
+      await tester.pumpAndSettle();
+      final from = server.log.length;
+      // One-second steps: requests sent in the same step came from one tick.
+      final ticks = <List<_Request>>[];
+      for (var i = 0; i < 600; i++) {
+        final before = server.log.length;
+        await tester.pump(const Duration(seconds: 1));
+        if (server.log.length > before) ticks.add(server.since(before));
+      }
+      final unread = server
+          .since(from)
+          .where((r) => r.path == '/notifications/unread-count')
+          .toList();
+      expect(unread.length, inInclusiveRange(8, 13), reason: '60 s ±20 %');
+      expect(unread.every((r) => r.background == '1'), isTrue);
+      for (final tick in ticks) {
+        final paths = tick.map((r) => r.path).toSet();
+        if (paths.contains('/notifications/unread-count')) {
+          expect(paths, contains('/offers/mine'), reason: 'same tick: one timer');
+        }
+      }
+      final reconcileTicks = ticks
+          .where((t) => t.any((r) => r.path == '/offers/mine'))
+          .length;
+      expect(ticks, hasLength(reconcileTicks), reason: 'no other timer fired');
+
+      lifecycle(tester, background);
+      final parked = server.log.length;
+      await tester.pump(const Duration(minutes: 10));
+      expect(server.since(parked), isEmpty);
+      lifecycle(tester, foreground);
+      await tester.pump();
+      await tester.pump();
+      final resumed = server.since(parked);
+      expect(
+        resumed.where((r) => r.path == '/notifications/unread-count'),
+        hasLength(1),
+        reason: 'one refresh on resume, not one per timer',
+      );
+      expect(resumed.every((r) => r.background == null), isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('Step 9: logging out (the whole subtree goes) sends no badge '
+        'read; a shell leaving a live provider hands the badge back', (
+      tester,
+    ) async {
+      final server = _Server();
+      await tester.pumpWidget(staffShell(server));
+      await tester.pumpAndSettle();
+      var from = server.log.length;
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+      await tester.pump(const Duration(minutes: 5));
+      expect(server.since(from), isEmpty, reason: 'provider disposed too');
+
+      // A live session that outlives the shell: its auth settles first (as in
+      // the app, where the badge provider is created after sign-in).
+      final auth = AuthProvider(apiClient: server.api);
+      await tester.pumpAndSettle();
+      final badge = NotificationsProvider(server.api);
+      await tester.pumpWidget(staffShell(server, auth: auth, badge: badge));
+      await tester.pumpAndSettle();
+      from = server.log.length;
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(server.since(from).map((r) => r.target), [
+        '/notifications/unread-count',
+      ]);
+      expect(server.log.last.background, isNull);
+      from = server.log.length;
+      await tester.pump(const Duration(seconds: 73));
+      expect(
+        server.since(from).map((r) => r.target),
+        ['/notifications/unread-count'],
+        reason: 'its own 60 s timer is back',
+      );
+      badge.dispose();
+      auth.dispose();
+    });
+
     testWidgets(
       'Job Details no longer polls /offers/mine on its own (AppShell does)',
       (tester) async {
