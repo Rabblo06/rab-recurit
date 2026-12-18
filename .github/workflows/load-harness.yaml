@@ -1,0 +1,129 @@
+name: load-harness
+
+# The k6 release-gate load harness (packages/rab-e2e-testing/cost/k6/README.md), MANUAL ONLY: never on push or pull_request,
+# never a required check. On a standard runner, against a disposable stack that exists only in this job: the
+# disposable-postgres action's container and a Redis service container, both on 127.0.0.1, test data seeded by the harness
+# (random passwords per run), two API replicas and one Worker built from this commit. No repository secret is referenced;
+# the job's token is read-only.
+#
+# Fail closed: harness/guard.mjs refuses to start if ANY database or Redis URL in the environment points anywhere but
+# loopback or a service-container name, and refuses a cluster that was not started with crewflow.disposable_cluster=on or a
+# database not marked crewflow.disposable_test_database=true.
+#
+# The release gate (owner brief Step 8): p95 < 500 ms, p99 < 1 s, errors < 1 %, zero wrong access, zero lost committed
+# actions, zero duplicate business effects, in every one of the runs (default 3; the report gives the spread). The report
+# (report.md, also in the job summary) carries SQL statements and database bytes per request and idle cost per hour.
+# Uploaded: the report and the k6 summaries only (numbers). Not uploaded: API / Worker logs (EMAIL_DRIVER=LOGGER writes
+# whole e-mails with their links), the seeded identities, session tokens.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: release (900 users, every scenario) or smoke (small, every scenario once)
+        type: choice
+        options: [release, smoke]
+        default: release
+      scenarios:
+        description: Comma-separated subset (empty = the profile's list), e.g. hold-fresh,hold-aged,rush
+        type: string
+        default: ''
+      runs:
+        description: Runs per scenario (the gate needs every run to pass)
+        type: string
+        default: '3'
+      vus:
+        description: Concurrent users in the holds (release default 900)
+        type: string
+        default: '900'
+      postgres-major:
+        description: PostgreSQL major of the disposable cluster
+        type: choice
+        options: ['16', '17', '18', '15']
+        default: '16'
+
+concurrency:
+  group: load-harness-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  load-harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis (Dependabot renews them together)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the inputs
+        env:
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_SCENARIOS: ${{ inputs.scenarios }}
+          IN_RUNS: ${{ inputs.runs }}
+          IN_VUS: ${{ inputs.vus }}
+        run: |
+          set -euo pipefail
+          [[ "$IN_PROFILE" =~ ^(release|smoke)$ ]] || { echo "::error::bad profile"; exit 1; }
+          [[ -z "$IN_SCENARIOS" || "$IN_SCENARIOS" =~ ^[a-z-]+(,[a-z-]+)*$ ]] || { echo "::error::bad scenarios"; exit 1; }
+          [[ "$IN_RUNS" =~ ^[1-5]$ ]] || { echo "::error::runs must be 1-5"; exit 1; }
+          [[ "$IN_VUS" =~ ^[0-9]{1,4}$ && "$IN_VUS" -ge 1 && "$IN_VUS" -le 1500 ]] || { echo "::error::vus must be 1-1500"; exit 1; }
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries, the API and the Worker (the harness runs dist/main.js, as deployed)
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx build rab-server
+          npx nx build rab-worker
+      - uses: ./.github/actions/disposable-postgres
+        with:
+          postgres-major: ${{ inputs.postgres-major }}
+      - name: Refuse any database or Redis that is not this job's own
+        env:
+          HARNESS_ADMIN_URL: ${{ env.MIGRATION_SECURITY_ADMIN_URL }}
+          HARNESS_REDIS_URL: redis://127.0.0.1:6379
+        run: node packages/rab-e2e-testing/cost/k6/harness/guard.mjs check-env
+      - name: Pull the pinned k6 image
+        run: |
+          k6_image="$(bash .github/ci-images/ref.sh k6)" # grafana/k6 by index digest, Dependabot-renewed
+          docker pull "${k6_image}" > /dev/null
+      - name: Run the load harness
+        env:
+          HARNESS_ADMIN_URL: ${{ env.MIGRATION_SECURITY_ADMIN_URL }}
+          HARNESS_PG_CONTAINER: disposable-postgres
+          HARNESS_REDIS_URL: redis://127.0.0.1:6379
+          HARNESS_WORK: ${{ runner.temp }}/k6-work
+          HARNESS_CONTAINER_PREFIX: load-harness
+          HARNESS_APP_HEAP_MB: '1024'
+          K6_NETWORK: host
+          K6_MEMORY: 3g
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_SCENARIOS: ${{ inputs.scenarios }}
+          IN_RUNS: ${{ inputs.runs }}
+          IN_VUS: ${{ inputs.vus }}
+        run: |
+          set -euo pipefail
+          args=(--profile "$IN_PROFILE" --runs "$IN_RUNS" --out "$GITHUB_WORKSPACE/test-results/load-harness")
+          [ -n "$IN_SCENARIOS" ] && args+=(--scenarios "$IN_SCENARIOS")
+          [ "$IN_PROFILE" = release ] && args+=(--vus "$IN_VUS")
+          node packages/rab-e2e-testing/cost/k6/harness/run.mjs "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: load-harness-report
+          path: test-results/load-harness/
+          retention-days: 30
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop the disposable containers
+        if: always()
+        run: docker rm -f disposable-postgres load-harness-k6 > /dev/null 2>&1 || true

@@ -1,0 +1,81 @@
+name: ci-cost-audit
+
+# OPTIONAL cost check on pull requests (owner request; NOT one of the required gates and it must never be made one): a
+# short k6 read hold (20 users, about a minute) and a one-minute idle window on a disposable stack built from the PR, with
+# the k6 load harness (packages/rab-e2e-testing/cost/k6/README.md, profile `pr`). The job summary reports SQL statements and
+# database bytes per request and the idle statements / bytes per hour, so a PR that multiplies the database work of the
+# hot screens is visible in review.
+#
+# It FAILS ONLY ON A HARNESS ERROR (the stack did not build, seed or start, or k6 could not run). Latency, errors and cost
+# are reported, never gated here: shared runners are too noisy for that. The release gate is the manual load-harness
+# workflow. Same safety as that workflow: loopback service containers only (harness/guard.mjs fails closed on any other
+# database or Redis host), test data seeded per run, no repository secret, read-only token, numbers-only artifact.
+
+on:
+  pull_request:
+    paths:
+      - 'packages/rab-server/src/**'
+      - 'packages/rab-worker/src/**'
+      - 'packages/rab-shared/src/**'
+      - 'packages/rab-e2e-testing/cost/k6/**'
+      - '.github/workflows/ci-cost-audit.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cost-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cost-audit:
+    name: cost audit (optional, report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis (Dependabot renews them together)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries, the API and the Worker
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx build rab-server
+          npx nx build rab-worker
+      - uses: ./.github/actions/disposable-postgres
+      - name: Refuse any database or Redis that is not this job's own
+        env:
+          HARNESS_ADMIN_URL: ${{ env.MIGRATION_SECURITY_ADMIN_URL }}
+          HARNESS_REDIS_URL: redis://127.0.0.1:6379
+        run: node packages/rab-e2e-testing/cost/k6/harness/guard.mjs check-env
+      - name: Cost audit (exit 2 = harness error, the only failure)
+        env:
+          HARNESS_ADMIN_URL: ${{ env.MIGRATION_SECURITY_ADMIN_URL }}
+          HARNESS_PG_CONTAINER: disposable-postgres
+          HARNESS_REDIS_URL: redis://127.0.0.1:6379
+          HARNESS_WORK: ${{ runner.temp }}/k6-work
+          HARNESS_CONTAINER_PREFIX: cost-audit
+          K6_NETWORK: host
+          K6_MEMORY: 512m
+        run: node packages/rab-e2e-testing/cost/k6/harness/run.mjs --profile pr --out "$GITHUB_WORKSPACE/test-results/cost-audit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cost-audit-report
+          path: test-results/cost-audit/
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop the disposable containers
+        if: always()
+        run: docker rm -f disposable-postgres cost-audit-k6 > /dev/null 2>&1 || true

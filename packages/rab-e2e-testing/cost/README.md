@@ -11,6 +11,14 @@ committed, and fixes three gaps in it:
 - **Storage HEAD/LIST/GET/PUT** counts are measured by tracing MinIO. They used to be derived from reading code.
 - **Seed** is deterministic: fixed PRNG, fixed logical clock and fixed ids.
 
+## k6 load harness (release gate)
+
+[`k6/`](k6/README.md) holds the k6 load test and its release gate (owner brief 2026-12-17, Step 8): realistic staff (mobile
+bearer) and manager (web cookie) journeys, 900-user holds with fresh and 10-day aged sessions, the shift-start rush,
+writes with duplicate taps, two agencies, revocation across two API replicas, and Redis / queue / Worker faults, each run
+with SQL statements and database bytes per request and the idle cost per hour. It runs in the manual `load-harness`
+workflow and, as a short report-only hold, in the optional `ci-cost-audit` pull-request check.
+
 ## Safety
 
 - **Separate stack.** Everything runs in the compose project `crewflow-cost`, with containers named `costaudit-*`,
