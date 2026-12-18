@@ -14485,16 +14485,18 @@ Regression:   auth.service.single-connection.spec.ts and
 - **Five layers for the report.** (1) No HTTP route, job or schedule exists: CLI only. (2) Service: refuses a superuser or
   BYPASSRLS session (fail closed) before reading. (3) Org scope: each query binds `organisation_id = $1` from the trusted
   registry (`core.worker_list_workspaces`), never from the operator; `--organisation` only filters that list and must be a
-  UUID. (4) RLS: every read runs in that workspace's tenant context (SET LOCAL + FORCE RLS) in a `SET TRANSACTION READ ONLY`
-  transaction, so a write would fail. (5) The worker_event read is under its own org/workspace policy.
+  UUID. (4) RLS: every read runs in that workspace's tenant context (SET LOCAL + FORCE RLS) in a transaction made READ ONLY
+  by the binding statement itself (`readOnly: true`), so a write would fail with 25006. (5) The worker_event read is under its own org/workspace policy.
 - **What if it is malicious / tampered.** The report has no write path and no notification path; it cannot flag, cancel,
   complete or re-state anything (asserted by a before/after snapshot of seats, worker_event, notification and audit rows).
 - **Behaviour change (owner-decided).** A seat on a shift that ended more than 7 days ago is never flagged as a provisional
   no-show by the Worker, and a booking that ended more than 24 h ago never gets a late clock-in alert. Older unflagged
-  seats are listed once, at roll-out, by the report for a manager's manual review. Attendance, payroll and audit records
-  are not touched.
+  seats are listed at roll-out by the report for a manager's manual review. Attendance, payroll and audit records
+  are not touched. A Worker outage or stall longer than a window lets seats age out unflagged; the report is
+  re-runnable and is the operator's catch-up after any Worker outage longer than 7 days (runbook note in the PR).
 - **SECURITY TRADE-OFF:** the report prints venue names and shift times of every tenant to the operator console, as
-  `shift:complete-settled --list` already does; ids alone would make the manual review blind.
+  `shift:complete-settled --list` already does; ids alone would make the manual review blind. Run it from a terminal and
+  do not keep its output in a shipped log.
 - **Regression tests.** rab-worker `no-show-provisional.integration.spec.ts` W1-W3 (window edge; the report lists exactly the
   old never-flagged seat, writes and sends nothing; a superuser session is refused; another organisation never appears under
   `--organisation`; a malformed id is refused); `late-clock-in-correctness.integration.spec.ts` W1-W2 (24 h edge, booking end

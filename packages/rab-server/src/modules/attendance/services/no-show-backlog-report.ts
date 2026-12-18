@@ -92,10 +92,9 @@ export class NoShowBacklogReportService {
     try {
       return await this.tenantContext.runInTenantContext(
         { organisationId: scope.organisation_id, workspaceId: scope.workspace_id, userId: '', role: '' },
-        async (m: EntityManager) => {
-          await m.query('SET TRANSACTION READ ONLY');
-          return fn(m);
-        },
+        (m: EntityManager) => fn(m),
+        // Read-only from the binding statement on: any write in this transaction fails with 25006.
+        { readOnly: true },
       );
     } catch (error) {
       if (!isNotYetRoutable(error)) throw error;

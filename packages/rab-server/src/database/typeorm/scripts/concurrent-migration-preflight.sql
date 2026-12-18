@@ -44,7 +44,8 @@ SELECT a.pid, a.state, l.relation::regclass AS relation, l.mode, l.granted,
   JOIN pg_stat_activity a ON a.pid = l.pid
  WHERE l.relation IN ('core.staff_profile'::regclass, 'core.manager_profile'::regclass, 'core.venue_manager_staff'::regclass,
                       'core.email_outbox'::regclass, 'core.push_delivery'::regclass,
-                      'core.refresh_token'::regclass, 'core.login_history'::regclass)
+                      'core.refresh_token'::regclass, 'core.login_history'::regclass,
+                     'core.notification'::regclass)
    AND a.pid <> pg_backend_pid()
  ORDER BY l.granted, query_age DESC NULLS LAST;
 
@@ -52,7 +53,8 @@ SELECT a.pid, a.state, l.relation::regclass AS relation, l.mode, l.granted,
 SELECT c.oid::regclass AS relation, pg_size_pretty(pg_table_size(c.oid)) AS table_size, c.reltuples::bigint AS estimated_rows
   FROM pg_class c
  WHERE c.oid IN ('core.email_outbox'::regclass, 'core.push_delivery'::regclass,
-                 'core.refresh_token'::regclass, 'core.login_history'::regclass)
+                 'core.refresh_token'::regclass, 'core.login_history'::regclass,
+                 'core.notification'::regclass)
  ORDER BY pg_table_size(c.oid) DESC;
 
 \echo '== 5. Concurrent index builds already in progress'
