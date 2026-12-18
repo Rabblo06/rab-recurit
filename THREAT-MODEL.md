@@ -14500,8 +14500,9 @@ Regression:   auth.service.single-connection.spec.ts and
   (default 600 s, CHECK 0–3600), and refuses NULL arguments (22004).
   Grant-parity guard: the repository's crewflow-table grant-parity trigger does not apply to a `rab_secure_owner`
   table, so the table gets its own guard. A `rab_secure_owner`-owned trigger function (`BEFORE INSERT OR UPDATE OR
-  DELETE` per row, `BEFORE TRUNCATE` per statement) lets through only UPDATE by `rab_secure_owner` itself (the
-  definer) and the cluster superuser; everything else raises 42501. This matters because TRUNCATE ignores RLS, and the
+  DELETE` per row, `BEFORE TRUNCATE` per statement) lets through only the cluster superuser and a FORWARD UPDATE by
+  `rab_secure_owner` itself (the definer): same sink, stream and lag, and a key not lower than before. Everything else
+  raises 42501, including a backwards move or a lag change made under `SET ROLE rab_secure_owner`. This matters because TRUNCATE ignores RLS, and the
   owner-login runtime (`crewflow_owner`) inherits the owner's table privileges. `tools/check-rls-coverage.ts` lists
   the table in `FORCED_NON_TENANT_TABLES` and fails on any drift from the reviewed state (`auditShipCursorProblems`).
   The posture goldens (pg16/17/18 semantic, security posture) and `REVIEWED_MIGRATION_DRIFT` carry the exact lines.
@@ -14543,6 +14544,20 @@ Regression:   auth.service.single-connection.spec.ts and
      query per organisation, one reader call. This keeps the database awake (idle-quiet initiative). The owner may
      want a longer interval.
   6. *No backfill.* The cursor starts at migration time. Rows from before it are not re-shipped.
+- **Security review (separate reviewer, 2026-12-18): approve with fixes; all fixed except F2, which is accepted.**
+  - F1 (Medium) is fixed. The cursor lock's connection sat idle in its transaction during long per-organisation loops,
+    and the 60 s idle timeout would have killed every run. The sweep now touches the lock connection (`SELECT 1`) after
+    15 s without a statement. The rows held in memory per batch are capped at 2,000 across organisations (the bound is
+    lowered). Three failed runs of a stream in a row log an `ALERT` warning.
+  - F2 (Low) is accepted as a documented trade-off; see 4 above. EXECUTE stays on `crewflow_app`, because the Worker may
+    authenticate as `crewflow_app` under `WORKER_CLAIM_MODE=per_scope`. Under the owner-login architecture every
+    process can execute the functions anyway, through its membership of the owner role. This trade-off also means a
+    caller with EXECUTE can hold the cursor lock and delay the sweep (SKIP LOCKED) until the 60 s idle limit ends its
+    transaction.
+  - F3 (Low) is fixed: the guard is forward-only even for the owner role (tested with `SET LOCAL ROLE rab_secure_owner`).
+  - F4 (Low) is fixed. A row that cannot be built or formatted into an event is skipped and counted, so one poison row
+    cannot hold the cursor forever. A sink WRITE failure still rolls the batch back.
+  - F5 (Low) is fixed: the INSERT abuse test requires exactly 42501.
 - **Residual:** SQL running as the owner identity (`crewflow_owner`, a member of `rab_secure_owner`) can still disable
   the guard, move or reset a cursor, or alter audit rows before they ship. That is the same residual as G-05 / PT-01,
   and the durable path does not change it. The cluster superuser is exempt from the guard (fixtures, recovery).

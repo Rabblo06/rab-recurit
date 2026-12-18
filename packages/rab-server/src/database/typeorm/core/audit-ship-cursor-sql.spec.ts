@@ -39,7 +39,7 @@ describe('AuditShipCursor1786724400000 SQL (static)', () => {
     for (const table of R4_CREWFLOW_TABLES_REACHED_BY_SECURE_DEFINERS) expect(text).not.toMatch(new RegExp(`\\b${table}\\b`));
     // No dynamic SQL; every core object schema-qualified.
     expect(text).not.toMatch(/\bEXECUTE\b/);
-    for (const m of text.matchAll(/\b(?:FROM|JOIN|INTO|(?<!FOR )UPDATE)\s+(?<obj>[a-z_."]+)/gi)) expect(m.groups?.obj).toMatch(/^(core|pg_catalog)\./);
+    for (const m of text.matchAll(/\b(?:(?<!DISTINCT )FROM|JOIN|INTO|(?<!FOR )UPDATE)\s+(?<obj>[a-z_."]+)/gi)) expect(m.groups?.obj).toMatch(/^(core|pg_catalog)\./);
   });
 
   it('the definers are SECURITY DEFINER, the guard is SECURITY INVOKER', () => {
@@ -66,6 +66,10 @@ describe('AuditShipCursor1786724400000 SQL (static)', () => {
   it('the guard lets only the definer UPDATE and a superuser through; everything else is 42501', () => {
     const text = body(GUARD_FUNCTION_SQL);
     expect(text).toContain("IF TG_OP = 'UPDATE' AND CURRENT_USER = 'rab_secure_owner'::name THEN");
+    // Even the owner role (SET ROLE rab_secure_owner, the residual) may only move a cursor forward, never re-key it or change its lag.
+    expect(text).toContain('NEW.sink IS DISTINCT FROM OLD.sink OR NEW.stream IS DISTINCT FROM OLD.stream');
+    expect(text).toContain('NEW.lag_seconds IS DISTINCT FROM OLD.lag_seconds');
+    expect(text).toContain('(NEW.shipped_through_at, NEW.shipped_through_id) < (OLD.shipped_through_at, OLD.shipped_through_id)');
     expect(text).toContain("ERRCODE = '42501'");
   });
 

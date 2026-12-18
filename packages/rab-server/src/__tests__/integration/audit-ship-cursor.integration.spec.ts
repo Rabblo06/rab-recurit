@@ -158,6 +158,20 @@ describe('durable audit-shipping cursor (integration, migration AuditShipCursor1
     });
   });
 
+  it('even the owner role (SET ROLE rab_secure_owner, the documented residual) can only move a cursor forward', async () => {
+    await inRolledBackTx(async (c) => {
+      await c.query(`UPDATE core.audit_ship_cursor SET shipped_through_at = now() - interval '1 hour', shipped_through_id = $1::uuid WHERE sink = 'stdout' AND stream = 'audit_row'`, [AUDIT_SHIP_ZERO_ID]);
+      await c.query('SET LOCAL ROLE rab_secure_owner');
+      const where = ` WHERE sink = 'stdout' AND stream = 'audit_row'`;
+      await expectSqlState(c, `UPDATE core.audit_ship_cursor SET shipped_through_at = now() - interval '2 hours'${where}`, [], '42501');
+      await expectSqlState(c, `UPDATE core.audit_ship_cursor SET lag_seconds = 0${where}`, [], '42501');
+      await expectSqlState(c, `UPDATE core.audit_ship_cursor SET stream = 'login_failed'${where}`, [], '42501');
+      await expectSqlState(c, `DELETE FROM core.audit_ship_cursor${where}`, [], '42501');
+      await expectSqlState(c, 'TRUNCATE core.audit_ship_cursor', [], '42501');
+      expect((await c.query(`UPDATE core.audit_ship_cursor SET shipped_through_at = now() - interval '30 minutes'${where}`)).rowCount).toBe(1);
+    });
+  });
+
   it('lock: a second session skips the row another session holds (two replicas never ship the same batch)', async () => {
     await inRolledBackTx(async (a) => {
       await a.query('SET LOCAL ROLE crewflow_app');

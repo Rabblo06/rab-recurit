@@ -106,6 +106,11 @@ SET search_path = pg_catalog, pg_temp
 AS $fn$
 BEGIN
   IF TG_OP = 'UPDATE' AND CURRENT_USER = 'rab_secure_owner'::name THEN
+    IF NEW.sink IS DISTINCT FROM OLD.sink OR NEW.stream IS DISTINCT FROM OLD.stream
+       OR NEW.lag_seconds IS DISTINCT FROM OLD.lag_seconds
+       OR (NEW.shipped_through_at, NEW.shipped_through_id) < (OLD.shipped_through_at, OLD.shipped_through_id) THEN
+      RAISE EXCEPTION 'audit ship cursor: % may only move a cursor forward', TG_OP USING ERRCODE = '42501';
+    END IF;
     RETURN NEW;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER AND r.rolsuper) THEN

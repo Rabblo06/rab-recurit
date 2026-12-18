@@ -1,4 +1,4 @@
-import type { SecurityAuditSink } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
+import { formatSecurityAuditEvent, SecurityAuditEvent, SecurityAuditSink } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 import { AuditLogShippingRow, buildAuditRowSecurityEvent, buildLoginFailedSecurityEvent } from '@rab/server/engine/core-modules/audit-events/build-security-audit-event';
 import { SHIPPED_AUDIT_ACTIONS } from '@rab/server/engine/core-modules/audit-events/security-audit-event-catalogue';
 import { AUDIT_SHIP_LOGIN_FAILURES_MAX, AuditShipSink, AuditShipStream } from '@rab/server/database/typeorm/core/audit-ship-cursor-sql';
@@ -15,8 +15,9 @@ import { AUDIT_SHIP_LOGIN_FAILURES_MAX, AuditShipSink, AuditShipStream } from '@
  *   audit_row     every organisation (core.worker_list_organisations) is read under ITS tenant context, READ ONLY, exactly
  *                 like the live consumer: security-catalogue actions with (created_at, id) after the cursor and not after the
  *                 bound (the horizon, now() - lag). An organisation with more than PER_ORG_LIMIT rows lowers the bound to its
- *                 last row read, so the cursor never passes a row that was not emitted (rows above a lowered bound that were
- *                 already emitted are emitted again next run: duplicates, never a loss).
+ *                 last row read, so the cursor never passes a row that was not emitted (rows above a lowered bound are not emitted
+ *                 in this batch; the next batch reads them). The rows held in memory per batch are capped
+ *                 (BATCH_ROW_CAP) the same way: past the cap the bound drops to the cap-th row.
  *   login_failed  core.audit_ship_login_failures (SECURITY DEFINER): pre-authentication failures after the cursor.
  * Every row is emitted (redacted by build-security-audit-event.ts and the sink), marked `reshipped: true`, carrying the
  * row's id (`auditLogId` / `loginHistoryId`) — the same id the live copy carries, so the collector de-duplicates. Then the
@@ -34,6 +35,16 @@ export const AUDIT_SHIP_PER_ORG_LIMIT = 500;
 export const AUDIT_SHIP_LOGIN_FAILURE_BATCH = AUDIT_SHIP_LOGIN_FAILURES_MAX;
 /** Batches per stream per run: a long Redis outage is caught up over several runs instead of one long transaction. */
 export const AUDIT_SHIP_MAX_BATCHES_PER_RUN = 10;
+/** Rows held in memory per audit_row batch across all organisations (security review F1): past it the bound is lowered. */
+export const AUDIT_SHIP_BATCH_ROW_CAP = 2_000;
+/**
+ * The cursor lock lives on one pooled connection while the organisation reads run on others; the runtime pool kills a
+ * session idle in a transaction for 60 s (idle_in_transaction_session_timeout). The sweep touches the lock connection
+ * whenever this long has passed since its last statement (security review F1).
+ */
+export const AUDIT_SHIP_KEEPALIVE_MS = 15_000;
+/** Consecutive failed runs of one stream before the sweeper's warning says ALERT (security review F1). */
+export const AUDIT_SHIP_ALERT_AFTER_FAILED_RUNS = 3;
 /** The largest uuid: a bound at the horizon includes every id at that instant. */
 export const AUDIT_SHIP_MAX_ID = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
 
@@ -85,8 +96,11 @@ export interface AuditShipSweepDeps {
   runForOrganisation<T>(organisationId: string, fn: (q: Queryable) => Promise<T>): Promise<T>;
   logger: { log(message: string): void; warn(message: string): void };
   perOrgLimit?: number;
+  batchRowCap?: number;
   loginFailureBatch?: number;
   maxBatchesPerRun?: number;
+  keepAliveMs?: number;
+  now?: () => number;
 }
 
 export interface StreamRunResult {
@@ -97,6 +111,8 @@ export interface StreamRunResult {
   advanced: boolean;
   /** True when the batch stopped at a lowered bound / a full page (more rows may be waiting). */
   more: boolean;
+  /** Rows the event builder refused (malformed): skipped and counted, never retried forever (security review F4). */
+  skipped: number;
 }
 
 const keyCompare = (a: ShipKey, b: ShipKey): number => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -114,6 +130,34 @@ async function lockCursor(q: Queryable, sink: AuditShipSink, stream: AuditShipSt
   return rows[0] ?? null;
 }
 
+/** Keeps the lock connection out of `idle in transaction` long enough for the server to kill it. */
+function keepAlive(q: Queryable, deps: AuditShipSweepDeps): () => Promise<void> {
+  const now = deps.now ?? Date.now;
+  const every = deps.keepAliveMs ?? AUDIT_SHIP_KEEPALIVE_MS;
+  let last = now();
+  return async () => {
+    if (now() - last < every) return;
+    await q.query('SELECT 1');
+    last = now();
+  };
+}
+
+/**
+ * Builds one event and formats it once as the sink will (formatSecurityAuditEvent is deterministic: event-type shape,
+ * redaction, JSON). A row that cannot be built or formatted is a poison row: counted and skipped, never thrown into the
+ * batch, so one malformed row cannot hold the cursor forever (security review F4). What still throws from `emit` after this
+ * is the sink's WRITE (transient): that rolls the batch back.
+ */
+function buildOrSkip(build: () => SecurityAuditEvent | null): SecurityAuditEvent | null | 'skip' {
+  try {
+    const event = build();
+    if (event) formatSecurityAuditEvent(event);
+    return event;
+  } catch {
+    return 'skip';
+  }
+}
+
 async function advanceCursor(q: Queryable, sink: AuditShipSink, stream: AuditShipStream, to: ShipKey): Promise<boolean> {
   const rows = await q.query<Array<{ moved: boolean }>>(CURSOR_ADVANCE_SQL, [sink, stream, to.at, to.id]);
   return rows[0]?.moved === true;
@@ -122,37 +166,52 @@ async function advanceCursor(q: Queryable, sink: AuditShipSink, stream: AuditShi
 /** One audit_row batch: read every organisation, emit what is at or below the (possibly lowered) bound, advance. */
 export async function shipAuditRowBatch(deps: AuditShipSweepDeps): Promise<StreamRunResult> {
   const perOrg = deps.perOrgLimit ?? AUDIT_SHIP_PER_ORG_LIMIT;
+  const rowCap = Math.max(perOrg, deps.batchRowCap ?? AUDIT_SHIP_BATCH_ROW_CAP);
   return deps.withTransaction(async (q) => {
     const cursor = await lockCursor(q, deps.sinkMode, 'audit_row');
-    if (!cursor) return { stream: 'audit_row', locked: false, emitted: 0, advanced: false, more: false };
+    if (!cursor) return { stream: 'audit_row', locked: false, emitted: 0, advanced: false, more: false, skipped: 0 };
+    const touch = keepAlive(q, deps);
     const after: ShipKey = { at: cursor.through_at, id: cursor.through_id };
     let bound: ShipKey = { at: cursor.horizon, id: AUDIT_SHIP_MAX_ID };
-    if (keyCompare(after, bound) >= 0) return { stream: 'audit_row', locked: true, emitted: 0, advanced: false, more: false };
+    if (keyCompare(after, bound) >= 0) return { stream: 'audit_row', locked: true, emitted: 0, advanced: false, more: false, skipped: 0 };
+    const rowKey = (r: AuditRowForShip): ShipKey => ({ at: r.created_key, id: r.id });
     let lowered = false;
-    const collected: AuditRowForShip[] = [];
+    let collected: AuditRowForShip[] = [];
     for await (const organisationId of deps.organisationIds()) {
+      await touch();
       const rows = await deps.runForOrganisation(organisationId, (s) =>
         s.query<AuditRowForShip[]>(AUDIT_ROWS_SQL, [organisationId, SHIPPABLE_ACTIONS, after.at, after.id, bound.at, bound.id, perOrg + 1]),
       );
       if (rows.length > perOrg) {
-        const last = rows[perOrg - 1]!;
-        bound = { at: last.created_key, id: last.id };
+        bound = rowKey(rows[perOrg - 1]!);
         lowered = true;
         collected.push(...rows.slice(0, perOrg));
       } else {
         collected.push(...rows);
       }
+      collected = collected.filter((r) => keyCompare(rowKey(r), bound) <= 0);
+      if (collected.length > rowCap) {
+        // Memory cap across organisations: keep the rowCap lowest keys and lower the bound to the last of them.
+        collected.sort((a, b) => keyCompare(rowKey(a), rowKey(b)));
+        collected = collected.slice(0, rowCap);
+        bound = rowKey(collected[rowCap - 1]!);
+        lowered = true;
+      }
     }
-    const ship = collected.filter((r) => keyCompare({ at: r.created_key, id: r.id }, bound) <= 0).sort((a, b) => keyCompare({ at: a.created_key, id: a.id }, { at: b.created_key, id: b.id }));
+    const ship = collected.filter((r) => keyCompare(rowKey(r), bound) <= 0).sort((a, b) => keyCompare(rowKey(a), rowKey(b)));
     let emitted = 0;
+    let skipped = 0;
     for (const row of ship) {
-      const event = buildAuditRowSecurityEvent(row, 'worker', { reshipped: true });
-      if (!event) continue;
+      await touch();
+      const event = buildOrSkip(() => buildAuditRowSecurityEvent(row, 'worker', { reshipped: true }));
+      if (event === 'skip') skipped++;
+      if (!event || event === 'skip') continue;
       await deps.sink.emit(event); // throws under `refuse`: rolled back, the cursor stays
       emitted++;
     }
+    if (skipped) deps.logger.warn(`audit ship sweep (audit_row): ${skipped} row(s) could not be built into an event and were skipped`);
     const advanced = await advanceCursor(q, deps.sinkMode, 'audit_row', bound);
-    return { stream: 'audit_row', locked: true, emitted, advanced, more: lowered };
+    return { stream: 'audit_row', locked: true, emitted, advanced, more: lowered, skipped };
   });
 }
 
@@ -161,15 +220,18 @@ export async function shipLoginFailureBatch(deps: AuditShipSweepDeps): Promise<S
   const batch = deps.loginFailureBatch ?? AUDIT_SHIP_LOGIN_FAILURE_BATCH;
   return deps.withTransaction(async (q) => {
     const cursor = await lockCursor(q, deps.sinkMode, 'login_failed');
-    if (!cursor) return { stream: 'login_failed', locked: false, emitted: 0, advanced: false, more: false };
+    if (!cursor) return { stream: 'login_failed', locked: false, emitted: 0, advanced: false, more: false, skipped: 0 };
+    const touch = keepAlive(q, deps);
     const after: ShipKey = { at: cursor.through_at, id: cursor.through_id };
     const horizon: ShipKey = { at: cursor.horizon, id: AUDIT_SHIP_MAX_ID };
-    if (keyCompare(after, horizon) >= 0) return { stream: 'login_failed', locked: true, emitted: 0, advanced: false, more: false };
+    if (keyCompare(after, horizon) >= 0) return { stream: 'login_failed', locked: true, emitted: 0, advanced: false, more: false, skipped: 0 };
     const rows = await q.query<Array<{ id: string; email: string; provider: string | null; created_key: string }>>(LOGIN_FAILURES_SQL, [deps.sinkMode, batch]);
     let emitted = 0;
+    let skipped = 0;
     for (const row of rows) {
+      await touch();
       const provider = row.provider ?? 'password';
-      const event = buildLoginFailedSecurityEvent(
+      const event = buildOrSkip(() => buildLoginFailedSecurityEvent(
         {
           email: row.email,
           reason: provider === 'password' ? 'invalid_credentials' : 'provider_sign_in_refused',
@@ -179,15 +241,20 @@ export async function shipLoginFailureBatch(deps: AuditShipSweepDeps): Promise<S
         },
         'worker',
         { reshipped: true },
-      );
+      ));
+      if (event === 'skip' || !event) {
+        skipped++;
+        continue;
+      }
       await deps.sink.emit(event); // throws under `refuse`: rolled back, the cursor stays
       emitted++;
     }
+    if (skipped) deps.logger.warn(`audit ship sweep (login_failed): ${skipped} row(s) could not be built into an event and were skipped`);
     // A full page may have more after its last row; a short page exhausted everything up to the horizon.
     const full = rows.length >= batch;
     const to: ShipKey = full ? { at: rows[rows.length - 1]!.created_key, id: rows[rows.length - 1]!.id } : horizon;
     const advanced = await advanceCursor(q, deps.sinkMode, 'login_failed', to);
-    return { stream: 'login_failed', locked: true, emitted, advanced, more: full };
+    return { stream: 'login_failed', locked: true, emitted, advanced, more: full, skipped };
   });
 }
 
@@ -220,6 +287,7 @@ export class AuditShipSweeper {
   private timer: NodeJS.Timeout | null = null;
   private running: Promise<unknown> | null = null;
   private stopped = false;
+  private readonly failedRuns = new Map<AuditShipStream, number>();
 
   constructor(
     private readonly deps: AuditShipSweepDeps,
@@ -235,9 +303,20 @@ export class AuditShipSweeper {
   /** One run unless one is already running (or the sweeper is stopped). */
   tick(): Promise<unknown> {
     if (this.stopped || this.running) return this.running ?? Promise.resolve();
-    this.running = runAuditShipSweep(this.deps).finally(() => {
-      this.running = null;
-    });
+    this.running = runAuditShipSweep(this.deps)
+      .then((result) => {
+        for (const stream of ['audit_row', 'login_failed'] as const) {
+          const n = result.failed.includes(stream) ? (this.failedRuns.get(stream) ?? 0) + 1 : 0;
+          this.failedRuns.set(stream, n);
+          if (n >= AUDIT_SHIP_ALERT_AFTER_FAILED_RUNS) {
+            this.deps.logger.warn(`ALERT audit ship sweep (${stream}) has failed ${n} runs in a row: the durable off-host copy is not advancing`);
+          }
+        }
+        return result;
+      })
+      .finally(() => {
+        this.running = null;
+      });
     return this.running;
   }
 

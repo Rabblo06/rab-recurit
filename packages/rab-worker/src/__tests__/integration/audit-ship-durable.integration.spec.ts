@@ -204,7 +204,7 @@ describeIfReady('durable audit shipping: Redis refuses writes, the sweep ships f
     expect(deleted[1]).toBe(0);
     await expect(
       dataSource.query(`INSERT INTO core.audit_ship_cursor (sink, stream, shipped_through_at, shipped_through_id) VALUES ('stdout', 'audit_row', pg_catalog.now() + interval '1 day', $1::uuid)`, [ZERO_ID]),
-    ).rejects.toMatchObject({ code: expect.stringMatching(/^(42501|23505)$/) });
+    ).rejects.toMatchObject({ code: '42501' }); // the BEFORE ROW guard fires before any unique-key check
     // TRUNCATE ignores RLS; the owner-owned guard trigger refuses it for every non-owner, non-superuser role.
     await expect(dataSource.query(`TRUNCATE core.audit_ship_cursor`)).rejects.toMatchObject({ code: '42501' });
     // The advance function is the only way to move it, and it is forward-only and horizon-capped.

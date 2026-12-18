@@ -30,6 +30,7 @@ interface Row {
   organisation_id: string;
   action: string;
   created_key: string;
+  metadata?: Record<string, unknown>;
 }
 
 function model(options: { rows?: Row[]; failures?: Array<{ id: string; email: string; provider: string | null; created_key: string }>; horizon?: string } = {}) {
@@ -40,8 +41,13 @@ function model(options: { rows?: Row[]; failures?: Array<{ id: string; email: st
   const failures = options.failures ?? [];
   const events: SecurityAuditEvent[] = [];
   let sinkDown = false;
+  const stats = { keepAlives: 0 };
   const transactionQuery: Queryable = {
     async query<R>(sql: string, params: unknown[] = []): Promise<R> {
+      if (sql === 'SELECT 1') {
+        stats.keepAlives++;
+        return [] as R;
+      }
       if (sql === CURSOR_LOCK_SQL) {
         const stream = params[1] as string;
         if (locked.has(stream)) return [] as R;
@@ -97,13 +103,13 @@ function model(options: { rows?: Row[]; failures?: Array<{ id: string; email: st
             .filter((r) => cmp({ at: r.created_key, id: r.id }, { at: afterAt, id: afterId }) > 0 && cmp({ at: r.created_key, id: r.id }, { at: boundAt, id: boundId }) <= 0)
             .sort((a, b) => cmp({ at: a.created_key, id: a.id }, { at: b.created_key, id: b.id }))
             .slice(0, limit)
-            .map((r) => ({ ...r, actor_user_id: null, target_user_id: null, entity_type: null, entity_id: null, metadata: {}, created_at: r.created_key })) as R;
+            .map((r) => ({ ...r, actor_user_id: null, target_user_id: null, entity_type: null, entity_id: null, metadata: r.metadata ?? {}, created_at: r.created_key })) as R;
         },
       });
     },
     logger: { log: jest.fn(), warn: jest.fn() },
   };
-  return { deps, cursors, locked, events, setSinkDown: (down: boolean) => (sinkDown = down) };
+  return { deps, cursors, locked, events, stats, setSinkDown: (down: boolean) => (sinkDown = down) };
 }
 
 const auditIds = (events: SecurityAuditEvent[]) => events.map((e) => (e.detail as { auditLogId?: string }).auditLogId);
@@ -212,5 +218,61 @@ describe('durable audit ship sweep (owner decision 3a)', () => {
     await sweeper.stop();
     await sweeper.tick();
     expect(runs).toBe(2); // the one run did audit_row and login_failed; nothing after stop()
+  });
+
+  it('security review F1: the rows held per batch are capped across organisations; the bound drops, nothing is skipped or doubled', async () => {
+    const rows: Row[] = [];
+    for (let i = 1; i <= 4; i++) rows.push({ id: uuid(i), organisation_id: ORG_A, action: 'auth.login', created_key: ts(i * 2) });
+    for (let i = 5; i <= 8; i++) rows.push({ id: uuid(i), organisation_id: ORG_B, action: 'auth.login', created_key: ts((i - 4) * 2 - 1) });
+    const m = model({ rows });
+    m.deps.perOrgLimit = 3;
+    m.deps.batchRowCap = 3;
+    const first = await shipAuditRowBatch(m.deps);
+    expect(first).toMatchObject({ emitted: 3, more: true });
+    expect(m.cursors.audit_row).toEqual({ at: ts(3), id: uuid(6) }); // the 3rd-lowest key overall
+    await runAuditShipSweep(m.deps);
+    const ids = auditIds(m.events);
+    expect(ids).toHaveLength(rows.length); // each exactly once
+    expect([...ids].sort()).toEqual(rows.map((r) => r.id).sort());
+  });
+
+  it('security review F1: the lock connection is touched (SELECT 1) when the organisation reads outlast the keep-alive interval', async () => {
+    const m = model({ rows: [{ id: uuid(1), organisation_id: ORG_B, action: 'auth.login', created_key: ts(1) }] });
+    let clock = 0;
+    m.deps.now = () => (clock += 20_000); // every reading of the clock is 20 s later
+    m.deps.keepAliveMs = 15_000;
+    await shipAuditRowBatch(m.deps);
+    expect(m.stats.keepAlives).toBeGreaterThanOrEqual(2); // before each organisation read, and before the emit
+    expect(auditIds(m.events)).toEqual([uuid(1)]);
+  });
+
+  it('security review F4: a row the event builder refuses is skipped and counted; the rest ship and the cursor advances', async () => {
+    // A metadata value the sink's redaction / JSON cannot format (a getter that throws stands in for any malformed value).
+    const poison: Record<string, unknown> = {};
+    Object.defineProperty(poison, 'boom', { enumerable: true, get: () => { throw new Error('malformed'); } });
+    const m = model({
+      rows: [
+        { id: uuid(1), organisation_id: ORG_A, action: 'auth.login', created_key: ts(1), metadata: poison },
+        { id: uuid(2), organisation_id: ORG_A, action: 'auth.login', created_key: ts(2) },
+      ],
+    });
+    const result = await shipAuditRowBatch(m.deps);
+    expect(result).toMatchObject({ emitted: 1, skipped: 1, advanced: true });
+    expect(auditIds(m.events)).toEqual([uuid(2)]);
+    expect(m.deps.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/1 row\(s\) could not be built/));
+  });
+
+  it('security review F1: a stream that keeps failing raises an ALERT warning after three runs in a row', async () => {
+    const m = model({ rows: [{ id: uuid(1), organisation_id: ORG_A, action: 'auth.login', created_key: ts(1) }] });
+    m.setSinkDown(true);
+    const sweeper = new AuditShipSweeper(m.deps, 60_000);
+    for (let i = 0; i < 2; i++) await sweeper.tick();
+    expect(m.deps.logger.warn).not.toHaveBeenCalledWith(expect.stringMatching(/^ALERT/));
+    await sweeper.tick();
+    expect(m.deps.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/^ALERT audit ship sweep \(audit_row\) has failed 3 runs in a row/));
+    m.setSinkDown(false);
+    await sweeper.tick();
+    await sweeper.stop();
+    expect(auditIds(m.events)).toEqual([uuid(1)]);
   });
 });
