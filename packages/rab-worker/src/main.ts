@@ -15,7 +15,7 @@ import { EmailOutboxService } from '@rab/server/engine/core-modules/email/email-
 import { EmailQueueService } from '@rab/server/engine/core-modules/email/email-queue.service';
 import { EmailService } from '@rab/server/engine/core-modules/email/email.service';
 import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
-import { redisProductionWarnings } from '@rab/server/engine/core-modules/environment/env.validation';
+import { redisProductionWarnings } from '@rab/server/engine/worker-shared/redis-production-warnings';
 import { PushDeviceService } from '@rab/server/engine/core-modules/push/push-device.service';
 import { PushQueueService } from '@rab/server/engine/core-modules/push/push-queue.service';
 import { PushService } from '@rab/server/engine/core-modules/push/push.service';
