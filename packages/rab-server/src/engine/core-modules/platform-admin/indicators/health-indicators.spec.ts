@@ -6,7 +6,7 @@ import type { HealthRedisReader } from './health-redis-reader';
 import { formatBytes, parseRedisMemoryInfo, readRedisInfoToken } from './parse-redis-info.util';
 import { redisIndicator } from './redis.indicator';
 import { schedulerIndicator } from './scheduler.indicator';
-import { heartbeatAgeSeconds, workerIndicator } from './worker.indicator';
+import { formatAge, heartbeatAgeSeconds, oldestWaitingAgeSeconds, workerIndicator } from './worker.indicator';
 
 /**
  * Phase X Part 2, X2.4: the Health tab indicators (pure parts and status rules). The values against a real PostgreSQL and
@@ -14,7 +14,15 @@ import { heartbeatAgeSeconds, workerIndicator } from './worker.indicator';
  */
 
 /** An in-memory Redis with ONLY the read commands the indicators may use; any other property access throws. */
-function fakeRedis(data: { strings?: Record<string, string>; lists?: Record<string, number>; zsets?: Record<string, number>; hashes?: Record<string, Record<string, string>>; info?: Record<string, string> }) {
+function fakeRedis(data: {
+  strings?: Record<string, string>;
+  lists?: Record<string, number>;
+  /** The last element (index -1) of a list: the oldest waiting BullMQ job id. */
+  listTails?: Record<string, string>;
+  zsets?: Record<string, number>;
+  hashes?: Record<string, Record<string, string>>;
+  info?: Record<string, string>;
+}) {
   const calls: string[] = [];
   const reader = {
     info: async (section?: string) => {
@@ -28,6 +36,14 @@ function fakeRedis(data: { strings?: Record<string, string>; lists?: Record<stri
     hgetall: async (key: string) => {
       calls.push(`hgetall ${key}`);
       return data.hashes?.[key] ?? {};
+    },
+    hget: async (key: string, field: string) => {
+      calls.push(`hget ${key} ${field}`);
+      return data.hashes?.[key]?.[field] ?? null;
+    },
+    lindex: async (key: string, index: number) => {
+      calls.push(`lindex ${key} ${index}`);
+      return index === -1 ? (data.listTails?.[key] ?? null) : null;
     },
     llen: async (key: string) => {
       calls.push(`llen ${key}`);
@@ -116,7 +132,7 @@ describe('redis indicator (Twenty redis.health.ts + parse-redis-memory-info)', (
   it('version and memory from INFO server + INFO memory only', async () => {
     const { client, calls } = fakeRedis({ info: { server: INFO_SERVER, memory: INFO_MEMORY } });
     const card = await redisIndicator(client, true);
-    expect(calls.sort()).toEqual(['info memory', 'info server']);
+    expect(calls.sort()).toEqual(['info memory', 'info persistence', 'info server', 'info stats']);
     expect(card.status).toBe('healthy');
     expect(card.detail).toMatch(/^Redis 7\.2\.4 · 1\.0 MB of 64\.0 MB \(2%\) · \d+ ms$/);
     expect(card.facts).toEqual(expect.arrayContaining([{ label: 'Eviction policy', value: 'noeviction' }, { label: 'Peak memory', value: '2.0 MB' }]));
@@ -136,6 +152,44 @@ describe('redis indicator (Twenty redis.health.ts + parse-redis-memory-info)', (
     expect(card.detail).toContain('2.0 KB · no maxmemory limit');
     expect(card.detail).toContain('no password set');
   });
+  it('Step 6: evicted keys, rejected connections, an evicting policy and a failed AOF write each warn, by number only', async () => {
+    const stats = '# Stats\r\nevicted_keys:12\r\nrejected_connections:3\r\ntotal_error_replies:5\r\n';
+    const persistence = '# Persistence\r\naof_enabled:1\r\naof_last_write_status:err\r\n';
+    const memory = INFO_MEMORY.replace('maxmemory_policy:noeviction', 'maxmemory_policy:allkeys-lru');
+    const card = await redisIndicator(fakeRedis({ info: { server: INFO_SERVER, memory, stats, persistence } }).client, true);
+    expect(card.status).toBe('warning');
+    expect(card.detail).toContain('12 evicted keys · 3 rejected connections · eviction policy allkeys-lru · AOF write failing');
+    expect(card.facts).toEqual(
+      expect.arrayContaining([
+        { label: 'Evicted keys', value: '12' },
+        { label: 'Rejected connections', value: '3' },
+        { label: 'Command errors', value: '5' },
+        { label: 'AOF', value: 'on · last write err' },
+      ]),
+    );
+  });
+  it('Step 6: zero evictions, zero rejections, noeviction and AOF ok stay healthy', async () => {
+    const stats = '# Stats\r\nevicted_keys:0\r\nrejected_connections:0\r\ntotal_error_replies:0\r\n';
+    const persistence = '# Persistence\r\naof_enabled:1\r\naof_last_write_status:ok\r\n';
+    const card = await redisIndicator(fakeRedis({ info: { server: INFO_SERVER, memory: INFO_MEMORY, stats, persistence } }).client, true);
+    expect(card.status).toBe('healthy');
+    expect(card.facts).toContainEqual({ label: 'AOF', value: 'on · last write ok' });
+  });
+  it('Step 6: a separate queue Redis (REDIS_QUEUE_URL) adds its own facts; unreachable makes the card degraded', async () => {
+    const cache = fakeRedis({ info: { server: INFO_SERVER, memory: INFO_MEMORY } });
+    const queue = fakeRedis({ info: { server: INFO_SERVER, memory: INFO_MEMORY, stats: 'evicted_keys:4\r\n' } });
+    const card = await redisIndicator(cache.client, true, { client: queue.client, passwordSet: true });
+    expect(card.status).toBe('warning');
+    expect(card.detail).toContain('queue Redis: 4 evicted keys');
+    expect(card.facts).toEqual(expect.arrayContaining([{ label: 'Queue Redis version', value: '7.2.4' }, { label: 'Queue Redis evicted keys', value: '4' }]));
+    expect(queue.calls.sort()).toEqual(['info memory', 'info persistence', 'info server', 'info stats']);
+
+    const dead = { info: async () => Promise.reject(new Error('connect ECONNREFUSED')) } as unknown as HealthRedisReader;
+    const down = await redisIndicator(fakeRedis({ info: { server: INFO_SERVER, memory: INFO_MEMORY } }).client, true, { client: dead, passwordSet: true });
+    expect(down.status).toBe('degraded');
+    expect(down.facts).toContainEqual({ label: 'Queue Redis', value: 'Not reachable' });
+    expect(JSON.stringify(down)).not.toContain('ECONNREFUSED');
+  });
 });
 
 describe('worker indicator (Twenty worker.health.ts)', () => {
@@ -154,10 +208,12 @@ describe('worker indicator (Twenty worker.health.ts)', () => {
     expect(card).toMatchObject({ key: 'worker', status: 'healthy', detail: 'Heartbeat 4 s ago · 9 failed · 5 waiting across 2 queues' });
     expect(card.facts).toEqual([
       { label: 'Heartbeat', value: '4 s ago' },
+      { label: 'Oldest waiting job', value: 'None waiting' },
       { label: 'rab-email', value: '7 failed · 4 waiting · 1 prioritized · 2 active · 4 delayed' },
       { label: 'crewflow-scan-offers', value: '2 failed · 1 waiting · 0 prioritized · 0 active · 0 delayed' },
     ]);
-    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'zcard']));
+    // No job hash is read when no list tail exists (the fake returns null for every LINDEX here).
+    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'zcard']));
   });
   it('stale heartbeat = degraded, missing heartbeat = unavailable (existing rule); counts never change the status', async () => {
     const stale = await workerIndicator(fakeRedis(data).client, { heartbeatKey: 'rab:worker:heartbeat', heartbeatTtlSeconds: 3, queues, nowMs: () => 1_000_000 });
@@ -166,6 +222,38 @@ describe('worker indicator (Twenty worker.health.ts)', () => {
     expect(none).toMatchObject({ status: 'unavailable', detail: 'No worker heartbeat seen. · 0 failed · 0 waiting across 2 queues' });
     expect(heartbeatAgeSeconds('not-a-number', 1)).toBeNull();
   });
+  it('Step 6: oldest waiting job age from LINDEX wait -1 (paused -1 when paused) and the job hash timestamp, read-only', async () => {
+    const withOldest = {
+      ...data,
+      listTails: { 'bull:rab-email:wait': '41', 'crewflow:test:bull:crewflow-scan-offers:paused': '7' },
+      hashes: { 'bull:rab-email:41': { timestamp: String(1_000_000 - 90_000) }, 'crewflow:test:bull:crewflow-scan-offers:7': { timestamp: String(1_000_000 - 600_000) } },
+    };
+    const { client, calls } = fakeRedis(withOldest);
+    const card = await workerIndicator(client, { heartbeatKey: 'rab:worker:heartbeat', heartbeatTtlSeconds: 30, queues, nowMs: () => 1_000_000 });
+    expect(card.status).toBe('healthy');
+    expect(card.detail).toBe('Heartbeat 4 s ago · 9 failed · 5 waiting across 2 queues · oldest waiting 10 min');
+    expect(card.facts).toContainEqual({ label: 'Oldest waiting job', value: '10 min' });
+    expect(card.facts).toContainEqual({ label: 'rab-email', value: '7 failed · 4 waiting · 1 prioritized · 2 active · 4 delayed · oldest waiting 90 s' });
+    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'hget', 'zcard']));
+    expect(calls).toContain('hget bull:rab-email:41 timestamp');
+  });
+  it('Step 6: a job with no usable timestamp (or taken between the two reads) is not reported', async () => {
+    const { client } = fakeRedis({ listTails: { 'bull:rab-email:wait': '9' }, hashes: { 'bull:rab-email:9': { timestamp: 'x' } } });
+    expect(await oldestWaitingAgeSeconds(client, queues[0]!, 1_000_000)).toBeNull();
+    expect(await oldestWaitingAgeSeconds(fakeRedis({}).client, queues[0]!, 1_000_000)).toBeNull();
+    expect(formatAge(59)).toBe('59 s');
+    expect(formatAge(600)).toBe('10 min');
+    expect(formatAge(10_800)).toBe('3 h');
+  });
+  it('Step 6: with a separate queue Redis, the heartbeat is read from REDIS_URL and every queue key from the queue Redis', async () => {
+    const cache = fakeRedis({ strings: data.strings });
+    const queue = fakeRedis({ lists: data.lists, zsets: data.zsets });
+    const card = await workerIndicator(cache.client, { heartbeatKey: 'rab:worker:heartbeat', heartbeatTtlSeconds: 30, queues, nowMs: () => 1_000_000, queueClient: queue.client });
+    expect(card).toMatchObject({ status: 'healthy', detail: 'Heartbeat 4 s ago · 9 failed · 5 waiting across 2 queues' });
+    expect(cache.calls).toEqual(['get rab:worker:heartbeat']);
+    expect(queue.calls.every((c) => !c.includes('rab:worker'))).toBe(true);
+    expect(queue.calls.length).toBeGreaterThan(0);
+  });
 });
 
 describe('scheduler indicator (BullMQ getJobSchedulersCount = ZCARD <prefix>:<queue>:repeat)', () => {
@@ -173,6 +261,14 @@ describe('scheduler indicator (BullMQ getJobSchedulersCount = ZCARD <prefix>:<qu
   const base = { statusKey: 'rab:worker:scheduler', fallbackPrefix: 'crewflow:test:bull', scanQueues, nowMs: () => 1_000_000 };
   const zsets = { 'crewflow:prod:bull:crewflow-scan-a:repeat': 3, 'crewflow:prod:bull:crewflow-scan-b:repeat': 2 };
 
+  it('Step 6: with a separate queue Redis, the report is read from REDIS_URL and the :repeat sets from the queue Redis', async () => {
+    const cache = fakeRedis({ hashes: { 'rab:worker:scheduler': { mode: 'bullmq', prefix: 'crewflow:prod:bull', schedulers: '5', missing: '0', reconciledAt: String(1_000_000 - 20_000) } } });
+    const queue = fakeRedis({ zsets });
+    const card = await schedulerIndicator(cache.client, { ...base, configuredMode: 'bullmq', queueClient: queue.client });
+    expect(card).toMatchObject({ status: 'healthy', detail: '5 BullMQ schedulers · last report 20 s ago' });
+    expect(cache.calls).toEqual(['hgetall rab:worker:scheduler']);
+    expect(queue.calls).toEqual(['zcard crewflow:prod:bull:crewflow-scan-a:repeat', 'zcard crewflow:prod:bull:crewflow-scan-b:repeat']);
+  });
   it('interval mode with no bullmq report: healthy, count shown', async () => {
     const { client, calls } = fakeRedis({});
     const card = await schedulerIndicator(client, { ...base, configuredMode: 'interval' });

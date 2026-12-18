@@ -21,6 +21,7 @@ import { OutboxKind } from './dto/outbox-operations.dto';
 import { optionalReason, refuseInspection, requireReason } from './admin-actor';
 import { recordAdminPanelAudit } from './admin-panel-audit-actions';
 import { PlatformAdminService } from './platform-admin.service';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * One FAILED outbox/event row as an operator may see it: identifiers, type, counters, error CODE and timestamps.
@@ -319,7 +320,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
   private queue(name: string): Queue {
     let queue = this.queues.get(name);
     if (!queue) {
-      this.queueConnection ??= new Redis(this.env.get('REDIS_URL'), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true });
+      this.queueConnection ??= new Redis(queueRedisUrlOf(this.env), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true });
       this.queueConnection.on('error', () => undefined);
       // ProducerRedisConnection: closing this queue while its lazy client is still connecting never leaks an unhandled 'error'.
       queue = new Queue(name, { connection: this.queueConnection }, ProducerRedisConnection);

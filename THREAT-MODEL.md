@@ -14468,3 +14468,52 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-17 — Step 6: Redis set up properly (production Redis URL refusal, `cache:flush <namespace>`, no FLUSHALL; branch perf/redis-setup; no SQL)
+
+- **What:** (1) the API and the Worker refuse to start in a production runtime (any of `NODE_ENV`, `RAB_RUNTIME_ENV`,
+  `DB_TARGET`) when `REDIS_URL` or the new optional `REDIS_QUEUE_URL` points at a host that is not private (private =
+  loopback, RFC 1918, a single-label compose service name; any dotted name, link-local, other IPv6, and any octal or
+  hex address form such as `010.1.1.1` or `0x08080808`, which getaddrinfo would read as a public address, are not private)
+  and carries no password, or carries a password over plain `redis://` (a remote Redis needs `rediss://`). Every
+  environment refuses a value that is not a `redis://` / `rediss://` URL. (2) `cache:flush <namespace>` (nest-commander,
+  same function as the existing script and deploy-prepare) clears ONE allow-listed cache namespace: `entitycache` by
+  epoch bump (unchanged), `usersession`, `authctx`, `metadata` by SCAN of the exact `crewflow:<env>:<ns>:` prefix and
+  UNLINK in batches; a deploy (`CREWFLOW_DEPLOY_CACHE_FLUSH`) still accepts `entitycache` only. A Redis error is reported
+  as its code only (the host never reaches CLI or deploy logs). (3) `tools/check-no-redis-flushall.cjs` (ci-security,
+  protected-table-writes job) fails on FLUSHALL / FLUSHDB outside tests; an ACL denial (`-flushall`) is allowed. It is a
+  tripwire for accidents (a name built at runtime gets past it); the barrier is the image compose ACL. (4) Two client profiles: request-path
+  caches fail fast and answer from PostgreSQL; BullMQ Workers and subscribers wait for Redis. (5) The Health tab reads
+  evicted keys, rejected connections, command errors, AOF state and the oldest waiting job age (read-only `INFO`,
+  `LINDEX`, `HGET`; no new endpoint; cached 10 s per process; platform admins only, as before).
+- **Actor → action → consequence closed:**
+  - an operator points production at a managed or public Redis without a password (or with one over plain TCP) →
+    sessions, auth-context snapshots, rate-limit and MFA state and every queued payload are readable and writable by
+    anyone who can reach that host. Now refused at boot; the message names only the variable and the rule (tests assert
+    the URL, host and password are absent from it).
+  - an operator (or a script) runs `cache:flush` with a crafted namespace (`*`, `bull`, `usersession*`, `a:b`, a rate
+    limiter) → queued jobs, job schedulers, rate limits or MFA challenges are deleted. Refused before Redis is contacted:
+    the namespace must be an exact allow-listed name, the SCAN pattern is built from constants and a validated
+    `NODE_ENV`, every key is re-checked against the namespace prefix and both BullMQ prefixes before UNLINK, and a
+    `BULLMQ_PREFIX` that overlaps a cache namespace refuses the flush.
+  - a developer adds a FLUSHALL / FLUSHDB to production code → every queue, limit and session lost at once. CI fails.
+- **Not changed (owner decision X1.6):** the passwordless, private-network-only bundled `rab-redis` of the production,
+  local-build, qa and dev compose files is still accepted (the boot rule only refuses a host that is not private); the
+  image compose keeps its ACL user. A Redis password for those files is listed as a conflict for the owner, not decided
+  here. Clearing `usersession` / `authctx` can only cost a database read; it never grants access (every reader treats a
+  missing key as a miss and re-reads PostgreSQL).
+- **Security trade-off (for the owner to veto):** `maxmemory` default lowered from 1gb (image compose) to 256mb, about 3.75
+  times the measured legitimate peak (~65 MiB). Pre-auth limiter keys are attacker-shaped (one per email / IP digest), so a
+  flood of distinct keys reaches `noeviction` OOM about 4 times sooner; limiters then fail closed (sign-in stops until the
+  keys expire) and new jobs are refused. A deliberate flood was not measured. Mitigation: the Health memory figure, and
+  `CREWFLOW_REDIS_MAXMEMORY` can restore the larger value.
+- **Residual risk:** "private" trusts the deployment's network: a single-label host name resolves through the container
+  network's DNS, and an RFC 1918 address may still be shared with other tenants of a VPC. A compose service name that a
+  hostile container on the same network could claim is outside this rule (the compose network is the boundary).
+- **Tests:** `env.validation.redis.spec.ts` (both refusals, both passes, the any-signal production branch, the shape check,
+  no URL / host / password in any message); `redis-connection-profiles.spec.ts` (private-host table, profiles,
+  `REDIS_QUEUE_URL` selection); `request-path-redis-down.spec.ts` (dead Redis: correct answers from the source of truth,
+  bounded time); `cache-namespace-flush.spec.ts` (crafted namespaces refused before connecting, BullMQ-prefix overlap
+  refused, real-Redis delete of one namespace with `bull:*`, the scan prefix, other namespaces and other environments
+  intact, batch size bound, counts-only output); `tools/check-no-redis-flushall.test.cjs`; `health-indicators.spec.ts`
+  and `admin-health.service.spec.ts` (read-only command set, new figures, queue Redis split and outage).

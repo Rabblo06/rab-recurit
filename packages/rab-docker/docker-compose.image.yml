@@ -125,7 +125,10 @@ services:
       - --maxmemory-policy
       - noeviction
       - --maxmemory
-      - ${CREWFLOW_REDIS_MAXMEMORY:-1gb}
+      # Step 6: sized from a MEASURED peak (docs/deploy/REDIS.md): 13 queues at their retention caps (1000 completed + 1000
+      # failed jobs each) plus a 900-user hold's caches peaked at 65 MiB used_memory; 256mb is ~4x that. Raise it with
+      # CREWFLOW_REDIS_MAXMEMORY (keep mem_limit >= 1.5x maxmemory for the AOF rewrite fork and fragmentation).
+      - ${CREWFLOW_REDIS_MAXMEMORY:-256mb}
       - --aclfile
       - /run/secrets/redis-users.acl
     volumes:

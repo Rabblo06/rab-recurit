@@ -207,7 +207,8 @@ services:
   # (BullMQ keeps its job schedulers here; the Worker refuses to boot under an evicting policy).
   redis:
     image: redis:7-alpine
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    # Step 6: AOF fsync every second, noeviction, explicit maxmemory (measured basis: docs/deploy/REDIS.md).
+    command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction', '--maxmemory', '256mb']
     volumes:
       - crewflow-qa-redis-data:/data
     healthcheck:

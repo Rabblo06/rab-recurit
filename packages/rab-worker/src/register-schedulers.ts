@@ -8,6 +8,7 @@ import { assertScanQueueSettings } from './core/scheduler/bullmq-scheduler';
 import { assertRedisReadyForBullmq, assertSupportedBullmqApi } from './core/scheduler/redis-preflight';
 import { buildSchedulerPlan, SchedulerPlan } from './core/scheduler/scheduler-plan';
 import { CrewflowSchedulerManager, ReconcileReport } from './core/scheduler/scheduler-manager';
+import { queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the API registers EVERY scheduled job at start-up. This is the
@@ -87,7 +88,8 @@ export async function runSchedulerRegistration(deps: RegistrationDeps): Promise<
     return { exitCode: REGISTER_SCHEDULERS_EXIT.config };
   }
 
-  const redisUrl = env.REDIS_URL;
+  // Step 6: the job schedulers live in the QUEUE Redis (REDIS_QUEUE_URL when set, else REDIS_URL).
+  const redisUrl = queueRedisUrl({ REDIS_URL: env.REDIS_URL, REDIS_QUEUE_URL: env.REDIS_QUEUE_URL });
   const redis = deps.connect(redisUrl);
   // Reconnect attempts re-emit errors; the awaited calls below report the real outcome (never the URL).
   redis.on('error', () => undefined);

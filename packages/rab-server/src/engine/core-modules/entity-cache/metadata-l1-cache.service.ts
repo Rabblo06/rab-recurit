@@ -5,6 +5,7 @@ import type Redis from 'ioredis';
 import { AuthCacheRedisClientProvider } from '../auth/services/auth-cache-redis-client.provider';
 import { EnvironmentService } from '../environment/environment.service';
 import { BoundedLruCache, LruStats, LruTicket } from './bounded-lru-cache';
+import { SUBSCRIBER_REDIS_OVERRIDES } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * Wave 5 lane OPS — the in-process L1 in front of the EXISTING Redis epoch caches, for NON-AUTHORISATION metadata only.
@@ -203,7 +204,7 @@ export class MetadataL1CacheService implements OnModuleDestroy {
   private startSubscriber(): void {
     // Same construction as RealtimeSubscriber: a duplicated connection (subscriber mode refuses ordinary commands) that
     // queues while connecting instead of failing fast like the hot-path cache client it is cloned from.
-    const sub = this.redis.client.duplicate({ enableOfflineQueue: true, commandTimeout: undefined, maxRetriesPerRequest: null });
+    const sub = this.redis.client.duplicate({ ...SUBSCRIBER_REDIS_OVERRIDES });
     this.subscriber = sub;
     sub.on('error', () => undefined);
     const goDeaf = () => {

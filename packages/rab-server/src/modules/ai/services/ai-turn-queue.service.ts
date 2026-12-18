@@ -8,6 +8,7 @@ import { AI_QUEUE_NAME, AI_TURN_JOB_NAME, aiTitleJobId, aiTurnJobId } from '../.
 import { enqueueRegisteredJob, RegisteredJob, registeredJob } from '../../../engine/worker-shared/queue-enqueue';
 import { closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../../engine/worker-shared/queue-producer-connection';
 import { bullmqJobOptionsOf } from '../../../engine/worker-shared/queue-registry';
+import { queueRedisUrlOf } from '../../../engine/worker-shared/redis-connection-profiles';
 
 /**
  * BullMQ options of every `rab-ai` job. attempts: 1 — a failed turn or title is never re-run automatically (the user
@@ -55,7 +56,7 @@ export class AiTurnQueueService implements OnModuleDestroy {
     // Fail fast: exactly the four values of QUEUE_PRODUCER_REDIS_OPTIONS (D-Q1 reads them from there; unchanged), with the
     // client's own 'error' absorbed (createQueueProducerConnection). ProducerRedisConnection: a queue closed while the
     // client is still making a connect attempt can never leak an unhandled 'error' (queue-producer-connection.ts).
-    this.connection = createQueueProducerConnection(env.get('REDIS_URL'));
+    this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
     this.queue = new Queue<AiJobDataV2>(AI_QUEUE_NAME, { connection: this.connection }, ProducerRedisConnection);
     this.queue.on('error', () => undefined);
   }

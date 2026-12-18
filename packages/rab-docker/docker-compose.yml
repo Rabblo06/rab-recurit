@@ -225,7 +225,8 @@ services:
     # No host port: only server/worker reach it, as redis:6379 on the compose network (this machine also runs a native
     # redis-server on host port 6379). AOF + noeviction, as in production: BullMQ keeps its job schedulers here (the Worker
     # refuses to boot under an evicting policy), and the consume-only Worker never recreates a lost scheduler.
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    # Step 6: fsync every second and an explicit maxmemory (measured basis: docs/deploy/REDIS.md), as in production.
+    command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction', '--maxmemory', '256mb']
     restart: unless-stopped
     volumes:
       - crewflow-dev-redis-data:/data

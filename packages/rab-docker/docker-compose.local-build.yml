@@ -53,10 +53,11 @@ services:
 
   rab-redis:
     image: redis:7-alpine
-    # AOF + noeviction (an evicting policy can drop BullMQ jobs and locks). No ACL file here: a platform without a host
-    # secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished (docker-compose.image.yml
-    # has the ACL).
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    # AOF (fsync every second) + noeviction (an evicting policy can drop BullMQ jobs and locks) + an explicit maxmemory sized
+    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps; 256mb default). No ACL file here: a
+    # platform without a host secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished
+    # (docker-compose.image.yml has the ACL; X1.6).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction", "--maxmemory", "${CREWFLOW_REDIS_MAXMEMORY:-256mb}"]
     volumes:
       - rab-redis-data:/data
     healthcheck:

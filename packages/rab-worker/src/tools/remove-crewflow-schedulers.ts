@@ -2,6 +2,7 @@ import Redis from 'ioredis';
 
 import { resolveScanPrefix, SCAN_QUEUE_NAMES } from '../core/scheduler/queue-registry';
 import { removeCrewflowSchedulers } from '../core/scheduler/scheduler-manager';
+import { queueRedisUrl } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 
 /**
  * Operator command — rollback housekeeping after switching WORKER_SCHEDULER from `bullmq` back to `interval` (owner
@@ -15,7 +16,8 @@ import { removeCrewflowSchedulers } from '../core/scheduler/scheduler-manager';
  * Refuses without --confirm. Prints scheduler ids only (never the Redis URL).
  */
 async function main(): Promise<number> {
-  const redisUrl = process.env.REDIS_URL;
+  // Step 6: the schedulers live in the QUEUE Redis (REDIS_QUEUE_URL when set, else REDIS_URL).
+  const redisUrl = queueRedisUrl(process.env);
   if (!redisUrl) {
     console.error('remove-crewflow-schedulers: REDIS_URL is required');
     return 64;

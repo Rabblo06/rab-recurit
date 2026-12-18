@@ -19,8 +19,13 @@ The API validates its environment when it starts (`packages/rab-server/src/engin
 | Variable | Purpose |
 | --- | --- |
 | `PG_DATABASE_URL` | The one database setting of a deployment (`compose.env`): your PostgreSQL's admin URL, an existing `crewflow_owner` URL, or unset for the bundled `db` (`PG_DATABASE_PASSWORD`). Only the one-shot `db-setup` service receives it; the API and the Worker refuse it and build the `crewflow_owner` URL from `db-setup`'s target file and its `crewflow_owner` password file (a random password, kept on `db-setup`'s volume). In local development a process reads it directly. The deprecated `DATABASE_URL` is refused in production and by the API and the Worker in every environment; local CLI, migration and test runs outside production still accept it with a warning this release. |
-| `REDIS_URL` | Redis for queues, rate limiting and caches. |
+| `REDIS_URL` | Redis for queues, rate limiting and caches: `redis://` or `rediss://`. In production a host that is not private (loopback, RFC 1918 or a compose service name) needs a password and `rediss://`, or the process refuses to start. The Redis must run AOF + `noeviction` (see the Redis section of the DigitalOcean runbook). |
 | `APP_SECRET` | Root secret; also used to derive the shift QR signing key. Never part of a database credential: changing it never touches the database. |
+
+## Redis (optional)
+
+- `REDIS_QUEUE_URL`: off by default. When set, BullMQ (queues and job schedulers) uses this Redis; caches, rate limits, MFA and step-up state, realtime and the Worker's heartbeats stay in `REDIS_URL`. Validated like `REDIS_URL`. Must also be AOF + `noeviction`.
+- `CREWFLOW_REDIS_MAXMEMORY` (compose interpolation): the bundled `rab-redis` `maxmemory`, default `256mb` (about 3.75 times the measured peak of a full-retention load). Keep the container memory limit at least 1.5 times this.
 
 ## Core
 

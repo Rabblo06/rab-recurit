@@ -36,7 +36,7 @@
  *      none (default) applies without a token, token is the F5 flow above. The legacy CF-41 login always uses the F5 flow.
  * Deliberately does NOT import dotenv: production authority comes only from the deployment environment.
  */
-import { assertFlushableNamespace } from './migrate/entity-cache-flush';
+import { assertFlushableNamespace, CacheFlushError } from './migrate/entity-cache-flush';
 import { deployPostCheckProblems } from './migrate/deploy-post-checks';
 import { Query, redactConnectionStrings, runLockedMigrations } from './migrate/locked-migration-runner';
 import {
@@ -78,7 +78,13 @@ export function cacheFlushRequest(argv: readonly string[], env: Record<string, s
   const arg = argv.find((a) => a.startsWith('--cache-flush='));
   const raw = arg ? arg.slice('--cache-flush='.length) : env.CREWFLOW_DEPLOY_CACHE_FLUSH?.trim();
   if (!raw) return null;
-  return assertFlushableNamespace(raw);
+  const resolved = assertFlushableNamespace(raw);
+  // Step 6: the operator CLI (cache:flush <namespace>) may clear usersession / authctx / metadata; a deploy still flushes
+  // only the entity cache (epoch bump, deletes nothing), exactly as before.
+  if (resolved !== 'entitycache') {
+    throw new CacheFlushError(`cache namespace "${resolved}" is not flushable during deploy-prepare (entitycache only); clear it with cache:flush ${resolved}.`);
+  }
+  return resolved;
 }
 
 /** Test seams of deployPrepare (production: the real locked runner and cache flush, process.env, console). */

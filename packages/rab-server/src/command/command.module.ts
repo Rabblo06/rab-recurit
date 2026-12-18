@@ -13,6 +13,7 @@ import { StorageModule } from '../engine/core-modules/storage/storage.module';
 import { TenantModule } from '../engine/core-modules/tenant/tenant.module';
 import { UserSessionBackfillService } from '../engine/core-modules/auth/token/backfill/user-session-backfill.service';
 import { BootstrapAdminCommand } from './bootstrap-admin.command';
+import { CacheFlushCommand } from './cache-flush.command';
 import { ContainmentSuspendCommand } from './containment.command';
 import { GrantPlatformAdminCommand } from './grant-platform-admin.command';
 import { PingCommand } from './ping.command';
@@ -77,6 +78,8 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     OutboxOperationsService,
     OutboxReplayCommand,
     ShiftCompleteSettledCommand,
+    // Step 6: clear one allow-listed cache namespace (never queues, rate limits or other keys).
+    CacheFlushCommand,
   ],
 })
 export class CommandModule {}

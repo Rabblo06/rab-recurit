@@ -16,6 +16,7 @@ import { platformAdminMfaProductionProblem } from './platform-admin-mfa-producti
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
 import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
+import { redisUrlProductionProblem, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -60,6 +61,14 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
       .map((error) => Object.values(error.constraints ?? {}).join(', '))
       .join('\n');
     throw new Error(`Invalid environment configuration:\n${message}`);
+  }
+
+  // Step 6: REDIS_URL / REDIS_QUEUE_URL must be redis:// or rediss:// URLs in every environment (the name only, never the value).
+  const redisShape = [redisUrlShapeProblem('REDIS_URL', validated.REDIS_URL), redisUrlShapeProblem('REDIS_QUEUE_URL', validated.REDIS_QUEUE_URL)].filter(
+    (p): p is string => Boolean(p),
+  );
+  if (redisShape.length > 0) {
+    throw new Error(`Invalid environment configuration:\n${redisShape.join('\n')}`);
   }
 
   // QR review L2: the pre-shift report signs its Shift QR up to REPORT_AVAILABLE_BEFORE_MINUTES before the start; a QR
@@ -266,19 +275,24 @@ ${(error as Error).message}`);
   // ANY of NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET (the same any-signal predicate as the rate-limit rule, read from the RAW
   // configuration), so a half-declared production cannot start without it.
   const platformAdminMfaProblem = isProductionRuntime(config as Record<string, string | undefined>) ? platformAdminMfaProductionProblem(validated) : null;
+  // Step 6: a production runtime (any of NODE_ENV, RAB_RUNTIME_ENV, DB_TARGET, the same any-signal predicate) refuses an
+  // unauthenticated Redis outside a private network, and a remote Redis without TLS, for REDIS_URL and REDIS_QUEUE_URL.
+  // Variable names and the rule only, never the URL, host or password (redis-connection-profiles.ts).
+  const redisProblems = isProductionRuntime(config as Record<string, string | undefined>) ? redisProductionProblems(validated) : [];
   if (validated.NODE_ENV === 'production') {
     const problems = [
       ...productionConfigurationProblems(validated),
       ...(databaseProblem ? [databaseProblem] : []),
       ...(rateLimitBypassProblem ? [rateLimitBypassProblem] : []),
       ...(platformAdminMfaProblem ? [platformAdminMfaProblem] : []),
+      ...redisProblems,
     ];
     if (problems.length > 0) {
       throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
     }
-  } else if (rateLimitBypassProblem || offlineProblem || platformAdminMfaProblem) {
+  } else if (rateLimitBypassProblem || offlineProblem || platformAdminMfaProblem || redisProblems.length > 0) {
     // RAB_RUNTIME_ENV or DB_TARGET says production while NODE_ENV does not: still a production runtime for these rules.
-    const problems = [rateLimitBypassProblem, offlineProblem, platformAdminMfaProblem].filter((p): p is string => Boolean(p));
+    const problems = [rateLimitBypassProblem, offlineProblem, platformAdminMfaProblem, ...redisProblems].filter((p): p is string => Boolean(p));
     throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
   } else if (databaseProblem) {
     throw new Error(`Invalid environment configuration:\n${databaseProblem}`);
@@ -325,6 +339,16 @@ const OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM =
  */
 export function offlineAttendanceRuntimeProblem(validated: EnvironmentVariables, raw: Record<string, string | undefined>): string | null {
   return validated.OFFLINE_ATTENDANCE_ENABLED === true && isProductionRuntime(raw) ? OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM : null;
+}
+
+/**
+ * Step 6: the production Redis rules for REDIS_URL and (when set) REDIS_QUEUE_URL. Exported for its unit test. Pure. The
+ * messages name the variable and the rule only: never the URL, the host or the password.
+ */
+export function redisProductionProblems(env: Pick<EnvironmentVariables, 'REDIS_URL' | 'REDIS_QUEUE_URL'>): string[] {
+  const problems = [redisUrlProductionProblem('REDIS_URL', env.REDIS_URL)];
+  if (env.REDIS_QUEUE_URL?.trim()) problems.push(redisUrlProductionProblem('REDIS_QUEUE_URL', env.REDIS_QUEUE_URL));
+  return problems.filter((p): p is string => Boolean(p));
 }
 
 /** Exported for its unit test. Pure: reads only the validated configuration. */
