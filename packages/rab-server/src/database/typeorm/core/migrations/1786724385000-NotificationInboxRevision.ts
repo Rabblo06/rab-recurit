@@ -25,6 +25,10 @@ import { withCrewflowCoreCreate } from '../core-schema-create-scope';
  *      bumps every recorded pair in one statement, in sorted order, and clears the setting; later invocations in the same
  *      commit find it empty and return. Locks are taken at commit, in one global order, and held only until the commit
  *      finishes: no deadlock between notifiers, no long queue on a busy inbox.
+ *      A pair whose user or organisation was deleted later in the same transaction (the notification went with it by
+ *      ON DELETE CASCADE) is skipped instead of failing the COMMIT on this table's foreign key: the bulk statement runs in
+ *      one plpgsql exception block (one subtransaction per commit that touched an inbox), and only on
+ *      foreign_key_violation falls back to one insert per pair, same order, skipping the gone ones.
  * The bump runs as the session's own role under the row-level security below (SECURITY INVOKER): it can only ever write
  * the bound organisation's rows, and with no tenant context bound it writes nothing (crewflow_app cannot write
  * `core.notification` without one in the first place).
@@ -101,17 +105,37 @@ export class NotificationInboxRevision1786724385000 implements MigrationInterfac
       AS $fn$
       DECLARE
         pending text := coalesce(current_setting('${PENDING}', true), '');
+        org_id uuid;
+        usr_id uuid;
       BEGIN
         IF pending = '' THEN
           RETURN NULL;
         END IF;
         PERFORM set_config('${PENDING}', '', true);
-        INSERT INTO core.notification_inbox_revision AS r (organisation_id, user_id)
-        SELECT split_part(p.pair, ':', 1)::uuid, split_part(p.pair, ':', 2)::uuid
-          FROM unnest(string_to_array(pending, ',')) AS p(pair)
-         ORDER BY 1, 2
-        ON CONFLICT (organisation_id, user_id)
-        DO UPDATE SET revision = r.revision + 1, updated_at = now();
+        BEGIN
+          INSERT INTO core.notification_inbox_revision AS r (organisation_id, user_id)
+          SELECT split_part(p.pair, ':', 1)::uuid, split_part(p.pair, ':', 2)::uuid
+            FROM unnest(string_to_array(pending, ',')) AS p(pair)
+           ORDER BY 1, 2
+          ON CONFLICT (organisation_id, user_id)
+          DO UPDATE SET revision = r.revision + 1, updated_at = now();
+        EXCEPTION WHEN foreign_key_violation THEN
+          -- A recipient (or its organisation) was deleted later in this same transaction: its notifications went with it
+          -- (ON DELETE CASCADE) and so would its revision row. Bump the others one by one, same order; skip only those.
+          FOR org_id, usr_id IN
+            SELECT split_part(p.pair, ':', 1)::uuid, split_part(p.pair, ':', 2)::uuid
+              FROM unnest(string_to_array(pending, ',')) AS p(pair)
+             ORDER BY 1, 2
+          LOOP
+            BEGIN
+              INSERT INTO core.notification_inbox_revision AS r (organisation_id, user_id) VALUES (org_id, usr_id)
+              ON CONFLICT (organisation_id, user_id)
+              DO UPDATE SET revision = r.revision + 1, updated_at = now();
+            EXCEPTION WHEN foreign_key_violation THEN
+              NULL;
+            END;
+          END LOOP;
+        END;
         RETURN NULL;
       END
       $fn$;

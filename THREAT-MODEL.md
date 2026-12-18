@@ -14483,6 +14483,12 @@ Regression:   auth.service.single-connection.spec.ts and
   savepoint or transaction undoes it); a deferred constraint trigger bumps them once, sorted, at COMMIT. No lock is taken
   before commit, so two notifiers in opposite order cannot deadlock (integration test) and no long queue forms on a busy
   inbox.
+- **Deleted recipient (fail-safe, found by CI):** a user or organisation deleted later in the same transaction as a
+  notification to it (the notification goes by ON DELETE CASCADE) used to fail the whole COMMIT on this table's foreign
+  key. Effect: a deletion or a worker cancel that shared a transaction with a notify was rolled back. The flush now
+  catches only `foreign_key_violation` and then upserts pair by pair, same order, skipping the gone ones. Nothing else is
+  caught. A skipped pair has no inbox left to cache. Test: "a recipient deleted later in the same transaction never
+  fails the COMMIT" (integration), plus the rab-worker deletion-safety abuse case.
 - **ETag (actor -> action -> consequence considered):** another user replaying a captured tag -> the tag is a SHA-256 of
   environment, the verified session's organisation, workspace and user (and the Admin-Inspect admin), endpoint and
   revision, so it never matches their own inbox -> 200 with their own data (test: same organisation and another one). A

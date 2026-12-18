@@ -174,6 +174,31 @@ describeIfDb('notification inbox revision, conditional GET and unread cache (int
       expect(await revisionOf(a)).toBe(2);
       expect(await revisionOf(b)).toBe(2);
     });
+
+    it('a recipient deleted later in the same transaction never fails the COMMIT; the other recipients still bump', async () => {
+      const { manager, staff } = await orgWithStaff('s9-del', 3);
+      const [a, b, c] = staff as [TestIdentity, TestIdentity, TestIdentity];
+      await asTenant(manager, async (m) => {
+        await insertNotification(m, a);
+        await insertNotification(m, b);
+        await insertNotification(m, c);
+        // Same shape as the worker's deletion-safety test: the user goes, and its notification with it (ON DELETE CASCADE).
+        await m.query(`DELETE FROM core."user" WHERE id = $1`, [b.userId]);
+      });
+      expect(await revisionOf(a)).toBe(1);
+      expect(await revisionOf(b)).toBe(0);
+      expect(await revisionOf(c)).toBe(1);
+      expect((await adminDataSource.query(`SELECT count(*)::int AS n FROM core."user" WHERE id = $1`, [b.userId]))[0].n).toBe(0);
+      expect((await adminDataSource.query(`SELECT count(*)::int AS n FROM core.notification WHERE user_id = ANY($1)`, [[a.userId, c.userId]]))[0].n).toBe(2);
+
+      // Only the recipient is deleted: still one commit, still no error.
+      await asTenant(manager, async (m) => {
+        await insertNotification(m, c);
+        await m.query(`DELETE FROM core."user" WHERE id = $1`, [c.userId]);
+      });
+      expect(await revisionOf(c)).toBe(0);
+      expect(await revisionOf(a)).toBe(1);
+    });
   });
 
   describe('table security (layers 3-5)', () => {
