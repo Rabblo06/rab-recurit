@@ -272,8 +272,18 @@ export class ShiftReportService {
   }
 
   /** Existing report projection, batched and callable inside the pipeline transaction. */
-  async getReportWithManager(manager: EntityManager, ctx: AuthContext, shiftId: string): Promise<ShiftReportDetail> {
-    const shift = await manager.findOne(Shift, { where: { id: shiftId } });
+  /**
+   * `loaded` (Step 9, the pipeline only): the Shift row the caller already read in THIS transaction, and that
+   * transaction's `now()`, so neither is read a second time. The organisation check and the ownership check below run
+   * on it exactly as on a fresh read; a row for another shift id is refused.
+   */
+  async getReportWithManager(
+    manager: EntityManager,
+    ctx: AuthContext,
+    shiftId: string,
+    loaded?: { shift?: Shift; dbNow?: Date },
+  ): Promise<ShiftReportDetail> {
+    const shift = loaded?.shift && loaded.shift.id === shiftId ? loaded.shift : await manager.findOne(Shift, { where: { id: shiftId } });
     if (!shift || shift.organisationId !== ctx.organisationId) throw new NotFoundException('Shift not found.');
     await this.assertShiftOwned(manager, ctx, shift);
     const t = businessTables(manager);
@@ -319,8 +329,7 @@ export class ShiftReportService {
       clockOutByName: r.clockOutByName ?? null, clockOutReason: r.clockOutReason ?? null }) as ShiftReportStaffRow);
     const finaliser = report?.finalisedBy ? (await manager.query('SELECT first_name || \' \' || last_name AS name FROM core."user" WHERE id=$1', [report.finalisedBy]))[0] : null;
     const reportStatus = (report?.status as ShiftReportDetail['reportStatus']) ?? 'pending';
-    const [{ db_now: dbNowRaw }] = await manager.query('SELECT now() AS db_now');
-    const dbNow = new Date(dbNowRaw);
+    const dbNow = loaded?.dbNow ?? new Date((await manager.query('SELECT now() AS db_now'))[0].db_now);
     const delivery = await this.deliveryCounts(manager, report?.finalFileId ?? null);
     const files = await this.fileRefs(manager, [report?.preShiftFileId ?? null, report?.finalFileId ?? null]);
     const [signOffRow] = report ? await manager.query(`SELECT signed_off_name, break_confirmed FROM ${t.shift_report} WHERE id = $1`, [report.id]) : [];
