@@ -199,6 +199,23 @@ describeIfDb('notification inbox revision, conditional GET and unread cache (int
       expect(await revisionOf(c)).toBe(0);
       expect(await revisionOf(a)).toBe(1);
     });
+
+    it('abuse: only a foreign-key violation is skipped; a forged pair for another organisation still fails the COMMIT (RLS)', async () => {
+      const { manager, staff } = await orgWithStaff('s9-forge-a', 1);
+      const other = await orgWithStaff('s9-forge-b', 1);
+      const [a] = staff as [TestIdentity];
+      const [victim] = other.staff as [TestIdentity];
+      const outcome = await asTenant(manager, async (m) => {
+        await m.query(`SELECT set_config('crewflow.notification_inbox_pending', $1, true)`, [`${victim.organisationId}:${victim.userId}`]);
+        await insertNotification(m, a);
+      }).then(
+        () => 'committed',
+        (e: unknown) => pgCode(e) ?? String(e),
+      );
+      expect(outcome).toBe('42501');
+      expect(await revisionOf(victim)).toBe(0);
+      expect(await revisionOf(a)).toBe(0);
+    });
   });
 
   describe('table security (layers 3-5)', () => {
