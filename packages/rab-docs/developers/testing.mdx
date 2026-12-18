@@ -14,6 +14,18 @@ npx nx test rab-shared
 npx nx e2e rab-e2e-testing                    # Playwright web specs
 ```
 
+### Everyday runs: only what your change affects
+
+```bash
+npx nx affected -t lint --base=origin/main                # type-check (tsc) the projects your branch changes
+npx nx affected -t test --base=origin/main --runInBand    # their Jest suites, one file at a time
+npx nx test rab-server --runInBand --findRelatedTests packages/rab-server/src/path/to/changed.ts
+```
+
+`nx affected` runs a target only for the projects your branch changes (and the projects that depend on them), compared with `--base`. Keep `--runInBand` for `rab-server` and `rab-worker`: their integration suites share one test database, and the email and offer dispatchers of one suite would claim rows another suite created if two files ran at once. CI runs the same suites in band.
+
+The `rab-server` and `rab-worker` suites compile TypeScript with SWC (`@swc/jest`, configured once in `tools/jest-swc-transform.cjs`), which only strips types: it never reports a type error. `lint` (`tsc --noEmit` over the app and the spec tsconfig) is the type check, so run it too; CI runs it before the suites.
+
 From `packages/rab-mobile`:
 
 ```bash
