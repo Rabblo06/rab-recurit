@@ -64,6 +64,24 @@ describe('bindQueryCacheToSession', () => {
     expect(qc.getQueryCache().find({ queryKey: ['staff'] })).toBeUndefined();
   });
 
+  it('after a first identity, signing in again from signed out clears what was read while signed out', () => {
+    applyIdentityFromServer(A);
+    markUnauthenticated();
+    qc.setQueryData(['staff'], ['read-while-signed-out']);
+    applyIdentityFromServer(B);
+    expect(qc.getQueryData(['staff'])).toBeUndefined();
+  });
+
+  it('a sign-in that clears and then seeds ["me"] keeps the seeded value (Login / OAuth / handoff order)', () => {
+    applyIdentityFromServer(A);
+    markUnauthenticated();
+    applyIdentityFromServer(B);
+    qc.clear();
+    qc.setQueryData(['me'], { id: 'user-b' });
+    applyIdentityFromServer(B);
+    expect(qc.getQueryData(['me'])).toEqual({ id: 'user-b' });
+  });
+
   it('clears pending mutations too', () => {
     applyIdentityFromServer(A);
     qc.getMutationCache().build(qc, { mutationKey: ['accept'], mutationFn: async () => undefined });

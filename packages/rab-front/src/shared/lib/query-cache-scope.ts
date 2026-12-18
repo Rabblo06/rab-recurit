@@ -14,7 +14,9 @@ import { getUserId, subscribeToSession } from './auth-session';
  *   under the new identity. The explicit sign-out and sign-in paths already call `qc.clear()` themselves; this binding
  *   is the one place that also covers the paths that do not.
  * - The first identity of a page load (signed out → signed in) keeps the cache: what was read before it is public
- *   (the workspace host, the sign-in configuration) or was just seeded for this same user (`['me']`).
+ *   (the workspace host, the sign-in configuration) or was just seeded for this same user (`['me']`). Once any identity
+ *   has been seen in this page load, every later change clears, including signed out → signed in again (a read sent
+ *   while signed out could have gone out on another person's cookie).
  *
  * The cache is never an access control: the server still authorises every request. This only stops one person's
  * cached data being rendered for another person in the same tab.
@@ -29,11 +31,12 @@ const liveSession: QueryCacheSessionSource = { getUserId, subscribe: subscribeTo
 /** Binds `qc` to the session: returns the unsubscribe function. */
 export function bindQueryCacheToSession(qc: QueryClient, session: QueryCacheSessionSource = liveSession): () => void {
   let owner = session.getUserId();
+  let hadIdentity = owner !== null;
   return session.subscribe(() => {
     const next = session.getUserId();
     if (next === owner) return;
-    const previous = owner;
     owner = next;
-    if (previous !== null) qc.clear();
+    if (hadIdentity) qc.clear();
+    if (next !== null) hadIdentity = true;
   });
 }

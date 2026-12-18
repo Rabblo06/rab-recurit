@@ -14486,7 +14486,9 @@ Regression:   auth.service.single-connection.spec.ts and
   and the cache is in memory only (never persisted), so a cached row cannot cross workspaces.
 - **Not changed:** the cache never controls access (the server authorises every request); the first sign-in of a page
   load keeps the public reads made before it (workspace host, sign-in configuration) and the `['me']` value seeded for
-  that same user. Polling stays paused in hidden tabs (TanStack `refetchIntervalInBackground: false`, the shared
+  that same user. After that first identity, every change clears, signed out -> signed in included (security review: a
+  read sent while signed out could have gone out on another person's cookie). Residual (review, info): component-local
+  state (an open drawer, a form) is not reset by an in-tab identity change; the cross-tab path reloads the page. Polling stays paused in hidden tabs (TanStack `refetchIntervalInBackground: false`, the shared
   `pollingOptions` policy).
 - **Tests:** `shared/lib/query-cache-scope.spec.ts` (same-identity refresh keeps the cache; another account or sign-out
   empties queries and mutations; a late answer for the previous account never lands; unbinding stops it).
