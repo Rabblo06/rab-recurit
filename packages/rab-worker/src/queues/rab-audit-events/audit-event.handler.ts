@@ -77,7 +77,7 @@ const CODE = /^[A-Za-z0-9_.-]{1,64}$/;
  * queue. Checked strictly (exactly the contract's keys, known reason, short codes, a sane time); anything else fails
  * without a retry. The address is masked again (idempotent) and the sink's redaction applies as for every event.
  */
-export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureReason; provider: string; providerReason?: string; email: string; at: number } {
+export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureReason; provider: string; providerReason?: string; email: string; at: number; loginHistoryId?: string } {
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new UnrecoverableError('pre-auth audit job: the payload must be an object');
   const d = data as Record<string, unknown>;
   const allowed = new Set<string>(AUDIT_PREAUTH_PAYLOAD_KEYS);
@@ -88,12 +88,20 @@ export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureR
   if (d.providerReason !== undefined && (typeof d.providerReason !== 'string' || !CODE.test(d.providerReason))) throw new UnrecoverableError('pre-auth audit job: invalid provider reason');
   if (typeof d.email !== 'string' || d.email.length > 128) throw new UnrecoverableError('pre-auth audit job: invalid masked address');
   if (typeof at !== 'number' || !Number.isFinite(at) || at < 1_500_000_000_000 || at > 4_000_000_000_000) throw new UnrecoverableError('pre-auth audit job: invalid time');
-  return { reason: d.reason as LoginFailureReason, provider: d.provider, ...(d.providerReason ? { providerReason: d.providerReason as string } : {}), email: d.email, at };
+  if (d.loginHistoryId !== undefined && (typeof d.loginHistoryId !== 'string' || !UUID.test(d.loginHistoryId))) throw new UnrecoverableError('pre-auth audit job: invalid login history id');
+  return {
+    reason: d.reason as LoginFailureReason,
+    provider: d.provider,
+    ...(d.providerReason ? { providerReason: d.providerReason as string } : {}),
+    email: d.email,
+    at,
+    ...(d.loginHistoryId ? { loginHistoryId: d.loginHistoryId as string } : {}),
+  };
 }
 
 export async function shipPreAuthEventJob(job: { data: unknown }, deps: { sink: SecurityAuditSink }): Promise<{ outcome: AuditEventShipOutcome }> {
   const p = parseAuditPreAuthJobData(job.data);
-  const event = buildLoginFailedSecurityEvent({ email: p.email, reason: p.reason, provider: p.provider, detailReason: p.providerReason, occurredAt: p.at }, 'api');
+  const event = buildLoginFailedSecurityEvent({ email: p.email, reason: p.reason, provider: p.provider, detailReason: p.providerReason, occurredAt: p.at, loginHistoryId: p.loginHistoryId }, 'api');
   await deps.sink.emit(event); // throws under `refuse` → BullMQ retries
   return { outcome: 'shipped' };
 }

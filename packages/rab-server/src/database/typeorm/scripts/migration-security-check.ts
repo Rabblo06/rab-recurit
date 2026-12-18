@@ -389,6 +389,15 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow_app|using=false|check=false',
     "+ policy|upgrade_organisation_step|upgrade_organisation_step_select|r|permissive=true|roles=public|using=((current_setting('rab.upgrade_scope'::text, true) = ANY (ARRAY['upgrade'::text, 'status'::text])) AND ((core.current_org() IS NULL) OR (organisation_id = core.current_org())))|check=",
   ],
+  // Owner decision 3a (2026-12-18; THREAT-MODEL "Durable off-host audit shipping"): the two policies of the NEW table
+  // core.audit_ship_cursor, added only — the owner-only permissive policy (CURRENT_USER = rab_secure_owner, true only inside
+  // the cursor definers) and the RESTRICTIVE deny-all for the three runtime roles. Owner, FORCE RLS, the guard triggers and
+  // the grants (EXECUTE crewflow_app on three definers, no table privilege) are pinned by the golden posture snapshots and
+  // the migration's own post-condition (audit-ship-cursor-sql.ts).
+  '1786724400000-AuditShipCursor': [
+    "+ policy|audit_ship_cursor|audit_ship_cursor_definer|*|permissive=true|roles=rab_secure_owner|using=(CURRENT_USER = 'rab_secure_owner'::name)|check=(CURRENT_USER = 'rab_secure_owner'::name)",
+    '+ policy|audit_ship_cursor|audit_ship_cursor_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app,crewflow_worker|using=false|check=false',
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

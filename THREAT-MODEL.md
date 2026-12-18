@@ -5829,6 +5829,8 @@ Each control below is tested. None of them prevents injection.
   commit and the publish; an owner-login holder can alter or delete an audit row before the Worker ships it; the frozen
   privileged-copy migration's two rows are never shipped. Delivery gaps are visible only as failed jobs in the admin
   panel's queue view and as missing lines in the log store.
+  Since 2026-12-18 (perf/audit-ship-durable, see that entry) a lost or refused live event is re-shipped from PostgreSQL
+  by the Worker's cursor sweep; the owner-login residual is unchanged.
 - A savepoint rollback that TypeORM sees (a nested `transaction()` / `queryRunner.rollbackTransaction()` on a savepoint)
   makes the AfterCommitPublisher drop EVERY pending audit event registered on that transaction — including events for
   rows that were written outside the savepoint and DID commit. This queue has no backstop scan (unlike the outbox
@@ -14468,3 +14470,79 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-18 — Durable off-host audit shipping: a per-sink cursor and a re-ship sweep (branch perf/audit-ship-durable; core migration AuditShipCursor1786724400000; NEW SQL in review-perf/audit-ship-sql.md, waiting for owner approval)
+
+- **What changed:** the off-host security-event copy (X1.1) is no longer lost when Redis refuses or loses the live job.
+  A new table `core.audit_ship_cursor` holds, per sink (`stdout`, `file`) and per stream (`audit_row`,
+  `login_failed`), the key `(created_at, id)` of the last row shipped. Every 5 minutes the Worker (only when
+  `CREWFLOW_AUDIT_SINK` is not `none`) locks the cursor row (`FOR UPDATE SKIP LOCKED`), reads every shipped-category
+  `core.audit_log` row after the cursor, organisation by organisation under that organisation's tenant context (READ
+  ONLY, the same RLS as the live consumer), and every pre-sign-in failed login in `core.login_history` after the cursor
+  (`organisation_id IS NULL AND success = false`, through a SECURITY DEFINER reader). It sends them to the sink and then
+  advances the cursor in the same transaction. If the sink refuses, the transaction rolls back and the cursor stays.
+  Pre-sign-in failed logins already land in `core.login_history` (password path in `auth.service.ts`, OAuth path in
+  `recordFailure`). No table or column was added for them; the inserts now pass an explicit `id`, so the live event and
+  the re-shipped copy carry the same id.
+- **audit_log stays insert-only:** never UPDATEd, no column added. The sweep only SELECTs it. "Shipped" state lives in
+  the separate cursor table.
+- **Dedupe (owner question: tolerate or dedupe?):** the sink TOLERATES duplicates and gives the collector a dedupe key.
+  Every event carries the durable row id (`detail.auditLogId` / `detail.loginHistoryId`). The live copy and the
+  sweep's copy of the same row carry the same id, and the sweep's copy also says `detail.reshipped: true`. The
+  append-only stdout / file sink keeps both lines, and the log store dedupes by id. The live pre-auth job id is
+  `audit-preauth.<login_history id>`, so BullMQ itself dedupes a retried enqueue.
+- **Cursor protection (owner conditions):** `ENABLE` + `FORCE ROW LEVEL SECURITY`. Owner `rab_secure_owner` (NOLOGIN).
+  No table privilege for `crewflow`, `crewflow_app` or `crewflow_worker`. A permissive owner-only policy
+  (`CURRENT_USER = 'rab_secure_owner'`) plus a RESTRICTIVE `USING (false) WITH CHECK (false)` policy for the three
+  runtime roles. The only write path is three SECURITY DEFINER functions owned by `rab_secure_owner` (pinned
+  `search_path = pg_catalog, pg_temp`, schema-qualified, no dynamic SQL). EXECUTE is granted to `crewflow_app` only,
+  and `crewflow_worker` inherits it. Advance is forward-only (strictly greater key), never past `now() - lag_seconds`
+  (default 600 s, CHECK 0–3600), and refuses NULL arguments (22004).
+  Grant-parity guard: the repository's crewflow-table grant-parity trigger does not apply to a `rab_secure_owner`
+  table, so the table gets its own guard. A `rab_secure_owner`-owned trigger function (`BEFORE INSERT OR UPDATE OR
+  DELETE` per row, `BEFORE TRUNCATE` per statement) lets through only UPDATE by `rab_secure_owner` itself (the
+  definer) and the cluster superuser; everything else raises 42501. This matters because TRUNCATE ignores RLS, and the
+  owner-login runtime (`crewflow_owner`) inherits the owner's table privileges. `tools/check-rls-coverage.ts` lists
+  the table in `FORCED_NON_TENANT_TABLES` and fails on any drift from the reviewed state (`auditShipCursorProblems`).
+  The posture goldens (pg16/17/18 semantic, security posture) and `REVIEWED_MIGRATION_DRIFT` carry the exact lines.
+- **No tenant data in the cursor:** sink, stream, a timestamp and a uuid. Not tenant-scoped, so no `organisation_id`,
+  the same as `core.worker_dispatch_pointer`. With no tenant context bound, the runtime login sees zero cursor rows and
+  zero audit_log rows (tested).
+- **Abuse cases considered:** (a) the runtime login moves the cursor to skip rows: UPDATE / DELETE match no row (deny
+  policy), INSERT and TRUNCATE are refused by the guard, and advance cannot go past now() − lag or backwards (tested on
+  the real runtime login and each schema role). (b) Two Worker replicas ship the same batch: SKIP LOCKED gives the
+  cursor row to one replica (tested). (c) The sweep reads another tenant's rows: each organisation is read under its
+  own tenant context; the per-org query filters on the bound `organisation_id`, and RLS enforces it anyway. (d) A
+  forged `loginHistoryId` on a queue job: the consumer accepts only a UUID (else UnrecoverableError), and the id is only
+  a label. (e) A flood of failed logins: the reader is capped at 500 rows per call and the sweep at 10 batches per run.
+  The rest ships on the next run, and the cursor never skips.
+- **Tests:** `audit-ship-cursor.integration.spec.ts` (server: exact state, posture lines, schema roles, runtime login,
+  forward-only advance, lag horizon, NULL refusals, SKIP LOCKED, login-failure reader and clamp);
+  `audit-ship-durable.integration.spec.ts` (worker: a real Redis driven to OOM with noeviction refuses the live publish,
+  the audit row still commits, and after recovery the sweep ships it once with the same `auditLogId` and
+  `reshipped: true`; a failed sign-in whose live job was lost is shipped from `core.login_history` with the same id as
+  the live job; a second run ships nothing again; the runtime login cannot move the cursor). Unit tests:
+  `audit-ship-sweep.spec.ts`, `audit-ship-cursor-sql.spec.ts`, builder / producer / handler specs (the id plumbing and
+  its denial cases). CI runs the OOM suite against its own Redis service (`redis-oom`, port 6390). The suite fails,
+  never skips, in CI when that service is missing.
+- **SECURITY TRADE-OFFS (for owner veto):**
+  1. *Lag window.* The cursor never moves closer than 600 s to now(), so a row committed by a transaction that stayed
+     open longer than 10 minutes (statement_timeout 30 s, idle-in-transaction 60 s make this rare) can fall behind the
+     cursor and is not re-shipped. Its live copy still ships as before.
+  2. *Re-shipped failed-login reason is coarse.* `login_history` records no sub-reason, so a re-shipped password-path
+     failure always says `invalid_credentials` (the live copy may say `ambiguous_accounts`). An OAuth failure says
+     `provider_sign_in_refused` without the provider's code.
+  3. *Deleted organisation.* `login_history.organisation_id` is `ON DELETE SET NULL`, so failed logins of a deleted
+     organisation look like pre-sign-in failures and may be re-shipped once (masked e-mail only).
+  4. *API role can read through the definer.* EXECUTE is granted to `crewflow_app` (the role `crewflow_worker`
+     inherits, matching the other per-scope Worker functions). An API request that ran injected SQL could therefore
+     call `audit_ship_login_failures` and read the raw e-mail addresses of pre-sign-in failures after the cursor
+     (at most 500 per call), or move the cursor forward within the lag limits. That actor can already read
+     `login_history` through the owner login (PT-01), so this adds no new reach.
+  5. *Periodic database work.* The sweep runs every 5 minutes on every Worker, even when idle: one lock query, one
+     query per organisation, one reader call. This keeps the database awake (idle-quiet initiative). The owner may
+     want a longer interval.
+  6. *No backfill.* The cursor starts at migration time. Rows from before it are not re-shipped.
+- **Residual:** SQL running as the owner identity (`crewflow_owner`, a member of `rab_secure_owner`) can still disable
+  the guard, move or reset a cursor, or alter audit rows before they ship. That is the same residual as G-05 / PT-01,
+  and the durable path does not change it. The cluster superuser is exempt from the guard (fixtures, recovery).

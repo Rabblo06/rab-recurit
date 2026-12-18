@@ -69,10 +69,19 @@ jobs:
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      # Durable audit shipping (perf/audit-ship-durable): a SECOND, disposable Redis that audit-ship-durable.integration.spec
+      # drives into its memory limit (CONFIG SET maxmemory + noeviction), so no other suite ever meets an OOM Redis. Same
+      # pinned digest as `redis`. The suite FAILS (never skips) in CI when TEST_REDIS_OOM_URL is missing.
+      redis-oom:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['6390:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NODE_ENV: test
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
+      TEST_REDIS_OOM_URL: redis://localhost:6390
       EMAIL_DRIVER: LOGGER
       # X3.3 (XR-14): production runs only WORKER_SCHEDULER=bullmq (env.validation.ts refuses interval there); NODE_ENV=test
       # would otherwise default to interval. This sets the value env validation sees; no suite boots main.ts from
@@ -262,10 +271,17 @@ jobs:
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      # The disposable OOM Redis of audit-ship-durable.integration.spec (see the `test` job).
+      redis-oom:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['6390:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NODE_ENV: test
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
+      TEST_REDIS_OOM_URL: redis://localhost:6390
       EMAIL_DRIVER: LOGGER
       WORKER_SCHEDULER: bullmq
       CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true'

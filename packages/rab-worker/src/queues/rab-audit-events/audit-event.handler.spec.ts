@@ -125,6 +125,7 @@ describe('pre-auth failed-login job (X1.1, owner decision 2026-11-12 b)', () => 
     ['a long address', { ...pre, email: 'x'.repeat(200) }],
     ['a time out of range', { ...pre, at: 1e20 }],
     ['the wrong version', { ...pre, v: 2 }],
+    ['a login history id that is not a UUID', { ...pre, loginHistoryId: "x' OR 1=1" }],
   ])('ABUSE: %s fails without a retry', async (_label, data) => {
     const h = harness();
     await expect(shipPreAuthEventJob({ data }, h.deps)).rejects.toBeInstanceOf(UnrecoverableError);
@@ -136,5 +137,12 @@ describe('pre-auth failed-login job (X1.1, owner decision 2026-11-12 b)', () => 
     const h = harness();
     h.setDown(true);
     await expect(shipPreAuthEventJob({ data: pre }, h.deps)).rejects.toBeInstanceOf(AuditSinkError);
+  });
+
+  it('owner decision 3a: the durable login_history id reaches the event (the collector dedupes the sweep copy by it)', async () => {
+    const h = harness();
+    const loginHistoryId = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+    await shipPreAuthEventJob({ data: { ...pre, loginHistoryId } }, h.deps);
+    expect(JSON.parse(h.lines[0]!.replace(/^CREWFLOW_SECURITY_AUDIT /, '')).detail).toMatchObject({ loginHistoryId });
   });
 });

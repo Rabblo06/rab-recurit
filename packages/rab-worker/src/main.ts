@@ -86,6 +86,9 @@ import { WorkerDependencies } from './core/scheduler/worker-dependencies';
 import { DispatchCoordinator } from './core/wake/dispatch-coordinator';
 import { DispatchWakeListener } from './core/wake/dispatch-listener';
 import { createNotificationQueueMonitor, NotificationQueueMonitor } from './core/wake/notification-queue-monitor';
+import { AuditShipSweeper } from './core/audit-ship/audit-ship-sweep';
+import { runScopedForOrg } from './core/database/scoped-job';
+import { organisationIds } from '@rab/server/engine/worker-shared/maintenance-catalogue';
 import { resolveInviteAutoDeleteEnabled } from './queues/rab-maintenance/account-invite-cleanup.job';
 import { buildDispatchBindings, DISPATCH_SCAN_JOBS, resolveDispatchConfig, withGlobalDispatch } from './core/wake/dispatch-wiring';
 import { WorkerModule } from './worker.module';
@@ -863,6 +866,27 @@ async function bootstrap(): Promise<void> {
     refusalHold.onRefusal(() => notificationQueueMonitor.stop());
   }
 
+  // Owner decision 3a: the DURABLE audit shipping sweep (core/audit-ship/audit-ship-sweep.ts) — only with a sink. Every 5 min
+  // it re-ships committed security audit rows and pre-auth login failures after core.audit_ship_cursor straight from
+  // PostgreSQL to this process's sink: no Redis on the path, so a Redis that refuses writes cannot lose them. One sweeper at
+  // a time across replicas (the cursor row lock, SKIP LOCKED).
+  const auditShipSweeper =
+    auditSinkMode === 'none'
+      ? null
+      : new AuditShipSweeper({
+          sinkMode: auditSinkMode,
+          sink: securityMonitoring.sink,
+          withTransaction: (fn) => runtimeDataSource.transaction((manager) => fn(manager)),
+          organisationIds: () => organisationIds(runtimeDataSource),
+          runForOrganisation: (organisationId, fn) =>
+            runScopedForOrg(appContext.get(TenantContextService), organisationId, null, (manager) => fn(manager), { readOnly: true }),
+          logger,
+        });
+  if (auditShipSweeper) {
+    refusalHold.onRefusal(() => auditShipSweeper.stop());
+    logger.log('security audit events: durable sweep every 5 min from core.audit_ship_cursor (re-ships what the live copy may have missed)');
+  }
+
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
   // runtime role, HWS, Redis preflight, wake-listener identity, daily-check identity). Only now does any consumer or scan
   // Worker take a job. Never when held.
@@ -871,6 +895,7 @@ async function bootstrap(): Promise<void> {
     held: () => refusalHold.held,
     onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
   });
+  auditShipSweeper?.start(); // after the last start-up gate, like every job processor
   beat();
 
   // eslint-disable-next-line no-console
@@ -902,6 +927,7 @@ async function bootstrap(): Promise<void> {
       // Phase D: no new wake-up or claim run; the LISTEN session closes (its in-flight runs are runtime cycles → drained below).
       coordinator?.stop();
       notificationQueueMonitor?.stop();
+      await auditShipSweeper?.stop(); // the run in flight commits or rolls back on its own; no new run
       await wakeListener?.stop().catch(() => undefined);
       // AI Phase 1: in-flight AI turns stop calling the model now and finalise as AI_WORKER_INTERRUPTED (no partial re-run).
       const abortedTurns = aiTurns.abortAll();

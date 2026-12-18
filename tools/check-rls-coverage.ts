@@ -18,6 +18,7 @@ import {
 } from '../packages/rab-server/src/database/boot-checks/owner-login-posture';
 import { createPgClient, resolvePgEnvironment } from '../packages/rab-server/src/database/postgres';
 import { PREAUTH_FORCE_TABLES } from '../packages/rab-server/src/database/typeorm/core/preauth-force-sql';
+import { auditShipCursorProblems } from '../packages/rab-server/src/database/typeorm/core/audit-ship-cursor-sql';
 import { dispatchTriggerProblems } from '../packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql';
 import { dispatchNotifySettingProblems } from '../packages/rab-server/src/database/typeorm/core/security-posture';
 import type { Client } from 'pg';
@@ -64,8 +65,10 @@ const PREAUTH_FORCED_TABLES = new Set<string>(PREAUTH_FORCE_TABLES);
  * FORCE the owner-only policies (CURRENT_USER = rab_secure_owner) still apply to it, and the runtime logins are denied by a
  * RESTRICTIVE policy on top of holding no privilege. They are never on NOT_FORCED_ALLOWLIST: no pre-auth lookup reads them.
  * Part C3: hws_cutover_activation, the one-way "cutover active" sentinel (instance fact; public SELECT, crewflow-only INSERT).
+ * Owner decision 3a (AuditShipCursor1786724400000): audit_ship_cursor, the durable audit-shipping cursor; its exact state,
+ * guard triggers and effective privileges are checked below too (auditShipCursorProblems, the grant-parity check).
  */
-const FORCED_NON_TENANT_TABLES = ['deployment_identity', 'deployment_identity_history', 'upgrade_migration', 'hws_cutover_activation'] as const;
+const FORCED_NON_TENANT_TABLES = ['deployment_identity', 'deployment_identity_history', 'upgrade_migration', 'hws_cutover_activation', 'audit_ship_cursor'] as const;
 
 /**
  * F4 (Wave 1 lane S): every physical workspace schema (`^workspace_[0-9a-f]{32}$`, Hyper Workspace V1) is checked too —
@@ -490,6 +493,17 @@ async function main(): Promise<void> {
       console.error(`RLS coverage FAILED — the Worker login / dispatch pointer boundary drifted:
 `);
       for (const p of workerProblems) console.error(`  ${p}`);
+      console.error('');
+    }
+
+    // Owner decision 3a: the durable audit-shipping cursor — exact owner / RLS / policy / guard-trigger / function state and
+    // the runtime roles' effective privileges (none on the table; EXECUTE on the three definers through crewflow_app only).
+    const auditShip = await auditShipCursorProblems(async (sql) => (await client.query(sql)).rows);
+    if (auditShip.length > 0) {
+      failed = true;
+      console.error(`RLS coverage FAILED — the audit shipping cursor drifted from its reviewed state:
+`);
+      for (const p of auditShip) console.error(`  ${p}`);
       console.error('');
     }
 
