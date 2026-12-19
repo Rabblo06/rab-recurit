@@ -46,6 +46,9 @@ jobs:
         run: node packages/rab-e2e-testing/check-spec-coverage.mjs
       - name: AI e2e harness children get no test superuser URL (X1.8 / DBT-12)
         run: node --test packages/rab-e2e-testing/ai/run-ai-e2e-env.test.cjs
+      # BUG-001: the edge Worker's own tests (header stripping, the secret added, /rest/v1 only, no-store, SSE streaming).
+      - name: Edge Worker unit tests (packages/rab-edge; no network)
+        run: node --test 'packages/rab-edge/test/*.test.mjs'
       - name: System e2e helper self-tests (pdf-text on Chromium and react-pdf fixtures; no stack, no browser)
         run: npx playwright test -c packages/rab-e2e-testing/system/playwright.selftest.config.ts
 
@@ -154,8 +157,12 @@ jobs:
         run: npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
       - name: Build the API (the live stack runs dist/main.js, as deployed)
         run: npx nx build rab-server
-      - run: yarn playwright install --with-deps chromium
+      # BUG-001: the one-address journey runs in Chromium, Firefox and WebKit (live/run-live.sh, single stack).
+      - run: yarn playwright install --with-deps chromium firefox webkit
         working-directory: packages/rab-e2e-testing
+      # Chromium and Firefox resolve *.localhost to loopback themselves; WebKit asks the system resolver.
+      - name: Resolve issac.localhost to loopback (the single stack's web host)
+        run: echo '127.0.0.1 issac.localhost' | sudo tee -a /etc/hosts
       - uses: ./.github/actions/disposable-postgres
       # Owner-login architecture: the live API (dist/main.js) accepts only crewflow_owner, so the database is built the
       # owner-login way (provider SQL + migrate child + head-state checks), as a real install is.
@@ -166,7 +173,7 @@ jobs:
           NODE_ENV: test
           TWENTY_PG_CONTAINER: disposable-postgres
           TWENTY_CI_DB_FILE: ${{ runner.temp }}/e2e-live-database.env
-      - name: Live web specs (seed, API :3000 and :3999, Vite :5173 and :5174, real throttles)
+      - name: Live web specs (seed, API :3000, :3999 and :3997, Vite :5173 and :5174, the edge Worker on issac.localhost:5175, real throttles)
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/e2e-live-database.env"; set +a
