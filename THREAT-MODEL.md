@@ -14570,7 +14570,9 @@ Regression:   auth.service.single-connection.spec.ts and
   - *R6.* `NOTIFICATION_UNREAD_CACHE_ENABLED` is `false` by default in every compose file (the switch arrives with PR #439).
   - *R7 no CLIENT SETINFO.* Every ioredis client sets `disableClientInfo: true` (the three shared profiles and every ad-hoc
     client); `redis-client-info.spec.ts` scans the API and Worker sources and fails on a `new Redis(` without it. The
-    restricted user is not widened with `client|setinfo`. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
+    restricted user is not widened with `client|setinfo`; it is narrowed instead: both `default` and `crewflow` end with
+    `-client|setinfo` (owner decision 2026-12-19, option a), because `+@all` otherwise grants it (@connection/@slow).
+    `verify-digitalocean.cjs` and `compose-one-image.cjs` refuse an ACL without it, and the CI probe expects NOPERM. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
     QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
     command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
     error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR go through a CI-only `citest`

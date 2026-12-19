@@ -762,6 +762,8 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
     [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-flushall', a); if (i < e) c.splice(i, 1); }, /user crewflow: -flushall is missing/],
     [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-@dangerous', a); if (i < e) c.splice(i, 1); }, /user crewflow: -@dangerous is missing/],
     [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'default'); const i = c.indexOf('-keys', a); if (i < e) c.splice(i, 1); }, /user default: -keys is missing/],
+    // Owner decision 2026-12-19 (R7, option a): the app user never gets CLIENT SETINFO.
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-client|setinfo', a); if (i < e) c.splice(i, 1); }, /user crewflow: -client\|setinfo is missing/],
     // healthcheck: PING only.
     [(m) => { const c = cmdOf(m); const [a] = userGroup(m, 'healthcheck'); c.splice(c.indexOf('+ping', a), 0, '+info'); }, /user healthcheck: must be PING-only/],
     [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'healthcheck'); c.splice(a, e - a); }, /user healthcheck: missing/],

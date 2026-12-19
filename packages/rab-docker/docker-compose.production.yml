@@ -573,7 +573,8 @@ services:
     #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
     #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
     #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
-    #                uses. The app switches ioredis CLIENT SETINFO off (R7) instead of widening this.
+    #                uses, and never CLIENT SETINFO (owner decision 2026-12-19, option a: `-client|setinfo`; +@all would
+    #                otherwise grant it, it is in @connection/@slow). The app switches ioredis CLIENT SETINFO off (R7).
     #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
     # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
     # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
@@ -651,6 +652,7 @@ services:
       - '-flushdb'
       - '-keys'
       - '-swapdb'
+      - '-client|setinfo'
       - --user
       - crewflow
       - 'on'
@@ -673,6 +675,7 @@ services:
       - '-flushdb'
       - '-keys'
       - '-swapdb'
+      - '-client|setinfo'
       - --user
       - healthcheck
       - 'on'
