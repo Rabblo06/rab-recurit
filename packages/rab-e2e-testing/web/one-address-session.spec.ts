@@ -64,10 +64,23 @@ async function signOut(page: Page): Promise<void> {
   await expect(page).toHaveURL('/login');
 }
 
-/** A signed-in full page load (bootstraps through /auth/refresh). */
+/**
+ * A signed-in full page load (bootstraps through /auth/refresh). Waits for the page to go quiet first: Firefox aborts a
+ * reload issued while the app's own post-sign-in navigation is still in flight (NS_BINDING_ABORTED, seen in CI on
+ * 0704301e4). An aborted reload proved nothing, so it is issued again (never skipped) and the assertion is unchanged.
+ */
 async function reloadSignedIn(page: Page): Promise<void> {
-  await paceAuth('refresh', 2);
-  await page.reload();
+  await page.waitForLoadState('networkidle');
+  for (let attempt = 1; ; attempt++) {
+    await paceAuth('refresh', 2);
+    try {
+      await page.reload();
+      break;
+    } catch (error) {
+      if (attempt >= 2 || !/NS_BINDING_ABORTED/.test(String(error))) throw error;
+      await page.waitForLoadState('networkidle');
+    }
+  }
   await expectSignedIn(page);
 }
 
