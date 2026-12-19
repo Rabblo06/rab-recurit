@@ -120,6 +120,15 @@ export const REVIEWED_SECURE_TRIGGER_ATTACHMENTS: ReadonlyArray<{ fn: string; ta
     workspaceCopies: true,
     triggers: ['payroll_record_statement_pointer_del', 'payroll_record_statement_pointer_ins', 'payroll_record_statement_pointer_trunc', 'payroll_record_statement_pointer_upd'],
   },
+  // #432 transactional outbox (AuditShipOutbox1786724400000, SQL-REVIEW §85.9): AFTER INSERT on core.audit_log (owner
+  // crewflow) inserts one pending row into core.audit_ship_pending in the same transaction. core.audit_log exists in core
+  // only (no workspace copy). The login_history trigger needs no entry: rab_secure_owner owns core.login_history.
+  {
+    fn: 'core.audit_ship_enqueue_audit_row()',
+    table: 'audit_log',
+    workspaceCopies: false,
+    triggers: ['audit_log_ship_enqueue'],
+  },
 ];
 
 /**

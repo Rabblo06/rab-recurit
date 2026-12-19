@@ -194,6 +194,31 @@ jobs:
             }
             process.exit(bad);' "${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
           exit $status
+      # #432 (owner-approved, SQL-REVIEW §85.9a): T23 of the audit-ship outbox spec on every supported major, not only on
+      # ci-server's 16. The real claim function at a 100k backlog, calls 1-6 on one fresh connection (PG18's SQL-function
+      # plan cache makes calls 1-5 custom plans unless the function forces a generic one): each must use
+      # audit_ship_pending_claim_idx and finish in under 1 s. Only T23 is selected here (the rest of the spec runs on
+      # ci-server); the check below fails the step unless exactly that one test ran and passed.
+      - name: '#432 T23 audit-ship claim plan, calls 1-6 at 100k, on PostgreSQL ${{ matrix.pg }}'
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
+            packages/rab-server/src/__tests__/integration/audit-ship-outbox.integration.spec.ts -t 'T23 cost' \
+            --json "--outputFile=${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const r = require(process.argv[1]);
+            const all = r.testResults.flatMap((f) => f.assertionResults);
+            const t23 = all.filter((a) => a.title.startsWith("T23 "));
+            for (const a of t23) console.log(`${a.title.slice(0, 60)}...: ${a.status}`);
+            const ok = r.testResults.length === 1 && t23.length === 1 && t23[0].status === "passed" && all.every((a) => a.status !== "failed");
+            if (!ok) console.error("T23 did not run and pass exactly once on this major");
+            process.exit(ok ? 0 : 1);' "${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=1
+          exit $status
       - name: Lifecycle scenarios (owner login, the real migrate child; transition is covered by ci-migration-security owner-login)
         if: success() || failure()
         run: |

@@ -5830,6 +5830,8 @@ Each control below is tested. None of them prevents injection.
   commit and the publish; an owner-login holder can alter or delete an audit row before the Worker ships it; the frozen
   privileged-copy migration's two rows are never shipped. Delivery gaps are visible only as failed jobs in the admin
   panel's queue view and as missing lines in the log store.
+  Since #432 (perf/audit-ship-durable, see the "Durable off-host audit shipping" entry) a lost or refused live event is
+  shipped from PostgreSQL by the Worker's outbox sweep; the owner-login residual is unchanged.
 - A savepoint rollback that TypeORM sees (a nested `transaction()` / `queryRunner.rollbackTransaction()` on a savepoint)
   makes the AfterCommitPublisher drop EVERY pending audit event registered on that transaction — including events for
   rows that were written outside the savepoint and DID commit. This queue has no backstop scan (unlike the outbox
@@ -14469,3 +14471,78 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-19 — Durable off-host audit shipping: a transactional outbox (#432, branch perf/audit-ship-durable; core migration AuditShipOutbox1786724400000; SQL approved by the owner as SQL-REVIEW §85.9 with W1 (A), W2, W3, W8 and O1-O8)
+
+- **What changed:** the off-host security-event copy (X1.1) is no longer lost when Redis refuses or loses the live job.
+  It replaces the unmerged created_at cursor (AuditShipCursor, same timestamp), which could lose for good a row whose
+  transaction committed more than 10 minutes after its `created_at` while its live copy also failed.
+  - An AFTER INSERT trigger on `core.audit_log` (every action except the 158 frozen not-shipped actions, O1 (a): a new
+    or unclassified action IS enqueued) and one on `core.login_history` (`organisation_id IS NULL AND success = false`)
+    insert one row into `core.audit_ship_pending` **in the same transaction**. The pending row commits or rolls back with
+    its audit row, whatever the transaction's length, its `created_at`, or which code path wrote it (ORM, raw SQL, a
+    definer, a CLI). An error in the trigger fails the audited statement (fail closed).
+  - The live consumer deletes ("acks") the pending row after the sink ACCEPTED the event (O2 (a); `emit` now resolves
+    `true` only when the line was written). The pre-auth "API ack" happens in the Worker's pre-auth job (the API only
+    queues those events), by the login_history id.
+  - The Worker's sweep, in the shared maintenance slots of #431's window (W8: the business-scan fallback window, default
+    1800 s; 30 min when planning is off), claims pending rows at least 300 s old (O6) with `FOR UPDATE SKIP LOCKED`,
+    reads each audit row by id under its organisation's tenant context (READ ONLY; RLS unchanged), sends it, and deletes
+    the pending row only after the sink accepted it, all in one transaction (O7 (a)). A sink failure rolls back: the rows
+    stay pending. Batches repeat within a time budget per slot (O8, 5 min).
+  - A row that cannot be shipped (audit row unreadable, event cannot be built, login_history row gone) is kept, its
+    attempt counted (`defer`), and sinks behind healthy rows (O4 (a)). It is never dropped while a sink is configured.
+  - Status: `core.audit_ship_pending_status()` (aggregates only). The Worker logs ALERT when the oldest pending row is
+    over 2 h or any row is deferred, while a sink is configured (W3).
+  - Sink `none` (development and tests only; production refuses to start with it): the Worker only calls
+    `core.audit_ship_pending_purge_unshipped`, which deletes pending rows older than a hard 24 h floor written in the SQL
+    (O5 (a)). `core.audit_log` is never updated or deleted.
+  - A start-up gate (`audit-ship-triggers`, every API / Worker / CLI boot) refuses when either enqueue trigger is missing,
+    disabled (`D`), replica-only (`R`) or re-pointed.
+- **audit_log stays insert-only:** no column, no UPDATE, no DELETE, no new policy. "Pending" state lives in the separate
+  table.
+- **Dedupe:** unchanged. Every event carries the durable row id (`detail.auditLogId` / `detail.loginHistoryId`); the
+  sweep's copy also says `detail.reshipped: true`; the append-only sink keeps both lines and the log store dedupes by id.
+  With the live ack, a duplicate now happens only when the live copy and the sweep race (the sweep claims only rows
+  older than 300 s) or an ack fails.
+- **Table protection (W1 (A), W2):** `ENABLE` + `FORCE ROW LEVEL SECURITY` in the creating migration. Owner
+  `rab_secure_owner` (NOLOGIN). No table privilege and no EXECUTE grant for anyone: `crewflow`, `crewflow_app` and
+  `crewflow_worker` hold nothing (the cursor draft's `crewflow_app` grant is gone). A definer-only permissive policy
+  (`CURRENT_USER = 'rab_secure_owner'`) and a RESTRICTIVE `USING (false) WITH CHECK (false)` for the three runtime
+  roles. The runtime login `crewflow_owner` reaches the six callable definers only through its membership of
+  `rab_secure_owner` (verified by an effective-privilege check). A guard trigger (SECURITY INVOKER) refuses TRUNCATE and
+  every UPDATE except the defer definer's `attempts + 1` (superuser exempt). All nine functions: pinned
+  `search_path = pg_catalog, pg_temp`, schema-qualified, no dynamic SQL. One new
+  `REVIEWED_SECURE_TRIGGER_ATTACHMENTS` entry (the enqueue function fires as `rab_secure_owner` on `core.audit_log`,
+  which `crewflow` owns); `tools/check-rls-coverage.ts` checks the exact state (`auditShipOutboxProblems`); the posture
+  goldens (pg16/17/18 semantic, security posture) and `REVIEWED_MIGRATION_DRIFT` carry the exact lines.
+- **Tenant data in the pending table:** two ids (row and organisation), an action name and three timestamps; no audit
+  content. With no tenant context bound the runtime login sees zero rows (tested); `crewflow_app` gets 42501.
+- **Abuse cases considered (tested):** (a) the runtime login deletes, rewrites or truncates pending rows to suppress a
+  re-ship: SELECT / UPDATE / DELETE see no row (deny and definer-only policies), INSERT is refused by RLS, TRUNCATE by the
+  guard; each schema role gets 42501. (b) Two Worker replicas ship the same rows: SKIP LOCKED gives each row to one
+  sweep. (c) The sweep reads another tenant's rows: each organisation is read under its own tenant context. (d) A forged
+  `loginHistoryId` on a queue job: the consumer accepts only a UUID; the ack deletes at most that one pending row, which
+  the live copy just shipped. (e) A flood of failed logins: pending rows grow; the sweep drains them per slot within its
+  budget; the 2 h alert reports a real backlog. (f) Purge with a destination set: the Worker never calls it then, and
+  the SQL floor keeps anything younger than 24 h.
+- **Tests:** `audit-ship-outbox.integration.spec.ts` (server, real database: T1-T13, T21-T24 of the approved plan) and
+  `audit-ship-durable.integration.spec.ts` (worker, real database and a real Redis driven to OOM: T5 and T14-T20).
+  Unit: `audit-ship-sweep.spec.ts`, `audit-ship-trigger-gate.spec.ts`, handler, sink and catalogue specs.
+- **SECURITY TRADE-OFFS (for owner veto):**
+  1. *Definer-only policy, no tenant-scoped policy* on `core.audit_ship_pending`: the sweep must claim rows of every
+     organisation. A pending row holds ids, an action name and timestamps only; the audit content is read under the
+     row's own tenant context.
+  2. *Re-shipped failed-login reason is coarse.* `login_history` records no sub-reason, so a re-shipped password-path
+     failure always says `invalid_credentials`; an OAuth failure says `provider_sign_in_refused` without the provider's
+     code. The live copy carries the exact reason.
+  3. *Claim transaction held open while emitting* (O7 (a)): fine for stdout / file with batches of 200 and a keep-alive
+     under the 60 s idle limit; revisit with a lease column if a network sink is added.
+  4. *Extra write per security row:* one pending insert (and normally one delete by the live ack). Measured in T23.
+  5. *No backfill* (O3 (a)): rows from before the migration had the live copy only.
+  6. *Deleted organisation* (O4 (a)): `core.audit_log.organisation_id` is `ON DELETE CASCADE` (pre-existing, Later
+     item); its pending rows then stay deferred and alerted until an operator resolves them.
+- **Residual:** SQL running as the owner identity (`crewflow_owner`, a member of `rab_secure_owner`) can call the
+  definers directly: ack (delete) pending rows, so an event has only its live copy, or disable a trigger (the boot gate
+  refuses the next start, the posture monitor reports it). Same residual as G-05 / PT-01; neither can change
+  `core.audit_log`. The cluster superuser is exempt from the guard (fixtures, recovery).
