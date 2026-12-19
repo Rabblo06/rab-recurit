@@ -64,24 +64,52 @@ async function signOut(page: Page): Promise<void> {
   await expect(page).toHaveURL('/login');
 }
 
+// A navigation the browser itself abandoned because another one started (the app's own post-sign-in or cross-tab
+// sign-out navigation): Firefox reports NS_BINDING_ABORTED, Chromium a page that is no longer attached, both
+// "interrupted by another navigation". Seen in CI on 0704301e4 and c01c26bdd.
+const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed/;
+const FRESH_MARKER = '__e2eBeforeFullLoad';
+
 /**
- * A signed-in full page load (bootstraps through /auth/refresh). Waits for the page to go quiet first: Firefox aborts a
- * reload issued while the app's own post-sign-in navigation is still in flight (NS_BINDING_ABORTED, seen in CI on
- * 0704301e4). An aborted reload proved nothing, so it is issued again (never skipped) and the assertion is unchanged.
+ * A FULL page load of `page` (it bootstraps through /auth/refresh, up to 2 calls). The page is marked first; the caller's
+ * `expectFreshDocument` then proves a new document really loaded (the marker is gone), so retrying an abandoned reload
+ * never weakens what is asserted: a reload that did not happen cannot pass.
  */
-async function reloadSignedIn(page: Page): Promise<void> {
-  await page.waitForLoadState('networkidle');
+async function fullLoad(page: Page): Promise<void> {
   for (let attempt = 1; ; attempt++) {
+    await page.waitForLoadState('load');
+    await page.waitForLoadState('networkidle').catch(() => undefined);
     await paceAuth('refresh', 2);
     try {
-      await page.reload();
-      break;
+      await page.evaluate((marker) => {
+        (window as unknown as Record<string, unknown>)[marker] = true;
+      }, FRESH_MARKER);
+      // 'commit': the new document has replaced the old one; the expectations that follow wait for the app itself.
+      await page.reload({ waitUntil: 'commit' });
+      return;
     } catch (error) {
-      if (attempt >= 2 || !/NS_BINDING_ABORTED/.test(String(error))) throw error;
-      await page.waitForLoadState('networkidle');
+      if (attempt >= 3 || !ABANDONED_NAVIGATION.test(String(error))) throw error;
     }
   }
+}
+
+async function expectFreshDocument(page: Page): Promise<void> {
+  expect(await page.evaluate((marker) => (window as unknown as Record<string, unknown>)[marker], FRESH_MARKER)).toBeUndefined();
+}
+
+/** A signed-in full page load: still signed in afterwards. */
+async function reloadSignedIn(page: Page): Promise<void> {
+  await fullLoad(page);
   await expectSignedIn(page);
+  await expectFreshDocument(page);
+}
+
+/** A full page load after the session ended: the sign-in screen. */
+async function reloadSignedOut(page: Page): Promise<void> {
+  await fullLoad(page);
+  await expect(page).toHaveURL('/login');
+  await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
+  await expectFreshDocument(page);
 }
 
 /** Every session cookie the browser holds for the web host (a Path=/rest/v1 cookie is not listed for the URL "/"). */
@@ -105,9 +133,7 @@ test(`sign in, reload, still signed in, sign out (${TOPOLOGY})`, async ({ page, 
 
   // Sign out, then a reload stays signed out: the server revoked the session.
   await signOut(page);
-  await paceSignedOutPageLoad();
-  await page.reload();
-  await expect(page).toHaveURL('/login');
+  await reloadSignedOut(page);
   expect(await sessionCookies(context, webHost)).toEqual([]);
 
   // One address: every API call went to the page's own origin.
@@ -145,10 +171,9 @@ test(`two tabs share the session; signing out in one signs the other out (${TOPO
   await expectSignedIn(second);
 
   await signOut(page);
-  // The second tab's next full load finds no session.
-  await paceSignedOutPageLoad();
-  await second.reload();
-  await expect(second).toHaveURL('/login');
+  // The second tab's next full load finds no session (the app may already have moved it to /login by itself; the full
+  // load is still made and proven).
+  await reloadSignedOut(second);
 });
 
 test(`sign out, then sign in as someone else: the new session is the new user's (${TOPOLOGY})`, async ({ page, context, baseURL }) => {

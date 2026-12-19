@@ -5,7 +5,7 @@ import 'reflect-metadata';
 // X-Crewflow-Proxy-Secret; production cookies are host-only `__Host-` cookies on the workspace address. Booted in edge
 // mode (CREWFLOW_EDGE_PROXY_SECRET set, validated once at load) with host routing, registry trust, the login handoff and
 // the `__Host-` prefix on, and a test base domain. Real Postgres (host-label functions, sessions), real Redis.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 const EDGE_SECRET = randomBytes(32).toString('hex');
 const ORIGINAL = Object.fromEntries(
@@ -39,6 +39,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { isWellFormedWebSessionToken, WEB_SESSION_TOKEN_PREFIX } from '../../engine/core-modules/auth/constants/web-session-cookie.constants';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 const RUN = integrationTestDatabaseReady();
@@ -258,12 +259,26 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
     });
 
     it('an absolutely expired session is refused through the edge (401), however recently it was used', async () => {
-      const { cookie, sid } = await edgeSession(a, labelA);
-      await owner.query(
-        `UPDATE core.user_session SET created_at = now() - interval '181 days', last_seen_at = now(), idle_expires_at = NULL, absolute_expires_at = now() - interval '1 minute' WHERE id = $1`,
-        [sid],
-      );
-      expect((await meViaEdge(labelA, cookie)).status).toBe(401);
+      // absolute_expires_at and created_at are immutable after creation (user_session guard trigger), so the expired
+      // session is CREATED expired: a copy of a real edge-issued session row (same user, organisation, workspace,
+      // target and security version) under a fresh cookie, created 181 days ago, used just now. A twin whose deadline
+      // is still ahead proves the copy is an otherwise valid session, so the 401 is the absolute deadline and nothing else.
+      const { sid } = await edgeSession(a, labelA);
+      const backdated = async (absolute: string): Promise<string> => {
+        const token = `${WEB_SESSION_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+        expect(isWellFormedWebSessionToken(token)).toBe(true);
+        await owner.query(
+          `INSERT INTO core.user_session (id, organisation_id, user_id, workspace_id, application_target, user_agent, created_at, last_seen_at, idle_expires_at, absolute_expires_at, security_version, web_session_token_hash, auth_provider)
+           SELECT $2, organisation_id, user_id, workspace_id, application_target, user_agent, now() - interval '181 days', now(), NULL, ${absolute}, security_version, $3, auth_provider
+           FROM core.user_session WHERE id = $1`,
+          [sid, randomUUID(), createHash('sha256').update(token).digest('hex')],
+        );
+        return `${SESSION}=${token}`;
+      };
+      const stillValid = await backdated(`now() + interval '1 day'`);
+      expect((await meViaEdge(labelA, stillValid)).status).toBe(200);
+      const expired = await backdated(`now() - interval '1 minute'`);
+      expect((await meViaEdge(labelA, expired)).status).toBe(401);
     });
 
     it('a platform admin session issued through the edge carries the strict policy (30 min idle, 24 h absolute) and closes after 30 idle minutes', async () => {
