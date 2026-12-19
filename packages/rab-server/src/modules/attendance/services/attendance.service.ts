@@ -37,7 +37,6 @@ import { FieldPolicyService } from '../../identity/member-access/field-policy.se
 import { ResourceScope, ResourceScopeService } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
-import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
 import { attendanceAudience } from '../../../engine/core-modules/realtime/realtime-recipients';
 import { isLegacyUnpagedRequest, KeysetPaginationDto, keysetSkipTake, LEGACY_UNPAGED_LIMIT, paginationSkipTake } from '../../../engine/dto/pagination.dto';
@@ -1057,8 +1056,7 @@ export class AttendanceService {
       const page = legacy ? { data: keys, nextCursor: null } : keysetPage(keys, take, (k) => ({ t: k.keyset_ts, i: k.id }));
       // Key by key (fenced LATERAL, one primary-key lookup each) with JIT off for this transaction, as in
       // OfferService.listMine (measured: ~12 ms of execution behind ~240 ms of JIT compilation for 500 rows).
-      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); no request value reaches this statement.
-      if (page.data.length) await manager.query(`SELECT ${JIT_OFF_SET_CONFIG}`);
+      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
@@ -1149,8 +1147,7 @@ export class AttendanceService {
       // the RLS sub-plans inflate every estimate here past jit_above_cost, and compiling (~0.14-0.24 s per statement,
       // measured, plus LLVM memory in every backend) can never pay off for a page of 50. Planner setting only: no RLS,
       // role, scope or search_path change.
-      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); no request value reaches this statement.
-      await manager.query(`SELECT ${JIT_OFF_SET_CONFIG}`);
+      await manager.query(`SELECT set_config('jit', 'off', true)`);
 
       // Owner decision 60 (21 Nov): the exact total is counted for page 1 only. Counting every matching row was 9% of
       // database time at the load-test spike, and a later page only needs to know whether another page follows, which

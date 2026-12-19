@@ -44,7 +44,6 @@ import { approverAudience, offerAudience, shiftAudience } from '../../../engine/
 import { ResourceScope, ResourceScopeService } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
-import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { isLegacyUnpagedRequest, keysetSkipTake, LEGACY_UNPAGED_LIMIT, paginationSkipTake } from '../../../engine/dto/pagination.dto';
 import { decodeOptionalKeysetCursor, keysetBeforeSql, keysetPage, keysetTimestampSql } from '../../../engine/dto/keyset-cursor';
@@ -601,8 +600,7 @@ export class OfferService {
       // estimates (with `o.id = ANY(<500 ids>)` it went back to starting from the venues). JIT off for this transaction
       // only: the RLS sub-plans inflate the estimate past jit_above_cost, and compiling (~0.2 s measured) can never pay
       // off for a few hundred primary-key lookups.
-      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); no request value reaches this statement.
-      if (page.data.length) await manager.query(`SELECT ${JIT_OFF_SET_CONFIG}`);
+      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
