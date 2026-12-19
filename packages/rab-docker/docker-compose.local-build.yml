@@ -87,6 +87,9 @@ services:
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -164,6 +167,9 @@ services:
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

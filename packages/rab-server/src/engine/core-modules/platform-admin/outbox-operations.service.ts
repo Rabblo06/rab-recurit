@@ -320,7 +320,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
   private queue(name: string): Queue {
     let queue = this.queues.get(name);
     if (!queue) {
-      this.queueConnection ??= new Redis(queueRedisUrlOf(this.env), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true });
+      this.queueConnection ??= new Redis(queueRedisUrlOf(this.env), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true, disableClientInfo: true });
       this.queueConnection.on('error', () => undefined);
       // ProducerRedisConnection: closing this queue while its lazy client is still connecting never leaks an unhandled 'error'.
       queue = new Queue(name, { connection: this.queueConnection }, ProducerRedisConnection);

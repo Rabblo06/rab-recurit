@@ -381,6 +381,9 @@ services:
       # The env validator refuses event without global, so the API takes the same pair (its claim mode is otherwise unused).
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       # Workspace host routing + registry-backed origin trust — DEVELOPMENT ONLY (waves 2+3 integration, owner-approved dev
       # rollout 2026-10-23; WAVE3_LANE_H_REPORT.md §6). Open http://<label>.localhost:5173 (Chrome/Edge resolve *.localhost
       # to loopback); the front proxies /rest same-origin (VITE_API_PROXY_TARGET below), so the API sees that Host. Origin
@@ -500,6 +503,9 @@ services:
       WORKER_SCHEDULER: bullmq
       BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       # Same workspace-host pair as the server (DEVELOPMENT ONLY): the shared validator refuses origin trust without host
       # routing, and the worker builds workspace-aware invitation links from the base domain.
       WORKSPACE_BASE_DOMAIN: localhost:5173

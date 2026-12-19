@@ -36,11 +36,22 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
   const http = () => request(app.getHttpServer());
   const cookie = (session: string) => ({ Cookie: `crewflow_session=${session}`, Origin: ORIGIN });
   const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+  // SCAN, never KEYS: this suite also runs as the restricted `crewflow` ACL user (KEYS is denied; owner answers R1/R2).
+  const authctxKeys = async (): Promise<string[]> => {
+    const found: string[] = [];
+    let cursor = '0';
+    do {
+      const [next, batch] = await redis.scan(cursor, 'MATCH', 'crewflow:test:authctx:*', 'COUNT', 500);
+      cursor = next;
+      found.push(...batch);
+    } while (cursor !== '0');
+    return found;
+  };
 
   beforeAll(async () => {
     process.env.USER_SESSION_CACHE_ENABLED = 'true';
     process.env.AUTH_CONTEXT_CACHE_ENABLED = 'true';
-    redis = new Redis(process.env.REDIS_URL!);
+    redis = new Redis(process.env.REDIS_URL!, { disableClientInfo: true });
     const { AppModule } = await import('../../app.module');
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
@@ -72,7 +83,7 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
     expect(await redis.exists(`crewflow:test:usersession:${sha256(victimSession)}`)).toBe(1);
-    expect((await redis.keys('crewflow:test:authctx:*')).length).toBeGreaterThan(0);
+    expect((await authctxKeys()).length).toBeGreaterThan(0);
   });
 
   it('cache 1: a forged entry mapping an attacker-chosen cookie to the victim’s LIVE session is refused (401)', async () => {
@@ -89,7 +100,7 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
 
   it('cache 2: a forged snapshot under the CURRENT version key claiming platform admin is ignored — no privilege is granted', async () => {
     expect((await http().get('/rest/v1/admin/organisations').set(cookie(victimSession))).status).toBe(403);
-    const keys = await redis.keys('crewflow:test:authctx:*');
+    const keys = await authctxKeys();
     expect(keys.length).toBeGreaterThan(0);
     const forged = {
       accountStatus: 'active', mustResetPassword: false, roles: ['manager'], isPlatformAdmin: true,
@@ -98,7 +109,7 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     // `/auth/me` reports the SNAPSHOT's own isPlatformAdmin (PlatformAdminGuard re-checks PostgreSQL separately), so it shows
     // directly whether a forged snapshot was trusted. Both the legacy plain format and an envelope with a made-up MAC are tried.
     for (const forge of [(k: string) => JSON.stringify(forged), (k: string) => JSON.stringify({ d: JSON.stringify(forged), m: k.length ? 'ab'.repeat(32) : '' })]) {
-      for (const key of await redis.keys('crewflow:test:authctx:*')) await redis.set(key, forge(key), 'EX', 300);
+      for (const key of await authctxKeys()) await redis.set(key, forge(key), 'EX', 300);
       const me = await http().get('/rest/v1/auth/me').set(cookie(victimSession));
       expect(me.status).toBe(200);
       expect(me.body.isPlatformAdmin).toBe(false);
@@ -144,14 +155,15 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
     expect(await redis.exists(sessionKey(revoked))).toBe(1);
     expect(await redis.exists(sessionKey(victimSession))).toBe(1);
-    expect((await redis.keys('crewflow:test:authctx:*')).length).toBeGreaterThan(0);
+    expect((await authctxKeys()).length).toBeGreaterThan(0);
     const auditsBefore = (await flushAudits(org)).length;
 
     // ABUSE: an actor who is not an active platform admin, and a platform admin naming a foreign organisation, are refused
     // before Redis is touched: both keys survive and no audit row is written anywhere.
-    await expect(command.run(['usersession'], { actorEmail: victim.email.toLowerCase(), organisation: org })).rejects.toThrow(/not an active platform admin/);
-    await expect(command.run(['usersession'], { actorEmail: admin.email, organisation: foreignOrg.id })).rejects.toThrow(/not the actor's own organisation/);
-    await expect(command.run(['*'], { actorEmail: admin.email, organisation: org })).rejects.toThrow();
+    await expect(command.run(['usersession'], { actorEmail: victim.email.toLowerCase(), organisation: org, environment: 'test' })).rejects.toThrow(/not an active platform admin/);
+    await expect(command.run(['usersession'], { actorEmail: admin.email, organisation: foreignOrg.id, environment: 'test' })).rejects.toThrow(/not the actor's own organisation/);
+    await expect(command.run(['*'], { actorEmail: admin.email, organisation: org, environment: 'test' })).rejects.toThrow();
+    await expect(command.run(['usersession'], { actorEmail: admin.email, organisation: org, environment: 'production' })).rejects.toThrow(/does not match this process's NODE_ENV/); // R4
     expect(await redis.exists(sessionKey(revoked))).toBe(1);
     expect(await redis.exists(sessionKey(victimSession))).toBe(1);
     expect(await flushAudits(org)).toHaveLength(auditsBefore);
@@ -161,15 +173,15 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     const printed: string[] = [];
     const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void printed.push(args.map(String).join(' ')));
     try {
-      await command.run(['usersession'], { actorEmail: admin.email, organisation: org });
-      await command.run(['authctx'], { actorEmail: admin.email, organisation: org });
+      await command.run(['usersession'], { actorEmail: admin.email, organisation: org, environment: 'test' });
+      await command.run(['authctx'], { actorEmail: admin.email, organisation: org, environment: 'test' });
     } finally {
       spy.mockRestore();
     }
     expect(printed.join('\n')).not.toContain(process.env.REDIS_URL!);
     expect(await redis.exists(sessionKey(revoked))).toBe(0);
     expect(await redis.exists(sessionKey(victimSession))).toBe(0);
-    expect(await redis.keys('crewflow:test:authctx:*')).toHaveLength(0);
+    expect(await authctxKeys()).toHaveLength(0);
     const audits = (await flushAudits(org)).slice(auditsBefore);
     expect(audits).toHaveLength(2);
     expect(audits.map((a) => a.actor_user_id)).toEqual([admin.userId, admin.userId]);

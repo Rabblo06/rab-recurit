@@ -53,7 +53,7 @@ export class AiTurnQueueService implements OnModuleDestroy {
   private readonly queue: Queue<AiJobDataV2>;
 
   constructor(env: EnvironmentService) {
-    // Fail fast: exactly the four values of QUEUE_PRODUCER_REDIS_OPTIONS (D-Q1 reads them from there; unchanged), with the
+    // Fail fast: QUEUE_PRODUCER_REDIS_OPTIONS (D-Q1 reads its four timeout values from there; R7 adds disableClientInfo), with the
     // client's own 'error' absorbed (createQueueProducerConnection). ProducerRedisConnection: a queue closed while the
     // client is still making a connect attempt can never leak an unhandled 'error' (queue-producer-connection.ts).
     this.connection = createQueueProducerConnection(queueRedisUrlOf(env));

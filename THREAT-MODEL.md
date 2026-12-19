@@ -14542,6 +14542,40 @@ Regression:   auth.service.single-connection.spec.ts and
     (`REDISCLI_AUTH`) and command line (`--requirepass`); anyone who can run `docker inspect` on the host can read it.
     Redis replaces its process title, so `ps` inside other containers does not show it. That host-level reader can
     already read every env file.
+- **Phase 3 (owner answers 2026-12-19, R1-R7), superseding parts of Phase 2 above:**
+  - *R1 / R2 ACL users in the OpenShip production compose.* `docker-compose.production.yml`'s `rab-redis` no longer uses
+    `requirepass`. It defines the ACL users of `digitalocean/env/redis-users.acl.example` as `--user` config directives on
+    the `redis-server` command line (an OpenShip host has no secret directory to mount an ACL file from): `default` ON
+    (decision 25.3) with the SHA-256 of 32 random bytes made by the entrypoint at every start and never kept; `crewflow`
+    (the app user of `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379`) by `CREWFLOW_REDIS_PASSWORD_SHA256` only, so the
+    plain password never enters the Redis container; `healthcheck` PING-only (`REDISCLI_AUTH=healthcheck`, not a secret).
+    `crewflow` and `default` carry `+@all -@admin -@dangerous +info` plus the five CLIENT subcommands BullMQ uses, minus
+    FLUSHALL, FLUSHDB, KEYS and SWAPDB (CONFIG, DEBUG, SHUTDOWN, ACL are in `@admin`/`@dangerous`). Fail closed: the
+    entrypoint exits 64 before Redis starts when the hash is missing or not 64 lower-case hex characters; compose's `:?`
+    also refuses to render without it; a hash that does not match the password leaves the API and the Worker unable to
+    log in. `--protected-mode yes`, AOF everysec, noeviction, 512mb, no published port, and the image pinned by digest
+    (`${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:...}`). `compose-one-image.cjs` (`productionRedisAclProblems`) renders
+    the `--user` groups and runs `verify-digitalocean.cjs`'s `lintRedisAcl` on them, so this file and the DigitalOcean ACL
+    file are held to the same rules, and refuses `--requirepass`/`--aclfile`, a committed hash, a tag image, a missing
+    flag, a changed entrypoint, the plain password in the Redis environment and a REDIS_URL without the `crewflow` user.
+  - *R3 password on every network host.* Production now REFUSES to start when a non-loopback Redis host (a compose service
+    name such as `rab-redis`, RFC 1918, link-local, or public) has no password or one shorter than 32 characters. Only
+    `localhost`, `::1` and dotted-decimal `127.x.x.x` keep the start-up warning. Replaces X1.6's "warning only".
+  - *R4 cache:flush environment.* `cache:flush` needs `--environment <name>` equal to the process's `NODE_ENV`; a missing or
+    different value (case included) is refused before Redis or the database is contacted, so a command pointed at the
+    wrong stack does nothing.
+  - *R6.* `NOTIFICATION_UNREAD_CACHE_ENABLED` is `false` by default in every compose file (the switch arrives with PR #439).
+  - *R7 no CLIENT SETINFO.* Every ioredis client sets `disableClientInfo: true` (the three shared profiles and every ad-hoc
+    client); `redis-client-info.spec.ts` scans the API and Worker sources and fails on a `new Redis(` without it. The
+    restricted user is not widened with `client|setinfo`. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
+    QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
+    command line and fails on any ACL denial recorded in `ACL LOG`.
+  - *Security trade-off (for the owner to veto):* the app user's SHA-256 sits in the Redis container's environment, so
+    whoever can run `docker inspect` on the host reads it. It is a hash of a 32+ character random password (not
+    reversible in practice), and that host-level reader can already read the plain password in the API's environment.
+    The entrypoint removes it from the environment Redis itself runs with.
+  - *Residual:* there is no admin ACL user in production (no ACL LOG, CONFIG or INFO-only operator login); operations
+    that need one are a reviewed, temporary change, as on DigitalOcean (`ops` off).
 - **Residual risk:** "private" trusts the deployment's network: a single-label host name resolves through the container
   network's DNS, and an RFC 1918 address may still be shared with other tenants of a VPC. A compose service name that a
   hostile container on the same network could claim is outside this rule (the compose network is the boundary).

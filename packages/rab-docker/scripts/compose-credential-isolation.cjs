@@ -129,6 +129,8 @@ const DUMMY_ENV = {
   CREWFLOW_QA_DB_APP_PASSWORD: APP_SENTINEL_PASSWORD,
   // Owner decision 5a: the bundled Redis password (production, local-build, QA and dev compose files), a synthetic marker.
   CREWFLOW_REDIS_PASSWORD: 'SENTINELREDISPW5a0c1e7b9d3f2468ac', // gitleaks:allow (synthetic marker, not a credential)
+  // Owner answers 2026-12-19 R2 (a): production's rab-redis gets the SHA-256 of the Redis password (64 hex), never the password.
+  CREWFLOW_REDIS_PASSWORD_SHA256: '5e'.repeat(32),
 };
 
 let failures = 0;

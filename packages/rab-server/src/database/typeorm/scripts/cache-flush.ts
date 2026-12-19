@@ -50,7 +50,7 @@ export function assertCacheFlushRequest(
 ): { namespace: FlushableCacheNamespace; env: string } {
   const resolved = assertFlushableNamespace(namespace);
   if (!allowed.includes(resolved)) {
-    throw new CacheFlushError(`cache namespace "${resolved}" is not flushable here (allowed: ${allowed.join(', ')}); use the audited CLI: cache:flush ${resolved} --actor-email <platform admin> --organisation <their organisation id>.`);
+    throw new CacheFlushError(`cache namespace "${resolved}" is not flushable here (allowed: ${allowed.join(', ')}); use the audited CLI: cache:flush ${resolved} --environment <NODE_ENV> --actor-email <platform admin> --organisation <their organisation id>.`);
   }
   return { namespace: resolved, env: assertCacheEnvName(env.NODE_ENV) };
 }
@@ -73,7 +73,7 @@ export async function runCacheFlush(
   if (bullmqKeyPrefixes(envName, env.BULLMQ_PREFIX).some((q) => q.startsWith(prefix) || prefix.startsWith(q))) {
     throw new CacheFlushError(`BULLMQ_PREFIX overlaps the ${resolved} cache namespace; refusing to flush (queue keys could match).`);
   }
-  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1, connectTimeout: 5_000, enableOfflineQueue: false });
+  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1, connectTimeout: 5_000, enableOfflineQueue: false, disableClientInfo: true });
   // Connection errors are reported by the awaited calls below (never the URL); no unhandled 'error' event.
   redis.on('error', () => undefined);
   try {
@@ -102,7 +102,7 @@ export async function runCacheFlush(
 if (require.main === module) {
   const arg = process.argv.find((a) => a.startsWith('--namespace='));
   // Owner decision 6: this unaudited standalone entry keeps its Phase B scope, entitycache only (an epoch bump that deletes
-  // nothing). Every other namespace goes through the audited CLI, `cache:flush <namespace> --actor-email ... --organisation ...`.
+  // nothing). Every other namespace goes through the audited CLI, `cache:flush <namespace> --environment ... --actor-email ... --organisation ...`.
   // eslint-disable-next-line no-console
   runCacheFlush(arg ? arg.slice('--namespace='.length) : 'entitycache', process.env, console.log, ['entitycache']).then(
     () => process.exit(0),

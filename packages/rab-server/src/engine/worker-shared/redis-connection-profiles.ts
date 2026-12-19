@@ -23,6 +23,10 @@ import { isProductionRuntime } from '../core-modules/throttler/rate-limit-bypass
  * in queue-producer-connection.ts.
  *
  * Never log a Redis URL or a password: every helper here returns names and reasons only.
+ *
+ * Owner decision R7 (2026-12-19): every client sets `disableClientInfo: true`, so ioredis sends no CLIENT SETINFO on
+ * connect. The restricted ACL user (`crewflow`) does not allow it; ioredis would swallow the NOPERM but fill ACL LOG. It
+ * is switched off here instead of widening the user (redis-client-info.spec.ts checks every client construction).
  */
 export const REQUEST_PATH_CACHE_REDIS_OPTIONS: Readonly<RedisOptions> = Object.freeze({
   enableOfflineQueue: false,
@@ -31,6 +35,7 @@ export const REQUEST_PATH_CACHE_REDIS_OPTIONS: Readonly<RedisOptions> = Object.f
   commandTimeout: 150,
   lazyConnect: false,
   retryStrategy: (times: number) => Math.min(times * 200, 2_000),
+  disableClientInfo: true,
 });
 
 /** Profile (b) for a NEW connection (the Worker's main BullMQ connection). */
@@ -38,6 +43,7 @@ export const QUEUE_CONNECTION_REDIS_OPTIONS: Readonly<RedisOptions> = Object.fre
   maxRetriesPerRequest: null,
   enableReadyCheck: true,
   enableOfflineQueue: true,
+  disableClientInfo: true,
 });
 
 /**
@@ -106,6 +112,18 @@ export function isPrivateRedisHost(hostname: string): boolean {
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host) && !/^\d+$/.test(host);
 }
 
+/**
+ * Loopback only (owner decision R3, 2026-12-19): `localhost`, 127.0.0.0/8 written as four plain decimal octets, or ::1.
+ * Nothing else: a Compose service name, RFC 1918 and link-local are private but NOT loopback.
+ */
+export function isLoopbackRedisHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '::1') return true;
+  if (/(?:^|\.)0\d/.test(host)) return false; // octal forms (security review L1), never loopback
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  return v4 !== null && Number(v4[1]) === 127 && v4.slice(2).every((n) => Number(n) <= 255);
+}
+
 /** ::1 (loopback) and fe80::/10 (link-local) only. `host` is the bracket-less, lower-case literal. */
 function isPrivateIpv6(host: string): boolean {
   if (host.includes('%')) return false; // a zone id: never produced by WHATWG URL; refuse rather than guess
@@ -128,11 +146,13 @@ type RedisUrlName = 'REDIS_URL' | 'REDIS_QUEUE_URL';
  *  - not a redis:// or rediss:// URL, or surrounded by whitespace           → refused (every environment: redisUrlShapeProblem)
  *  - a query parameter other than `family`                                   → refused (ioredis turns `?tls=` into a TLS
  *                                                                              option, so a query string could switch TLS off)
- *  - PUBLIC host (anything outside isPrivateRedisHost) without a password    → refused
- *  - PUBLIC host over plain redis://                                         → refused (password AND TLS are both required)
+ *  - LOOPBACK host (isLoopbackRedisHost) with no or a short password       → accepted, with a boot WARNING
+ *                                                                              (redisUrlProductionWarning)
+ *  - ANY OTHER host (Compose service names, RFC 1918 and link-local included) without a password, or with one shorter
+ *    than REDIS_PASSWORD_MIN_LENGTH                                          → refused (owner decision R3, 2026-12-19;
+ *                                                                              replaces X1.6)
+ *  - PUBLIC host (anything outside isPrivateRedisHost) over plain redis://   → refused (password AND TLS are both required)
  *  - PUBLIC host while NODE_TLS_REJECT_UNAUTHORIZED=0                        → refused (TLS without certificate checking)
- *  - PRIVATE host without a password                                         → accepted, with a boot WARNING
- *                                                                              (redisUrlProductionWarning), never a refusal
  * ioredis turns TLS on only for a value that starts with the lower-case `rediss://` (Redis.js `arg.startsWith("rediss://")`),
  * while WHATWG URL lower-cases the scheme, so the check reads the literal prefix, not `url.protocol`. TLS certificate
  * checking is ioredis' and Node's default (`tls.connect` verifies the chain and the host name); this code never passes a
@@ -148,10 +168,15 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
   if (unexpected.length > 0) {
     return `${name} carries a query parameter other than "family". Production refuses it: ioredis copies every query parameter into its connection options (a "tls" parameter can switch TLS off). Remove the query string.`;
   }
-  if (isPrivateRedisHost(url.hostname)) return null;
-  if (url.password.length === 0) {
-    return `${name} points at a public Redis host (not a Compose service name, loopback, RFC 1918 or link-local address) and carries no password. Production refuses it: a public Redis needs a password AND rediss:// with certificate checking, or use the bundled rab-redis on the Compose network.`;
+  if (isLoopbackRedisHost(url.hostname)) return null; // loopback: a missing or short password only warns (R3)
+  const passwordLength = redisUrlPasswordLength(url);
+  if (passwordLength === 0) {
+    return `${name} carries no password and its host is not loopback. Production refuses it (owner decision R3): every Redis reached over a network, the Compose service rab-redis included, needs a password of ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (CREWFLOW_REDIS_PASSWORD in the compose files).`;
   }
+  if (passwordLength < REDIS_PASSWORD_MIN_LENGTH) {
+    return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters and its host is not loopback. Production refuses it (owner decision R3): use ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (openssl rand -hex 32).`;
+  }
+  if (isPrivateRedisHost(url.hostname)) return null;
   if (!value.startsWith('rediss://')) {
     return `${name} points at a public Redis host over plain redis://, so its password and every cached session and queue payload cross that network unencrypted. Production refuses it: use rediss:// (lower case; TLS with certificate checking), or the bundled rab-redis on the Compose network.`;
   }
@@ -164,26 +189,36 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
 /** The shortest Redis password the owner accepts (decision 5a: 32+ random characters). */
 export const REDIS_PASSWORD_MIN_LENGTH = 32;
 
+/** The decoded password length of a Redis URL (the raw length when it cannot be decoded). */
+function redisUrlPasswordLength(url: URL): number {
+  try {
+    return decodeURIComponent(url.password).length;
+  } catch {
+    return url.password.length;
+  }
+}
+
 /**
- * Production boot WARNINGS for one Redis URL (owner decision 5d): a private host without a password, and a password shorter
- * than REDIS_PASSWORD_MIN_LENGTH. Never a refusal (X1.6: a passwordless Redis on the private network is an accepted risk).
- * Variable name and the rule only.
+ * Production boot WARNINGS for one Redis URL: a LOOPBACK host without a password, or with one shorter than
+ * REDIS_PASSWORD_MIN_LENGTH (owner decision R3, 2026-12-19: on any other host that is a refusal,
+ * redisUrlProductionProblem). Variable name and the rule only.
  */
 export function redisUrlProductionWarning(name: RedisUrlName, value: string | undefined): string | null {
   if (value === undefined || value.trim() === '' || redisUrlShapeProblem(name, value)) return null;
   const url = new URL(value);
+  if (!isLoopbackRedisHost(url.hostname)) return null; // refused, not warned, by redisUrlProductionProblem
   if (url.password.length === 0) {
-    return `${name} carries no password: this Redis is protected only by the private network it runs on (accepted risk, owner decision X1.6 / 5d). Set a 32+ character password (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+    return `${name} carries no password: this loopback Redis is protected only by the machine it runs on (owner decision R3: allowed on loopback only). Set a 32+ character password (CREWFLOW_REDIS_PASSWORD in the compose files).`;
   }
-  if (decodeURIComponent(url.password).length < REDIS_PASSWORD_MIN_LENGTH) {
+  if (redisUrlPasswordLength(url) < REDIS_PASSWORD_MIN_LENGTH) {
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters. Use 32+ random characters (openssl rand -hex 32).`;
   }
   return null;
 }
 
 /**
- * Step 6, owner decision 5d: the production Redis WARNINGS (a private Redis without a password, a password shorter than 32
- * characters) — logged once at boot by the API and the Worker, never a refusal. Empty outside a production runtime. Names
+ * Step 6, owner decisions 5d / R3: the production Redis WARNINGS (a loopback Redis without a password, or with one shorter
+ * than 32 characters) — logged once at boot by the API and the Worker, never a refusal. Empty outside a production runtime. Names
  * and rules only.
  */
 export function redisProductionWarnings(raw: Record<string, string | undefined>): string[] {

@@ -272,6 +272,9 @@ x-crewflow-optional-env: &optional-env
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
+  # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+  # with PR #439; an unknown key is ignored until then).
+  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
   # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
   # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}
@@ -554,22 +557,140 @@ services:
     cpus: ${CREWFLOW_POSTGRES_CPUS:-2}
 
   rab-redis:
-    image: redis:7-alpine
+    # redis:7-alpine (7.4.12) by its multi-platform INDEX digest, read 2026-11-18: the same digest as .github/ci-images/redis
+    # and the CI Redis services (Dependabot renews them together). CREWFLOW_REDIS_IMAGE may name another redis image, by digest
+    # only (scripts/compose-one-image.cjs refuses a tag). A bump is a reviewed change of this line, never a tag.
+    image: ${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
     # AOF (fsync every second) + noeviction (an evicting policy can drop BullMQ jobs and locks) + an explicit maxmemory sized
-    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps; 256mb default). No ACL file here: a
-    # platform without a host secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished
-    # (docker-compose.image.yml has the ACL; X1.6).
-    # Owner decisions 5a-5c: a 32+ character password (requirepass; Redis replaces its process title, so `ps` does not show it),
-    # AOF fsync every second, noeviction, and maxmemory 512mb. At the limit Redis REFUSES writes (OOM error), never evicts.
-    command: ["redis-server", "--requirepass", "${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction", "--maxmemory", "${CREWFLOW_REDIS_MAXMEMORY:-512mb}"]
-    # The health check authenticates through REDISCLI_AUTH (never a command-line password).
+    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps). Owner decisions 5a-5c: AOF fsync every
+    # second, noeviction, maxmemory 512mb; at the limit Redis REFUSES writes (OOM error), never evicts. Never published (no
+    # ports/expose, checked by compose-one-image.cjs), and protected-mode stays on.
+    # ACL USERS ON THE COMMAND LINE (owner answers 2026-12-19, R2 (a); decision 25.3), the SAME rules as
+    # digitalocean/env/redis-users.acl.example (compose-one-image.cjs runs verify-digitalocean.cjs's lintRedisAcl on them). A
+    # platform without a host secret directory cannot mount an ACL file, so the users are config directives here:
+    #   default      ON, with the SHA-256 of 32 random bytes made at every start and never kept (nobody can log in as it;
+    #                25.3: a disabled default user loses AOF data on Redis 7.4). Same command set as crewflow.
+    #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
+    #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
+    #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
+    #                uses. The app switches ioredis CLIENT SETINFO off (R7) instead of widening this.
+    #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
+    # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
+    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters (fail closed), and removes it from the environment
+    # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        # BEGIN crewflow-redis acl
+        app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
+        unset CREWFLOW_REDIS_PASSWORD_SHA256
+        case "$$app_hash" in
+          ''|*[!0-9a-f]*) app_ok=0 ;;
+          *) app_ok=1 ;;
+        esac
+        if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
+          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
+          exit 64
+        fi
+        default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
+        case "$$default_hash" in
+          ''|*[!0-9a-f]*) default_ok=0 ;;
+          *) default_ok=1 ;;
+        esac
+        if [ "$$default_ok" != 1 ] || [ "$${#default_hash}" -ne 64 ] || [ "$$default_hash" = "$$app_hash" ]; then
+          echo 'rab-redis: REFUSED - could not make the default user hash. Nothing was started.' >&2
+          exit 70
+        fi
+        for arg do
+          shift
+          case "$$arg" in
+            '#@default-hash@') arg="#$$default_hash" ;;
+            '#@app-hash@') arg="#$$app_hash" ;;
+          esac
+          set -- "$$@" "$$arg"
+        done
+        unset app_hash default_hash app_ok default_ok
+        # END crewflow-redis acl
+        exec docker-entrypoint.sh "$$@"
+      - rab-redis
+    command:
+      - redis-server
+      - --protected-mode
+      - 'yes'
+      - --appendonly
+      - 'yes'
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
+      - --maxmemory
+      - ${CREWFLOW_REDIS_MAXMEMORY:-512mb}
+      - --user
+      - default
+      - 'on'
+      - resetpass
+      - '#@default-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - --user
+      - crewflow
+      - 'on'
+      - resetpass
+      - '#@app-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - --user
+      - healthcheck
+      - 'on'
+      - nopass
+      - resetkeys
+      - resetchannels
+      - '-@all'
+      - '+ping'
     environment:
-      REDISCLI_AUTH: ${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}
+      # The SHA-256 (hex) of CREWFLOW_REDIS_PASSWORD, computed by the owner on their own machine (never the password itself).
+      CREWFLOW_REDIS_PASSWORD_SHA256: ${CREWFLOW_REDIS_PASSWORD_SHA256:?set CREWFLOW_REDIS_PASSWORD_SHA256 (the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters)}
+      # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
+      # decision 5a). Not a secret: that user may run PING and nothing else.
+      REDISCLI_AUTH: healthcheck
     mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - rab-redis-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning ping | grep -qx PONG"]
+      # PING-only ACL user; answers LOADING (unhealthy) until the AOF is loaded.
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -899,7 +1020,7 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -998,7 +1119,7 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

@@ -10,6 +10,8 @@ import { CacheFlushError, FLUSHABLE_CACHE_NAMESPACES } from '../database/typeorm
 export interface CacheFlushOptions {
   actorEmail?: string;
   organisation?: string;
+  /** Owner decision R4 (2026-12-19): must name this process's own NODE_ENV, so the operator states which environment. */
+  environment?: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -29,7 +31,8 @@ export interface CacheFlushRunDeps {
 
 /**
  * One audited `cache:flush` run (owner decision 6, 2026-12-18). Order, each step fail-closed:
- *  1. the namespace and NODE_ENV are validated (allow-list; nothing is contacted for a refused name);
+ *  1. the namespace and NODE_ENV are validated (allow-list; nothing is contacted for a refused name), and --environment must
+ *     equal NODE_ENV (owner decision R4: the operator names the environment; a mismatch is refused before anything is contacted);
  *  2. --actor-email must name an ACTIVE platform admin, and --organisation must be that admin's own organisation (checked
  *     with the audit service's identity rule, so the audit row CAN be written) — both BEFORE Redis is touched;
  *  3. the flush runs;
@@ -47,6 +50,8 @@ export async function runAuditedCacheFlush(
   const request = assertCacheFlushRequest(namespace, env);
   if (!options.actorEmail) throw new CacheFlushError('cache:flush needs --actor-email <the email of the ACTIVE platform admin running it> (recorded in audit_log).');
   if (!options.organisation) throw new CacheFlushError("cache:flush needs --organisation <that platform admin's own organisation id> (the audit row is written there).");
+  if (!options.environment) throw new CacheFlushError(`cache:flush needs --environment <name>: the environment you mean to flush, which must equal this process's NODE_ENV.`);
+  if (options.environment !== request.env) throw new CacheFlushError('cache:flush refused: --environment does not match this process\'s NODE_ENV, so nothing was flushed.');
   const organisationId = options.organisation;
   const actorUserId = await deps.resolveActor(options.actorEmail);
   if (!actorUserId) throw new CacheFlushError('cache:flush refused: the actor is not an active platform admin.');
@@ -82,7 +87,8 @@ export async function runAuditedCacheFlush(
 }
 
 /**
- * `cache:flush <namespace> --actor-email <platform admin> --organisation <their organisation id>` (Step 6, owner decision 6):
+ * `cache:flush <namespace> --environment <NODE_ENV> --actor-email <platform admin> --organisation <their organisation id>`
+ * (Step 6, owner decisions 6 and R4):
  * clears ONE allow-listed cache namespace in REDIS_URL, the same function as the standalone cache-flush script and
  * deploy-prepare (database/typeorm/scripts/cache-flush.ts):
  *   entitycache (engine:core-entity)  epoch bump, deletes nothing
@@ -96,7 +102,7 @@ export async function runAuditedCacheFlush(
  * exits non-zero (command/main.ts serviceErrorHandler).
  *
  *   docker compose run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js \
- *     cache:flush usersession --actor-email admin@example.com --organisation <uuid>
+ *     cache:flush usersession --environment production --actor-email admin@example.com --organisation <uuid>
  */
 @Command({
   name: 'cache:flush',
@@ -115,6 +121,11 @@ export class CacheFlushCommand extends CommandRunner {
   @Option({ flags: '--actor-email <email>', description: 'Email of the ACTIVE platform admin running the flush (recorded in audit_log)' })
   parseActorEmail(value: string): string {
     return value.trim().toLowerCase();
+  }
+
+  @Option({ flags: '--environment <name>', description: "The environment to flush; must equal this process's NODE_ENV (owner decision R4)" })
+  parseEnvironment(value: string): string {
+    return value.trim();
   }
 
   @Option({ flags: '--organisation <id>', description: "That platform admin's own organisation id (the audit row is written there)" })

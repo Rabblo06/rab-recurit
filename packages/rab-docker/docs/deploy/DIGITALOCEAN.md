@@ -778,8 +778,8 @@ PostgreSQL on a miss. So the bundled `rab-redis` runs with:
 | `maxmemory-policy` | `noeviction` | a full Redis refuses new writes (visible errors) instead of silently dropping jobs or limits. Never an `*-lru` / `*-lfu` policy. With `WORKER_SCHEDULER=bullmq` the Worker's preflight refuses to start on anything else (both instances when `REDIS_QUEUE_URL` is set) |
 | `maxmemory` | `CREWFLOW_REDIS_MAXMEMORY`, default `512mb` (owner decision 5c) | measured, see below. **At the limit Redis refuses writes** (an `OOM` error), it never evicts |
 | container memory | `mem_limit` at least `768m` in every compose file (image compose: `1600m`) | 1.5x `maxmemory`: the AOF rewrite fork and RSS above `used_memory` |
-| network | the compose network only, no published port | the production, qa and image compose files publish no Redis port (`tools/compose-one-image.cjs` refuses one) |
-| authentication | a 32+ character password (owner decision 5a; `openssl rand -hex 32`) in every compose file: the image compose uses the ACL file of §4.6 (`REDIS_URL=redis://crewflow:<pw>@rab-redis:6379` in runtime.env); the production, local-build, qa and development files use `requirepass` from `CREWFLOW_REDIS_PASSWORD` and build `REDIS_URL=redis://:<pw>@...` for the API and the Worker | the password exists only inside `REDIS_URL` / `REDIS_QUEUE_URL` for the applications (API, Worker, CLI); the health check reads it from `REDISCLI_AUTH`, never from its command line; no log line prints a Redis URL (errors are masked) |
+| network | the compose network only, no published port, `protected-mode yes` | the production, qa and image compose files publish no Redis port (`tools/compose-one-image.cjs` refuses one) |
+| authentication | a 32+ character password (owner decision 5a; `openssl rand -hex 32`) in every compose file. The image compose uses the ACL file of §4.6. The OpenShip production compose (`docker-compose.production.yml`) defines the same ACL users on the `redis-server` command line (decisions 25.3, R1, R2): `default` ON with a random hash generated at each start and never kept, the app user `crewflow` by its SHA-256 only (`CREWFLOW_REDIS_PASSWORD_SHA256`, which you compute: the plain password never enters the Redis container), and a PING-only `healthcheck` user. Both use `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379`. The local-build, qa and development files still use `requirepass` from `CREWFLOW_REDIS_PASSWORD` | the password exists only inside `REDIS_URL` / `REDIS_QUEUE_URL` for the applications (API, Worker, CLI); the health check logs in as the PING-only user through `REDISCLI_AUTH`, never with a password on its command line; no log line prints a Redis URL (errors are masked). ioredis sends no `CLIENT SETINFO` (owner decision R7), so the restricted user needs nothing beyond the reviewed set |
 
 **maxmemory basis (measured 2026-12-17, redis:7-alpine, AOF everysec, noeviction).** All 13 queues filled to their
 retention caps (1000 completed + 1000 failed jobs each), the scan job schedulers, and the caches of 900 active users
@@ -790,15 +790,20 @@ container `mem_limit` at least 1.5 times `maxmemory` (the AOF rewrite fork and R
 `CREWFLOW_REDIS_MAXMEMORY` (and the limit) when the Health tab warns: it warns at 70 % and alerts at 90 % of `maxmemory`.
 
 **Production boot rule.** The API and the Worker refuse to start in production (any of `NODE_ENV`, `RAB_RUNTIME_ENV`,
-`DB_TARGET` = production) when `REDIS_URL` (or `REDIS_QUEUE_URL`) points at a host that is **not private** and carries
-no password, or carries a password over plain `redis://`, or while `NODE_TLS_REJECT_UNAUTHORIZED=0` switches certificate
-checking off, or when the URL carries a query parameter other than `family`. **Scope (owner decision 5b): private** means
-a single-label compose service name such as `rab-redis`, IPv4 loopback, RFC 1918 (10/8, 172.16/12, 192.168/16), IPv4
-link-local (169.254/16), IPv6 `::1` or link-local `fe80::/10`. Everything else is public: any dotted host name (DNS can
-point it anywhere), IPv6 unique-local `fc00::/7`, and any octal (`010.1.1.1`) or hex (`0x0a000001`) address form. A
-public Redis needs a password AND `rediss://` with certificate checking (Node's default; the code never passes a `tls`
-option). It refuses to start only when the host is public AND insecure; a private host without a password, or with one
-shorter than 32 characters, logs a start-up warning instead. The refusal names the variable and the rule, never the URL.
+`DB_TARGET` = production) when `REDIS_URL` (or `REDIS_QUEUE_URL`):
+- carries no password, or one shorter than 32 characters, and its host is **not loopback** (owner decision R3,
+  2026-12-19, replacing X1.6). This includes the compose service name `rab-redis`, RFC 1918 and link-local addresses.
+  On loopback (`localhost`, 127.0.0.0/8, `::1`) it only logs a start-up warning;
+- points at a **public** host over plain `redis://`, or while `NODE_TLS_REJECT_UNAUTHORIZED=0` switches certificate
+  checking off;
+- carries a query parameter other than `family`.
+
+**Scope (owner decision 5b): private** means a single-label compose service name such as `rab-redis`, IPv4 loopback,
+RFC 1918 (10/8, 172.16/12, 192.168/16), IPv4 link-local (169.254/16), IPv6 `::1` or link-local `fe80::/10`. Everything
+else is public: any dotted host name (DNS can point it anywhere), IPv6 unique-local `fc00::/7`, and any octal
+(`010.1.1.1`) or hex (`0x0a000001`) address form. A public Redis needs a password AND `rediss://` with certificate
+checking (Node's default; the code never passes a `tls` option). The refusal names the variable and the rule, never the
+URL.
 
 **Optional `REDIS_QUEUE_URL`** (off by default). When set, BullMQ (consumer and scan queues, job schedulers, scan
 wakes) uses it; everything else stays in `REDIS_URL` (caches, rate limits, MFA and step-up state, realtime, and the
@@ -822,11 +827,12 @@ card warns on any evicted key, any rejected connection, a policy other than `noe
 
 ```sh
 $C run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js cache:flush usersession \
-  --actor-email <your platform admin e-mail> --organisation <your own organisation id>
+  --environment production --actor-email <your platform admin e-mail> --organisation <your own organisation id>
 ```
 
-The command line is the only way (no HTTP route, no admin button). It needs an ACTIVE platform admin and that admin's own
-organisation, and writes one `ops.cache_flushed` audit row (shipped off-host) before it reports done, failed runs
+The command line is the only way (no HTTP route, no admin button). `--environment` must equal the container's
+`NODE_ENV` (owner decision R4), so you always say which environment you mean. It needs an ACTIVE platform admin and that
+admin's own organisation, and writes one `ops.cache_flushed` audit row (shipped off-host) before it reports done, failed runs
 included. It never grants access: a revoked session stays revoked after `usersession` is cleared, because the next
 request re-reads the revocation from PostgreSQL.
 

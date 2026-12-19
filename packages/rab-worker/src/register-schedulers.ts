@@ -129,7 +129,7 @@ async function main(): Promise<void> {
   const outcome = await runSchedulerRegistration({
     env: process.env,
     // Fail fast: a one-shot command must not retry forever (bounded reconnects, bounded per-command retries).
-    connect: (url) => new Redis(url, { maxRetriesPerRequest: 2, connectTimeout: 10_000, retryStrategy: (times) => (times > 3 ? null : 1_000) }),
+    connect: (url) => new Redis(url, { maxRetriesPerRequest: 2, connectTimeout: 10_000, retryStrategy: (times) => (times > 3 ? null : 1_000), disableClientInfo: true }),
     logger: {
       log: (m) => console.log(m),
       warn: (m) => console.warn(`register-schedulers: WARNING ${m}`),

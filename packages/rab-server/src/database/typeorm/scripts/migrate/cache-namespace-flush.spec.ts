@@ -178,7 +178,7 @@ describe('cache:flush CLI audit (owner decision 6)', () => {
 
   it('checks the actor, flushes, then writes ONE audit row with who, the namespace and the key counts', async () => {
     const { d, calls, audits } = deps();
-    await expect(runAuditedCacheFlush('engine:auth-session', { actorEmail: 'admin@example.com', organisation: ORG }, env, d)).resolves.toEqual(RESULT);
+    await expect(runAuditedCacheFlush('engine:auth-session', { actorEmail: 'admin@example.com', organisation: ORG, environment: 'test' }, env, d)).resolves.toEqual(RESULT);
     expect(calls).toEqual(['resolveActor', 'assertActorInOrganisation', 'flush', 'recordAudit']);
     expect(audits).toEqual([
       { actor: ACTOR, org: ORG, metadata: { namespace: 'usersession', env: 'test', via: 'cli', outcome: 'flushed', scannedKeys: 12, deletedKeys: 12, skippedKeys: 0, bumpedEntities: 0 } },
@@ -187,9 +187,12 @@ describe('cache:flush CLI audit (owner decision 6)', () => {
   });
 
   it.each([
-    ['a crafted namespace', '*', { actorEmail: 'a@x.io', organisation: ORG }, /is not flushable/],
-    ['no actor', 'usersession', { organisation: ORG }, /--actor-email/],
+    ['a crafted namespace', '*', { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, /is not flushable/],
+    ['no actor', 'usersession', { organisation: ORG, environment: 'test' }, /--actor-email/],
     ['no organisation', 'usersession', { actorEmail: 'a@x.io' }, /--organisation/],
+    ['no --environment (owner decision R4)', 'usersession', { actorEmail: 'a@x.io', organisation: ORG }, /--environment <name>/],
+    ['an --environment that is not NODE_ENV (R4)', 'usersession', { actorEmail: 'a@x.io', organisation: ORG, environment: 'production' }, /does not match this process's NODE_ENV/],
+    ['an --environment differing only in case (R4)', 'usersession', { actorEmail: 'a@x.io', organisation: ORG, environment: 'Test' }, /does not match/],
   ])('refuses %s before anything is contacted', async (_label, ns, options, message) => {
     const { d, calls } = deps();
     await expect(runAuditedCacheFlush(ns, options, env, d)).rejects.toThrow(message);
@@ -198,31 +201,31 @@ describe('cache:flush CLI audit (owner decision 6)', () => {
 
   it('refuses an actor who is not an active platform admin, and an organisation that is not theirs, BEFORE the flush', async () => {
     const notAdmin = deps({ resolveActor: jest.fn(async () => null) });
-    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, notAdmin.d)).rejects.toThrow(/not an active platform admin/);
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, env, notAdmin.d)).rejects.toThrow(/not an active platform admin/);
     expect(notAdmin.d.flush).not.toHaveBeenCalled();
     expect(notAdmin.d.recordAudit).not.toHaveBeenCalled();
 
     const otherOrg = deps({ assertActorInOrganisation: jest.fn(async () => Promise.reject(new Error('other_organisation'))) });
-    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, otherOrg.d)).rejects.toThrow(/not the actor's own organisation/);
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, env, otherOrg.d)).rejects.toThrow(/not the actor's own organisation/);
     expect(otherOrg.d.flush).not.toHaveBeenCalled();
     expect(otherOrg.d.recordAudit).not.toHaveBeenCalled();
   });
 
   it('a failed flush is still recorded (outcome failed) and then reported', async () => {
     const { d, audits } = deps({ flush: jest.fn(async () => Promise.reject(new CacheFlushError('cache:flush could not complete against Redis; details not shown.'))) });
-    await expect(runAuditedCacheFlush('authctx', { actorEmail: 'a@x.io', organisation: ORG }, env, d)).rejects.toThrow(/could not complete/);
+    await expect(runAuditedCacheFlush('authctx', { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, env, d)).rejects.toThrow(/could not complete/);
     expect(audits).toEqual([{ actor: ACTOR, org: ORG, metadata: { namespace: 'authctx', env: 'test', via: 'cli', outcome: 'failed' } }]);
   });
 
   it('a run whose audit row cannot be written fails loudly (non-zero), naming what was flushed', async () => {
     const { d } = deps({ recordAudit: jest.fn(async () => Promise.reject(new Error('db down'))) });
-    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG }, env, d)).rejects.toThrow(/audit row could not be written/);
+    await expect(runAuditedCacheFlush('usersession', { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, env, d)).rejects.toThrow(/audit row could not be written/);
   });
 
   it('every namespace of the allow-list goes through the same audited path', async () => {
     for (const ns of FLUSHABLE_CACHE_NAMESPACES) {
       const { d, audits } = deps();
-      await runAuditedCacheFlush(ns, { actorEmail: 'a@x.io', organisation: ORG }, env, d);
+      await runAuditedCacheFlush(ns, { actorEmail: 'a@x.io', organisation: ORG, environment: 'test' }, env, d);
       expect(audits).toHaveLength(1);
       expect(audits[0]!.metadata.namespace).toBe(ns);
     }

@@ -27,7 +27,7 @@ async function main(): Promise<number> {
     console.error(`remove-crewflow-schedulers: refusing without --confirm (would remove crewflow:* schedulers on ${SCAN_QUEUE_NAMES.length} scan queues under prefix ${prefix})`);
     return 64;
   }
-  const redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
+  const redis = new Redis(redisUrl, { maxRetriesPerRequest: null, disableClientInfo: true });
   try {
     const removed = await removeCrewflowSchedulers(redis, prefix, SCAN_QUEUE_NAMES);
     console.log(`remove-crewflow-schedulers: prefix ${prefix}: removed ${removed.length}${removed.length ? `: ${removed.join(', ')}` : ''}`);
