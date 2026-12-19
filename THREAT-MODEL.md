@@ -14393,14 +14393,18 @@ Regression:   auth.service.single-connection.spec.ts and
   2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
      direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
      monitor, the provisioner and drift sessions, the upgrade runner.
+  The per-statement JIT-off selects of the search transaction (SearchService.search, with its statement_timeout), the
+  attendance lists (AttendanceService.getHistory and .list) and the staff offer list (OfferService.listMine) read the same constant
+  since 2026-12-19 (PR #426, perf audit 2026-12-19 §13 row 3): byte-identical SQL, no literal copy left in rab-server or the
+  Worker.
 - **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
   GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
 - **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
   migration privilege drift and the owner-login lifecycle checks (it would be drift until every golden recorded it); it needs
   CREATEROLE / ADMIN on the runtime role, which the migrator lacks in owner-login installs; and the runtime role name differs
   per install. A startup option alone was not enough either: transaction poolers may drop or refuse startup options.
-- **Tests:** `jit-off.spec.ts` (the constant; all four binding variants; the own-binder files name it in code; every factory
-  connection kind starts with jit=off); exact texts in `tenant-context.service.spec.ts`, `create-pg-pool.spec.ts`,
+- **Tests:** `jit-off.spec.ts` (the constant; all four binding variants; the own-binder files name it in code; no other
+  rab-server production file spells the setting in code; every factory connection kind starts with jit=off); exact texts in `tenant-context.service.spec.ts`, `create-pg-pool.spec.ts`,
   `pg-config.spec.ts`, `core-datasource-connection.spec.ts`, `account-invite-cleanup.job.spec.ts`; real PostgreSQL:
   `tenant-context-framing.integration.spec.ts` (session explicitly ON: off inside both binders, read-only, core-identity;
   back ON after COMMIT and ROLLBACK on the same backend) and `workspace-execution-context.integration.spec.ts` (same).

@@ -11,6 +11,8 @@ import { pgStartupOptions } from '../create-pg-pool';
  *   1. the transaction-local binding item, in every variant of the tenant binding statement and in the transactions that
  *      bind their own GUCs (a tripwire: a listed file that stops naming the constant in code fails);
  *   2. the startup option, for every kind of connection the factory builds.
+ * And that it is ONE definition: no other rab-server production file spells the setting in code (the Worker's own spec
+ * checks the Worker's files the same way).
  */
 const SERVER_SRC = path.resolve(__dirname, '../../..');
 const WORKER_SRC = path.resolve(__dirname, '../../../../../rab-worker/src');
@@ -24,6 +26,15 @@ const OWN_BINDERS: Record<string, [number, string]> = {
   ],
   [path.join(WORKER_SRC, 'queues/rab-maintenance/account-invite-cleanup.job.ts')]: [1, "the cleanup transaction's advisory lock statement"],
 };
+
+/** rab-server production TypeScript (no specs, no __tests__, no declarations). */
+function productionFiles(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return e.name === '__tests__' || e.name === 'node_modules' ? [] : productionFiles(p);
+    return /\.ts$/.test(e.name) && !/\.(spec|test|d)\.ts$/.test(e.name) ? [p] : [];
+  });
+}
 
 describe('JIT off (engine/worker-shared/jit-off.constants.ts)', () => {
   it('the binding item is the transaction-local constant (is_local = true, no parameter)', () => {
@@ -45,6 +56,17 @@ describe('JIT off (engine/worker-shared/jit-off.constants.ts)', () => {
       expect(code.match(/\$\{JIT_OFF_SET_CONFIG\}/g) ?? []).toHaveLength(sites);
     },
   );
+
+  it('one definition: no rab-server production file spells the setting in code except jit-off.constants.ts', () => {
+    const files = productionFiles(SERVER_SRC);
+    expect(files.length).toBeGreaterThan(100);
+    const spelled = /set_config\(\s*'jit'|jit=off/;
+    const copies = files.filter((f) => {
+      const raw = fs.readFileSync(f, 'utf8');
+      return spelled.test(raw) && spelled.test(stripComments(raw, f));
+    });
+    expect(copies.map((f) => path.relative(SERVER_SRC, f).split(path.sep).join('/'))).toEqual(['engine/worker-shared/jit-off.constants.ts']);
+  });
 
   it('layer 2: every connection the factory builds starts with jit=off (primary, replica, read-only, lock, pinned)', () => {
     const endpoint = { target: {} } as never;
