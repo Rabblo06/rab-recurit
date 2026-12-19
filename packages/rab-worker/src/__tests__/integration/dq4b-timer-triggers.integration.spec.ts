@@ -607,7 +607,9 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
       await expect(fire('no-show', seat.payload('no-show', 30), 'shadow')).resolves.toEqual({ outcome: 'would-act' });
       expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
       await expect(fire('no-show', seat.payload('no-show', 30))).resolves.toEqual({ outcome: 'acted' });
-      expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.NO_SHOW);
+      // BUG-004 (W4 (a)): flagged through the ledger; the seat stays confirmed.
+      expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
+      expect(await eventCount(fx, `no-show:${seat.assignmentId}`)).toBe(1);
       await expect(fire('no-show', seat.payload('no-show', 30))).resolves.toEqual({ outcome: 'noop' });
       const before = await eventCount(fx, `no-show:${seat.assignmentId}`);
       await runShiftMonitorCycle(dataSource, tenantContext, notificationService, auditService, env.get('CLOCK_IN_EARLY_MINUTES'));

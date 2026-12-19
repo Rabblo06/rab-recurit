@@ -18,6 +18,7 @@ import { GrantPlatformAdminCommand } from './grant-platform-admin.command';
 import { PingCommand } from './ping.command';
 import { SecretRotationCommand } from './secret-rotation.command';
 import { OutboxReplayCommand } from './outbox-replay.command';
+import { AttendanceNoShowReviewReportCommand } from './attendance-no-show-review-report.command';
 import { ShiftCompleteSettledCommand } from './shift-complete-settled.command';
 import { OutboxOperationsService } from '../engine/core-modules/platform-admin/outbox-operations.service';
 import { ThrottlerRedisClientModule } from '../engine/core-modules/throttler/throttler-redis-client.module';
@@ -77,6 +78,8 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     OutboxOperationsService,
     OutboxReplayCommand,
     ShiftCompleteSettledCommand,
+    // BUG-004 deploy step: READ-ONLY review of seats already no_show before the deploy.
+    AttendanceNoShowReviewReportCommand,
   ],
 })
 export class CommandModule {}
