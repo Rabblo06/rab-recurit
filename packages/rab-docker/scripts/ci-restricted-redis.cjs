@@ -4,12 +4,18 @@
  * rab-redis (its image, its ACL entrypoint and its redis-server command line, read from the compose file, never retyped) on
  * 127.0.0.1:6379, so the test suites can run as the restricted `crewflow` ACL user and the job fails on any ACL denial.
  *
- *   node packages/rab-docker/scripts/ci-restricted-redis.cjs start   # env: REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD
+ *   node packages/rab-docker/scripts/ci-restricted-redis.cjs start   # env: REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD,
+ *                                                                     #      REDIS_CI_TEST_ADMIN_PASSWORD
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs check   # env: REDIS_CI_AUDIT_PASSWORD; fails on any ACL LOG entry
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs stop    # removes the container by its exact name
  *
- * The one CI-only addition: a `ciaudit` user that may run ACL LOG and INFO and nothing else (`-@all +acl|log +info`), because
- * production has no admin user that could read them. It changes nothing for `crewflow`, `default` or `healthcheck`.
+ * Two CI-only additions, neither of which changes `crewflow`, `default` or `healthcheck`:
+ *   ciaudit  ACL LOG and INFO only (`-@all +acl|log +info`): production has no admin user that could read them.
+ *   citest   the suites' OWN setup and observation commands the app user may not run, and nothing else: FLUSHDB (a test's
+ *            reset) and MONITOR (admin-health-indicators' observer), plus what an ioredis connection needs (PING, INFO,
+ *            SELECT, QUIT, CLIENT SETNAME/GETNAME/ID/INFO). `~*` only so FLUSHDB may act on every key; with -@all it reads
+ *            and writes no key by itself. The tests reach it as TEST_REDIS_ADMIN_URL
+ *            (helpers/test-redis.ts); the application under test always uses REDIS_URL, the crewflow user.
  * Two detectors: ACL LOG (every NOPERM on a command, key or channel, and every failed login, with who and what) and the
  * INFO errorstats counters NOAUTH / NOPERM / WRONGPASS (a client that never authenticated gets NOAUTH, which ACL LOG does
  * not record). `start` snapshots the counters after its own probes; `check` fails if any grew.
@@ -27,6 +33,8 @@ const { render, productionRedisAclProblems } = require('./compose-one-image.cjs'
 
 const CONTAINER = 'crewtest-r-restricted-redis';
 const PRODUCTION = 'docker-compose.production.yml';
+/** The CI-only test user's whole command set (see the header). */
+const CITEST_COMMANDS = Object.freeze(['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
 const sha256 = (v) => createHash('sha256').update(v, 'utf8').digest('hex');
 
 /** `${NAME:-default}` / `${NAME:?message}` / `${NAME}` against the environment (the subset the rab-redis service uses). */
@@ -40,7 +48,7 @@ function interpolate(text, env = process.env) {
 }
 
 /** The production rab-redis service as `docker run` arguments (image, entrypoint, command), plus the CI-only audit user. */
-function productionRedisRunSpec(model, { auditHash }) {
+function productionRedisRunSpec(model, { auditHash, testAdminHash }) {
   const problems = productionRedisAclProblems(model, PRODUCTION);
   if (problems.length) throw new Error(`the production rab-redis does not pass its own lint:\n${problems.join('\n')}`);
   const s = model.services['rab-redis'];
@@ -50,7 +58,8 @@ function productionRedisRunSpec(model, { auditHash }) {
     entrypoint: shell,
     // `config --no-interpolate` keeps compose's `$$` escapes; the shell must see one `$`.
     args: [dashC, script.split('$$').join('$'), name, ...s.command.map((t) => interpolate(t)),
-      '--user', 'ciaudit', 'on', 'resetpass', `#${auditHash}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info'],
+      '--user', 'ciaudit', 'on', 'resetpass', `#${auditHash}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info',
+      '--user', 'citest', 'on', 'resetpass', `#${testAdminHash}`, 'resetkeys', '~*', 'resetchannels', ...CITEST_COMMANDS],
   };
 }
 
@@ -104,8 +113,9 @@ function waitHealthy(timeoutMs = 60_000) {
 function start() {
   const app = process.env.REDIS_CI_APP_PASSWORD ?? '';
   const audit = process.env.REDIS_CI_AUDIT_PASSWORD ?? '';
-  if (app.length < 32 || audit.length < 32 || app === audit) throw new Error('REDIS_CI_APP_PASSWORD and REDIS_CI_AUDIT_PASSWORD must be two different values of 32+ characters');
-  const spec = productionRedisRunSpec(render([PRODUCTION]), { auditHash: sha256(audit) });
+  const testAdmin = process.env.REDIS_CI_TEST_ADMIN_PASSWORD ?? '';
+  if ([app, audit, testAdmin].some((v) => v.length < 32) || new Set([app, audit, testAdmin]).size !== 3) throw new Error('REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD and REDIS_CI_TEST_ADMIN_PASSWORD must be three different values of 32+ characters');
+  const spec = productionRedisRunSpec(render([PRODUCTION]), { auditHash: sha256(audit), testAdminHash: sha256(testAdmin) });
   docker(['rm', '-f', CONTAINER]);
   const run = docker(['run', '-d', '--name', CONTAINER, '-p', '127.0.0.1:6379:6379', '-e', 'CREWFLOW_REDIS_PASSWORD_SHA256', '--entrypoint', spec.entrypoint, spec.image, ...spec.args], {
     env: { ...process.env, CREWFLOW_REDIS_PASSWORD_SHA256: sha256(app) },
@@ -116,10 +126,12 @@ function start() {
 
   // The detector works: each of these must be refused and recorded.
   const denials = [];
-  const expectRefused = (label, user, password, args, re) => {
+  // `logged`: an ACL refusal, which ACL LOG records. DEBUG is refused earlier by Redis itself (enable-debug-command is off
+  // by default), before the ACL check, so it is not an ACL LOG entry.
+  const expectRefused = (label, user, password, args, re, { logged = true } = {}) => {
     const r = cli(user, password, args);
     if (!re.test(r.out)) throw new Error(`${label}: expected a refusal, got: ${r.out.slice(0, 200)}`);
-    denials.push(label);
+    if (logged) denials.push(label);
     console.log(`[restricted-redis] refused as expected: ${label}`);
   };
   const ok = (label, user, password, args, want) => {
@@ -136,10 +148,13 @@ function start() {
   ok('crewflow CLIENT SETNAME (BullMQ)', 'crewflow', app, ['CLIENT', 'SETNAME', 'ci-probe'], 'OK');
   expectRefused('crewflow CONFIG GET', 'crewflow', app, ['CONFIG', 'GET', 'maxmemory'], /NOPERM/);
   expectRefused('crewflow KEYS', 'crewflow', app, ['KEYS', 'ci:*'], /NOPERM/);
-  expectRefused('crewflow DEBUG', 'crewflow', app, ['DEBUG', 'SLEEP', '0'], /NOPERM/);
+  expectRefused('crewflow DEBUG', 'crewflow', app, ['DEBUG', 'SLEEP', '0'], /NOPERM|DEBUG command not allowed/, { logged: false });
   expectRefused('crewflow CLIENT SETINFO (R7)', 'crewflow', app, ['CLIENT', 'SETINFO', 'LIB-NAME', 'ci'], /NOPERM/);
   expectRefused('crewflow ACL LOG', 'crewflow', app, ['ACL', 'LOG'], /NOPERM/);
   expectRefused('healthcheck GET', 'healthcheck', 'healthcheck', ['GET', 'x'], /NOPERM/);
+  ok('citest PING', 'citest', testAdmin, ['PING'], 'PONG');
+  expectRefused('citest GET (the test user is limited to its own setup commands)', 'citest', testAdmin, ['GET', 'x'], /NOPERM/);
+  expectRefused('citest CONFIG GET', 'citest', testAdmin, ['CONFIG', 'GET', 'maxmemory'], /NOPERM/);
   expectRefused('default with a guessed password', 'default', app, ['PING'], /WRONGPASS|invalid username-password/i);
   const log = aclLog(audit);
   if (log.length < denials.length) throw new Error(`ACL LOG recorded ${log.length} entries for ${denials.length} refusals: the detector does not work`);
@@ -171,7 +186,7 @@ function stop() {
   docker(['rm', '-f', CONTAINER]);
 }
 
-module.exports = { interpolate, productionRedisRunSpec, CONTAINER };
+module.exports = { interpolate, productionRedisRunSpec, CONTAINER, CITEST_COMMANDS };
 if (require.main === module) {
   const cmd = process.argv[2];
   try {

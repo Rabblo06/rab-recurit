@@ -14572,7 +14572,9 @@ Regression:   auth.service.single-connection.spec.ts and
     restricted user is not widened with `client|setinfo`. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
     QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
     command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
-    error counters. In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
+    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR go through a CI-only `citest`
+    user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app user.
+    In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
     static spec, not the job, is what holds application clients to R7 (it also refuses `new IORedis(` / `new Cluster(`,
     a renamed ioredis import and an explicit `disableClientInfo: false`).
   - *Security trade-off (for the owner to veto):* the app user's SHA-256 sits in the Redis container's environment, so

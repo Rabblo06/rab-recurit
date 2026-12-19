@@ -39,6 +39,7 @@ import { ShiftAssignment } from '@rab/server/modules/scheduling/entities/shift-a
 import { toTstzRange } from '@rab/server/modules/scheduling/utils/tstzrange';
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { runScopedForOrg } from '../../core/database/scoped-job';
+import { testRedisAdminUrl } from './helpers/test-redis-admin';
 import { createConsumerWorkers } from '../../core/scheduler/bullmq-scheduler';
 import { buildHandlerRegistry } from '../../core/scheduler/processor-explorer';
 import { CONSUMER_QUEUES } from '../../core/scheduler/queue-registry';
@@ -81,6 +82,8 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
   let env: EnvironmentService;
   let factory: TestIdentityFactory;
   let redis: Redis;
+  // FLUSHDB is the test's own reset: a separate test-only connection (helpers/test-redis-admin.ts), never the app user.
+  let redisAdmin: Redis;
   let triggers: Queue<TimerTriggerJobData>;
   const outcomes: Array<[TimerTriggerKind, TimerTriggerOutcome]> = [];
 
@@ -192,7 +195,8 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     await admin.initialize();
     factory = createTestIdentityFactory({ app, dataSource, adminDataSource: admin, tenantContext, passwordHashing: app.get(PasswordHashingService) });
     redis = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
-    await redis.flushdb();
+    redisAdmin = new Redis(testRedisAdminUrl(), { maxRetriesPerRequest: null });
+    await redisAdmin.flushdb();
     triggers = new Queue<TimerTriggerJobData>(TIMER_TRIGGER_QUEUE_NAME, { connection: redis });
   }, 90_000);
 
@@ -200,6 +204,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     await triggers?.obliterate({ force: true }).catch(() => undefined);
     await triggers?.close();
     await redis?.quit();
+    await redisAdmin?.quit();
     await app?.close();
     await admin?.destroy();
   });
@@ -309,7 +314,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     const fx = await seedFx('dq4bLost');
     const { offer } = await sendOffer(fx);
     await until(async () => (await jobsFor(offer.id))[0]);
-    await redis.flushdb();
+    await redisAdmin.flushdb();
     expect(await jobsFor(offer.id)).toEqual([]);
     await makeDue(fx, offer.id);
     await runOfferExpiryCycle(dataSource, tenantContext, notificationService, auditService, realtimeEventService);

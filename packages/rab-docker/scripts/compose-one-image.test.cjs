@@ -823,10 +823,10 @@ test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing o
   assert.notEqual(run(hash).stdout.trim().split('\n')[args.indexOf('default') + 3], def);
 });
 
-test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only an ACL LOG / INFO audit user', { skip: noCompose }, () => {
-  const { productionRedisRunSpec, interpolate } = require('./ci-restricted-redis.cjs');
+test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only the CI-only audit and test users', { skip: noCompose }, () => {
+  const { productionRedisRunSpec, interpolate, CITEST_COMMANDS } = require('./ci-restricted-redis.cjs');
   const m = render(['docker-compose.production.yml']);
-  const spec = productionRedisRunSpec(m, { auditHash: 'f'.repeat(64) });
+  const spec = productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) });
   assert.match(spec.image, /^redis:7-alpine@sha256:[0-9a-f]{64}$/);
   assert.equal(spec.entrypoint, '/bin/sh');
   assert.equal(spec.args[0], '-c');
@@ -834,10 +834,13 @@ test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly
   assert.equal(spec.args[2], 'rab-redis');
   const cmd = m.services['rab-redis'].command.map((t) => interpolate(t, {}));
   assert.deepEqual(spec.args.slice(3, 3 + cmd.length), cmd);
-  assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info']);
+  assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info',
+    '--user', 'citest', 'on', 'resetpass', `#${'e'.repeat(64)}`, 'resetkeys', '~*', 'resetchannels', ...CITEST_COMMANDS]);
+  // The CI-only test user can never reach application data or administration (no key access, no command beyond its set).
+  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
   // A production file that fails its own lint is never started.
   m.services['rab-redis'].command.push('--requirepass', 'x');
-  assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64) }), /does not pass its own lint/);
+  assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) }), /does not pass its own lint/);
   assert.throws(() => interpolate('${CI_UNSET_REQUIRED:?needed}', {}), /CI_UNSET_REQUIRED is not set \(needed\)/);
   assert.equal(interpolate('${CI_UNSET_DEFAULT:-512mb}', {}), '512mb');
 });
