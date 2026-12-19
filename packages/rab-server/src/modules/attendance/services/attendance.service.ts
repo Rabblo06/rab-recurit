@@ -1054,9 +1054,9 @@ export class AttendanceService {
         params,
       );
       const page = legacy ? { data: keys, nextCursor: null } : keysetPage(keys, take, (k) => ({ t: k.keyset_ts, i: k.id }));
-      // Key by key (fenced LATERAL, one primary-key lookup each) with JIT off for this transaction, as in
-      // OfferService.listMine (measured: ~12 ms of execution behind ~240 ms of JIT compilation for 500 rows).
-      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // Key by key (fenced LATERAL, one primary-key lookup each). JIT is off for this transaction already: every tenant
+      // transaction's binding statement sets it (JIT_OFF_SET_CONFIG; M6 removed the separate statement that was here).
+      // Measured before JIT was off everywhere: ~12 ms of execution behind ~240 ms of JIT compilation for 500 rows.
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
@@ -1143,11 +1143,10 @@ export class AttendanceService {
       const sortColumn = ATTENDANCE_SORT_COLUMNS[sortKey ?? 'clockInAt'] ?? ATTENDANCE_SORT_COLUMNS.clockInAt;
       const direction = (dto.direction ?? 'desc').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-      // JIT off for this transaction only, as in listMyHistory / OfferService.listMine / SearchService (decision 49 a):
-      // the RLS sub-plans inflate every estimate here past jit_above_cost, and compiling (~0.14-0.24 s per statement,
-      // measured, plus LLVM memory in every backend) can never pay off for a page of 50. Planner setting only: no RLS,
-      // role, scope or search_path change.
-      await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // JIT is off for this transaction (decision 49 a): every tenant transaction's binding statement sets it
+      // (JIT_OFF_SET_CONFIG), so M6 removed the separate statement that was here. The RLS sub-plans inflate every estimate
+      // here past jit_above_cost, and compiling (~0.14-0.24 s per statement, measured, plus LLVM memory in every backend)
+      // can never pay off for a page of 50.
 
       // Owner decision 60 (21 Nov): the exact total is counted for page 1 only. Counting every matching row was 9% of
       // database time at the load-test spike, and a later page only needs to know whether another page follows, which

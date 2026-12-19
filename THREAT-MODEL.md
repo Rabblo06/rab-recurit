@@ -5750,7 +5750,7 @@ writes a warning instead.
 | G-06 | HIGH | The runtime can rebind the deployment identity | Accepted by the owner 2026-11-05 (BC-11): deployment ID and approval token optional, off by default |
 | G-07 | HIGH | Unreviewed DDL at boot with approval mode `none` | Accepted by the owner 2026-11-05, like Twenty (item 13 above): the API migrates on start in production |
 | G-08 | MED | DBA-01 lost; a Worker RCE gets owner credentials | Accepted by the owner 2026-11-05 (BC-08) |
-| G-09 | MED | Pool poisoning: a session-level SET ROLE survives COMMIT | **Mitigated:** RESET ROLE on checkout and at the start of every tenant transaction, plus a `current_user = session_user` assertion |
+| G-09 | MED | Pool poisoning: a session-level SET ROLE survives COMMIT | **Mitigated:** RESET ROLE on checkout and a transaction-local role reset at the start of every tenant transaction (folded into the binding SELECT since TO-1, 2026-12-17), plus a `current_user = session_user` assertion |
 | G-10 | MED | The workspace registry and bound constraints are writable | **Mitigated on normal paths** by M-T2 and the grant-parity guards. The injection case is accepted. |
 | G-11 | MED | No logical backup by the app login | Accepted by the owner 2026-11-05 (BC-12) |
 | G-12 | LOW | The reachability walk must count ADMIN-only memberships and predefined roles | **Done.** The MEMBER-semantics walk follows every `pg_auth_members` edge, is cross-checked with `pg_has_role(…, 'MEMBER')`, and refuses predefined and provider-admin roles. |
@@ -5804,7 +5804,8 @@ Each control below is tested. None of them prevents injection.
       ai-agents suites pass unchanged, and `w45-db5-schema` stays strict.
 - **Boot, runtime and CI guards** (updated in place): they accept the owner login only, run the MEMBER-semantics
   reachability walk, enforce the exact role inventory, check FORCE and ownership, and refuse PostgreSQL below 16.
-- **Pool safety:** RESET ROLE on every pool checkout and at the start of every tenant transaction. A transaction fails
+- **Pool safety:** RESET ROLE on every pool checkout and a transaction-local role reset at the start of every tenant
+  transaction (folded into the binding SELECT since TO-1, 2026-12-17). A transaction fails
   closed when `current_user <> session_user`. Never `DISCARD ALL`.
 - **Semantic posture monitor:**
   - It hashes a canonical form of policies, function bodies and config, triggers, RLS flags, the audit ACL, owners,
@@ -6843,7 +6844,7 @@ primary), as bound parameter `$6`, transaction-local. A new option `readOnly` ad
 `set_config('transaction_read_only', 'on', true)` to that `SELECT`; the Worker's four hot read-only scans use it instead of
 their own `SET TRANSACTION READ ONLY` (ST-01/ST-02). API transactions: 6 → 5 framing statements; Worker scans: 7 → 5.
 
-**Unchanged (owner decision P1-13):** both `RESET ROLE`s (G-09 layers 1 and 2) as their own statements; the
+**Unchanged (owner decision P1-13; layer 2 superseded by TO-1 on 2026-12-17, see the auth-cache layer 1 entry):** both `RESET ROLE`s (G-09 layers 1 and 2) as their own statements; the
 `current_user = session_user` assertion; Admin Inspect's first-statement `SET TRANSACTION READ ONLY` (CF-02); the replica
 path's READ ONLY; the security snapshot's isolation statement; FORCE RLS; transaction-local context. A raw
 `BEGIN READ ONLY` that bypasses TypeORM stays rejected (ST-03: it would end the outer transaction early).
@@ -14001,7 +14002,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   shift_assignment, a NOT NULL same-workspace foreign key, so the total is exactly the rows the pages walk); (3) two steps
   as `listMyHistory`: the page's ids, then the summary row of exactly those ids (fenced LATERAL, `WITH ORDINALITY` keeps the
   order); (4) `set_config('jit', 'off', true)` for this transaction (decision 49 a, same as `listMyHistory`,
-  `OfferService.listMine`, `SearchService`).
+  `OfferService.listMine`, `SearchService`; since auth-cache layer 1 M6, 2026-12-17, set by the binding SELECT only).
 - **Controls unchanged:** permission check (`attendance.view`, layer 2), the resource scope as the FIRST WHERE condition
   (layer 3), field policy (no filter/sort on hidden money), RLS on every joined table (layers 4/5: attendance's staff/venue
   predicate, staff_profile, user, shift, venue, shift_assignment, shift_staff_role, job_role, payroll_record) — every join
@@ -14020,7 +14021,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   per-person role names; another manager's staff, another venue and another organisation never appear; the hydrate step
   returns nothing for out-of-scope or foreign ids, and the service's own hydrate statement returns nothing when out-of-scope ids
   are swapped into it (created_by scope, co-manager, venue scope); a foreign staff profile naming the manager as creator
-  never appears (RLS alone rejects it); statement shape: JIT off first, page 1 = 3 statements, later pages 2, the
+  never appears (RLS alone rejects it); statement shape: JIT off first (from the bind since layer 1 M6), page 1 = 3 statements, later pages 2, the
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
@@ -14384,7 +14385,7 @@ Regression:   auth.service.single-connection.spec.ts and
   manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
   JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
   peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
-- **Control (database/postgres/jit-off.ts, one value, two layers):**
+- **Control (engine/worker-shared/jit-off.constants.ts, one value, two layers, one definition read by both the API and the Worker since 2026-12-17):**
   1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
      runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
      bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
@@ -14408,7 +14409,7 @@ Regression:   auth.service.single-connection.spec.ts and
   `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
   startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
   on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
-  touches attendance code).
+  touches attendance code). Attendance's two and offers' one were removed by auth-cache layer 1 M6 (2026-12-17); search's stays.
 
 ## Shift-report lists — page first, aggregate the page (branch perf/shift-report-list-page-first, 2026-11-21; runtime SQL, no migration)
 - **Finding (M9 load test §4.4, availability):** `GET /attendance/report/shifts` aggregated every shift of the caller's
@@ -14469,3 +14470,65 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-17 — Auth-cache layer 1: statement merges on the auth path, window 0 (branch perf/auth-layer1; changed runtime SQL SQL-1 to SQL-7, owner-approved plan 2026-12-17; no migration, no cache)
+
+- **Change.** Seven merges cut the statements every authenticated request sends; each check still reads PostgreSQL on every
+  request, in the same transaction and snapshot as before:
+  - M1 (SQL-1, TO-1): G-09 layer 2's role reset moves into the binding SELECT as `set_config('role', NULL, true)` inside
+    a fenced `OFFSET 0` subquery; the outer query reads `current_user` / `session_user` and the transaction fails closed
+    (`TenantSessionRoleError`) when they differ. Transaction-local, as the owner required. NULL is set_config's reset request
+    (the role's DEFAULT, exactly what RESET ROLE did): a login whose default role is another role is still refused, as before.
+  - M2 (SQL-2): the security snapshot's `core.resolve_membership_for_session`, the role reset and the core identity bind are
+    one statement. The token's `sub` / `org` only filter the membership row (text equality, as the previous JavaScript
+    comparison); a disagreeing or missing membership binds nothing and the guard answers 401.
+  - M3 (SQL-3): the snapshot statement also returns the session-liveness flags (same definitions as
+    `SessionValidityService.assertActive`) and `bump_due`; `SessionValidityService.assertLivenessFlags` makes the same denial
+    decision as before. `assertActive` (unchanged, with its UPDATE) now runs only when the bump is due and the request is not
+    background traffic (CF-20); with the AUTH_CONTEXT_CACHE path it always runs, as before.
+  - M4 (SQL-4): the snapshot transaction opens with `START TRANSACTION ISOLATION LEVEL REPEATABLE READ` (one statement);
+    TypeORM's own start / commit / rollback state machine is kept (`repeatable-read-transaction.ts`).
+  - M5 (SQL-5): when the registry is read (routing cache off or missed), the same statement sets `search_path` to the path
+    of the name derived from the server-side workspace id (`businessSearchPath(workspaceSchemaName(id))`, validated before
+    the statement). A cache hit keeps the separate statement.
+  - M6 (SQL-6): three redundant `SELECT set_config('jit', 'off', true)` statements are removed (the bind sets it).
+  - M7 (SQL-7): replica-register reads (and their primary schema resolution) are READ ONLY from the binding SELECT (ST-02)
+    instead of a separate first `SET TRANSACTION READ ONLY`. Admin Inspect keeps its own (CF-02).
+- **Threats considered.**
+  - *Pool poisoning (G-09) with a transaction-local reset.* A poisoned session role is reset for the whole tenant
+    transaction and comes back after COMMIT / ROLLBACK; layer 1 (checkout `RESET ROLE`, unchanged) cleans the connection,
+    and every tenant transaction resets again. Proven on a poisoned connection without the checkout hook for every binder
+    shape and for the M2 statement; identical on PG 16.15, 17.12 and 18.6 (probe, and CI runs the specs on 16, 17 and 18).
+    If the fenced subquery were ever evaluated after the outer `current_user`, the check refuses (availability only).
+  - *Identity from the token.* M2 binds the membership function's own row; the claim is a filter, never a value. A
+    mismatch binds nothing. The function's internal set / restore of `rab.organisation_id` / `rab.user_id` finishes before
+    the outer `set_config` calls (proven: the bound values equal the membership).
+  - *Revocation lag.* None: no value is cached. A revoked permission, a revoked session row, a revoked refresh family, an
+    idle-expired session and a suspended user each fail on the very next request, with and without a due bump, for Bearer
+    and cookie credentials, and for background traffic.
+  - *search_path from the registry read.* The value is the derived canonical name's path, set only when the caller's
+    tenant can see the registry row (FORCE RLS): another tenant's workspace still gets `registry-missing` (404) with nothing
+    set. Every other refusal still throws before the callback, and the transaction rolls back. A resolver answer that is
+    not the canonical name still fails `bindBusinessSchema` and never reaches a `set_config`.
+  - *Read-only.* M7 makes the transaction read-only from its first statement, as before (25006 on any write).
+- **Unchanged:** all five enforcement layers; FORCE RLS and the transaction-local tenant binding in every transaction;
+  `current_user = session_user`; the checkout reset; Admin Inspect's READ ONLY; the REPEATABLE READ snapshot and its 40001
+  retry; the bump threshold (5 minutes) and its UPDATE; `bindMaintenanceSessionGucs` (byte-identical, no role reset).
+- **Layer 1 fails closed (lead decision 2026-12-17, from the security review of this change).** Since layer 2 is
+  transaction-local, the checkout `RESET ROLE` is the only control that cleans the connection itself. If it fails, the
+  client is ended inside the reset's own callback (Terminate goes out before the caller's first statement, so PostgreSQL
+  runs nothing after the failed reset), the caller's statements fail with "Connection terminated", and pg-pool drops the
+  client on release; the next checkout gets a new backend. Before, the failure was only logged and the connection was used.
+  Nothing is retried (an outage gives errors, not a retry storm). No new SQL statement.
+  Tests: `session-role-reset.spec.ts`, `checkout-role-reset-fail-closed.integration.spec.ts` (pg Pool and TypeORM: a
+  checkout whose reset fails with 25P02 never yields a usable connection; a backend killed while idle).
+- **Residual.** Named in TO-1 (CLAUDE.md): a poisoned role reappears on the connection after each tenant transaction until
+  the next checkout, exactly where layer 1 acts, and layer 1 now refuses the connection when it cannot reset it. `MEMBERSHIP_BIND_SQL` is exported for tests; it is not pinned to
+  its callers by `tenant-binder-callers.spec.ts` (its parameters are a session id and a filter, it binds no actor type).
+- **Tests:** `tenant-context.service.spec.ts`, `tenant-context.replica.spec.ts`, `schema-resolver.service.spec.ts` (M5,
+  every refusal code identical to `resolve()`), `business-tables.spec.ts`, `jit-off.spec.ts`,
+  `repeatable-read-transaction.spec.ts` (TypeORM's own start/commit/rollback), `tenant-context-framing.integration.spec.ts`
+  (TO-1 poisoned connection, every binder shape), `auth-security-snapshot.integration.spec.ts` (M2 bind values, claim
+  filter, poisoned owner-login connection, M4 one-statement start), `auth-layer1-next-request-denials.integration.spec.ts`
+  (owner's denial matrix), `attendance-list-query-shape.integration.spec.ts` (M6), plus `user-session-correctness`
+  (bump due / not due), `session-auth-correctness`, `p1c1c-cookie-*`, `p1e`, `p1f`, `sc08`.
