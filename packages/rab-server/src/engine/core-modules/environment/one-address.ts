@@ -37,7 +37,7 @@ export function oneAddressProductionProblems(inputs: OneAddressInputs): string[]
   const problems: string[] = [];
   if (!inputs.edgeProxySecret) {
     problems.push(
-      'CREWFLOW_EDGE_PROXY_SECRET is not set. In production the web app and the API share one address: the edge Worker (packages/rab-edge) forwards /rest/v1 from the web app's address with this shared secret. Set the same value here and as the Worker secret PROXY_SECRET (openssl rand -hex 32).',
+      'CREWFLOW_EDGE_PROXY_SECRET is not set. In production the web app and the API share one address: the edge Worker (packages/rab-edge) forwards /rest/v1 from the app address with this shared secret. Set the same value here and as the Worker secret PROXY_SECRET (openssl rand -hex 32).',
     );
   }
   const viteApiUrl = inputs.viteApiUrl?.trim();
