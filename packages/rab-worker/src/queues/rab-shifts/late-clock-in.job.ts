@@ -117,6 +117,9 @@ export async function discoverLateClockInInWorkspace(manager: EntityManager, lat
             WHERE we.event_key = 'late-clock-in:' || sa.id::text
               AND we.status IN ('completed', 'cancelled')
           )
+          -- BUG-004 (W4 (a)): a seat already flagged as a provisional no-show stays 'confirmed' now; the no-show ledger
+          -- (not the old status flip) keeps it from also getting a later late-clock-in notice.
+          AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text)
         ORDER BY ${assignmentTimeSql().start} ASC
         LIMIT 500
       `,
@@ -270,7 +273,8 @@ export function nextLateClockInDueInWorkspace(manager: EntityManager, graceMinut
             SELECT 1 FROM core.worker_event we
              WHERE we.event_key = 'late-clock-in:' || sa.id::text
                AND we.status IN ('completed', 'cancelled')
-          )`,
+          )
+          AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text)`,
     [graceMinutes],
   );
 }

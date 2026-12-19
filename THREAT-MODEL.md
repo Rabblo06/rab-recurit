@@ -14499,3 +14499,91 @@ Regression:   auth.service.single-connection.spec.ts and
   `offer.expired` audit row by the acting user and notify the sender, and write no `offer.declined` / `offer.withdrawn`
   row; a repeat changes nothing; an unexpired offer is still declined / withdrawn; another staff member and another
   organisation get 404 and the offer stays `pending` (no expiry triggered by an outsider).
+
+## 2026-12-19 — BUG-004: the Worker's provisional no-show is a flag; the seat stays confirmed (P1, owner decision W4 (a) 2026-12-19; SQL-REVIEW §85.10 changes 1–3 approved; branch fix/bug-004-005-noshow-flag-offer-expiry)
+
+### Before
+The shift monitor wrote `shift_assignment.status = 'no_show'` once a confirmed seat had no clock-in 30 minutes after its
+start. Check In and Clock In refuse a `no_show` seat with no attendance (`AttendanceFlaggedMissingException`). So a
+staff member who arrived late was locked out of recording their own attendance by a mark the owner rule of 2026-10-21
+calls only provisional. Their hours then depended on a manager noticing and recording the attendance by hand.
+
+### Actor → action → consequence closed
+An automated, unreviewed Worker decision can no longer deny an otherwise eligible staff member Check In and Clock In, and
+so it can no longer silently cost them recorded hours.
+
+### Mechanism
+- **Worker (change 1):** `flagNoShowLoaded` keeps its claim, its row lock and its re-checks (checked in, attendance, still
+  confirmed on an open shift). It drops the status write. The flag is:
+  - the completed `no-show:<assignment>` worker event;
+  - the manager's notice, which now says a late arrival can still check in;
+  - the `shift_assignment.no_show` audit row, metadata `provisional: true, flagOnly: true`.
+- **Discovery (changes 2 and 3):**
+  - The no-show branch of `discoverShiftMonitorInWorkspace` skips a seat that already has a `no-show:` event or any
+    attendance. Without this, a flagged, still-confirmed seat would be rediscovered and reloaded on every scan.
+  - Both late-clock-in discovery queries (`discoverLateClockInInWorkspace`, `nextLateClockInDueInWorkspace`) skip a
+    seat that has a `no-show:` event. A flagged seat gets no late-clock-in notice after its no-show notice, which was
+    the old outcome when the status moved.
+- **Late for review (TS only):**
+  - Check In and Clock In audit rows carry `lateArrival: true, noShowGraceMinutes: 30` when the first arrival evidence
+    (the Check In, else the clock-in) is at or after start + grace (`isLateArrival` / `lateArrivalMetadata` in
+    `no-show-policy.ts`).
+  - The shift report row has `lateArrival`, derived from columns it already selects. No new column, no new state.
+  - The existing attendance review gate still requires the manager to review every seat before finalising.
+- **Manager decision (layer 2, the service):**
+  - `ShiftReportService.confirmNoShow` keeps its five layers:
+    - route `PermissionGuard(ATTENDANCE_EDIT)`;
+    - `lockSeat` re-checks the permission (403 for staff);
+    - shift scope (404 for another tenant or out of scope);
+    - finalise lock, then the seat row lock;
+    - RLS.
+  - It still runs `assertTransition(confirmed → no_show)`.
+  - It now takes the shift row lock first (parent-first, the same order as clock-in and Record attendance), and after
+    the decision runs the shared `completeShiftIfSettled`. Confirming the last open seat of a running shift now
+    completes the shift, which the Worker's write used to make possible.
+- **Unchanged and still enforced:**
+  - A manager-confirmed (or reopened, or pre-deploy) `no_show` seat still refuses the staff member's Check In / Clock
+    In.
+  - Staff cannot confirm, review or reopen a no-show.
+  - Attendance windows, QR, geofence and Check In-before-Clock In are untouched.
+
+### Pre-deploy data
+- No automatic change (owner decision). Seats the old Worker already marked stay `no_show`.
+- The read-only CLI `attendance:no-show-review-report` (`LegacyNoShowReport`) lists them per organisation / workspace.
+  It runs in each workspace's own tenant context, in a READ ONLY transaction, and refuses superuser / BYPASSRLS
+  sessions. It has no write mode and prints no staff names.
+- Deploy steps: `C:/rab-ai-wt/review-perf/bugs/BUG-004-deploy-steps.md`.
+
+### Residual risks
+These are flagged, not fixed here.
+- **R1:** the late-clock-in timer trigger's pre-check (`timer-trigger.handler.ts`, `already_claimed` looks at its own
+  key only) can still send a late-clock-in notice for a flagged seat when the timer fires after the no-show flag.
+  Closing it needs a changed SQL statement, which goes to the lead first.
+- **R2:** a flagged seat stays open for shift completion (and for the draft timesheet) until a manager records the
+  attendance or confirms the no-show. This is intended: the Worker no longer decides.
+- **R3:** the venue board shows such a seat as late, and provisional no-show counts read 0 (BUG-008, accepted).
+- **R4:** the `confirmNoShow` audit's `provisionalMarkedBy` reads `manager` for a flag-only seat, because the seat was
+  still `confirmed`. The Worker's flag stays visible in its own audit row and worker event.
+
+### SQL
+Only the three approved statement changes above, plus the new read-only report SELECT (logged in the deploy steps).
+`confirmNoShow` now also runs the existing `SELECT … FOR UPDATE` on the shift row and the existing
+`completeShiftIfSettled` statements (`countOpenSeats` + the completion compare-and-set).
+
+### Tests
+`rab-worker/src/__tests__/integration/no-show-flag-only.integration.spec.ts` covers:
+- a flagged seat stays `confirmed`, and the late staff member's real Check In and Clock In succeed, with `lateArrival`
+  on both audit rows and on the report row;
+- an on-time Check In is not late;
+- the next scans neither rediscover nor re-process a flagged seat (one event, one audit row, one notice);
+- a flagged seat gets no late-clock-in notice and is not a late-clock-in candidate;
+- a manager's confirmation sets `no_show` (reviewed) and completes the running shift, after which the staff member's
+  Check In is refused;
+- abuse: staff confirming their own no-show get 403; another organisation's staff (Check In, Clock In) and manager
+  (confirm, report) get 404 and nothing changes;
+- the review report lists a pre-deploy `no_show` seat only under its own organisation, skips flag-only seats, and
+  changes nothing.
+
+Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equivalence` (Order B: no late-clock-in
+event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
+`no-show-provisional`.
