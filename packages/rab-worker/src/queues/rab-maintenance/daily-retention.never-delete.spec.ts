@@ -101,6 +101,7 @@ describe('daily retention never deletes audit, attendance or payroll data (stati
         'core.ai_conversation',
         'core.ai_message',
         'core.ai_usage',
+        'core.audit_ship_pending', // #432 O5 (a): unshipped outbox rows > 24 h, only while CREWFLOW_AUDIT_SINK=none
         'core.email_outbox',
         'core.oauth_transaction_state',
         'core.password_reset_token',

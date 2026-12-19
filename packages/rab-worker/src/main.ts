@@ -870,8 +870,9 @@ async function bootstrap(): Promise<void> {
   // (core/audit-ship/audit-ship-sweep.ts). With a sink: each maintenance slot it ships what is still pending in
   // core.audit_ship_pending (written by the audit_log / login_history triggers in the audited transaction) straight from
   // PostgreSQL to this process's sink — no Redis on the path — and acks it after the sink accepted it; claims use FOR UPDATE
-  // SKIP LOCKED, so replicas never ship the same row at once. With sink `none` (never production): it only clears pending
-  // rows older than the definer's 24 h floor. Cadence: #431's maintenance window (W8).
+  // SKIP LOCKED, so replicas never ship the same row at once. With sink `none` (never production) it does nothing: the daily
+  // retention job's `audit-ship-unshipped` step clears pending rows older than the definer's 24 h floor (O5 (a)). Cadence:
+  // #431's maintenance window (W8).
   const auditShipIntervalMs = (() => {
     try {
       return auditShipSweepIntervalMs(resolveBusinessScanPlanning({ get: (key: string) => environmentService.get(key as never) }));
@@ -893,7 +894,7 @@ async function bootstrap(): Promise<void> {
   refusalHold.onRefusal(() => auditShipSweeper.stop());
   logger.log(
     auditSinkMode === 'none'
-      ? `security audit events: CREWFLOW_AUDIT_SINK=none — every ${auditShipIntervalMs / 60_000} min the outbox only clears pending rows older than 24 h`
+      ? 'security audit events: CREWFLOW_AUDIT_SINK=none — no outbox sweep; the daily retention job clears pending rows older than 24 h'
       : `security audit events: durable outbox sweep every ${auditShipIntervalMs / 60_000} min on the maintenance slots (core.audit_ship_pending; ALERT when the oldest pending row is over 2 h)`,
   );
 
