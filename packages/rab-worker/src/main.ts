@@ -758,6 +758,8 @@ async function bootstrap(): Promise<void> {
       registerSchedulers: schedulerRole === 'register',
       // Security review F1 of #383: created STOPPED; run only after the last start-up gate (startGatedWorkers, below).
       autorunScanWorkers: false,
+      // Perf step 7: the outbox safety sweeps back off to the maintenance window (null while planning is off).
+      maintenanceWindowMs: schedulerPlan.maintenanceWindowMs,
     }));
     const started = scheduler;
     refusalHold.onRefusal(

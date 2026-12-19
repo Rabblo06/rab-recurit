@@ -36,6 +36,13 @@ import type { ScanJobDefinition } from './scan-jobs';
  * The streak lives in Redis (`<scan prefix>:outbox-sweep-backoff`, one field per scan, a small integer), shared by every
  * replica of ONE deployment (two deployments on one Redis use different scan prefixes, so one never backs off the other).
  * Any Redis failure reading it fails OPEN: the sweep runs (delivery first).
+ *
+ * Perf step 7 (maintenance-window.ts): with a maintenance window (the business fallback interval, while planning is on)
+ * that is a whole number of ticks, the TOP of the ladder is the window instead of the next doubling: 1, 2, 4 ticks, then
+ * exactly the window's slots (300 s ticks in an 1800 s window: 300, 600, 1200, then 1800 s, on hh:00 and hh:30 UTC once the
+ * scheduler is aligned on the epoch). The fully backed-off sweep therefore lands on the same instants as the fallback
+ * tick and the maintenance scans, and a lost wake waits at most one window (30 min) instead of 8 ticks (40 min). A window
+ * that is not a whole number of ticks keeps the doubling ladder exactly as before.
  */
 export const OUTBOX_SWEEP_BACKOFF_KEY = 'rab:worker:outbox-sweep-backoff';
 /** The backoff hash of the deployment whose scan queues live under `prefix`. */
@@ -56,9 +63,46 @@ export function outboxSweepDoublingsCap(everyMs: number, maxDoublings: number = 
   return n;
 }
 
+/**
+ * Step 7: the window in ticks, or null when it cannot be used: none, shorter than one tick, not a whole number of ticks,
+ * or LONGER than the B1 ladder's own maximum period (everyMs x 2^doublingsCap: security review L1 — a short tick such as
+ * 60 s or an event-mode backstop, or a 3600 s window over 300 s ticks, keeps the B1 ladder, so the window never makes the
+ * worst-case gap longer than before).
+ */
+function usableWindowTicks(everyMs: number, windowMs: number | null, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number | null {
+  if (windowMs === null || !(everyMs > 0) || !Number.isInteger(windowMs) || windowMs < everyMs || windowMs % everyMs !== 0) return null;
+  if (windowMs > everyMs * 2 ** outboxSweepDoublingsCap(everyMs, maxDoublings)) return null;
+  return windowMs / everyMs;
+}
+
+/**
+ * Step 7: the number of ticks between two sweeps at `streak`. Without a usable window: the doubling ladder, 2^streak (the
+ * caller caps the streak with outboxSweepStreakCap). With one: 2^streak while that is still below the window, and the window
+ * itself from the first streak that would reach it, or at the top of the ladder.
+ */
+export function outboxSweepPeriodTicks(streak: number, everyMs: number, windowMs: number | null, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number {
+  const doubled = 2 ** streak;
+  const windowTicks = usableWindowTicks(everyMs, windowMs, maxDoublings);
+  if (windowTicks === null) return doubled;
+  return doubled >= windowTicks || streak >= maxDoublings ? windowTicks : doubled;
+}
+
+/**
+ * The highest streak that still changes the period at tick interval `everyMs`: without a usable window the doubling cap
+ * (at most `maxDoublings`, and `everyMs × 2^n ≤ OUTBOX_SWEEP_MAX_PERIOD_MS`); with one, the first streak whose period is the
+ * window (never above `maxDoublings`). The window is at most 3600 s (the fallback's bound), so the 1 h cap holds either way.
+ */
+export function outboxSweepStreakCap(everyMs: number, windowMs: number | null, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number {
+  const windowTicks = usableWindowTicks(everyMs, windowMs, maxDoublings);
+  if (windowTicks === null) return outboxSweepDoublingsCap(everyMs, maxDoublings);
+  let n = 0;
+  while (n < maxDoublings && 2 ** n < windowTicks) n++;
+  return n;
+}
+
 /** The longest gap between two sweeps at tick interval `everyMs` (fully backed off). */
-export const outboxSweepMaxPeriodMs = (everyMs: number, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS): number =>
-  everyMs * 2 ** outboxSweepDoublingsCap(everyMs, maxDoublings);
+export const outboxSweepMaxPeriodMs = (everyMs: number, maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS, windowMs: number | null = null): number =>
+  everyMs * outboxSweepPeriodTicks(outboxSweepStreakCap(everyMs, windowMs, maxDoublings), everyMs, windowMs, maxDoublings);
 
 /** True for the five outbox dispatch scans (woken by an enqueue; scheduler = safety sweep). */
 export const isOutboxDispatchScan = (def: Pick<ScanJobDefinition, 'jobName'>): boolean => OUTBOX_DISPATCH_JOB_NAMES.has(def.jobName);
@@ -77,6 +121,8 @@ export class OutboxSweepBackoff {
     private readonly redis: Pick<Redis, 'hget' | 'hmget' | 'multi'>,
     private readonly key: string = OUTBOX_SWEEP_BACKOFF_KEY,
     private readonly maxDoublings: number = OUTBOX_SWEEP_MAX_DOUBLINGS,
+    /** Step 7: the maintenance window in ms (scheduler-plan.ts `maintenanceWindowMs`), or null: the doubling ladder only. */
+    private readonly windowMs: number | null = null,
   ) {}
 
   /** The streak (consecutive empty sweeps, capped). Fails open: unreadable → 0 (sweep every tick). */
@@ -95,7 +141,8 @@ export class OutboxSweepBackoff {
 
   /**
    * Whether the scheduler tick at `tickAtMs` (the tick's scheduled time; ticks `everyMs` apart) runs the sweep. Due when
-   * there is no streak, when the tick is on the grid, or when 2^streak − 1 ticks in a row were not due. Fails open: an
+   * there is no streak, when the tick is on the grid of the streak's period (2^streak ticks, or the window: step 7), or when
+   * period − 1 ticks in a row were not due. Fails open: an
    * unreadable state, or a not-due tick whose count cannot be written, runs the sweep.
    */
   async isDue(def: Pick<ScanJobDefinition, 'jobName'>, everyMs: number, tickAtMs: number): Promise<boolean> {
@@ -104,14 +151,15 @@ export class OutboxSweepBackoff {
     let skipped: number;
     try {
       const [rawStreak, rawSkipped] = await this.redis.hmget(this.key, def.jobName, skippedField);
-      streak = Math.min(this.streakFrom(rawStreak), outboxSweepDoublingsCap(everyMs, this.maxDoublings));
+      streak = Math.min(this.streakFrom(rawStreak), outboxSweepStreakCap(everyMs, this.windowMs, this.maxDoublings));
       const k = rawSkipped === null || rawSkipped === undefined ? 0 : Number(rawSkipped);
       skipped = Number.isInteger(k) && k > 0 ? k : 0;
     } catch {
       return true;
     }
     if (streak === 0 || !Number.isFinite(tickAtMs)) return true;
-    const period = 2 ** streak;
+    const period = outboxSweepPeriodTicks(streak, everyMs, this.windowMs, this.maxDoublings);
+    if (period <= 1) return true;
     if (Math.floor(tickAtMs / everyMs) % period === 0 || skipped >= period - 1) {
       if (skipped > 0) {
         try {

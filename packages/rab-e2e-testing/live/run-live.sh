@@ -117,7 +117,7 @@ start_web() { # name port api_origin
   PIDS+=($!)
 }
 wait_for() { # url name
-  for _ in $(seq 1 300); do curl -s -o /dev/null --max-time 2 "$1" && return 0; sleep 1; done
+  for _ in $(seq 1 300); do curl -sf -o /dev/null --max-time 2 "$1" && return 0; sleep 1; done
   echo "[e2e-live] $2 did not start"; tail -60 "$WORK/$2.log"; exit 1
 }
 
