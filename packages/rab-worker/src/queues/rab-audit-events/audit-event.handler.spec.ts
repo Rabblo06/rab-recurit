@@ -146,3 +146,56 @@ describe('pre-auth failed-login job (X1.1, owner decision 2026-11-12 b)', () => 
     expect(JSON.parse(h.lines[0]!.replace(/^CREWFLOW_SECURITY_AUDIT /, '')).detail).toMatchObject({ loginHistoryId });
   });
 });
+
+describe('#432 O2 (a): the live copy acks the outbox row only after the sink accepted the event', () => {
+  const pre = { v: 1, reason: 'invalid_credentials', provider: 'password', email: 'a***@example.com', at: 1_800_000_000_000 };
+  const LOGIN = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+
+  it('audit row: accepted → ack(audit_row, auditLogId); sink failure → no ack; not found / not shipped → no ack', async () => {
+    const h = harness();
+    const ack = jest.fn(async (_stream: string, _rowId: string) => 1);
+    await shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { ...h.deps, ack });
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(ack).toHaveBeenCalledWith('audit_row', ROW);
+    h.setDown(true);
+    await expect(shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { ...h.deps, ack })).rejects.toBeInstanceOf(AuditSinkError);
+    expect(ack).toHaveBeenCalledTimes(1);
+    const missing = harness(null);
+    await shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { ...missing.deps, ack });
+    const quiet = harness(row({ action: 'shift.created' }));
+    await shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { ...quiet.deps, ack });
+    expect(ack).toHaveBeenCalledTimes(1);
+  });
+
+  it('a sink that does not accept (policy log: emit resolves false) acks nothing; the sweep ships the row later', async () => {
+    const lenient = createSecurityAuditSink(
+      { mode: 'stdout', file: null, failure: 'log', production: false },
+      { stdout: async () => Promise.reject(Object.assign(new Error('pipe closed'), { code: 'EPIPE' })), log: () => undefined },
+    );
+    const ack = jest.fn(async (_stream: string, _rowId: string) => 1);
+    await expect(
+      shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { readRow: async () => row(), sink: lenient, processLabel: 'worker', ack }),
+    ).resolves.toEqual({ outcome: 'shipped' });
+    await shipPreAuthEventJob({ data: { ...pre, loginHistoryId: LOGIN } }, { sink: lenient, ack });
+    expect(ack).not.toHaveBeenCalled();
+  });
+
+  it('pre-auth: accepted with a login_history id → ack(login_failed, id); without an id → no ack', async () => {
+    const h = harness();
+    const ack = jest.fn(async (_stream: string, _rowId: string) => 1);
+    await shipPreAuthEventJob({ data: { ...pre, loginHistoryId: LOGIN } }, { sink: h.deps.sink, ack });
+    await shipPreAuthEventJob({ data: pre }, { sink: h.deps.sink, ack });
+    expect(ack.mock.calls).toEqual([['login_failed', LOGIN]]);
+  });
+
+  it('a failed ack is logged, never thrown: the job completes (the event was shipped) and BullMQ does not re-emit it', async () => {
+    const h = harness();
+    const warnings: string[] = [];
+    const ack = jest.fn(async (_stream: string, _rowId: string) => Promise.reject(new Error('connection reset')));
+    await expect(
+      shipAuditEventJob({ data: { organisationId: ORG, auditLogId: ROW } }, { ...h.deps, ack, logger: { warn: (m: string) => void warnings.push(m) } }),
+    ).resolves.toEqual({ outcome: 'shipped' });
+    expect(h.lines).toHaveLength(1);
+    expect(warnings[0]).toMatch(/audit_row outbox row was not acknowledged \(Error\); the durable sweep ships it again/);
+  });
+});
