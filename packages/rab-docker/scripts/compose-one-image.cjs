@@ -345,6 +345,9 @@ const REDIS_ENTRYPOINT_LINES = Object.freeze([
   'app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"',
   'unset CREWFLOW_REDIS_PASSWORD_SHA256',
   'exit 64',
+  // The SHA-256 of an empty value is refused for both hashes (an unset password variable; a failed random read).
+  `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;`,
+  `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;`,
   'default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"',
   `'#@default-hash@') arg="#$$default_hash" ;;`,
   `'#@app-hash@') arg="#$$app_hash" ;;`,

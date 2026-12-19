@@ -779,6 +779,7 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
     // Entrypoint: fail closed on the hash, fill the placeholders, exec the image entrypoint.
     [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace('exit 64', 'true'); }, /entrypoint script is missing the line: exit 64/],
     [(m) => { m.services['rab-redis'].entrypoint = undefined; }, /entrypoint must be/],
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].split('|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)').join(')'); }, /entrypoint script is missing the line: ''\|\*\[!0-9a-f\]\*\|e3b0/],
     // Environment: the hash is required; REDISCLI_AUTH is the healthcheck user; the plain password never enters.
     [(m) => { m.services['rab-redis'].environment.CREWFLOW_REDIS_PASSWORD_SHA256 = '${CREWFLOW_REDIS_PASSWORD_SHA256:-}'; }, /CREWFLOW_REDIS_PASSWORD_SHA256 must be .*required/],
     [(m) => { m.services['rab-redis'].environment.REDISCLI_AUTH = '${CREWFLOW_REDIS_PASSWORD:?x}'; }, /REDISCLI_AUTH must be "healthcheck"|carries CREWFLOW_REDIS_PASSWORD/],
@@ -802,7 +803,8 @@ test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing o
   const run = (hash) => require('node:child_process').spawnSync('sh', ['-c', script, 'rab-redis', ...m.services['rab-redis'].command], {
     encoding: 'utf8', env: { PATH: process.env.PATH, ...(hash === undefined ? {} : { CREWFLOW_REDIS_PASSWORD_SHA256: hash }) },
   });
-  for (const bad of [undefined, '', 'abc', 'A'.repeat(64), `${'a'.repeat(63)}g`, 'a'.repeat(65)]) {
+  // The last one is the SHA-256 of an empty value (an unset password variable hashed): it would let anyone log in with "".
+  for (const bad of [undefined, '', 'abc', 'A'.repeat(64), `${'a'.repeat(63)}g`, 'a'.repeat(65), require('node:crypto').createHash('sha256').update('').digest('hex')]) {
     const r = run(bad);
     assert.equal(r.status, 64, `hash ${JSON.stringify(bad)}: ${r.stderr}`);
     assert.match(r.stderr, /REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be/);
@@ -821,7 +823,7 @@ test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing o
   assert.notEqual(run(hash).stdout.trim().split('\n')[args.indexOf('default') + 3], def);
 });
 
-test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only an ACL-LOG-only audit user', { skip: noCompose }, () => {
+test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only an ACL LOG / INFO audit user', { skip: noCompose }, () => {
   const { productionRedisRunSpec, interpolate } = require('./ci-restricted-redis.cjs');
   const m = render(['docker-compose.production.yml']);
   const spec = productionRedisRunSpec(m, { auditHash: 'f'.repeat(64) });
@@ -832,7 +834,7 @@ test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly
   assert.equal(spec.args[2], 'rab-redis');
   const cmd = m.services['rab-redis'].command.map((t) => interpolate(t, {}));
   assert.deepEqual(spec.args.slice(3, 3 + cmd.length), cmd);
-  assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log']);
+  assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info']);
   // A production file that fails its own lint is never started.
   m.services['rab-redis'].command.push('--requirepass', 'x');
   assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64) }), /does not pass its own lint/);

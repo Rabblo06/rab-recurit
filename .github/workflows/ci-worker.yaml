@@ -322,9 +322,10 @@ jobs:
   # Owner answers 2026-12-19 (R1, R2, R7): the queue, QueueEvents, rate-limiter, scheduler and cache:flush suites run as the
   # RESTRICTED `crewflow` ACL user against docker-compose.production.yml's own rab-redis (its pinned image, ACL entrypoint and
   # redis-server command line, read from the file by packages/rab-docker/scripts/ci-restricted-redis.cjs). The job fails on
-  # any test failure AND on any denial Redis records in ACL LOG (NOPERM on a command, key or channel, or a failed login),
-  # including one a caller swallowed. `start` first proves the detector (CONFIG, KEYS, DEBUG, CLIENT SETINFO refused and
-  # logged). CI-only addition: a `ciaudit` user limited to ACL LOG. The suites' own raw clients skip CLIENT SETINFO in this job
+  # any test failure AND on any denial Redis records in ACL LOG (NOPERM on a command, key or channel, or a failed login) or
+  # any growth of the NOAUTH / NOPERM / WRONGPASS error counters, including one a caller swallowed. `start` first proves the
+  # detector (CONFIG, KEYS, DEBUG, CLIENT SETINFO refused and logged). CI-only addition: a `ciaudit` user limited to ACL LOG
+  # and INFO. The suites' own raw clients skip CLIENT SETINFO in this job
   # only (CREWFLOW_TEST_REDIS_RESTRICTED_ACL, jest-setup.ts); the application's clients are held to it by
   # redis-client-info.spec.ts. Both Redis passwords are random per run and masked.
   restricted-redis-acl:
@@ -379,7 +380,8 @@ jobs:
           server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|admin-panel-queues|admin-outbox-operations|entity-cache-flush)\.integration|cache-namespace-flush)\.spec'
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"
-          npx nx run-many -t test -p rab-worker --runInBand --testTimeout=180000 --output-style=stream "--testFile=${worker}" \
+          # --skip-nx-cache: the environment (REDIS_URL, the restricted user) is not part of the nx task hash.
+          npx nx run-many -t test -p rab-worker --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${worker}" \
             --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-worker.json" || status=$?
           npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${server}" \
             --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-server.json" || status=$?

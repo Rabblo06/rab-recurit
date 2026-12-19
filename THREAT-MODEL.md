@@ -14551,7 +14551,9 @@ Regression:   auth.service.single-connection.spec.ts and
     plain password never enters the Redis container; `healthcheck` PING-only (`REDISCLI_AUTH=healthcheck`, not a secret).
     `crewflow` and `default` carry `+@all -@admin -@dangerous +info` plus the five CLIENT subcommands BullMQ uses, minus
     FLUSHALL, FLUSHDB, KEYS and SWAPDB (CONFIG, DEBUG, SHUTDOWN, ACL are in `@admin`/`@dangerous`). Fail closed: the
-    entrypoint exits 64 before Redis starts when the hash is missing or not 64 lower-case hex characters; compose's `:?`
+    entrypoint exits 64 before Redis starts when the hash is missing, not 64 lower-case hex characters, or the SHA-256 of
+    an empty value (an unset password variable hashed would otherwise let anyone log in with ""; the same digest is
+    refused for the default user's per-start hash, in case the random read failed); compose's `:?`
     also refuses to render without it; a hash that does not match the password leaves the API and the Worker unable to
     log in. `--protected-mode yes`, AOF everysec, noeviction, 512mb, no published port, and the image pinned by digest
     (`${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:...}`). `compose-one-image.cjs` (`productionRedisAclProblems`) renders
@@ -14569,9 +14571,13 @@ Regression:   auth.service.single-connection.spec.ts and
     client); `redis-client-info.spec.ts` scans the API and Worker sources and fails on a `new Redis(` without it. The
     restricted user is not widened with `client|setinfo`. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
     QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
-    command line and fails on any ACL denial recorded in `ACL LOG`.
+    command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
+    error counters. In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
+    static spec, not the job, is what holds application clients to R7 (it also refuses `new IORedis(` / `new Cluster(`,
+    a renamed ioredis import and an explicit `disableClientInfo: false`).
   - *Security trade-off (for the owner to veto):* the app user's SHA-256 sits in the Redis container's environment, so
-    whoever can run `docker inspect` on the host reads it. It is a hash of a 32+ character random password (not
+    whoever can run `docker inspect` on the host reads it (it is also in redis-server's start arguments, and Redis would
+    print it in a config error line). It is a hash of a 32+ character random password (not
     reversible in practice), and that host-level reader can already read the plain password in the API's environment.
     The entrypoint removes it from the environment Redis itself runs with.
   - *Residual:* there is no admin ACL user in production (no ACL LOG, CONFIG or INFO-only operator login); operations

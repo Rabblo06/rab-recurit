@@ -8,8 +8,11 @@
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs check   # env: REDIS_CI_AUDIT_PASSWORD; fails on any ACL LOG entry
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs stop    # removes the container by its exact name
  *
- * The one CI-only addition: a `ciaudit` user that may run ACL LOG and nothing else (`-@all +acl|log`), because production has
- * no admin user that could read the log. It changes nothing for `crewflow`, `default` or `healthcheck`.
+ * The one CI-only addition: a `ciaudit` user that may run ACL LOG and INFO and nothing else (`-@all +acl|log +info`), because
+ * production has no admin user that could read them. It changes nothing for `crewflow`, `default` or `healthcheck`.
+ * Two detectors: ACL LOG (every NOPERM on a command, key or channel, and every failed login, with who and what) and the
+ * INFO errorstats counters NOAUTH / NOPERM / WRONGPASS (a client that never authenticated gets NOAUTH, which ACL LOG does
+ * not record). `start` snapshots the counters after its own probes; `check` fails if any grew.
  * `start` proves the detector before any suite runs: as `crewflow` it runs a few commands production must deny (CONFIG GET,
  * KEYS, DEBUG, CLIENT SETINFO; never a flush or SHUTDOWN), logs in as `default` with a wrong password and runs GET as
  * `healthcheck`; each must be refused AND appear in ACL LOG. Then the log is reset.
@@ -17,6 +20,9 @@
  */
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { render, productionRedisAclProblems } = require('./compose-one-image.cjs');
 
 const CONTAINER = 'crewtest-r-restricted-redis';
@@ -44,7 +50,7 @@ function productionRedisRunSpec(model, { auditHash }) {
     entrypoint: shell,
     // `config --no-interpolate` keeps compose's `$$` escapes; the shell must see one `$`.
     args: [dashC, script.split('$$').join('$'), name, ...s.command.map((t) => interpolate(t)),
-      '--user', 'ciaudit', 'on', 'resetpass', `#${auditHash}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log'],
+      '--user', 'ciaudit', 'on', 'resetpass', `#${auditHash}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info'],
   };
 }
 
@@ -73,6 +79,14 @@ function aclLog(auditPassword) {
     return o;
   });
 }
+/** The error-reply counters that mean an access problem (INFO errorstats; absent = 0). */
+const WATCHED_ERRORS = Object.freeze(['NOAUTH', 'NOPERM', 'WRONGPASS']);
+function errorStats(auditPassword) {
+  const r = cli('ciaudit', auditPassword, ['INFO', 'errorstats']);
+  if (!/# Errorstats/.test(r.out)) throw new Error(`INFO errorstats was not answered: ${r.out.slice(0, 200)}`);
+  return Object.fromEntries(WATCHED_ERRORS.map((k) => [k, Number(new RegExp(`^errorstat_${k}:count=(\\d+)`, 'm').exec(r.out)?.[1] ?? 0)]));
+}
+const STATS_FILE = path.join(process.env.RUNNER_TEMP || os.tmpdir(), `${'crewtest-r-restricted-redis'}.errorstats.json`);
 const describeEntry = (e) => `reason=${e.reason} context=${e.context} object=${e.object} username=${e.username} count=${e.count}`;
 
 function waitHealthy(timeoutMs = 60_000) {
@@ -132,6 +146,9 @@ function start() {
   const reset = cli('ciaudit', audit, ['ACL', 'LOG', 'RESET']);
   if (reset.out !== 'OK') throw new Error(`ACL LOG RESET failed: ${reset.out.slice(0, 200)}`);
   if (aclLog(audit).length !== 0) throw new Error('ACL LOG is not empty after RESET');
+  const stats = errorStats(audit);
+  if (stats.NOPERM < 1 || stats.WRONGPASS < 1) throw new Error(`INFO errorstats did not count the probes' refusals (${JSON.stringify(stats)}): the detector does not work`);
+  fs.writeFileSync(STATS_FILE, JSON.stringify(stats));
   console.log(`[restricted-redis] the detector works (${denials.length} refusals recorded, log reset); the suites may run`);
 }
 
@@ -139,11 +156,15 @@ function check() {
   const audit = process.env.REDIS_CI_AUDIT_PASSWORD ?? '';
   const log = aclLog(audit);
   for (const e of log) console.log(`[restricted-redis] ACL LOG: ${describeEntry(e)}`);
-  if (log.length) {
-    console.error(`::error::${log.length} ACL denial(s) recorded while the suites ran as the restricted crewflow user (see above). Fix the caller; never widen the ACL without an owner decision.`);
+  const before = JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'));
+  const after = errorStats(audit);
+  const grew = WATCHED_ERRORS.filter((k) => after[k] > (before[k] ?? 0)).map((k) => `${k} +${after[k] - (before[k] ?? 0)}`);
+  if (grew.length) console.log(`[restricted-redis] error replies during the suites: ${grew.join(', ')}`);
+  if (log.length || grew.length) {
+    console.error(`::error::access errors while the suites ran as the restricted crewflow user (ACL LOG entries: ${log.length}; ${grew.join(', ') || 'no counter growth'}). Fix the caller; never widen the ACL without an owner decision.`);
     process.exit(1);
   }
-  console.log('[restricted-redis] OK: no ACL denial recorded (no NOPERM, no failed login) while the suites ran as crewflow');
+  console.log('[restricted-redis] OK: no ACL denial, no NOPERM / NOAUTH / WRONGPASS reply while the suites ran as crewflow');
 }
 
 function stop() {

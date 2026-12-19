@@ -576,7 +576,9 @@ services:
     #                uses. The app switches ioredis CLIENT SETINFO off (R7) instead of widening this.
     #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
     # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
-    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters (fail closed), and removes it from the environment
+    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
+    # let anyone log in with an empty password), refuses the same empty digest for the default user's hash (a failed random
+    # read), and removes the variable from the environment
     # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
     entrypoint:
       - /bin/sh
@@ -587,16 +589,16 @@ services:
         app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
         unset CREWFLOW_REDIS_PASSWORD_SHA256
         case "$$app_hash" in
-          ''|*[!0-9a-f]*) app_ok=0 ;;
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;
           *) app_ok=1 ;;
         esac
         if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
-          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
+          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters, and never the SHA-256 of an empty value (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
           exit 64
         fi
         default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
         case "$$default_hash" in
-          ''|*[!0-9a-f]*) default_ok=0 ;;
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;
           *) default_ok=1 ;;
         esac
         if [ "$$default_ok" != 1 ] || [ "$${#default_hash}" -ne 64 ] || [ "$$default_hash" = "$$app_hash" ]; then
