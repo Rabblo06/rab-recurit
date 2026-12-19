@@ -10,6 +10,7 @@ import {
   OAUTH_TX_COOKIE_NAME,
   OAUTH_TX_TTL_MS,
 } from './oauth-cookies.constants';
+import { AuthCookieAttributes, AuthCookieSameSite, DEFAULT_AUTH_COOKIE_SAME_SITE, isAuthCookieSameSite } from './cookie-attributes';
 import { buildRefreshCookieOptions, clearRefreshCookieOptions, REFRESH_COOKIE_NAME } from './refresh-cookie.constants';
 import { buildWebSessionCookieOptions, clearWebSessionCookieOptions, WEB_SESSION_COOKIE_NAME } from './web-session-cookie.constants';
 
@@ -17,14 +18,23 @@ import { buildWebSessionCookieOptions, clearWebSessionCookieOptions, WEB_SESSION
  * Wave 2 lane A2 (B3) — the ONE place that decides each browser auth cookie's name and attributes.
  *
  * Two modes, selected by AUTH_COOKIE_HOST_PREFIX_ENABLED (default false):
- *   legacy (flag off): exactly today's cookies — `crewflow_session` Path=/rest/v1, `rab_rt` Path=/rest/v1/auth,
- *                      `crewflow_oauth_tx` Path=/rest/v1/auth, `crewflow_oauth_handoff` Path=/rest/v1/auth/oauth; Secure
- *                      only in production; SameSite None (production) / Lax (dev), and Lax for the OAuth tx cookie.
+ *   legacy (flag off): `crewflow_session` Path=/rest/v1, `rab_rt` Path=/rest/v1/auth, `crewflow_oauth_tx` Path=/rest/v1/auth,
+ *                      `crewflow_oauth_handoff` Path=/rest/v1/auth/oauth; Secure in production (and always with
+ *                      SameSite=None).
  *   host (flag on):    the same names with the `__Host-` prefix. The browser then enforces Secure, Path=/ and no Domain,
  *                      so neither a sibling subdomain nor plain-http content can set, overwrite or shadow them (cookie
- *                      tossing). SameSite is unchanged from legacy (see WAVE2_LANE_A2_REPORT.md §5). Path=/ is required
- *                      by the prefix; every API route is under /rest/v1 and the only non-/rest/v1 route (/healthz) never
- *                      reads cookies, so the credential reaches no new handler.
+ *                      tossing). Path=/ is required by the prefix; every API route is under /rest/v1 and the only
+ *                      non-/rest/v1 route (/healthz) never reads cookies, so the credential reaches no new handler.
+ *                      Production turns this on (docker-compose.production.yml, BUG-001).
+ *
+ * SameSite (BUG-001), both modes: AUTH_COOKIE_SAME_SITE (`lax` default, `strict`, `none`) for the session, refresh and
+ * OAuth handoff cookies; the OAuth transaction cookie is always Lax (the provider's callback is a cross-site top-level
+ * GET). The web app reaches the API on its own address (`/rest/v1`), so these are first-party cookies; the old hard-coded
+ * production `SameSite=None` (a cross-site web/API split) was dropped or partitioned by Safari ITP, Firefox Total Cookie
+ * Protection, Brave and Chrome with third-party cookies off. `none` stays an opt-in: it forces Secure and logs a startup
+ * warning (cookie-attributes.ts). Production reaches the API only through the edge Worker on each workspace host
+ * (packages/rab-edge; main.ts refuses to boot otherwise). SameSite is never the CSRF control: cookie-csrf.util.ts
+ * (Origin) still guards every unsafe request.
  *
  * Migration (host mode): login and OAuth completion set `__Host-` cookies and clear any legacy ones the browser sent.
  * Ordinary requests read ONLY the `__Host-` session cookie (JwtAuthGuard) — a legacy session cookie is never a
@@ -35,9 +45,9 @@ import { buildWebSessionCookieOptions, clearWebSessionCookieOptions, WEB_SESSION
  * (AuthCookieMigrationService). When both names are present the `__Host-` one wins and the legacy one is ignored and
  * cleared; a duplicated legacy name (a tossed copy) is never migrated.
  *
- * Per-workspace hosts (future, not built): every cookie here is host-only, so a session issued by
- * `<workspace>.<base>` would be scoped to that host alone. The `__Host-` prefix is what makes that safe — another
- * workspace's host is same-site and could otherwise plant a Domain=<base> cookie with the same name.
+ * Per-workspace hosts: every cookie here is host-only, so a session issued by `<workspace>.<base>` is scoped to that host
+ * alone (the login handoff, login-handoff.controller.ts, issues a fresh one there). The `__Host-` prefix is what makes that
+ * safe — another workspace's host is same-site and could otherwise plant a Domain=<base> cookie with the same name.
  */
 export const HOST_COOKIE_PREFIX = '__Host-';
 
@@ -48,18 +58,24 @@ export interface AuthCookieMode {
   hostPrefix: boolean;
   /** Host mode only: may `/auth/refresh` still read legacy-named cookies once? */
   legacyMigration: boolean;
+  /** AUTH_COOKIE_SAME_SITE: the session, refresh and handoff cookies' SameSite (the OAuth tx cookie is always Lax). */
+  sameSite: AuthCookieSameSite;
 }
 
 interface EnvLike {
   isProduction: boolean;
-  get(key: 'AUTH_COOKIE_HOST_PREFIX_ENABLED' | 'AUTH_COOKIE_LEGACY_MIGRATION_ENABLED'): boolean | undefined;
+  get(key: 'AUTH_COOKIE_HOST_PREFIX_ENABLED' | 'AUTH_COOKIE_LEGACY_MIGRATION_ENABLED' | 'AUTH_COOKIE_SAME_SITE'): unknown;
 }
 
 export function authCookieModeFromEnv(env: EnvLike): AuthCookieMode {
+  const sameSite = env.get('AUTH_COOKIE_SAME_SITE') ?? DEFAULT_AUTH_COOKIE_SAME_SITE;
+  // Boot validation already refused any other value; fail closed if one ever reaches here (no cookie is issued).
+  if (!isAuthCookieSameSite(sameSite)) throw new Error('AUTH_COOKIE_SAME_SITE must be lax, strict or none.');
   return {
     isProduction: env.isProduction,
     hostPrefix: env.get('AUTH_COOKIE_HOST_PREFIX_ENABLED') === true,
     legacyMigration: env.get('AUTH_COOKIE_LEGACY_MIGRATION_ENABLED') !== false,
+    sameSite,
   };
 }
 
@@ -80,36 +96,47 @@ export function authCookieName(kind: AuthCookieKind, mode: AuthCookieMode): stri
   return mode.hostPrefix ? `${HOST_COOKIE_PREFIX}${LEGACY_NAMES[kind]}` : LEGACY_NAMES[kind];
 }
 
-function sameSiteFor(kind: AuthCookieKind, isProduction: boolean): CookieOptions['sameSite'] {
-  // Unchanged from the legacy builders: the OAuth tx cookie must survive the provider's top-level redirect (Lax); the
-  // others are presented by the web app's credentialed fetch to a cross-site API in production (None; Secure).
+function sameSiteFor(kind: AuthCookieKind, mode: AuthCookieMode): AuthCookieSameSite {
+  // The OAuth tx cookie must survive the provider's top-level cross-site redirect back to the callback: Lax, always.
   if (kind === 'oauthTx') return 'lax';
-  return isProduction ? 'none' : 'lax';
+  return mode.sameSite;
 }
 
-function legacySetOptions(kind: AuthCookieKind, isProduction: boolean, maxAgeMs: number): CookieOptions {
+/** Legacy mode: Secure in production, and ALWAYS with SameSite=None (a browser refuses None without Secure). */
+function legacySecure(kind: AuthCookieKind, mode: AuthCookieMode): boolean {
+  return mode.isProduction || sameSiteFor(kind, mode) === 'none';
+}
+
+function legacyAttributes(kind: AuthCookieKind, mode: AuthCookieMode): AuthCookieAttributes {
+  return { secure: legacySecure(kind, mode), sameSite: sameSiteFor(kind, mode) };
+}
+
+function legacySetOptions(kind: AuthCookieKind, mode: AuthCookieMode, maxAgeMs: number): CookieOptions {
+  const attributes = legacyAttributes(kind, mode);
   switch (kind) {
     case 'session':
-      return buildWebSessionCookieOptions(isProduction, maxAgeMs);
+      return buildWebSessionCookieOptions(attributes, maxAgeMs);
     case 'refresh':
-      return buildRefreshCookieOptions(isProduction, maxAgeMs);
+      return buildRefreshCookieOptions(attributes, maxAgeMs);
     case 'oauthTx':
-      return buildOAuthTxCookieOptions(isProduction, maxAgeMs);
+      return buildOAuthTxCookieOptions(attributes.secure, maxAgeMs);
     case 'oauthHandoff':
-      return buildOAuthHandoffCookieOptions(isProduction, maxAgeMs);
+      return buildOAuthHandoffCookieOptions(attributes, maxAgeMs);
   }
 }
 
-export function legacyAuthCookieClearOptions(kind: AuthCookieKind, isProduction: boolean): CookieOptions {
+/** Clear options for the LEGACY-named cookie of `kind` (whatever mode this is: host mode clears legacy copies with it). */
+export function legacyAuthCookieClearOptions(kind: AuthCookieKind, mode: AuthCookieMode): CookieOptions {
+  const attributes = legacyAttributes(kind, mode);
   switch (kind) {
     case 'session':
-      return clearWebSessionCookieOptions(isProduction);
+      return clearWebSessionCookieOptions(attributes);
     case 'refresh':
-      return clearRefreshCookieOptions(isProduction);
+      return clearRefreshCookieOptions(attributes);
     case 'oauthTx':
-      return clearOAuthTxCookieOptions(isProduction);
+      return clearOAuthTxCookieOptions(attributes.secure);
     case 'oauthHandoff':
-      return clearOAuthHandoffCookieOptions(isProduction);
+      return clearOAuthHandoffCookieOptions(attributes);
   }
 }
 
@@ -117,13 +144,13 @@ export function legacyAuthCookieClearOptions(kind: AuthCookieKind, isProduction:
 export function authCookieSetOptions(kind: AuthCookieKind, mode: AuthCookieMode, maxAgeMs?: number): CookieOptions {
   const maxAge = maxAgeMs ?? DEFAULT_MAX_AGE[kind];
   if (maxAge === undefined) throw new Error(`authCookieSetOptions: ${kind} needs an explicit maxAge.`);
-  if (!mode.hostPrefix) return legacySetOptions(kind, mode.isProduction, maxAge);
-  return { httpOnly: true, secure: true, sameSite: sameSiteFor(kind, mode.isProduction), path: '/', maxAge };
+  if (!mode.hostPrefix) return legacySetOptions(kind, mode, maxAge);
+  return { httpOnly: true, secure: true, sameSite: sameSiteFor(kind, mode), path: '/', maxAge };
 }
 
 export function authCookieClearOptions(kind: AuthCookieKind, mode: AuthCookieMode): CookieOptions {
-  if (!mode.hostPrefix) return legacyAuthCookieClearOptions(kind, mode.isProduction);
-  return { httpOnly: true, secure: true, sameSite: sameSiteFor(kind, mode.isProduction), path: '/' };
+  if (!mode.hostPrefix) return legacyAuthCookieClearOptions(kind, mode);
+  return { httpOnly: true, secure: true, sameSite: sameSiteFor(kind, mode), path: '/' };
 }
 
 type RequestWithCookies = Request & { cookies?: Record<string, string | undefined> };
@@ -147,7 +174,7 @@ export function hasLegacyAuthCookie(request: RequestWithCookies, kind: AuthCooki
 
 /** Host mode: expire a legacy-named copy of `kind` if the browser sent one. No-op in legacy mode (no extra headers). */
 export function clearLegacyAuthCookieIfPresent(request: RequestWithCookies, response: Response, kind: AuthCookieKind, mode: AuthCookieMode): void {
-  if (hasLegacyAuthCookie(request, kind, mode)) response.clearCookie(LEGACY_NAMES[kind], legacyAuthCookieClearOptions(kind, mode.isProduction));
+  if (hasLegacyAuthCookie(request, kind, mode)) response.clearCookie(LEGACY_NAMES[kind], legacyAuthCookieClearOptions(kind, mode));
 }
 
 /**

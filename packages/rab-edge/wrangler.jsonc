@@ -1,0 +1,23 @@
+{
+  // BUG-001 (owner decision, option c): the web app and the API on one address.
+  // This Worker replaces the assets-only config in packages/rab-front/wrangler.jsonc for the same Cloudflare project
+  // (crewflow-front). It serves the built web app exactly as before (SPA fallback) and forwards only /rest/v1/* to the
+  // API origin on OpenShip; see src/worker.mjs for the header contract.
+  //
+  // Deploy (from this directory, after `npx nx build rab-front` with VITE_API_URL=/rest/v1 or unset):
+  //   npx wrangler secret put PROXY_SECRET          # the same value as rab-api's CREWFLOW_EDGE_PROXY_SECRET
+  //   npx wrangler deploy --var API_ORIGIN:https://<api-host>
+  //
+  // Nothing secret lives in this file. Routes and custom domains (the app host and the *.<domain> wildcard) are set in
+  // the Cloudflare dashboard, not here; see the owner's deploy steps.
+  "name": "crewflow-front",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "../../dist/packages/rab-front",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // Only these paths reach the Worker code first; every other path is a static asset (or the SPA index.html).
+    "run_worker_first": ["/rest", "/rest/*"]
+  }
+}

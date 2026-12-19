@@ -1,6 +1,8 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv } from 'vite';
 
+import { assertProductionApiUrl } from './production-api-url';
+
 /**
  * Wave 3 lane H — local workspace-host testing at http://<label>.localhost:5173 (browsers resolve *.localhost to
  * loopback). `.localhost` subdomains are allowed explicitly (Vite's DNS-rebinding host check), plus any extra hosts listed
@@ -11,8 +13,9 @@ import { defineConfig, loadEnv } from 'vite';
  * workspace host in this topology, and the session cookie is then host-only on that workspace host. Without it the app
  * calls VITE_API_URL cross-origin, and on `*.localhost` a SameSite=Lax session cookie for `localhost:3000` is cross-site.
  */
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, __dirname, 'VITE_');
+  assertProductionApiUrl(command, mode, env.VITE_API_URL ?? process.env.VITE_API_URL);
   const extraHosts = (env.VITE_ALLOWED_HOSTS ?? '')
     .split(',')
     .map((h) => h.trim())

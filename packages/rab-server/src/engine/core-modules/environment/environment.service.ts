@@ -43,6 +43,17 @@ export class EnvironmentService {
       .filter(Boolean);
   }
 
+  /** BUG-001 option c: the edge Worker's shared secret (CREWFLOW_EDGE_PROXY_SECRET), or undefined. Never log it. */
+  get edgeProxySecret(): string | undefined {
+    const value = this.get('CREWFLOW_EDGE_PROXY_SECRET');
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  }
+
+  /** Edge mode: forwarded host/IP are believed only from a request carrying the secret (engine/utils/edge-proxy.util.ts). */
+  get edgeProxyConfigured(): boolean {
+    return this.edgeProxySecret !== undefined;
+  }
+
   /** PHASE 11 / EDGE-01 — see TRUSTED_PROXY_CIDRS's own doc comment. Empty by default (fail closed). */
   get trustedProxyCidrs(): string[] {
     return this.get('TRUSTED_PROXY_CIDRS')
@@ -86,7 +97,9 @@ export class EnvironmentService {
    * (a bare `new EnvironmentService(config)` in a unit test) — fail closed.
    */
   isTrustedOrigin(origin: string | undefined | null): boolean {
-    if (!origin) return false;
+    // BUG-001: only a real, canonically serialised http(s) origin can ever be trusted, even if CORS_ORIGINS lists it: the
+    // opaque `null` origin (sandboxed iframes, file:, data:, privacy redirects) and any other scheme are refused outright.
+    if (!isCanonicalHttpOrigin(origin)) return false;
     if (this.corsOrigins.includes(origin)) return true;
     const label = this.workspaceOriginLabel(origin);
     if (label === null) return false;
@@ -120,4 +133,16 @@ export class EnvironmentService {
     if (classified.kind !== 'label' || classified.reserved) return null;
     return classified.label;
   }
+}
+
+/** True only for `http(s)://host[:port]` exactly as a browser serialises it (lower case, no path, no trailing slash). */
+export function isCanonicalHttpOrigin(origin: string | undefined | null): origin is string {
+  if (!origin || origin === 'null') return false;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === origin;
 }

@@ -16,12 +16,15 @@
 # Two stacks, one after the other, because the specs pin two pairs of origins (overridable for local runs, CI uses the defaults):
 #   console  API :3000 (E2E_API_PORT)    + Vite :5173 (E2E_WEB_PORT)    — smoke, qa_shift_workflow, table-toolbar-*, session-race, cookie-race, performance-baseline
 #   qa       API :3999 (E2E_QA_API_PORT) + Vite :5174 (E2E_QA_WEB_PORT) — devices-sessions-live, ui-corrections-live
-#   single   API :3997 (E2E_SINGLE_API_PORT) + Vite :5175 (E2E_SINGLE_WEB_PORT) on http://issac.localhost:5175 — one-address-session
+#   single   API :3997 (E2E_SINGLE_API_PORT) + the web app on http://issac.localhost:5175 (E2E_SINGLE_WEB_PORT) — one-address-session
 #            (BUG-001), run once per browser project (single-chromium, single-firefox, single-webkit,
-#            single-firefox-third-party-cookies-blocked). E2E_SINGLE_TOPOLOGY=one-address (default): the page calls
-#            VITE_API_URL=/rest/v1 and Vite proxies /rest to the API with the browser's Host; cross-site: the page calls
-#            http://localhost:<api port>/rest/v1, a different site (main's shape; reproduces the bug). The browser must
-#            resolve issac.localhost to 127.0.0.1 (CI adds it to /etc/hosts; Chromium and Firefox do it themselves).
+#            single-firefox-third-party-cookies-blocked). E2E_SINGLE_TOPOLOGY=edge (default), the production shape: the
+#            web app is a PRODUCTION build (VITE_API_URL=/rest/v1) served by the real edge Worker code
+#            (packages/rab-edge/src/worker.mjs, through its local adapter dev/serve-local.mjs), which forwards /rest/v1 to
+#            the API with X-Forwarded-Host and a per-run CREWFLOW_EDGE_PROXY_SECRET the API is started with.
+#            cross-site: Vite in dev mode calling http://localhost:<api port>/rest/v1, a different site (main's shape;
+#            reproduces the bug). The browser must resolve issac.localhost to 127.0.0.1 (CI adds it to /etc/hosts;
+#            Chromium and Firefox do it themselves).
 # Each stack uses its own Redis logical database, so no two share rate-limit buckets.
 #
 # Rate limits are REAL (login/refresh 5 per minute per IP, the per-(email, IP) login limiter) and are never relaxed here.
@@ -62,9 +65,9 @@ export E2E_QA_API_PORT="${E2E_QA_API_PORT:-3999}" E2E_QA_WEB_PORT="${E2E_QA_WEB_
 export E2E_API_ORIGIN="http://127.0.0.1:${E2E_API_PORT}" E2E_WEB_ORIGIN="http://127.0.0.1:${E2E_WEB_PORT}"
 export E2E_QA_API_ORIGIN="http://127.0.0.1:${E2E_QA_API_PORT}" E2E_QA_WEB_ORIGIN="http://127.0.0.1:${E2E_QA_WEB_PORT}"
 export E2E_SINGLE_API_PORT="${E2E_SINGLE_API_PORT:-3997}" E2E_SINGLE_WEB_PORT="${E2E_SINGLE_WEB_PORT:-5175}"
-export E2E_SINGLE_TOPOLOGY="${E2E_SINGLE_TOPOLOGY:-one-address}"
+export E2E_SINGLE_TOPOLOGY="${E2E_SINGLE_TOPOLOGY:-edge}"
 export E2E_SINGLE_API_ORIGIN="http://127.0.0.1:${E2E_SINGLE_API_PORT}" E2E_SINGLE_WEB_ORIGIN="http://issac.localhost:${E2E_SINGLE_WEB_PORT}"
-case "$E2E_SINGLE_TOPOLOGY" in one-address|cross-site) ;; *) echo "[e2e-live] E2E_SINGLE_TOPOLOGY must be one-address or cross-site"; exit 2 ;; esac
+case "$E2E_SINGLE_TOPOLOGY" in edge|cross-site) ;; *) echo "[e2e-live] E2E_SINGLE_TOPOLOGY must be edge or cross-site"; exit 2 ;; esac
 COOLDOWN="${E2E_LIVE_COOLDOWN_SECONDS:-65}"
 FIRST_COOLDOWN="${E2E_LIVE_FIRST_COOLDOWN_SECONDS:-0}"
 
@@ -110,7 +113,7 @@ export QA_UI="$WORK/qa-ui.json" QA_IDENTITIES="$WORK/qa-identities.json"
 # The API from the BUILT server (dist/main.js), validated at boot like any deployment: development runtime on a loopback
 # database, connected as crewflow_app only through PG_DATABASE_URL (Phase B; no deprecated names, no
 # DATABASE_URL_UNPOOLED and no DB_TARGET: main.js refuses to start if a privileged URL or command authority is present), email to the log driver, local file storage in the scratch dir. cwd = the scratch dir, so no .env is read.
-start_api() { # name port web_origin redis_db
+start_api() { # name port web_origin redis_db [edge_proxy_secret]
   local name="$1" port="$2" web="$3" db="$4"
   mkdir -p "$WORK/$name-storage"
   (cd "$WORK" && exec env -u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u TEST_DATABASE_CREWFLOW_URL -u CREWFLOW_BOOTSTRAP_PASSWORD -u CREWFLOW_APP_BOOTSTRAP_PASSWORD -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET -u ALLOW_PRODUCTION_DB_COMMANDS \
@@ -118,6 +121,7 @@ start_api() { # name port web_origin redis_db
     PG_DATABASE_URL="$TEST_DATABASE_URL" REDIS_URL="$(redis_db "$db")" APP_SECRET="$APP_SECRET" PORT="$port" \
     APP_URL="$web" ACCOUNTS_URL="$web" CORS_ORIGINS="$web,${web/127.0.0.1/localhost}" \
     EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/$name-storage" SENTRY_DSN= \
+    CREWFLOW_EDGE_PROXY_SECRET="${5:-}" \
     node "$(win "$ROOT")/packages/rab-server/dist/main.js") > "$WORK/api-$name.log" 2>&1 &
   PIDS+=($!)
 }
@@ -125,6 +129,19 @@ start_web() { # name port api_url [proxy_target]
   # Vite gets no database URL, bootstrap password or app secret either: only the public API URL it builds into the page
   # (and, for the one-address stack, the API it proxies /rest to, keeping the browser's Host: vite.config.ts).
   (cd "$ROOT/packages/rab-front" && exec env -u PG_DATABASE_URL -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_CREWFLOW_URL     -u CREWFLOW_BOOTSTRAP_PASSWORD -u CREWFLOW_APP_BOOTSTRAP_PASSWORD -u MIGRATION_SECURITY_ADMIN_URL -u APP_SECRET     VITE_API_URL="$3" VITE_API_PROXY_TARGET="${4:-}" node "$(win "$ROOT")/node_modules/vite/bin/vite.js" --port "$2" --strictPort --host 127.0.0.1) > "$WORK/web-$1.log" 2>&1 &
+  PIDS+=($!)
+}
+# BUG-001 edge topology: a production build of the web app (VITE_API_URL=/rest/v1; vite.config.ts refuses anything else)
+# served by the real edge Worker handler through its local adapter, which forwards /rest/v1 to the API. The adapter gets
+# the per-run secret through its environment only (PROXY_SECRET), never on its command line.
+build_edge_web() { # out_dir
+  (cd "$ROOT/packages/rab-front" && exec env -u PG_DATABASE_URL -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_CREWFLOW_URL -u CREWFLOW_BOOTSTRAP_PASSWORD -u CREWFLOW_APP_BOOTSTRAP_PASSWORD -u MIGRATION_SECURITY_ADMIN_URL -u APP_SECRET -u VITE_API_PROXY_TARGET \
+    VITE_API_URL=/rest/v1 node "$(win "$ROOT")/node_modules/vite/bin/vite.js" build --mode production --outDir "$1" --emptyOutDir) > "$WORK/web-build-single.log" 2>&1 \
+    || { echo "[e2e-live] the production web build failed"; tail -40 "$WORK/web-build-single.log"; exit 1; }
+}
+start_edge() { # name port assets_dir api_origin secret
+  (cd "$ROOT" && exec env -i PATH="$PATH" ${SYSTEMROOT:+SYSTEMROOT="$SYSTEMROOT"} PROXY_SECRET="$5" \
+    node "$(win "$ROOT")/packages/rab-edge/dev/serve-local.mjs" --port "$2" --assets "$3" --api "$4") > "$WORK/web-$1.log" 2>&1 &
   PIDS+=($!)
 }
 wait_for() { # url name
@@ -176,20 +193,31 @@ failed=()
 ran=0
 # One stack at a time (memory): console, qa, then single. Each stack has its own Redis logical database.
 for stack in console qa single; do
-  proxy=""; probe=""; projects=("")
+  proxy=""; probe=""; projects=(""); edge_secret=""
   if [ "$stack" = console ]; then specs=("${CONSOLE_SPECS[@]}"); api_port="$E2E_API_PORT"; web_port="$E2E_WEB_PORT"; api="$E2E_API_ORIGIN"; web="$E2E_WEB_ORIGIN"; db=1; api_url="$api/rest/v1"
   elif [ "$stack" = qa ]; then specs=("${QA_SPECS[@]}"); api_port="$E2E_QA_API_PORT"; web_port="$E2E_QA_WEB_PORT"; api="$E2E_QA_API_ORIGIN"; web="$E2E_QA_WEB_ORIGIN"; db=2; api_url="$api/rest/v1"
   else
     specs=("${SINGLE_SPECS[@]}"); api_port="$E2E_SINGLE_API_PORT"; web_port="$E2E_SINGLE_WEB_PORT"; api="$E2E_SINGLE_API_ORIGIN"; web="$E2E_SINGLE_WEB_ORIGIN"; db=4
     projects=("${SINGLE_PROJECTS[@]}")
-    # curl reaches Vite on loopback; the warm-up (Chromium) and the specs use issac.localhost.
+    # curl reaches the web app on loopback; the warm-up (Chromium) and the specs use issac.localhost.
     probe="http://127.0.0.1:${web_port}"
-    if [ "$E2E_SINGLE_TOPOLOGY" = one-address ]; then api_url="/rest/v1"; proxy="$api"; else api_url="http://localhost:${api_port}/rest/v1"; fi
+    if [ "$E2E_SINGLE_TOPOLOGY" = edge ]; then
+      edge_secret="$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
+      if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::add-mask::${edge_secret}"; fi
+    else api_url="http://localhost:${api_port}/rest/v1"; fi
   fi
   [ "${#specs[@]}" -gt 0 ] || continue
-  echo "[e2e-live] starting the $stack stack (API :$api_port, Vite :$web_port${proxy:+, /rest proxied to the API})"
-  start_api "$stack" "$api_port" "$web" "$db"
-  start_web "$stack" "$web_port" "$api_url" "$proxy"
+  if [ -n "$edge_secret" ]; then
+    echo "[e2e-live] building the web app for the $stack stack (production mode, VITE_API_URL=/rest/v1)"
+    build_edge_web "$WORK/$stack-web"
+    echo "[e2e-live] starting the $stack stack (API :$api_port, edge Worker :$web_port forwarding /rest/v1 to the API)"
+    start_api "$stack" "$api_port" "$web" "$db" "$edge_secret"
+    start_edge "$stack" "$web_port" "$WORK/$stack-web" "$api" "$edge_secret"
+  else
+    echo "[e2e-live] starting the $stack stack (API :$api_port, Vite :$web_port${proxy:+, /rest proxied to the API})"
+    start_api "$stack" "$api_port" "$web" "$db"
+    start_web "$stack" "$web_port" "$api_url" "$proxy"
+  fi
   wait_for "$api/healthz" "api-$stack"
   wait_for "${probe:-$web}/" "web-$stack"
   grep -h '\[runtime-db-guard\]' "$WORK/api-$stack.log" | sed -E 's/ cluster=[0-9]+//'

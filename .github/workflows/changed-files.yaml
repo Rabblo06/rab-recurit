@@ -172,3 +172,6 @@ jobs:
               - 'package.json'
               - 'yarn.lock'
               - 'nx.json'
+              # BUG-001: the edge Worker (and its unit tests, run by ci-e2e's spec-coverage job; the live single stack serves
+              # the web app through it).
+              - 'packages/rab-edge/**'

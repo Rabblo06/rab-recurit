@@ -1,0 +1,225 @@
+import 'reflect-metadata';
+
+// BUG-001 (owner decision, option c) through the REAL HTTP stack: the API behind the edge Worker (packages/rab-edge).
+// The Worker forwards /rest/v1 from every workspace host with X-Forwarded-Host, X-Forwarded-For and the shared secret
+// X-Crewflow-Proxy-Secret; production cookies are host-only `__Host-` cookies on the workspace address. Booted in edge
+// mode (CREWFLOW_EDGE_PROXY_SECRET set, validated once at load) with host routing, registry trust, the login handoff and
+// the `__Host-` prefix on, and a test base domain. Real Postgres (host-label functions, sessions), real Redis.
+import { randomBytes, randomUUID } from 'node:crypto';
+
+const EDGE_SECRET = randomBytes(32).toString('hex');
+const ORIGINAL = Object.fromEntries(
+  [
+    'WORKSPACE_BASE_DOMAIN',
+    'CORS_ORIGINS',
+    'WORKSPACE_HOST_ROUTING_ENABLED',
+    'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED',
+    'AUTH_LOGIN_HANDOFF_ENABLED',
+    'AUTH_COOKIE_HOST_PREFIX_ENABLED',
+    'CREWFLOW_EDGE_PROXY_SECRET',
+  ].map((k) => [k, process.env[k]]),
+);
+process.env.WORKSPACE_BASE_DOMAIN = 'rab.test';
+process.env.CORS_ORIGINS = 'http://localhost:5173';
+process.env.WORKSPACE_HOST_ROUTING_ENABLED = 'true';
+process.env.WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED = 'true';
+process.env.AUTH_LOGIN_HANDOFF_ENABLED = 'true';
+process.env.AUTH_COOKIE_HOST_PREFIX_ENABLED = 'true';
+process.env.CREWFLOW_EDGE_PROXY_SECRET = EDGE_SECRET;
+
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import cookieParser from 'cookie-parser';
+import request from 'supertest';
+import { DataSource } from 'typeorm';
+
+import { AppModule } from '../../app.module';
+import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { createAdminDataSource } from './helpers/admin-datasource';
+import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+
+const RUN = integrationTestDatabaseReady();
+const describeIfDb = RUN ? describe : describe.skip;
+const DEFAULT_ORIGIN = 'http://localhost:5173';
+const SESSION = '__Host-crewflow_session';
+const REFRESH = '__Host-rab_rt';
+
+describeIfDb('BUG-001 — one address: the API behind the edge Worker (integration)', () => {
+  jest.setTimeout(300_000);
+
+  let app: INestApplication;
+  let owner: DataSource;
+  let a: TestIdentity;
+  let b: TestIdentity;
+  const labelA = `b1a-${randomUUID().slice(0, 8)}`;
+  const labelB = `b1b-${randomUUID().slice(0, 8)}`;
+  const http = () => request(app.getHttpServer());
+
+  const setCookieLines = (res: request.Response): string[] => ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+  const cookiePair = (res: request.Response, name: string): string | undefined =>
+    setCookieLines(res)
+      .find((c) => c.startsWith(`${name}=`))
+      ?.split(';')[0];
+
+  /** A request exactly as the edge Worker forwards it from `<label>.rab.test` (secret, forwarded host and client IP). */
+  const viaEdge = (req: request.Test, label: string, origin: string | null = `http://${label}.rab.test`) => {
+    req.set('X-Forwarded-Host', `${label}.rab.test`).set('X-Forwarded-For', '198.51.100.7').set('X-Crewflow-Proxy-Secret', EDGE_SECRET);
+    if (origin) req.set('Origin', origin);
+    return req;
+  };
+
+  async function signInDefault(who: TestIdentity): Promise<request.Response> {
+    const res = await http().post('/rest/v1/auth/login').set('Origin', DEFAULT_ORIGIN).send({ email: who.email, password: who.password });
+    expect(res.status).toBe(200);
+    return res;
+  }
+
+  async function readyWorkspace(who: TestIdentity, label: string): Promise<void> {
+    const cookie = cookiePair(await signInDefault(who), SESSION)!;
+    const created = await http().post('/rest/v1/manager-workspaces').set('Origin', DEFAULT_ORIGIN).set('Cookie', cookie).send({ name: `BUG-001 ${label}`, subdomain: label });
+    expect(created.status).toBe(201);
+    expect(created.body.schemaStatus).toBe('READY');
+  }
+
+  /** Default-host sign-in → login handoff → exchange on `label`'s address through the edge: the workspace session cookie. */
+  async function workspaceSession(who: TestIdentity, label: string): Promise<{ cookie: string; raw: string }> {
+    const source = cookiePair(await signInDefault(who), SESSION)!;
+    const created = await http().post('/rest/v1/auth/login-handoff').set('Origin', DEFAULT_ORIGIN).set('Cookie', source).send({});
+    expect(created.status).toBe(200);
+    const url = new URL(created.body.redirectUrl);
+    expect(url.origin).toBe(`http://${label}.rab.test`);
+    const token = url.hash.replace(/^#t=/, '');
+    const done = await viaEdge(http().post('/rest/v1/auth/login-handoff/exchange'), label).send({ token });
+    expect(done.status).toBe(200);
+    const raw = setCookieLines(done).find((c) => c.startsWith(`${SESSION}=`))!;
+    return { cookie: raw.split(';')[0], raw };
+  }
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication());
+    app.use(cookieParser());
+    await app.init();
+    owner = createAdminDataSource();
+    await owner.initialize();
+    const [{ present }] = await owner.query(`SELECT to_regprocedure('core.login_handoff_consume(text,text)') IS NOT NULL AS present`);
+    if (!present) throw new Error('core.login_handoff_* functions are missing: apply LoginHandoff1786719910000 before running this suite');
+    const factory = new TestIdentityFactory({
+      app,
+      dataSource: moduleRef.get(DataSource),
+      adminDataSource: owner,
+      tenantContext: moduleRef.get(TenantContextService),
+      passwordHashing: moduleRef.get(PasswordHashingService),
+    });
+    a = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'b1a' })).managers[0]!;
+    b = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'b1b' })).managers[0]!;
+    await readyWorkspace(a, labelA);
+    await readyWorkspace(b, labelB);
+  });
+
+  afterEach(async () => {
+    await owner.query(`UPDATE core.login_handoff SET consumed_at = now() WHERE consumed_at IS NULL AND user_id = ANY($1::uuid[])`, [[a.userId, b.userId]]);
+  });
+
+  afterAll(async () => {
+    await owner?.destroy();
+    await app?.close();
+    for (const [key, value] of Object.entries(ORIGINAL)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  describe('which workspace a request addresses', () => {
+    it('the edge Worker with the matching secret: its X-Forwarded-Host names the workspace', async () => {
+      const res = await viaEdge(http().get('/rest/v1/public/workspace-host'), labelA, null);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ state: 'workspace', canonicalUrl: `http://${labelA}.rab.test` });
+    });
+
+    it('ABUSE: a forged X-Forwarded-Host WITHOUT the secret is ignored (no workspace)', async () => {
+      const res = await http().get('/rest/v1/public/workspace-host').set('X-Forwarded-Host', `${labelA}.rab.test`).set('X-Forwarded-For', '198.51.100.7');
+      expect(res.status).toBe(200);
+      expect(res.body.state).toBe('default');
+    });
+
+    it('ABUSE: a direct call to the API origin cannot pick a workspace by spoofing Host', async () => {
+      const res = await http().get('/rest/v1/public/workspace-host').set('Host', `${labelA}.rab.test`);
+      expect(res.status).toBe(200);
+      expect(res.body.state).toBe('default');
+    });
+
+    it.each([
+      ['a wrong secret', 'f'.repeat(64)],
+      ['a truncated secret', EDGE_SECRET.slice(0, 32)],
+    ])('ABUSE: %s is refused (403 UNTRUSTED_PROXY) before any route runs, never downgraded to a direct request', async (_label, secret) => {
+      const probe = await http().get('/rest/v1/public/workspace-host').set('X-Forwarded-Host', `${labelA}.rab.test`).set('X-Crewflow-Proxy-Secret', secret);
+      expect(probe.status).toBe(403);
+      expect(probe.body.code).toBe('UNTRUSTED_PROXY');
+      const login = await http()
+        .post('/rest/v1/auth/login')
+        .set('Origin', `http://${labelA}.rab.test`)
+        .set('X-Forwarded-Host', `${labelA}.rab.test`)
+        .set('X-Crewflow-Proxy-Secret', secret)
+        .send({ email: a.email, password: a.password });
+      expect(login.status).toBe(403);
+      expect(setCookieLines(login)).toEqual([]);
+      expect(JSON.stringify(login.body)).not.toContain(secret);
+    });
+  });
+
+  describe('the workspace session: host-only __Host- cookies on the workspace address', () => {
+    it('the handoff exchange through the edge issues __Host-crewflow_session: Secure, HttpOnly, Path=/, SameSite=Lax, no Domain', async () => {
+      const { raw } = await workspaceSession(a, labelA);
+      expect(raw).toMatch(/;\s*Path=\/(;|$)/i);
+      expect(raw).toMatch(/;\s*Secure/i);
+      expect(raw).toMatch(/;\s*HttpOnly/i);
+      expect(raw).toMatch(/;\s*SameSite=Lax/i);
+      expect(raw).not.toMatch(/Domain=/i);
+    });
+
+    it('the session works on its own address through the edge, and not on another workspace address (wrong host → 404)', async () => {
+      const { cookie } = await workspaceSession(a, labelA);
+      expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
+      expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelB).set('Cookie', cookie)).status).toBe(404);
+    });
+
+    it('ABUSE: a legacy-named (sibling-plantable) session cookie is never a credential on the workspace address', async () => {
+      const { cookie } = await workspaceSession(b, labelB);
+      const value = cookie.slice(`${SESSION}=`.length);
+      const res = await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelB).set('Cookie', `crewflow_session=${value}`);
+      expect(res.status).toBe(401);
+    });
+  });
+
+  describe('ABUSE: forged cross-site requests carrying the cookies are refused (Origin, cookie-csrf.util.ts)', () => {
+    const forgedOrigins = (label: string) => ['https://evil.example', 'null', `http://${label}.rab.test.evil.example`, `http://${labelB}.rab.test`];
+
+    it('POST /auth/logout and a mutation (PATCH /manager-workspaces/me) from another site: 403, the session survives', async () => {
+      const { cookie } = await workspaceSession(a, labelA);
+      for (const origin of forgedOrigins(labelA)) {
+        expect((await viaEdge(http().post('/rest/v1/auth/logout'), labelA, origin).set('Cookie', cookie).send({})).status).toBe(403);
+        expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, origin).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
+      }
+      expect((await viaEdge(http().post('/rest/v1/auth/logout'), labelA, null).set('Cookie', cookie).send({})).status).toBe(403); // no Origin
+      expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
+    });
+
+    it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing rotated', async () => {
+      const login = await signInDefault(a);
+      const rt = cookiePair(login, REFRESH)!;
+      expect(rt).toBeTruthy();
+      for (const origin of ['https://evil.example', 'null', 'http://localhost:5173.evil.example']) {
+        const res = await http().post('/rest/v1/auth/refresh').set('Origin', origin).set('Cookie', rt);
+        expect(res.status).toBe(403);
+        expect(cookiePair(res, REFRESH)).toBeUndefined();
+      }
+      expect((await http().post('/rest/v1/auth/refresh').set('Cookie', rt)).status).toBe(403);
+      // The real one still rotates (it was never consumed by the refused attempts).
+      expect((await http().post('/rest/v1/auth/refresh').set('Origin', DEFAULT_ORIGIN).set('Cookie', rt)).status).toBe(200);
+    });
+  });
+});
