@@ -16,7 +16,13 @@
 # Two stacks, one after the other, because the specs pin two pairs of origins (overridable for local runs, CI uses the defaults):
 #   console  API :3000 (E2E_API_PORT)    + Vite :5173 (E2E_WEB_PORT)    — smoke, qa_shift_workflow, table-toolbar-*, session-race, cookie-race, performance-baseline
 #   qa       API :3999 (E2E_QA_API_PORT) + Vite :5174 (E2E_QA_WEB_PORT) — devices-sessions-live, ui-corrections-live
-# Each stack uses its own Redis logical database, so the two never share rate-limit buckets.
+#   single   API :3997 (E2E_SINGLE_API_PORT) + Vite :5175 (E2E_SINGLE_WEB_PORT) on http://issac.localhost:5175 — one-address-session
+#            (BUG-001), run once per browser project (single-chromium, single-firefox, single-webkit,
+#            single-firefox-third-party-cookies-blocked). E2E_SINGLE_TOPOLOGY=one-address (default): the page calls
+#            VITE_API_URL=/rest/v1 and Vite proxies /rest to the API with the browser's Host; cross-site: the page calls
+#            http://localhost:<api port>/rest/v1, a different site (main's shape; reproduces the bug). The browser must
+#            resolve issac.localhost to 127.0.0.1 (CI adds it to /etc/hosts; Chromium and Firefox do it themselves).
+# Each stack uses its own Redis logical database, so no two share rate-limit buckets.
 #
 # Rate limits are REAL (login/refresh 5 per minute per IP, the per-(email, IP) login limiter) and are never relaxed here.
 # Every spec paces its own calls; before each spec file the runner waits out the throttle window (E2E_LIVE_COOLDOWN_SECONDS,
@@ -55,6 +61,10 @@ export E2E_API_PORT="${E2E_API_PORT:-3000}" E2E_WEB_PORT="${E2E_WEB_PORT:-5173}"
 export E2E_QA_API_PORT="${E2E_QA_API_PORT:-3999}" E2E_QA_WEB_PORT="${E2E_QA_WEB_PORT:-5174}"
 export E2E_API_ORIGIN="http://127.0.0.1:${E2E_API_PORT}" E2E_WEB_ORIGIN="http://127.0.0.1:${E2E_WEB_PORT}"
 export E2E_QA_API_ORIGIN="http://127.0.0.1:${E2E_QA_API_PORT}" E2E_QA_WEB_ORIGIN="http://127.0.0.1:${E2E_QA_WEB_PORT}"
+export E2E_SINGLE_API_PORT="${E2E_SINGLE_API_PORT:-3997}" E2E_SINGLE_WEB_PORT="${E2E_SINGLE_WEB_PORT:-5175}"
+export E2E_SINGLE_TOPOLOGY="${E2E_SINGLE_TOPOLOGY:-one-address}"
+export E2E_SINGLE_API_ORIGIN="http://127.0.0.1:${E2E_SINGLE_API_PORT}" E2E_SINGLE_WEB_ORIGIN="http://issac.localhost:${E2E_SINGLE_WEB_PORT}"
+case "$E2E_SINGLE_TOPOLOGY" in one-address|cross-site) ;; *) echo "[e2e-live] E2E_SINGLE_TOPOLOGY must be one-address or cross-site"; exit 2 ;; esac
 COOLDOWN="${E2E_LIVE_COOLDOWN_SECONDS:-65}"
 FIRST_COOLDOWN="${E2E_LIVE_FIRST_COOLDOWN_SECONDS:-0}"
 
@@ -78,7 +88,7 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
 port_free() { ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1/"; }
-for p in "$E2E_API_PORT" "$E2E_WEB_PORT" "$E2E_QA_API_PORT" "$E2E_QA_WEB_PORT"; do
+for p in "$E2E_API_PORT" "$E2E_WEB_PORT" "$E2E_QA_API_PORT" "$E2E_QA_WEB_PORT" "$E2E_SINGLE_API_PORT" "$E2E_SINGLE_WEB_PORT"; do
   port_free "$p" || { echo "[e2e-live] refusing: 127.0.0.1:$p is already in use (never reuse another stack)"; exit 2; }
 done
 [ -f "$ROOT/packages/rab-server/dist/main.js" ] || { echo "[e2e-live] packages/rab-server/dist/main.js is missing: build the server first"; exit 2; }
@@ -111,9 +121,10 @@ start_api() { # name port web_origin redis_db
     node "$(win "$ROOT")/packages/rab-server/dist/main.js") > "$WORK/api-$name.log" 2>&1 &
   PIDS+=($!)
 }
-start_web() { # name port api_origin
-  # Vite gets no database URL, bootstrap password or app secret either: only the public API origin it builds into the page.
-  (cd "$ROOT/packages/rab-front" && exec env -u PG_DATABASE_URL -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_CREWFLOW_URL     -u CREWFLOW_BOOTSTRAP_PASSWORD -u CREWFLOW_APP_BOOTSTRAP_PASSWORD -u MIGRATION_SECURITY_ADMIN_URL -u APP_SECRET     VITE_API_URL="$3/rest/v1" node "$(win "$ROOT")/node_modules/vite/bin/vite.js" --port "$2" --strictPort --host 127.0.0.1) > "$WORK/web-$1.log" 2>&1 &
+start_web() { # name port api_url [proxy_target]
+  # Vite gets no database URL, bootstrap password or app secret either: only the public API URL it builds into the page
+  # (and, for the one-address stack, the API it proxies /rest to, keeping the browser's Host: vite.config.ts).
+  (cd "$ROOT/packages/rab-front" && exec env -u PG_DATABASE_URL -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_CREWFLOW_URL     -u CREWFLOW_BOOTSTRAP_PASSWORD -u CREWFLOW_APP_BOOTSTRAP_PASSWORD -u MIGRATION_SECURITY_ADMIN_URL -u APP_SECRET     VITE_API_URL="$3" VITE_API_PROXY_TARGET="${4:-}" node "$(win "$ROOT")/node_modules/vite/bin/vite.js" --port "$2" --strictPort --host 127.0.0.1) > "$WORK/web-$1.log" 2>&1 &
   PIDS+=($!)
 }
 wait_for() { # url name
@@ -126,7 +137,7 @@ stop_stack() {
   PIDS=()
   for p in "$@"; do for _ in $(seq 1 30); do port_free "$p" && break; sleep 1; done; done
 }
-run_spec() { # spec cooldown_seconds
+run_spec() { # spec cooldown_seconds [project]
   if [ "$2" -gt 0 ]; then
     echo "[e2e-live] waiting ${2}s for the auth throttle window before $1"
     sleep "$2"
@@ -139,7 +150,7 @@ run_spec() { # spec cooldown_seconds
   # i.e. through the disposable container's local socket as that cluster's bootstrap SUPERUSER (CI: ci_bootstrap on the
   # throwaway disposable-postgres; locally: rab on crewflow-test-db), because the count must see past RLS. The query is
   # one SELECT inside BEGIN READ ONLY ... ROLLBACK and nothing else uses that access. --workers=1.
-  (cd "$E2E_DIR" && unset TEST_DATABASE_URL TEST_DATABASE_ADMIN_URL TEST_DATABASE_URL_UNPOOLED TEST_DATABASE_CREWFLOW_URL CREWFLOW_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD MIGRATION_SECURITY_ADMIN_URL APP_SECRET     && E2E_LIVE_HTML_REPORT="$ROOT/test-results/e2e-live/report/$1" E2E_LIVE_OUTPUT_DIR="$ROOT/test-results/e2e-live/results/$1"     node "$ROOT/node_modules/@playwright/test/cli.js" test -c playwright.live.config.ts --workers=1 "web/$1.spec.ts")
+  (cd "$E2E_DIR" && unset TEST_DATABASE_URL TEST_DATABASE_ADMIN_URL TEST_DATABASE_URL_UNPOOLED TEST_DATABASE_CREWFLOW_URL CREWFLOW_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD MIGRATION_SECURITY_ADMIN_URL APP_SECRET     && E2E_LIVE_HTML_REPORT="$ROOT/test-results/e2e-live/report/$1${3:+-$3}" E2E_LIVE_OUTPUT_DIR="$ROOT/test-results/e2e-live/results/$1${3:+-$3}"     node "$ROOT/node_modules/@playwright/test/cli.js" test -c playwright.live.config.ts --workers=1 ${3:+--project="$3"} "web/$1.spec.ts")
 }
 
 # performance-baseline is a measurement, gated off for ordinary local runs; the live job runs it (and keeps its JSON).
@@ -148,33 +159,48 @@ export RUN_PERF_BASELINE=true
 live_specs() { node -e 'process.stdout.write(require(process.argv[1])[process.argv[2]].join(" "))' "$(win "$HERE")/live-specs.json" "$1"; }
 read -r -a CONSOLE_SPECS <<< "$(live_specs console)"
 read -r -a QA_SPECS <<< "$(live_specs qa)"
-[ "${#CONSOLE_SPECS[@]}" -gt 0 ] && [ "${#QA_SPECS[@]}" -gt 0 ] || { echo "[e2e-live] could not read live/live-specs.json"; exit 2; }
+read -r -a SINGLE_SPECS <<< "$(live_specs single)"
+[ "${#CONSOLE_SPECS[@]}" -gt 0 ] && [ "${#QA_SPECS[@]}" -gt 0 ] && [ "${#SINGLE_SPECS[@]}" -gt 0 ] || { echo "[e2e-live] could not read live/live-specs.json"; exit 2; }
+# BUG-001: the single stack runs its specs once per browser project (one invocation each, so the auth pacing restarts with
+# the throttle window).
+SINGLE_PROJECTS=(single-chromium single-firefox single-webkit single-firefox-third-party-cookies-blocked)
 if [ "$#" -gt 0 ]; then # a subset, e.g. `run-live.sh smoke ui-corrections-live`
-  want=" $* "; c=(); q=()
+  want=" $* "; c=(); q=(); g=()
   for x in "${CONSOLE_SPECS[@]}"; do [[ "$want" == *" $x "* ]] && c+=("$x"); done
   for x in "${QA_SPECS[@]}"; do [[ "$want" == *" $x "* ]] && q+=("$x"); done
-  [ $(( ${#c[@]} + ${#q[@]} )) -eq "$#" ] || { echo "[e2e-live] unknown spec name in: $*"; exit 2; }
-  CONSOLE_SPECS=("${c[@]}"); QA_SPECS=("${q[@]}")
+  for x in "${SINGLE_SPECS[@]}"; do [[ "$want" == *" $x "* ]] && g+=("$x"); done
+  [ $(( ${#c[@]} + ${#q[@]} + ${#g[@]} )) -eq "$#" ] || { echo "[e2e-live] unknown spec name in: $*"; exit 2; }
+  CONSOLE_SPECS=("${c[@]}"); QA_SPECS=("${q[@]}"); SINGLE_SPECS=("${g[@]}")
 fi
 failed=()
 ran=0
-# One stack at a time (memory): console first, then qa. Each stack has its own Redis logical database.
-for stack in console qa; do
-  if [ "$stack" = console ]; then specs=("${CONSOLE_SPECS[@]}"); api_port="$E2E_API_PORT"; web_port="$E2E_WEB_PORT"; api="$E2E_API_ORIGIN"; web="$E2E_WEB_ORIGIN"; db=1
-  else specs=("${QA_SPECS[@]}"); api_port="$E2E_QA_API_PORT"; web_port="$E2E_QA_WEB_PORT"; api="$E2E_QA_API_ORIGIN"; web="$E2E_QA_WEB_ORIGIN"; db=2; fi
+# One stack at a time (memory): console, qa, then single. Each stack has its own Redis logical database.
+for stack in console qa single; do
+  proxy=""; probe=""; projects=("")
+  if [ "$stack" = console ]; then specs=("${CONSOLE_SPECS[@]}"); api_port="$E2E_API_PORT"; web_port="$E2E_WEB_PORT"; api="$E2E_API_ORIGIN"; web="$E2E_WEB_ORIGIN"; db=1; api_url="$api/rest/v1"
+  elif [ "$stack" = qa ]; then specs=("${QA_SPECS[@]}"); api_port="$E2E_QA_API_PORT"; web_port="$E2E_QA_WEB_PORT"; api="$E2E_QA_API_ORIGIN"; web="$E2E_QA_WEB_ORIGIN"; db=2; api_url="$api/rest/v1"
+  else
+    specs=("${SINGLE_SPECS[@]}"); api_port="$E2E_SINGLE_API_PORT"; web_port="$E2E_SINGLE_WEB_PORT"; api="$E2E_SINGLE_API_ORIGIN"; web="$E2E_SINGLE_WEB_ORIGIN"; db=4
+    projects=("${SINGLE_PROJECTS[@]}")
+    # curl reaches Vite on loopback; the warm-up (Chromium) and the specs use issac.localhost.
+    probe="http://127.0.0.1:${web_port}"
+    if [ "$E2E_SINGLE_TOPOLOGY" = one-address ]; then api_url="/rest/v1"; proxy="$api"; else api_url="http://localhost:${api_port}/rest/v1"; fi
+  fi
   [ "${#specs[@]}" -gt 0 ] || continue
-  echo "[e2e-live] starting the $stack stack (API :$api_port, Vite :$web_port)"
+  echo "[e2e-live] starting the $stack stack (API :$api_port, Vite :$web_port${proxy:+, /rest proxied to the API})"
   start_api "$stack" "$api_port" "$web" "$db"
-  start_web "$stack" "$web_port" "$api"
+  start_web "$stack" "$web_port" "$api_url" "$proxy"
   wait_for "$api/healthz" "api-$stack"
-  wait_for "$web/" "web-$stack"
+  wait_for "${probe:-$web}/" "web-$stack"
   grep -h '\[runtime-db-guard\]' "$WORK/api-$stack.log" | sed -E 's/ cluster=[0-9]+//'
   (cd "$E2E_DIR" && node live/warm-up.mjs "$web") || { echo "[e2e-live] the $stack console never rendered its sign-in screen"; tail -40 "$WORK/web-$stack.log"; exit 1; }
   wait_s="$FIRST_COOLDOWN"
   for spec in "${specs[@]}"; do
-    ran=$((ran + 1))
-    run_spec "$spec" "$wait_s" || failed+=("$spec")
-    wait_s="$COOLDOWN"
+    for project in "${projects[@]}"; do
+      ran=$((ran + 1))
+      run_spec "$spec" "$wait_s" "$project" || failed+=("$spec${project:+ ($project)}")
+      wait_s="$COOLDOWN"
+    done
   done
   stop_stack "$api_port" "$web_port"
 done
