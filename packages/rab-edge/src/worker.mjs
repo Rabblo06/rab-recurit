@@ -1,6 +1,7 @@
 // Crewflow edge Worker (BUG-001, owner decision option (c)): one address for the web app and its API.
 //
-// Every workspace address (<workspace>.<base>) and the app host are served by this one Cloudflare Worker:
+// The app address is served by this one Cloudflare Worker (owner decision L1 (b): the single app address now; workspace
+// addresses, <workspace>.<base>, are added with BUG-002 once production allows workspace-origin trust and host routing):
 //   /rest/v1/*   proxied, unbuffered, to the API origin (OpenShip), so the session cookies the API sets are
 //                first-party, host-only cookies on the address the browser is showing.
 //   /rest/*      anything else under /rest is refused (404) instead of falling through to the SPA.
@@ -9,13 +10,16 @@
 // Header contract with the API (EdgeProxyMiddleware, packages/rab-server/src/engine/utils/edge-proxy.util.ts):
 //   - every incoming X-Forwarded-*, Forwarded, X-Real-IP and X-Crewflow-Proxy-Secret header is dropped first, so a
 //     client can never smuggle its own value through the edge;
-//   - X-Forwarded-Host  = the host the browser asked for (the workspace address);
+//   - X-Forwarded-Host  = the host the browser asked for;
 //   - X-Forwarded-For   = CF-Connecting-IP (the client IP Cloudflare saw), nothing else;
 //   - X-Forwarded-Proto = the scheme the browser used (https on Cloudflare; informational, the API does not rely on it);
 //   - X-Crewflow-Proxy-Secret = the PROXY_SECRET Worker secret. The API trusts the forwarded host/IP only when this
 //     matches its CREWFLOW_EDGE_PROXY_SECRET (constant-time) and refuses a request that presents a wrong one.
-// Method, query, body and every other header (Cookie, Origin, Authorization, ...) pass through unchanged; every
-// response header passes back unchanged (Set-Cookie included) plus Cache-Control: no-store. Bodies are streamed in
+// Method, query, body and every other header (Cookie, Origin, Authorization, If-None-Match, ...) pass through unchanged;
+// every response header passes back unchanged (Set-Cookie included). Cache-Control (owner decision L4): the API's own
+// value is passed through untouched (e.g. `private, no-cache` with an ETag, so 304 revalidation keeps working); only a
+// response that carries none gets `Cache-Control: no-store`, so no API answer is ever cacheable by default. The edge's
+// own refusals (404, 502) are always no-store. Bodies are streamed in
 // both directions, so Server-Sent Events arrive chunk by chunk.
 //
 // Configuration (never in git): API_ORIGIN (a var, https://<api-host>) and PROXY_SECRET (`wrangler secret put`).
@@ -83,7 +87,8 @@ export function buildDownstreamHeaders(upstream) {
   }
   const cookies = typeof upstream.getSetCookie === 'function' ? upstream.getSetCookie() : [];
   for (const cookie of cookies) headers.append('set-cookie', cookie);
-  headers.set('cache-control', 'no-store');
+  // L4: never overwrite the API's own caching decision; default an unstated one to no-store.
+  if (!upstream.has('cache-control')) headers.set('cache-control', 'no-store');
   return headers;
 }
 

@@ -32,7 +32,7 @@ import { buildWebSessionCookieOptions, clearWebSessionCookieOptions, WEB_SESSION
  * GET). The web app reaches the API on its own address (`/rest/v1`), so these are first-party cookies; the old hard-coded
  * production `SameSite=None` (a cross-site web/API split) was dropped or partitioned by Safari ITP, Firefox Total Cookie
  * Protection, Brave and Chrome with third-party cookies off. `none` stays an opt-in: it forces Secure and logs a startup
- * warning (cookie-attributes.ts). Production reaches the API only through the edge Worker on each workspace host
+ * warning (cookie-attributes.ts). Production reaches the API only through the edge Worker on the app address
  * (packages/rab-edge; main.ts refuses to boot otherwise). SameSite is never the CSRF control: cookie-csrf.util.ts
  * (Origin) still guards every unsafe request.
  *

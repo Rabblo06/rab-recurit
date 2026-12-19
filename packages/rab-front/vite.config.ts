@@ -15,7 +15,10 @@ import { assertProductionApiUrl } from './production-api-url';
  */
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, __dirname, 'VITE_');
-  assertProductionApiUrl(command, mode, env.VITE_API_URL ?? process.env.VITE_API_URL);
+  // BUG-001: production builds call /rest/v1 on their own address. Rollback (owner-approved): uncomment a
+  // VITE_API_URL=https://<api-host>/rest/v1 line AND set CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE=<reason> (production-api-url.ts).
+  const rollbackWarning = assertProductionApiUrl(command, mode, env.VITE_API_URL ?? process.env.VITE_API_URL, process.env.CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE);
+  if (rollbackWarning) console.warn(rollbackWarning);
   const extraHosts = (env.VITE_ALLOWED_HOSTS ?? '')
     .split(',')
     .map((h) => h.trim())

@@ -2,10 +2,11 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 
 /**
- * BUG-001 (owner decision 2026-12-19, option c): the web app and the API share one address per workspace host. The
+ * BUG-001 (owner decision 2026-12-19, option c; L1 (b): the single app address now, workspace hosts with BUG-002): the
+ * web app and the API share one address. The
  * Cloudflare edge Worker (packages/rab-edge) serves the static web app and forwards only `/rest/v1/*` to this API's
  * origin. It strips every browser-sent `X-Forwarded-*` and `X-Crewflow-Proxy-Secret`, then adds
- *   X-Forwarded-Host        the workspace host the browser addressed (`issac.<base>`),
+ *   X-Forwarded-Host        the host the browser addressed (the app address; `issac.<base>` once BUG-002 enables it),
  *   X-Forwarded-For         the browser's address (Cloudflare's CF-Connecting-IP),
  *   X-Crewflow-Proxy-Secret the Worker secret, equal to this API's CREWFLOW_EDGE_PROXY_SECRET.
  *

@@ -54,8 +54,10 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
   let owner: DataSource;
   let a: TestIdentity;
   let b: TestIdentity;
+  let pa: TestIdentity;
   const labelA = `b1a-${randomUUID().slice(0, 8)}`;
   const labelB = `b1b-${randomUUID().slice(0, 8)}`;
+  const labelP = `b1p-${randomUUID().slice(0, 8)}`;
   const http = () => request(app.getHttpServer());
 
   const setCookieLines = (res: request.Response): string[] => ([] as string[]).concat(res.headers['set-cookie'] ?? []);
@@ -116,12 +118,14 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
     });
     a = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'b1a' })).managers[0]!;
     b = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'b1b' })).managers[0]!;
+    pa = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'b1p', firstIsPlatformAdmin: true })).managers[0]!;
     await readyWorkspace(a, labelA);
     await readyWorkspace(b, labelB);
+    await readyWorkspace(pa, labelP);
   });
 
   afterEach(async () => {
-    await owner.query(`UPDATE core.login_handoff SET consumed_at = now() WHERE consumed_at IS NULL AND user_id = ANY($1::uuid[])`, [[a.userId, b.userId]]);
+    await owner.query(`UPDATE core.login_handoff SET consumed_at = now() WHERE consumed_at IS NULL AND user_id = ANY($1::uuid[])`, [[a.userId, b.userId, pa.userId]]);
   });
 
   afterAll(async () => {
@@ -220,6 +224,52 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await http().post('/rest/v1/auth/refresh').set('Cookie', rt)).status).toBe(403);
       // The real one still rotates (it was never consumed by the refused attempts).
       expect((await http().post('/rest/v1/auth/refresh').set('Origin', DEFAULT_ORIGIN).set('Cookie', rt)).status).toBe(200);
+    });
+  });
+  describe('session expiry through the edge (test fixtures move the deadlines; the API decides)', () => {
+    const meViaEdge = (label: string, cookie: string) => viaEdge(http().get('/rest/v1/auth/me'), label).set('Cookie', cookie);
+
+    /** An edge-issued workspace session and its core.user_session id (read through /auth/me on the same address). */
+    async function edgeSession(who: TestIdentity, label: string): Promise<{ cookie: string; sid: string }> {
+      const { cookie } = await workspaceSession(who, label);
+      const res = await meViaEdge(label, cookie);
+      expect(res.status).toBe(200);
+      expect(res.body.sessionId).toEqual(expect.any(String));
+      return { cookie, sid: res.body.sessionId as string };
+    }
+
+    it('an idle-expired session is refused through the edge (401), and stays refused', async () => {
+      const { cookie, sid } = await edgeSession(a, labelA);
+      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 days', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
+      expect((await meViaEdge(labelA, cookie)).status).toBe(401);
+      expect((await meViaEdge(labelA, cookie)).status).toBe(401);
+    });
+
+    it('an absolutely expired session is refused through the edge (401), however recently it was used', async () => {
+      const { cookie, sid } = await edgeSession(a, labelA);
+      await owner.query(
+        `UPDATE core.user_session SET created_at = now() - interval '181 days', last_seen_at = now(), idle_expires_at = NULL, absolute_expires_at = now() - interval '1 minute' WHERE id = $1`,
+        [sid],
+      );
+      expect((await meViaEdge(labelA, cookie)).status).toBe(401);
+    });
+
+    it('a platform admin session issued through the edge carries the strict policy (30 min idle, 24 h absolute) and closes after 30 idle minutes', async () => {
+      const { cookie, sid } = await edgeSession(pa, labelP);
+      const [row] = await owner.query(
+        `SELECT extract(epoch FROM idle_expires_at - now())::float AS idle_s, extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`,
+        [sid],
+      );
+      expect(row.idle_s).toBeGreaterThan(25 * 60);
+      expect(row.idle_s).toBeLessThanOrEqual(30 * 60 + 5);
+      expect(Math.abs(row.absolute_s - 24 * 3600)).toBeLessThan(60);
+      // The same row a manager_web manager gets is 30 days idle / 180 days absolute: the policy really differs.
+      const manager = await edgeSession(b, labelB);
+      const [m] = await owner.query(`SELECT extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`, [manager.sid]);
+      expect(m.absolute_s).toBeGreaterThan(179 * 24 * 3600);
+      // 31 minutes without activity: the platform admin session is over.
+      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 minutes', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
+      expect((await meViaEdge(labelP, cookie)).status).toBe(401);
     });
   });
 });

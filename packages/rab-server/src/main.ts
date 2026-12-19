@@ -21,7 +21,7 @@ import { startSecurityPostureMonitoring } from './engine/core-modules/health/sec
 import { reportPlatformAdminMfaOverride } from './engine/core-modules/environment/platform-admin-mfa-production';
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
-import { assertOneAddressProduction } from './engine/core-modules/environment/one-address';
+import { assertOneAddressProduction, OneAddressInputs, sameSiteNoneOverrideActive } from './engine/core-modules/environment/one-address';
 import { authCookieSameSiteStartupWarning } from './engine/core-modules/auth/constants/cookie-attributes';
 
 /** Refuses to start: prints a sanitised reason and exits non-zero before any listener or connection is opened. */
@@ -58,19 +58,26 @@ async function bootstrap(): Promise<void> {
   })();
   const environmentService = app.get(EnvironmentService);
   // BUG-001 (fail closed): production serves the web app and the API on one address through the edge Worker; refuse to
-  // start without its proxy secret or with a web API URL other than the relative /rest/v1 (one-address.ts). API only:
-  // the Worker process never receives web traffic.
+  // start without its proxy secret, with a web API URL other than the relative /rest/v1, or with AUTH_COOKIE_SAME_SITE=none
+  // and no written override (one-address.ts). API only: the Worker process never receives web traffic.
+  const oneAddress: OneAddressInputs = {
+    isProduction: environmentService.get('NODE_ENV') === 'production' || isProductionRuntime(process.env),
+    edgeProxySecret: environmentService.edgeProxySecret,
+    viteApiUrl: environmentService.get('VITE_API_URL'),
+    sameSite: environmentService.get('AUTH_COOKIE_SAME_SITE'),
+    sameSiteNoneOverride: environmentService.get('AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE'),
+  };
   try {
-    assertOneAddressProduction({
-      isProduction: environmentService.get('NODE_ENV') === 'production' || isProductionRuntime(process.env),
-      edgeProxySecret: environmentService.edgeProxySecret,
-      viteApiUrl: environmentService.get('VITE_API_URL'),
-    });
+    assertOneAddressProduction(oneAddress);
   } catch (error) {
     refuseStartup(error);
   }
   const sameSiteWarning = authCookieSameSiteStartupWarning(environmentService.get('AUTH_COOKIE_SAME_SITE'));
   if (sameSiteWarning) console.warn(sameSiteWarning); // eslint-disable-line no-console
+  if (sameSiteNoneOverrideActive(oneAddress)) {
+    // Names only, never the reason text (it may name people or tickets).
+    console.warn('[auth-cookies] WARNING: AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE is set: production runs with SameSite=None (BUG-001 rollback).'); // eslint-disable-line no-console
+  }
   // Owner decision 2 + review of #327: env validation already refused a production start with platform-admin MFA off and
   // no override; an active break-glass override is logged and audited here, every start (an unwritable event refuses).
   await reportPlatformAdminMfaOverride({

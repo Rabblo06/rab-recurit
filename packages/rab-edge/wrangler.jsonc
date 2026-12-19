@@ -8,8 +8,8 @@
   //   npx wrangler secret put PROXY_SECRET          # the same value as rab-api's CREWFLOW_EDGE_PROXY_SECRET
   //   npx wrangler deploy --var API_ORIGIN:https://<api-host>
   //
-  // Nothing secret lives in this file. Routes and custom domains (the app host and the *.<domain> wildcard) are set in
-  // the Cloudflare dashboard, not here; see the owner's deploy steps.
+  // Nothing secret lives in this file. The route (the app host only, owner decision L1 (b); workspace addresses come
+  // with BUG-002) is set in the Cloudflare dashboard, not here; see the owner's BUG-001 deploy steps.
   "name": "crewflow-front",
   "main": "src/worker.mjs",
   "compatibility_date": "2026-11-01",

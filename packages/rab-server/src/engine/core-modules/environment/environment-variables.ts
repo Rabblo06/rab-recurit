@@ -319,6 +319,15 @@ export class EnvironmentVariables {
   @IsIn(AUTH_COOKIE_SAME_SITE_VALUES, { message: 'AUTH_COOKIE_SAME_SITE must be lax, strict or none' })
   AUTH_COOKIE_SAME_SITE: AuthCookieSameSite = 'lax';
 
+  /**
+   * BUG-001 (owner, L1): production refuses AUTH_COOKIE_SAME_SITE=none unless this holds a written reason (20+ characters)
+   * for the owner-approved rollback to a cross-site web app. rab-api then logs a WARNING line at every start (one-address.ts).
+   * Never set otherwise.
+   */
+  @IsOptional()
+  @IsString()
+  AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE?: string;
+
   @IsOptional()
   @IsUrl({ require_tld: false })
   SENTRY_DSN?: string;
