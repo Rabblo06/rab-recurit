@@ -8,6 +8,7 @@ import { EnvironmentService } from '../../core-modules/environment/environment.s
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../queue-producer-connection';
 import { resolveScanPrefix, ScanQueueName } from '../queue-registry';
 import { OutboxDispatchTarget, OutboxDispatchWakeJob, outboxDispatchWakeJob, outboxDispatchWakeLaterJob } from './outbox-dispatch-wake';
+import { queueRedisUrlOf } from '../redis-connection-profiles';
 
 /** One wake per outbox per transaction is enough: the dispatcher sweeps every due row, whatever the transaction wrote. */
 export const OUTBOX_DISPATCH_WAKE_MAX_PER_TRANSACTION = 1;
@@ -44,7 +45,7 @@ export class OutboxDispatchWakeService implements OnModuleDestroy {
   constructor(env: EnvironmentService) {
     if (env.get('WORKER_SCHEDULER') !== 'bullmq') return;
     this.prefix = resolveScanPrefix(String(env.get('NODE_ENV') ?? 'development'), env.get('BULLMQ_PREFIX'));
-    this.redisUrl = env.get('REDIS_URL');
+    this.redisUrl = queueRedisUrlOf(env);
   }
 
   /** True when this process publishes wakes (bullmq scheduler mode). */

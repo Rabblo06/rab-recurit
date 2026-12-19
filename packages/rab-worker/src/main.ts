@@ -46,6 +46,7 @@ import {
 } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import { SHIFT_STATEMENT_QUEUE_NAME, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { boundedPublish, createQueueProducerConnection, QUEUE_PRODUCER_REDIS_OPTIONS } from '@rab/server/engine/worker-shared/queue-producer-connection';
+import { maskRedisSecrets, QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl, redisProductionWarnings } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { parseWorkerShutdownTimeoutMs, WORKER_SHUTDOWN_HARD_EXIT_MARGIN_MS } from '@rab/server/engine/worker-shared/worker-shutdown-timeout.contract';
 import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
@@ -329,18 +330,35 @@ async function bootstrap(): Promise<void> {
     }),
   );
   const logger = new NestLogger('RabWorker');
+  // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a short password warns.
+  for (const warning of redisProductionWarnings(process.env)) logger.warn(warning);
 
-  const redisUrl = process.env.REDIS_URL;
+  // Trimmed like queueRedisUrl() trims, so a trailing newline in a secret file never looks like a separate queue Redis.
+  const redisUrl = process.env.REDIS_URL?.trim();
   if (!redisUrl) {
     refuseStartup(new Error('REDIS_URL is required — the worker must not start without it'));
   }
 
   // Idle-quiet D: wait for Redis with a fail-fast probe client (no offline queue, no reconnect of its own) and bootStep's
   // backoff. The main client below queues commands while disconnected, so its ping would hang without a word.
+  // Step 6: REDIS_URL keeps the Worker's coordination state (heartbeats, stats, scan ticks and outcomes, leases, scheduler
+  // status: every reader of those, in the API and here, uses REDIS_URL) and the realtime PUBLISH. The QUEUE Redis
+  // (REDIS_QUEUE_URL when set, else the same REDIS_URL) holds BullMQ only: consumer and scan queues, job schedulers, wakes.
+  const queueUrl = queueRedisUrl(process.env);
   await bootStep('redis', () => probeRedisOnce(() => new Redis(redisUrl, { ...QUEUE_PRODUCER_REDIS_OPTIONS, lazyConnect: true, retryStrategy: () => null })));
-  const redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
+  if (queueUrl !== redisUrl) {
+    await bootStep('queue redis', () => probeRedisOnce(() => new Redis(queueUrl, { ...QUEUE_PRODUCER_REDIS_OPTIONS, lazyConnect: true, retryStrategy: () => null })));
+  }
+  // Profile (b): BullMQ needs maxRetriesPerRequest null on Worker connections; enableReadyCheck waits for the AOF load.
+  const redis = new Redis(redisUrl, { ...QUEUE_CONNECTION_REDIS_OPTIONS });
   refusalHold.onRefusal(() => redis.disconnect());
   await redis.ping();
+  // The BullMQ connection: the same client when REDIS_QUEUE_URL is unset (today's single Redis), else its own (profile b).
+  const queueRedis = queueUrl === redisUrl ? redis : new Redis(queueUrl, { ...QUEUE_CONNECTION_REDIS_OPTIONS });
+  if (queueRedis !== redis) {
+    refusalHold.onRefusal(() => queueRedis.disconnect());
+    await queueRedis.ping();
+  }
   // Realtime outbox publisher — ITS OWN connection (`.duplicate()`, ioredis's own documented way
   // to clone a client's connection options into an independent connection), never the BullMQ/
   // heartbeat `redis` above. Not because PUBLISH itself needs isolation (it's an ordinary command,
@@ -445,7 +463,7 @@ async function bootstrap(): Promise<void> {
   // claim is re-queued by its lease (per_scope) / re-claimed via its pointer (global) — the runner is never wedged.
   const shiftStatementQueue = new BoundedProducerQueue<ShiftStatementJobData>(
     SHIFT_STATEMENT_QUEUE_NAME,
-    createQueueProducerConnection(redisUrl),
+    createQueueProducerConnection(queueUrl),
     'shift-statement publish',
   );
   appContext.get(WorkerDependencies).provide({
@@ -582,7 +600,7 @@ async function bootstrap(): Promise<void> {
   );
   const consumers = createConsumerWorkers(
     registry,
-    redis,
+    queueRedis,
     logger,
     (def) => (def.key !== 'timerTriggers' || timerTriggers.mode !== 'off') && (def.key !== 'auditEvents' || auditSinkMode !== 'none'),
     false,
@@ -603,7 +621,7 @@ async function bootstrap(): Promise<void> {
     (demand.exceedsPool ? logger.warn.bind(logger) : logger.log.bind(logger))(describeWorkerPoolDemand(demandInput, demand));
   } catch (error) {
     // A diagnostic line never stops the Worker.
-    logger.warn(`db pool demand: not computed (${error instanceof Error ? error.message : String(error)})`);
+    logger.warn(`db pool demand: not computed (${maskRedisSecrets(error instanceof Error ? error.message : String(error))})`);
   }
 
   const runtime = new WorkerRuntime(redis, {
@@ -740,7 +758,9 @@ async function bootstrap(): Promise<void> {
     if (schedulerRole === 'consume') logger.log('bullmq scheduler: consume only (DISABLE_CRON_JOBS_REGISTRATION=true) - the API registers the job schedulers at start-up');
     scheduler = await bootStep('bullmq scheduler', () => startBullmqScheduler({
       redis,
-      redisUrl,
+      queueRedis,
+      redisUrl: queueUrl,
+      coordinationRedisUrl: redisUrl,
       // Phase B: the factory's lock endpoint as an explicit pg config (target, TLS object, application_name, startup
       // options; pooler denylist applied), with ScanLock's own 5 s timeouts.
       lockConnection: pgClientConfig(pg, { endpoint: 'lock', purpose: 'scan-lock', statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }),
@@ -869,7 +889,7 @@ async function bootstrap(): Promise<void> {
   if (refusalHold.held) throw new BootRefusal(null);
   startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
     held: () => refusalHold.held,
-    onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
+    onError: (error) => logger.error(`BullMQ worker stopped running: ${maskRedisSecrets(error instanceof Error ? error.message : String(error))}`),
   });
   beat();
 
@@ -939,6 +959,7 @@ async function bootstrap(): Promise<void> {
       await directDataSource.destroy();
       await realtimePublisherRedis.quit().catch(() => realtimePublisherRedis.disconnect());
       await scanTicksRedis.quit().catch(() => scanTicksRedis.disconnect());
+      if (queueRedis !== redis) await queueRedis.quit().catch(() => queueRedis.disconnect());
       await redis.quit();
       // eslint-disable-next-line no-console
       console.log('Worker shut down cleanly');

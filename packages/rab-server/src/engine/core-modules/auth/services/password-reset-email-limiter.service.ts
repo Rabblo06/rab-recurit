@@ -6,6 +6,7 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
 import { isRateLimitBypassEnabled } from '../../throttler/rate-limit-bypass';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 /**
  * Phase X Part 2, X1.4 (XA-04). Owner decision, matching Twenty (`auth.resolver.ts` emailPasswordResetLink:
@@ -92,7 +93,7 @@ export class PasswordResetEmailLimiterService {
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`password-reset limiter unavailable (Redis): ${(error as Error)?.message ?? 'unknown error'}; request refused with 503`);
+    this.logger.warn(`password-reset limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; request refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'RATE_LIMIT_UNAVAILABLE',
