@@ -14468,3 +14468,34 @@ Regression:   auth.service.single-connection.spec.ts and
   VM's pool, another workspace's pool, a non-pool Staff member of the owner, or the decliner. C7 shows an owner-created
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
+
+## 2026-12-19 — BUG-005: an offer past its expiry is expired at action time, never declined or withdrawn (#431 Q2, owner decision B1 2026-12-19; branch fix/bug-004-005-noshow-flag-offer-expiry; no SQL)
+
+- **Before:** staff decline (`OfferService.decline`), sender withdraw (`OfferService.withdraw`) and the pipeline cancel of
+  a pending offer (`OfferService.cancelBookingWithManager`) compare-and-set only on `status = 'pending'`. An offer whose
+  `expires_at` had passed but which the Worker had not yet marked was recorded as `declined` / `withdrawn`: the offer
+  history said the staff member refused (or the manager withdrew) an offer that had in fact lapsed.
+- **Actor → action → consequence closed:** a staff member (or a manager) acting on a lapsed offer can no longer rewrite
+  its outcome. The action now answers 409 "This offer has expired." and the offer ends `expired`, exactly as accept already
+  did.
+- **Mechanism (layer 2, the service):** inside the action's own transaction, after the existing ownership checks (404 for
+  another staff member's or another tenant's offer is unchanged and comes first, so an outsider can never trigger the
+  expiry) and after the shift row lock, `expireIfPastExpiry` checks `assertTransition(OFFER_TRANSITIONS, pending →
+  expired)` and runs the one canonical `claimExpiredOffer` (CAS `status = 'pending' AND expires_at <= now()`, database
+  time, unchanged). If it claims, the transaction RETURNS (so the expiry, its `offer.expired` audit row, the sender's
+  notification and the realtime event commit) and the 409 is thrown only after the commit; throwing inside would roll the
+  expiry back. If it does not claim, the action continues with its existing statements. `now()` is the transaction's
+  start, so "not expired" holds for the action's own write in the same transaction; the Worker's expiry takes the same
+  shift lock first and then finds the offer no longer pending.
+- **Audit:** `offer.expired` with the acting user as actor and `metadata.attemptedAction` (`decline` / `withdraw` /
+  `cancel`); accept's expiry audit is unchanged. The side effects of the lazy expiry are now one helper shared with
+  accept (`recordOfferExpiry`).
+- **Not changed:** cancelling a `staff_accepted` or `manager_confirmed` booking (no expiry applies); the Worker's
+  expiry scan and timer trigger; the seat (expiry moves only the offer, owner decision 2026-11-06).
+- **SQL:** none new or changed. The existing `claimExpiredOffer` statements (shift lookup + `lockShiftRow` + the expiry
+  CAS + `completeShiftIfSettled`) now also run on the decline, withdraw and pipeline-cancel paths, once per call.
+- **Tests:** `offer-expiry-at-action.integration.spec.ts`: decline, withdraw, pipeline cancel and accept of an expired but
+  unmarked offer each answer 409, leave the offer `expired` (seat still `offered`, no decline reason), commit exactly one
+  `offer.expired` audit row by the acting user and notify the sender, and write no `offer.declined` / `offer.withdrawn`
+  row; a repeat changes nothing; an unexpired offer is still declined / withdrawn; another staff member and another
+  organisation get 404 and the offer stays `pending` (no expiry triggered by an outsider).
