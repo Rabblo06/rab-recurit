@@ -457,7 +457,18 @@ describe('#432 audit-ship outbox (integration, migration AuditShipOutbox17867244
   it('T23 cost: claim plan and time at 0 / 1k / 100k pending rows; trigger overhead per audit insert (numbers printed for the report)', async () => {
     const body = CLAIM_AUDIT_ROWS_FUNCTION_SQL.split('$fn$')[1]!.replace(/p_limit/g, '200').replace(/p_min_age_seconds/g, '0');
     const numbers: Record<string, unknown> = {};
+    // The plan asserted below is the one the REAL claim function runs (auto_explain, nested statements), not a copy of its
+    // body with constants pasted in: a SQL function is planned with p_limit / p_min_age_seconds as parameters (unknown at
+    // plan time on PG16/17; custom-then-generic plan cache on PG18), and a pasted constant LIMIT changes the planner's choice.
+    // The pasted-constant plans are still printed (estimate lines only) as evidence of the RLS row estimate.
+    const notices: string[] = [];
+    const onNotice = (m: { message?: string }) => {
+      if (m.message) notices.push(m.message);
+    };
+    const scanLine = (plan: string) => plan.split('\n').find((l) => /Scan.* on audit_ship_pending /.test(l))?.trim() ?? null;
     await inRolledBackTx(async (c) => {
+      c.on('notice', onNotice);
+      await c.query(`LOAD 'auto_explain'`); // fixture superuser only; the function still runs as rab_secure_owner, under its RLS
       await c.query('DELETE FROM core.audit_ship_pending');
       for (const size of [0, 1_000, 100_000]) {
         const have = Number((await rows<{ n: string }>(c, 'SELECT count(*)::text AS n FROM core.audit_ship_pending'))[0]!.n);
@@ -469,16 +480,41 @@ describe('#432 audit-ship outbox (integration, migration AuditShipOutbox17867244
           );
           await c.query('ANALYZE core.audit_ship_pending');
         }
+        // 1. The real function's own plan and time (auto_explain on, for this one call only: the SET LOCALs roll back).
         await c.query('SAVEPOINT plan');
-        await c.query('SET LOCAL ROLE rab_secure_owner'); // the definer's identity: its RLS policy applies
-        const plan = (await rows<{ 'QUERY PLAN': string }>(c, `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) ${body}`)).map((r) => r['QUERY PLAN']).join('\n');
-        await c.query('ROLLBACK TO SAVEPOINT plan');
+        for (const set of ['auto_explain.log_min_duration = 0', 'auto_explain.log_analyze = on', 'auto_explain.log_buffers = on', 'auto_explain.log_nested_statements = on', 'client_min_messages = log']) {
+          await c.query(`SET LOCAL ${set}`);
+        }
+        notices.length = 0;
+        await claimAudit(c, 200, 0);
+        await c.query('ROLLBACK TO SAVEPOINT plan'); // release the claim's locks and the auto_explain settings
+        const plan = notices.find((m) => m.includes('LockRows')) ?? '';
+        expect(plan).toContain('LockRows'); // the claim's own statement was captured; a missing plan fails, never skips
+        const exec = /duration: ([\d.]+) ms/.exec(plan)?.[1];
+        // 2. The same call, uninstrumented, for the round trip.
         const started = process.hrtime.bigint();
         const claimed = await claimAudit(c, 200, 0);
         const ms = Number(process.hrtime.bigint() - started) / 1e6;
-        await c.query('ROLLBACK TO SAVEPOINT plan'); // release the claim's locks
-        const exec = /Execution Time: ([\d.]+) ms/.exec(plan)?.[1];
-        numbers[`claim@${size}`] = { claimed: claimed.length, executionMs: exec ? Number(exec) : null, roundTripMs: Math.round(ms * 100) / 100, usesClaimIndex: plan.includes('audit_ship_pending_claim_idx') };
+        await c.query('ROLLBACK TO SAVEPOINT plan');
+        // 3. Evidence only (not asserted): the body with constants pasted in, estimated under RLS and as the superuser (no RLS).
+        let constantBody: Record<string, string | null> | undefined;
+        if (size === 100_000) {
+          const explain = async () => (await rows<{ 'QUERY PLAN': string }>(c, `EXPLAIN ${body}`)).map((r) => r['QUERY PLAN']).join('\n');
+          const noRls = scanLine(await explain());
+          await c.query('SET LOCAL ROLE rab_secure_owner');
+          const underRls = scanLine(await explain());
+          await c.query('ROLLBACK TO SAVEPOINT plan');
+          constantBody = { underRls, noRls };
+        }
+        numbers[`claim@${size}`] = {
+          claimed: claimed.length,
+          executionMs: exec ? Number(exec) : null,
+          roundTripMs: Math.round(ms * 100) / 100,
+          usesClaimIndex: plan.includes('audit_ship_pending_claim_idx'),
+          functionScan: scanLine(plan),
+          ...(constantBody ? { constantBody } : {}),
+        };
+        if (size === 100_000 && !plan.includes('audit_ship_pending_claim_idx')) console.log(`T23 claim plan at 100k:\n${plan}`); // eslint-disable-line no-console
         expect(claimed.length).toBe(Math.min(size, 200));
         if (size === 100_000) {
           expect(plan).toContain('audit_ship_pending_claim_idx');
