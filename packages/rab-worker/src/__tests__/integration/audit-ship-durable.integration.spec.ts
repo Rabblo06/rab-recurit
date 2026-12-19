@@ -235,7 +235,13 @@ describeIfReady('#432 durable audit shipping: the outbox sweep and the live acks
     await clearPending();
     warns.length = 0;
   });
-  afterEach(assertNoContextZeroRows);
+  // Evidence for the review (ci-worker uploads no per-test JSON): the id of every case that ran (pass or fail; the suite verdict says which), printed once.
+  const completed: string[] = [];
+  afterEach(async () => {
+    await assertNoContextZeroRows();
+    completed.push(String(expect.getState().currentTestName ?? '').replace(/^.*\(integration\) /, '').split(' ')[0]!);
+  });
+  afterAll(() => console.log(`#432 audit-ship durable cases run: ${completed.join(', ')}`)); // eslint-disable-line no-console
 
   it('D1 Redis refuses writes: the row and its pending row commit, the live publish is refused, the sweep ships it once and acks it', async () => {
     const marker = `d1-${randomUUID()}`;

@@ -132,7 +132,7 @@ const runnerOn = (c: Client) => ({ query: async (sql: string, params?: unknown[]
 let organisationId: string;
 
 beforeAll(async () => {
-  organisationId = await withAdmin(async (c) => (await rows<{ id: string }>(c, `INSERT INTO core.organisation (name, slug) VALUES ($1, $1) RETURNING id::text AS id`, [`aso-${randomUUID()}`]))[0]!.id);
+  organisationId = await withAdmin(async (c) => (await rows<{ id: string }>(c, `INSERT INTO core.organisation (name, slug) VALUES ($1::text, $1::text) RETURNING id::text AS id`, [`aso-${randomUUID()}`]))[0]!.id);
 });
 
 describe('#432 audit-ship outbox (integration, migration AuditShipOutbox1786724400000 applied)', () => {
