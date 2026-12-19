@@ -68,6 +68,16 @@ const SIZES: ReadonlyArray<{ label: string; revoked: number }> = [
   { label: '30-day session: 960 revoked + 1 live', revoked: 960 },
   { label: '90-day session: 2,880 revoked + 1 live', revoked: 2880 },
 ];
+/**
+ * Fresh case only: unrelated history, so core.refresh_token has a production-like size before planning. Without it a
+ * fresh seed is 60 one-row families, and on a near-empty table (ci-twenty-tests truncates core.organisation before this
+ * step) the planner rightly reads the table without any index. PAD_FAMILIES other sessions (other users and families,
+ * never the family under test), each with PAD_ROUNDS - 1 revoked rotations and its one live row, interleaved like the
+ * main seed: 38,520 rows. Seeded in the fresh size's own transaction, which is rolled back (and the heap vacuumed) before
+ * the next size starts, so the other sizes never see it. Every fresh assertion is the same as at the other sizes.
+ */
+const PAD_FAMILIES = 120;
+const PAD_ROUNDS = 321;
 const INDEX = 'refresh_token_live_family_idx';
 const MAX_BUFFERS = 20;
 
@@ -268,8 +278,20 @@ describeIfDb.each(SIZES)('Step 1 [$label]: refresh_token_live_family_idx serves 
     await admin.query('BEGIN');
     await admin.query(`SET LOCAL session_replication_role = replica`);
     await admin.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'step1-rt', 'step1-rt-live-family')`, [ORG]);
-    // Round r of family f is row g = r * FAMILIES + f: physically interleaved like production rotations. Rounds 0..299 are
-    // rotated (revoked, replaced); round 300 is each family's one live row. Family 0 is the session under test.
+    if (!HISTORY) {
+      await admin.query(
+        `INSERT INTO core.refresh_token (organisation_id, user_id, token_hash, application_target, family_id, expires_at, family_expires_at,
+                                         revoked_at, created_at)
+         SELECT $1::uuid, md5('pad-u' || (g % f.n))::uuid, md5('pad-t' || g), 'manager_web', md5('pad-f' || (g % f.n))::uuid,
+                now() + interval '30 days', now() + interval '10 days',
+                CASE WHEN g / f.n < f.r - 1 THEN now() - make_interval(mins => 15 * (f.r - 1 - g / f.n)) END,
+                now() - make_interval(mins => 15 * (f.r - 1 - g / f.n))
+           FROM (SELECT $2::int AS n, $3::int AS r) f, generate_series(0, $2::int * $3::int - 1) g ORDER BY g`,
+        [ORG, PAD_FAMILIES, PAD_ROUNDS],
+      );
+    }
+    // Round r of family f is row g = r * FAMILIES + f: physically interleaved like production rotations. Rounds 0..ROUNDS-2 are
+    // rotated (revoked, replaced); round ROUNDS-1 is each family's one live row. Family 0 is the session under test.
     await admin.query(
       `INSERT INTO core.refresh_token (organisation_id, user_id, token_hash, application_target, family_id, expires_at, family_expires_at,
                                        revoked_at, created_at)
@@ -294,6 +316,13 @@ describeIfDb.each(SIZES)('Step 1 [$label]: refresh_token_live_family_idx serves 
       [FAMILY],
     );
     expect(rows[0]).toEqual({ total: ROUNDS, live: 1 });
+    // The padding exists only inside the fresh size's transaction: the other sizes must start without it (isolation).
+    const pad = await admin.query(
+      `SELECT count(*)::int AS n FROM core.refresh_token
+        WHERE family_id IN (SELECT md5('pad-f' || k)::uuid FROM generate_series(0, $1::int - 1) k)`,
+      [PAD_FAMILIES],
+    );
+    expect(pad.rows[0].n).toBe(HISTORY ? 0 : PAD_FAMILIES * PAD_ROUNDS);
   });
 
   afterAll(async () => {
