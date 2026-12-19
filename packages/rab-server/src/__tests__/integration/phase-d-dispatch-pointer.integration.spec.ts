@@ -580,16 +580,17 @@ describeIfApproved('Phase D dispatch pointer (integration; needs the approved Ph
   });
 
   describe('re-review N-1 / N-2 (rolled back)', () => {
-    it('N-1: another rab_secure_owner definer naming core.payroll_record is still an R4 addition, even after 1786721320000', async () => {
+    // §84 C5 dropped core.payroll_record; the same rule is proved on another reviewed pair's table that is still in core.
+    it('N-1: another rab_secure_owner definer naming core.email_outbox (a reviewed pair table) is still an R4 addition', async () => {
       await admin.query('BEGIN');
       try {
         await admin.query(`CREATE FUNCTION core.pd_r4_probe() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
-                           AS $p$ SELECT count(*)::int FROM core.payroll_record $p$`);
+                           AS $p$ SELECT count(*)::int FROM core.email_outbox $p$`);
         await admin.query('ALTER FUNCTION core.pd_r4_probe() OWNER TO rab_secure_owner');
         const r4 = (await admin.query(R4_TABLES_SQL)).rows.map((r: { relname: string }) => r.relname);
-        expect(r4).toContain('payroll_record');
+        expect(r4).toContain('email_outbox');
         const violations = await secureOwnerInvariantViolations(async (sql) => (await admin.query(sql)).rows);
-        expect(violations).toContain('r4-table-added|payroll_record|not in the reviewed list');
+        expect(violations).toContain('r4-table-added|email_outbox|not in the reviewed list');
         // and the four reviewed pairs themselves are present and bound (required once their functions exist)
         expect((await admin.query(R4_PHASE_D_MISSING_PAIRS_SQL)).rows).toEqual([]);
       } finally {
@@ -891,7 +892,6 @@ describeIfApproved('Phase D dispatch pointer (integration; needs the approved Ph
       ['DISABLE', 'email_outbox', 'email_outbox_dispatch_pointer_ins', 'worker_dispatch_pointer_email_trg()', 'ALTER TABLE core.email_outbox DISABLE TRIGGER email_outbox_dispatch_pointer_ins', 'D'],
       ['ENABLE REPLICA', 'realtime_event', 'realtime_event_dispatch_pointer_upd', 'worker_dispatch_pointer_realtime_trg()', 'ALTER TABLE core.realtime_event ENABLE REPLICA TRIGGER realtime_event_dispatch_pointer_upd', 'R'],
       ['DROP', 'push_delivery', 'push_delivery_dispatch_pointer_trunc', 'worker_dispatch_pointer_push_trg()', 'DROP TRIGGER push_delivery_dispatch_pointer_trunc ON core.push_delivery', null],
-      ['DISABLE', 'payroll_record', 'payroll_record_statement_pointer_del', 'worker_dispatch_pointer_statement_trg()', 'ALTER TABLE core.payroll_record DISABLE TRIGGER payroll_record_statement_pointer_del', 'D'],
     ] as const)('%s core.%s.%s → check-rls problem + posture drift', async (_verb, table, trg, fn, ddl, state) => {
       const reviewed = `trigger|${table}|${trg}|enabled=O|${fn}`;
       expect(await postureLines()).toContain(reviewed);
@@ -924,12 +924,13 @@ describeIfApproved('Phase D dispatch pointer (integration; needs the approved Ph
       });
     });
 
-    it('an unauthorised attachment of the statement function (core.shift) is a posture line AND a secure-owner invariant violation', async () => {
+    // §84 C5 dropped core.shift: an ordinary crewflow-owned core table (staff_role_rate) stands in.
+    it('an unauthorised attachment of the statement function (core.staff_role_rate) is a posture line AND a secure-owner invariant violation', async () => {
       await rolledBack(async () => {
-        await admin.query(`CREATE TRIGGER pd_unreviewed AFTER INSERT ON core.shift FOR EACH ROW EXECUTE FUNCTION core.worker_dispatch_pointer_statement_trg()`);
-        expect(await postureLines()).toContain('trigger|shift|pd_unreviewed|enabled=O|worker_dispatch_pointer_statement_trg()');
+        await admin.query(`CREATE TRIGGER pd_unreviewed AFTER INSERT ON core.staff_role_rate FOR EACH ROW EXECUTE FUNCTION core.worker_dispatch_pointer_statement_trg()`);
+        expect(await postureLines()).toContain('trigger|staff_role_rate|pd_unreviewed|enabled=O|worker_dispatch_pointer_statement_trg()');
         expect(await secureOwnerInvariantViolations(async (sql) => (await admin.query(sql)).rows)).toContain(
-          'secure-trigger-attachment-added|core.shift.pd_unreviewed|core.worker_dispatch_pointer_statement_trg() fires as rab_secure_owner on a table it does not own; not in the reviewed list',
+          'secure-trigger-attachment-added|core.staff_role_rate.pd_unreviewed|core.worker_dispatch_pointer_statement_trg() fires as rab_secure_owner on a table it does not own; not in the reviewed list',
         );
       });
     });
@@ -939,16 +940,6 @@ describeIfApproved('Phase D dispatch pointer (integration; needs the approved Ph
     const PAYROLL_COLS = `(id, organisation_id, workspace_id, attendance_id, shift_id, staff_profile_id, worked_minutes, pay_rate_pence, amount_pence,
                            status, approved_at, approved_by, statement_status)`;
     const PAYROLL_VALS = `($1, $2, $3, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 0, 0, 0, 'approved', now(), gen_random_uuid(), 'pending')`;
-
-    it('core.payroll_record: a row whose workspace belongs to another organisation is refused (42501), no pointer', async () => {
-      const id = randomUUID();
-      await rolledBack(async () => {
-        await admin.query('ALTER TABLE core.payroll_record DISABLE TRIGGER ALL');
-        await admin.query('ALTER TABLE core.payroll_record ENABLE TRIGGER payroll_record_statement_pointer_ins');
-        expect(await stateIn(admin, `INSERT INTO core.payroll_record ${PAYROLL_COLS} VALUES ${PAYROLL_VALS}`, [id, a.org, b.id])).toBe('42501');
-        expect(await pointer('statement', id)).toBeUndefined();
-      });
-    });
 
     it('a workspace payroll table holding a row of ANOTHER workspace (binding CHECKs dropped) is refused (42501), no pointer', async () => {
       const ws = await seedWorkspace(admin, `pd-bind-${run}`);

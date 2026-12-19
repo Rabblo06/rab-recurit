@@ -17,6 +17,7 @@ import { AI_SETTINGS_FEATURES, AiSettingsOverviewService } from '../../modules/a
 import { localToday } from '../../modules/ai/services/ai-turn-runner.service';
 import { AiToolRegistry } from '../../modules/ai/tools/ai-tool-registry.service';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, jobFor, manager, newConversation, setOrgAi } from './helpers/ai-test-kit';
+import { businessTable } from './helpers/hws-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
@@ -244,11 +245,11 @@ describeIfDb('Settings → AI Phase 8 read endpoints (integration)', () => {
     expect((await ask(kit, im.token, imConv, `Which shifts are unfilled? ${convMarker}`)).status).toBe(202);
     // …and a shift note with a unique marker.
     const ws = org.ceo.workspaceId!;
-    const [venue] = await kit.owner.query(`INSERT INTO core.venue (organisation_id, name, created_by, workspace_id) VALUES ($1, 'Pier Hall', $2, $3) RETURNING id`, [org.orgId, org.ceo.userId, ws]);
-    const [role] = await kit.owner.query(`INSERT INTO core.job_role (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'Bar staff', 1200, $2, $3) RETURNING id`, [org.orgId, org.ceo.userId, ws]);
+    const [venue] = await kit.owner.query(`INSERT INTO ${businessTable(ws, 'venue')} (organisation_id, name, created_by, workspace_id) VALUES ($1, 'Pier Hall', $2, $3) RETURNING id`, [org.orgId, org.ceo.userId, ws]);
+    const [role] = await kit.owner.query(`INSERT INTO ${businessTable(ws, 'job_role')} (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, 'Bar staff', 1200, $2, $3) RETURNING id`, [org.orgId, org.ceo.userId, ws]);
     const start = Date.now() + 48 * 3_600_000;
     await kit.owner.query(
-      `INSERT INTO core.shift (organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, pay_rate_pence, status, created_by, workspace_id, notes)
+      `INSERT INTO ${businessTable(ws, 'shift')} (organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, pay_rate_pence, status, created_by, workspace_id, notes)
        VALUES ($1, $2, $3, $4, $5, 30, 2, 1200, 'open', $6, $7, $8)`,
       [org.orgId, venue.id, role.id, new Date(start), new Date(start + 8 * 3_600_000), org.ceo.userId, ws, noteMarker],
     );

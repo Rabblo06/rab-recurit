@@ -30,10 +30,10 @@ import { businessTables } from '../../engine/core-modules/tenant/business-tables
  * context (Part C4: one schema per workspace is the only mode):
  *   4.5  GET /rest/v1/managers/:id/venues — read in the TARGET manager's workspace; another workspace = 404.
  *   4.6  DELETE /rest/v1/managers/:id — the protected-history check covers EVERY schema the target can have rows in (each
- *        workspace schema of the organisation and the `core` copies). Owner 0g: only a never-activated invite with no
+ *        workspace schema of the organisation; §84 C5 dropped the `core` copies). Owner 0g: only a never-activated invite with no
  *        history in any of them is hard-deleted; any history (or a schema that cannot be checked) means a soft delete.
  * Real Postgres, RLS on, real HTTP routes, no mocks. Fixture rows are written through the tenant context (tables named
- * through businessTables(m), routed like the product's own writes) or, for the pre-cutover `core` copies, explicitly into `core.*`.
+ * through businessTables(m), routed like the product's own writes).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -54,7 +54,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
   let mgrB: TestIdentity;
   let vmB: TestIdentity;
   let venueB: string;
-  let staleCoreVenue: string;
   let otherOrgMgr: TestIdentity;
 
   const MANAGER_PERMS = [PermissionFlag.MANAGER_MANAGE, PermissionFlag.STAFF_VIEW, PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_DEACTIVATE];
@@ -68,15 +67,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       );
       return row!.id;
     });
-  }
-
-  /** A row in the pre-cutover `core` copy only (the superuser fixture connection; never reachable through the app). */
-  async function venueInCoreCopy(workspaceId: string, createdBy: string, name: string): Promise<string> {
-    const [row] = await adminDataSource.query<Array<{ id: string }>>(
-      `INSERT INTO core.venue (organisation_id, name, created_by, workspace_id) VALUES ($1, $2, $3, $4) RETURNING id`,
-      [orgId, name, createdBy, workspaceId],
-    );
-    return row!.id;
   }
 
   /** A staff profile for `userId` in `owner`'s workspace with a confirmed shift assignment (operational history). */
@@ -116,8 +106,8 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
 
   /**
    * Part D 0a, security review F2, owner decision (b): a staff profile the caller cannot see, with history the caller CAN see,
-   * makes an invite's hard delete unsafe (core copy: the foreign keys cascade and historyLost sees it; level-22 workspace
-   * schema: the hidden history alone counts). Soft delete, the profile and its history stay, no orphan.
+   * makes an invite's hard delete unsafe (workspace schema: the hidden history alone counts). Soft delete, the profile
+   * and its history stay, no orphan.
    */
   const expectHiddenProfileOutcome = async (userId: string) => {
     expect(await userSoftDeleted(userId)).toBe(true);
@@ -176,12 +166,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     mgrB = await factory.createInternalManager(org, { permissions: MANAGER_PERMS, label: 'c1-b' });
     venueB = await venueInWorkspace(mgrB, mgrB.userId, 'C1 Venue B');
     vmB = await factory.createVenueManager(org, { owner: mgrB, venueIds: [venueB], label: 'c1-vm-b' });
-    // A stale pre-cutover copy for vmB: a venue and its manager_venue link only in core.
-    staleCoreVenue = await venueInCoreCopy(mgrB.workspaceId!, mgrB.userId, 'C1 stale core venue');
-    await adminDataSource.query(
-      `INSERT INTO core.manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`,
-      [orgId, vmB.profileId, staleCoreVenue, mgrB.workspaceId],
-    );
 
     const other = await factory.createOrganisation('hws-c1-other');
     otherOrgMgr = await factory.createInternalManager(other, { permissions: MANAGER_PERMS, label: 'c1-x' });
@@ -200,7 +184,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       const res = await venuesOf(mgrB, vmB.profileId!);
       expect(res.status).toBe(200);
       const ids = (res.body as Array<{ id: string }>).map((v) => v.id).sort();
-      // The workspace schema only (the stale core copy is never read).
+      // The workspace schema only.
       expect(ids).toEqual([venueB]);
     });
 
@@ -237,7 +221,7 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
       await expect(managerService.listVenues({ organisationId: orgId, workspaceId: null, userId: ceo.userId, role: '' }, ceo.profileId!)).resolves.toEqual([]);
     });
 
-    it('a workspace-less CEO reads the target’s workspace (never the stale core copy)', async () => {
+    it('a workspace-less CEO reads the target’s workspace', async () => {
       const res = await venuesOf(ceo, vmB.profileId!);
       expect(res.status).toBe(200);
       const ids = (res.body as Array<{ id: string }>).map((v) => v.id).sort();
@@ -344,15 +328,6 @@ describeIfDb('HWS C1: org-level paths over workspace tables (integration)', () =
     it('ABUSE: history only in ANOTHER workspace’s schema (not the caller’s) → soft delete (204), never a hard delete', async () => {
       const target = await invitedVenueManager('c1-del-ws');
       await venueInWorkspace(mgrB, target.userId, 'C1 venue created by the target');
-
-      const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'history:venue_created_by');
-      expect(res.status).toBe(204);
-      expect(await userSoftDeleted(target.userId)).toBe(true);
-    });
-
-    it('ABUSE: history only in the pre-cutover core copy → soft delete, the row stays', async () => {
-      const target = await invitedVenueManager('c1-del-core');
-      await venueInCoreCopy(mgrB.workspaceId!, target.userId, 'C1 core-copy venue created by the target');
 
       const res = await deleteManagerExpectingFallback(ceo, target.profileId!, 'history:venue_created_by');
       expect(res.status).toBe(204);

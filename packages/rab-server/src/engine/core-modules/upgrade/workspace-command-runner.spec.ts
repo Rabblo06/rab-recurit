@@ -251,6 +251,10 @@ const APPROVED_COMMAND_MODULES = [
   'engine/core-modules/upgrade/upgrade-commands/organisation-upgrade-command.ts',
   // §75: the reusable system-role grant step on it; it reaches the database only through the query the organisation runner hands it.
   'engine/core-modules/upgrade/upgrade-commands/system-role-grants.ts',
+  // §84 C5 (owner-approved 2026-12-18, option A): the 23 dropped core-copy names and the drop's NO FORCE / lock_timeout statements (import-free),
+  // shared by DropCoreWorkspaceCopies1786724500000 and HwsCutover's CORE_COPIES_PRESENT dry run, so both use the same list
+  // and the same statements.
+  'database/typeorm/core/drop-core-workspace-copies-sql.ts',
 ];
 const approved = (fromFile: string, spec: string) =>
   APPROVED_COMMAND_MODULES.includes(relative(SRC_ROOT, resolve(dirname(fromFile), `${spec}.ts`)).replace(/\\/g, '/'));

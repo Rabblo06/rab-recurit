@@ -17,7 +17,7 @@ import { BootstrapTimer } from './helpers/bootstrap-trace';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessSchema, businessTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, readyBusinessTables } from './helpers/hws-fixtures';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -343,9 +343,9 @@ describeIfDb('venue/job-role ownership abuse cases (integration)', () => {
   });
 
   it('a query with no tenant context bound returns zero rows for venue and job_role', async () => {
-    const venueRows = await dataSource.manager.query(`SELECT id FROM core.venue LIMIT 1`);
-    expect(venueRows).toEqual([]);
-    const jobRoleRows = await dataSource.manager.query(`SELECT id FROM core.job_role LIMIT 1`);
-    expect(jobRoleRows).toEqual([]);
+    // §84 C5: every workspace's copy (there is no core copy any more).
+    for (const table of [...(await readyBusinessTables(adminDataSource.manager, 'venue')), ...(await readyBusinessTables(adminDataSource.manager, 'job_role'))]) {
+      expect(await dataSource.manager.query(`SELECT id FROM ${table} LIMIT 1`)).toEqual([]);
+    }
   });
 });

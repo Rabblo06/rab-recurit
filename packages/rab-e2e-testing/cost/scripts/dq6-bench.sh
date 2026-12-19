@@ -139,10 +139,11 @@ for s in $(( 15 + IDLE_S + LOADED_EXTRA_S + 600 )) $(( 60 + 900 )) $(( 60 + 30 +
 need_min=$(( (longest_s + 59) / 60 + 1 ))
 [ "$CLOCK_MARGIN_MIN" -ge "$need_min" ] || die "DQ6_CLOCK_MARGIN_MIN=$CLOCK_MARGIN_MIN is shorter than the longest window/scenario (${longest_s} s with DQ6_IDLE_S=$IDLE_S): use at least $need_min"
 clock_guard() { # [where]: before every window/scenario; the roster window is 180 min
-  local n where="${1:-}"
-  n="$(q "select count(*) from core.shift where status not in ('cancelled','completed','draft') and starts_at > now() and starts_at <= now() + make_interval(mins => 180 + $CLOCK_MARGIN_MIN)")"
+  local n where="${1:-}" shifts
+  shifts="$(ws_all shift)"
+  n="$(q "select count(*) from $shifts s where status not in ('cancelled','completed','draft') and starts_at > now() and starts_at <= now() + make_interval(mins => 180 + $CLOCK_MARGIN_MIN)")"
   [ "$n" = 0 ] || die "clock budget exhausted${where:+ before $where}: $n published shift(s) start within 180 + $CLOCK_MARGIN_MIN min (roster PDF renders would enter the window). Re-seed a fresh stack."
-  n="$(q "select count(*) from core.shift where status not in ('cancelled','completed','draft') and starts_at <= now() and ends_at > now()")"
+  n="$(q "select count(*) from $shifts s where status not in ('cancelled','completed','draft') and starts_at <= now() and ends_at > now()")"
   [ "$n" = 0 ] || die "clock: $n shift(s) in progress; the seed clock is off"
 }
 
@@ -180,12 +181,15 @@ do_setup() {
   [ "$ok" = 1 ] || die "history backfill failed after 3 tries"
   # The day's LAST shifts end just before the logical "now"; their post-shift stamps would otherwise fall due one and two
   # hours into the run and land inside one arm's window. Mark them processed now, like the backfill does for older history.
-  q "update core.attendance set post_shift_completed_at = coalesce(post_shift_completed_at, clock_out_at + interval '1 hour'),
-       post_shift_expired_at = coalesce(post_shift_expired_at, clock_out_at + interval '2 hours'), updated_at = now()
-     where clock_out_at is not null and (post_shift_completed_at is null or post_shift_expired_at is null)" > "$OUT/setup-history-stamps.txt"
+  # §84 C5: attendance is in each workspace's own schema.
+  for w in $(ws_schemas); do
+    q "update \"$w\".attendance set post_shift_completed_at = coalesce(post_shift_completed_at, clock_out_at + interval '1 hour'),
+         post_shift_expired_at = coalesce(post_shift_expired_at, clock_out_at + interval '2 hours'), updated_at = now()
+       where clock_out_at is not null and (post_shift_completed_at is null or post_shift_expired_at is null)"
+  done > "$OUT/setup-history-stamps.txt"
   echo "$(q "select count(*) from core.organisation") orgs, $(q "select count(*) from core.manager_workspace") workspaces, db $(q "select pg_size_pretty(pg_database_size('rab'))")" > "$OUT/scale.txt"
   stamp "scale: $(cat "$OUT/scale.txt")"
-  q "select relname||'|'||n_live_tup from pg_stat_user_tables where schemaname='core' and n_live_tup>0 order by n_live_tup desc" > "$OUT/rowcounts-after-seed.txt"
+  q "select relname||'|'||sum(n_live_tup) from pg_stat_user_tables where (schemaname='core' or schemaname ~ '^workspace_[0-9a-f]{32}\$') and n_live_tup>0 group by relname order by sum(n_live_tup) desc" > "$OUT/rowcounts-after-seed.txt"
   set_arm per_scope
   ensure_flags off
   node_env "$LOAD" devices | tee -a "$OUT/dq6-run.log" >&2

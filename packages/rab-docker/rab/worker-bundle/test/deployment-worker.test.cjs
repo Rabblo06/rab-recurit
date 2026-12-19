@@ -236,36 +236,31 @@ function sizeMiB(value) {
  * (D1 a): the one volume allowed is the bundled db's CA volume, read-only (a named volume, never a host path). Owner
  * decision 2026-11-18 (Twenty's way): db-setup's target volume is gone; the apps read PG_DATABASE_URL from their environment.
  */
-/**
- * Release 0.7.0 (Part C3, owner rule "no cutover without a verified backup"): the ONE host mount allowed, on rab-api only
- * (the migrate child runs the cutover there): the operator's backup directory, READ-ONLY, at a fixed target, from the
- * compose.env variable with an empty-file default (unset = no marker readable = the copy is refused). Proposed exception to
- * H6's "no host mount", flagged in the 0.7.0 release PR for the lead / security review.
- */
-const HWS_CUTOVER_BACKUP_MOUNT = '${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro';
-
 function assertNoHostAccess(name, svc) {
   assert.notEqual(svc.privileged, true, `${name}: privileged`);
   for (const key of ['network_mode', 'pid', 'ipc', 'uts', 'userns_mode', 'cgroup']) {
     assert.ok(!/^host$/i.test(String(svc[key] ?? '')), `${name}: ${key}=host`);
   }
   assert.equal(svc.devices, undefined, `${name}: devices`);
-  const allowed = name === 'rab-api' ? [DB_CA_MOUNT, HWS_CUTOVER_BACKUP_MOUNT] : [DB_CA_MOUNT];
-  assert.deepEqual(svc.volumes ?? [], allowed, `${name}: volumes (no host mount, no Docker socket; only the bundled db's CA, read-only${name === 'rab-api' ? ', plus the read-only HWS cutover backup directory' : ''})`);
+  assert.deepEqual(svc.volumes ?? [], [DB_CA_MOUNT], `${name}: volumes (no host mount, no Docker socket; only the bundled db's CA, read-only)`);
   assert.equal(svc.volumes_from, undefined, `${name}: volumes_from`);
   for (const opt of svc.security_opt ?? []) {
     assert.ok(!/unconfined|label[:=]disable/i.test(opt), `${name}: security_opt ${opt}`);
   }
 }
 
-test('H6 (0.7.0): docker-compose.image.yml rab-api carries exactly the read-only HWS cutover backup bind, rab-worker none', { skip }, () => {
+test('H6 (§84 C5): no service carries the 0.7.0 HWS cutover backup bind or marker any more; rab-api\'s one string bind in image.yml is the PostgreSQL CA', { skip }, () => {
+  // Release 0.7.0 mounted the operator's pre-cutover backup into rab-api (the copying cutover re-hashed it). §84 C5 deleted
+  // the copy and its backup check: the host mount, the exception to H6's "no host mount" it needed, and the marker path go.
+  for (const file of ['packages/rab-docker/docker-compose.image.yml', 'packages/rab-docker/docker-compose.production.yml']) {
+    const services = loadCompose(file).services;
+    for (const [name, svc] of Object.entries(services)) {
+      assert.deepEqual((svc.volumes ?? []).filter((v) => JSON.stringify(v).includes('hws-cutover-backup')), [], `${file} ${name}: no backup bind`);
+      assert.equal(JSON.stringify(svc.environment ?? {}).includes('CREWFLOW_HWS_CUTOVER_BACKUP'), false, `${file} ${name}: no backup marker variable`);
+    }
+  }
   const image = loadCompose('packages/rab-docker/docker-compose.image.yml').services;
-  const api = (image['rab-api'].volumes ?? []).filter((v) => typeof v === 'string' && v.includes('hws-cutover-backup'));
-  assert.deepEqual(api, [HWS_CUTOVER_BACKUP_MOUNT], 'rab-api: the backup bind, exact string (read-only, fixed target, /dev/null default)');
-  const worker = (image['rab-worker'].volumes ?? []).filter((v) => JSON.stringify(v).includes('hws-cutover-backup'));
-  assert.deepEqual(worker, [], 'rab-worker: no backup bind');
-  // Every other string bind on rab-api in image.yml is the PostgreSQL CA (read-only), as before 0.7.0.
-  const others = (image['rab-api'].volumes ?? []).filter((v) => typeof v === 'string' && !v.startsWith('crewflow-db-') && v !== HWS_CUTOVER_BACKUP_MOUNT);
+  const others = (image['rab-api'].volumes ?? []).filter((v) => typeof v === 'string' && !v.startsWith('crewflow-db-'));
   assert.deepEqual(others, ['${CREWFLOW_PG_CA_FILE:-/dev/null}:/run/crewflow/pg-ca.crt:ro']);
 });
 

@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import * as shared from '@rab/shared';
 import { Client } from 'pg';
 
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -18,6 +19,11 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   23514 shift time order, capacity, negative pay snapshot, negative payroll figures, the NEW attendance money CHECKs,
  *         the workspace binding CHECK (workspace schemas only)
  * C2: every state-transition table in @rab/shared equals the DB CHECK list of its column, in core and every workspace.
+ *
+ * §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies of the 23 workspace tables are gone, so the C1 cases and the
+ * C2 rows of those tables run in the two workspace schemas only, and `core` is asserted to hold no table of those names
+ * (to_regclass IS NULL). Core-only tables (payroll calendar, user, AI, time off, documents, adjustments, exports) keep their
+ * core cases unchanged.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -99,7 +105,6 @@ describeIfDb('constraint + state regression in core and every workspace schema (
     ts = await seedWorkspace(admin, `s2c-ts-${sfx}`);
     expect(await provisionServerPath(appUrl, srv)).toBe('READY');
     expect(await provisionTypeScript(adminUrl, ts)).toBe('READY');
-    bases.set('core', await buildBase('core', srv, 'core'));
     bases.set('workspace (server path)', await buildBase(`"${srv.schema}"`, srv, 'srv'));
     bases.set('workspace (TypeScript provisioner)', await buildBase(`"${ts.schema}"`, ts, 'ts'));
   });
@@ -109,7 +114,14 @@ describeIfDb('constraint + state regression in core and every workspace schema (
     await admin?.end();
   });
 
-  for (const where of ['core', 'workspace (server path)', 'workspace (TypeScript provisioner)']) {
+  it('§84 C5: core holds none of the workspace tables these cases exercise (dropped by DropCoreWorkspaceCopies1786724500000)', async () => {
+    const used = ['venue', 'job_role', 'staff_profile', 'shift', 'shift_assignment', 'attendance', 'payroll_record', 'job_offer', 'payroll_run'];
+    expect(CORE_WORKSPACE_COPY_TABLES).toEqual(expect.arrayContaining(used));
+    const { rows } = await admin.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [used]);
+    expect(rows).toEqual([]);
+  });
+
+  for (const where of ['workspace (server path)', 'workspace (TypeScript provisioner)']) {
     describe(where, () => {
       const b = () => bases.get(where)!;
 
@@ -206,16 +218,14 @@ describeIfDb('constraint + state regression in core and every workspace schema (
         ]);
       });
 
-      if (where !== 'core') {
-        it('23514: a row for another workspace cannot enter this workspace schema (workspace binding CHECK)', async () => {
-          const other = where.includes('server') ? ts : srv;
-          expect(
-            await inRollback(() =>
-              admin.query(`INSERT INTO ${b().q}.venue(organisation_id, workspace_id, name) VALUES ($1, $2, 'x')`, [other.org, other.id]),
-            ),
-          ).toBe('23514');
-        });
-      }
+      it('23514: a row for another workspace cannot enter this workspace schema (workspace binding CHECK)', async () => {
+        const other = where.includes('server') ? ts : srv;
+        expect(
+          await inRollback(() =>
+            admin.query(`INSERT INTO ${b().q}.venue(organisation_id, workspace_id, name) VALUES ($1, $2, 'x')`, [other.org, other.id]),
+          ),
+        ).toBe('23514');
+      });
     });
   }
 
@@ -293,11 +303,16 @@ describeIfDb('constraint + state regression in core and every workspace schema (
       expect(exported).toEqual([...MAPPED.map((m) => m.name), ...NOT_PERSISTED].sort());
     });
 
-    it('each table: keys == DB CHECK list (core and every workspace schema); every target is a key', async () => {
+    it('each table: keys == DB CHECK list (core-only tables in core; workspace tables in every workspace schema, absent from core); every target is a key', async () => {
       for (const m of MAPPED) {
         const states = Object.keys(m.transitions).sort();
         for (const targets of Object.values(m.transitions)) for (const t of targets) expect(states).toContain(t);
-        const schemas = m.coreOnly ? ['core'] : ['core', srv.schema, ts.schema];
+        // §84 C5: a workspace table's core copy is gone; its CHECK list is asserted in both workspace schemas.
+        if (!m.coreOnly) {
+          expect(CORE_WORKSPACE_COPY_TABLES).toContain(m.table);
+          expect((await admin.query(`SELECT to_regclass(format('core.%I', $1::text)) IS NULL AS absent`, [m.table])).rows[0].absent).toBe(true);
+        }
+        const schemas = m.coreOnly ? ['core'] : [srv.schema, ts.schema];
         for (const schema of schemas) {
           expect({ table: `${schema}.${m.table}.${m.column}`, values: await checkValues(schema, m.table, m.column) }).toEqual({
             table: `${schema}.${m.table}.${m.column}`,

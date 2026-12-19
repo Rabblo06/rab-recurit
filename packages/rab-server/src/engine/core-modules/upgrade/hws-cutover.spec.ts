@@ -1,19 +1,17 @@
-import { createHash } from 'node:crypto';
-
 import { HWS_CUTOVER_EXPECTED_STATE, HWS_CUTOVER_FUNCTIONS, HWS_CUTOVER_TABLES, hwsCutoverStateProblems } from '../../../database/typeorm/workspace-schema/backfill/hws-cutover-sql';
-import { WORKSPACE_TABLE_COPY_ORDER } from '../../../database/typeorm/workspace-schema/backfill/fk-graph';
+import { CORE_WORKSPACE_COPY_TABLES, DROP_COPIES_LOCK_TIMEOUT_SQL, DROP_COPIES_NO_FORCE_SQL } from '../../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
-import { CUTOVER_BACKUP_MARKER_ENV, parseCutoverBackupMarker, verifyCutoverBackup } from './upgrade-commands/0-7/hws-cutover-backup';
 import {
   createHwsCutoverCommand,
   HWS_CUTOVER_BLOCK_PREFIX,
+  HWS_CUTOVER_CORE_COPIES_SQL,
+  HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL,
   HWS_CUTOVER_NAME,
   HWS_CUTOVER_PAYROLL_GUARD_SQL,
   hwsCutoverBlockMarker,
   payrollGuardGateProblems,
 } from './upgrade-commands/0-7/hws-cutover';
 import { workspacePayrollRunTransitionGuardSql } from './upgrade-commands/0-7/payroll-run-transition-guard';
-import { HWS_CUTOVER_COPY_ORDER, HWS_CUTOVER_TABLE_LIST } from './upgrade-commands/0-7/hws-cutover-tables';
 import { UPGRADE_COMMANDS_0_7 } from './upgrade-commands/0-7';
 import { UPGRADE_COMMANDS } from './upgrade-commands/registry';
 import type { UpgradeCommandHost } from './upgrade-commands/upgrade-command';
@@ -25,16 +23,12 @@ import { join } from 'node:path';
 
 /** OWNER-DB-ULTIMATE Part C3 (option A′, pending owner choice): the pure parts of the HWS cutover command. */
 describe('C3 HWS cutover: frozen lists stay equal to their sources', () => {
-  it('the command table list, the SQL closed list and WORKSPACE_TABLES are the same 21 tables', () => {
-    // Owner decision 44: the cutover copies the 21 template tables; tables added by a later structure level (28+) never are.
-    expect([...HWS_CUTOVER_TABLE_LIST]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
+  it('the frozen SQL closed list (0.7.0 migration) and the C5 drop list name the 21 template tables (+ the two level-28 tables for C5)', () => {
+    // Owner decision 44: the 0.7.0 cutover copied the 21 template tables; §84 C5 drops those 21 core copies and the two
+    // level-28 tables that were never copied (attendance_break, attendance_sync_receipt).
     expect([...HWS_CUTOVER_TABLES]).toEqual([...WORKSPACE_TEMPLATE_TABLES]);
-    expect(new Set(HWS_CUTOVER_TABLE_LIST).size).toBe(21);
-  });
-
-  it('the copy order is the reviewed FK order (backfill/fk-graph.ts)', () => {
-    expect([...HWS_CUTOVER_COPY_ORDER]).toEqual([...WORKSPACE_TABLE_COPY_ORDER]);
-    expect([...HWS_CUTOVER_COPY_ORDER].sort()).toEqual([...HWS_CUTOVER_TABLE_LIST].sort());
+    expect([...CORE_WORKSPACE_COPY_TABLES].sort()).toEqual([...WORKSPACE_TABLES].sort());
+    expect(new Set(CORE_WORKSPACE_COPY_TABLES).size).toBe(23);
   });
 
   it('the block marker has the Part D format, so the resolver refuses the workspace (503 "being upgraded")', () => {
@@ -62,72 +56,6 @@ describe('C3 HWS cutover: frozen lists stay equal to their sources', () => {
     expect(hwsCutoverStateProblems([...rows, { fn: 'core.hws_cutover_extra()', state: 'x' }], true)).toHaveLength(1);
     expect(hwsCutoverStateProblems([], false)).toEqual([]);
     expect(hwsCutoverStateProblems(rows, false)).toHaveLength(rows.length);
-  });
-});
-
-describe('C3 HWS cutover: the backup marker (owner rule: no cutover without a verified backup)', () => {
-  const DB = 'crewflow_test';
-  const NOW = new Date('2026-11-14T12:00:00Z');
-  const dump = Buffer.concat([Buffer.from('PGDMP'), Buffer.from('synthetic archive body for the spec')]);
-  const sha = createHash('sha256').update(dump).digest('hex');
-  const SID = '7300000000000000001';
-  const good = { kind: 'crewflow-hws-cutover-backup', version: 1, database: DB, systemIdentifier: SID, takenAt: '2026-11-14T10:00:00Z', format: 'pg_dump-custom', dumpFile: 'pre-cutover.dump', sha256: sha, sizeBytes: dump.length, restoreVerified: true };
-
-  function host(opts: { marker?: unknown; env?: Record<string, string | undefined>; dump?: Buffer | null; markerRaw?: string | null } = {}): UpgradeCommandHost {
-    const markerText = opts.markerRaw !== undefined ? opts.markerRaw : JSON.stringify(opts.marker ?? good);
-    const file = opts.dump === undefined ? dump : opts.dump;
-    return {
-      env: opts.env ?? { [CUTOVER_BACKUP_MARKER_ENV]: '/backups/marker.json' },
-      isAbsolutePath: (p) => p.startsWith('/'),
-      siblingPath: (p, f) => `${p.slice(0, p.lastIndexOf('/'))}/${f}`,
-      readSmallFile: async (p) => (p === '/backups/marker.json' ? markerText : null),
-      fileDigest: async (p) =>
-        p === '/backups/pre-cutover.dump' && file ? { sha256: createHash('sha256').update(file).digest('hex'), size: file.length, head: file.subarray(0, 8).toString('latin1') } : null,
-    };
-  }
-  const check = (h: UpgradeCommandHost | undefined, sid: string | null = SID) => verifyCutoverBackup(h, { database: DB, systemIdentifier: sid, dbNow: NOW });
-
-  it('a fresh, complete marker with a matching dump passes', async () => {
-    await expect(check(host())).resolves.toEqual({ ok: true, marker: good });
-  });
-
-  it.each([
-    ['no host', undefined, /no host facts/],
-    ['the variable unset', host({ env: {} }), /is not set/],
-    ['a relative path', host({ env: { [CUTOVER_BACKUP_MARKER_ENV]: 'marker.json' } }), /absolute path/],
-    ['no marker file', host({ markerRaw: null }), /does not exist/],
-    ['not JSON', host({ markerRaw: '{nope' }), /not valid JSON/],
-    ['an extra field', host({ marker: { ...good, extra: 1 } }), /exactly the fields/],
-    ['a missing field', host({ marker: { ...good, restoreVerified: undefined } }), /exactly the fields/],
-    ['restore not attested', host({ marker: { ...good, restoreVerified: false } }), /restoreVerified/],
-    ['another database', host({ marker: { ...good, database: 'other' } }), /another database/],
-    ['another cluster', host({ marker: { ...good, systemIdentifier: '7300000000000000002' } }), /another cluster/],
-    ['a cluster id that is not a number', host({ marker: { ...good, systemIdentifier: 'abc' } }), /systemIdentifier/],
-    ['older than 24 h', host({ marker: { ...good, takenAt: '2026-11-13T11:59:00Z' } }), /older than 24 hours/],
-    ['from the future', host({ marker: { ...good, takenAt: '2026-11-14T12:30:00Z' } }), /in the future/],
-    ['a path in dumpFile', host({ marker: { ...good, dumpFile: '../etc/passwd' } }), /bare file name/],
-    ['the dump missing', host({ dump: null }), /not next to it/],
-    ['a truncated dump', host({ dump: dump.subarray(0, dump.length - 1) }), /size differs/],
-    ['not a custom archive', host({ dump: Buffer.concat([Buffer.from('XXXXX'), dump.subarray(5)]) }), /not a pg_dump custom-format/],
-    ['a swapped dump of the same size', host({ dump: Buffer.concat([Buffer.from('PGDMP'), Buffer.alloc(dump.length - 5, 1)]) }), /sha256 differs/],
-    ['a plain-format dump declared', host({ marker: { ...good, format: 'plain' } }), /custom-format/],
-    ['an upper-case sha', host({ marker: { ...good, sha256: sha.toUpperCase() } }), /64 lower-case hex/],
-  ])('refuses: %s', async (_label, h, reason) => {
-    const r = await check(h);
-    expect(r.ok).toBe(false);
-    expect((r as { reason: string }).reason).toMatch(reason);
-  });
-
-  it('the cluster binding: null on both sides only when this login cannot read system_identifier', async () => {
-    await expect(check(host({ marker: { ...good, systemIdentifier: null } }), null)).resolves.toMatchObject({ ok: true });
-    await expect(check(host({ marker: { ...good, systemIdentifier: null } }), SID)).resolves.toMatchObject({ ok: false });
-    await expect(check(host(), null)).resolves.toMatchObject({ ok: false });
-  });
-
-  it('the refusal reason never echoes the marker path or its content', async () => {
-    const r = await check(host({ marker: { ...good, database: 'secret-db-name' } }));
-    expect(JSON.stringify(r)).not.toMatch(/secret-db-name|\/backups\//);
-    expect('reason' in parseCutoverBackupMarker('[]')).toBe(true);
   });
 });
 
@@ -167,12 +95,12 @@ describe('C3 fail-closed routing gate (security review H-1b, re-check N-2)', () 
 });
 
 describe('review C-1: the HWS cutover refuses without the payroll_run guard (release gate)', () => {
-  it('passes only when the core trigger AND the provision body are both confirmed; anything else (unreadable included) refuses', () => {
-    expect(payrollGuardGateProblems({ core_guard: true, provision_guard: true })).toEqual([]);
-    expect(payrollGuardGateProblems({ core_guard: false, provision_guard: true })).toHaveLength(1);
-    expect(payrollGuardGateProblems({ core_guard: true, provision_guard: false })).toHaveLength(1);
-    expect(payrollGuardGateProblems({ core_guard: null, provision_guard: null })).toHaveLength(2);
-    expect(payrollGuardGateProblems(undefined)).toHaveLength(2);
+  it('passes only when the provision body is confirmed; anything else (unreadable included) refuses', () => {
+    // §84 C5: the core half (core.payroll_run's own trigger) went with core.payroll_run.
+    expect(payrollGuardGateProblems({ provision_guard: true })).toEqual([]);
+    expect(payrollGuardGateProblems({ provision_guard: false })).toHaveLength(1);
+    expect(payrollGuardGateProblems({ provision_guard: null })).toHaveLength(1);
+    expect(payrollGuardGateProblems(undefined)).toHaveLength(1);
   });
 
   it('the gate reads the catalog only, and its provision probe matches the level-27 statement the body embeds', () => {
@@ -181,6 +109,81 @@ describe('review C-1: the HWS cutover refuses without the payroll_run guard (rel
     expect(HWS_CUTOVER_PAYROLL_GUARD_SQL.replace(/'[^']*'/g, "''")).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT)\b/);
     const probe = /strpos\(p\.prosrc, '([^']+)'\)/.exec(HWS_CUTOVER_PAYROLL_GUARD_SQL)![1]!;
     expect(workspacePayrollRunTransitionGuardSql('workspace_0123456789abcdef0123456789abcdef')).toContain(probe);
+  });
+});
+
+describe('§84 C5 + owner condition 3: the reduced cutover never verifies a workspace while an old core copy holds a row', () => {
+  it('step 1 reads the catalog only, for every one of the 23 dropped tables', () => {
+    expect(HWS_CUTOVER_CORE_COPIES_SQL).toMatch(/^SELECT /);
+    expect(HWS_CUTOVER_CORE_COPIES_SQL).toMatch(/to_regclass\('core\.' \|\| pg_catalog\.quote_ident\(t\)\) IS NOT NULL/);
+    expect(HWS_CUTOVER_CORE_COPIES_SQL).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT)\b/);
+  });
+
+  it('step 2 is one static, read-only statement: no SQL built in TypeScript, the table name quoted by format(%I) under core.', () => {
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).toMatch(/^SELECT /);
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).not.toContain('${');
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL).toContain("pg_catalog.format('SELECT EXISTS (SELECT 1 FROM core.%I) AS has_rows', t)");
+    expect(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL.replace(/'[^']*'/g, "''")).not.toMatch(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|GRANT|TRUNCATE)\b/);
+  });
+
+  /** A scripted session: step 1 answers `present`, step 2 answers `withRows` (or throws `fail` at the named statement). */
+  const session = (present: string[], withRows: string[] | Error, guard = false) => {
+    const seen: string[] = [];
+    const query = async (sql: string, params?: unknown[]) => {
+      seen.push(sql);
+      if (sql.includes('worker_list_workspaces')) return [];
+      if (sql === HWS_CUTOVER_CORE_COPIES_SQL) return present.map((tbl) => ({ tbl }));
+      if (sql === 'BEGIN' || sql === 'ROLLBACK' || sql === DROP_COPIES_LOCK_TIMEOUT_SQL || DROP_COPIES_NO_FORCE_SQL.includes(sql)) return [];
+      if (/AS allowed/.test(sql)) return [{ allowed: false, can_set: true }];
+      if (/set_config\('(role|search_path)'/.test(sql)) return [];
+      if (sql === HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL) {
+        expect(params).toEqual([present]);
+        if (withRows instanceof Error) throw withRows;
+        return withRows.map((tbl) => ({ tbl }));
+      }
+      if (sql === HWS_CUTOVER_PAYROLL_GUARD_SQL) return [{ provision_guard: guard }];
+      throw new Error(`unexpected query: ${sql.slice(0, 80)}`);
+    };
+    const run = () => createHwsCutoverCommand().run({ query, log: () => undefined, host: {} as UpgradeCommandHost } as never);
+    const wrote = () => seen.some((q) => /hws_cutover_activation|hws_cutover_state|audit_log/.test(q));
+    return { seen, run, wrote };
+  };
+
+  it('a copy WITH rows refuses CORE_COPIES_PRESENT naming it, before anything is written; FORCE is lifted only inside a rolled-back transaction', async () => {
+    const s = session(['payroll_record', 'venue'], ['payroll_record']);
+    await expect(s.run()).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_PRESENT', message: expect.stringContaining('core.payroll_record') });
+    expect(s.wrote()).toBe(false);
+    const noForce = s.seen.filter((q) => DROP_COPIES_NO_FORCE_SQL.includes(q));
+    expect(noForce).toEqual([DROP_COPIES_NO_FORCE_SQL[CORE_WORKSPACE_COPY_TABLES.indexOf('payroll_record')], DROP_COPIES_NO_FORCE_SQL[CORE_WORKSPACE_COPY_TABLES.indexOf('venue')]]);
+    const at = (q: string) => s.seen.indexOf(q);
+    expect(at('BEGIN')).toBeLessThan(at("SELECT pg_catalog.set_config('role', 'crewflow', true)"));
+    expect(at(noForce[1]!)).toBeLessThan(at(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL));
+    expect(at(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL)).toBeLessThan(at('ROLLBACK'));
+    expect(s.seen).not.toContain('COMMIT');
+  });
+
+  it('existing but EMPTY copies pass the check (the next gate runs); no copy at all skips step 2', async () => {
+    const empty = session(['payroll_record', 'venue'], []);
+    await expect(empty.run()).rejects.toMatchObject({ errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    expect(empty.seen).toContain('ROLLBACK');
+    const absent = session([], new Error('step 2 must not run'));
+    await expect(absent.run()).rejects.toMatchObject({ errorClass: 'PAYROLL_RUN_GUARD_MISSING' });
+    expect(absent.seen).not.toContain(HWS_CUTOVER_CORE_COPIES_WITH_ROWS_SQL);
+    expect(absent.seen).not.toContain('BEGIN');
+  });
+
+  it('fail closed: a query error refuses CORE_COPIES_UNCHECKED (rolled back, nothing written); an unreadable answer too', async () => {
+    const s = session(['venue'], Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+    await expect(s.run()).rejects.toMatchObject({ name: 'HwsCutoverRefused', errorClass: 'CORE_COPIES_UNCHECKED', message: expect.stringContaining('55P03') });
+    expect(s.seen).toContain('ROLLBACK');
+    expect(s.wrote()).toBe(false);
+    const odd = session(['venue'], [undefined as unknown as string]);
+    await expect(odd.run()).rejects.toMatchObject({ errorClass: 'CORE_COPIES_UNCHECKED' });
+  });
+
+  it('keeps no copy, probe, backup or verification code (owner Q4: delete the dead 0.7.0 code)', () => {
+    const src = readFileSync(join(__dirname, 'upgrade-commands/0-7/hws-cutover.ts'), 'utf8');
+    expect(src).not.toMatch(/hws_cutover_(copy_batch|probe|verify_range|purge_core_statement_pointers|drop_new_statement_pointers)|hws-cutover-backup|hws-cutover-tables/);
   });
 });
 

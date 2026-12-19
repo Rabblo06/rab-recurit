@@ -4,7 +4,8 @@ import { Client } from 'pg';
 import { PayrollEvidenceRestrict1786719700000 } from '../../database/typeorm/core/migrations/1786719700000-PayrollEvidenceRestrict';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
-import { PAYROLL_EVIDENCE_FKS } from '../../database/typeorm/workspace-schema/v1/payroll-evidence-restrict';
+import { PAYROLL_EVIDENCE_FKS, payrollEvidenceRestrictSql } from '../../database/typeorm/workspace-schema/v1/payroll-evidence-restrict';
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { trackFixtureOrganisation, trackFixtureWorkspace } from './helpers/fixture-workspace-tracker';
 
@@ -18,6 +19,11 @@ import { trackFixtureOrganisation, trackFixtureWorkspace } from './helpers/fixtu
  * Also proves the change is narrow: a staff profile WITHOUT payroll history still deletes exactly as before (its unpaid
  * bookings/attendance cascade), and the migration's down()/up() round trip restores CASCADE and the 1786719500000 function
  * body byte for byte (inside a rolled-back transaction).
+ *
+ * §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies of payroll_record and its parents are gone, so the evidence
+ * cases run in the two workspace schemas only and `core` is asserted to hold none of those tables (to_regclass IS NULL). The
+ * frozen migration's up() now refuses (it requires core.payroll_record); the round trip proves down() on the workspaces, that
+ * refusal, and the workspace RESTRICT re-applied by the same SQL up() runs per schema (payrollEvidenceRestrictSql).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -157,8 +163,14 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     await admin?.end();
   });
 
-  it('core and every workspace schema have the three payroll_record parent FKs as ON DELETE RESTRICT (both provisioning paths)', async () => {
-    expect(await fkActions('core')).toEqual(allRestrict);
+  it('§84 C5: core holds no payroll_record nor any of its parent tables (dropped by DropCoreWorkspaceCopies1786724500000)', async () => {
+    const tables = ['payroll_record', 'staff_profile', 'shift', 'shift_assignment', 'attendance', 'venue', 'job_role'];
+    expect(CORE_WORKSPACE_COPY_TABLES).toEqual(expect.arrayContaining(tables));
+    const { rows } = await admin.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [tables]);
+    expect(rows).toEqual([]);
+  });
+
+  it('every workspace schema has the three payroll_record parent FKs as ON DELETE RESTRICT (both provisioning paths)', async () => {
     expect(await fkActions(ws.schema)).toEqual(allRestrict);
     expect(await fkActions(legacy.schema)).toEqual(allRestrict);
     const { rows } = await admin.query(
@@ -169,7 +181,7 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     expect(rows).toEqual([]);
   });
 
-  for (const where of ['core', 'workspace (server path)', 'workspace (TypeScript provisioner)'] as const) {
+  for (const where of ['workspace (server path)', 'workspace (TypeScript provisioner)'] as const) {
     describe(where, () => {
       let q: string;
       let w: typeof ws;
@@ -178,8 +190,8 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
 
       beforeAll(async () => {
         w = where === 'workspace (TypeScript provisioner)' ? legacy : ws;
-        q = where === 'core' ? 'core' : `"${w.schema}"`;
-        const tag = where === 'core' ? 'c' : where.includes('server') ? 's' : 't';
+        q = `"${w.schema}"`;
+        const tag = where.includes('server') ? 's' : 't';
         paid = await seedChain(q, w, `${tag}-paid`, true);
         unpaid = await seedChain(q, w, `${tag}-unpaid`, false);
       });
@@ -198,7 +210,7 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
       });
 
       it('deleting the staff member\'s user account (core."user" → staff_profile CASCADE) fails with 23503', async () => {
-        const level = where === 'core' ? 0 : (await admin.query(`SELECT module_version FROM core.workspace_schema_registry WHERE workspace_id = $1`, [w.id])).rows[0].module_version;
+        const level = (await admin.query(`SELECT module_version FROM core.workspace_schema_registry WHERE workspace_id = $1`, [w.id])).rows[0].module_version;
         if (level < 22) {
           expect(await codeOf(admin.query(`DELETE FROM core."user" WHERE id = $1`, [paid.staffUser]))).toBe(RESTRICT_REFUSED);
           await evidenceIntact();
@@ -261,7 +273,7 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     });
   }
 
-  it('the migration down() restores CASCADE and the 1786719500000 function body exactly; up() re-applies RESTRICT (rolled back)', async () => {
+  it('the migration down() restores CASCADE and the 1786719500000 function body exactly; up() now refuses (no core.payroll_record); the per-schema RESTRICT SQL re-applies RESTRICT (rolled back)', async () => {
     const runner = { query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows } as never;
     const body = async () => (await admin.query(`SELECT md5(prosrc) AS h, prosrc FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows[0];
     const acl = async () =>
@@ -273,20 +285,22 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     await admin.query('BEGIN');
     try {
       await new PayrollEvidenceRestrict1786719700000().down(runner);
-      expect((await fkActions('core')).map((r: { action: string }) => r.action)).toEqual(['c', 'c', 'c']);
       expect((await fkActions(ws.schema)).map((r: { action: string }) => r.action)).toEqual(['c', 'c', 'c']);
+      expect((await fkActions(legacy.schema)).map((r: { action: string }) => r.action)).toEqual(['c', 'c', 'c']);
       const down = await body();
       expect(down.prosrc).not.toContain(restrictLine);
       expect(down.prosrc).toContain('REFERENCES "workspace_00000000000000000000000000000000".staff_profile(id, workspace_id) ON DELETE CASCADE');
       expect(await acl()).toEqual(aclBefore);
-      await new PayrollEvidenceRestrict1786719700000().up(runner);
-      expect(await fkActions('core')).toEqual(allRestrict);
-      expect(await fkActions(ws.schema)).toEqual(allRestrict);
-      // Wave 2 lane S2: AttendanceMoneyChecks1786719810000 later re-creates the function (v15 + ledger), so the current
-      // body is no longer 1786719700000's; up() must restore 1786719700000's own RESTRICT composition.
-      expect((await body()).prosrc).toContain(restrictLine);
-      expect((await body()).prosrc).not.toContain('attendance_earned_pence_non_negative');
-      expect(await acl()).toEqual(aclBefore);
+      // §84 C5: up() requires core.payroll_record, which is gone: it refuses before changing anything (savepoint).
+      await admin.query('SAVEPOINT c5_up');
+      await expect(new PayrollEvidenceRestrict1786719700000().up(runner)).rejects.toThrow(/core\.payroll_record is missing; refusing to run/);
+      await admin.query('ROLLBACK TO SAVEPOINT c5_up');
+      expect((await fkActions(ws.schema)).map((r: { action: string }) => r.action)).toEqual(['c', 'c', 'c']);
+      // The workspace half of up(): the same per-schema statement re-applies RESTRICT on both provisioning paths' schemas.
+      for (const schema of [ws.schema, legacy.schema]) {
+        await admin.query(payrollEvidenceRestrictSql(schema));
+        expect(await fkActions(schema)).toEqual(allRestrict);
+      }
     } finally {
       await admin.query('ROLLBACK');
     }

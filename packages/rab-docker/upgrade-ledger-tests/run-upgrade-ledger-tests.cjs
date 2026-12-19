@@ -258,9 +258,10 @@ async function deployNew(p, check, label, digest = IMG.next) {
 function rlsNoContext(p, check, label) {
   // The logbook is read only where it exists (R254 / R256 have none; the base release is checked on its tenant tables).
   const withLedger = hasLedger(p);
-  const r = p.psqlOwner(`SELECT ${withLedger ? "(SELECT count(*) FROM core.upgrade_migration) || ',' || " : ''}(SELECT count(*) FROM core.payroll_record) || ',' || (SELECT count(*) FROM core.shift);`);
+  // §84 C5: core.payroll_record and core.shift are dropped in the current release; two seeded tenant tables every release keeps.
+  const r = p.psqlOwner(`SELECT ${withLedger ? "(SELECT count(*) FROM core.upgrade_migration) || ',' || " : ''}(SELECT count(*) FROM core.manager_profile) || ',' || (SELECT count(*) FROM core.workspace_membership);`);
   const want = withLedger ? '0,0,0' : '0,0';
-  check(r === want, `${label}: crewflow_owner with no tenant context and no upgrade scope reads 0 rows (${withLedger ? 'logbook, ' : ''}payroll_record, shift): ${r}`);
+  check(r === want, `${label}: crewflow_owner with no tenant context and no upgrade scope reads 0 rows (${withLedger ? 'logbook, ' : ''}manager_profile, workspace_membership): ${r}`);
 }
 /** A deploy that must FAIL (short health window): the API refuses; returns its migrate results. */
 function deployRefused(p, check, digest, label, pgImage) {
@@ -428,10 +429,10 @@ async function main() {
     check(/WARN/i.test(al) && /AHEAD|rollback|newer/i.test(al), 'NEW logs a rollback (AHEAD) warning and serves');
     check(ledgerIds(l7b) === ids, 'NEW wrote nothing to the logbook');
     checkReadyzUpgrade(check, l7b.readyz(), false);
-    l7b.psql('ALTER TABLE core.payroll_record NO FORCE ROW LEVEL SECURITY');
+    l7b.psql('ALTER TABLE core.payroll_adjustment NO FORCE ROW LEVEL SECURITY');
     const { log } = deployRefused(l7b, check, IMG.next, 'ahead-loosened');
     check(/boot gate "(force-rls|semantic-posture)" refused/.test(log), 'with FORCE RLS removed from a known table NEW refuses at its boot gate');
-    l7b.psql('ALTER TABLE core.payroll_record FORCE ROW LEVEL SECURITY');
+    l7b.psql('ALTER TABLE core.payroll_adjustment FORCE ROW LEVEL SECURITY');
   }, l7b);
 
   const l8 = project('l8');

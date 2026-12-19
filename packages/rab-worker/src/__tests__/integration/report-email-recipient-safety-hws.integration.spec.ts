@@ -36,13 +36,12 @@ import { businessTables } from '@rab/server/engine/core-modules/tenant/business-
 /**
  * REPORT EMAIL SAFETY under HWS routing (security review S-2). With one schema per workspace (the only mode) the workspace business
  * tables (`venue`, `manager_venue`, `shift`, `shift_assignment`, `shift_report`, `staff_profile`, ...) live in the
- * workspace's OWN physical schema, provisioned to READY by the real provisioner here. The legacy `core.*` copies may
- * still hold stale rows. The enqueue side and the send-time re-check must both read the workspace schema:
+ * workspace's OWN physical schema, provisioned to READY by the real provisioner here (§84 C5 dropped the legacy `core.*`
+ * copies, which once could hold stale rows). The enqueue side and the send-time re-check must both read the workspace schema:
  *
- *  - case 6 (HWS): a manager unassigned ONLY in the workspace schema (a stale `core.manager_venue` row still names them)
- *    has their queued roster and timesheet CANCELLED, 0 provider calls — reading `core` would wrongly pass them;
- *  - case 7 (HWS): the active manager, assigned ONLY in the workspace schema (no `core.manager_venue` row), still receives
- *    both PDFs — reading `core` would wrongly cancel them;
+ *  - case 6 (HWS): a manager unassigned in the workspace schema after the enqueue has their queued roster and timesheet
+ *    CANCELLED, 0 provider calls;
+ *  - case 7 (HWS): the active manager, assigned in the workspace schema, still receives both PDFs;
  *  - fail closed: when the row's workspace cannot be routed, nothing is sent (the attempt ends FAILED, not SENT).
  *
  * Real Postgres (FORCE RLS), real `SchemaResolverService`, a real `TenantContextService`, real jobs and Playwright; only the email
@@ -181,12 +180,6 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
       return { venueId: venue.id, shiftId: shift.id };
     }));
 
-    // ---- a STALE legacy copy in core: the same venue, and a core.manager_venue row for `moved` ONLY (never for `keeper`)
-    // Part C1: written explicitly into the core copies (the superuser fixture connection) — with HWS on by default the app
-    // tenant context and the fixture factory route to the workspace schema, which is not where a STALE legacy copy lives.
-    await adminDataSource.query(`INSERT INTO core.venue (id, organisation_id, name, created_by, workspace_id) VALUES ($1, $2, 'HWS Venue', $3, $4)`, [venueId, organisationId, owner.userId, workspaceId]);
-    await adminDataSource.query(`INSERT INTO core.manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`, [organisationId, moved.profileId, venueId, workspaceId]);
-
     // ---- produce both reports through the real jobs, routed by the HWS tenant context
     const files = app.get(FileService);
     const reportAvailableBefore = app.get(EnvironmentService).get('REPORT_AVAILABLE_BEFORE_MINUTES');
@@ -205,7 +198,7 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
       ),
     );
 
-    // ---- access lost AFTER enqueue, in the WORKSPACE schema only: the stale core row for `moved` stays
+    // ---- access lost AFTER enqueue, in the WORKSPACE schema
     await hwsTenant.runInTenantContext(ownerCtx(), (m) => m.query(`DELETE FROM ${businessTables(m).manager_venue} WHERE manager_profile_id = $1 AND venue_id = $2`, [moved.profileId, venueId]));
   }, 300_000);
 
@@ -215,16 +208,15 @@ describeIfDb('report emails under HWS routing: enqueue + send-time re-check read
     await adminDataSource?.destroy();
   });
 
-  it('precondition: the enqueue side read the WORKSPACE schema (all three assigned there) and the core copy is stale', async () => {
+  it('precondition: the enqueue side read the WORKSPACE schema (all three assigned there); no core copy exists (§84 C5)', async () => {
     expect(rows).toHaveLength(6);
     for (const vm of [keeper, moved, unroutable]) expect(rows.filter((r) => r.target_user_id === vm.userId)).toHaveLength(2);
     const ws = await adminDataSource.query(`SELECT manager_profile_id FROM ${schemaName}.manager_venue WHERE venue_id = $1 ORDER BY 1`, [venueId]);
     expect(ws.map((r: { manager_profile_id: string }) => r.manager_profile_id).sort()).toEqual([keeper.profileId, unroutable.profileId].sort());
-    const core = await adminDataSource.query(`SELECT manager_profile_id FROM core.manager_venue WHERE venue_id = $1`, [venueId]);
-    expect(core.map((r: { manager_profile_id: string }) => r.manager_profile_id)).toEqual([moved.profileId]); // stale: still says "moved"
+    expect(await adminDataSource.query(`SELECT to_regclass('core.manager_venue') AS r`)).toEqual([{ r: null }]);
   });
 
-  it('6 (HWS). unassigned only in the workspace schema: both rows CANCELLED, 0 provider calls (the stale core row is NOT trusted)', async () => {
+  it('6 (HWS). unassigned in the workspace schema: both rows CANCELLED, 0 provider calls', async () => {
     const { sends, run } = processor(hwsTenant);
     const theirs = rows.filter((r) => r.target_user_id === moved.userId);
     for (const row of theirs) await run(row.id);

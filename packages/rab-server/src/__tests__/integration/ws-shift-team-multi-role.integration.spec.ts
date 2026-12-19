@@ -2,19 +2,8 @@ import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 
-import { StaffShiftTeamMultiRole1786721600000 } from '../../database/typeorm/core/migrations/1786721600000-StaffShiftTeamMultiRole';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
-import {
-  CORE_SHIFT_TEAM_POLICY_SQL,
-  CORE_SHIFT_TEAM_USING_HASH_EQUALITY,
-  CORE_SHIFT_TEAM_USING_HASH_MEMBERSHIP,
-  LEVEL_24_WORKSPACES_SQL,
-} from '../../database/typeorm/workspace-schema/structure-level-24';
-import { provisionWorkspaceFunctionLevelSql } from '../../database/typeorm/workspace-schema/structure-level-21';
-import { composeServerPathTemplateLevel23 } from '../../database/typeorm/workspace-schema/structure-level-23';
-import { moduleChecksum, modulesThrough } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
 import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import {
@@ -37,8 +26,7 @@ import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registry
  *  - the policy (layer 4) admits a caller whose comma-joined `rab.role` CONTAINS `staff`, and nobody else: no `staff`
  *    element, a look-alike key, an empty / unset role, a caller not confirmed on the shift, another workspace, and no tenant
  *    context all see zero rows;
- *  - core.staff_profile's copy (HWS off) has the new predicate, and the migration replaces only a known expression;
- *  - down() refuses while a level-24 workspace exists (nothing changed).
+ * (§84 C5 dropped core.staff_profile: the migration's core-copy checks and its down()/up() round trip went with it.)
  * The `[l24-fp]` log line prints the measured level-24 v2 fingerprint of this major (the declared value's source).
  */
 jest.setTimeout(600_000);
@@ -288,89 +276,5 @@ describeIfDb('#205: staff_profile_shift_team_select tests staff role membership,
       const { rows } = await app.query(`SELECT count(*)::int AS n FROM ${w.schema}.staff_profile`);
       expect(Number(rows[0].n)).toBe(0);
     });
-  });
-
-  it('core.staff_profile (HWS off) carries the same predicate; up() refuses a provision body that is not the level-23 predecessor (rolled back)', async () => {
-    const [core] = (await admin.query(CORE_SHIFT_TEAM_POLICY_SQL)).rows;
-    expect(core).toMatchObject({ using_hash: CORE_SHIFT_TEAM_USING_HASH_MEMBERSHIP, permissive: true, cmd: 'r', to_public: true, no_check: true });
-    expect((await policyOf('core')).using).toContain(MEMBERSHIP_DEPARSED);
-    const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
-    await admin.query('BEGIN');
-    try {
-      // Installed body = level 24, not #177's level 23: up() refuses before changing anything.
-      await expect(new StaffShiftTeamMultiRole1786721600000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect((await admin.query(CORE_SHIFT_TEAM_POLICY_SQL)).rows[0].using_hash).toBe(CORE_SHIFT_TEAM_USING_HASH_MEMBERSHIP);
-  });
-
-  it('down() of StaffShiftTeamMultiRole1786721600000 refuses while a level-24 workspace exists (nothing changed)', async () => {
-    await make('down', 'ts');
-    const state = async () => ({
-      provision: (await admin.query(`SELECT md5(prosrc) AS h FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows,
-      core: (await admin.query(CORE_SHIFT_TEAM_POLICY_SQL)).rows,
-    });
-    const before = await state();
-    const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
-    await admin.query('BEGIN');
-    try {
-      await expect(new StaffShiftTeamMultiRole1786721600000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: \d+ workspace schema\(s\) are at structure level 24/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect(await state()).toEqual(before);
-  });
-
-  it('down() with no level-24 workspace left (rolled back): the core policy reverts, the level-23 body is restored; up() needs a known core policy and restores level 24', async () => {
-    const migration = new StaffShiftTeamMultiRole1786721600000();
-    const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
-    const prosrc = async () => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows[0].prosrc as string;
-    const coreHash = async () => (await admin.query(CORE_SHIFT_TEAM_POLICY_SQL)).rows[0].using_hash as string;
-    const s23 = STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE.structure!;
-    const s24 = STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE.structure!;
-    const level23Body = (() => {
-      const modules = modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) }));
-      const sql = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel23(), modules, 23, s23.fingerprints[workspaceFingerprintMajor()]!, s23.provisionFunctionLiteral!);
-      return sql.slice(sql.indexOf('AS $provision$') + 'AS $provision$'.length, sql.lastIndexOf('$provision$'));
-    })();
-    const before = { body: await prosrc(), core: await coreHash() };
-    await admin.query('BEGIN');
-    try {
-      // "No level-24 workspace": every workspace policy that is not the level-23 form goes back to it (rolled back below).
-      const { rows } = await admin.query(
-        `SELECT DISTINCT n.nspname FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relname = 'staff_profile' AND p.polname = 'staff_profile_shift_team_select'`,
-      );
-      for (const r of rows as Array<{ nspname: string }>) await admin.query(shiftTeamSelectSingleRoleSql(r.nspname));
-      // The fail-closed guard recognises the level-23 form on this major (else it would count these and refuse).
-      expect((await admin.query(LEVEL_24_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      // Levels 25+ (attendance) are installed on top: take them down first, the same way (their workspaces back, then their own
-      // down()), so this migration's down() finds its own level-24 body.
-      await takeAttendanceLevelsDownTo(admin, 24);
-
-      await migration.down(runnerOf(admin));
-      expect(await coreHash()).toBe(CORE_SHIFT_TEAM_USING_HASH_EQUALITY);
-      expect((await policyOf('core')).using).toContain(EQUALITY_DEPARSED);
-      expect(await prosrc()).toBe(level23Body);
-      // down() again: the installed body is no longer level 24, so it refuses before changing anything.
-      await admin.query('SAVEPOINT again');
-      await expect(migration.down(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-      await admin.query('ROLLBACK TO SAVEPOINT again');
-
-      // up() after down(): an unknown core expression is refused before any change ...
-      await admin.query('SAVEPOINT tamper');
-      await admin.query(shiftTeamSelectSingleRoleSql('core').replace("AND s.status NOT IN ('cancelled', 'completed')", "AND s.status NOT IN ('cancelled')"));
-      await expect(migration.up(runnerOf(admin))).rejects.toThrow(/is not a known policy/);
-      await admin.query('ROLLBACK TO SAVEPOINT tamper');
-      expect(await prosrc()).toBe(level23Body);
-      // ... and the known one is moved to level 24 again.
-      await migration.up(runnerOf(admin));
-      expect(await coreHash()).toBe(CORE_SHIFT_TEAM_USING_HASH_MEMBERSHIP);
-      expect((await prosrc()).includes(s24.provisionFunctionLiteral!)).toBe(true);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect({ body: await prosrc(), core: await coreHash() }).toEqual(before);
   });
 });

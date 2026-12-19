@@ -8,7 +8,7 @@ icon: "database"
 
 | Schema | Contents |
 | --- | --- |
-| `core` | Identity, authentication, platform, workspace registry, messaging, audit and storage metadata. Also the legacy core copies of the 21 workspace business tables, which the 0.7.0 cutover fences read-only. |
+| `core` | Identity, authentication, platform, workspace registry, messaging, audit and storage metadata. The old core copies of the workspace business tables are deleted by `DropCoreWorkspaceCopies1786724500000` (Part C5), which refuses while any of them still holds a row that a verified 0.7.0 cutover did not cover ("run the 0.7.0 cutover first"). |
 | `workspace_<uuid>` | Each workspace's own copy of the 21 business tables, the only place business data is served from (Part C4). Built only by the API, in the owner's create request (Part C4; nothing builds it in the background). |
 
 ## Tables by domain
@@ -18,7 +18,7 @@ icon: "database"
 | Identity | `user`, `role`, `permission`, `role_permission`, `user_role`, `user_permission_override`, `organisation`, `organisation_member`, `user_preference`, `notification_preference`, `user_note` |
 | Authentication | `refresh_token`, `user_session`, `password_reset_token`, `account_invite`, `login_history`, `user_auth_identity`, `oauth_transaction_state` |
 | Platform | `platform_admin`, `platform_config`, `admin_inspect_session` |
-| Workspace | `manager_workspace`, `workspace_membership`, `workspace_schema_registry`, `hws_backfill_checkpoint` |
+| Workspace | `manager_workspace`, `workspace_membership`, `workspace_schema_registry` |
 | Workspace business (15) | `staff_profile`, `user_note`, `venue`, `venue_manager_staff`, `job_role`, `venue_role_rate`, `manager_venue`, `shift`, `shift_request_staff`, `shift_assignment`, `job_offer`, `replacement_request`, `attendance`, `attendance_correction`, `shift_report` |
 | Messaging | `notification`, `email_outbox`, `push_device`, `push_delivery`, `realtime_event`, `worker_event`, `worker_due_work` |
 | Other | `stored_file`, `audit_log` |

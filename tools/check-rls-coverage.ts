@@ -19,7 +19,7 @@ import {
 import { createPgClient, resolvePgEnvironment } from '../packages/rab-server/src/database/postgres';
 import { PREAUTH_FORCE_TABLES } from '../packages/rab-server/src/database/typeorm/core/preauth-force-sql';
 import { dispatchTriggerProblems } from '../packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql';
-import { dispatchNotifySettingProblems } from '../packages/rab-server/src/database/typeorm/core/security-posture';
+import { dispatchNotifySettingProblems, readSecurityPostureGoldens, selectSecurityPostureGolden } from '../packages/rab-server/src/database/typeorm/core/security-posture';
 import type { Client } from 'pg';
 
 // P2/P3 Checkpoint 2 (restricted runtime role): the application login is now `crewflow_app`, a
@@ -199,31 +199,34 @@ interface WorkspaceCoverage {
   problems: string[];
 }
 
-const GRANTS_VS_CORE_SQL = `
-WITH w AS (SELECT $1::oid AS oid), k AS (SELECT to_regclass(format('core.%I', $2::text))::oid AS oid),
-acl AS (
-  SELECT src, array_agg(x ORDER BY x) AS items FROM (
-    SELECT 'w' AS src, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END || ':' || a.privilege_type || ':' || a.is_grantable AS x
-      FROM pg_class c CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a WHERE c.oid = (SELECT oid FROM w)
-    UNION ALL
-    SELECT 'k', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END || ':' || a.privilege_type || ':' || a.is_grantable
-      FROM pg_class c CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a WHERE c.oid = (SELECT oid FROM k)
-  ) s GROUP BY src
-),
-cols AS (
-  SELECT src, array_agg(x ORDER BY x) AS items FROM (
-    SELECT 'w' AS src, at.attname || ':' || CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END || ':' || a.privilege_type AS x
-      FROM pg_attribute at CROSS JOIN LATERAL aclexplode(at.attacl) a WHERE at.attrelid = (SELECT oid FROM w) AND at.attacl IS NOT NULL
-    UNION ALL
-    SELECT 'k', at.attname || ':' || CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END || ':' || a.privilege_type
-      FROM pg_attribute at CROSS JOIN LATERAL aclexplode(at.attacl) a WHERE at.attrelid = (SELECT oid FROM k) AND at.attacl IS NOT NULL
-  ) s GROUP BY src
-)
-SELECT (SELECT oid FROM k) IS NOT NULL AS core_exists,
-       coalesce((SELECT items FROM acl WHERE src = 'w'), ARRAY[]::text[]) AS ws_acl,
-       coalesce((SELECT items FROM acl WHERE src = 'k'), ARRAY[]::text[]) AS core_acl,
-       coalesce((SELECT items FROM cols WHERE src = 'w'), ARRAY[]::text[]) AS ws_cols,
-       coalesce((SELECT items FROM cols WHERE src = 'k'), ARRAY[]::text[]) AS core_cols`;
+/**
+ * §84 C5: the workspace tables' core counterparts are gone (DropCoreWorkspaceCopies1786724500000), so a workspace table's
+ * grants are compared with the REVIEWED workspace template instead: the `ws|acl|<table>|…` and `ws|column|<table>.…` lines
+ * of the committed security-posture golden for this server's major (the same lines the posture gate pins). Same line format
+ * as WORKSPACE_POSTURE_QUERY. Plus: no grantee other than the owner may hold a privilege WITH GRANT OPTION.
+ */
+const WORKSPACE_TABLE_GRANTS_SQL = `
+SELECT coalesce((SELECT array_agg(l ORDER BY l) FROM (
+         SELECT 'ws|acl|' || c.relname || '|' || CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END || '|'
+                || string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS l
+           FROM pg_class c CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+          WHERE c.oid = $1::oid GROUP BY c.relname, a.grantee) x), ARRAY[]::text[]) AS acl,
+       coalesce((SELECT array_agg(l ORDER BY l) FROM (
+         SELECT 'ws|column|' || c.relname || '.' || at.attname || '|' || CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END
+                || '|' || string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS l
+           FROM pg_class c JOIN pg_attribute at ON at.attrelid = c.oid AND at.attnum > 0 AND NOT at.attisdropped AND at.attacl IS NOT NULL
+           CROSS JOIN LATERAL aclexplode(at.attacl) a
+          WHERE c.oid = $1::oid GROUP BY c.relname, at.attname, a.grantee) x), ARRAY[]::text[]) AS cols,
+       coalesce((SELECT array_agg(DISTINCT pg_get_userbyid(a.grantee)::text) FROM pg_class c
+                   CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+                  WHERE c.oid = $1::oid AND a.is_grantable AND a.grantee <> c.relowner), ARRAY[]::text[]) AS grantable`;
+
+/** The reviewed workspace template's grant lines for this server's PostgreSQL major (security-posture golden). */
+async function workspaceTemplateGrantLines(client: Client): Promise<string[]> {
+  const { rows } = await client.query<{ major: number }>(`SELECT (current_setting('server_version_num')::int / 10000) AS major`);
+  const golden = selectSecurityPostureGolden(readSecurityPostureGoldens(), Number(rows[0]!.major));
+  return golden.filter((l) => l.startsWith('ws|acl|') || l.startsWith('ws|column|'));
+}
 
 async function checkWorkspaceSchemas(client: Client): Promise<WorkspaceCoverage> {
   const problems: string[] = [];
@@ -232,6 +235,7 @@ async function checkWorkspaceSchemas(client: Client): Promise<WorkspaceCoverage>
     [WORKSPACE_SCHEMA_PATTERN],
   );
   let tables = 0;
+  const template = await workspaceTemplateGrantLines(client);
   for (const ws of schemas) {
     const where = ws.nspname;
     if (ws.owner !== WORKSPACE_SCHEMA_OWNER) problems.push(`${where}: schema owned by "${ws.owner}", expected ${WORKSPACE_SCHEMA_OWNER}`);
@@ -274,21 +278,18 @@ async function checkWorkspaceSchemas(client: Client): Promise<WorkspaceCoverage>
         if (needsUsing && !p.has_using) problems.push(`${name}: policy ${p.policyname} (${p.cmd}) has no USING`);
         if (needsCheck && !p.has_check) problems.push(`${name}: policy ${p.policyname} (${p.cmd}) has no WITH CHECK`);
       }
-      // Grants: exactly what the core counterpart grants (table and column ACLs, any grantee).
-      const { rows: grantRows } = await client.query<{ core_exists: boolean; ws_acl: string[]; core_acl: string[]; ws_cols: string[]; core_cols: string[] }>(
-        GRANTS_VS_CORE_SQL,
-        [t.oid, t.relname],
-      );
+      // Grants: exactly the reviewed workspace template's (table and column ACLs, any grantee); §84 C5 (no core counterpart).
+      const { rows: grantRows } = await client.query<{ acl: string[]; cols: string[]; grantable: string[] }>(WORKSPACE_TABLE_GRANTS_SQL, [t.oid]);
       const g = grantRows[0]!;
-      if (!g.core_exists) {
-        problems.push(`${name}: no core.${t.relname} counterpart to verify its grants against`);
-      } else {
-        const minus = (a: string[], b: string[]) => a.filter((x) => !b.includes(x));
-        for (const x of minus(g.ws_acl, g.core_acl)) problems.push(`${name}: extra grant ${x} (not granted on core.${t.relname})`);
-        for (const x of minus(g.core_acl, g.ws_acl)) problems.push(`${name}: missing grant ${x} (granted on core.${t.relname})`);
-        for (const x of minus(g.ws_cols, g.core_cols)) problems.push(`${name}: extra column grant ${x}`);
-        for (const x of minus(g.core_cols, g.ws_cols)) problems.push(`${name}: missing column grant ${x}`);
-      }
+      const expectAcl = template.filter((l) => l.startsWith(`ws|acl|${t.relname}|`));
+      const expectCols = template.filter((l) => l.startsWith(`ws|column|${t.relname}.`));
+      if (!expectAcl.length) problems.push(`${name}: no reviewed workspace-template grants for ${t.relname} in the security-posture golden`);
+      const minus = (a: string[], b: string[]) => a.filter((x) => !b.includes(x));
+      for (const x of minus(g.acl, expectAcl)) problems.push(`${name}: extra grant ${x} (not in the reviewed workspace template)`);
+      for (const x of minus(expectAcl, g.acl)) problems.push(`${name}: missing grant ${x} (in the reviewed workspace template)`);
+      for (const x of minus(g.cols, expectCols)) problems.push(`${name}: extra column grant ${x}`);
+      for (const x of minus(expectCols, g.cols)) problems.push(`${name}: missing column grant ${x}`);
+      for (const x of g.grantable) problems.push(`${name}: ${x} holds a privilege WITH GRANT OPTION`);
     }
 
     // Fail closed: with no tenant context bound the runtime role reads zero rows from every table.

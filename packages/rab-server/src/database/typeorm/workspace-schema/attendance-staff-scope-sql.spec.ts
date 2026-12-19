@@ -55,13 +55,11 @@ describe('M4 §11: attendance_tenant gains a staff-own-or-manager predicate', ()
     expect(attendanceCommands.filter((n) => n.startsWith('AttendanceStaffScope:'))).toEqual(['AttendanceStaffScope:25']);
   });
 
-  it('the hashes are those of the semantic-golden formula; the goldens (16/17/18) pin the predicate on both expressions; the harness reviews exactly two lines', () => {
+  it('the hashes are those of the semantic-golden formula; §84 C5: the goldens (16/17/18) hold no core attendance policy any more; the harness reviews exactly two lines', () => {
     expect(md5(ATTENDANCE_TENANT_DEPARSED)).toBe(ATTENDANCE_TENANT_HASH);
     expect(md5(CORE_ATTENDANCE_SCOPE_DEPARSED)).toBe(CORE_ATTENDANCE_SCOPE_HASH);
     for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
-      expect(g.filter((l) => l.startsWith('policy|attendance|attendance_tenant|'))).toEqual([
-        `policy|attendance|attendance_tenant|PERMISSIVE|public|*|using=${CORE_ATTENDANCE_SCOPE_HASH}|check=${CORE_ATTENDANCE_SCOPE_HASH}`,
-      ]);
+      expect(g.filter((l) => /^policy\|attendance(_correction)?\|/.test(l))).toEqual([]);
     }
     // The harness (scripts/migration-security-check.ts runs on import, so it is read as text here) maps the migration to these lines.
     const harness = readFileSync(join(__dirname, '..', 'scripts', 'migration-security-check.ts'), 'utf8');
@@ -73,11 +71,6 @@ describe('M4 §11: attendance_tenant gains a staff-own-or-manager predicate', ()
       `+ policy|attendance_correction|attendance_correction_tenant|*|permissive=true|roles=public|using=${CORE_CORRECTION_SCOPE_DEPARSED}|check=${CORE_CORRECTION_SCOPE_DEPARSED}`,
     ]);
     expect(md5(CORE_CORRECTION_SCOPE_DEPARSED)).toBe(CORE_CORRECTION_SCOPE_HASH);
-    for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
-      expect(g.filter((l) => l.startsWith('policy|attendance_correction|attendance_correction_tenant|'))).toEqual([
-        `policy|attendance_correction|attendance_correction_tenant|PERMISSIVE|public|*|using=${CORE_CORRECTION_SCOPE_HASH}|check=${CORE_CORRECTION_SCOPE_HASH}`,
-      ]);
-    }
     expect(attendanceCorrectionScopeSql('core')).toContain('EXISTS (SELECT 1 FROM "core".attendance a WHERE a.id = attendance_correction.attendance_id)');
   });
 

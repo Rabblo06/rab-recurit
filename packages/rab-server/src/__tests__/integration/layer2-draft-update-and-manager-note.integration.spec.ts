@@ -20,7 +20,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { businessTableOf, readyBusinessTables, siblingTable } from './helpers/hws-fixtures';
 
 /**
  * Phase 5a domain regressions, in the layer-2 hardening style (LAYER2_HARDENING_2026-10-25): every call goes to the
@@ -40,6 +40,14 @@ describeIfDb('Phase 5a domain: updateDraft, Tx extractions and ManagerService.ad
 
   let app: INestApplication;
   let admin: DataSource;
+  /** Notes about `userId` in every workspace (§84 C5: user_note lives only in the workspace schemas). */
+  const noteCount = async (userId: string): Promise<number> => {
+    let n = 0;
+    for (const table of await readyBusinessTables(admin, 'user_note')) {
+      n += (await admin.query(`SELECT count(*)::int AS n FROM ${table} WHERE subject_user_id = $1`, [userId]))[0].n as number;
+    }
+    return n;
+  };
   let factory: TestIdentityFactory;
   let tenantContext: TenantContextService;
   let scheduling: SchedulingService;
@@ -185,14 +193,14 @@ describeIfDb('Phase 5a domain: updateDraft, Tx extractions and ManagerService.ad
       await withRevoked(a, PermissionFlag.STAFF_EDIT, async () => {
         await expect(tenantContext.runInWorkspaceContext(ctxA, (m) => staff.addNoteTx(m, ctxA, member.profileId!, { body: 'never lands' }))).rejects.toBeInstanceOf(ForbiddenException);
       });
-      expect((await admin.query(`SELECT count(*)::int AS n FROM core.user_note WHERE subject_user_id = $1`, [member.userId]))[0].n).toBe(0);
+      expect(await noteCount(member.userId)).toBe(0);
     });
   });
 
   // ─────────────────────────────────────────── ManagerService.addNote (two routes, two flags)
 
   describe('ManagerService.addNote: the flag of each route, cap and audit', () => {
-    const notes = (userId: string) => admin.query(`SELECT count(*)::int AS n FROM core.user_note WHERE subject_user_id = $1`, [userId]).then((r) => r[0].n as number);
+    const notes = noteCount;
 
     it('/managers path (MANAGER_MANAGE): a direct call without the flag → 403 before any lookup, nothing written', async () => {
       const target = await factory.createInternalManager({ id: orgId }, { permissions: 'production' });

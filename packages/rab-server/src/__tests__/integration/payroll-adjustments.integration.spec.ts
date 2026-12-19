@@ -344,11 +344,9 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
     // Re-review item 1: run facts cannot be forged: an `opened` fact for an invented run is refused (42501).
     await expect(asUser(a.userId, `INSERT INTO core.payroll_run_event (organisation_id, workspace_id, run_id, event, created_by) VALUES ($1, $2, $3, 'opened', $4)`,
       [orgId, a.workspaceId, randomUUID(), a.userId])).rejects.toMatchObject({ code: '42501' });
-    // Third review: once a workspace is cut over ('verified' cutover state), ONLY its own schema counts. A fake prepared
-    // run planted in the stale core copy (fixture write, superuser) cannot get an `opened` fact (42501).
-    const [p3] = await adminDataSource.query(`SELECT id FROM core.payroll_calendar_period WHERE organisation_id = $1 AND period_start = $2::date`, [orgId, periods[3]!.start]);
-    const [fake] = await adminDataSource.query(
-      `INSERT INTO core.payroll_run (organisation_id, workspace_id, period_id, status, prepared_by) VALUES ($1, $2, $3, 'prepared', $4) RETURNING id`, [orgId, a.workspaceId, p3.id, a.userId]);
+    // Third review: once a workspace is cut over ('verified' cutover state), ONLY its own schema counts. §84 C5 dropped the
+    // stale core copy the fake run used to be planted in, so the probe is a run that exists in no schema at all (42501).
+    const fake = { id: randomUUID() };
     // overrideCutoverState (not INSERT / DELETE): on an HWS-on CI database the workspace is already 'verified', and deleting
     // its row would stop it being served for the HTTP calls below; the row found is put back exactly.
     const restoreVerified = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, 'verified');
@@ -357,7 +355,6 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
         [orgId, a.workspaceId, fake.id, a.userId])).rejects.toMatchObject({ code: '42501' });
     } finally {
       await restoreVerified();
-      await adminDataSource.query(`DELETE FROM core.payroll_run WHERE id = $1`, [fake.id]);
     }
     // Fourth review (a): the cutover state the guards route on cannot be written by the bare runtime login (42501), so a
     // session cannot mark its workspace 'verified' or activate the cutover to steer a guard to another copy.
@@ -423,18 +420,14 @@ describeIfDb('payroll adjustments (integration, owner decision 3)', () => {
       }
     }
 
-    // (b) After 'verified' only the workspace schema counts: a profile that exists only in the stale core copy (naming the
-    // very user the line names) is found nowhere authoritative → refused (23514).
+    // (b) After 'verified' only the workspace schema counts: a profile that is not in it (naming the very user the line
+    // names) is found nowhere authoritative → refused (23514). §84 C5 dropped the stale core copy it used to live in.
     const staleId = randomUUID();
-    await adminDataSource.query(
-      `INSERT INTO core.staff_profile (id, organisation_id, workspace_id, user_id, staff_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [staleId, orgId, a.workspaceId, c.userId, `ADJ-B-${randomUUID().slice(0, 8)}`, a.userId]);
     const restoreB = await overrideCutoverState(adminDataSource, a.workspaceId!, orgId, 'verified');
     try {
       await expect(adminInsert(staleId, c.userId)).rejects.toMatchObject({ code: '23514', message: expect.stringContaining(STAFF_MISMATCH) });
     } finally {
       await restoreB();
-      await adminDataSource.query(`DELETE FROM core.staff_profile WHERE id = $1`, [staleId]);
     }
 
     // (c) While the cutover is 'started' every insert is refused (42501, "being upgraded"), a plain bonus included.

@@ -52,19 +52,23 @@ export const DISPATCH_CLAIM_FUNCTIONS: readonly string[] = [
 ];
 export const MIN_SERVER_VERSION_NUM = 160000;
 export const REQUIRED_EXTENSIONS: readonly string[] = ['btree_gist', 'citext', 'pg_trgm', 'pgcrypto', 'unaccent'];
-/** Tenant tables that must be ENABLE + FORCE on every install (verified on a migrations-only database, 242 migrations). */
+/**
+ * Tenant tables that must be ENABLE + FORCE on every install (verified on a migrations-only database). §84 C5 dropped the old
+ * core copies (attendance, job_offer, payroll_record, payroll_run, payslip, shift, shift_assignment, staff_profile, venue were
+ * on this list); their places go to core tenant tables of the same domains that remain: payroll (adjustment, holiday pay),
+ * shift rates, staff documents and rates, and workspace membership / manager profiles. The workspace copies are checked per
+ * schema by the workspace posture.
+ */
 export const FORCE_RLS_SPOT_CHECK_TABLES: readonly string[] = [
-  'attendance',
   'audit_log',
-  'job_offer',
-  'payroll_record',
-  'payroll_run',
-  'payslip',
-  'shift',
-  'shift_assignment',
-  'staff_profile',
+  'manager_profile',
+  'payroll_adjustment',
+  'payroll_record_holiday_pay',
+  'shift_resolved_rate',
+  'staff_document',
+  'staff_role_rate',
   'user_role',
-  'venue',
+  'workspace_membership',
 ];
 /** The owner SCHEMA roles. The owner login is a member of them by design; any OTHER login that is, is refused (gate 1). */
 export const OWNER_ROLES: readonly string[] = ['crewflow', 'rab_owner', 'rab_secure_owner'];

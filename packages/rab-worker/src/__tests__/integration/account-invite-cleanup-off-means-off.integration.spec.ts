@@ -130,7 +130,7 @@ describeIfDb('D-1: account-invite cleanup with auto-delete OFF changes nothing, 
       [ids],
     );
     const sessions = await admin.query(`SELECT user_id, revoked_at FROM core.refresh_token WHERE user_id = ANY($1::uuid[]) ORDER BY user_id`, [ids]);
-    // Every fixture's venue table (one per workspace with HWS on; core.venue with HWS off).
+    // Every fixture's venue table (one per workspace).
     const venueTables = [...new Set(fixtures.map((f) => businessTable(f.owner.workspaceId!, 'venue')))];
     const venues = await admin.query(
       `SELECT created_by FROM (${venueTables.map((t) => `SELECT created_by FROM ${t} WHERE created_by = ANY($1::uuid[])`).join(' UNION ALL ')}) v ORDER BY created_by`,

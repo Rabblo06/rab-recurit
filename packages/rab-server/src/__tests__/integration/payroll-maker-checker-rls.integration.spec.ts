@@ -3,7 +3,6 @@ import { Client } from 'pg';
 
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import {
-  PAYROLL_GUARD_PREDEPLOY_COUNT_SQL,
   PAYROLL_MAKER_CHECKER_HASHES,
   PAYROLL_MAKER_CHECKER_STATE_SQL,
 } from '../../database/typeorm/workspace-schema/payroll-maker-checker-sql';
@@ -11,14 +10,13 @@ import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspac
 
 /**
  * Owner decision 5 (DRAFT SQL, throwaway database only): PayrollMakerCheckerBackstop1786723020000 — core.payroll_record_guard()
- * on the core copy (the same function guards every workspace copy; payroll-approval.integration.spec.ts covers those), as the
- * RUNTIME login. On the move to approved: the approver is the caller, is neither the finaliser nor the reviewer (live columns
+ * on a workspace's payroll_record (the same function guards every workspace copy; payroll-approval.integration.spec.ts covers
+ * the service paths), as the RUNTIME login. On the move to approved: the approver is the caller, is neither the finaliser nor the reviewer (live columns
  * AND the insert-only audit history), and the report, seat and history must exist (fail closed). approved_by never changes
  * outside that move — including from a forged worker-marker session.
- * Once the HWS cutover is active (HWS-on CI database) the core copy is read-only for the runtime login (core fence, 42501, which
- * fires before the guard and would make every refusal here pass for the wrong reason): the rows then live in this workspace's
- * own schema, guarded by the same function (it reads the report and seat through TG_TABLE_SCHEMA), and the core copy is proved
- * read-only. user, manager_profile and audit_log stay in core.
+ * §84 C5 dropped the core copy: the rows live in this workspace's own schema, guarded by the same function (it reads the
+ * report and seat through TG_TABLE_SCHEMA). user, manager_profile and audit_log stay in core. The 0.7.0 pre-deploy count (read
+ * the core copies before the guard shipped) went with them.
  */
 jest.setTimeout(300_000);
 
@@ -33,9 +31,8 @@ describeIfDb('decision 5: payroll maker-checker in the database (integration, th
   let w: SeededWorkspace;
   const users = { finaliser: '', reviewer: '', approver: '', staff: '' };
   const ids = { record: '', report: '', seat: '', unaudited: '' };
-  /** Where this workspace's business rows live: core, or its own schema once the cutover is active (set in beforeAll). */
-  let S = 'core';
-  let activated = false;
+  /** This workspace's own schema, where its business rows live (§84 C5: no core copy; set in beforeAll). */
+  let S = '';
 
   beforeAll(async () => {
     admin = new Client({ connectionString: resolved.adminUrl });
@@ -43,11 +40,8 @@ describeIfDb('decision 5: payroll maker-checker in the database (integration, th
     await admin.connect();
     await app.connect();
     w = await seedWorkspace(admin, `mkchk-${SFX}`);
-    activated = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_state WHERE workspace_id = $1) AS v`, [w.id])).rows[0].v === true;
-    if (activated) {
-      expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
-      S = w.schema;
-    }
+    expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
+    S = w.schema;
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     for (const k of Object.keys(users) as Array<keyof typeof users>) {
       users[k] = await one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'MkChk', $3, 'active') RETURNING id`, [
@@ -106,7 +100,7 @@ describeIfDb('decision 5: payroll maker-checker in the database (integration, th
       await admin?.query(`DELETE FROM ${S}.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     }
     await admin?.query(`DELETE FROM core.manager_profile WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
-    if (activated && w) {
+    if (w) {
       await dropWorkspaceSchema(admin, w.schema).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [w.id]).catch(() => undefined);
     }
@@ -145,23 +139,6 @@ describeIfDb('decision 5: payroll maker-checker in the database (integration, th
     const { rows } = await app.query(`SELECT current_user = $1 AS is_runtime, r.rolsuper AS su, r.rolbypassrls AS bypass FROM pg_roles r WHERE r.rolname = current_user`, [resolved.app.login]);
     expect(rows[0]).toMatchObject({ is_runtime: true, su: false, bypass: false });
     expect((await admin.query(PAYROLL_MAKER_CHECKER_STATE_SQL)).rows[0]).toEqual({ guard_body_hash: PAYROLL_MAKER_CHECKER_HASHES.guardBodyAfter });
-  });
-
-  it('cutover active: the core copy of payroll_record is read-only for the runtime login (core fence, 42501); inactive: the rows are in core', async () => {
-    if (!activated) {
-      expect(S).toBe('core');
-      return;
-    }
-    // No core row of this workspace exists for an UPDATE to hit (the fence is a row trigger): an INSERT proves it.
-    const insertRefused = await asMany(users.approver, [[
-      `INSERT INTO core.payroll_record (organisation_id, workspace_id, attendance_id, shift_id, staff_profile_id, status, worked_minutes, pay_rate_pence, amount_pence)
-       SELECT organisation_id, workspace_id, attendance_id, shift_id, staff_profile_id, 'pending_approval', 240, 1200, 4800 FROM "${S}".payroll_record WHERE id = $1`,
-      [ids.record],
-    ]]).then(
-      () => ({ code: 'ok', message: '' }),
-      (e: { code?: string; message?: string }) => ({ code: e.code ?? 'error', message: e.message ?? '' }),
-    );
-    expect(insertRefused).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
   });
 
   it('the finaliser and the reviewer cannot approve (42501); a third manager can', async () => {
@@ -242,14 +219,6 @@ describeIfDb('decision 5: payroll maker-checker in the database (integration, th
     } finally {
       await admin.query('ROLLBACK');
     }
-  });
-
-  it('the read-only pre-deploy count runs and counts the record without history', async () => {
-    // The production statement reads core (HWS off). Once the cutover is active the rows are in the workspace schema: the same
-    // statement over that schema (audit_log stays in core).
-    const sql = activated ? PAYROLL_GUARD_PREDEPLOY_COUNT_SQL.replace(/core\.(payroll_record|shift_report|attendance|shift_assignment)\b/g, `"${S}".$1`) : PAYROLL_GUARD_PREDEPLOY_COUNT_SQL;
-    const [{ blocked_pending_records }] = (await admin.query(sql)).rows;
-    expect(Number(blocked_pending_records)).toBeGreaterThanOrEqual(1);
   });
 
   it('nothing was written by any of the above (every case rolled back)', async () => {

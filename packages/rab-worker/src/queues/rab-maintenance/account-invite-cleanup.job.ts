@@ -562,13 +562,11 @@ async function findBlockingDependency(
       bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
       await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path',$3,true)`,
         [scope.organisation_id, scope.id, businessSearchPath(CORE_BUSINESS_SCHEMA)]);
-      for (const [reason, sql] of workspaceTableDependencyChecks(manager)) {
-        if ((await manager.query(sql, [userId])).length > 0) return reason;
-      }
 
-      // Part 11: the same 5 checks again, against the physical schema, ONLY when the trusted registry reports this
+      // Part 11: the workspace-table checks run against the physical schema, ONLY when the trusted registry reports this
       // workspace READY. search_path and the businessTables binding are switched to EXACTLY that one schema — never
-      // 'workspace, core' — so the same checks name the physical tables here and the core tables immediately above.
+      // 'workspace, core'. §84 C5: `core` holds no workspace table any more, so the organisation-wide scope (no workspace)
+      // has nothing to check here and the former core pass is gone.
       if (!scope.id) continue;
       const physicalSchema = await resolveReadyPhysicalSchema(manager, scope.id);
       if (physicalSchema === WORKSPACE_UPGRADING) return 'workspace_upgrading';

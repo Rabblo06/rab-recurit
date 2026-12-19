@@ -5,6 +5,7 @@ import { Client, Pool } from 'pg';
 
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
 import { CREWFLOW_APP_COPIED_WRITE_REVOKES_1786720020000 } from '../../database/typeorm/core/migrations/1786720020000-CrewflowAppCopiedWriteGrantRevoke';
+import { DROPPED_OTHER_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -16,12 +17,13 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *  - the runtime role, inside its OWN organisation's bound context where the row is visible, cannot INSERT/UPDATE/DELETE
  *    core.workspace_schema_registry (42501, not "0 rows"): it could otherwise flip a workspace's routing status/version or
  *    erase the registry row that routes it;
- *  - nor DELETE core.workspace_membership / core.hws_backfill_checkpoint / core.stored_file (evidence and identity rows);
+ *  - nor DELETE core.workspace_membership / core.stored_file (evidence and identity rows; §84 C5 dropped the third,
+ *    core.hws_backfill_checkpoint, so its revoke is now asserted as "the table is gone");
  *  - a spoofed organisation GUC sees zero registry rows of another tenant, and the write is still refused by privilege;
  *  - a pooled connection (pool max 1) reused after a bound transaction sees zero rows (no stale tenant context).
  * Still-working paths (regression): server-path provisioning as crewflow_app (core.provision_workspace, DEFINER), the
  * TS provisioner as crewflow, core.mark_workspace_schema_superseded as crewflow_app (DEFINER), membership
- * suspend/reinstate (DEFINER), the hws:backfill checkpoint upsert and the stored_file tombstone UPDATE as crewflow_app.
+ * suspend/reinstate (DEFINER) and the stored_file tombstone UPDATE as crewflow_app.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -100,15 +102,11 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
       await cf.end();
     }
 
-    // a: an active membership, a backfill checkpoint row and a file row, all of a's own organisation/workspace.
+    // a: an active membership and a file row, both of a's own organisation/workspace.
     await admin.query(
       `INSERT INTO core.workspace_membership (organisation_id, user_id, workspace_id, status, source) VALUES ($1, $2, $3, 'active', 'write_path')
        ON CONFLICT DO NOTHING`,
       [a.org, a.owner, a.id],
-    );
-    await admin.query(
-      `INSERT INTO core.hws_backfill_checkpoint (organisation_id, workspace_id, table_name, state) VALUES ($1, $2, 'venue', 'completed')`,
-      [a.org, a.id],
     );
     fileId = (
       await admin.query(
@@ -129,6 +127,11 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
   it('catalog: every revoked privilege is gone (table AND column level); SELECT and the kept writes remain', async () => {
     for (const { table, privileges } of CREWFLOW_APP_COPIED_WRITE_REVOKES_1786720020000) {
       const rel = `core.${table}`;
+      if (DROPPED_OTHER_TABLES.includes(table)) {
+        // §84 C5 dropped it: no privilege on it is left to hold.
+        expect([table, (await admin.query('SELECT to_regclass($1) AS r', [rel])).rows[0].r]).toEqual([table, null]);
+        continue;
+      }
       const q = async (sql: string) => (await admin.query(sql, [rel])).rows[0].v as boolean;
       expect(await q(`SELECT has_table_privilege('crewflow_app', $1::regclass, 'SELECT') AS v`)).toBe(true);
       for (const p of privileges) {
@@ -139,8 +142,6 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
     const kept: Array<[string, string]> = [
       ['workspace_membership', 'INSERT'],
       ['workspace_membership', 'UPDATE'],
-      ['hws_backfill_checkpoint', 'INSERT'],
-      ['hws_backfill_checkpoint', 'UPDATE'],
       ['stored_file', 'INSERT'],
       ['stored_file', 'UPDATE'],
     ];
@@ -180,26 +181,23 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
     expect((await registryOf(admin, b.id)).status).toBe('READY');
   });
 
-  it('abuse: crewflow_app cannot DELETE membership, backfill checkpoint or file evidence rows it can see (42501)', async () => {
+  it('abuse: crewflow_app cannot DELETE membership or file evidence rows it can see (42501)', async () => {
     await asApp(a.org, a.id, a.owner, async () => {
       expect((await app.query('SELECT count(*)::int AS n FROM core.workspace_membership WHERE user_id = $1', [a.owner])).rows[0].n).toBe(1);
-      expect((await app.query('SELECT count(*)::int AS n FROM core.hws_backfill_checkpoint WHERE workspace_id = $1', [a.id])).rows[0].n).toBe(1);
       expect((await app.query('SELECT count(*)::int AS n FROM core.stored_file WHERE id = $1', [fileId])).rows[0].n).toBe(1);
       expect(await refused('DELETE FROM core.workspace_membership WHERE user_id = $1', [a.owner])).toBe('42501');
-      expect(await refused('DELETE FROM core.hws_backfill_checkpoint WHERE workspace_id = $1', [a.id])).toBe('42501');
       expect(await refused('DELETE FROM core.stored_file WHERE id = $1', [fileId])).toBe('42501');
     });
     expect((await admin.query('SELECT count(*)::int AS n FROM core.stored_file WHERE id = $1', [fileId])).rows[0].n).toBe(1);
   });
 
-  it('the runtime login: the grant-parity guards refuse the same registry, membership, checkpoint and file writes on rows it can see (42501); nothing changes', async () => {
+  it('the runtime login: the grant-parity guards refuse the same registry, membership and file writes on rows it can see (42501); nothing changes', async () => {
     const before = await registryOf(admin, a.id);
     const counts = async () =>
       (
         await admin.query(
-          `SELECT (SELECT count(*)::int FROM core.workspace_membership WHERE user_id = $1) AS m, (SELECT count(*)::int FROM core.hws_backfill_checkpoint WHERE workspace_id = $2) AS h,
-                  (SELECT count(*)::int FROM core.stored_file WHERE id = $3) AS f`,
-          [a.owner, a.id, fileId],
+          `SELECT (SELECT count(*)::int FROM core.workspace_membership WHERE user_id = $1) AS m, (SELECT count(*)::int FROM core.stored_file WHERE id = $2) AS f`,
+          [a.owner, fileId],
         )
       ).rows[0];
     const countsBefore = await counts();
@@ -225,7 +223,6 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
       // Positive controls: every row is visible, so a refusal is the guard, not RLS hiding the row.
       expect((await runtime.query('SELECT status FROM core.workspace_schema_registry WHERE workspace_id = $1', [a.id])).rows).toEqual([{ status: 'READY' }]);
       expect((await runtime.query('SELECT count(*)::int AS n FROM core.workspace_membership WHERE user_id = $1', [a.owner])).rows[0].n).toBe(1);
-      expect((await runtime.query('SELECT count(*)::int AS n FROM core.hws_backfill_checkpoint WHERE workspace_id = $1', [a.id])).rows[0].n).toBe(1);
       expect((await runtime.query('SELECT count(*)::int AS n FROM core.stored_file WHERE id = $1', [fileId])).rows[0].n).toBe(1);
       const attempts: Array<[string, unknown[]]> = [
         [`UPDATE core.workspace_schema_registry SET status = 'FAILED' WHERE workspace_id = $1`, [a.id]],
@@ -234,7 +231,6 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
         [`DELETE FROM core.workspace_schema_registry WHERE workspace_id = $1`, [a.id]],
         [`INSERT INTO core.workspace_schema_registry (workspace_id, organisation_id, schema_name, status) VALUES ($1, $2, $3, 'PROVISIONING')`, [c.id, a.org, c.schema]],
         ['DELETE FROM core.workspace_membership WHERE user_id = $1', [a.owner]],
-        ['DELETE FROM core.hws_backfill_checkpoint WHERE workspace_id = $1', [a.id]],
         ['DELETE FROM core.stored_file WHERE id = $1', [fileId]],
       ];
       // Since PAY-1b (Agent 3, 4caaef2a) every operation crewflow_app lacked entirely is refused PER STATEMENT (42501),
@@ -268,7 +264,7 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
         bound.release();
       }
       // The SAME physical connection (max 1), next "request" with nothing bound.
-      for (const t of ['workspace_schema_registry', 'workspace_membership', 'hws_backfill_checkpoint', 'stored_file']) {
+      for (const t of ['workspace_schema_registry', 'workspace_membership', 'stored_file']) {
         expect([t, (await pool.query(`SELECT count(*)::int AS n FROM core.${t}`)).rows[0].n]).toEqual([t, 0]);
       }
     } finally {
@@ -304,20 +300,11 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
     expect((await admin.query('SELECT status FROM core.workspace_membership WHERE user_id = $1', [a.owner])).rows[0].status).toBe('active');
   });
 
-  it('regression: the hws:backfill checkpoint upsert and the stored_file tombstone UPDATE still work as crewflow_app', async () => {
+  it('regression: the stored_file tombstone UPDATE still works as crewflow_app (§84 C5 dropped the backfill checkpoint)', async () => {
     await app.query('BEGIN');
     await app.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [a.org, a.id]);
-    // Same statement shape the former HwsBackfillService used (INSERT ... ON CONFLICT DO UPDATE; the command was removed in
-    // Part C4, the table and its grants are unchanged, so the grant regression stays).
-    await app.query(
-      `INSERT INTO core.hws_backfill_checkpoint (organisation_id, workspace_id, table_name, state, rows_copied, started_at, completed_at, last_safe_error, updated_at)
-       VALUES ($1, $2, 'venue', 'completed', 3, now(), now(), NULL, now())
-       ON CONFLICT (workspace_id, table_name) DO UPDATE SET state = EXCLUDED.state, rows_copied = EXCLUDED.rows_copied, updated_at = now()`,
-      [a.org, a.id],
-    );
     await app.query(`UPDATE core.stored_file SET status = 'DELETED', deleted_at = now() WHERE id = $1`, [fileId]);
     await app.query('COMMIT');
-    expect((await admin.query(`SELECT rows_copied FROM core.hws_backfill_checkpoint WHERE workspace_id = $1 AND table_name = 'venue'`, [a.id])).rows[0].rows_copied).toBe(3);
     expect((await admin.query('SELECT status FROM core.stored_file WHERE id = $1', [fileId])).rows[0].status).toBe('DELETED');
   });
 });

@@ -4,7 +4,7 @@ import { Client } from 'pg';
 import { WorkspaceAttendanceBreaksReceipts1786723530000 } from '../../database/typeorm/core/migrations/1786723530000-WorkspaceAttendanceBreaksReceipts';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
-import { LEVEL_28_COUNTS, LEVEL_28_WORKSPACES_SQL } from '../../database/typeorm/workspace-schema/structure-level-28';
+import { LEVEL_28_COUNTS } from '../../database/typeorm/workspace-schema/structure-level-28';
 import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import { ATTENDANCE_BREAKS_RECEIPTS, workspaceAttendanceBreaksReceiptsSql } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
@@ -19,7 +19,6 @@ import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-m
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { BreakFixture, seedBreakFixture } from './helpers/attendance-break-fixture';
 import { registerBreakAbuseCases } from './helpers/attendance-break-abuse';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -195,13 +194,7 @@ describeIfDb('M4 §13 PR 2: attendance breaks and sync receipts in workspace sch
     registerBreakAbuseCases({ app: () => app, admin: () => admin, w: () => w, fx: () => fx });
   });
 
-  it('up() refuses a provision body that is not the level-27 predecessor; down() refuses while a level-28 workspace exists', async () => {
-    await admin.query('BEGIN');
-    try {
-      await expect(new WorkspaceAttendanceBreaksReceipts1786723530000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
+  it('down() refuses while a level-28 workspace exists (up() cannot re-run: §84 C5 dropped the core copies it checks)', async () => {
     await make('down', 'level28');
     await admin.query('BEGIN');
     try {
@@ -209,23 +202,5 @@ describeIfDb('M4 §13 PR 2: attendance breaks and sync receipts in workspace sch
     } finally {
       await admin.query('ROLLBACK');
     }
-  });
-
-  it('down() with no level-28 workspace left (rolled back) restores the level-27 provision and verify bodies; up() restores level 28', async () => {
-    const fn = async (name: string) => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = $1::regprocedure`, [name])).rows[0].prosrc as string;
-    const before = { provision: await fn('core.provision_workspace(uuid)'), verify: await fn('core.verify_workspace_schema_v1(uuid)') };
-    await admin.query('BEGIN');
-    try {
-      await takeAttendanceLevelsDownTo(admin, 27);
-      expect((await admin.query(LEVEL_28_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      expect((await fn('core.provision_workspace(uuid)')).includes(PAYROLL_RUN_TRANSITION_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
-      expect(await fn('core.verify_workspace_schema_v1(uuid)')).not.toContain('v_l28');
-      await new WorkspaceAttendanceBreaksReceipts1786723530000().up(runnerOf(admin));
-      expect((await fn('core.provision_workspace(uuid)')).includes(ATTENDANCE_BREAKS_RECEIPTS.structure!.provisionFunctionLiteral!)).toBe(true);
-      expect(await fn('core.verify_workspace_schema_v1(uuid)')).toContain('v_l28');
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect({ provision: await fn('core.provision_workspace(uuid)'), verify: await fn('core.verify_workspace_schema_v1(uuid)') }).toEqual(before);
   });
 });
