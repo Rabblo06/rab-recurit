@@ -14384,7 +14384,7 @@ Regression:   auth.service.single-connection.spec.ts and
   manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
   JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
   peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
-- **Control (database/postgres/jit-off.ts, one value, two layers):**
+- **Control (engine/worker-shared/jit-off.constants.ts, one value, two layers, one definition read by both the API and the Worker since 2026-12-17):**
   1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
      runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
      bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
