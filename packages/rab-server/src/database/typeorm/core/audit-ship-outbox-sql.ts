@@ -103,8 +103,6 @@ export const AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1: readonly string[] = Object.free
 const Q = (s: string) => `'${s}'`;
 const OWNER_ONLY = `(CURRENT_USER = 'rab_secure_owner'::name)`;
 const RUNTIME = 'crewflow, crewflow_app, crewflow_worker';
-const DEFINER = `SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp`;
 
 export const GUARD_SIGNATURE = 'core.audit_ship_pending_guard()';
 export const ENQUEUE_AUDIT_ROW_SIGNATURE = 'core.audit_ship_enqueue_audit_row()';
@@ -181,7 +179,8 @@ $fn$`;
 
 export const ENQUEUE_AUDIT_ROW_FUNCTION_SQL = `CREATE FUNCTION ${ENQUEUE_AUDIT_ROW_SIGNATURE}
 RETURNS trigger
-LANGUAGE plpgsql VOLATILE ${DEFINER}
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 BEGIN
   IF TG_OP IS DISTINCT FROM 'INSERT' OR TG_LEVEL IS DISTINCT FROM 'ROW' OR TG_WHEN IS DISTINCT FROM 'AFTER'
@@ -196,7 +195,8 @@ $fn$`;
 
 export const ENQUEUE_LOGIN_FAILED_FUNCTION_SQL = `CREATE FUNCTION ${ENQUEUE_LOGIN_FAILED_SIGNATURE}
 RETURNS trigger
-LANGUAGE plpgsql VOLATILE ${DEFINER}
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 BEGIN
   IF TG_OP IS DISTINCT FROM 'INSERT' OR TG_LEVEL IS DISTINCT FROM 'ROW' OR TG_WHEN IS DISTINCT FROM 'AFTER'
@@ -211,7 +211,8 @@ $fn$`;
 
 export const CLAIM_AUDIT_ROWS_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pending_claim_audit_rows(p_limit integer, p_min_age_seconds integer)
 RETURNS TABLE (row_id uuid, organisation_id uuid, action text, created_at timestamptz, attempts integer)
-LANGUAGE sql VOLATILE ${DEFINER}
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
   SELECT p.row_id, p.organisation_id, p.action, p.created_at, p.attempts
     FROM core.audit_ship_pending p
@@ -228,7 +229,8 @@ $fn$`;
  */
 export const CLAIM_LOGIN_FAILURES_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pending_claim_login_failures(p_limit integer, p_min_age_seconds integer)
 RETURNS TABLE (row_id uuid, created_at timestamptz, attempts integer, email text, provider text)
-LANGUAGE sql VOLATILE ${DEFINER}
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
   SELECT p.row_id, p.created_at, p.attempts, h.email, h.provider
     FROM core.audit_ship_pending p
@@ -248,7 +250,8 @@ $fn$`;
  */
 export const ACK_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pending_ack(p_stream text, p_row_ids uuid[])
 RETURNS integer
-LANGUAGE plpgsql VOLATILE ${DEFINER}
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
   n integer;
@@ -270,7 +273,8 @@ $fn$`;
 /** A row that cannot be shipped stays pending (W3: never purged while a destination is set); its attempt is counted. */
 export const DEFER_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pending_defer(p_stream text, p_row_ids uuid[], p_reason text)
 RETURNS integer
-LANGUAGE plpgsql VOLATILE ${DEFINER}
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
   n integer;
@@ -295,7 +299,8 @@ $fn$`;
 /** Aggregates only (no ids, no organisation, no action): what the 2 h alert and the Health card read. */
 export const STATUS_FUNCTION_SQL = `CREATE FUNCTION ${STATUS_SIGNATURE}
 RETURNS TABLE (stream text, pending bigint, deferred bigint, oldest_enqueued_at timestamptz, oldest_age_seconds bigint, max_attempts integer)
-LANGUAGE sql VOLATILE ${DEFINER}
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
   SELECT s.stream,
          pg_catalog.count(p.row_id),
@@ -315,7 +320,8 @@ $fn$`;
  */
 export const PURGE_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pending_purge_unshipped(p_limit integer)
 RETURNS integer
-LANGUAGE plpgsql VOLATILE ${DEFINER}
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
   n integer;
