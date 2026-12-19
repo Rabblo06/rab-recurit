@@ -39,7 +39,7 @@ import { ShiftAssignment } from '@rab/server/modules/scheduling/entities/shift-a
 import { toTstzRange } from '@rab/server/modules/scheduling/utils/tstzrange';
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { runScopedForOrg } from '../../core/database/scoped-job';
-import { testRedisAdminUrl } from './helpers/test-redis-admin';
+import { testRedisAdminUrl, wipeTestRedis } from './helpers/test-redis-admin';
 import { createConsumerWorkers } from '../../core/scheduler/bullmq-scheduler';
 import { buildHandlerRegistry } from '../../core/scheduler/processor-explorer';
 import { CONSUMER_QUEUES } from '../../core/scheduler/queue-registry';
@@ -196,7 +196,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     factory = createTestIdentityFactory({ app, dataSource, adminDataSource: admin, tenantContext, passwordHashing: app.get(PasswordHashingService) });
     redis = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
     redisAdmin = new Redis(testRedisAdminUrl(), { maxRetriesPerRequest: null });
-    await redisAdmin.flushdb();
+    await wipeTestRedis(redisAdmin, redis);
     triggers = new Queue<TimerTriggerJobData>(TIMER_TRIGGER_QUEUE_NAME, { connection: redis });
   }, 90_000);
 
@@ -314,7 +314,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     const fx = await seedFx('dq4bLost');
     const { offer } = await sendOffer(fx);
     await until(async () => (await jobsFor(offer.id))[0]);
-    await redisAdmin.flushdb();
+    await wipeTestRedis(redisAdmin, redis);
     expect(await jobsFor(offer.id)).toEqual([]);
     await makeDue(fx, offer.id);
     await runOfferExpiryCycle(dataSource, tenantContext, notificationService, auditService, realtimeEventService);

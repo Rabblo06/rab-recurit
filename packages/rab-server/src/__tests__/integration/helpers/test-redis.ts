@@ -11,9 +11,22 @@ import type Redis from 'ioredis';
  *    The application under test always uses REDIS_URL (crewflow).
  */
 export function testRedisAdminUrl(): string {
-  const url = process.env.TEST_REDIS_ADMIN_URL || process.env.REDIS_URL;
-  if (!url) throw new Error('REDIS_URL is not set');
-  return url;
+  const appUrl = process.env.REDIS_URL;
+  if (!appUrl) throw new Error('REDIS_URL is not set');
+  const adminUrl = process.env.TEST_REDIS_ADMIN_URL;
+  if (!adminUrl) return appUrl;
+  // Always the SAME logical database as REDIS_URL (a suite may move REDIS_URL to its own `/N`); an admin URL left on db 0
+  // would flush db 0 and leave the application's keys in place. Error messages never contain either URL.
+  let target: URL;
+  let from: URL;
+  try {
+    target = new URL(adminUrl);
+    from = new URL(appUrl);
+  } catch {
+    throw new Error('TEST_REDIS_ADMIN_URL or REDIS_URL is not a valid URL');
+  }
+  target.pathname = from.pathname;
+  return target.toString();
 }
 
 /** Every key matching `pattern`, by SCAN (cursor loop), never KEYS. */
