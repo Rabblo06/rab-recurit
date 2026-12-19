@@ -66,8 +66,9 @@ async function signOut(page: Page): Promise<void> {
 
 // A navigation the browser itself abandoned because another one started (the app's own post-sign-in or cross-tab
 // sign-out navigation): Firefox reports NS_BINDING_ABORTED, Chromium a page that is no longer attached, both
-// "interrupted by another navigation". Seen in CI on 0704301e4 and c01c26bdd.
-const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed/;
+// "interrupted by another navigation" (Firefox NS_ERROR_FAILURE when it was asked to stop at 'commit'). Seen in CI on
+// 0704301e4, c01c26bdd and 2e91e9f30.
+const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed/;
 const FRESH_MARKER = '__e2eBeforeFullLoad';
 
 /**
@@ -84,8 +85,7 @@ async function fullLoad(page: Page): Promise<void> {
       await page.evaluate((marker) => {
         (window as unknown as Record<string, unknown>)[marker] = true;
       }, FRESH_MARKER);
-      // 'commit': the new document has replaced the old one; the expectations that follow wait for the app itself.
-      await page.reload({ waitUntil: 'commit' });
+      await page.reload();
       return;
     } catch (error) {
       if (attempt >= 3 || !ABANDONED_NAVIGATION.test(String(error))) throw error;

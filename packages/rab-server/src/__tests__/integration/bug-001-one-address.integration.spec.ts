@@ -263,15 +263,25 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       // session is CREATED expired: a copy of a real edge-issued session row (same user, organisation, workspace,
       // target and security version) under a fresh cookie, created 181 days ago, used just now. A twin whose deadline
       // is still ahead proves the copy is an otherwise valid session, so the 401 is the absolute deadline and nothing else.
+      // Its refresh-token family is created with the same deadline, exactly as a real sign-in creates it.
       const { sid } = await edgeSession(a, labelA);
       const backdated = async (absolute: string): Promise<string> => {
+        const id = randomUUID();
         const token = `${WEB_SESSION_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
         expect(isWellFormedWebSessionToken(token)).toBe(true);
         await owner.query(
           `INSERT INTO core.user_session (id, organisation_id, user_id, workspace_id, application_target, user_agent, created_at, last_seen_at, idle_expires_at, absolute_expires_at, security_version, web_session_token_hash, auth_provider)
            SELECT $2, organisation_id, user_id, workspace_id, application_target, user_agent, now() - interval '181 days', now(), NULL, ${absolute}, security_version, $3, auth_provider
            FROM core.user_session WHERE id = $1`,
-          [sid, randomUUID(), createHash('sha256').update(token).digest('hex')],
+          [sid, id, createHash('sha256').update(token).digest('hex')],
+        );
+        // A session is live only with a live refresh-token family of the same id (session-validity.service.ts); a real
+        // session's family shares its absolute deadline, created with it (both immutable).
+        await owner.query(
+          `INSERT INTO core.refresh_token (id, organisation_id, user_id, token_hash, application_target, family_id, created_at, expires_at, family_expires_at)
+           SELECT gen_random_uuid(), organisation_id, user_id, $2, application_target, id, created_at, LEAST(now() + interval '1 hour', absolute_expires_at), absolute_expires_at
+           FROM core.user_session WHERE id = $1`,
+          [id, randomBytes(32).toString('hex')],
         );
         return `${SESSION}=${token}`;
       };
