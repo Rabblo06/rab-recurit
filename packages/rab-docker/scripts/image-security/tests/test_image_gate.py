@@ -453,6 +453,29 @@ class FixUnpublished(unittest.TestCase):
         rc, r, _ = self.evaluate('pr', [self.decision()], trivy=[at_fix])
         self.assertEqual((rc, r['status']), (1, 'FAIL'))
 
+    def test_missing_or_empty_expiry_or_statement_and_expired_entries_fail(self):
+        # The CI step the owner asked for (19 Dec) already exists: validate_decisions() runs in the static job on every
+        # PR and in every image job. This pins it for fix-unpublished entries.
+        bad = []
+        for field in ('expires', 'justification'):
+            missing = self.decision()
+            del missing[field]
+            bad += [missing, self.decision(**{field: ''})]
+        expired = self.decision(decided_on=(utc_today() - g.dt.timedelta(days=20)).isoformat(),
+                                expires=(utc_today() - g.dt.timedelta(days=6)).isoformat())
+        for entry in bad + [expired]:
+            c = g.Check('t', 'pr', None)
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, 'decisions.json')
+                with open(path, 'w') as f:
+                    json.dump({'schema': 1, 'decisions': [entry]}, f)
+                with mock.patch.object(g, 'DECISIONS_FILE', path), \
+                        mock.patch.object(g, 'load_apkindex', mock.Mock(return_value=self.unpublished)), \
+                        mock.patch.dict(os.environ, {'IMAGE_GATE_TODAY': utc_today().isoformat(), 'GITHUB_ACTIONS': ''}):
+                    valid = g.validate_decisions(c)
+            self.assertEqual(valid, [], entry)
+            self.assertTrue(any(('missing' in m or 'EXPIRED' in m) for m in c.fails), c.fails)
+
     def test_f3_unchanged_for_every_other_type_even_platform_scoped(self):
         for kind in ('accepted-risk', 'not-affected', 'false-positive'):
             dec = self.decision(decision=kind)
