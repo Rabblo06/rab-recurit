@@ -3,6 +3,13 @@ import { createHash } from 'node:crypto';
 import { Client } from 'pg';
 
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { RefreshTokenLiveFamilyIndex1786724340000 } from '../../database/typeorm/core/migrations/1786724340000-RefreshTokenLiveFamilyIndex';
+import {
+  inspectLiveFamilyIndex,
+  LIVE_FAMILY_INDEX_STATE_SQL,
+  LiveFamilyIndexRow,
+  REFRESH_TOKEN_LIVE_FAMILY_INDEX,
+} from '../../database/typeorm/core/refresh-token-live-family-index-sql';
 import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { SessionValidityService, usableUserSessionSql } from '../../engine/core-modules/auth/services/session-validity.service';
 import { bindGucsSql } from '../../engine/core-modules/tenant/tenant-context.service';
@@ -11,9 +18,12 @@ import { bindGucsSql } from '../../engine/core-modules/tenant/tenant-context.ser
  * Backend speed work, Step 1 (RefreshTokenLiveFamilyIndex1786724340000): the per-request refresh-token family check must
  * read a handful of pages, not the session's whole rotation history.
  *
- * One family with 300 REVOKED rows (one per 15-minute rotation: a ~3-day web session, or a 10-day mobile one at
- * the same rate) and 1 live row, interleaved with 59 other families of the same shape the way production interleaves
- * them (rotations of many sessions land between two rotations of one session), so the 300 history rows sit on ~300 different heap pages.
+ * One family with N REVOKED rows (one per 15-minute rotation) and 1 live row, interleaved with 59 other families of the
+ * same shape the way production interleaves them (rotations of many sessions land between two rotations of one session),
+ * so the N history rows sit on ~N different heap pages. The whole suite runs once per history size (audit 2026-12-19,
+ * owner test matrix): a fresh session (N = 0), the owner's 320 + 1, a 30-day session (960 + 1: 32 rotations a day, an
+ * 8-hour working day) and a 90-day session (2,880 + 1). CI runs it on PostgreSQL 16 (ci-server) and on 16, 17 and 18
+ * (ci-twenty-tests, catalogue matrix).
  * Every family check that runs on EVERY authenticated request is planned with EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) as the
  * role that really executes it:
  *
@@ -28,8 +38,15 @@ import { bindGucsSql } from '../../engine/core-modules/tenant/tenant-context.ser
  *    AuthSecuritySnapshotService binds (bindCoreIdentityGucs = bindGucsSql) before it calls the service.
  *
  * Asserted for each: the refresh_token scan uses refresh_token_live_family_idx, finds exactly the 1 live row, and reads
- * fewer than 20 shared buffers (hit + read; execution, not planning). The same statements are also planned with the index
- * dropped inside the rolled-back transaction ("before"), printed, and must read more than the new plan.
+ * fewer than 20 shared buffers (hit + read; execution, not planning), at every size. The same statements are also planned
+ * with the index dropped inside the rolled-back transaction ("before"), printed, and, whenever the family has history
+ * (N > 0), must read more than the new plan. A fresh family has nothing for the index to skip, so there the "before" plan
+ * is printed only; the fresh case asserts that the index is used, finds the one row and stays under 20 buffers.
+ *
+ * A1 (owner decision 2026-12-19): the migration's definition check is run against the REAL catalog of this major: the
+ * deployed index matches it (pinning the pg_get_indexdef / pg_get_expr text on 16, 17 and 18), the migration's up() is a
+ * no-op over it, and same-named indexes with another column, no predicate, uniqueness or another table are reported as
+ * mismatches (built and dropped inside a rolled-back transaction).
  *
  * Method as index-fix-claim-plans / load-test-list-indexes: the test cluster's superuser seeds synthetic rows in ONE
  * transaction that is always rolled back (replica mode skips the foreign-key and trigger checks of the synthetic parents),
@@ -44,7 +61,13 @@ const ORG = '5e000000-0000-4000-8000-000000000001';
 const USER = '5e000000-0000-4000-8000-0000000000a1';
 const FAMILY = '5e000000-0000-4000-8000-0000000000f0';
 const FAMILIES = 60;
-const ROUNDS = 301; // 300 revoked rotations + the live row, per family
+/** History sizes: revoked rotations per family (each family also has its one live row). */
+const SIZES: ReadonlyArray<{ label: string; revoked: number }> = [
+  { label: 'fresh session: 0 revoked + 1 live', revoked: 0 },
+  { label: 'owner case: 320 revoked + 1 live', revoked: 320 },
+  { label: '30-day session: 960 revoked + 1 live', revoked: 960 },
+  { label: '90-day session: 2,880 revoked + 1 live', revoked: 2880 },
+];
 const INDEX = 'refresh_token_live_family_idx';
 const MAX_BUFFERS = 20;
 
@@ -109,7 +132,10 @@ function show(f: PlanFact): string {
   return `${f.label}: statement buffers=${f.totalBuffers} exec=${f.ms.toFixed(3)} ms | indexes=[${f.indexes.join(', ')}] | refresh_token: ${scans}`;
 }
 
-describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request family check (EXPLAIN as the executing role)', () => {
+describeIfDb.each(SIZES)('Step 1 [$label]: refresh_token_live_family_idx serves every per-request family check (EXPLAIN as the executing role)', ({ revoked }) => {
+  const ROUNDS = revoked + 1; // revoked rotations + the live row, per family
+  /** The family has history for the index to skip: only then must the plan without the index read more. */
+  const HISTORY = revoked > 0;
   let admin: Client;
   const report: string[] = [];
 
@@ -267,16 +293,17 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
       `SELECT count(*)::int AS total, count(*) FILTER (WHERE revoked_at IS NULL)::int AS live FROM core.refresh_token WHERE family_id = $1`,
       [FAMILY],
     );
-    expect(rows[0]).toEqual({ total: 301, live: 1 });
+    expect(rows[0]).toEqual({ total: ROUNDS, live: 1 });
   });
 
   afterAll(async () => {
     // eslint-disable-next-line no-console
     if (report.length) console.log(`refresh_token family checks (${FAMILIES} families x ${ROUNDS} rows):\n${report.join('\n')}`);
     await admin?.query('ROLLBACK').catch(() => undefined);
-    // ANALYZE writes relpages/reltuples in place (not undone by the rollback): refresh them for the suites that follow.
-    await admin?.query('ANALYZE core.refresh_token').catch(() => undefined);
-    await admin?.query('ANALYZE core.user_session').catch(() => undefined);
+    // ANALYZE writes relpages/reltuples in place (not undone by the rollback): refresh them for the suites that follow, and
+    // reclaim the rolled-back rows (up to ~173k at 90 days) so the next size and the suites after it start from a clean heap.
+    await admin?.query('VACUUM (ANALYZE) core.refresh_token').catch(() => undefined);
+    await admin?.query('VACUUM (ANALYZE) core.user_session').catch(() => undefined);
     await admin?.end().catch(() => undefined);
   });
 
@@ -310,7 +337,7 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
     expect(after).toHaveLength(2);
     after.forEach(expectFast);
     expect(before).toHaveLength(2);
-    before.forEach((b, i) => expect(b.totalBuffers).toBeGreaterThan(after[i]!.totalBuffers));
+    if (HISTORY) before.forEach((b, i) => expect(b.totalBuffers).toBeGreaterThan(after[i]!.totalBuffers));
   });
 
   it('the same two statements from the deployed body under a forced GENERIC plan (the cached PL/pgSQL plan), as rab_secure_owner', async () => {
@@ -340,8 +367,9 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
     const before = await withoutIndex(run);
     for (const f of before) report.push(`BEFORE ${show(f)}`);
     for (const f of after) report.push(`AFTER  ${show(f)}`);
+    expect(after).toHaveLength(2);
     after.forEach(expectFast);
-    before.forEach((b, i) => expect(b.totalBuffers).toBeGreaterThan(after[i]!.totalBuffers));
+    if (HISTORY) before.forEach((b, i) => expect(b.totalBuffers).toBeGreaterThan(after[i]!.totalBuffers));
   });
 
   it.each(['assertActive', 'assertActiveReadOnly'] as const)(
@@ -352,7 +380,7 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
       report.push(`BEFORE ${show(before)}`);
       report.push(`AFTER  ${show(after)}`);
       expectFast(after);
-      expect(before.scans.reduce((n, s) => n + s.buffers, 0)).toBeGreaterThan(after.scans.reduce((n, s) => n + s.buffers, 0));
+      if (HISTORY) expect(before.scans.reduce((n, s) => n + s.buffers, 0)).toBeGreaterThan(after.scans.reduce((n, s) => n + s.buffers, 0));
     },
   );
 
@@ -430,5 +458,91 @@ describeIfDb('Step 1: refresh_token_live_family_idx serves every per-request fam
         expect(scans.reduce((n, s) => n + s.buffers, 0)).toBeLessThan(MAX_BUFFERS);
       }
     }
+  });
+});
+
+describeIfDb('A1: the migration verifies core.refresh_token_live_family_idx by its catalog definition, not its name (this PostgreSQL major)', () => {
+  let client: Client;
+  const rowsOf = async (sql: string, params: unknown[]) => (await client.query(sql, params)).rows as LiveFamilyIndexRow[];
+
+  beforeAll(async () => {
+    client = new Client({ connectionString: integrationTestDatabase().adminUrl });
+    await client.connect();
+  });
+
+  afterAll(async () => {
+    await client?.query('ROLLBACK').catch(() => undefined);
+    await client?.end().catch(() => undefined);
+  });
+
+  /** Replaces the deployed index with a same-named one inside a transaction that is always rolled back (superuser fixture). */
+  const withSameNamedIndex = async <T>(ddl: string | null, body: () => Promise<T>): Promise<T> => {
+    await client.query('BEGIN');
+    try {
+      // ACCESS EXCLUSIVE on core.refresh_token until the rollback: fail fast rather than wait behind another session.
+      await client.query(`SET LOCAL lock_timeout = '5s'`);
+      await client.query(`DROP INDEX core.${INDEX}`);
+      if (ddl) await client.query(ddl);
+      return await body();
+    } finally {
+      await client.query('ROLLBACK');
+    }
+  };
+
+  it('the deployed index has exactly the expected catalog definition (pins the pg_get_indexdef / pg_get_expr text on this major)', async () => {
+    const { rows } = await client.query(LIVE_FAMILY_INDEX_STATE_SQL, [INDEX]);
+    expect(rows).toEqual([
+      {
+        valid: true,
+        ready: true,
+        on_table: true,
+        is_unique: false,
+        column_count: 1,
+        first_column: 'family_id',
+        predicate: '(revoked_at IS NULL)',
+        indexdef: REFRESH_TOKEN_LIVE_FAMILY_INDEX.indexdef,
+      },
+    ]);
+    expect(REFRESH_TOKEN_LIVE_FAMILY_INDEX.indexdef).toBe(`CREATE INDEX ${INDEX} ON core.refresh_token USING btree (family_id) WHERE (revoked_at IS NULL)`);
+    await expect(inspectLiveFamilyIndex(rowsOf)).resolves.toEqual({ state: 'VALID', mismatches: [] });
+  });
+
+  it("the real migration's up() accepts the deployed index and sends no CREATE or DROP (outside a transaction, as the migrate child runs it)", async () => {
+    const sent: string[] = [];
+    const qr = {
+      isTransactionActive: false,
+      query: async (sql: string, params?: unknown[]) => {
+        sent.push(sql.replace(/\s+/g, ' ').trim());
+        return (await client.query(sql, params)).rows;
+      },
+    };
+    await new RefreshTokenLiveFamilyIndex1786724340000().up(qr as never);
+    expect(sent.filter((q) => q.includes('FROM pg_index')).length).toBeGreaterThan(0);
+    expect(sent.some((q) => /^(CREATE|DROP) INDEX/.test(q))).toBe(false);
+    expect(sent[sent.length - 1]).toBe('RESET lock_timeout');
+  });
+
+  it('with no index of that name the probe reports ABSENT (the migration then builds it)', async () => {
+    await withSameNamedIndex(null, async () => {
+      await expect(inspectLiveFamilyIndex(rowsOf)).resolves.toEqual({ state: 'ABSENT', mismatches: [] });
+    });
+  });
+
+  const sameNamed: ReadonlyArray<[string, string, RegExp]> = [
+    ['another column', `CREATE INDEX ${INDEX} ON core.refresh_token (user_id) WHERE revoked_at IS NULL`, /^column: expected family_id, found user_id$/],
+    ['no predicate (a full index)', `CREATE INDEX ${INDEX} ON core.refresh_token (family_id)`, /^partial predicate: expected \(revoked_at IS NULL\), found \(none/],
+    ['another predicate', `CREATE INDEX ${INDEX} ON core.refresh_token (family_id) WHERE revoked_at IS NOT NULL`, /^partial predicate: expected .*, found \(revoked_at IS NOT NULL\)$/],
+    // `id IS NULL` (the primary key) matches no row, so the unique build cannot fail on existing data.
+    ['unique', `CREATE UNIQUE INDEX ${INDEX} ON core.refresh_token (family_id) WHERE revoked_at IS NULL AND id IS NULL`, /^uniqueness: expected not unique, found unique$/],
+    ['another table', `CREATE INDEX ${INDEX} ON core.user_session (id)`, /^table: not on core\.refresh_token$/],
+  ];
+
+  it.each(sameNamed)('a same-named index with %s is a mismatch the migration refuses', async (_label, ddl, reason) => {
+    await withSameNamedIndex(ddl, async () => {
+      const found = await inspectLiveFamilyIndex(rowsOf);
+      expect(found.state).toBe('VALID');
+      expect(found.mismatches).toEqual(expect.arrayContaining([expect.stringMatching(reason)]));
+      expect(found.mismatches).toEqual(expect.arrayContaining([expect.stringMatching(/^definition: expected /)]));
+    });
   });
 });

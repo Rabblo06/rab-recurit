@@ -1,5 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
+import { inspectLiveFamilyIndex, REFRESH_TOKEN_LIVE_FAMILY_INDEX } from '../refresh-token-live-family-index-sql';
+
 /**
  * Slow-after-days fix (load test 2026-12-17): the per-request session check slows down as a session gets older.
  *
@@ -22,10 +24,18 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * only. Owned by the table owner like every core.refresh_token index. Same CONCURRENTLY-only / INVALID-retry handling and
  * `transaction = false` as LoadTestListIndexes1786724310000. Listed in NON_TRANSACTIONAL_MIGRATIONS. Not in
  * production-migration-approval.ts: production approval is a separate owner gate.
+ *
+ * Owner decisions 2026-12-19 (audit findings M-1, M-2):
+ *  - A1: every probe verifies the existing index's DEFINITION from the catalog (table, column, partial predicate, not unique,
+ *    the full pg_get_indexdef text), not its name only (refresh-token-live-family-index-sql.ts). A same-named index that
+ *    differs in any way is refused before anything is dropped or built, valid or INVALID, so the migration is never
+ *    recorded as done over the wrong index. Validity (indisvalid AND indisready) is checked as before.
+ *  - A2: down() is bounded by a lock_timeout. Inside a forced transaction (migration:revert) the plain DROP INDEX takes
+ *    ACCESS EXCLUSIVE on core.refresh_token, and while it queues behind a long transaction every login and refresh queues
+ *    behind it: SET LOCAL lock_timeout = '5s' makes it give up instead. Outside a transaction the DROP INDEX CONCURRENTLY
+ *    gets the same SET lock_timeout = '60s' … RESET as up().
  */
-const INDEXES: ReadonlyArray<{ name: string; definition: string }> = Object.freeze([
-  { name: 'refresh_token_live_family_idx', definition: 'ON core.refresh_token (family_id) WHERE revoked_at IS NULL' },
-]);
+const INDEXES = Object.freeze([REFRESH_TOKEN_LIVE_FAMILY_INDEX]);
 /** Owner of core.refresh_token. */
 const TABLE_OWNER = 'rab_secure_owner';
 
@@ -44,11 +54,12 @@ export class RefreshTokenLiveFamilyIndex1786724340000 implements MigrationInterf
     await queryRunner.query(`SET lock_timeout = '60s'`);
     try {
       for (const index of INDEXES) {
-        if ((await this.state(queryRunner, index.name)) === 'INVALID') await queryRunner.query(`DROP INDEX ${cc}IF EXISTS core.${index.name}`);
-        if ((await this.state(queryRunner, index.name)) === 'ABSENT') {
+        // state() refuses a same-named index whose definition differs, before the INVALID drop and after the build alike.
+        if ((await this.state(queryRunner, index)) === 'INVALID') await queryRunner.query(`DROP INDEX ${cc}IF EXISTS core.${index.name}`);
+        if ((await this.state(queryRunner, index)) === 'ABSENT') {
           await queryRunner.query(`CREATE INDEX ${cc}IF NOT EXISTS ${index.name} ${index.definition}`);
         }
-        if ((await this.state(queryRunner, index.name)) !== 'VALID') throw new Error(`${this.name}: ${index.name} is not valid after the build`);
+        if ((await this.state(queryRunner, index)) !== 'VALID') throw new Error(`${this.name}: ${index.name} is not valid after the build`);
       }
     } finally {
       await queryRunner.query('RESET lock_timeout');
@@ -57,19 +68,31 @@ export class RefreshTokenLiveFamilyIndex1786724340000 implements MigrationInterf
 
   public async down(queryRunner: QueryRunner): Promise<void> {
     await this.assertAuthority(queryRunner);
-    const cc = queryRunner.isTransactionActive ? '' : 'CONCURRENTLY ';
-    for (const index of [...INDEXES].reverse()) await queryRunner.query(`DROP INDEX ${cc}IF EXISTS core.${index.name}`);
+    if (queryRunner.isTransactionActive) {
+      // Plain form (migration:revert forces a transaction): ACCESS EXCLUSIVE on core.refresh_token. Bounded so it never
+      // queues logins and refreshes behind a long transaction; SET LOCAL ends with the revert's transaction.
+      await queryRunner.query(`SET LOCAL lock_timeout = '5s'`);
+      for (const index of [...INDEXES].reverse()) await queryRunner.query(`DROP INDEX IF EXISTS core.${index.name}`);
+      return;
+    }
+    await queryRunner.query(`SET lock_timeout = '60s'`);
+    try {
+      for (const index of [...INDEXES].reverse()) await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS core.${index.name}`);
+    } finally {
+      await queryRunner.query('RESET lock_timeout');
+    }
   }
 
-  private async state(queryRunner: QueryRunner, name: string): Promise<'ABSENT' | 'VALID' | 'INVALID'> {
-    const rows: Array<{ valid: boolean; ready: boolean }> = await queryRunner.query(
-      `SELECT i.indisvalid AS valid, i.indisready AS ready FROM pg_index i
-         JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'core' AND c.relname = $1`,
-      [name],
-    );
-    if (rows.length === 0) return 'ABSENT';
-    return rows[0]!.valid && rows[0]!.ready ? 'VALID' : 'INVALID';
+  /** Read-only catalog probe; refuses (throws) when a same-named index exists with any other definition (A1). */
+  private async state(queryRunner: QueryRunner, index: (typeof INDEXES)[number]): Promise<'ABSENT' | 'VALID' | 'INVALID'> {
+    const found = await inspectLiveFamilyIndex((sql, params) => queryRunner.query(sql, params), index);
+    if (found.mismatches.length > 0) {
+      throw new Error(
+        `${this.name}: core.${index.name} already exists but is not the approved index (${found.mismatches.join('; ')}); ` +
+          'refusing to drop, build or record it. Inspect it, and drop it by hand only if it is not wanted.',
+      );
+    }
+    return found.state;
   }
 
   private async assertAuthority(queryRunner: QueryRunner): Promise<void> {
