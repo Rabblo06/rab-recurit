@@ -18,7 +18,8 @@
  *   T13 the purge's 24 h floor cannot be lowered by any argument
  *   T21 the migration's lock_timeout: CREATE TRIGGER behind an open audit_log writer fails in 5 s instead of queueing
  *   T22 down() refuses while rows are pending; drained, it removes everything; up() then restores the reviewed state
- *   T23 cost numbers: claim plan and time at 0 / 1k / 100k pending rows; per-insert overhead of the trigger
+ *   T23 cost: the real claim function's plan and time at 0 / 1k pending rows, and calls 1-6 on one fresh connection at
+ *       100k (claim index, < 1 s each; run on PG16, 17 and 18); per-insert overhead of the trigger
  *   T24 the Phase 0b secure-owner invariants hold, and a new foreign attachment of the enqueue function is caught
  * Plus: the posture golden lines and the start-up trigger gate on the live catalog.
  *
@@ -454,73 +455,75 @@ describe('#432 audit-ship outbox (integration, migration AuditShipOutbox17867244
     });
   });
 
-  it('T23 cost: claim plan and time at 0 / 1k / 100k pending rows; trigger overhead per audit insert (numbers printed for the report)', async () => {
+  it('T23 cost: the real claim function at 0 / 1k pending rows, and calls 1-6 on one fresh connection at 100k (claim index, < 1 s each); trigger overhead per audit insert', async () => {
+    // What is measured is the REAL claim function (auto_explain, nested statements), never a copy of its body with constants
+    // pasted in: the function plans p_limit / p_min_age_seconds as parameters, and a pasted constant LIMIT changes the plan.
+    // Calls 1-6 are the first six claims on a new connection: on PG18 the SQL-function plan cache gives calls 1-5 custom
+    // plans unless the function forces a generic one (§85.9a item 5), so every one of the six must use the claim index and
+    // finish in under 1 s. The pasted-constant estimates are printed as evidence only (the RLS row estimate).
     const body = CLAIM_AUDIT_ROWS_FUNCTION_SQL.split('$fn$')[1]!.replace(/p_limit/g, '200').replace(/p_min_age_seconds/g, '0');
-    const numbers: Record<string, unknown> = {};
-    // The plan asserted below is the one the REAL claim function runs (auto_explain, nested statements), not a copy of its
-    // body with constants pasted in: a SQL function is planned with p_limit / p_min_age_seconds as parameters (unknown at
-    // plan time on PG16/17; custom-then-generic plan cache on PG18), and a pasted constant LIMIT changes the planner's choice.
-    // The pasted-constant plans are still printed (estimate lines only) as evidence of the RLS row estimate.
-    const notices: string[] = [];
-    const onNotice = (m: { message?: string }) => {
-      if (m.message) notices.push(m.message);
-    };
     const scanLine = (plan: string) => plan.split('\n').find((l) => /Scan.* on audit_ship_pending /.test(l))?.trim() ?? null;
-    await inRolledBackTx(async (c) => {
-      c.on('notice', onNotice);
-      await c.query(`LOAD 'auto_explain'`); // fixture superuser only; the function still runs as rab_secure_owner, under its RLS
+    const numbers: Record<string, unknown> = {};
+    type Traced = { call?: number; claimed: number; durationMs: number | null; roundTripMs: number; usesClaimIndex: boolean; scan: string | null; plan: string };
+    const fill = async (c: Client, size: number) => {
       await c.query('DELETE FROM core.audit_ship_pending');
-      for (const size of [0, 1_000, 100_000]) {
-        const have = Number((await rows<{ n: string }>(c, 'SELECT count(*)::text AS n FROM core.audit_ship_pending'))[0]!.n);
-        if (size > have) {
-          await c.query(
-            `INSERT INTO core.audit_ship_pending (stream, row_id, organisation_id, action, created_at, enqueued_at)
-             SELECT 'audit_row', gen_random_uuid(), $1, $2, now(), now() - (g || ' milliseconds')::interval FROM generate_series(1, $3) g`,
-            [organisationId, SHIPPED_ACTION, size - have],
-          );
-          await c.query('ANALYZE core.audit_ship_pending');
-        }
-        // 1. The real function's own plan and time (auto_explain on, for this one call only: the SET LOCALs roll back).
-        await c.query('SAVEPOINT plan');
-        for (const set of ['auto_explain.log_min_duration = 0', 'auto_explain.log_analyze = on', 'auto_explain.log_buffers = on', 'auto_explain.log_nested_statements = on', 'client_min_messages = log']) {
-          await c.query(`SET LOCAL ${set}`);
-        }
-        notices.length = 0;
-        await claimAudit(c, 200, 0);
-        await c.query('ROLLBACK TO SAVEPOINT plan'); // release the claim's locks and the auto_explain settings
-        const plan = notices.find((m) => m.includes('LockRows')) ?? '';
-        expect(plan).toContain('LockRows'); // the claim's own statement was captured; a missing plan fails, never skips
-        const exec = /duration: ([\d.]+) ms/.exec(plan)?.[1];
-        // 2. The same call, uninstrumented, for the round trip.
-        const started = process.hrtime.bigint();
-        const claimed = await claimAudit(c, 200, 0);
-        const ms = Number(process.hrtime.bigint() - started) / 1e6;
-        await c.query('ROLLBACK TO SAVEPOINT plan');
-        // 3. Evidence only (not asserted): the body with constants pasted in, estimated under RLS and as the superuser (no RLS).
-        let constantBody: Record<string, string | null> | undefined;
-        if (size === 100_000) {
-          const explain = async () => (await rows<{ 'QUERY PLAN': string }>(c, `EXPLAIN ${body}`)).map((r) => r['QUERY PLAN']).join('\n');
-          const noRls = scanLine(await explain());
-          await c.query('SET LOCAL ROLE rab_secure_owner');
-          const underRls = scanLine(await explain());
-          await c.query('ROLLBACK TO SAVEPOINT plan');
-          constantBody = { underRls, noRls };
-        }
-        numbers[`claim@${size}`] = {
-          claimed: claimed.length,
-          executionMs: exec ? Number(exec) : null,
-          roundTripMs: Math.round(ms * 100) / 100,
-          usesClaimIndex: plan.includes('audit_ship_pending_claim_idx'),
-          functionScan: scanLine(plan),
-          ...(constantBody ? { constantBody } : {}),
-        };
-        if (size === 100_000 && !plan.includes('audit_ship_pending_claim_idx')) console.log(`T23 claim plan at 100k:\n${plan}`); // eslint-disable-line no-console
-        expect(claimed.length).toBe(Math.min(size, 200));
-        if (size === 100_000) {
-          expect(plan).toContain('audit_ship_pending_claim_idx');
-          expect(Number(exec)).toBeLessThan(1_000);
-        }
+      if (size > 0) {
+        await c.query(
+          `INSERT INTO core.audit_ship_pending (stream, row_id, organisation_id, action, created_at, enqueued_at)
+           SELECT 'audit_row', gen_random_uuid(), $1, $2, now(), now() - (g || ' milliseconds')::interval FROM generate_series(1, $3) g`,
+          [organisationId, SHIPPED_ACTION, size],
+        );
       }
+      await c.query('ANALYZE core.audit_ship_pending');
+    };
+    /** Superuser fixture connection with auto_explain loaded; the function itself still runs as rab_secure_owner, under its RLS. */
+    const traced = <T>(fn: (c: Client, notices: string[]) => Promise<T>) =>
+      inRolledBackTx(async (c) => {
+        const notices: string[] = [];
+        c.on('notice', (m: { message?: string }) => {
+          if (m.message) notices.push(m.message);
+        });
+        await c.query(`LOAD 'auto_explain'`);
+        return fn(c, notices);
+      });
+    /** One real claim call with auto_explain on for that call only (the SET LOCALs and the claim's locks roll back). */
+    const tracedClaim = async (c: Client, notices: string[]): Promise<Traced> => {
+      await c.query('SAVEPOINT plan');
+      for (const set of ['auto_explain.log_min_duration = 0', 'auto_explain.log_analyze = on', 'auto_explain.log_buffers = on', 'auto_explain.log_nested_statements = on', 'client_min_messages = log']) {
+        await c.query(`SET LOCAL ${set}`);
+      }
+      notices.length = 0;
+      const started = process.hrtime.bigint();
+      const claimed = await claimAudit(c, 200, 0);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      await c.query('ROLLBACK TO SAVEPOINT plan');
+      const plan = notices.find((m) => m.includes('LockRows')) ?? '';
+      const exec = /duration: ([\d.]+) ms/.exec(plan)?.[1];
+      return { claimed: claimed.length, durationMs: exec ? Number(exec) : null, roundTripMs: Math.round(ms * 100) / 100, usesClaimIndex: plan.includes('audit_ship_pending_claim_idx'), scan: scanLine(plan), plan };
+    };
+    const summary = (t: Traced) => ({ call: t.call, claimed: t.claimed, durationMs: t.durationMs, roundTripMs: t.roundTripMs, usesClaimIndex: t.usesClaimIndex, scan: t.scan });
+
+    // 0 and 1k: one call each (numbers only; at this size a seq scan is a legitimate choice).
+    const small = await traced(async (c, notices) => {
+      const out: Record<string, Traced> = {};
+      for (const size of [0, 1_000]) {
+        await fill(c, size);
+        out[size] = await tracedClaim(c, notices);
+      }
+      return out;
+    });
+    // 100k: calls 1-6 on a fresh connection (no claim ran on it before), then the evidence and the trigger overhead.
+    const big = await traced(async (c, notices) => {
+      const server = (await rows<{ v: string }>(c, `SELECT pg_catalog.current_setting('server_version') AS v`))[0]!.v;
+      await fill(c, 100_000);
+      const calls: Traced[] = [];
+      for (let call = 1; call <= 6; call += 1) calls.push({ call, ...(await tracedClaim(c, notices)) });
+      await c.query('SAVEPOINT evidence');
+      const explain = async () => (await rows<{ 'QUERY PLAN': string }>(c, `EXPLAIN ${body}`)).map((r) => r['QUERY PLAN']).join('\n');
+      const noRls = scanLine(await explain());
+      await c.query('SET LOCAL ROLE rab_secure_owner');
+      const underRls = scanLine(await explain());
+      await c.query('ROLLBACK TO SAVEPOINT evidence');
       const N = 2_000;
       const insertMany = async () => {
         const started = process.hrtime.bigint();
@@ -531,16 +534,33 @@ describe('#432 audit-ship outbox (integration, migration AuditShipOutbox17867244
       const withTrigger = await insertMany();
       await c.query('ALTER TABLE core.audit_log DISABLE TRIGGER audit_log_ship_enqueue');
       const withoutTrigger = await insertMany();
-      numbers.insert = {
-        rows: N,
-        withTriggerMs: Math.round(withTrigger),
-        withoutTriggerMs: Math.round(withoutTrigger),
-        overheadMicrosPerRow: Math.round(((withTrigger - withoutTrigger) * 1000) / N),
-      };
+      const insert = { rows: N, withTriggerMs: Math.round(withTrigger), withoutTriggerMs: Math.round(withoutTrigger), overheadMicrosPerRow: Math.round(((withTrigger - withoutTrigger) * 1000) / N) };
+      return { server, calls, constantBody: { underRls, noRls }, insert };
     });
-    // eslint-disable-next-line no-console
+
+    numbers.server = big.server;
+    numbers['claim@0'] = summary(small[0]!);
+    numbers['claim@1000'] = summary(small[1_000]!);
+    numbers['claim@100000'] = big.calls.map(summary);
+    numbers['constantBody@100000'] = big.constantBody;
+    numbers.insert = big.insert;
+    // Printed before any assertion, so a failing run still reports every number and the plan of each failing call.
+    /* eslint-disable no-console */
+    for (const k of big.calls) {
+      console.log(`T23 PG ${big.server} call ${k.call}: claimIndex=${k.usesClaimIndex} durationMs=${k.durationMs} roundTripMs=${k.roundTripMs} claimed=${k.claimed}`);
+      if (!k.usesClaimIndex || k.durationMs === null || k.durationMs >= 1_000) console.log(`T23 PG ${big.server} call ${k.call} plan:\n${k.plan}`);
+    }
     console.log(`T23 audit-ship outbox cost numbers: ${JSON.stringify(numbers)}`);
-    expect(Object.keys(numbers)).toEqual(['claim@0', 'claim@1000', 'claim@100000', 'insert']);
+    /* eslint-enable no-console */
+
+    expect(small[0]!.plan).toContain('LockRows'); // each call's own statement was captured; a missing plan fails, never skips
+    expect(small[1_000]!.plan).toContain('LockRows');
+    expect(small[0]!.claimed).toBe(0);
+    expect(small[1_000]!.claimed).toBe(200);
+    expect(big.calls.map((k) => ({ call: k.call, captured: k.plan.includes('LockRows'), claimIndex: k.usesClaimIndex, under1s: k.durationMs !== null && k.durationMs < 1_000, claimed: k.claimed }))).toEqual(
+      [1, 2, 3, 4, 5, 6].map((call) => ({ call, captured: true, claimIndex: true, under1s: true, claimed: 200 })),
+    );
+    expect(Object.keys(numbers)).toEqual(['server', 'claim@0', 'claim@1000', 'claim@100000', 'constantBody@100000', 'insert']);
   });
 
   it('T24 secure-owner invariants: nothing about the outbox is flagged; a new attachment of the enqueue function on another table is caught', async () => {

@@ -213,6 +213,7 @@ export const CLAIM_AUDIT_ROWS_FUNCTION_SQL = `CREATE FUNCTION core.audit_ship_pe
 RETURNS TABLE (row_id uuid, organisation_id uuid, action text, created_at timestamptz, attempts integer)
 LANGUAGE sql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
+SET plan_cache_mode = force_generic_plan
 AS $fn$
   SELECT p.row_id, p.organisation_id, p.action, p.created_at, p.attempts
     FROM core.audit_ship_pending p
@@ -231,6 +232,7 @@ export const CLAIM_LOGIN_FAILURES_FUNCTION_SQL = `CREATE FUNCTION core.audit_shi
 RETURNS TABLE (row_id uuid, created_at timestamptz, attempts integer, email text, provider text)
 LANGUAGE sql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
+SET plan_cache_mode = force_generic_plan
 AS $fn$
   SELECT p.row_id, p.created_at, p.attempts, h.email, h.provider
     FROM core.audit_ship_pending p
@@ -446,6 +448,11 @@ const FUNCTION_NAMES = [
   'audit_ship_pending_status',
 ] as const;
 const SEARCH_PATH = 'search_path=pg_catalog, pg_temp';
+/** §85.9a item 5: the two claim functions always plan with p_limit / p_min_age_seconds unknown (PG18's SQL-function plan
+ * cache would otherwise give the first 5 calls per connection a custom plan, which the RLS row estimate turns into a seq scan
+ * and a full sort). No effect on PG16/17, which plan SQL-function bodies without parameter values anyway. */
+const GENERIC_PLAN = ';plan_cache_mode=force_generic_plan';
+const CLAIM_FUNCTIONS: ReadonlySet<string> = new Set(['audit_ship_pending_claim_audit_rows', 'audit_ship_pending_claim_login_failures']);
 
 export const AUDIT_SHIP_OUTBOX_EXPECTED_STATE = {
   table: 'rab_secure_owner:true:true',
@@ -458,7 +465,7 @@ export const AUDIT_SHIP_OUTBOX_EXPECTED_STATE = {
     'audit_ship_pending.audit_ship_pending_guard_update:19:O:audit_ship_pending_guard',
     'login_history.login_history_ship_enqueue:5:O:audit_ship_enqueue_login_failed',
   ].join(','),
-  functions: FUNCTION_NAMES.map((n) => `${n}:rab_secure_owner:${n !== 'audit_ship_pending_guard'}:${SEARCH_PATH}`).join(','),
+  functions: FUNCTION_NAMES.map((n) => `${n}:rab_secure_owner:${n !== 'audit_ship_pending_guard'}:${SEARCH_PATH}${CLAIM_FUNCTIONS.has(n) ? GENERIC_PLAN : ''}`).join(','),
   // No grantee but the owner: no PUBLIC, no crewflow_app (W2: the unused grant is gone), no crewflow / crewflow_worker.
   function_acl: FUNCTION_NAMES.map((n) => `${n}:rab_secure_owner`).join(','),
 } as const;
