@@ -363,8 +363,17 @@ jobs:
           echo "::add-mask::${app}"
           echo "::add-mask::${audit}"
           echo "::add-mask::${testadmin}"
+          # The Redis ACL hashes are computed HERE (sha256sum), never by JavaScript; masked like the passwords.
+          app_sha="$(printf %s "$app" | sha256sum | cut -d' ' -f1)"
+          audit_sha="$(printf %s "$audit" | sha256sum | cut -d' ' -f1)"
+          testadmin_sha="$(printf %s "$testadmin" | sha256sum | cut -d' ' -f1)"
+          echo "::add-mask::${app_sha}"
+          echo "::add-mask::${audit_sha}"
+          echo "::add-mask::${testadmin_sha}"
           { echo "REDIS_CI_APP_PASSWORD=${app}"; echo "REDIS_CI_AUDIT_PASSWORD=${audit}"; echo "REDIS_CI_TEST_ADMIN_PASSWORD=${testadmin}"; } >> "$GITHUB_ENV"
-          REDIS_CI_APP_PASSWORD="$app" REDIS_CI_AUDIT_PASSWORD="$audit" REDIS_CI_TEST_ADMIN_PASSWORD="$testadmin" node packages/rab-docker/scripts/ci-restricted-redis.cjs start
+          REDIS_CI_APP_PASSWORD="$app" REDIS_CI_AUDIT_PASSWORD="$audit" REDIS_CI_TEST_ADMIN_PASSWORD="$testadmin" \
+            REDIS_CI_APP_PASSWORD_SHA256="$app_sha" REDIS_CI_AUDIT_PASSWORD_SHA256="$audit_sha" REDIS_CI_TEST_ADMIN_PASSWORD_SHA256="$testadmin_sha" \
+            node packages/rab-docker/scripts/ci-restricted-redis.cjs start
       - name: Queue, QueueEvents, rate-limiter, scheduler and cache:flush suites as the restricted crewflow user
         run: |
           set -euo pipefail

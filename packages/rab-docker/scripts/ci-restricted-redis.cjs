@@ -5,7 +5,8 @@
  * 127.0.0.1:6379, so the test suites can run as the restricted `crewflow` ACL user and the job fails on any ACL denial.
  *
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs start   # env: REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD,
- *                                                                     #      REDIS_CI_TEST_ADMIN_PASSWORD
+ *                                                                     #      REDIS_CI_TEST_ADMIN_PASSWORD, and each one's
+ *                                                                     #      SHA-256 as <name>_SHA256 (computed by the workflow)
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs check   # env: REDIS_CI_AUDIT_PASSWORD; fails on any ACL LOG entry
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs stop    # removes the container by its exact name
  *
@@ -25,7 +26,6 @@
  * Passwords come from the environment only (generated per run in the workflow); nothing here prints one or a hash.
  */
 const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -35,7 +35,16 @@ const CONTAINER = 'crewtest-r-restricted-redis';
 const PRODUCTION = 'docker-compose.production.yml';
 /** The CI-only test user's whole command set (see the header). */
 const CITEST_COMMANDS = Object.freeze(['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
-const sha256 = (v) => createHash('sha256').update(v, 'utf8').digest('hex');
+/**
+ * The three SHA-256 values come from the workflow's shell step (`printf %s "$pw" | sha256sum`), never from this script:
+ * no JavaScript here hashes a password. The plain passwords are still read, but only to log in (redis-cli AUTH through
+ * REDISCLI_AUTH). A hash that does not match its password shows up at once: that user's probe below gets WRONGPASS.
+ */
+function hashFromEnv(name) {
+  const v = process.env[name] ?? '';
+  if (!/^[0-9a-f]{64}$/.test(v)) throw new Error(`${name} must be the SHA-256 (64 lower-case hex characters) the workflow computed`);
+  return v;
+}
 
 /** `${NAME:-default}` / `${NAME:?message}` / `${NAME}` against the environment (the subset the rab-redis service uses). */
 function interpolate(text, env = process.env) {
@@ -115,10 +124,14 @@ function start() {
   const audit = process.env.REDIS_CI_AUDIT_PASSWORD ?? '';
   const testAdmin = process.env.REDIS_CI_TEST_ADMIN_PASSWORD ?? '';
   if ([app, audit, testAdmin].some((v) => v.length < 32) || new Set([app, audit, testAdmin]).size !== 3) throw new Error('REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD and REDIS_CI_TEST_ADMIN_PASSWORD must be three different values of 32+ characters');
-  const spec = productionRedisRunSpec(render([PRODUCTION]), { auditHash: sha256(audit), testAdminHash: sha256(testAdmin) });
+  const appHash = hashFromEnv('REDIS_CI_APP_PASSWORD_SHA256');
+  const auditHash = hashFromEnv('REDIS_CI_AUDIT_PASSWORD_SHA256');
+  const testAdminHash = hashFromEnv('REDIS_CI_TEST_ADMIN_PASSWORD_SHA256');
+  if (new Set([appHash, auditHash, testAdminHash]).size !== 3) throw new Error('the three password hashes must differ');
+  const spec = productionRedisRunSpec(render([PRODUCTION]), { auditHash, testAdminHash });
   docker(['rm', '-f', CONTAINER]);
   const run = docker(['run', '-d', '--name', CONTAINER, '-p', '127.0.0.1:6379:6379', '-e', 'CREWFLOW_REDIS_PASSWORD_SHA256', '--entrypoint', spec.entrypoint, spec.image, ...spec.args], {
-    env: { ...process.env, CREWFLOW_REDIS_PASSWORD_SHA256: sha256(app) },
+    env: { ...process.env, CREWFLOW_REDIS_PASSWORD_SHA256: appHash },
   });
   if (run.status !== 0) throw new Error(`docker run failed: ${run.stderr}`);
   waitHealthy();
