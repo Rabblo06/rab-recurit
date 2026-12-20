@@ -2,12 +2,12 @@ export default {
   displayName: 'rab-server',
   preset: '../../jest.preset.js',
   transform: {
-    // CI audit 2026-11-12 (S3): `isolatedModules: true`, i.e. transpile only, exactly as rab-worker's jest.config.ts.
-    // Type-safety is `rab-server:lint`'s job: `tsc --noEmit` over BOTH tsconfig.app.json and tsconfig.spec.json
-    // (project.json), which ci-server runs before the suites. Full ts-jest type-checking re-checked the app while loading
-    // the first test file of every run (about 135 s of a cold first file) and part of every AppModule file after it. The
-    // emitted code is what the server already runs on (`ts-node --transpile-only`), decorator metadata included.
-    '^.+\\.[tj]s$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.spec.json', isolatedModules: true }],
+    // @swc/jest, transpile only (tools/jest-swc-transform.cjs explains every option). Until 2026-12 this was ts-jest with
+    // `isolatedModules: true` (CI audit 2026-11-12, S3), also transpile only: type-safety is `rab-server:lint`'s job, `tsc
+    // --noEmit` over BOTH tsconfig.app.json and tsconfig.spec.json (project.json), which ci-server runs before the suites.
+    // SWC keeps legacy decorators and their reflected metadata (design:type, design:paramtypes), which NestJS dependency
+    // injection and TypeORM read; src/__tests__/swc-transform-parity.spec.ts proves it on real classes of this package.
+    '^.+\\.[tj]s$': '<rootDir>/../../tools/jest-swc-transform.cjs',
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
   // Fails the whole run before any fixture is written unless TEST_DATABASE_URL / TEST_DATABASE_ADMIN_URL (or its deprecated
@@ -21,7 +21,7 @@ export default {
   testEnvironment: '<rootDir>/src/__tests__/integration/helpers/fixture-schema-cleanup-environment.ts',
   // Default node_modules exclusion doesn't match workspace packages resolved
   // through a symlink (@rab/shared, @rab/ui) — their real path is outside
-  // node_modules, so ts-jest would otherwise try to "compile" their already-built
+  // node_modules, so the transform would otherwise try to "compile" their already-built
   // dist-cjs/dist-esm output.
   transformIgnorePatterns: ['/node_modules/', '/dist-cjs/', '/dist-esm/'],
   // Opt-in load tests (RAB_LOAD_TEST=1, see src/__tests__/load) never run in the default suite.

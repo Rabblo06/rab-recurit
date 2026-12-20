@@ -397,7 +397,8 @@ auth, money, or another person's data — not written after the fact.
 
 - **Spec files are type-checked** (#217). `rab-server:lint` and
   `rab-worker:lint` also run `tsc --noEmit -p tsconfig.spec.json`, because
-  ts-jest with `isolatedModules` reports no type errors. Fix a spec type
+  their Jest transform (SWC, `tools/jest-swc-transform.cjs`; ts-jest with
+  `isolatedModules` before it) reports no type errors. Fix a spec type
   error properly, never with `any` or `@ts-ignore`.
 - **The `rab.actor_type = 'worker'` marker opens the `*_worker_*` RLS
   policies**, so only trusted server code may set it.
