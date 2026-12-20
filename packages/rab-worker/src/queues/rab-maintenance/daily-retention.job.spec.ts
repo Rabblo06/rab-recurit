@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import { securityAuditSinkConfig } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 
 import {
-  auditShipPurgeEnabledFor,
+  auditShipPurgeEnabled,
   AUDIT_SHIP_PURGE_BATCH,
   AUDIT_SHIP_PURGE_MAX_BATCHES,
   capScaleFor,
@@ -176,19 +176,32 @@ describe('daily retention job (idle-quiet E)', () => {
     expect(failed.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'failed', rows: {}, error: 'SQLSTATE 42501' });
   });
 
-  // §85.9a item 4 (owner, 20 Dec): step 5 is skipped whenever CREWFLOW_AUDIT_SINK is not none, through the real sink parser.
+  // §85.9a item 4 (owner, 20 Dec): step 5 is skipped whenever CREWFLOW_AUDIT_SINK is not none. Each case also checks the
+  // Worker's decision against the server's own sink parser: runs only where the parser accepts the env AND says `none`.
+  const parserSaysNone = (env: Record<string, string>) => {
+    try {
+      return securityAuditSinkConfig(env).mode === 'none';
+    } catch {
+      return false;
+    }
+  };
   it.each([
     ['stdout', { CREWFLOW_AUDIT_SINK: 'stdout' }],
     ['file', { CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/var/log/crewflow-audit.jsonl' }],
     ['file without its path (does not validate)', { CREWFLOW_AUDIT_SINK: 'file' }],
     ['an unknown value (does not validate)', { CREWFLOW_AUDIT_SINK: 'syslog' }],
     ['a differently cased none (does not validate)', { CREWFLOW_AUDIT_SINK: 'NONE' }],
+    ['none with surrounding spaces (does not validate)', { CREWFLOW_AUDIT_SINK: ' none' }],
     ['stdout in production', { CREWFLOW_AUDIT_SINK: 'stdout', NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'refuse' }],
     ['none in production (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', NODE_ENV: 'production' }],
+    ['unset in production (does not validate)', { RAB_RUNTIME_ENV: 'production' }],
+    ['none with a stray sink file (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FILE: '/tmp/x' }],
+    ['none with an invalid failure policy (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FAILURE: 'ignore' }],
   ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 is skipped and the purge never called when the sink is %s', async (_label, env) => {
     const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 1, batches: 1, capped: false });
     const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
-    const enabled = auditShipPurgeEnabledFor(env, securityAuditSinkConfig);
+    expect(parserSaysNone(env)).toBe(false);
+    const enabled = auditShipPurgeEnabled(env);
     expect(enabled).toBe(false);
     const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
     expect(runAuditShipPurge).not.toHaveBeenCalled();
@@ -199,10 +212,12 @@ describe('daily retention job (idle-quiet E)', () => {
     ['none', { CREWFLOW_AUDIT_SINK: 'none' }],
     ['unset (the sink rule: unset = none)', {}],
     ['empty (the sink rule: empty = none)', { CREWFLOW_AUDIT_SINK: '' }],
+    ['none with failure policy log', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FAILURE: 'log' }],
   ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 runs, and calls the purge once, only when the sink is %s', async (_label, env) => {
     const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 3, batches: 1, capped: false });
     const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
-    const enabled = auditShipPurgeEnabledFor(env, securityAuditSinkConfig);
+    expect(parserSaysNone(env)).toBe(true);
+    const enabled = auditShipPurgeEnabled(env);
     expect(enabled).toBe(true);
     const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
     expect(runAuditShipPurge).toHaveBeenCalledTimes(1);

@@ -95,13 +95,40 @@ describe('rab-ai processors (unit)', () => {
     expect(aiJobKind('ai-turn')).toBeNull();
   });
 
-  const depsWith = (mode: string) => {
+  const depsWith = (mode: string, runtimeDataSource: object = {}) => {
     const deps = new WorkerDependencies();
     const env: Record<string, unknown> = { AI_RETENTION_MODE: mode, OUTBOX_RETENTION_ENABLED: false, RETENTION_BATCH_PAUSE_MS: 0 };
-    deps.provide({ runtimeDataSource: {}, directDataSource: {}, tenantContext: {}, environmentService: { get: (k: string) => env[k] }, logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } } as never);
+    deps.provide({ runtimeDataSource, directDataSource: {}, tenantContext: {}, environmentService: { get: (k: string) => env[k] }, logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } } as never);
     return deps;
   };
   const ctx = () => ({ setStat: jest.fn() }) as never;
+
+  // #432 step 5 (audit-ship-unshipped) reads CREWFLOW_AUDIT_SINK from the process environment; unset means `none`, which
+  // runs the purge. The daily retention cases below are about the other steps, so they run with a sink configured (step 5
+  // skipped); the last case covers step 5 through the processor itself. Restored after each test.
+  let savedSink: string | undefined;
+  beforeEach(() => {
+    savedSink = process.env.CREWFLOW_AUDIT_SINK;
+    process.env.CREWFLOW_AUDIT_SINK = 'stdout';
+  });
+  afterEach(() => {
+    if (savedSink === undefined) delete process.env.CREWFLOW_AUDIT_SINK;
+    else process.env.CREWFLOW_AUDIT_SINK = savedSink;
+  });
+
+  it('#432 daily retention step 5 through the processor: sink none purges through the runtime connection (the definer only); any other sink never calls it', async () => {
+    const query = jest.fn().mockResolvedValue([{ n: 0 }]);
+    const runCycle = jest.fn();
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query).not.toHaveBeenCalled(); // CREWFLOW_AUDIT_SINK=stdout (beforeEach)
+    delete process.env.CREWFLOW_AUDIT_SINK; // unset = none
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query.mock.calls).toEqual([['SELECT core.audit_ship_pending_purge_unshipped($1) AS n', [1000]]]);
+    query.mockClear();
+    process.env.CREWFLOW_AUDIT_SINK = 'file';
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query).not.toHaveBeenCalled();
+  });
 
   it('daily retention, AI step OFF (default): no AI lock, no AI database call', async () => {
     const runCycle = jest.fn();

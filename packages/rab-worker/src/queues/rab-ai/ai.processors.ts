@@ -2,7 +2,6 @@ import { Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { Job } from 'bullmq';
 
-import { securityAuditSinkConfig } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 import { AI_AGENT_RUN_JOB_NAME, AI_JOB_NAME_FOR_KIND, AI_TITLE_JOB_NAME, AiJobKind } from '@rab/server/engine/worker-shared/ai-jobs.contract';
 import { AI_TURN_JOB_NAME } from '@rab/server/engine/worker-shared/ai-queue.constants';
 import { AiRetentionService } from '@rab/server/modules/ai/services/ai-retention.service';
@@ -15,7 +14,7 @@ import { Process, Processor } from '../../core/scheduler/decorators';
 import { CONSUMER_QUEUES, SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import {
-  auditShipPurgeEnabledFor,
+  auditShipPurgeEnabled,
   DAILY_RETENTION_CAPPED_STAT,
   formatCappedStreaks,
   nextCappedStreaks,
@@ -128,7 +127,7 @@ export class AiMaintenanceProcessor implements OnModuleInit {
   async dailyRetention(ctx: CycleContext): Promise<void> {
     const { runtimeDataSource, directDataSource, tenantContext, environmentService: env, logger } = this.deps.get();
     // #432 O5 (a): the audit-ship outbox purge step runs only when the security audit sink is `none` (no destination).
-    const config = { ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }), auditShipPurge: auditShipPurgeEnabledFor(process.env, securityAuditSinkConfig) };
+    const config = { ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }), auditShipPurge: auditShipPurgeEnabled(process.env) };
     const result = await runDailyRetentionCycle({ runtimeDataSource, lockDataSource: directDataSource, tenantContext, aiRetention: this.retention }, config);
     // A step that stops at its cap run after run is not draining its backlog: count consecutive capped runs per step in the
     // cluster-wide stats hash and warn from DAILY_RETENTION_CAPPED_WARN_RUNS on. Best effort: an unreadable stat restarts at 0.

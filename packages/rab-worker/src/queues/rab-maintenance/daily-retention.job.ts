@@ -170,17 +170,21 @@ export const AUDIT_SHIP_PURGE_BATCH = 1_000;
 export const AUDIT_SHIP_PURGE_MAX_BATCHES = 20;
 
 /**
- * #432 §85.9a item 4: whether step 5 (audit-ship-unshipped) may run. Only when the security audit sink validates as exactly
- * `none` (unset and empty mean `none`, as the sink's own configuration rule says). `stdout`, `file`, any other value, or a
- * configuration that does not validate (the parser throws) all skip the step: a destructive step fails closed. The parser is
- * passed in (the processor passes the server's `securityAuditSinkConfig`), so this file adds no rab-server import.
+ * #432 §85.9a item 4: whether step 5 (audit-ship-unshipped) may run: only when the security audit sink configuration is
+ * exactly `none` AND would validate. Unset and empty mean `none` (the sink's own rule, security-audit-sink.ts). Every other
+ * value (`stdout`, `file`, a typo, a different case), and every `none` the sink rules refuse (production, a stray
+ * CREWFLOW_AUDIT_SINK_FILE, an invalid CREWFLOW_AUDIT_SINK_FAILURE), skips the step: a destructive step fails closed. Read
+ * from the raw environment so this file (and the processor) add no rab-server import (import-boundary ratchet); the Worker
+ * has already refused to start on an invalid sink configuration, and daily-retention.job.spec.ts compares this decision
+ * with the server's own parser (`securityAuditSinkConfig`) on every case.
  */
-export function auditShipPurgeEnabledFor<E>(env: E, parseSink: (env: E) => { mode: string }): boolean {
-  try {
-    return parseSink(env).mode === 'none';
-  } catch {
-    return false;
-  }
+export function auditShipPurgeEnabled(env: Record<string, string | undefined>): boolean {
+  const mode = env.CREWFLOW_AUDIT_SINK;
+  if (!(mode === undefined || mode === '' || mode === 'none')) return false;
+  if (env.NODE_ENV === 'production' || env.RAB_RUNTIME_ENV?.trim() === 'production') return false; // production requires a sink
+  if (env.CREWFLOW_AUDIT_SINK_FILE?.trim()) return false; // a sink file without CREWFLOW_AUDIT_SINK=file does not validate
+  const failure = env.CREWFLOW_AUDIT_SINK_FAILURE;
+  return failure === undefined || failure === '' || failure === 'refuse' || failure === 'log';
 }
 
 /**
