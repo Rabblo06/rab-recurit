@@ -14394,6 +14394,8 @@ Regression:   auth.service.single-connection.spec.ts and
   2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
      direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
      monitor, the provisioner and drift sessions, the upgrade runner.
+  The search transaction's own JIT-off select (SearchService.search, with its statement_timeout) reads the same constant
+  since 2026-12-19 (PR #426, perf audit 2026-12-19 §13 row 3): byte-identical SQL.
 - **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
   GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
 - **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
