@@ -14559,9 +14559,13 @@ so it can no longer silently cost them recorded hours.
 
 ### Residual risks
 These are flagged, not fixed here.
-- **R1:** the late-clock-in timer trigger's pre-check (`timer-trigger.handler.ts`, `already_claimed` looks at its own
-  key only) can still send a late-clock-in notice for a flagged seat when the timer fires after the no-show flag.
-  Closing it needs a changed SQL statement, which goes to the lead first.
+- **R1 (closed, SQL-REVIEW §85.10a B, approved 2026-12-20):** the late-clock-in timer trigger's pre-check
+  (`decideTimerTrigger`, `timer-trigger.handler.ts`) looked only at its own key, so a late-clock-in timer that fired
+  after the no-show flag could still send a notice. The pre-check SELECT now reads one more column,
+  `EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text) AS no_show_flagged`, and a
+  `late-clock-in` trigger with it set is a no-op (no notice, no worker event). The no-show kind is unchanged.
+  Tests: `dq4b-timer-triggers.integration.spec.ts` (a late-clock-in trigger firing after the flag: no notice, no event;
+  control without the flag: notice and event) and `timer-trigger.handler.spec.ts` (decision order).
 - **R2:** a flagged seat stays open for shift completion (and for the draft timesheet) until a manager records the
   attendance or confirms the no-show. This is intended: the Worker no longer decides.
 - **R3:** the venue board shows such a seat as late, and provisional no-show counts read 0 (BUG-008, accepted).
@@ -14569,7 +14573,8 @@ These are flagged, not fixed here.
   still `confirmed`. The Worker's flag stays visible in its own audit row and worker event.
 
 ### SQL
-Only the three approved statement changes above, plus the new read-only report SELECT (logged in the deploy steps).
+Only the three approved statement changes above, the new read-only report SELECT (§85.10a A, logged in the deploy
+steps) and the one read-only pre-check column of §85.10a B.
 `confirmNoShow` now also runs the existing `SELECT … FOR UPDATE` on the shift row and the existing
 `completeShiftIfSettled` statements (`countOpenSeats` + the completion compare-and-set).
 

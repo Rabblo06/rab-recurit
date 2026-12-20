@@ -688,6 +688,32 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
       expect(await eventCount(fx, `late-clock-in:${seat.assignmentId}`)).toBe(1);
     });
 
+    it('BUG-004 (§85.10a B): a late clock-in trigger that fires AFTER the no-show flag sends no notice and writes no worker_event; without the flag it still notifies', async () => {
+      const fx = await seedFx('dq4bLateAfterFlag');
+      const grace = env.get('LATE_CLOCK_IN_GRACE_MINUTES');
+      // Counted on the admin connection (no RLS), so a zero is a real zero, not a row hidden from the reader.
+      const lateNotices = async (assignmentId: string) =>
+        (await admin.query(`SELECT count(*)::int AS n FROM core.notification WHERE related_entity_id::text = $1 AND type = 'late_clock_in'`, [assignmentId]))[0].n as number;
+      const lateEvents = async (assignmentId: string) =>
+        (await admin.query(`SELECT count(*)::int AS n FROM core.worker_event WHERE event_key = $1`, [`late-clock-in:${assignmentId}`]))[0].n as number;
+      const startsAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 45 * 60_000);
+
+      // Flagged first (the no-show trigger acts), then the late clock-in trigger fires.
+      const flagged = await confirmedSeat(fx, startsAt);
+      await expect(fire('no-show', flagged.payload('no-show', 30))).resolves.toEqual({ outcome: 'acted' });
+      expect(await eventCount(fx, `no-show:${flagged.assignmentId}`)).toBe(1);
+      expect(await statusOf(fx, flagged.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
+      await expect(fire('late-clock-in', flagged.payload('late-clock-in', grace))).resolves.toEqual({ outcome: 'noop' });
+      expect(await lateEvents(flagged.assignmentId)).toBe(0);
+      expect(await lateNotices(flagged.assignmentId)).toBe(0);
+
+      // Control: the same timing without the flag still sends the late clock-in notice and writes its event.
+      const unflagged = await confirmedSeat(fx, startsAt);
+      await expect(fire('late-clock-in', unflagged.payload('late-clock-in', grace))).resolves.toEqual({ outcome: 'acted' });
+      expect(await lateEvents(unflagged.assignmentId)).toBe(1);
+      expect(await lateNotices(unflagged.assignmentId)).toBeGreaterThanOrEqual(1);
+    });
+
     it('ARMING from shift-monitor discovery: an assignment starting within the horizon gets no-show + late triggers (deduplicated)', async () => {
       const fx = await seedFx('dq4bArm');
       const startsAt = new Date(Math.floor(Date.now() / 1000) * 1000 + 5 * 60_000);
