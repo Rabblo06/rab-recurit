@@ -170,6 +170,20 @@ export const AUDIT_SHIP_PURGE_BATCH = 1_000;
 export const AUDIT_SHIP_PURGE_MAX_BATCHES = 20;
 
 /**
+ * #432 §85.9a item 4: whether step 5 (audit-ship-unshipped) may run. Only when the security audit sink validates as exactly
+ * `none` (unset and empty mean `none`, as the sink's own configuration rule says). `stdout`, `file`, any other value, or a
+ * configuration that does not validate (the parser throws) all skip the step: a destructive step fails closed. The parser is
+ * passed in (the processor passes the server's `securityAuditSinkConfig`), so this file adds no rab-server import.
+ */
+export function auditShipPurgeEnabledFor<E>(env: E, parseSink: (env: E) => { mode: string }): boolean {
+  try {
+    return parseSink(env).mode === 'none';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * #432 O5 (a): clears audit-ship outbox rows unshipped for over 24 h, in bounded batches, through the reviewed definer only
  * (its 24 h floor cannot be lowered by the caller). Called by the daily job only while the sink is `none`.
  */

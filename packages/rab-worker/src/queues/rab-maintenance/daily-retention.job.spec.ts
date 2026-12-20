@@ -1,6 +1,9 @@
 import { DataSource } from 'typeorm';
 
+import { securityAuditSinkConfig } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
+
 import {
+  auditShipPurgeEnabledFor,
   AUDIT_SHIP_PURGE_BATCH,
   AUDIT_SHIP_PURGE_MAX_BATCHES,
   capScaleFor,
@@ -171,6 +174,39 @@ describe('daily retention job (idle-quiet E)', () => {
     const failed = await runDailyRetentionCycle(deps, config({ auditShipPurge: true }));
     expect(failed.steps.slice(0, 4).every((s) => s.status === 'ran')).toBe(true);
     expect(failed.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'failed', rows: {}, error: 'SQLSTATE 42501' });
+  });
+
+  // §85.9a item 4 (owner, 20 Dec): step 5 is skipped whenever CREWFLOW_AUDIT_SINK is not none, through the real sink parser.
+  it.each([
+    ['stdout', { CREWFLOW_AUDIT_SINK: 'stdout' }],
+    ['file', { CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/var/log/crewflow-audit.jsonl' }],
+    ['file without its path (does not validate)', { CREWFLOW_AUDIT_SINK: 'file' }],
+    ['an unknown value (does not validate)', { CREWFLOW_AUDIT_SINK: 'syslog' }],
+    ['a differently cased none (does not validate)', { CREWFLOW_AUDIT_SINK: 'NONE' }],
+    ['stdout in production', { CREWFLOW_AUDIT_SINK: 'stdout', NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'refuse' }],
+    ['none in production (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', NODE_ENV: 'production' }],
+  ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 is skipped and the purge never called when the sink is %s', async (_label, env) => {
+    const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 1, batches: 1, capped: false });
+    const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
+    const enabled = auditShipPurgeEnabledFor(env, securityAuditSinkConfig);
+    expect(enabled).toBe(false);
+    const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
+    expect(runAuditShipPurge).not.toHaveBeenCalled();
+    expect(result.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'skipped', skipped: 'disabled', rows: {} });
+  });
+
+  it.each([
+    ['none', { CREWFLOW_AUDIT_SINK: 'none' }],
+    ['unset (the sink rule: unset = none)', {}],
+    ['empty (the sink rule: empty = none)', { CREWFLOW_AUDIT_SINK: '' }],
+  ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 runs, and calls the purge once, only when the sink is %s', async (_label, env) => {
+    const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 3, batches: 1, capped: false });
+    const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
+    const enabled = auditShipPurgeEnabledFor(env, securityAuditSinkConfig);
+    expect(enabled).toBe(true);
+    const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
+    expect(runAuditShipPurge).toHaveBeenCalledTimes(1);
+    expect(result.steps[4]).toMatchObject({ step: 'audit-ship-unshipped', status: 'ran', rows: { audit_ship_pending: 3 } });
   });
 
   it('#432 runAuditShipUnshippedPurge: bounded batches through the definer only; stops when a batch comes back short, or at its cap', async () => {

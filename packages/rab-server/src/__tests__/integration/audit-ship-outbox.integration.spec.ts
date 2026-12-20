@@ -36,7 +36,7 @@ import { join } from 'node:path';
 import { Client } from 'pg';
 import type { QueryRunner } from 'typeorm';
 
-import { auditShipTriggerProblems } from '../../database/boot-checks/audit-ship-trigger-gate';
+import { AUDIT_SHIP_TRIGGER_DEFS, auditShipTriggerProblems } from '../../database/boot-checks/audit-ship-trigger-gate';
 import {
   AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1,
   AUDIT_SHIP_OUTBOX_EXPECTED_STATE,
@@ -44,6 +44,7 @@ import {
   AUDIT_SHIP_OUTBOX_UP_SQL,
   AUDIT_LOG_TRIGGER_SQL,
   CLAIM_AUDIT_ROWS_FUNCTION_SQL,
+  LOGIN_HISTORY_TRIGGER_SQL,
   auditShipOutboxProblems,
 } from '../../database/typeorm/core/audit-ship-outbox-sql';
 import { AuditShipOutbox1786724400000 } from '../../database/typeorm/core/migrations/1786724400000-AuditShipOutbox';
@@ -166,6 +167,34 @@ describe('#432 audit-ship outbox (integration, migration AuditShipOutbox17867244
       await c.query('ROLLBACK TO SAVEPOINT g');
       await c.query('DROP TRIGGER login_history_ship_enqueue ON core.login_history');
       expect((await gate()).length).toBeGreaterThan(0);
+    });
+  });
+
+  it('start-up gate (§85.9a item 2): an enqueue trigger re-created with WHEN (false) is refused on its full definition; re-created exactly as reviewed it passes', async () => {
+    await inRolledBackTx(async (c) => {
+      const gate = () => auditShipTriggerProblems(async (sql) => rows(c, sql));
+      expect(await gate()).toEqual([]);
+      const cases = [
+        { table: 'core.audit_log', trigger: 'audit_log_ship_enqueue' as const, fn: 'core.audit_ship_enqueue_audit_row()', reviewed: AUDIT_LOG_TRIGGER_SQL },
+        { table: 'core.login_history', trigger: 'login_history_ship_enqueue' as const, fn: 'core.audit_ship_enqueue_login_failed()', reviewed: LOGIN_HISTORY_TRIGGER_SQL },
+      ];
+      for (const { table, trigger, fn, reviewed } of cases) {
+        await c.query('SAVEPOINT w');
+        await c.query(`DROP TRIGGER ${trigger} ON ${table}`);
+        // Same name, table, timing, events, level, function and enabled state: only the WHEN clause differs.
+        await c.query(`CREATE TRIGGER ${trigger} AFTER INSERT ON ${table} FOR EACH ROW WHEN (false) EXECUTE FUNCTION ${fn}`);
+        const refused = await gate();
+        expect(refused).toHaveLength(1);
+        const found = /found "(.*)"$/.exec(refused[0]!)?.[1] ?? '';
+        const entry = found.split(',').find((e) => e.includes(`.${trigger}:`)) ?? '';
+        expect(entry).toMatch(new RegExp(`^[a-z_]+\\.${trigger}:O:5:core\\.audit_ship_enqueue_[a-z_]+:def=[0-9a-f]{32}$`));
+        expect(entry.endsWith(`:def=${AUDIT_SHIP_TRIGGER_DEFS[trigger]}`)).toBe(false);
+        // Control: re-created with the reviewed statement, the gate passes again.
+        await c.query(`DROP TRIGGER ${trigger} ON ${table}`);
+        await c.query(reviewed);
+        expect(await gate()).toEqual([]);
+        await c.query('ROLLBACK TO SAVEPOINT w');
+      }
     });
   });
 

@@ -15,6 +15,7 @@ import { Process, Processor } from '../../core/scheduler/decorators';
 import { CONSUMER_QUEUES, SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import {
+  auditShipPurgeEnabledFor,
   DAILY_RETENTION_CAPPED_STAT,
   formatCappedStreaks,
   nextCappedStreaks,
@@ -127,7 +128,7 @@ export class AiMaintenanceProcessor implements OnModuleInit {
   async dailyRetention(ctx: CycleContext): Promise<void> {
     const { runtimeDataSource, directDataSource, tenantContext, environmentService: env, logger } = this.deps.get();
     // #432 O5 (a): the audit-ship outbox purge step runs only when the security audit sink is `none` (no destination).
-    const config = { ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }), auditShipPurge: securityAuditSinkConfig(process.env).mode === 'none' };
+    const config = { ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }), auditShipPurge: auditShipPurgeEnabledFor(process.env, securityAuditSinkConfig) };
     const result = await runDailyRetentionCycle({ runtimeDataSource, lockDataSource: directDataSource, tenantContext, aiRetention: this.retention }, config);
     // A step that stops at its cap run after run is not draining its backlog: count consecutive capped runs per step in the
     // cluster-wide stats hash and warn from DAILY_RETENTION_CAPPED_WARN_RUNS on. Best effort: an unreadable stat restarts at 0.
