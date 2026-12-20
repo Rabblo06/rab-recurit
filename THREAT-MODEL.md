@@ -14494,9 +14494,11 @@ Regression:   auth.service.single-connection.spec.ts and
     attempt counted (`defer`), and sinks behind healthy rows (O4 (a)). It is never dropped while a sink is configured.
   - Status: `core.audit_ship_pending_status()` (aggregates only). The Worker logs ALERT when the oldest pending row is
     over 2 h or any row is deferred, while a sink is configured (W3).
-  - Sink `none` (development and tests only; production refuses to start with it): the Worker only calls
-    `core.audit_ship_pending_purge_unshipped`, which deletes pending rows older than a hard 24 h floor written in the SQL
-    (O5 (a)). `core.audit_log` is never updated or deleted.
+  - Sink `none` (development and tests only; production refuses to start with it): the sweep does not run; the daily
+    retention job's `audit-ship-unshipped` step (allow-listed target `core.audit_ship_pending`, never-delete checks
+    unchanged) calls `core.audit_ship_pending_purge_unshipped`, which deletes pending rows older than a hard 24 h floor
+    written in the SQL (O5 (a)). The step is skipped whenever a sink is configured. `core.audit_log` is never updated or
+    deleted.
   - A start-up gate (`audit-ship-triggers`, every API / Worker / CLI boot) refuses when either enqueue trigger is missing,
     disabled (`D`), replica-only (`R`) or re-pointed.
 - **audit_log stays insert-only:** no column, no UPDATE, no DELETE, no new policy. "Pending" state lives in the separate

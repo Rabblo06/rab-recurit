@@ -19,8 +19,6 @@ export const STATUS_SQL = `SELECT s.stream, s.pending::text AS pending, s.deferr
        s.max_attempts
   FROM core.audit_ship_pending_status() s`;
 
-export const PURGE_SQL = `SELECT core.audit_ship_pending_purge_unshipped($1) AS n`;
-
 export type AuditShipDeferReason = 'row_not_found' | 'build_failed' | 'source_missing';
 
 export interface Queryable {

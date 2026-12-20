@@ -21,7 +21,6 @@ import {
   CLAIM_AUDIT_ROWS_SQL,
   CLAIM_LOGIN_FAILURES_SQL,
   deferPending,
-  PURGE_SQL,
   Queryable,
   readPendingStatus,
 } from './audit-ship-outbox-calls';
@@ -59,8 +58,8 @@ export type { Queryable } from './audit-ship-outbox-calls';
  *
  * After each run: core.audit_ship_pending_status() (aggregates only); oldest pending row older than 2 h, or any deferred row,
  * while a sink is configured → ALERT (W3). With sink `none` (development and tests only; production refuses to start with
- * it) nothing is shipped and nothing is claimed: the run only calls core.audit_ship_pending_purge_unshipped, which clears
- * pending rows older than its hard 24 h floor (O5 (a)). core.audit_log is never updated or deleted by any of this.
+ * it) this sweeper does not run at all: the daily retention job's `audit-ship-unshipped` step clears pending rows older than
+ * the definer's hard 24 h floor (O5 (a), daily-retention.job.ts). core.audit_log is never updated or deleted by any of this.
  *
  * Fixed reason for a re-shipped login failure: core.login_history does not record WHY a password sign-in failed, so a
  * password row is re-shipped as `invalid_credentials` (an `ambiguous_accounts` failure included) and a provider row as
@@ -90,8 +89,6 @@ export function msUntilNextSlot(nowMs: number, intervalMs: number): number {
 export const AUDIT_SHIP_BATCH_SIZE = 200;
 /** O8: wall-clock budget per slot for shipping; a larger backlog rolls into the next slot. */
 export const AUDIT_SHIP_SLOT_BUDGET_MS = 5 * 60_000;
-/** Purge batch with sink `none` (the definer clamps to 10,000). */
-export const AUDIT_SHIP_PURGE_BATCH = 1_000;
 /**
  * The claim transaction lives on one pooled connection while the organisation reads run on others and the sink is written;
  * the runtime pool kills a session idle in a transaction for 60 s (idle_in_transaction_session_timeout). The sweep touches
@@ -120,7 +117,6 @@ export interface AuditShipSweepDeps {
   /** O6: claim only rows pending at least this long (the live copy acks first). Tests pass 0. */
   minAgeSeconds?: number;
   slotBudgetMs?: number;
-  purgeBatch?: number;
   keepAliveMs?: number;
   now?: () => number;
 }
@@ -377,30 +373,6 @@ export async function runAuditShipSweep(deps: AuditShipSweepDeps): Promise<Sweep
   return out;
 }
 
-/** O5 (a): sink `none` only. Clears pending rows older than the definer's hard 24 h floor, in bounded batches. Never throws. */
-export async function runAuditShipPurge(deps: AuditShipSweepDeps): Promise<{ purged: number; failed: boolean }> {
-  if (deps.sinkMode !== 'none') {
-    deps.logger.warn('audit ship purge refused: it runs only with CREWFLOW_AUDIT_SINK=none');
-    return { purged: 0, failed: true };
-  }
-  const now = deps.now ?? Date.now;
-  const deadline = now() + (deps.slotBudgetMs ?? AUDIT_SHIP_SLOT_BUDGET_MS);
-  const limit = deps.purgeBatch ?? AUDIT_SHIP_PURGE_BATCH;
-  let purged = 0;
-  try {
-    while (now() < deadline) {
-      const n = await deps.withTransaction(async (q) => Number((await q.query<Array<{ n: number | string }>>(PURGE_SQL, [limit]))[0]?.n ?? 0));
-      purged += n;
-      if (n < limit) break;
-    }
-  } catch (error) {
-    deps.logger.warn(`audit ship purge failed (${(error as Error)?.name ?? 'Error'}); the next slot retries`);
-    return { purged, failed: true };
-  }
-  if (purged > 0) deps.logger.log(`audit ship purge: cleared ${purged} pending row(s) older than 24 h (CREWFLOW_AUDIT_SINK=none; core.audit_log is unchanged)`);
-  return { purged, failed: false };
-}
-
 /** W3: the alerts a status read raises while a sink is configured (pure, for the unit test). */
 export function auditShipStatusAlerts(status: readonly AuditShipStatusRow[], alertOldestSeconds = AUDIT_SHIP_ALERT_OLDEST_SECONDS): string[] {
   const out: string[] = [];
@@ -443,10 +415,11 @@ export class AuditShipSweeper {
     arm();
   }
 
-  /** One run unless one is already running (or the sweeper is stopped). Sink `none`: the 24 h purge only (O5 (a)). */
+  /** One run unless one is already running (or the sweeper is stopped). Sink `none`: nothing to ship, no run. */
   tick(): Promise<unknown> {
     if (this.stopped || this.running) return this.running ?? Promise.resolve();
-    this.running = (this.deps.sinkMode === 'none' ? runAuditShipPurge(this.deps) : this.shipAndCheck()).finally(() => {
+    if (this.deps.sinkMode === 'none') return Promise.resolve(null);
+    this.running = this.shipAndCheck().finally(() => {
       this.running = null;
     });
     return this.running;

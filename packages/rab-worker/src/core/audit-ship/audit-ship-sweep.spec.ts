@@ -1,7 +1,7 @@
 import type { SecurityAuditEvent } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 import { AuditSinkError } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 
-import { ACK_SQL, CLAIM_AUDIT_ROWS_SQL, CLAIM_LOGIN_FAILURES_SQL, DEFER_SQL, PURGE_SQL, STATUS_SQL } from './audit-ship-outbox-calls';
+import { ACK_SQL, CLAIM_AUDIT_ROWS_SQL, CLAIM_LOGIN_FAILURES_SQL, DEFER_SQL, STATUS_SQL } from './audit-ship-outbox-calls';
 import {
   AUDIT_ROWS_BY_ID_SQL,
   AUDIT_SHIP_DEFAULT_INTERVAL_MS,
@@ -11,7 +11,6 @@ import {
   auditShipSweepIntervalMs,
   msUntilNextSlot,
   Queryable,
-  runAuditShipPurge,
   runAuditShipSweep,
 } from './audit-ship-sweep';
 
@@ -56,7 +55,6 @@ class Model {
   audit = new Map<string, AuditRow>();
   logins = new Map<string, LoginRow>();
   statements: string[] = [];
-  purgeOld = 0;
 
   addAudit(n: number, action = 'user.mfa_disabled', org = ORG_A, withRow = true): string {
     const id = uuid(n);
@@ -126,11 +124,6 @@ class Model {
               max_attempts: Math.max(0, ...rows.map((p) => p.attempts)),
             };
           }) as R;
-        }
-        if (sql === PURGE_SQL) {
-          const n = Math.min(this.purgeOld, params[0] as number);
-          this.purgeOld -= n;
-          return [{ n }] as R;
         }
         throw new Error(`unexpected SQL: ${sql.slice(0, 60)}`);
       },
@@ -295,23 +288,12 @@ describe('audit ship sweep (outbox, in-memory model)', () => {
     expect(m.statements).toEqual([CLAIM_AUDIT_ROWS_SQL, CLAIM_LOGIN_FAILURES_SQL]);
   });
 
-  it('O5 (a): the purge runs only with sink none, in bounded batches; refused with a sink', async () => {
-    const m = new Model();
-    m.purgeOld = 2500;
-    const none = { ...m.deps(accepting([])), sinkMode: 'none' as const };
-    expect(await runAuditShipPurge(none)).toEqual({ purged: 2500, failed: false });
-    expect(m.statements.filter((s) => s === PURGE_SQL)).toHaveLength(3);
-    m.purgeOld = 5;
-    expect(await runAuditShipPurge(m.deps(accepting([])))).toEqual({ purged: 0, failed: true });
-    expect(m.purgeOld).toBe(5);
-  });
-
-  it('the sweeper with sink none never claims: it only purges', async () => {
+  it('the sweeper with sink none does nothing (the daily retention job owns the 24 h purge, O5 (a))', async () => {
     const m = new Model();
     m.addAudit(1);
     const sweeper = new AuditShipSweeper({ ...m.deps(accepting([])), sinkMode: 'none' });
     await sweeper.tick();
-    expect(m.statements).toEqual([PURGE_SQL]);
+    expect(m.statements).toEqual([]);
     expect(m.pending).toHaveLength(1);
     await sweeper.stop();
   });

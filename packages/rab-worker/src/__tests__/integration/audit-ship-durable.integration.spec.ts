@@ -22,6 +22,7 @@ import { ackPending, Queryable, readPendingStatus } from '../../core/audit-ship/
 import { AuditShipSweepDeps, AuditShipSweeper, auditShipStatusAlerts, runAuditShipSweep } from '../../core/audit-ship/audit-ship-sweep';
 import { runScopedForOrg } from '../../core/database/scoped-job';
 import { readAuditRowForShipping, shipAuditEventJob, shipPreAuthEventJob } from '../../queues/rab-audit-events/audit-event.handler';
+import { runDailyRetentionCycle } from '../../queues/rab-maintenance/daily-retention.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
@@ -48,7 +49,8 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  *      status ALERT reports them.
  *  T20 out-of-order commits: a transaction that started first but commits last is still shipped (no cursor to skip it).
  *  T11 (Worker) the sweeper's status check raises the 2 h ALERT for a pending row it cannot ship.
- *  T12 (Worker) the sweeper with sink `none` only purges: rows pending over 24 h go, younger rows stay, audit_log unchanged.
+ *  T12 (Worker) sink `none`: the sweeper does nothing; the daily retention job's audit-ship-unshipped step purges rows
+ *      pending over 24 h, younger rows stay, core.audit_log unchanged.
  *  ABUSE around every case: with no tenant context the runtime login sees zero audit_log rows and zero pending rows.
  *
  * Fixtures (the cluster superuser, which bypasses RLS and the pending table's guard; fixtures only): pending rows other
@@ -529,15 +531,33 @@ describeIfReady('#432 durable audit shipping: the outbox sweep and the live acks
     }
   });
 
-  it('T12 (Worker) the sweeper with sink none only purges: over 24 h goes, under 24 h stays, core.audit_log unchanged', async () => {
+  it('T12 (Worker) sink none: the sweeper does nothing; the daily retention step purges over 24 h, keeps under 24 h, core.audit_log unchanged', async () => {
     const [old, young] = await insertAudit(2);
     await ageEnqueued([old!], '25 hours');
     await ageEnqueued([young!], '23 hours');
     const none = createSecurityAuditSink({ mode: 'none', file: null, failure: 'refuse', production: false });
     try {
       const sweeper = new AuditShipSweeper(deps({ sinkMode: 'none', sink: none }));
-      expect(await sweeper.tick()).toEqual({ purged: 1, failed: false });
+      expect(await sweeper.tick()).toBeNull();
       await sweeper.stop();
+      expect(await pendingOf([old!, young!])).toHaveLength(2);
+      // The daily job with only this step on (the other steps are seams; their own suites cover them).
+      const result = await runDailyRetentionCycle(
+        {
+          runtimeDataSource: dataSource,
+          lockDataSource: dataSource,
+          tenantContext: tenantContext as never,
+          runTokenCleanup: (async () => ({ refreshTokensDeleted: 0, passwordResetTokensDeleted: 0, oauthTransactionsDeleted: 0, batches: 0, capHit: false, steps: [] })) as never,
+          runOutboxRetention: (async () => ({ ran: false, skipped: 'disabled', rows: {}, scopes: 0, truncated: 0 })) as never,
+        },
+        {
+          batchPauseMs: 0,
+          outbox: { enabled: false, mode: 'report', days: { email_outbox: 30, push_delivery: 30, realtime_event: 7, worker_event: 30 }, batchSize: 1000, maxBatchesPerScope: 1 },
+          aiMode: 'off',
+          auditShipPurge: true,
+        },
+      );
+      expect(result.steps.find((s) => s.step === 'audit-ship-unshipped')).toEqual({ step: 'audit-ship-unshipped', status: 'ran', mode: 'purge', rows: { audit_ship_pending: 1 }, batches: 1, capped: false });
       expect((await pendingOf([old!, young!])).map((p) => p.row_id)).toEqual([young]);
       const kept = await admin.query<Array<{ id: string }>>(`SELECT id::text AS id FROM core.audit_log WHERE id = ANY ($1::uuid[]) ORDER BY id`, [[old, young]]);
       expect(kept.map((r) => r.id)).toEqual([old!, young!].sort());
