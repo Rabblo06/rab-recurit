@@ -1,7 +1,6 @@
 import 'reflect-metadata';
 import { Client } from 'pg';
 
-import { VenueManagerStaffWorkerScan1786724000000 } from '../../database/typeorm/core/migrations/1786724000000-VenueManagerStaffWorkerScan';
 import { WorkspaceVenueManagerStaffWorkerScan1786724010000 } from '../../database/typeorm/core/migrations/1786724010000-WorkspaceVenueManagerStaffWorkerScan';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
@@ -19,23 +18,26 @@ import { STAFF_WRITE_GUARD } from '../../engine/core-modules/upgrade/upgrade-com
 import {
   VENUE_MANAGER_STAFF_WORKER_SCAN,
   VENUE_MANAGER_STAFF_WORKER_SCAN_USING,
+  venueManagerStaffWorkerScanDownSql,
   workspaceVenueManagerStaffWorkerScanSql,
 } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/venue-manager-staff-worker-scan';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * #334 review L4 (owner-approved policy SQL, §72; throwaway databases only): VenueManagerStaffWorkerScan1786724000000 (core),
  * `0.8.0_VenueManagerStaffWorkerScan_1786724010000` (structure level 30) and WorkspaceVenueManagerStaffWorkerScan1786724010000.
  * Proves: the level-30 fingerprint (`[l30-fp]` prints the measured value); the runner upgrade from level 29 (idempotent) and both
- * provisioners build the same level-30 schema (48 policies, verify clean); the policy as the RUNTIME login on core and on a
+ * provisioners build the same level-30 schema (48 policies, verify clean); the policy as the RUNTIME login on a
  * workspace copy: the Worker bound to (organisation, workspace) reads that workspace's team-pool rows and nothing else, a
  * session without rab.actor_type = 'worker' reads none, no tenant context reads none, the Worker writes nothing; the
- * migrations' core-state, predecessor and down() guards.
+ * migrations' down() guards.
+ * §84 C5 (DropCoreWorkspaceCopies1786724500000) dropped core.venue_manager_staff with its policies: the core-copy cases (the
+ * policy on core, the core migration's down()/up(), the workspace migration's up() core-state and predecessor refusals, which
+ * read core.venue_manager_staff first) have no table left to run on and are replaced by the check that the core copy is gone.
  */
 jest.setTimeout(900_000);
 
@@ -128,9 +130,7 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     await app?.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]).catch(() => undefined);
     for (const ws of created) {
       await admin.query('DELETE FROM core.upgrade_migration WHERE workspace_id = $1', [ws.id]).catch(() => undefined);
-      await admin.query('DELETE FROM core.venue_manager_staff WHERE organisation_id = $1', [ws.org]).catch(() => undefined);
       await dropWorkspaceSchema(admin, ws.schema).catch(() => undefined);
-      await admin.query('DELETE FROM core.staff_profile WHERE organisation_id = $1', [ws.org]).catch(() => undefined);
       await admin.query('DELETE FROM core.manager_profile WHERE organisation_id = $1', [ws.org]).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [ws.id]).catch(() => undefined);
     }
@@ -138,12 +138,12 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     await admin?.end();
   });
 
-  it('the command is level 30 of this code: additive (no drop), a v2 fingerprint declared, its own provision literal; the core copy carries the approved policy', async () => {
+  it('the command is level 30 of this code: additive (no drop), a v2 fingerprint declared, its own provision literal; the core copy is gone (§84 C5)', async () => {
     expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(30);
     expect(VENUE_MANAGER_STAFF_WORKER_SCAN.structure).toMatchObject({ level: 30, provisionFunctionLiteral: 'db:provision_workspace@WorkspaceVenueManagerStaffWorkerScan1786724010000' });
     expect(VENUE_MANAGER_STAFF_WORKER_SCAN.structure?.mayDrop).toBeUndefined();
     expect(declaredFingerprint(30, workspaceFingerprintMajor())).toMatch(/^[0-9a-f]{64}$/);
-    expect(await policyOf('core')).toEqual(EXPECTED_POLICY);
+    expect((await admin.query(`SELECT pg_catalog.to_regclass('core.venue_manager_staff') AS r`)).rows[0].r).toBeNull();
   });
 
   it('measures the level-30 v2 fingerprint of this major (the command SQL on a level-29 workspace, as crewflow, twice)', async () => {
@@ -219,11 +219,11 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
   });
 
   /**
-   * The team pool of one Venue Manager in `schema` ('core' or the workspace schema of `w`): one staff member in the pool, one
-   * outside it. Seeded as the superuser.
+   * The team pool of one Venue Manager in the workspace schema of `w`: one staff member in the pool, one outside it. Seeded
+   * as the superuser.
    */
   const seedPool = async (w: SeededWorkspace, schema: string, tag: string) => {
-    const q = schema === 'core' ? 'core' : `"${schema}"`;
+    const q = `"${schema}"`;
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     const user = (k: string) =>
       one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'Vms', $3, 'active') RETURNING id`, [w.org, `vms-${tag}-${k}@vms.invalid`, k]);
@@ -253,7 +253,7 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     }
   };
 
-  for (const copy of ['core', 'workspace'] as const) {
+  for (const copy of ['workspace'] as const) {
     describe(`the policy on the ${copy} copy, as the runtime login`, () => {
       let w: SeededWorkspace;
       let other: SeededWorkspace;
@@ -265,9 +265,9 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
       beforeAll(async () => {
         w = await make(`${copy}-a`, 'sql');
         other = await make(`${copy}-b`, 'sql');
-        schema = copy === 'core' ? 'core' : w.schema;
+        schema = w.schema;
         pool = await seedPool(w, schema, `${copy}-a-${SFX}`);
-        otherPool = await seedPool(other, copy === 'core' ? 'core' : other.schema, `${copy}-b-${SFX}`);
+        otherPool = await seedPool(other, other.schema, `${copy}-b-${SFX}`);
       });
 
       it('the runtime login is crewflow_owner (no SUPERUSER / BYPASSRLS)', async () => {
@@ -282,8 +282,7 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
       it('never another workspace or organisation: the Worker bound to the other workspace never reads this one', async () => {
         const rows = await asApp({ org: other.org, ws: other.id, actor: 'worker' }, read);
         expect(rows.map((r) => r.staff_profile_id)).not.toContain(pool.inPool);
-        if (copy === 'core') expect(rows).toEqual([{ staff_profile_id: otherPool.inPool, manager_profile_id: otherPool.vm, workspace_id: other.id }]);
-        else expect(rows).toEqual([]); // the other workspace's rows live in its own schema; this schema's are refused
+        expect(rows).toEqual([]); // the other workspace's rows live in its own schema; this schema's are refused
         expect(await asApp({ org: other.org, ws: w.id, actor: 'worker' }, read)).toEqual([]); // org mismatch
       });
 
@@ -314,20 +313,7 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     });
   }
 
-  it('up() refuses a provision body that is not the level-29 predecessor, and a core policy that is not in place; down() refuses while a level-30 workspace exists', async () => {
-    await admin.query('BEGIN');
-    try {
-      await expect(new WorkspaceVenueManagerStaffWorkerScan1786724010000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    await admin.query('BEGIN');
-    try {
-      await admin.query('DROP POLICY venue_manager_staff_worker_scan ON core.venue_manager_staff');
-      await expect(new WorkspaceVenueManagerStaffWorkerScan1786724010000().up(runnerOf(admin))).rejects.toThrow(/core.venue_manager_staff is not VenueManagerStaffWorkerScan1786724000000's state/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
+  it('down() refuses while a level-30 workspace exists (up() cannot re-run: §84 C5 dropped the core table it checks)', async () => {
     await make('down', 'level30');
     await admin.query('BEGIN');
     try {
@@ -337,36 +323,27 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     }
   });
 
-  it('down() with no level-30 workspace left (rolled back) restores the level-29 provision body and the level-28 verify body; up() restores level 30', async () => {
+  it('down() with no level-30 workspace left (rolled back) restores the level-29 provision body and the level-28 verify body', async () => {
     const prosrc = async (fn: string) => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = $1::regprocedure`, [fn])).rows[0].prosrc as string;
     const [provBefore, verifyBefore] = [await prosrc('core.provision_workspace(uuid)'), await prosrc('core.verify_workspace_schema_v1(uuid)')];
     await admin.query('BEGIN');
     try {
-      await takeAttendanceLevelsDownTo(admin, 29);
+      // The owner-run rollback of level 30: every workspace schema back to level 29, then the migration's own down().
+      const schemas = (
+        await admin.query(
+          `SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relname = 'venue_manager_staff' AND c.relkind = 'r'`,
+        )
+      ).rows.map((r) => String(r.nspname));
+      for (const s of schemas) await admin.query(venueManagerStaffWorkerScanDownSql(s));
+      await new WorkspaceVenueManagerStaffWorkerScan1786724010000().down(runnerOf(admin));
       expect((await admin.query(LEVEL_30_WORKSPACES_SQL)).rows[0].n).toBe(0);
       expect((await prosrc('core.provision_workspace(uuid)')).includes(STAFF_WRITE_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
       expect(await prosrc('core.provision_workspace(uuid)')).not.toContain('venue_manager_staff_worker_scan');
       expect(await prosrc('core.verify_workspace_schema_v1(uuid)')).toContain("IF v_pol <> 47 THEN RETURN 'policy count'; END IF;");
-      await new WorkspaceVenueManagerStaffWorkerScan1786724010000().up(runnerOf(admin));
-      expect((await prosrc('core.provision_workspace(uuid)')).includes(VENUE_MANAGER_STAFF_WORKER_SCAN.structure!.provisionFunctionLiteral!)).toBe(true);
     } finally {
       await admin.query('ROLLBACK');
     }
     expect(await prosrc('core.provision_workspace(uuid)')).toBe(provBefore);
     expect(await prosrc('core.verify_workspace_schema_v1(uuid)')).toBe(verifyBefore);
-  });
-
-  it('the core migration: down() drops exactly the policy, up() puts the approved one back (idempotently; rolled back)', async () => {
-    await admin.query('BEGIN');
-    try {
-      await new VenueManagerStaffWorkerScan1786724000000().down(runnerOf(admin));
-      expect(await policyOf('core')).toEqual([]);
-      await new VenueManagerStaffWorkerScan1786724000000().up(runnerOf(admin));
-      await new VenueManagerStaffWorkerScan1786724000000().up(runnerOf(admin));
-      expect(await policyOf('core')).toEqual(EXPECTED_POLICY);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect(await policyOf('core')).toEqual(EXPECTED_POLICY);
   });
 });

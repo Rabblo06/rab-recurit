@@ -9,7 +9,6 @@ import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspac
 import { pgClientRunner, WorkspaceSchemaMigrator } from '../../database/typeorm/workspace-schema/workspace-schema-migrator';
 import { dropWorkspaceSchema, ledgerOf, provisionLegacyV14, provisionServerPath, registryOf, SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { withCutoverInactive } from './helpers/hws-fixtures';
 
 /**
  * Waves 4+5 lane DB5 (schema owner): abuse-case and no-context tests for every object in docs/evidence/w45-db5/CONTRACT.md,
@@ -43,7 +42,6 @@ const spq = async (c: Client, sql: string, params?: unknown[]): Promise<string> 
 };
 
 describeIfDb('waves 4+5 lane DB5 schema contract', () => {
-  let restoreCutover: (() => Promise<void>) | undefined;
   const { adminUrl, appUrl } = RUN ? resolveIntegrationTestDatabase(process.env) : ({} as never);
   const sfx = Math.random().toString(36).slice(2, 8);
   let admin: Client;
@@ -122,13 +120,9 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     // D4: the fingerprint table follows the server's major (PG16 and PG18 differ), exactly as the runner selects it; the
     // migrator in this process and the assertions below then read the same table.
     await selectWorkspaceFingerprintsForServer(async (sql) => (await admin.query(sql)).rows);
-    // Release 0.7.0, why pre-cutover: this schema contract is asserted on the core copies as well as every workspace schema
-    // (archive pair CHECKs, money CHECKs written into core); an activated database makes core read-only. Sentinel restored after.
-    restoreCutover = await withCutoverInactive({ query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows });
   });
 
   afterAll(async () => {
-    await restoreCutover?.();
     for (const c of clients) await c.end().catch(() => undefined);
     // Leave no fake (undecryptable) TOTP secrets behind for suites that scan every encrypted value (secret:rotate).
     await admin.query(
@@ -541,8 +535,8 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     let role: string;
     beforeAll(async () => {
       ws = await readyWorkspace('a');
-      venue = (await admin.query(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Hall', $3) RETURNING id`, [ws.org, ws.id, ws.owner])).rows[0].id;
-      role = (await admin.query(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender') RETURNING id`, [ws.org, ws.id])).rows[0].id;
+      venue = (await admin.query(`INSERT INTO "${ws.schema}".venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Hall', $3) RETURNING id`, [ws.org, ws.id, ws.owner])).rows[0].id;
+      role = (await admin.query(`INSERT INTO "${ws.schema}".job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender') RETURNING id`, [ws.org, ws.id])).rows[0].id;
       // The venue writes below run as the workspace's manager, as VenueService.archive / restore do (a user with venue.edit,
       // never a session with no user): the ATT-REF-01 staff write guard refuses a venue write from a session with no user
       // that is not the Worker.
@@ -550,22 +544,22 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
     });
     const shift = async (status: string) =>
       (await admin.query(
-        `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, created_by, status)
+        `INSERT INTO "${ws.schema}".shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, created_by, status)
          VALUES ($1, $2, $3, $4, now() + interval '1 day', now() + interval '1 day 4 hours', 1, 1200, $5, $6) RETURNING id`,
         [ws.org, ws.id, venue, role, ws.owner, status],
       )).rows[0].id as string;
 
-    it('archive is a named pair: both columns or neither (23514), in core and in every workspace schema', async () => {
-      expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_at = now() WHERE id = $1', [venue]))).toBe('23514');
-      expect(await sqlstateOf(admin.query('UPDATE core.venue SET archived_by = $2 WHERE id = $1', [venue, ws.owner]))).toBe('23514');
+    it('archive is a named pair: both columns or neither (23514), in every workspace schema', async () => {
+      expect(await sqlstateOf(admin.query(`UPDATE "${ws.schema}".venue SET archived_at = now() WHERE id = $1`, [venue]))).toBe('23514');
+      expect(await sqlstateOf(admin.query(`UPDATE "${ws.schema}".venue SET archived_by = $2 WHERE id = $1`, [venue, ws.owner]))).toBe('23514');
       const n = await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) =>
-        (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, ws.owner])).rowCount);
+        (await c.query(`UPDATE "${ws.schema}".venue SET archived_at = now(), archived_by = $2 WHERE id = $1`, [venue, ws.owner])).rowCount);
       expect(n).toBe(1);
       // Another tenant cannot archive it (zero rows, not an error).
       const other = await newOrgUser('arch-b');
-      expect(await asApp({ org: other.org }, async (c) => (await c.query('UPDATE core.venue SET archived_at = now(), archived_by = $2 WHERE id = $1', [venue, other.user])).rowCount)).toBe(0);
+      expect(await asApp({ org: other.org }, async (c) => (await c.query(`UPDATE "${ws.schema}".venue SET archived_at = now(), archived_by = $2 WHERE id = $1`, [venue, other.user])).rowCount)).toBe(0);
       // Restore.
-      expect(await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) => (await c.query('UPDATE core.venue SET archived_at = NULL, archived_by = NULL WHERE id = $1', [venue])).rowCount)).toBe(1);
+      expect(await asApp({ org: ws.org, ws: ws.id, uid: ws.owner }, async (c) => (await c.query(`UPDATE "${ws.schema}".venue SET archived_at = NULL, archived_by = NULL WHERE id = $1`, [venue])).rowCount)).toBe(1);
       const wsChecks = (await admin.query(
         `SELECT conrelid::regclass::text AS t, conname FROM pg_constraint WHERE connamespace = $1::regnamespace AND conname LIKE '%archived%' ORDER BY 1, 2`,
         [ws.schema],
@@ -581,18 +575,18 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
 
     it('only draft shifts are archivable, and an archived draft cannot be published until restored', async () => {
       const open = await shift('open');
-      expect(await sqlstateOf(admin.query('UPDATE core.shift SET archived_at = now(), archived_by = $2 WHERE id = $1', [open, ws.owner]))).toBe('23514');
+      expect(await sqlstateOf(admin.query(`UPDATE "${ws.schema}".shift SET archived_at = now(), archived_by = $2 WHERE id = $1`, [open, ws.owner]))).toBe('23514');
       const draft = await shift('draft');
-      await admin.query('UPDATE core.shift SET archived_at = now(), archived_by = $2 WHERE id = $1', [draft, ws.owner]);
-      expect(await sqlstateOf(admin.query(`UPDATE core.shift SET status = 'open' WHERE id = $1`, [draft]))).toBe('23514');
-      await admin.query('UPDATE core.shift SET archived_at = NULL, archived_by = NULL WHERE id = $1', [draft]);
-      await admin.query(`UPDATE core.shift SET status = 'open' WHERE id = $1`, [draft]);
+      await admin.query(`UPDATE "${ws.schema}".shift SET archived_at = now(), archived_by = $2 WHERE id = $1`, [draft, ws.owner]);
+      expect(await sqlstateOf(admin.query(`UPDATE "${ws.schema}".shift SET status = 'open' WHERE id = $1`, [draft]))).toBe('23514');
+      await admin.query(`UPDATE "${ws.schema}".shift SET archived_at = NULL, archived_by = NULL WHERE id = $1`, [draft]);
+      await admin.query(`UPDATE "${ws.schema}".shift SET status = 'open' WHERE id = $1`, [draft]);
     });
 
     it('uniques stay total: an archived role keeps its name (create → 23505), so restore can never conflict', async () => {
-      await admin.query('UPDATE core.job_role SET archived_at = now(), archived_by = $2 WHERE id = $1', [role, ws.owner]);
-      expect(await sqlstateOf(admin.query(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender')`, [ws.org, ws.id]))).toBe('23505');
-      expect((await admin.query('UPDATE core.job_role SET archived_at = NULL, archived_by = NULL WHERE id = $1', [role])).rowCount).toBe(1);
+      await admin.query(`UPDATE "${ws.schema}".job_role SET archived_at = now(), archived_by = $2 WHERE id = $1`, [role, ws.owner]);
+      expect(await sqlstateOf(admin.query(`INSERT INTO "${ws.schema}".job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'Bartender')`, [ws.org, ws.id]))).toBe('23505');
+      expect((await admin.query(`UPDATE "${ws.schema}".job_role SET archived_at = NULL, archived_by = NULL WHERE id = $1`, [role])).rowCount).toBe(1);
     });
 
     it('no archive column exists on any payroll, payslip, attendance, report or audit table (core or workspace)', async () => {
@@ -604,11 +598,15 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
         [ws.schema],
       )).rows;
       expect(rows).toEqual([]);
-      const archivable = (await admin.query(
-        `SELECT DISTINCT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE a.attname = 'archived_at' AND NOT a.attisdropped AND n.nspname = 'core' AND c.relkind = 'r' ORDER BY 1`,
-      )).rows.map((r) => r.relname);
-      expect(archivable).toEqual(['job_role', 'manager_profile', 'shift', 'staff_profile', 'venue']);
+      const archivable = async (schema: string) =>
+        (await admin.query(
+          `SELECT DISTINCT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE a.attname = 'archived_at' AND NOT a.attisdropped AND n.nspname = $1 AND c.relkind = 'r' ORDER BY 1`,
+          [schema],
+        )).rows.map((r) => r.relname);
+      // §84 C5 dropped the core copies of job_role, shift, staff_profile and venue: their archive columns live in the workspace.
+      expect(await archivable('core')).toEqual(['manager_profile']);
+      expect(await archivable(ws.schema)).toEqual(['job_role', 'shift', 'staff_profile', 'venue']);
     });
 
     it('the migrated workspace is at the latest module with ledger rows and the expected fingerprint', async () => {
@@ -634,8 +632,8 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       ws = await readyWorkspace('s');
       other = await readyWorkspace('s2');
       await admin.query(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'Zoë', 'Brontë', 'active')`, [ws.org, `searchme-${sfx}@db5.invalid`]);
-      await admin.query(`INSERT INTO core.venue (organisation_id, workspace_id, name, client_name, created_by) VALUES ($1, $2, 'Café Ünïon', 'Société Générale', $3)`, [ws.org, ws.id, ws.owner]);
-      await admin.query(`INSERT INTO core.venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Café Ünïon', $3)`, [other.org, other.id, other.owner]);
+      await admin.query(`INSERT INTO "${ws.schema}".venue (organisation_id, workspace_id, name, client_name, created_by) VALUES ($1, $2, 'Café Ünïon', 'Société Générale', $3)`, [ws.org, ws.id, ws.owner]);
+      await admin.query(`INSERT INTO "${other.schema}".venue (organisation_id, workspace_id, name, created_by) VALUES ($1, $2, 'Café Ünïon', $3)`, [other.org, other.id, other.owner]);
     });
 
     it('accent-insensitive prefix search on names; another tenant and no context see nothing; email never matches', async () => {
@@ -645,10 +643,10 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       expect((await asApp({ org: ws.org }, async (c) => (await c.query(q, [`searchme`])).rows)).length).toBe(0);
       expect((await asApp({ org: other.org }, async (c) => (await c.query(q, ['zoe'])).rows)).length).toBe(0);
       expect((await asApp({}, async (c) => (await c.query(q, ['zoe'])).rows)).length).toBe(0);
-      const vq = `SELECT name FROM core.venue WHERE core.immutable_unaccent(lower(name)) LIKE '%' || core.immutable_unaccent(lower($1)) || '%'`;
+      const vq = `SELECT name FROM "${ws.schema}".venue WHERE core.immutable_unaccent(lower(name)) LIKE '%' || core.immutable_unaccent(lower($1)) || '%'`;
       expect((await asApp({ org: ws.org, ws: ws.id }, async (c) => (await c.query(vq, ['cafe un'])).rows)).length).toBe(1);
       expect((await asApp({ org: ws.org, ws: ws.id }, async (c) =>
-        (await c.query(`SELECT 1 FROM core.venue WHERE search_vector @@ to_tsquery('pg_catalog.simple', 'societe:*')`)).rows)).length).toBe(1);
+        (await c.query(`SELECT 1 FROM "${ws.schema}".venue WHERE search_vector @@ to_tsquery('pg_catalog.simple', 'societe:*')`)).rows)).length).toBe(1);
     });
 
     it('the planner can use the GIN indexes for the exact contract expressions (seq scans disabled)', async () => {
@@ -660,7 +658,7 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
         return r;
       };
       expect(await plan(`SELECT id FROM core."user" WHERE search_vector @@ to_tsquery('pg_catalog.simple', 'zoe:*')`)).toContain('user_search_vector_idx');
-      expect(await plan(`SELECT id FROM core.venue WHERE core.immutable_unaccent(lower(name)) LIKE '%cafe%'`)).toContain('venue_name_trgm_idx');
+      expect(await plan(`SELECT id FROM "${ws.schema}".venue WHERE core.immutable_unaccent(lower(name)) LIKE '%cafe%'`)).toContain('venue_name_trgm_idx');
       expect(await plan(`SELECT id FROM ${ws.schema}.staff_profile WHERE lower(staff_ref) LIKE '%s00%'`)).toContain('staff_profile_staff_ref_trgm_idx');
       expect(await plan(`SELECT id FROM ${ws.schema}.shift WHERE search_vector @@ to_tsquery('pg_catalog.simple', 'dock:*')`)).toContain('shift_search_vector_idx');
     });

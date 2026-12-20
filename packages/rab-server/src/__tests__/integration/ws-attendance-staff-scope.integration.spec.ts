@@ -5,21 +5,16 @@ import { Client } from 'pg';
 import { WorkspaceAttendanceStaffScope1786722120000 } from '../../database/typeorm/core/migrations/1786722120000-WorkspaceAttendanceStaffScope';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
-import { LEVEL_25_WORKSPACES_SQL } from '../../database/typeorm/workspace-schema/structure-level-25';
 import { CORE_ATTENDANCE_SCOPE_DEPARSED, CORE_CORRECTION_SCOPE_DEPARSED } from '../../database/typeorm/workspace-schema/attendance-staff-scope-sql';
-import { provisionWorkspaceFunctionLevelSql } from '../../database/typeorm/workspace-schema/structure-level-21';
-import { composeServerPathTemplateLevel24 } from '../../database/typeorm/workspace-schema/structure-level-24';
-import { moduleChecksum, modulesThrough } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
 import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
-import { ATTENDANCE_STAFF_SCOPE, attendanceCorrectionTenantOnlySql, attendanceTenantOnlySql, workspaceAttendanceScopeSql } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
+import { ATTENDANCE_STAFF_SCOPE, workspaceAttendanceScopeSql } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
 import { STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-shift-team-multi-role';
 import { STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-workspace-required-validate';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -371,67 +366,16 @@ describeIfDb('M4 §11: attendance staff-own-or-manager RLS predicate, structure 
     });
   });
 
-  it('up() refuses a provision body that is not the level-24 predecessor, and refuses when the core policies are not #305 ones', async () => {
-    await admin.query('BEGIN');
-    try {
-      await expect(new WorkspaceAttendanceStaffScope1786722120000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    await admin.query('BEGIN');
-    try {
-      await admin.query(attendanceCorrectionTenantOnlySql('core'));
-      await expect(new WorkspaceAttendanceStaffScope1786722120000().up(runnerOf(admin))).rejects.toThrow(/is not the AttendanceStaffScopeRls1786722100000 predicate/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-  });
-
   it('down() refuses while a level-25 workspace exists (nothing changed)', async () => {
     await make('down', 'level25');
     const body = async () => (await admin.query(`SELECT md5(prosrc) AS h FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows;
     const before = await body();
     await admin.query('BEGIN');
     try {
-      await takeAttendanceLevelsDownTo(admin, 25);
       await expect(new WorkspaceAttendanceStaffScope1786722120000().down(runnerOf(admin))).rejects.toThrow(/down\(\) refused: \d+ workspace schema\(s\) are at structure level 25/);
     } finally {
       await admin.query('ROLLBACK');
     }
     expect(await body()).toEqual(before);
-  });
-
-  it('down() with no level-25 workspace left (rolled back) restores the level-24 body and leaves the core policies alone; up() restores level 25', async () => {
-    const migration = new WorkspaceAttendanceStaffScope1786722120000();
-    const prosrc = async () => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows[0].prosrc as string;
-    const corePolicies = async () =>
-      (await admin.query(`SELECT polname, md5(pg_get_expr(polqual, polrelid)) AS h FROM pg_policy WHERE polrelid IN ('core.attendance'::regclass, 'core.attendance_correction'::regclass) ORDER BY 1`)).rows;
-    const s24 = STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE.structure!;
-    const level24Body = (() => {
-      const modules = modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) }));
-      const sql = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel24(), modules, 24, s24.fingerprints[workspaceFingerprintMajor()]!, s24.provisionFunctionLiteral!);
-      return sql.slice(sql.indexOf('AS $provision$') + 'AS $provision$'.length, sql.lastIndexOf('$provision$'));
-    })();
-    const before = { body: await prosrc(), core: await corePolicies() };
-    await admin.query('BEGIN');
-    try {
-      await takeAttendanceLevelsDownTo(admin, 25);
-      const { rows } = await admin.query(
-        `SELECT DISTINCT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relname = 'attendance' AND c.relkind = 'r'`,
-      );
-      for (const r of rows as Array<{ nspname: string }>) {
-        await admin.query(attendanceTenantOnlySql(r.nspname));
-        await admin.query(attendanceCorrectionTenantOnlySql(r.nspname));
-      }
-      expect((await admin.query(LEVEL_25_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      await migration.down(runnerOf(admin));
-      expect(await prosrc()).toBe(level24Body);
-      expect(await corePolicies()).toEqual(before.core);
-      await migration.up(runnerOf(admin));
-      expect((await prosrc()).includes(ATTENDANCE_STAFF_SCOPE.structure!.provisionFunctionLiteral!)).toBe(true);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect({ body: await prosrc(), core: await corePolicies() }).toEqual(before);
   });
 });

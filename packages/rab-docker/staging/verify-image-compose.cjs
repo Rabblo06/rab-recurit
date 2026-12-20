@@ -77,7 +77,7 @@ const RUNTIME_KEYS = [
  * 2026-11-20) is compared in the reference render only (both files commit ${AI_ENABLED:-false}, so both render false there);
  * in the deployed model it is the operator's compose.env value: exactly true or false, the same on both services.
  */
-const PINNED_ENV = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'AI_ENABLED', 'CREWFLOW_HWS_CUTOVER_BACKUP_MARKER', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX',
+const PINNED_ENV = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'AI_ENABLED', 'STORAGE_DRIVER', 'STORAGE_KEY_PREFIX',
   'S3_FORCE_PATH_STYLE', 'S3_SERVER_SIDE_ENCRYPTION', 'CREWFLOW_PROVISIONER_ENABLED',
   'PG_POOL_MAX_CONNECTIONS', 'WORKER_SCHEDULER', 'CREWFLOW_MIGRATE_ON_START', 'CREWFLOW_MIGRATION_APPROVAL_MODE',
   'DISABLE_DB_MIGRATIONS', 'DISABLE_CRON_JOBS_REGISTRATION',
@@ -402,14 +402,10 @@ const envOf = (svc) => svc?.environment ?? {};
 const baseName = (p) => String(p).split(/[\\/]/).pop();
 /** The one bind every app service has: the PostgreSQL CA, read-only (verify-full). */
 const caMount = (v) => v.type === 'bind' && v.target === '/run/crewflow/pg-ca.crt' && v.read_only === true;
-/**
- * Release 0.7.0 (Part C3): rab-api's HWS cutover backup directory, read-only. Like the CA, its SOURCE is the operator's
- * (CREWFLOW_HWS_CUTOVER_BACKUP_DIR in compose.env; /dev/null when unset), so only the target and read-only are compared: a
- * writable one is not this mount and still fails the comparison.
- */
-const backupMount = (name, v) => name === 'rab-api' && v.type === 'bind' && v.target === '/run/crewflow/hws-cutover-backup' && v.read_only === true;
+// §84 C5: the 0.7.0 HWS cutover backup bind (rab-api) is gone with the copying cutover; any such bind now fails the volume
+// comparison like every other extra mount.
 const withoutCa = (vols, name = null) => {
-  const rest = (vols ?? []).filter((v) => !caMount(v) && !backupMount(name, v));
+  const rest = (vols ?? []).filter((v) => !caMount(v));
   return rest.length ? rest : undefined;
 };
 /**
@@ -753,8 +749,6 @@ function hostBindProblems(services, where, rootDir) {
   return out;
 }
 
-const HWS_CUTOVER_BACKUP_TARGET = '/run/crewflow/hws-cutover-backup';
-
 /**
  * Part C4 (owner decision 2026-12-11): HWS_RUNTIME_ENABLED is retired. One schema per workspace is the only mode and every
  * process (API, Worker, provisioner) refuses to start while the variable is set, whatever its value ("true" included). So
@@ -779,90 +773,11 @@ function retiredHwsSwitchProblems(services, where) {
   return out;
 }
 
-/**
- * Security review of the 0.7.0 release PR, L2 (+ re-check R1): the rab-api HWS cutover backup bind. Its source is the
- * operator's (CREWFLOW_HWS_CUTOVER_BACKUP_DIR) and must be exactly /dev/null (unset), or an existing directory that:
- *   - is not the project directory, CREWFLOW_SECRETS_DIR, a service env file's directory or a --env-file's directory (nor an
- *     ancestor of one);
- *   - is not under /etc, /root, /home, /proc, /sys, /dev, /tmp or /boot;
- *   - holds only regular files (no symlink, no directory) named marker.json or *.dump.
- * Read-only is enforced by the volume comparison. Pure apart from realpath / stat / readdir.
- */
-function backupBindProblems(services, { projectDirectory = null, secretsDir = null, envFiles = [] } = {}, where = '') {
-  const out = [];
-  const api = services?.['rab-api'];
-  const norm = (p) => {
-    let x = String(p ?? '').replace(/\\/g, '/');
-    // A POSIX absolute path (the deploy host); a drive-letter path only so the suite also runs on a developer's Windows host.
-    if (!x.startsWith('/') && !/^[A-Za-z]:\//.test(x)) return null;
-    try {
-      x = fs.realpathSync(x);
-    } catch {
-      /* judged as written */
-    }
-    return path.posix.normalize(x.replace(/\\/g, '/')).replace(/\/+$/, '') || '/';
-  };
-  for (const v of Array.isArray(api?.volumes) ? api.volumes : []) {
-    if (v?.target !== HWS_CUTOVER_BACKUP_TARGET) continue;
-    if (v.type !== 'bind') {
-      out.push(`rab-api: the HWS cutover backup mount must be a bind${where}`);
-      continue;
-    }
-    const raw = String(v.source ?? '');
-    if (raw === '/dev/null') continue;
-    const source = norm(raw);
-    if (!source) {
-      out.push(`rab-api: the HWS cutover backup directory must be an absolute path${where}`);
-      continue;
-    }
-    let isDir = false;
-    try {
-      isDir = fs.statSync(source).isDirectory();
-    } catch {
-      isDir = false;
-    }
-    if (!isDir) out.push(`rab-api: the HWS cutover backup source is neither /dev/null nor an existing directory${where}`);
-    const under = (dir) => source === dir || source.startsWith(`${dir}/`);
-    for (const dir of ['/etc', '/root', '/home', '/proc', '/sys', '/dev', '/tmp', '/boot']) if (under(dir)) out.push(`rab-api: the HWS cutover backup directory is under ${dir}${where}`);
-    if (isDir) {
-      // Re-check R1: only the dump(s) and the marker; nothing else of the host is exposed through this mount.
-      let entries = [];
-      try {
-        entries = fs.readdirSync(source, { withFileTypes: true });
-      } catch {
-        out.push(`rab-api: the HWS cutover backup directory cannot be listed${where}`);
-      }
-      const stray = entries.filter((e) => !e.isFile() || !(e.name === 'marker.json' || /\.dump$/.test(e.name)));
-      if (stray.length) out.push(`rab-api: the HWS cutover backup directory holds something other than regular marker.json / *.dump files (${stray.length} entr${stray.length === 1 ? 'y' : 'ies'})${where}`);
-    }
-    if (source === '/') out.push(`rab-api: the HWS cutover backup directory is the host root${where}`);
-    const envDirs = [];
-    for (const svc of Object.values(services ?? {})) {
-      for (const e of svc?.env_file ?? []) {
-        const file = norm(typeof e === 'string' ? e : e?.path);
-        if (file) envDirs.push(path.posix.dirname(file));
-      }
-    }
-    const protectedDirs = [
-      ['the project directory', norm(projectDirectory)],
-      ['CREWFLOW_SECRETS_DIR', norm(secretsDir)],
-      ...envDirs.map((d) => ['an env file directory', d]),
-      ...(envFiles ?? []).map((f) => norm(f)).filter(Boolean).map((f) => ['an --env-file directory', path.posix.dirname(f)]),
-    ];
-    for (const [label, dir] of protectedDirs) {
-      if (!dir) continue;
-      if (dir === source || dir.startsWith(source === '/' ? '/' : `${source}/`)) out.push(`rab-api: the HWS cutover backup directory is ${label} or an ancestor of it${where}`);
-    }
-  }
-  return out;
-}
-
 function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = undefined, projectDirectory = null, secretsDir = null, envFiles = [] } = {}) {
   const problems = [];
   const fail = (m) => problems.push(m);
   const services = merged?.services ?? {};
   for (const pr of retiredHwsSwitchProblems(services, ' in the deployed model')) fail(pr);
-  for (const pr of backupBindProblems(services, { projectDirectory, secretsDir, envFiles }, ' in the deployed model')) fail(pr);
   // Credential isolation in the deployed model (the same rules checkVariant applies to the committed file).
   for (const name of ['rab-api', 'rab-worker']) {
     const svc = services[name];
@@ -1243,5 +1158,5 @@ if (require.main === module) {
 }
 
 module.exports = {
-  retiredHwsSwitchProblems, backupBindProblems,
+  retiredHwsSwitchProblems,
   NOT_THE_APP_LOGIN, PINNED_ENV, BLANK_IS_UNSET_PINNED_ENV, pinnedEnvValue, DB_SERVICE, DB_SETUP_SERVICE, DB_HARDEN_SERVICE, ADMIN_SERVICES, PID1_ENTRYPOINTS, optionAProblems, dbHardenProblems, pid1Problems, checkVariant, checkResolvedImages, checkDeployment, DIGEST_REF, RUNTIME_KEYS, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, featureSweepProblems, composeEnvValue, readEnvFileKeys, pgCaFileEnvironmentProblems, SENTINEL_MIGRATOR_PW, SENTINEL_OPS_PW, SENTINEL_OWNER_PW, renderModels, staticMode };

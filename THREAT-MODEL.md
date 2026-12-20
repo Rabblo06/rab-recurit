@@ -14026,6 +14026,65 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `w5-timeline-field-permissions`.
 ## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
+## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724500000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
+- **Problem:** after C4 nothing served workspace business data from `core`, but the 23 `core` copies of the workspace
+  tables, `core.hws_backfill_checkpoint` and nine cutover functions that read or fenced them were still in every database.
+  A dormant copy of payroll, attendance and staff data is a second place for a bug, a stale grant or a misdirected
+  `search_path` to read or write tenant rows, and every code path that still visited it (hard user delete, invite
+  cleanup, test helpers, cost scripts) kept that second path alive.
+- **Change (migration):** `DropCoreWorkspaceCopies1786724500000` (SQL in `drop-core-workspace-copies-sql.ts`) locks all 23,
+  turns FORCE off so the owner's count sees every row, and **refuses, dropping nothing, while any of the 23 holds a row a
+  verified 0.7.0 cutover did not cover** (owner's rule (b)): any row without the 0.7.0 activation, a row of a workspace
+  whose cutover state is not `verified` (`user_note`: of an organisation with any workspace not verified), and any row of
+  `attendance_break` / `attendance_sync_receipt` (created after the cutover). Message: "this database still holds
+  pre-HWS data: run the 0.7.0 cutover first" (owner's exact text). An empty database, and one whose every workspace was
+  cut over and verified, drops (the copied rows go with the tables). It also refuses while
+  `core.worker_dispatch_pointer` holds a statement pointer whose source is `core` (counted as `rab_secure_owner`). Then
+  it drops the 23 `RESTRICT` (an unexpected dependant fails the migration instead of cascading), the seven `crewflow`
+  and two secure-owner cutover functions, and the checkpoint table, and self-checks the end state and the secure-owner
+  invariants. `down()` refuses: there is nothing to restore.
+- **Change (code):** the 0.7.0 `HwsCutover` step keeps its name (a fresh install replays it) and only checks that the
+  copies no longer exist (`to_regclass`; it reads none of them); `CORE_COPIES_PRESENT` refuses, fail closed, before any
+  activation write. Its backup marker, copy-table list, FK graph and note mapping are deleted, and so are the compose
+  backup bind (`CREWFLOW_HWS_CUTOVER_BACKUP_DIR` / `_MARKER`) and its verifier rules. The hard user delete
+  (`user-deletion.service.ts`) and the Worker's invite cleanup (`account-invite-cleanup.job.ts`) no longer visit `core`
+  for workspace tables: each workspace's rows are checked only in its own READY schema, and a schema that is not READY
+  still makes the delete unverifiable (soft delete instead). Global search (`search.service.ts`) and the dashboard counters
+  (`dashboard.service.ts`) run in a context bound to `core` for a caller with no workspace (Decision 101); they now skip
+  the workspace tables there (search: no staff, shift, offer or venue results; dashboard: those counters 0), which is
+  exactly what the RLS on the dropped copies returned, instead of failing with 42P01 (500). Owner decision 2026-12-12: the
+  empty result and zero counters stay, and each logs a warning with the user id and the route only (no name, no email). `PAYROLL_GUARD_PREDEPLOY_COUNT_SQL` and
+  `audit-null-workspace-staff.sql` (core-only operator queries) are deleted.
+- **Threats considered:** (1) data loss by dropping copies that still hold the only copy of a workspace's rows: the
+  migration counts after NO FORCE as the owner and refuses on a single row that no verified workspace cutover covers
+  (the cutover compared every copied row in both directions before it marked a workspace verified, and fenced the copies
+  read-only after it); the drop is RESTRICT. (2) A pending statement
+  job pointing at a dropped core row: refused (R4) until the pointer is gone. (3) An image with these changes started on a
+  database that never ran the 0.7.0 cutover: the migration refuses with the exact message, exit 66, the database is
+  unchanged. (4) The 0.7.0 cutover replayed after C5: it reads nothing and refuses while any copy exists. (5) Weakened
+  checks: the boot gate's FORCE spot list and the RLS gate now name tables that still exist (core spot tables and the
+  workspace grants compared with the reviewed template); no RLS policy is relaxed. (6) Hard delete missing history now
+  that `core` is skipped: `core` holds no workspace table, so there is nothing there to miss; the per-workspace READY
+  checks are unchanged.
+- **Residual / open:** `businessTables()` still falls back to `core` for a context with no workspace, which now names a
+  missing table (42P01: fails closed, never a disclosure). The workspace routes already refuse such a caller earlier
+  (`runInWorkspaceContext`, Decision 101's HTTP sweep sees no 5xx); search and the dashboard are handled above; any other
+  caller that reaches a workspace table without a workspace gets a 500, and a follow-up should refuse it earlier. The
+  published 0.7.0 image and its compose files are unchanged: a database that still needs the cutover takes 0.7.0 first
+  (release notes and runbook §4.7 updated). The nightly container suite `run-upgrade-with-data-tests.cjs` was already
+  failing on main (pre-HWS expectations) and is not fixed here.
+- **Tests:** NEW `c5-core-copies-dropped.integration.spec.ts` (§5.4: the 23 copies, the checkpoint table and the nine
+  functions are gone; the runtime login gets 42P01 reading or writing any of the 23 names and holds no privilege on them;
+  no function body or policy still names a dropped table); `upgrade-ledger` LU-17 (a seeded pre-HWS database: `deploy:prepare` and
+  `upgrade --force` both refuse with the exact message, nothing dropped, facts unchanged), LU-19 (rule (b): rows still in the
+  copies after a finished, verified cutover are dropped with them; one workspace not verified refuses), LU-18 (a core statement pointer
+  refuses, removing it lets C5 apply), FR-1 (fresh install applies C5); LU-2a/LU-16 follow the reduced cutover;
+  `hws-cutover.spec.ts`, `hws-c3-cutover`, the boot-gate and RLS-gate specs; `ceo-no-workspace-abuse-cases` (search and
+  dashboard for a CEO with no workspace: no 5xx, nothing leaked; the two warnings carry the user id and route only, and a
+  caller with a workspace logs none) and `sf6-search-scope`; about 85 integration and worker specs moved
+  from the core copies to the workspace schemas (no assertion loosened); core-only cases with no workspace equivalent are
+  deleted (`staff-write-guard`, `manager-venue-workspace-binding`, `attendance-levels-down` helper).
+
 - **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.
 - **102.1, submission (b):** `SchedulingService.submitRequest` now prices every per-person role (core.shift_staff_role) at
   submission with the same rule as approval and confirmation (`resolveRequestRolePayRate`: the venue rate in force on

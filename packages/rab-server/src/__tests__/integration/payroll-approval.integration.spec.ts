@@ -24,7 +24,7 @@ import { bookBeforeDeadline } from './helpers/book-before-deadline';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessTable } from './helpers/hws-fixtures';
+import { businessTable, readyBusinessTables } from './helpers/hws-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
 /**
@@ -780,8 +780,9 @@ describeIfDb('payroll approval (integration)', () => {
   });
 
   it('(10) a query with no tenant context bound returns zero rows', async () => {
-    const rows = await dataSource.manager.query(`SELECT * FROM core.payroll_record`);
-    expect(rows).toEqual([]);
+    for (const table of await readyBusinessTables(adminDataSource, 'payroll_record')) {
+      expect(await dataSource.manager.query(`SELECT * FROM ${table}`)).toEqual([]);
+    }
   });
 
   it('database backstops: no invented rows, no money edits, no deletes, no own-hours approval', async () => {

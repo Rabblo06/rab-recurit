@@ -148,10 +148,10 @@ describe('worker runtime cutover (integration)', () => {
     it('a worker context with the wrong organisation sees zero Staff rows', async () => {
       const attempt = () =>
         tenantContext.runInTenantContext(workerCtx(orgB.id, managerA.workspaceId!), (m) =>
-          m.query<Array<{ id: string }>>(`SELECT id FROM core.staff_profile`),
+          m.query<Array<{ id: string }>>(`SELECT id FROM ${businessTables(m).staff_profile}`),
         );
-      // Part C1: with HWS on, organisation B cannot even resolve workspace A's schema (the registry row is not visible to it),
-      // so the transaction is refused before any query (fail closed, 404). With HWS off the core copy shows zero rows.
+      // Part C1: organisation B cannot even resolve workspace A's schema (the registry row is not visible to it), so the
+      // transaction is refused before any query (fail closed, 404).
       await expect(attempt()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
     });
 
@@ -171,9 +171,10 @@ describe('worker runtime cutover (integration)', () => {
       expect((await bound(orgA.id)).map((r) => r.id)).toContain(staffA.profileId);
     });
 
-    it('a worker context with no workspace bound fails closed: zero Staff rows', async () => {
+    it('a worker context with no workspace bound fails closed: zero Staff rows (workspace A\'s own table read directly)', async () => {
+      // §84 C5: no core copy to fall back to; the workspace-less context reads A's schema by name and RLS shows nothing.
       const rows = await tenantContext.runInTenantContext(workerCtx(orgA.id, null), (m) =>
-        m.query<Array<{ id: string }>>(`SELECT id FROM core.staff_profile`),
+        m.query<Array<{ id: string }>>(`SELECT id FROM "${businessSchema(managerA.workspaceId!)}".staff_profile`),
       );
       expect(rows).toHaveLength(0);
     });

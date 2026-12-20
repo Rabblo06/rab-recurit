@@ -214,9 +214,7 @@ const RUN = integrationTestDatabaseReady();
   });
 
   it('missing context: the runtime role with no tenant bound sees zero Staff rows', async () => {
-    const rows = await appDs.query(`SELECT id FROM core.staff_profile`);
-    expect(rows).toHaveLength(0);
-    // Part C1: the workspace schemas hold the rows with HWS on; with no tenant bound they show none either.
+    // The workspace schemas hold the rows (§84 C5: no core copy); with no tenant bound they show none.
     for (const ws of [managerA.workspaceId!, managerB.workspaceId!]) {
       expect(await appDs.query(`SELECT id FROM ${businessTable(ws, 'staff_profile')}`)).toHaveLength(0);
     }
@@ -228,7 +226,7 @@ const RUN = integrationTestDatabaseReady();
     // unconditionally regardless of table ownership, which would make THIS specific assertion vacuous. `crewflow`
     // actually owns `staff_profile`, so it is the real "owner" FORCE must bind, per createCrewflowOwnerProbeDataSource's
     // own doc comment. Found live: this assertion returned every row (not 0) when run over the superuser connection.
-    for (const table of ['core.staff_profile', businessTable(managerA.workspaceId!, 'staff_profile')]) {
+    for (const table of [businessTable(managerA.workspaceId!, 'staff_profile')]) {
       const [{ n }] = await crewflowOwnerProbe.query(`SELECT count(*)::int AS n FROM ${table}`);
       expect(n).toBe(0);
       const forced = await owner.query(`SELECT relforcerowsecurity FROM pg_class WHERE oid = $1::regclass`, [table]);

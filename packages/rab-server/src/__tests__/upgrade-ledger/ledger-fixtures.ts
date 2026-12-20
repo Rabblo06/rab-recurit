@@ -6,18 +6,18 @@
  * Every database this module creates matches DB_NAME_RE and is dropped by dropAll(). The admin URL is the disposable
  * cluster's superuser (fixtures only); the owner URL is crewflow_owner (what the start path connects as). No URL is logged.
  */
-import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Client } from 'pg';
 
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { deployPrepare } from '../../database/typeorm/scripts/deploy-prepare';
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../../database/typeorm/scripts/migrate/locked-migration-runner';
 import { MigrateOnStartResult, runMigrateOnStart } from '../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { provisionWorkspaceSchema } from '../../database/typeorm/workspace-schema/provision-workspace-schema';
 import { selectWorkspaceFingerprintsForServer } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
+import { createHwsCutoverCommand, HWS_CUTOVER_CORE_COPIES_SQL, HWS_CUTOVER_NAME } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/hws-cutover';
 import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import type { UpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
 import type { WorkspaceUpgradeCommand } from '../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
@@ -226,6 +226,136 @@ export class Cluster {
   }
 
   /**
+   * §84 C5: ONE start of release 0.7.0 as start070, but with the PUBLISHED 0.7.0 HwsCutover's "nothing to copy" behaviour
+   * in place of the reduced step this code carries. The copy tables exist through V070_LAST (only
+   * DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration, drops them); the reduced step refuses while any holds a row
+   * (owner condition 3). The published 0.7.0 marked a workspace verified with nothing copied when its core rows were
+   * absent; this stand-in answers the reduced step's table-existence probe with "none" ONLY after the cluster superuser
+   * (RLS does not apply to it) has read every one of the 23 copies empty, and throws otherwise. Every other step,
+   * the activation, the per-workspace verification, the audit record and the logbook are the code's own.
+   */
+  async start070Published(db: string): Promise<MigrateOnStartResult & { lines: string[] }> {
+    const real = createHwsCutoverCommand();
+    const published: UpgradeCommand = {
+      name: real.name,
+      timestamp: real.timestamp,
+      run: async (ctx) =>
+        real.run({
+          ...ctx,
+          query: async (sql, params) => {
+            if (sql !== HWS_CUTOVER_CORE_COPIES_SQL) return ctx.query(sql, params);
+            const nonEmpty = await this.nonEmptyCoreCopies(db);
+            if (nonEmpty.length) throw new Error(`fixture: the published 0.7.0 cutover would have copied core rows (${nonEmpty.map((r) => r.tbl).join(', ')}); not simulated`);
+            return [];
+          },
+        }),
+    };
+    const registry = Object.fromEntries(Object.entries(RELEASE_070.registry).map(([k, cmds]) => [k, cmds.map((c) => (c.name === HWS_CUTOVER_NAME ? published : c))]));
+    return this.startAs(db, { ...RELEASE_070, registry, lastMigration: V070_LAST });
+  }
+
+  /**
+   * §84 C5: a copy of a 0.6.0-complete template whose seeded staffing rows were MOVED (superuser fixture on a disposable
+   * database) out of the 23 old core copies into each seeded workspace's own schema, ids and values unchanged, and the core
+   * statement pointers of the moved payroll records removed: the state a populated database is in after the 0.7.0 cutover
+   * once its core copies are empty, which DropCoreWorkspaceCopies1786724500000 requires. Triggers and foreign-key checks are
+   * off for the move only (session_replication_role = replica, this transaction): the rows are the seed's own, already
+   * checked when it wrote them; the columns copied are the ones both tables have (generated ones recompute).
+   */
+  async buildWorkspaceData060(db: string, template060: string): Promise<void> {
+    await this.createDatabase(db, template060);
+    const c = new Client({ connectionString: withDatabase(this.adminUrl, db), application_name: 'b2-ledger-move' });
+    await c.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SET LOCAL session_replication_role = replica');
+      const spaces = (await c.query(`SELECT w.id::text AS id, 'workspace_' || replace(w.id::text, '-', '') AS schema FROM core.manager_workspace w ORDER BY w.id`)).rows as Array<{ id: string; schema: string }>;
+      // A copy that 0.6.0 does not have yet (attendance_break, attendance_sync_receipt: 0.8.0 content) is skipped.
+      const present = (await c.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL`, [[...CORE_WORKSPACE_COPY_TABLES]])).rows.map((r) => String(r.t));
+      for (const t of present) {
+        const scoped = (await c.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'core' AND table_name = $1 AND column_name = 'workspace_id'`, [t])).rowCount === 1;
+        if (!scoped) {
+          // core.user_note: no workspace column (the workspace copy maps it differently); the seed writes none.
+          // sql-injection-reviewed: t is from the frozen CORE_WORKSPACE_COPY_TABLES
+          const [{ n }] = (await c.query(`SELECT count(*)::int AS n FROM core.${t}`)).rows as Array<{ n: number }>;
+          if (n !== 0) throw new Error(`fixture: core.${t} holds ${n} row(s) and has no workspace column to move them by`);
+          continue;
+        }
+        for (const w of spaces) {
+          const cols = (
+            await c.query(
+              `SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.column_name::text), ', ' ORDER BY a.ordinal_position) AS cols
+                 FROM information_schema.columns a
+                WHERE a.table_schema = 'core' AND a.table_name = $1 AND a.is_generated = 'NEVER'
+                  AND EXISTS (SELECT 1 FROM information_schema.columns b WHERE b.table_schema = $2 AND b.table_name = $1 AND b.column_name = a.column_name AND b.is_generated = 'NEVER')`,
+              [t, w.schema],
+            )
+          ).rows[0]?.cols as string | null;
+          if (!cols) {
+            // sql-injection-reviewed: t is from the frozen CORE_WORKSPACE_COPY_TABLES
+            const [{ n }] = (await c.query(`SELECT count(*)::int AS n FROM core.${t} WHERE workspace_id = $1::uuid`, [w.id])).rows as Array<{ n: number }>;
+            if (n !== 0) throw new Error(`fixture: ${w.schema}.${t} does not exist but core.${t} holds ${n} row(s) of that workspace`);
+            continue;
+          }
+          // sql-injection-reviewed: t is from the frozen CORE_WORKSPACE_COPY_TABLES, schema is derived from a uuid, cols are quote_ident'ed
+          await c.query(`INSERT INTO "${w.schema}".${t} (${cols}) SELECT ${cols} FROM core.${t} WHERE workspace_id = $1::uuid`, [w.id]);
+        }
+      }
+      for (const t of [...present].reverse()) await c.query(`DELETE FROM core.${t}`);
+      await c.query(`DELETE FROM core.worker_dispatch_pointer WHERE source_schema = 'core'`);
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      await c.end();
+    }
+    const left = await this.nonEmptyCoreCopies(db);
+    if (left.length) throw new Error(`fixture: core copies still hold rows after the move (${left.map((r) => r.tbl).join(', ')})`);
+  }
+
+  /**
+   * §84 C5 rule (b), case (iii): a real 0.7.0 cutover COPIES the rows and leaves them in the core copies (fenced read-only).
+   * On a copy of the 0.7.0-complete template (every workspace verified, the cutover released), this puts each workspace's
+   * rows back into the core copies that exist, ids and values unchanged (superuser fixture on a disposable database;
+   * triggers, the cutover fence included, and foreign-key checks off for this transaction only). Columns copied: the ones
+   * both tables have (generated ones recompute). Returns the copies that now hold rows.
+   */
+  async refillCoreCopiesFromWorkspaces(db: string): Promise<string[]> {
+    const c = new Client({ connectionString: withDatabase(this.adminUrl, db), application_name: 'b2-ledger-refill' });
+    await c.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SET LOCAL session_replication_role = replica');
+      const spaces = (await c.query(`SELECT 'workspace_' || replace(w.id::text, '-', '') AS schema FROM core.manager_workspace w ORDER BY w.id`)).rows as Array<{ schema: string }>;
+      const present = (await c.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL`, [[...CORE_WORKSPACE_COPY_TABLES]])).rows.map((r) => String(r.t));
+      for (const t of present) {
+        for (const w of spaces) {
+          const cols = (
+            await c.query(
+              `SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.column_name::text), ', ' ORDER BY a.ordinal_position) AS cols
+                 FROM information_schema.columns a
+                WHERE a.table_schema = 'core' AND a.table_name = $1 AND a.is_generated = 'NEVER'
+                  AND EXISTS (SELECT 1 FROM information_schema.columns b WHERE b.table_schema = $2 AND b.table_name = $1 AND b.column_name = a.column_name AND b.is_generated = 'NEVER')`,
+              [t, w.schema],
+            )
+          ).rows[0]?.cols as string | null;
+          if (!cols) continue;
+          // sql-injection-reviewed: t is from the frozen CORE_WORKSPACE_COPY_TABLES, schema is derived from a uuid, cols are quote_ident'ed
+          await c.query(`INSERT INTO core.${t} (${cols}) SELECT ${cols} FROM "${w.schema}".${t}`);
+        }
+      }
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      await c.end();
+    }
+    return (await this.nonEmptyCoreCopies(db)).map((r) => r.tbl);
+  }
+
+  /**
    * ONE start of `release` on `db`, IN PROCESS, through the same real start path as start070, with the code pinned by the
    * testUpgrade / testWorkspace seams (NODE_ENV=test on a disposable test database only) and the migrations through
    * `release.lastMigration` (every code migration when omitted). Review R1 of c6b9e86cb: also a hypothetical patch (0.8.1).
@@ -302,59 +432,29 @@ export class Cluster {
   }
 
   /**
-   * Release 0.8.0: a "0.7.0-complete" database, as one that 0.7.0 upgraded from 0.6.0 and served looks: a copy of a
-   * 0.6.0-complete template, then ONE real 0.7.0 start (start070) with a verified backup marker: every 0.7.0
-   * migration, the HwsCutover (each seeded workspace verified, one hws_cutover_activation row), the 0.7.0 workspace pass
-   * (every workspace at level 27) and 0.7.0's logbook rows, all written by the code, none by a fixture.
+   * Release 0.8.0: a "0.7.0-complete" database, as one that 0.7.0 upgraded from 0.6.0 and served looks once its core copies
+   * are empty (§84 C5): a copy of a 0.6.0-complete template whose staffing rows are already in the workspace schemas
+   * (buildWorkspaceData060), then ONE 0.7.0 start (start070Published): every 0.7.0 migration, the HwsCutover (each seeded
+   * workspace verified, one hws_cutover_activation row), the 0.7.0 workspace pass (every workspace at level 27) and 0.7.0's
+   * logbook rows, written by the code.
    */
-  async build070Complete(db: string, template060: string): Promise<void> {
-    await this.createDatabase(db, template060);
-    const out = await this.start070(db, { ...(await this.backupEnv(db)) });
+  async build070Complete(db: string, template060WorkspaceData: string): Promise<void> {
+    await this.createDatabase(db, template060WorkspaceData);
+    const out = await this.start070Published(db);
     if (out.outcome !== 'ok' || !out.serve) throw new Error(`0.7.0 template: the 0.7.0 start ended ${out.outcome} (${out.reason}): ${out.lines.slice(-6).join(' | ')}`);
     const [a] = await this.admin<{ n: number }>(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation');
     if (a?.n !== 1) throw new Error(`0.7.0 template: ${a?.n ?? 0} hws_cutover_activation row(s), expected 1`);
   }
 
-  private readonly backupDirs: string[] = [];
-
   /**
-   * Release 0.7.0: a backup marker the HWS cutover's REAL checks accept for `db` (owner rule: no cutover without a verified
-   * backup): this database's name, the cluster's system_identifier as the runtime login reads it (null when it may not),
-   * takenAt now, a pg_dump custom-format header, and the exact size and sha256 of the file (the cutover re-hashes it). The
-   * file is not a restorable dump: the cutover cannot verify content beyond that, and the operator's restore test is
-   * attested by the marker (as in hws-c3-cutover.integration.spec.ts). Returns the env the start needs.
+   * §84 C5: the old core copies that exist and hold at least one row, read by the cluster superuser (RLS does not apply to
+   * it, so FORCE cannot hide a row). Before 0.8.0 two of the 23 do not exist yet (attendance_break, attendance_sync_receipt).
    */
-  async backupEnv(db: string): Promise<Record<string, string>> {
-    const dir = mkdtempSync(join(tmpdir(), 'b2-backup-'));
-    this.backupDirs.push(dir);
-    const dump = Buffer.concat([Buffer.from('PGDMP', 'latin1'), randomBytes(4096)]);
-    writeFileSync(join(dir, 'pre-cutover.dump'), dump, { mode: 0o600 });
-    const c = new Client({ connectionString: withDatabase(this.ownerUrl, db), application_name: 'b2-ledger-backup' });
-    await c.connect();
-    let systemIdentifier: string | null;
-    try {
-      systemIdentifier = await c.query('SELECT system_identifier::text AS s FROM pg_control_system()').then((r) => String(r.rows[0].s), () => null);
-    } finally {
-      await c.end();
-    }
-    const marker = {
-      kind: 'crewflow-hws-cutover-backup',
-      version: 1,
-      database: db,
-      systemIdentifier,
-      takenAt: new Date().toISOString(),
-      format: 'pg_dump-custom',
-      dumpFile: 'pre-cutover.dump',
-      sha256: createHash('sha256').update(dump).digest('hex'),
-      sizeBytes: dump.length,
-      restoreVerified: true,
-    };
-    writeFileSync(join(dir, 'marker.json'), JSON.stringify(marker), { mode: 0o600 });
-    return { CREWFLOW_HWS_CUTOVER_BACKUP_MARKER: join(dir, 'marker.json') };
-  }
-
-  removeBackups(): void {
-    for (const dir of this.backupDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  async nonEmptyCoreCopies(db: string): Promise<Array<{ tbl: string }>> {
+    const present = (await this.admin<{ t: string }>(db, `SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL ORDER BY 1`, [[...CORE_WORKSPACE_COPY_TABLES]])).map((r) => r.t);
+    if (!present.length) return [];
+    // sql-injection-reviewed: every name is from the frozen CORE_WORKSPACE_COPY_TABLES
+    return this.admin<{ tbl: string }>(db, present.map((t) => `SELECT '${t}'::text AS tbl FROM core.${t} HAVING count(*) > 0`).join(' UNION ALL ') + ' ORDER BY 1');
   }
 
   /** The deploy-order seed: two synthetic organisations with staff, shifts, attendance and payroll (superuser). */
@@ -396,6 +496,10 @@ export function factDifferences(before: Map<string, string>, after: Map<string, 
   const out: string[] = [];
   for (const [k, v] of before) {
     if (k.startsWith('fk|') || k.startsWith('own|')) continue;
+    // §84 C5: DropCoreWorkspaceCopies1786724500000 drops tables only while they are EMPTY, so an empty row set whose table
+    // is gone is no difference. A row set that held rows must still be there (data-facts.sql reads core and the workspace
+    // schemas together, so rows moved to a workspace are the same fact).
+    if (k.startsWith('rows|') && v === '0:-' && !after.has(k)) continue;
     if (after.get(k) !== v) out.push(`${k}: ${v} -> ${after.get(k) ?? '<missing>'}`);
   }
   for (const [k, v] of after) if ((k.startsWith('fk|') || k.startsWith('own|')) && v !== '0') out.push(`${k}=${v}`);

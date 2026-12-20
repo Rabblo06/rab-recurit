@@ -17,6 +17,7 @@ import { EnvironmentService } from '@rab/server/engine/core-modules/environment/
 import { FileService } from '@rab/server/engine/core-modules/storage/file.service';
 import { StorageDriverFactory } from '@rab/server/engine/core-modules/storage/storage-driver.factory';
 import { StorageError, StorageErrorCode } from '@rab/server/engine/core-modules/storage/storage.errors';
+import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
 import { Organisation } from '@rab/server/modules/identity/entities/index';
 import { ShiftReport } from '@rab/server/modules/attendance/entities/shift-report.entity';
@@ -156,7 +157,7 @@ describeIf('report storage — multi-worker and failure injection (S3)', () => {
 
   const outbox = (f: Fixture) => seed.tenantContext.runInTenantContext(f.ctx, (m) => m.query(`SELECT id, status, attachment_file_id, attachment_filename, last_error_code FROM core.email_outbox WHERE organisation_id = $1 AND attachment_file_id IS NOT NULL ORDER BY created_at`, [f.org.id]));
   const storedFiles = (f: Fixture) => seed.tenantContext.runInTenantContext(f.ctx, (m) => m.query(`SELECT id, kind, status, sha256, size_bytes, object_key FROM core.stored_file WHERE organisation_id = $1 ORDER BY created_at`, [f.org.id]));
-  const reportRow = (f: Fixture) => seed.tenantContext.runInTenantContext(f.ctx, (m) => m.query(`SELECT status, pre_shift_file_id, original_file_id, final_file_id, final_pdf_sent_at FROM core.shift_report WHERE shift_id = $1`, [f.shiftId]));
+  const reportRow = (f: Fixture) => seed.tenantContext.runInTenantContext(f.ctx, (m) => m.query(`SELECT status, pre_shift_file_id, original_file_id, final_file_id, final_pdf_sent_at FROM ${businessTables(m).shift_report} WHERE shift_id = $1`, [f.shiftId]));
   const auditCount = (f: Fixture, action: string) => seed.tenantContext.runInTenantContext(f.ctx, async (m) => (await m.query(`SELECT 1 FROM core.audit_log WHERE organisation_id = $1 AND action = $2`, [f.org.id, action])).length);
   const objectsUnder = async (w: Worker, f: Fixture): Promise<string[]> => {
     const keys: string[] = [];

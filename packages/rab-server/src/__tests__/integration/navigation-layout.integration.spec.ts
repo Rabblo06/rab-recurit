@@ -18,6 +18,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { RealtimeEventService } from '../../engine/core-modules/realtime/realtime-event.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { countInEveryWorkspace } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -235,7 +236,9 @@ describeIfDb('navigation layout (integration)', () => {
     const org = await factory.createOrganisation('nav-business');
     const m = await factory.createInternalManager(org, { permissions: 'production' });
     const s = await factory.createStaff(org, { owner: m });
-    const count = async () => Number((await owner.query(`SELECT (SELECT count(*) FROM core.staff_profile WHERE organisation_id = $1) + (SELECT count(*) FROM core."user" WHERE organisation_id = $1) AS n`, [org.id]))[0].n);
+    const count = async () =>
+      (await countInEveryWorkspace(owner, 'staff_profile', 'organisation_id = $1', [org.id])) +
+      Number((await owner.query(`SELECT count(*) AS n FROM core."user" WHERE organisation_id = $1`, [org.id]))[0].n);
     const before = await count();
     const token = await factory.login(m);
     expect((await put(token, { baseRevision: 0, requestId: randomUUID(), items: [{ id: 'r', kind: 'record', label: 'S', icon: 'person', target: `Staff:${s.profileId}`, parentId: null }] })).status).toBe(200);

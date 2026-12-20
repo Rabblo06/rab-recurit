@@ -114,6 +114,36 @@ const SEARCH_PATH_BINDERS = Object.freeze([
  * cannot use this: the pattern is anchored to the engine's upgrade tree, which modules/ never contains.
  */
 const OTHER_QUALIFIED_EXEMPT = /^packages\/rab-server\/src\/engine\/core-modules\/upgrade\/upgrade-commands\/\d+-\d+\/[^/]+\.ts$/;
+/**
+ * §84 C5 (DropCoreWorkspaceCopies1786724500000): the reviewed core.<workspace table> references that the migration dropping
+ * the copies, and the check that tolerates their absence, must name. EXACT (file, reference, count), rule `core-qualified`
+ * only, never a whole file or another rule: one more occurrence, another table or another file is still a new site. These
+ * are not runtime reads of the legacy copies (what this rule stops): they are the drop itself and its preconditions, and
+ * once the migration has run the tables no longer exist, so any query naming them fails with 42P01. Adding an entry is an
+ * owner-reviewed change, like the baseline it stands beside (which stays empty).
+ */
+const DROP_SQL = 'packages/rab-server/src/database/typeorm/core/drop-core-workspace-copies-sql.ts';
+const DISPATCH_SQL = 'packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql.ts';
+const REVIEWED_CORE_QUALIFIED = Object.freeze([
+  Object.freeze({
+    file: DROP_SQL, ref: 'core.user_note', count: 1,
+    reason: 'U3b of the drop (owner-approved SQL, §84a rule (b)): user_note has no workspace_id, so its rows that a verified cutover did not cover are counted by name',
+  }),
+  Object.freeze({
+    file: DROP_SQL, ref: 'core.attendance_break', count: 1,
+    reason: 'U3b of the drop (owner-approved SQL, §84a rule (b)): attendance_break was never copied by the 0.7.0 cutover, so any row refuses; counted by name',
+  }),
+  Object.freeze({
+    file: DROP_SQL, ref: 'core.attendance_sync_receipt', count: 1,
+    reason: 'U3b of the drop (owner-approved SQL, §84a rule (b)): attendance_sync_receipt was never copied by the 0.7.0 cutover, so any row refuses; counted by name',
+  }),
+  Object.freeze({
+    file: DISPATCH_SQL, ref: 'core.payroll_record', count: 1,
+    reason: 'dispatchTriggerProblems() (owner-approved 2026-12-17): to_regclass() existence test; the core statement-pointer trigger set is checked only while core.payroll_record exists',
+  }),
+]);
+/** REVIEWED_CORE_QUALIFIED of one file as { ref: count }. */
+const reviewedCoreQualifiedOf = (rel) => Object.fromEntries(REVIEWED_CORE_QUALIFIED.filter((e) => e.file === rel).map((e) => [e.ref, e.count]));
 const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind']);
 
 function ts() {
@@ -203,6 +233,7 @@ function scanSource(rel, src, tables, entities) {
   const binder = SEARCH_PATH_BINDERS.includes(rel);
   const schemaBinder = BUSINESS_SCHEMA_BINDERS.includes(rel);
   const add = (n, rule, detail) => sites.push({ file: rel, line: lineOf(n), rule, detail: detail.replace(/\s+/g, ' ').slice(0, 100) });
+  const reviewedCore = reviewedCoreQualifiedOf(rel);
 
   // Review #1: `X.<table>` interpolated into SQL counts as qualified ONLY when it is the businessTables(manager) primitive
   // (shared AST helper: X's nearest declaration is `const X = businessTables(…)`, and not between quotes). Any other
@@ -266,7 +297,11 @@ function scanSource(rel, src, tables, entities) {
     }
   }
   function classifyQualified(n, qualifier, table) {
-    if (/^"?core"?$/.test(qualifier)) add(n, 'core-qualified', `${qualifier}.${table}`);
+    if (/^"?core"?$/.test(qualifier)) {
+      const ref = `core.${table}`;
+      if (qualifier === 'core' && (reviewedCore[ref] ?? 0) > 0) reviewedCore[ref] -= 1; // REVIEWED_CORE_QUALIFIED, consumed once each
+      else add(n, 'core-qualified', `${qualifier}.${table}`);
+    }
     else if (!OTHER_QUALIFIED_EXEMPT.test(rel)) add(n, 'other-qualified', `${qualifier}.${table}`);
   }
 
@@ -522,4 +557,4 @@ function main(argv) {
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
 
-module.exports = { assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, BUSINESS_SCHEMA_BINDERS };
+module.exports = { REVIEWED_CORE_QUALIFIED, assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, BUSINESS_SCHEMA_BINDERS };

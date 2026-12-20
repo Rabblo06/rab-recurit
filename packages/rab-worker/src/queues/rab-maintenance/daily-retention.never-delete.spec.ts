@@ -64,26 +64,22 @@ function walk(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 }
 
-/** Protected tables that exist in the schema today — the patterns must cover each of them. */
+/**
+ * Protected tables that exist in the schema today — the patterns must cover each of them. §84 C5 dropped the core copies of
+ * the workspace tables: those are named in a workspace schema.
+ */
+const WS = 'workspace_0123456789abcdef0123456789abcdef';
 const PROTECTED_TODAY = [
   'core.audit_log',
-  'core.attendance',
-  'core.attendance_correction',
   'core.payroll_calendar',
   'core.payroll_calendar_period',
-  'core.payroll_record',
-  'core.payroll_run',
-  'core.shift',
-  'core.shift_assignment',
-  'core.shift_report',
-  'core.staff_profile',
-  'core.venue_role_rate',
   'core.user',
   'core."user"',
   'core.organisation',
   'core.stored_file',
-  'workspace_0123456789abcdef0123456789abcdef.attendance',
-  'workspace_0123456789abcdef0123456789abcdef.payroll_record',
+  ...['attendance', 'attendance_correction', 'payroll_record', 'payroll_run', 'shift', 'shift_assignment', 'shift_report', 'staff_profile', 'venue_role_rate'].map(
+    (t) => `${WS}.${t}`,
+  ),
 ];
 
 describe('daily retention never deletes audit, attendance or payroll data (static allow-list)', () => {

@@ -260,14 +260,22 @@ function apiFetch(url, { method = 'GET', headers = {}, body } = {}) {
 }
 const mailCount = () => Number(compose(['exec', '-T', 'smtp', 'sh', '-c', 'ls /out | wc -l'], { quiet: true }).out.trim() || 0);
 
+/** §84 C5: the READY workspace schema that holds the QA fixture venue (the old core copies, core.venue included, are dropped). */
+function qaVenueSchema() {
+  const probe = sql1(`SELECT string_agg(format('SELECT %L FROM %I.venue WHERE name = %L', schema_name, schema_name, 'ADOLPHUS QA Venue'), ' UNION ALL ') FROM core.workspace_schema_registry WHERE status = 'READY' AND schema_name ~ '^workspace_[0-9a-f]{32}$'`);
+  const w = probe ? sql1(probe).split('\n')[0] : '';
+  if (!/^workspace_[0-9a-f]{32}$/.test(w)) throw new Error('the QA fixture venue is in no READY workspace schema');
+  return w;
+}
 async function startShiftReport(minutesAhead) {
-  const ids = sql1(`SELECT v.id || '|' || v.organisation_id || '|' || v.workspace_id || '|' || (SELECT id FROM core.job_role WHERE organisation_id = v.organisation_id LIMIT 1) || '|' || (SELECT id FROM core."user" WHERE email = 'manager.qa@example.test') FROM core.venue v WHERE v.name = 'ADOLPHUS QA Venue' LIMIT 1`).split('|');
+  const W = qaVenueSchema();
+  const ids = sql1(`SELECT v.id || '|' || v.organisation_id || '|' || v.workspace_id || '|' || (SELECT id FROM "${W}".job_role WHERE organisation_id = v.organisation_id LIMIT 1) || '|' || (SELECT id FROM core."user" WHERE email = 'manager.qa@example.test') FROM "${W}".venue v WHERE v.name = 'ADOLPHUS QA Venue' LIMIT 1`).split('|');
   const [venueId, orgId, wsId, jobRoleId, managerId] = ids;
-  const shiftId = sql1(`SELECT set_config('rab.organisation_id','${orgId}',false); INSERT INTO core.shift(organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by, published_at)
+  const shiftId = sql1(`SELECT set_config('rab.organisation_id','${orgId}',false); INSERT INTO "${W}".shift(organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, status, created_by, published_at)
     VALUES ('${orgId}', '${wsId}', '${venueId}', '${jobRoleId}', now() + interval '${minutesAhead} minutes', now() + interval '4 hours', 1, 1200, 'open', '${managerId}', now()) RETURNING id;`).split('\n').pop();
   return { shiftId, orgId, wsId };
 }
-const reportState = (shiftId) => sql1(`SELECT status || '|' || (pre_shift_pdf_generated_at IS NOT NULL) FROM core.shift_report WHERE shift_id = '${shiftId}'`);
+const reportState = (shiftId) => sql1(`SELECT status || '|' || (pre_shift_pdf_generated_at IS NOT NULL) FROM "${qaVenueSchema()}".shift_report WHERE shift_id = '${shiftId}'`);
 
 // ------------------------------------------------------------------------------------------------ security matrix
 
@@ -589,14 +597,16 @@ SELECT pg_has_role(current_user, 'crewflow', 'MEMBER'), pg_has_role(current_user
   });
 
   await step('M13', 'FORCE RLS: runtime login sees no row without tenant context, none of another tenant\'s', async () => {
-    const forced = sql1(`SELECT string_agg(c.relname || '=' || c.relrowsecurity || '/' || c.relforcerowsecurity, ' ' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'core' AND c.relname IN ('stored_file','shift_report','shift','user','manager_workspace','venue')`);
-    const [orgA, wsA] = sql1(`SELECT organisation_id || '|' || workspace_id FROM core.venue WHERE name = 'ADOLPHUS QA Venue'`).split('|');
+    // §84 C5: shift, shift_report and venue exist only in each workspace's own schema (here the QA fixture's).
+    const W = qaVenueSchema();
+    const forced = sql1(`SELECT string_agg(c.relname || '=' || c.relrowsecurity || '/' || c.relforcerowsecurity, ' ' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE (n.nspname = 'core' AND c.relname IN ('stored_file','user','manager_workspace')) OR (n.nspname = '${W}' AND c.relname IN ('shift_report','shift','venue'))`);
+    const [orgA, wsA] = sql1(`SELECT organisation_id || '|' || workspace_id FROM "${W}".venue WHERE name = 'ADOLPHUS QA Venue'`).split('|');
     const ctx = (org, ws) => `SELECT set_config('rab.organisation_id', '${org}', true), set_config('rab.workspace_id', '${ws}', true);`;
-    const counts = appSql(`SELECT count(*) FROM core.shift;
-SELECT count(*) FROM core.venue;
-BEGIN; ${ctx(fx.probe.organisationId, fx.probe.id)} SELECT count(*) FROM core.venue; COMMIT;
-BEGIN; ${ctx(orgA, wsA)} SELECT count(*) FROM core.venue; COMMIT;`).out.trim().split('\n').filter((l) => /^\d+$/.test(l));
-    write(`core RLS/FORCE: ${forced}\ncrewflow_app counts [shift no ctx, venue no ctx, venue other org, venue own org]: ${counts.join(' ')}`);
+    const counts = appSql(`SELECT count(*) FROM "${W}".shift;
+SELECT count(*) FROM "${W}".venue;
+BEGIN; ${ctx(fx.probe.organisationId, fx.probe.id)} SELECT count(*) FROM "${W}".venue; COMMIT;
+BEGIN; ${ctx(orgA, wsA)} SELECT count(*) FROM "${W}".venue; COMMIT;`).out.trim().split('\n').filter((l) => /^\d+$/.test(l));
+    write(`core + workspace RLS/FORCE: ${forced}\ncrewflow_app counts [shift no ctx, venue no ctx, venue other org, venue own org]: ${counts.join(' ')}`);
     assert(/stored_file=true\/true/.test(forced) && /shift_report=true\/true/.test(forced) && /venue=true\/true/.test(forced), 'FORCE RLS missing');
     assert(counts[0] === '0' && counts[1] === '0' && counts[2] === '0' && Number(counts[3]) >= 1, `unexpected counts ${counts}`);
     return `no context → 0 rows; other tenant → 0; own tenant → ${counts[3]}`;

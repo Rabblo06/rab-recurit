@@ -14,7 +14,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { idsOf, rowsOf } from './helpers/response-shapes';
 import { TestIdentityFactory } from './helpers/test-identities';
-import { businessTable } from './helpers/hws-fixtures';
+import { businessTable, readyBusinessTables } from './helpers/hws-fixtures';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -402,7 +402,9 @@ describeIfDb('staff security hardening abuse cases (integration)', () => {
   });
 
   it('a query with no tenant context bound returns zero rows for staff_profile', async () => {
-    const rows = await dataSource.manager.query(`SELECT id FROM core.staff_profile LIMIT 1`);
-    expect(rows).toEqual([]);
+    // §84 C5: every workspace's copy (there is no core copy any more).
+    for (const table of await readyBusinessTables(adminDataSource.manager, 'staff_profile')) {
+      expect(await dataSource.manager.query(`SELECT id FROM ${table} LIMIT 1`)).toEqual([]);
+    }
   });
 });

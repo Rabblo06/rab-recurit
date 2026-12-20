@@ -95,7 +95,7 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     }
   });
 
-  it('exactly one workspace command carries it (structure level 27, review C-1); the goldens pin the function body and the core trigger', () => {
+  it('exactly one workspace command carries it (structure level 27, review C-1); the goldens pin the function body (§84 C5: no core trigger left)', () => {
     const named = Object.entries(WORKSPACE_UPGRADE_COMMANDS).flatMap(([version, commands]) =>
       commands.filter((c) => /payroll_?run/i.test(c.name)).map((c) => ({ version, c })),
     );
@@ -106,17 +106,12 @@ describe('payroll_run transition guard (core.payroll_run_transition_guard)', () 
     expect(named[0].c.sql?.(W)).toBe(workspacePayrollRunTransitionGuardSql(W));
     expect(workspacePayrollRunTransitionGuardSql(W).startsWith(`${payrollRunTransitionGuardSql(W)};\n`)).toBe(true);
     const body = md5(`${PAYROLL_RUN_GUARD_BODY}|`);
-    // def= (posture #253): md5(tgtype | columns | WHEN | deferrable | initdeferred | args | transition tables); a BEFORE UPDATE
-    // row trigger with no columns, WHEN or args: the same shape as payroll_record_guard, so the same hash.
-    const def = md5('19|-|-|false|false||-|-');
     for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
       expect(g).toContain(
         `function|payroll_run_transition_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=${body}`,
       );
-      expect(g.filter((l) => l.startsWith('trigger|payroll_run|payroll_run_transition_guard|'))).toEqual([
-        `trigger|payroll_run|payroll_run_transition_guard|enabled=O|core.payroll_run_transition_guard()|def=${def}`,
-      ]);
-      expect(g).toContain(`trigger|payroll_record|payroll_record_guard|enabled=O|core.payroll_record_guard()|def=${def}`);
+      // The core payroll_run / payroll_record triggers went with their tables (§84 C5).
+      expect(g.filter((l) => /^trigger\|payroll_(run|record)\|/.test(l))).toEqual([]);
     }
   });
 });

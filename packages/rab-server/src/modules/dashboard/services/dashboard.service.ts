@@ -1,11 +1,11 @@
 import { ManagerType, OfferStatus, PermissionFlag } from '@rab/shared';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { ResourceScopeService, ResourceScope } from '../../../engine/core-modules/resource-scope/resource-scope.service';
-import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { boundBusinessSchema, businessTables, CORE_BUSINESS_SCHEMA } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { MemberAccessPolicyService, ObjectAccessPolicy } from '../../identity/member-access/member-access-policy.service';
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
@@ -50,6 +50,9 @@ const ACTIVE_OFFER_STATUSES = [OfferStatus.PENDING, OfferStatus.STAFF_ACCEPTED];
 // the two predicates already agree on every real row.
 const OWNER_WORKSPACE_PREDICATE = `WHERE workspace_id = $1 AND created_by = $2`;
 
+/** The route the no-workspace warning names (DashboardController is this service's only caller). */
+export const DASHBOARD_SUMMARY_ROUTE = 'GET /rest/v1/dashboard/summary';
+
 /**
  * Real `COUNT(*)` aggregation, never "download the list and take `.length`"
  * — replaces `Dashboard.tsx`'s previous pattern of fetching up to 500 full
@@ -67,6 +70,7 @@ const OWNER_WORKSPACE_PREDICATE = `WHERE workspace_id = $1 AND created_by = $2`;
  */
 @Injectable()
 export class DashboardService {
+  private readonly logger = new Logger(DashboardService.name);
   @Inject(MemberAccessPolicyService)
   private readonly memberAccess!: MemberAccessPolicyService;
 
@@ -97,16 +101,24 @@ export class DashboardService {
       const venuePolicy = await this.memberAccess.resolveTx(manager, ctx, 'venue');
       const shiftPolicy = await this.memberAccess.resolveTx(manager, ctx, 'shift');
 
+      // §84 C5 / Decision 101: a caller with no workspace is bound to `core`, which holds no workspace table any more, and
+      // sees no workspace data: its staff, venue and offer counters are 0 (what the RLS on the dropped core copies counted),
+      // never a 42P01.
+      const inWorkspace = boundBusinessSchema(manager) !== CORE_BUSINESS_SCHEMA;
+      // Owner decision 2026-12-12: the zero counters stay, with a warning (user id and route only, never a name or email).
+      if (!inWorkspace) this.logger.warn(`no workspace bound: workspace counters are 0 (route ${DASHBOARD_SUMMARY_ROUTE}, user ${ctx.userId})`);
       const [staffCounts, managerCount, venueManagerCount, venueCount, activeOfferCount] = await Promise.all([
-        canViewStaff && staffPolicy.canRead ? this.countStaff(manager, ctx, scope, staffPolicy) : Promise.resolve(null),
+        canViewStaff && staffPolicy.canRead
+          ? (inWorkspace ? this.countStaff(manager, ctx, scope, staffPolicy) : Promise.resolve({ total: 0, active: 0 }))
+          : Promise.resolve(null),
         canViewManagers
           ? manager.count(ManagerProfile, { where: { organisationId: ctx.organisationId! } })
           : Promise.resolve(null),
         canListVenueManagers
           ? manager.count(ManagerProfile, { where: { organisationId: ctx.organisationId!, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE } })
           : Promise.resolve(null),
-        canViewVenues && venuePolicy.canRead ? this.countVenues(manager, ctx, scope, venuePolicy) : Promise.resolve(null),
-        canViewSchedule && shiftPolicy.canRead ? this.countActiveOffers(manager, ctx, scope, shiftPolicy) : Promise.resolve(null),
+        canViewVenues && venuePolicy.canRead ? (inWorkspace ? this.countVenues(manager, ctx, scope, venuePolicy) : Promise.resolve(0)) : Promise.resolve(null),
+        canViewSchedule && shiftPolicy.canRead ? (inWorkspace ? this.countActiveOffers(manager, ctx, scope, shiftPolicy) : Promise.resolve(0)) : Promise.resolve(null),
       ]);
 
       return {

@@ -11,6 +11,7 @@ import { AiToolRegistry } from '../../modules/ai/tools/ai-tool-registry.service'
 import { ctxOf, venueAndRole, windowFromNow } from './helpers/ai-proposal-fixtures';
 import { parallelToolCallParts, scriptedModel, textParts, toolCallParts } from './helpers/ai-models';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, jobFor, manager, newConversation, readSse, turnRow } from './helpers/ai-test-kit';
+import { countInEveryWorkspace } from './helpers/hws-fixtures';
 import { sqlStateAsSchemaRole } from './helpers/schema-role';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -77,7 +78,7 @@ describeIfDb('AI S7: questions and forms pause the turn (integration)', () => {
   }
 
   it('T5-P1: ask_question pauses the turn waiting_for_input — no further model step, no lease, the card is listed, the stream ends with `waiting`', async () => {
-    const shiftsBefore = (await kit.owner.query(`SELECT count(*)::int AS n FROM core.shift WHERE organisation_id = $1`, [org.orgId]))[0].n;
+    const shiftsBefore = await countInEveryWorkspace(kit.owner, 'shift', 'organisation_id = $1', [org.orgId]);
     const { conversationId, turnId, requestId, scripted, outcome } = await askedTurn();
     expect(outcome).toBe('waiting_for_input');
     expect(scripted.seen).toHaveLength(1);
@@ -117,7 +118,7 @@ describeIfDb('AI S7: questions and forms pause the turn (integration)', () => {
     ]);
     const audit = await kit.owner.query(`SELECT metadata FROM core.audit_log WHERE action = 'ai.input_requested' AND entity_id = $1`, [requestId]);
     expect(audit).toEqual([{ metadata: { conversationId, turnId, kind: 'question', options: 2, allowFreeText: true } }]);
-    expect((await kit.owner.query(`SELECT count(*)::int AS n FROM core.shift WHERE organisation_id = $1`, [org.orgId]))[0].n).toBe(shiftsBefore);
+    expect(await countInEveryWorkspace(kit.owner, 'shift', 'organisation_id = $1', [org.orgId])).toBe(shiftsBefore);
   });
 
   it('T5-P2: a valid answer completes the waiting turn and starts a continuation that sees the answer as WRAPPED untrusted data; nothing is written', async () => {

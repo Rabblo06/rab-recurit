@@ -1,6 +1,6 @@
 // Uploads deterministic synthetic images through the REAL API (same counts as the 2026-10-26 audit): an avatar
 // (~100 KB PNG) for 4 staff (mobile) + the workspace-owner manager (web) per org, and one venue photo (~500 KB) per org.
-const { loginWeb, loginMobile, call, psql, noisePng, writeJson } = require('./lib');
+const { loginWeb, loginMobile, call, psql, allWorkspaces, noisePng, writeJson } = require('./lib');
 
 (async () => {
   const orgs = Number(process.env.ORGS || 20);
@@ -20,7 +20,8 @@ const { loginWeb, loginMobile, call, psql, noisePng, writeJson } = require('./li
     const mgr = await loginWeb(`manager1@${dom}`);
     const ra = await upload(mgr, '/rest/v1/profile/avatar', 100 * 1024);
     out.avatars.push({ org: o, manager: 1, status: ra.status });
-    const venueId = psql(`select v.id from core.venue v join core.organisation g on g.id=v.organisation_id where g.slug='costaudit-${String(o).padStart(2, '0')}' order by v.name limit 1`);
+    // §84 C5: venues are in each workspace's own schema.
+    const venueId = psql(`select v.id from ${allWorkspaces('venue')} v join core.organisation g on g.id=v.organisation_id where g.slug='costaudit-${String(o).padStart(2, '0')}' order by v.name limit 1`);
     const rv = await upload(mgr, `/rest/v1/venues/${venueId}/photo`, 500 * 1024);
     out.venuePhotos.push({ org: o, venueId, status: rv.status, err: rv.status >= 300 ? rv.body.toString().slice(0, 200) : undefined });
   }

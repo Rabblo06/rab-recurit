@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { ManagerType, PermissionFlag } from '@rab/shared';
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
@@ -15,8 +15,11 @@ import { workspaceSchemaName } from '../../database/typeorm/workspace-schema/pro
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { countInEveryWorkspace } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { ManagerService } from '../../modules/manager/services/manager.service';
+import { SEARCH_ROUTE } from '../../modules/search/services/search.service';
+import { DASHBOARD_SUMMARY_ROUTE } from '../../modules/dashboard/services/dashboard.service';
 import { VenueManagerService } from '../../modules/manager/services/venue-manager.service';
 
 /**
@@ -140,6 +143,30 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     }
   });
 
+  it('owner decision 2026-12-12: search and the dashboard log a warning for a caller with no workspace (user id and route only), never for one with a workspace', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    try {
+      const token = await factory.login(ceo);
+      expect((await http().get('/rest/v1/search?q=D101').set('Authorization', `Bearer ${token}`)).status).toBe(200);
+      expect((await http().get('/rest/v1/dashboard/summary').set('Authorization', `Bearer ${token}`)).status).toBe(200);
+      const messages = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.startsWith('no workspace bound'));
+      expect(messages).toEqual([
+        `no workspace bound: workspace results skipped (route ${SEARCH_ROUTE}, user ${ceo.userId})`,
+        `no workspace bound: workspace counters are 0 (route ${DASHBOARD_SUMMARY_ROUTE}, user ${ceo.userId})`,
+      ]);
+      // Nothing that names the person: no email, nor its local part (the identity's label).
+      expect(messages.filter((m) => m.includes(ceo.email) || m.includes(ceo.email.split('@')[0]!))).toEqual([]);
+
+      warn.mockClear();
+      const ownerToken = await factory.login(owner);
+      expect((await http().get('/rest/v1/search?q=D101').set('Authorization', `Bearer ${ownerToken}`)).status).toBe(200);
+      expect((await http().get('/rest/v1/dashboard/summary').set('Authorization', `Bearer ${ownerToken}`)).status).toBe(200);
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.startsWith('no workspace bound'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('ABUSE (layer 2): the workspace boundary refuses a context without a workspace before any query runs', async () => {
     const ran = jest.fn();
     await expect(
@@ -231,7 +258,7 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
     it('ABUSE: with only the CEO role, every read and every write is 404 (never 403), nothing of the other Manager returned, nothing changed', async () => {
       await setOverride(null);
       const token = await factory.login(ceo);
-      const venueLinksBefore = await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId]);
+      const venueLinksBefore = await countInEveryWorkspace(admin, 'manager_venue', 'manager_profile_id = $1', [vm.profileId]);
       for (const path of reads()) {
         const res = await http().get(`/rest/v1${path}`).set('Authorization', `Bearer ${token}`);
         expect({ path, status: res.status, leaks: leaks(res.body) }).toEqual({ path, status: 404, leaks: [] });
@@ -240,7 +267,7 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
         const res = await call().set('Authorization', `Bearer ${token}`);
         expect({ name, status: res.status }).toEqual({ name, status: 404 });
       }
-      expect(await admin.query(`SELECT count(*)::int AS n FROM core.manager_venue WHERE manager_profile_id = $1`, [vm.profileId])).toEqual(venueLinksBefore);
+      expect(await countInEveryWorkspace(admin, 'manager_venue', 'manager_profile_id = $1', [vm.profileId])).toBe(venueLinksBefore);
       expect(await usersCreated()).toBe(0);
     });
 

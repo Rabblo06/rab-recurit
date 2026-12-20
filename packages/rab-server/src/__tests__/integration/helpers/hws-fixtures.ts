@@ -35,28 +35,61 @@ export interface FixtureQueryable {
 
 /**
  * For a superuser fixture statement that knows only a row id (not its workspace): the qualified table that holds the row: the
- * READY workspace schema that contains the id, newest workspace first (the fixture usually just created it); `core.<table>`
- * when no schema has it (a pre-cutover-only row) or there is no id. The schema name comes from
- * the registry and must match the derived `workspace_<32 hex>` form.
+ * READY workspace schema that contains the id, newest workspace first (the fixture usually just created it). When no schema
+ * has it (or there is no id) it is the newest READY workspace's table, so a lookup finds nothing and an update changes
+ * nothing, as the empty core copy used to (§84 C5 dropped the core copies). The schema name comes from the registry and must
+ * match the derived `workspace_<32 hex>` form; with no READY workspace at all it throws.
  */
 export async function businessTableOf(admin: FixtureQueryable, table: string, id: string | null | undefined): Promise<string> {
   if (!BUSINESS_TABLES.has(table)) throw new Error(`businessTableOf: "${table}" is not a workspace business table`);
-  if (!id) return `"core"."${table}"`;
-  const schemas = (await admin.query(
-    `SELECT schema_name FROM core.workspace_schema_registry WHERE status = 'READY' ORDER BY created_at DESC`,
-  )) as Array<{ schema_name: string }>;
-  for (const { schema_name: schema } of schemas) {
-    if (!/^workspace_[0-9a-f]{32}$/.test(schema)) continue;
-    const hit = (await admin.query(`SELECT 1 FROM "${schema}"."${table}" WHERE id = $1`, [id])) as unknown[];
-    if (hit.length) return `"${schema}"."${table}"`;
+  const schemas = (
+    (await admin.query(`SELECT schema_name FROM core.workspace_schema_registry WHERE status = 'READY' ORDER BY created_at DESC`)) as Array<{
+      schema_name: string;
+    }>
+  )
+    .map((r) => r.schema_name)
+    .filter((schema) => /^workspace_[0-9a-f]{32}$/.test(schema));
+  if (!schemas.length) throw new Error(`businessTableOf: no READY workspace schema holds ${table} (there is no core copy since §84 C5)`);
+  if (id) {
+    for (const schema of schemas) {
+      const hit = (await admin.query(`SELECT 1 FROM "${schema}"."${table}" WHERE id = $1`, [id])) as unknown[];
+      if (hit.length) return `"${schema}"."${table}"`;
+    }
   }
-  return `"core"."${table}"`;
+  return `"${schemas[0]}"."${table}"`;
+}
+
+/**
+ * §84 C5: every READY workspace's copy of `table` (`"<schema>"."<table>"`), for a "no tenant context reads zero rows" check that
+ * used to read the core copy. Names come from the registry and must match the derived `workspace_<32 hex>` form.
+ */
+export async function readyBusinessTables(admin: FixtureQueryable, table: string): Promise<string[]> {
+  if (!BUSINESS_TABLES.has(table)) throw new Error(`readyBusinessTables: "${table}" is not a workspace business table`);
+  const rows = (await admin.query(`SELECT schema_name FROM core.workspace_schema_registry WHERE status = 'READY' ORDER BY created_at DESC`)) as Array<{
+    schema_name: string;
+  }>;
+  const schemas = rows.map((r) => r.schema_name).filter((schema) => /^workspace_[0-9a-f]{32}$/.test(schema));
+  if (!schemas.length) throw new Error(`readyBusinessTables: no READY workspace schema holds ${table}`);
+  return schemas.map((schema) => `"${schema}"."${table}"`);
+}
+
+/**
+ * §84 C5: rows of `table` matching `where` (a fixed SQL predicate of the calling spec, values as $n `params`) summed over every
+ * READY workspace's copy: what a count over the old core copy used to answer.
+ */
+export async function countInEveryWorkspace(admin: FixtureQueryable, table: string, where: string, params: unknown[] = []): Promise<number> {
+  let n = 0;
+  for (const qualified of await readyBusinessTables(admin, table)) {
+    const rows = (await admin.query(`SELECT count(*)::int AS n FROM ${qualified} WHERE ${where}`, params)) as Array<{ n: number }>;
+    n += Number(rows[0]?.n ?? 0);
+  }
+  return n;
 }
 
 /** The schema part of a `"<schema>"."<table>"` returned above, re-quoted (for a sibling table in the same workspace). */
 export function siblingTable(qualified: string, table: string): string {
   if (!BUSINESS_TABLES.has(table)) throw new Error(`siblingTable: "${table}" is not a workspace business table`);
-  const m = /^"(core|workspace_[0-9a-f]{32})"\."[a-z_]+"$/.exec(qualified);
+  const m = /^"(workspace_[0-9a-f]{32})"\."[a-z_]+"$/.exec(qualified);
   if (!m) throw new Error('siblingTable: not a qualified business table');
   return `"${m[1]}"."${table}"`;
 }

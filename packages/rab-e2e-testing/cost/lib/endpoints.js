@@ -45,6 +45,9 @@ function signQr(shiftId, venueId, ver) {
   const venueMgr = await loginMobile('venuemanager1@org01.example.test', 'venue_manager_app').catch((e) => ({ loginError: String(e.message).slice(0, 200) }));
   const now = Date.now();
   const org = psql(`select id from core.organisation where slug='costaudit-01'`);
+  // §84 C5: the organisation's staffing rows are in its workspace's own schema (one workspace per seeded organisation).
+  const W = psql(`select r.schema_name from core.workspace_schema_registry r join core.manager_workspace w on w.id = r.workspace_id where w.organisation_id = '${org}' and r.status = 'READY'`);
+  if (!/^workspace_[0-9a-f]{32}$/.test(W)) throw new Error(`costaudit-01: no single READY workspace schema (${W})`);
   const avatarId = psql(`select avatar_file_id from core."user" where email='staff02@org01.example.test'`);
   const ownAvatarId = psql(`select avatar_file_id from core."user" where email='staff01@org01.example.test'`);
   const me = JSON.parse((await call(mgr, 'GET', '/rest/v1/auth/me')).body);
@@ -117,9 +120,9 @@ function signQr(shiftId, venueId, ver) {
 
   // Write: send offer (manager web) to a staff member with nothing that day, on upcoming shifts with a free slot.
   const pairs = psql(`
-    select s.id||','||p.id from core.shift s
-      join lateral (select sp.id from core.staff_profile sp where sp.organisation_id=s.organisation_id
-          and not exists (select 1 from core.shift_assignment a join core.shift s2 on s2.id=a.shift_id where a.staff_profile_id=sp.id and s2.starts_at::date=s.starts_at::date)
+    select s.id||','||p.id from "${W}".shift s
+      join lateral (select sp.id from "${W}".staff_profile sp where sp.organisation_id=s.organisation_id
+          and not exists (select 1 from "${W}".shift_assignment a join "${W}".shift s2 on s2.id=a.shift_id where a.staff_profile_id=sp.id and s2.starts_at::date=s.starts_at::date)
           order by sp.staff_ref limit 1) p on true
      where s.organisation_id='${org}' and s.status in ('open','partially_filled','offered') and s.starts_at > now() + interval '2 days'
      order by s.starts_at, s.id limit ${N}`).split('\n').filter(Boolean).map((l) => l.split(','));
@@ -134,12 +137,12 @@ function signQr(shiftId, venueId, ver) {
   // Write: check-in + clock-in (mobile). A synthetic confirmed shift starting in 5 minutes for a staff member with nothing today.
   const cl = { email: 'staff40@org01.example.test' };
   const row = psql(`
-    with sp as (select p.id, p.organisation_id, p.workspace_id, p.job_role_id from core.staff_profile p join core."user" u on u.id=p.user_id where u.email='${cl.email}'),
-         v as (select id, lat, lng from core.venue where organisation_id=(select organisation_id from sp) order by name limit 1),
+    with sp as (select p.id, p.organisation_id, p.workspace_id, p.job_role_id from "${W}".staff_profile p join core."user" u on u.id=p.user_id where u.email='${cl.email}'),
+         v as (select id, lat, lng from "${W}".venue where organisation_id=(select organisation_id from sp) order by name limit 1),
          owner as (select owner_user_id from core.manager_workspace where organisation_id=(select organisation_id from sp)),
-         s as (insert into core.shift (organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, filled_count, pay_rate_pence, status, created_by, workspace_id, published_at)
+         s as (insert into "${W}".shift (organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, filled_count, pay_rate_pence, status, created_by, workspace_id, published_at)
                select sp.organisation_id, v.id, sp.job_role_id, now() + interval '5 minutes', now() + interval '20 minutes', 0, 1, 1, 1200, 'fully_filled', owner.owner_user_id, sp.workspace_id, now() from sp, v, owner returning id, venue_id, qr_version, starts_at, ends_at),
-         a as (insert into core.shift_assignment (organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, confirmed_at, period, workspace_id)
+         a as (insert into "${W}".shift_assignment (organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, confirmed_at, period, workspace_id)
                select sp.organisation_id, s.id, sp.id, 'confirmed', 1200, now(), tstzrange(s.starts_at, s.ends_at), sp.workspace_id from sp, s returning id)
     select s.id||','||s.venue_id||','||s.qr_version||','||s.starts_at||','||s.ends_at||','||v.lat||','||v.lng from s, v, a`).split(',');
   const [shiftId, venueId, ver, , , lat, lng] = row; // starts_at, ends_at unused: the QR carries no exp

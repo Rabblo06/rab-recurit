@@ -38,8 +38,12 @@ export function seedPassword() {
  */
 export function pipelineShiftFor(email) {
   const esc = email.replace(/'/g, "''");
-  const id = psql(`select s.id from core.shift s join core."user" m on m.id = s.created_by
-    left join core.shift_assignment sa on sa.shift_id = s.id left join core.staff_profile sp on sp.id = sa.staff_profile_id
+  // §84 C5: shifts, assignments and staff are in each workspace's own schema; the manager's own workspace holds the shift.
+  const W = psql(`select r.schema_name from core."user" m join core.manager_profile mp on mp.user_id = m.id
+    join core.workspace_schema_registry r on r.workspace_id = mp.workspace_id and r.status = 'READY' where m.email = '${esc}' order by 1 limit 1`);
+  if (!/^workspace_[0-9a-f]{32}$/.test(W)) throw new Error(`no READY workspace schema for ${email}`);
+  const id = psql(`select s.id from "${W}".shift s join core."user" m on m.id = s.created_by
+    left join "${W}".shift_assignment sa on sa.shift_id = s.id left join "${W}".staff_profile sp on sp.id = sa.staff_profile_id
     left join core."user" su on su.id = sp.user_id
     where m.email = '${esc}' and s.requested_by is not null and s.status not in ('pending_manager_approval','declined','draft') and s.ends_at > now()
     group by s.id, s.starts_at order by count(su.avatar_file_id) desc, s.starts_at, s.id limit 1`);

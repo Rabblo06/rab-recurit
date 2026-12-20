@@ -798,8 +798,10 @@ describeIfDb('manager confirmation deadline correctness (integration)', () => {
       const staff = await factory.createStaff(fx.organisation, { owner: fx.managerA });
       const offer = await sendAndAccept(fx, await seedOpenShift(fx), staff);
       await setDeadline(fx, offer, -60_000);
+      // §84 C5 dropped core.job_offer: the zero-rows proof reads the workspace's own job_offer (where the offer lives).
+      expect(await adminDataSource.manager.query(`SELECT 1 FROM pg_class WHERE oid = to_regclass('core.job_offer')`)).toHaveLength(0);
       const result = await dataSource.transaction(async (m) => {
-        await m.query(`SELECT set_config('search_path', 'core', true)`);
+        await m.query(`SELECT set_config('search_path', $1, true)`, [businessSchema(fx.managerA.workspaceId!)]);
         await m.query(`SELECT set_config('rab.organisation_id', '', true)`);
         await m.query(`SELECT set_config('rab.workspace_id', '', true)`);
         await m.query(`SELECT set_config('rab.user_id', '', true)`);

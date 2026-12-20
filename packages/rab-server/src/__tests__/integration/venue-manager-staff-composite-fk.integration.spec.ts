@@ -11,6 +11,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { BootstrapTimer } from './helpers/bootstrap-trace';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { businessTable } from './helpers/hws-fixtures';
 
 /**
  * Structural tests for the venue_manager_staff composite foreign keys (Hyper Workspace Phase 3, GO closure).
@@ -20,6 +21,9 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * Foreign-key checks run regardless of RLS, so the outcome shown is the structural one.
  *
  * SQLSTATE 23503 = foreign_key_violation. A probe that succeeds is reported as 'ok'.
+ *
+ * §84 C5 dropped core.venue_manager_staff: the keys read here are the ones the workspace template declares on a provisioned
+ * workspace's own venue_manager_staff (manager side → core.manager_profile, staff side → that workspace's staff_profile).
  */
 const RUN = integrationTestDatabaseReady();
 (RUN ? describe : describe.skip)('venue_manager_staff composite workspace FKs (structural, integration)', () => {
@@ -60,9 +64,10 @@ const RUN = integrationTestDatabaseReady();
     await qr.query(`CREATE TEMP TABLE vms_probe (manager_profile_id uuid NOT NULL, staff_profile_id uuid NOT NULL, organisation_id uuid NOT NULL, workspace_id uuid NOT NULL)`);
     // The child's composite keys, exactly as declared on the real table, re-pointed at the mirror parents.
     const keys = await owner.query(
-      `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'core.venue_manager_staff'::regclass AND conname LIKE '%org_ws_fkey'`,
+      `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = $1::regclass AND conname LIKE '%org_ws_fkey'`,
+      [businessTable(mA.workspaceId!, 'venue_manager_staff')],
     );
-    if (keys.length !== 2) throw new Error(`expected 2 composite keys on core.venue_manager_staff, found ${keys.length}`);
+    if (keys.length !== 2) throw new Error(`expected 2 composite keys on ${businessTable(mA.workspaceId!, 'venue_manager_staff')}, found ${keys.length}`);
     for (const k of keys) {
       // pg_get_constraintdef() renders the referenced table unqualified whenever it is visible via the
       // connection's search_path (this admin connection sets `-c search_path=core`), so it returns
@@ -71,8 +76,8 @@ const RUN = integrationTestDatabaseReady();
       // permanent core.manager_profile table instead of the temp mirror.
       const def = String(k.def)
         .replace(/REFERENCES (?:core\.)?manager_profile\(/, 'REFERENCES pg_temp.mp_probe(')
-        .replace(/REFERENCES (?:core\.)?staff_profile\(/, 'REFERENCES pg_temp.sp_probe(');
-      if (/REFERENCES (?:core\.)?(manager_profile|staff_profile)\(/.test(def)) throw new Error(`mirror FK still points at a shared table: ${k.conname}`);
+        .replace(/REFERENCES (?:(?:core|"?workspace_[0-9a-f]{32}"?)\.)?staff_profile\(/, 'REFERENCES pg_temp.sp_probe(');
+      if (/REFERENCES (?:(?:core|"?workspace_[0-9a-f]{32}"?)\.)?(manager_profile|staff_profile)\(/.test(def)) throw new Error(`mirror FK still points at a shared table: ${k.conname}`);
       await qr.query(`ALTER TABLE pg_temp.vms_probe ADD CONSTRAINT ${k.conname} ${def}`);
     }
     const parents: Array<[string, string, string | null]> = [];
@@ -211,7 +216,8 @@ const RUN = integrationTestDatabaseReady();
   it('the new keys are NOT DEFERRABLE, ON DELETE CASCADE, ON UPDATE NO ACTION (as declared)', async () => {
     const rows = await owner.query(
       `SELECT conname, condeferrable, pg_get_constraintdef(oid) AS def FROM pg_constraint
-        WHERE conrelid = 'core.venue_manager_staff'::regclass AND conname LIKE '%org_ws_fkey'`,
+        WHERE conrelid = $1::regclass AND conname LIKE '%org_ws_fkey'`,
+      [businessTable(mA.workspaceId!, 'venue_manager_staff')],
     );
     expect(rows).toHaveLength(2);
     for (const r of rows) {
