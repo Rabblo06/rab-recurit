@@ -14,7 +14,7 @@ import {
 } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { clearWorkspaceUserReferences, userReferenceColumns, workspaceRestrictReference } from '@rab/server/engine/core-modules/core-references/workspace-user-references';
 
-import { JIT_OFF_SET_CONFIG } from '../../core/database/jit-off';
+import { JIT_OFF_SET_CONFIG } from '@rab/server/engine/worker-shared/jit-off.constants';
 
 const WORKSPACE_UPGRADING = Symbol('workspace-upgrading');
 
@@ -173,7 +173,7 @@ export async function runAccountInviteCleanupCycle(
   if (options.autoDeleteEnabled !== true) return { expired: 0, deleted: 0, retained: 0 };
 
   return dataSource.transaction(async (manager) => {
-    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (core/database/jit-off.ts, pinned to rab-server's database/postgres/jit-off.ts); every value is a bound $n parameter.
+    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (rab-server's engine/worker-shared/jit-off.constants.ts, the one definition the API uses too); every value is a bound $n parameter.
     await manager.query(`SELECT pg_advisory_xact_lock(hashtext('rab_account_invite_cleanup')), ${JIT_OFF_SET_CONFIG}`);
 
     // Phase D F-1 (D8): automatic deletion is ENABLED here (owner approval required; refused in production by
