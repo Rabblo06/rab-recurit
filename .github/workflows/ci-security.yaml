@@ -248,6 +248,13 @@ jobs:
         run: node --test tools/check-no-redis-flushall.test.cjs
       - name: No whole-database Redis flush outside tests (clear caches with cache:flush <namespace>)
         run: node tools/check-no-redis-flushall.cjs
+      # Owner 2026-12-21: every rab-server / rab-worker suite whose own client reaches REDIS_URL also runs in ci-worker's
+      # restricted-redis-acl job, as the restricted crewflow ACL user. Same Node built-ins text scan, same job, so the
+      # ci-security-gate `needs` list is unchanged. No exception list: a suite that cannot run as crewflow is the owner's call.
+      - name: The restricted-Redis suite list check's own tests
+        run: node --test tools/check-restricted-redis-suites.test.cjs
+      - name: Every real-Redis suite runs as the restricted crewflow user (ci-worker restricted-redis-acl)
+        run: node tools/check-restricted-redis-suites.cjs
 
   # Supply chain: every `uses:` in .github/workflows/** and .github/actions/** is a full 40-character commit SHA with a
   # `# vX.Y.Z` comment (local ./ actions exempt; docker:// needs a digest). --remote asks the GitHub API that each SHA is a

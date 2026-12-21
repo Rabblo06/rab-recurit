@@ -388,11 +388,16 @@ jobs:
           unset REDIS_CI_AUDIT_PASSWORD REDIS_CI_APP_PASSWORD REDIS_CI_TEST_ADMIN_PASSWORD
           # Every queue (registry consumers, producers, metrics, shutdown), QueueEvents (ai-worker, email-delivery-reliability,
           # dq5b), the schedulers (bullmq-scheduler, scheduler-intervals), the Worker's outbox publishers.
-          worker='(queue-registry-consumers|bullmq-scheduler|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers)\.integration'
+          # Owner 2026-12-21: EVERY suite whose own client reaches REDIS_URL runs here too; tools/check-restricted-redis-suites.cjs
+          # (ci-security) fails when one is missing from these two regexes (the SMTP delivery, statement wake, storage cleanup
+          # and scan-adapter suites added with it).
+          worker='(queue-registry-consumers|bullmq-scheduler|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers|email-smtp-twenty-delivery|shift-statement-wake|storage-cleanup-boot|storage-cleanup-failure-retry|worker-scan-adapters)\.integration'
           # The rate limiters (HTTP throttler, login, MFA, reset e-mail, AI), the session and auth caches, the other caches,
           # cache:flush (the real command class and the namespace flush), the AI turn queue, the admin queue, outbox and
           # health operations.
-          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush)\.integration|cache-namespace-flush)\.spec'
+          # Added with the checker: the admin queue metrics follow-up, AI titles and turns, the metadata cache, the release floor's
+          # entity-cache epoch bump, the e-mail queue producer and the attendance per-user throttle.
+          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush|admin-panel-followup|ai-title|ai-turn|metadata-cache|release-floor)\.integration|cache-namespace-flush|email-queue\.service|attendance-per-user-throttle\.guard)\.spec'
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"
           # --skip-nx-cache: the environment (REDIS_URL, the restricted user) is not part of the nx task hash.
