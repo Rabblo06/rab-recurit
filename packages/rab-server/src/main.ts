@@ -2,6 +2,7 @@ import { releaseEarlyBootSignalGuard } from './engine/utils/early-boot-signal-gu
 import 'dotenv/config';
 import './instrument';
 
+import { Logger } from '@nestjs/common';
 import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import helmet from 'helmet';
@@ -21,6 +22,7 @@ import { installSessionRoleResetOnDataSource } from './database/postgres/session
 import { startSecurityPostureMonitoring } from './engine/core-modules/health/security-readiness';
 import { reportPlatformAdminMfaOverride } from './engine/core-modules/environment/platform-admin-mfa-production';
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
+import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
 import { clearBootRefusals, waitAfterBootRefusal } from './engine/utils/boot-refusal-backoff';
 
@@ -88,6 +90,9 @@ async function bootstrap(): Promise<void> {
   const securityMonitoring = startSecurityPostureMonitoring({ dataSource: app.get(DataSource), baseline: gateReport.semanticBaseline, processLabel: 'api process' });
   opened.stopMonitoring = securityMonitoring.stop;
   const environmentService = app.get(EnvironmentService);
+  // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a password shorter than
+  // 32 characters is a WARNING, never a refusal (env validation already refused a public Redis without password + TLS).
+  for (const warning of redisProductionWarnings(process.env)) new Logger('Redis').warn(warning);
   // Owner decision 2 + review of #327: env validation already refused a production start with platform-admin MFA off and
   // no override; an active break-glass override is logged and audited here, every start (an unwritable event refuses).
   await reportPlatformAdminMfaOverride({

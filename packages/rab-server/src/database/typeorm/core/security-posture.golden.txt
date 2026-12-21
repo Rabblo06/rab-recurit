@@ -188,6 +188,32 @@ execute|audit_identity_violations_in(uuid,uuid,uuid)|crewflow|false
 execute|audit_log_enforce_recorded_identities()|PUBLIC|false
 execute|audit_log_enforce_recorded_identities()|crewflow_app|false
 execute|audit_log_enforce_recorded_identities()|crewflow|false
+execute|audit_ship_enqueue_audit_row()|PUBLIC|false
+execute|audit_ship_enqueue_audit_row()|crewflow_app|false
+execute|audit_ship_enqueue_audit_row()|crewflow|false
+execute|audit_ship_enqueue_login_failed()|PUBLIC|false
+execute|audit_ship_enqueue_login_failed()|crewflow_app|false
+execute|audit_ship_enqueue_login_failed()|crewflow|false
+execute|audit_ship_pending_ack(text,uuid[])|PUBLIC|false
+execute|audit_ship_pending_ack(text,uuid[])|crewflow_app|false
+execute|audit_ship_pending_ack(text,uuid[])|crewflow|false
+execute|audit_ship_pending_claim_audit_rows(integer,integer)|PUBLIC|false
+execute|audit_ship_pending_claim_audit_rows(integer,integer)|crewflow_app|false
+execute|audit_ship_pending_claim_audit_rows(integer,integer)|crewflow|false
+execute|audit_ship_pending_claim_login_failures(integer,integer)|PUBLIC|false
+execute|audit_ship_pending_claim_login_failures(integer,integer)|crewflow_app|false
+execute|audit_ship_pending_claim_login_failures(integer,integer)|crewflow|false
+execute|audit_ship_pending_defer(text,uuid[],text)|PUBLIC|false
+execute|audit_ship_pending_defer(text,uuid[],text)|crewflow_app|false
+execute|audit_ship_pending_defer(text,uuid[],text)|crewflow|false
+execute|audit_ship_pending_guard()|crewflow_app|false
+execute|audit_ship_pending_guard()|crewflow|false
+execute|audit_ship_pending_purge_unshipped(integer)|PUBLIC|false
+execute|audit_ship_pending_purge_unshipped(integer)|crewflow_app|false
+execute|audit_ship_pending_purge_unshipped(integer)|crewflow|false
+execute|audit_ship_pending_status()|PUBLIC|false
+execute|audit_ship_pending_status()|crewflow_app|false
+execute|audit_ship_pending_status()|crewflow|false
 execute|auth_count_recent_login_failures(citext,timestamp with time zone)|PUBLIC|false
 execute|auth_count_recent_login_failures(citext,timestamp with time zone)|crewflow_app|true
 execute|auth_count_recent_login_failures(citext,timestamp with time zone)|crewflow|true
@@ -654,6 +680,15 @@ owner|function|audit_existing_user_ids(uuid[])|rab_secure_owner|definer=true|sea
 owner|function|audit_identity_violations(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|audit_identity_violations_in(uuid,uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|audit_log_enforce_recorded_identities()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_enqueue_audit_row()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_enqueue_login_failed()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_ack(text,uuid[])|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_claim_audit_rows(integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_claim_login_failures(integer,integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_defer(text,uuid[],text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_guard()|rab_secure_owner|definer=false
+owner|function|audit_ship_pending_purge_unshipped(integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|audit_ship_pending_status()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|auth_count_recent_login_failures(citext,timestamp with time zone)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|auth_find_account_invite_org(text)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|auth_find_email_change_request(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -837,6 +872,7 @@ owner|table|attendance_device_key|crewflow
 owner|table|attendance_sync_receipt|crewflow
 owner|table|attendance|crewflow
 owner|table|audit_log|crewflow
+owner|table|audit_ship_pending|rab_secure_owner
 owner|table|deployment_identity_history|rab_secure_owner
 owner|table|deployment_identity|rab_secure_owner
 owner|table|email_change_request|rab_secure_owner
@@ -952,6 +988,7 @@ rls|attendance_device_key|enable=true|force=true
 rls|attendance_sync_receipt|enable=true|force=true
 rls|attendance|enable=true|force=true
 rls|audit_log|enable=true|force=true
+rls|audit_ship_pending|enable=true|force=true
 rls|deployment_identity_history|enable=true|force=true
 rls|deployment_identity|enable=true|force=true
 rls|email_change_request|enable=true|force=true
@@ -1090,6 +1127,8 @@ table|attendance|crewflow_app|S,I,U,D
 table|attendance|crewflow|S,I,U,D,T,R,G
 table|audit_log|crewflow_app|S,I
 table|audit_log|crewflow|S,I,R,G
+table|audit_ship_pending|crewflow_app|
+table|audit_ship_pending|crewflow|
 table|deployment_identity_history|crewflow_app|
 table|deployment_identity_history|crewflow|
 table|deployment_identity|crewflow_app|
@@ -1497,6 +1536,7 @@ ws|owner|i|attendance_workspace_id_idx|crewflow
 ws|owner|i|job_offer_batch_idx|crewflow
 ws|owner|i|job_offer_created_by_sent_at_idx|crewflow
 ws|owner|i|job_offer_org_owner_idx|crewflow
+ws|owner|i|job_offer_owner_active_idx|crewflow
 ws|owner|i|job_offer_pending_expiry_idx|crewflow
 ws|owner|i|job_offer_pkey|crewflow
 ws|owner|i|job_offer_shift_assignment_id_key|crewflow
@@ -1537,7 +1577,9 @@ ws|owner|i|shift_assignment_pkey|crewflow
 ws|owner|i|shift_assignment_shift_id_staff_profile_id_key|crewflow
 ws|owner|i|shift_assignment_staff_status_idx|crewflow
 ws|owner|i|shift_assignment_workspace_id_idx|crewflow
+ws|owner|i|shift_cancelled_idx|crewflow
 ws|owner|i|shift_id_workspace_id_key|crewflow
+ws|owner|i|shift_live_ends_idx|crewflow
 ws|owner|i|shift_open_status_idx|crewflow
 ws|owner|i|shift_org_starts_idx|crewflow
 ws|owner|i|shift_pending_approval_idx|crewflow

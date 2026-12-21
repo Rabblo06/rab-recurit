@@ -57,6 +57,24 @@ export interface WorkspaceStructureDeclaration {
   readonly mayDrop?: boolean;
 }
 
+/**
+ * One index a STRUCTURAL command builds on an existing workspace with CREATE INDEX CONCURRENTLY (backend speed sweep SW-4/5/6,
+ * owner-approved 2026-12-18). The runner builds it outside any transaction before the step's own transaction, so writes to the
+ * table go on during the build; the command's transactional `sql` must also create it (when missing) for the provisioners.
+ */
+export interface WorkspaceConcurrentIndex {
+  /** The index name: [a-z][a-z0-9_]{0,62}. */
+  readonly name: string;
+  /** The table it indexes, in the same workspace schema: [a-z][a-z0-9_]{0,62}. */
+  readonly table: string;
+  /**
+   * Everything `pg_get_indexdef` prints after `CREATE INDEX <name> `, with the schema written once as `{schema}` (e.g.
+   * `ON {schema}.shift USING btree (ends_at) WHERE (…)`). The build is `CREATE INDEX CONCURRENTLY IF NOT EXISTS <name>
+   * <definition>` and the finished index must print exactly `CREATE INDEX <name> <definition>`. Never UNIQUE.
+   */
+  readonly definition: string;
+}
+
 export interface WorkspaceUpgradeCommand {
   readonly kind: 'workspace';
   /** Class-like name: [A-Za-z][A-Za-z0-9]*. */
@@ -71,6 +89,11 @@ export interface WorkspaceUpgradeCommand {
   readonly run?: (ctx: WorkspaceUpgradeCommandContext) => Promise<void>;
   /** Present only for a command that changes the workspace structure. */
   readonly structure?: WorkspaceStructureDeclaration;
+  /**
+   * Indexes the runner builds CONCURRENTLY on an existing workspace before the step's transaction (structural commands only;
+   * see WorkspaceConcurrentIndex). Built only when the workspace is one level below `structure.level`.
+   */
+  readonly concurrentIndexes?: readonly WorkspaceConcurrentIndex[];
   /**
    * Metadata engine M1 / E2: the command writes THIS workspace's rows of the metadata tables (core.object_metadata,
    * core.field_metadata, core.field_metadata_option, and core.workspace_metadata_state through its version trigger). Only then

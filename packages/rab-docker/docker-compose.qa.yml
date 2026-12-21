@@ -207,11 +207,18 @@ services:
   # (BullMQ keeps its job schedulers here; the Worker refuses to boot under an evicting policy).
   redis:
     image: redis:7-alpine
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    # Step 6: AOF fsync every second, noeviction, explicit maxmemory (measured basis: docs/deploy/REDIS.md).
+    # Owner decisions 5a-5c: a 32+ character password (requirepass; Redis replaces its process title, so `ps` does not show it),
+    # AOF fsync every second, noeviction, and maxmemory 512mb. At the limit Redis REFUSES writes (OOM error), never evicts.
+    command: ['redis-server', '--requirepass', '${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction', '--maxmemory', '${CREWFLOW_REDIS_MAXMEMORY:-512mb}']
+    # The health check authenticates through REDISCLI_AUTH (never a command-line password).
+    environment:
+      REDISCLI_AUTH: ${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - crewflow-qa-redis-data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'redis-cli --no-auth-warning ping | grep -qx PONG']
       interval: 5s
       timeout: 5s
       retries: 10
@@ -312,7 +319,10 @@ services:
       # Phase D (E-1): same value as the worker; event = this API's sessions NOTIFY the Worker. Default poll = no NOTIFY.
       WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-poll}
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET (see the header of docker-compose.qa.yml)}
       EMAIL_DRIVER: LOGGER
       CORS_ORIGINS: http://127.0.0.1:5174,http://localhost:5174
@@ -397,7 +407,10 @@ services:
       DISABLE_CRON_JOBS_REGISTRATION: 'true'
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
       WORKER_SCHEDULER: bullmq
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET}
       # Phase D (D1/D2): per_scope / poll (the code defaults) unless a QA run deliberately sets them; event needs global.
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}

@@ -341,11 +341,13 @@ function lintRuntimeEnv(text, { template = false } = {}) {
 const APP_ACL_ALLOWED = Object.freeze([
   'resetkeys', '~*', 'resetchannels', '&*', '+@all', '-@admin', '-@dangerous', '+info',
   '+client|setname', '+client|getname', '+client|id', '+client|info', '+client|list', '-flushall', '-flushdb', '-keys', '-swapdb',
+  // Owner decision 2026-12-19 (R7, option a): CLIENT SETINFO is in @connection/@slow, so +@all grants it; it is denied.
+  '-client|setinfo',
 ]);
 /** The only ACL users that may be enabled (env/redis-users.acl.example): any other enabled user is refused. */
 const ACL_KNOWN_USERS = Object.freeze(['default', 'crewflow', 'healthcheck', 'ops']);
 /** Denials both users must carry after `+@all`. */
-const APP_ACL_REQUIRED_DENIALS = Object.freeze(['-@admin', '-@dangerous', '-flushall', '-flushdb', '-keys', '-swapdb']);
+const APP_ACL_REQUIRED_DENIALS = Object.freeze(['-@admin', '-@dangerous', '-flushall', '-flushdb', '-keys', '-swapdb', '-client|setinfo']);
 
 /**
  * The real redis-users.acl (decision 25.3). Lines: `user <name> <rules...>`. Never includes a value.
@@ -390,7 +392,7 @@ function lintRedisAcl(text) {
   for (const [name, rules] of [['default', def], ['crewflow', app]]) {
     if (!rules) continue;
     const p = perms(rules);
-    for (const t of p) if (!APP_ACL_ALLOWED.includes(t)) problems.push(`user ${name}: permission ${t} is not allowed (only the reviewed set: +@all minus @admin, @dangerous, flushall, flushdb, keys, swapdb, plus info and five client subcommands)`);
+    for (const t of p) if (!APP_ACL_ALLOWED.includes(t)) problems.push(`user ${name}: permission ${t} is not allowed (only the reviewed set: +@all minus @admin, @dangerous, flushall, flushdb, keys, swapdb, client|setinfo, plus info and five client subcommands)`);
     const lastAll = p.lastIndexOf('+@all');
     if (lastAll < 0) problems.push(`user ${name}: must start its command rules from +@all (the app's command set)`);
     for (const d of APP_ACL_REQUIRED_DENIALS) {

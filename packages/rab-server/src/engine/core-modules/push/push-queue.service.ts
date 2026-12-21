@@ -8,6 +8,7 @@ import { bullmqJobOptionsOf, OutboxJobOptions } from '../../worker-shared/queue-
 
 import { EnvironmentService } from '../environment/environment.service';
 import { PUSH_QUEUE_JOB_NAME, PUSH_QUEUE_NAME, PushQueueJobData } from './push-queue.constants';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * D5: the same 5 attempts and 5 s exponential base, now with JITTER — each retry waits a random 50–100 % of its
@@ -30,7 +31,7 @@ export class PushQueueService implements OnModuleDestroy {
 
   constructor(env: EnvironmentService) {
     // D5: fail fast (no offline queue, bounded commands) — a lost publish is safe, the outbox row is durable.
-    this.connection = createQueueProducerConnection(env.get('REDIS_URL'));
+    this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
     this.queue = new Queue<PushQueueJobData>(PUSH_QUEUE_NAME, { connection: this.connection }, ProducerRedisConnection);
     this.queue.on('error', () => undefined);
   }

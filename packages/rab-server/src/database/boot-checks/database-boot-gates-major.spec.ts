@@ -41,6 +41,11 @@ jest.mock('./database-boot-gate-rules', () => ({
   ...jest.requireActual('./database-boot-gate-rules'),
   evaluateBootGates: async () => mockReport,
 }));
+// #432: the audit-ship trigger gate reads the catalog; this spec's fake session returns no rows (its own spec covers it).
+jest.mock('./audit-ship-trigger-gate', () => ({
+  ...jest.requireActual('./audit-ship-trigger-gate'),
+  auditShipTriggerProblems: async () => [],
+}));
 jest.mock('../posture-drift/semantic-posture-monitor', () => ({
   ...jest.requireActual('../posture-drift/semantic-posture-monitor'),
   assertSemanticPostureAtBoot: async () => ({ posture: { serverMajor: 0 }, warnings: [] }),

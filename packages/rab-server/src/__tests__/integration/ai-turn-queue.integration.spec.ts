@@ -11,6 +11,7 @@ import { AiRedisSubscriberProvider } from '../../modules/ai/services/ai-redis-su
 import { AiStreamService, cancelPayload } from '../../modules/ai/services/ai-stream.service';
 import { AiTurnQueueService } from '../../modules/ai/services/ai-turn-queue.service';
 import { countingDeterministicModel, hangingModel, scriptedModel, textParts } from './helpers/ai-models';
+import { scanKeys } from './helpers/test-redis';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, jobFor, newConversation, turnRow } from './helpers/ai-test-kit';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -317,7 +318,7 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
       expect(ttl).toBeGreaterThan(0);
       expect(ttl).toBeLessThanOrEqual(900);
       // Only the turn STREAM (TTL-bound) may hold text; no other AI key does.
-      const keys = await kit.redis.keys(`crewflow:test:ai:*`);
+      const keys = await scanKeys(kit.redis, `crewflow:test:ai:*`);
       for (const k of keys.filter((k) => !k.endsWith(':stream'))) {
         const type = await kit.redis.type(k);
         const value = type === 'string' ? await kit.redis.get(k) : type === 'zset' ? JSON.stringify(await kit.redis.zrange(k, 0, -1)) : '';
