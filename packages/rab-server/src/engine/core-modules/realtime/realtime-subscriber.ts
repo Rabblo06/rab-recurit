@@ -1,6 +1,7 @@
 import type Redis from 'ioredis';
 
 import { RealtimeEventEnvelope } from './realtime-envelope';
+import { SUBSCRIBER_REDIS_OVERRIDES } from '../../worker-shared/redis-connection-profiles';
 
 export type RealtimeMessageHandler = (envelope: RealtimeEventEnvelope, channel: string) => void;
 
@@ -46,7 +47,7 @@ export class RealtimeSubscriber {
     // subscriber connection should wait/queue until connected, never fail fast like a cache read:
     // override exactly the settings that make the inherited profile wrong for this different
     // connection role, nothing else (still the same host/port/auth/TLS as the base).
-    this.client = baseClient.duplicate({ enableOfflineQueue: true, commandTimeout: undefined, maxRetriesPerRequest: null });
+    this.client = baseClient.duplicate({ ...SUBSCRIBER_REDIS_OVERRIDES });
     this.onBadMessage = opts.onBadMessage ?? (() => undefined);
     this.client.on('message', (channel: string, raw: string) => this.dispatch(channel, raw));
   }

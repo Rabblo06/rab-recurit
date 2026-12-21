@@ -1,6 +1,12 @@
 import { Client } from 'pg';
 
 import { EXPECTED_WORKSPACE_FINGERPRINTS, FingerprintMajor, selectWorkspaceFingerprintsForServer } from './v1/expected-fingerprints';
+import {
+  WORKSPACE_SCAN_INDEXES_COMMAND,
+  WORKSPACE_SCAN_INDEXES_STATE_SQL,
+  WorkspaceScanIndexStateRow,
+  workspaceScanIndexProblems,
+} from '../../../engine/core-modules/upgrade/upgrade-commands/0-8/workspace-scan-indexes';
 import { codeWorkspaceStructureLevel } from '../../../engine/core-modules/upgrade/workspace-structure-level';
 
 /**
@@ -23,6 +29,9 @@ import { codeWorkspaceStructureLevel } from '../../../engine/core-modules/upgrad
  *  - BEHIND    — module_version < this code's structure level (not drift; the migrator / runner has not run yet).
  *  - AHEAD     — module_version > this code's structure level (Phase B: an image rollback after a module migration or a
  *                structural workspace command; this code has no expected fingerprint for it and must not count it OK).
+ *  - DRIFTED (indexes) — SW-4/5/6 (owner 2026-12-18: "a drift check that every workspace has every index"): a workspace at
+ *                structure level 31 or above lacks one of the three level-31 indexes, or one is INVALID (a failed concurrent
+ *                build: the v1/v2 fingerprints do not see indisvalid), has another definition or another owner.
  */
 export interface WorkspaceDriftFinding {
   workspaceId: string;
@@ -84,6 +93,15 @@ async function checkOne(client: Client, workspaceId: string, organisationId: str
       'SELECT r_status, r_detail, r_module_version, r_fingerprint FROM core.record_workspace_schema_drift($1)',
       [workspaceId],
     );
+    // SW-4/5/6: the level-31 indexes, from the catalog (read-only), in the same transaction; search_path pg_catalog so
+    // pg_get_indexdef qualifies the table with its schema.
+    let indexProblems: string[] = [];
+    if (rows[0]?.r_status === 'OK' && Number(rows[0].r_module_version) >= WORKSPACE_SCAN_INDEXES_COMMAND.structure!.level) {
+      const schema = workspaceSchemaName(workspaceId);
+      await client.query(`SELECT set_config('search_path', 'pg_catalog, pg_temp', true)`);
+      const idx = await client.query<WorkspaceScanIndexStateRow>(WORKSPACE_SCAN_INDEXES_STATE_SQL, [schema]);
+      indexProblems = workspaceScanIndexProblems(schema, idx.rows);
+    }
     await client.query('COMMIT');
     const row = rows[0]!;
     result.checked += 1;
@@ -111,6 +129,10 @@ async function checkOne(client: Client, workspaceId: string, organisationId: str
       });
       return;
     }
+    if (indexProblems.length) {
+      result.findings.push({ workspaceId, status: 'DRIFTED', moduleVersion: version, detail: indexProblems.join('; ') });
+      return;
+    }
     if (row.r_status !== 'OK') {
       result.findings.push({ workspaceId, status: row.r_status as WorkspaceDriftFinding['status'], moduleVersion: version, detail: row.r_detail ?? '' });
       return;
@@ -125,4 +147,10 @@ async function checkOne(client: Client, workspaceId: string, organisationId: str
     const code = (error as { code?: string }).code ?? 'no-sqlstate';
     result.findings.push({ workspaceId, status: 'ERROR', moduleVersion: null, detail: `drift check failed (SQLSTATE ${code})` });
   }
+}
+
+/** The derived schema of a workspace (the same mapping as the provisioners); a non-uuid id is refused. */
+function workspaceSchemaName(workspaceId: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(workspaceId)) throw new Error('workspace id is not a canonical uuid');
+  return 'workspace_' + workspaceId.replace(/-/g, '');
 }

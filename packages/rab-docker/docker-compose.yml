@@ -225,12 +225,19 @@ services:
     # No host port: only server/worker reach it, as redis:6379 on the compose network (this machine also runs a native
     # redis-server on host port 6379). AOF + noeviction, as in production: BullMQ keeps its job schedulers here (the Worker
     # refuses to boot under an evicting policy), and the consume-only Worker never recreates a lost scheduler.
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    # Step 6: fsync every second and an explicit maxmemory (measured basis: docs/deploy/REDIS.md), as in production.
+    # Owner decisions 5a-5c: a 32+ character password (requirepass; Redis replaces its process title, so `ps` does not show it),
+    # AOF fsync every second, noeviction, and maxmemory 512mb. At the limit Redis REFUSES writes (OOM error), never evicts.
+    command: ['redis-server', '--requirepass', '${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction', '--maxmemory', '${CREWFLOW_REDIS_MAXMEMORY:-512mb}']
+    # The health check authenticates through REDISCLI_AUTH (never a command-line password).
+    environment:
+      REDISCLI_AUTH: ${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     restart: unless-stopped
     volumes:
       - crewflow-dev-redis-data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'redis-cli --no-auth-warning ping | grep -qx PONG']
       interval: 5s
       timeout: 5s
       retries: 10
@@ -373,7 +380,10 @@ services:
       WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-poll}
       # The env validator refuses event without global, so the API takes the same pair (its claim mode is otherwise unused).
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       # Workspace host routing + registry-backed origin trust — DEVELOPMENT ONLY (waves 2+3 integration, owner-approved dev
       # rollout 2026-10-23; WAVE3_LANE_H_REPORT.md §6). Open http://<label>.localhost:5173 (Chrome/Edge resolve *.localhost
       # to loopback); the front proxies /rest same-origin (VITE_API_PROXY_TARGET below), so the API sees that Host. Origin
@@ -492,7 +502,10 @@ services:
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
       WORKER_SCHEDULER: bullmq
       BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       # Same workspace-host pair as the server (DEVELOPMENT ONLY): the shared validator refuses origin trust without host
       # routing, and the worker builds workspace-aware invitation links from the base domain.
       WORKSPACE_BASE_DOMAIN: localhost:5173

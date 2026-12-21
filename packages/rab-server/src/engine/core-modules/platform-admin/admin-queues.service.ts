@@ -23,6 +23,7 @@ import { ADMIN_PANEL_AUDIT_ACTION, recordAdminPanelAudit } from './admin-panel-a
 import { ADMIN_METRICS_RANGES, AdminJobState, AdminMetricsRange, JOB_ID_PATTERN } from './dto/admin-panel.dto';
 import { parseSchedulerStatus } from './outbox-operations.service';
 import { PlatformAdminService } from './platform-admin.service';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 type Actor = Pick<AuthContext, 'userId' | 'organisationId' | 'workspaceId' | 'sessionId' | 'inspectedBy'>;
 
@@ -238,7 +239,7 @@ export class AdminQueuesService implements OnModuleDestroy {
     const key = `${def.prefix}|${def.name}`;
     let queue = this.queues.get(key);
     if (!queue) {
-      this.connection ??= new Redis(this.env.get('REDIS_URL'), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true });
+      this.connection ??= new Redis(queueRedisUrlOf(this.env), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true, disableClientInfo: true });
       this.connection.on('error', () => undefined);
       // ProducerRedisConnection: closing this queue while its lazy client is still connecting never leaks an unhandled 'error'.
       queue = new Queue(def.name, { connection: this.connection, prefix: def.prefix }, ProducerRedisConnection);

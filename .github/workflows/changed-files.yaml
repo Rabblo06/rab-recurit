@@ -124,6 +124,12 @@ jobs:
               - '.github/workflows/ci-pdf-equality.yaml'
               - 'tools/check-no-browser-in-worker.cjs'
               - '.github/workflows/ci-server.yaml'
+              # Owner answers 2026-12-19 (R1/R2/R7): ci-worker's restricted-redis-acl job starts the production rab-redis from
+              # these files; a change to them must run it.
+              - 'packages/rab-docker/docker-compose.production.yml'
+              - 'packages/rab-docker/scripts/ci-restricted-redis.cjs'
+              - 'packages/rab-docker/scripts/compose-one-image.cjs'
+              - 'packages/rab-docker/digitalocean/verify-digitalocean.cjs'
             front:
               - *shared
               - *ui

@@ -206,8 +206,15 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     const warn = jest.fn();
     const ok = await assertRedisReadyForBullmq(redis, REDIS_URL!, { warn });
     expect(ok.maxmemoryPolicy).toBe('noeviction');
-    expect(ok.authenticated).toBe(false);
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    // The expectation follows this run's REDIS_URL exactly: a password in the URL (ci-worker `restricted-redis-acl`, the
+    // crewflow ACL user) is authenticated and must NOT warn; no password (the plain CI Redis) is unauthenticated and MUST warn.
+    const urlCarriesCredentials = new URL(REDIS_URL!).password.length > 0;
+    expect(ok.authenticated).toBe(urlCarriesCredentials);
+    if (urlCarriesCredentials) {
+      expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    } else {
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    }
     expect(warn.mock.calls.join(' ')).not.toContain(REDIS_URL!);
     const lruUrl = process.env.BQ_REDIS_LRU_URL;
     if (lruUrl) {

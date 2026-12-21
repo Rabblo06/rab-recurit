@@ -7,6 +7,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys, testRedisAdminUrl } from './helpers/test-redis';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -32,6 +33,8 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
   let appB: INestApplication;
   let owner: DataSource;
   let redis: Redis;
+  // FLUSHDB is the test's own reset: a separate test-only connection (helpers/test-redis.ts), never the app user.
+  let redisAdmin: Redis;
   let factory: TestIdentityFactory;
   let managerA: TestIdentity;
   let managerB: TestIdentity;
@@ -80,13 +83,14 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
     return { id: res.body.id, name };
   }
 
-  const cacheKeys = async (kind: 'authctx' | 'usersession') => redis.keys(`crewflow:*:${kind}:*`);
+  const cacheKeys = async (kind: 'authctx' | 'usersession') => scanKeys(redis, `crewflow:*:${kind}:*`);
 
   beforeAll(async () => {
     process.env.USER_SESSION_CACHE_ENABLED = 'true';
     process.env.AUTH_CONTEXT_CACHE_ENABLED = 'true';
     redis = new Redis(process.env.REDIS_URL!);
-    await redis.flushdb();
+    redisAdmin = new Redis(testRedisAdminUrl());
+    await redisAdmin.flushdb();
     appA = await makeApp();
     appB = await makeApp();
     owner = createAdminDataSource();
@@ -116,12 +120,13 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
     await appB?.close();
     await owner?.destroy();
     await redis?.quit();
+    await redisAdmin?.quit();
   });
 
   it('J1: the caches really are in use — a member request populates BOTH the session and the auth-context cache', async () => {
     const r = await role([{ object: 'staff', read: 'grant' }]);
     const member = await onboardMember(r.id);
-    await redis.flushdb();
+    await redisAdmin.flushdb();
     expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(200);
     expect((await cacheKeys('usersession')).length).toBeGreaterThan(0);
     expect((await cacheKeys('authctx')).length).toBeGreaterThan(0);
@@ -173,7 +178,7 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
     expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(200);
     expect((await a().post('/rest/v1/auth/logout').set(cookie(member.session)).send({})).status).toBe(204);
     expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(401);
-    await redis.flushdb();
+    await redisAdmin.flushdb();
     expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(401);
   });
 
@@ -218,6 +223,6 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
     const keys = await cacheKeys('authctx');
     expect(keys.some((k) => k.includes(managerA.organisationId))).toBe(true);
     // No raw cookie or session token is ever part of a key.
-    expect((await redis.keys('*crewflow_sess_*')).length).toBe(0);
+    expect((await scanKeys(redis, '*crewflow_sess_*')).length).toBe(0);
   });
 });

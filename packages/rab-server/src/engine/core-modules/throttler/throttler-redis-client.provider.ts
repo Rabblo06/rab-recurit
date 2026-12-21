@@ -26,6 +26,7 @@ export class ThrottlerRedisClientProvider implements OnModuleInit, OnModuleDestr
       connectTimeout: 2_000,
       commandTimeout: 1_000,
       retryStrategy: (attempt) => Math.min(attempt * 200, 2_000),
+      disableClientInfo: true, // R7: no CLIENT SETINFO (redis-connection-profiles.ts)
     });
     // A connection error is surfaced per request by RabThrottlerGuard; without a listener ioredis would log every retry.
     this.client.on('error', () => undefined);
