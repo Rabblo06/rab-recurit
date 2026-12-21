@@ -16,6 +16,8 @@ import {
   outboxSweepBackoffKey,
   outboxSweepDoublingsCap,
   outboxSweepMaxPeriodMs,
+  outboxSweepPeriodTicks,
+  outboxSweepStreakCap,
   WAKE_REDELAY_MAX_AGE_MS,
   wakeRedelayMs,
 } from './outbox-sweep';
@@ -221,6 +223,101 @@ describe('idle-quiet B1: OutboxSweepBackoff', () => {
     await backoff.record(byJob('email-dispatch'), 'idle', 'sweep');
     expect(await backoff.isDue(byJob('email-dispatch'), SWEEP_MS, SWEEP_MS)).toBe(false);
     expect(await backoff.isDue(byJob('push-dispatch'), SWEEP_MS, SWEEP_MS)).toBe(true);
+  });
+});
+
+describe('perf step 7: the fully backed-off sweep runs on the maintenance window\'s slots', () => {
+  const def = byJob('email-dispatch');
+  const WINDOW_MS = 1_800_000;
+
+  it('300 s ticks, 1800 s window: periods 1, 2, 4, then 6 ticks (every sweep after that on hh:00 / hh:30 UTC)', async () => {
+    expect([0, 1, 2, 3].map((streak) => outboxSweepPeriodTicks(streak, SWEEP_MS, WINDOW_MS))).toEqual([1, 2, 4, 6]);
+    expect(outboxSweepStreakCap(SWEEP_MS, WINDOW_MS)).toBe(3);
+    expect(outboxSweepMaxPeriodMs(SWEEP_MS, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS)).toBe(1_800_000); // was 2400 s
+    const { redis } = memoryRedis();
+    const backoff = new OutboxSweepBackoff(redis as never, OUTBOX_SWEEP_BACKOFF_KEY, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS);
+    for (let i = 0; i < 10; i++) await backoff.record(def, 'idle', 'sweep');
+    const start = Date.UTC(2026, 11, 18, 9, 0); // a window slot
+    const due: string[] = [];
+    for (let tick = 0; tick < 24; tick++) {
+      const at = start + tick * SWEEP_MS;
+      if (await backoff.isDue(def, SWEEP_MS, at)) due.push(new Date(at).toISOString().slice(11, 16));
+    }
+    expect(due).toEqual(['09:00', '09:30', '10:00', '10:30']);
+  });
+
+  it('whatever the tick cadence and phase, the gap between two sweeps is at most one window (6 ticks) once backed off', async () => {
+    for (const stride of [1, 2, 3, 4, 5, 7]) {
+      for (const phase of [0, 1, 4]) {
+        const { redis, hash } = memoryRedis();
+        hash.set(F('email-dispatch'), '3');
+        const backoff = new OutboxSweepBackoff(redis as never, OUTBOX_SWEEP_BACKOFF_KEY, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS);
+        let gap = 0;
+        let worst = 0;
+        for (let tick = 0; tick < 72; tick++) {
+          gap++;
+          if (await backoff.isDue(def, SWEEP_MS, (phase + stride * tick) * SWEEP_MS)) {
+            worst = Math.max(worst, gap);
+            gap = 0;
+          }
+        }
+        expect({ stride, phase, ok: Math.max(worst, gap) <= 6 }).toEqual({ stride, phase, ok: true });
+      }
+    }
+  });
+
+  it('other windows: 900 s -> 1, 2, 3 ticks; 3600 s (longer than the B1 maximum of 2400 s) keeps the B1 ladder', () => {
+    expect([0, 1, 2].map((s) => outboxSweepPeriodTicks(s, SWEEP_MS, 900_000))).toEqual([1, 2, 3]);
+    expect(outboxSweepStreakCap(SWEEP_MS, 900_000)).toBe(2);
+    expect([0, 1, 2, 3].map((s) => outboxSweepPeriodTicks(s, SWEEP_MS, 3_600_000))).toEqual([1, 2, 4, 8]);
+    expect(outboxSweepMaxPeriodMs(SWEEP_MS, OUTBOX_SWEEP_MAX_DOUBLINGS, 3_600_000)).toBe(2_400_000);
+    // A configured sweep equal to the window never backs off (every sweep is on a slot anyway).
+    expect(outboxSweepMaxPeriodMs(1_800_000, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS)).toBe(1_800_000);
+  });
+
+  it('security review L1: the window never makes the worst-case gap longer than the B1 ladder, at any tick or window', async () => {
+    for (const seconds of [10, 30, 60, 120, 300, 450, 600, 900, 1200, 1800, 3600]) {
+      for (const window of [900_000, 1_800_000, 2_700_000, 3_600_000]) {
+        const every = seconds * 1000;
+        expect([seconds, window, outboxSweepMaxPeriodMs(every, OUTBOX_SWEEP_MAX_DOUBLINGS, window) <= outboxSweepMaxPeriodMs(every)]).toEqual([seconds, window, true]);
+      }
+    }
+    // A 60 s tick (WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS=60) under the 1800 s window: the B1 gap bound (2^streak ticks) holds.
+    for (const stride of [1, 2, 3, 5]) {
+      for (const phase of [0, 1, 7]) {
+        const { redis, hash } = memoryRedis();
+        hash.set(F('email-dispatch'), '3');
+        const backoff = new OutboxSweepBackoff(redis as never, OUTBOX_SWEEP_BACKOFF_KEY, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS);
+        let gap = 0;
+        let worst = 0;
+        for (let tick = 0; tick < 80; tick++) {
+          gap++;
+          if (await backoff.isDue(def, 60_000, (phase + stride * tick) * 60_000)) {
+            worst = Math.max(worst, gap);
+            gap = 0;
+          }
+        }
+        expect({ stride, phase, ok: Math.max(worst, gap) <= 8 }).toEqual({ stride, phase, ok: true });
+      }
+    }
+  });
+
+  it('no window, or a window the sweep does not divide: exactly the B1 ladder (2400 s at 300 s)', () => {
+    for (const windowMs of [null, 1_000_000, 200_000]) {
+      expect([0, 1, 2, 3].map((s) => outboxSweepPeriodTicks(s, SWEEP_MS, windowMs))).toEqual([1, 2, 4, 8]);
+      expect(outboxSweepStreakCap(SWEEP_MS, windowMs)).toBe(outboxSweepDoublingsCap(SWEEP_MS));
+    }
+    expect(outboxSweepMaxPeriodMs(SWEEP_MS)).toBe(2_400_000);
+    expect(outboxSweepMaxPeriodMs(2_400_000, OUTBOX_SWEEP_MAX_DOUBLINGS, WINDOW_MS)).toBe(outboxSweepMaxPeriodMs(2_400_000));
+  });
+
+  it('a stored streak above the window\'s cap is read as the cap (a deploy that shrinks the window never over-delays)', async () => {
+    const { redis, hash } = memoryRedis();
+    hash.set(F('email-dispatch'), '3');
+    const backoff = new OutboxSweepBackoff(redis as never, OUTBOX_SWEEP_BACKOFF_KEY, OUTBOX_SWEEP_MAX_DOUBLINGS, 900_000);
+    const due: number[] = [];
+    for (let tick = 0; tick < 9; tick++) if (await backoff.isDue(def, SWEEP_MS, tick * SWEEP_MS)) due.push(tick);
+    expect(due).toEqual([0, 3, 6]);
   });
 });
 
