@@ -345,6 +345,17 @@ worker switches. The production refusals (`env.validation.ts`, `security-audit-s
 `EMAIL_DRIVER` is SMTP or RESEND, storage is S3, the URLs are https and not localhost, `CORS_ORIGINS` is https only and
 `TRUSTED_PROXY_CIDRS` is set and narrow, and `CREWFLOW_AUDIT_SINK=stdout`.
 
+**Security events reach the log shipper even when Redis fails.** Live events go through the audit queue (Redis). On
+top of that, the database keeps a "to ship" list: every security audit row and every pre-sign-in failed login writes
+a row into `core.audit_ship_pending` in the same transaction, and the live consumer deletes it once stdout accepted the
+event. In each maintenance slot (hh:00 and hh:30 UTC by default) the Worker ships, from PostgreSQL, whatever is still
+pending and at least 5 minutes old, and deletes it only after stdout accepted it. A row whose live event was refused or
+lost (Redis full or down) therefore still reaches stdout, at the next slot. The re-shipped line has the same
+`auditLogId` / `loginHistoryId` as the live line and says `"reshipped": true`, so set your log store to dedupe by that
+id (or accept the occasional duplicate). The Worker logs `ALERT audit ship` when the oldest pending event is over 2 hours
+old or an event cannot be shipped. Nothing to configure. With `CREWFLOW_AUDIT_SINK=none` (development only) nothing is
+shipped and pending rows older than 24 hours are cleared.
+
 **SMTP from a droplet: DigitalOcean blocks outbound ports 25, 465 and 587 on all droplets** (DigitalOcean docs, "Why is
 SMTP blocked?" and "Droplet limits"). With `EMAIL_DRIVER=SMTP`, set `EMAIL_SMTP_PORT` to a port your relay offers that
 is not blocked (many relays offer 2525; the DigitalOcean template sets `EMAIL_SMTP_PORT=2525`, check that your relay

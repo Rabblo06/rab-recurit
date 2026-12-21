@@ -86,6 +86,9 @@ import { WorkerDependencies } from './core/scheduler/worker-dependencies';
 import { DispatchCoordinator } from './core/wake/dispatch-coordinator';
 import { DispatchWakeListener } from './core/wake/dispatch-listener';
 import { createNotificationQueueMonitor, NotificationQueueMonitor } from './core/wake/notification-queue-monitor';
+import { AuditShipSweeper, auditShipSweepIntervalMs } from './core/audit-ship/audit-ship-sweep';
+import { runScopedForOrg } from './core/database/scoped-job';
+import { resolveBusinessScanPlanning } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { resolveInviteAutoDeleteEnabled } from './queues/rab-maintenance/account-invite-cleanup.job';
 import { buildDispatchBindings, DISPATCH_SCAN_JOBS, resolveDispatchConfig, withGlobalDispatch } from './core/wake/dispatch-wiring';
 import { WorkerModule } from './worker.module';
@@ -863,6 +866,38 @@ async function bootstrap(): Promise<void> {
     refusalHold.onRefusal(() => notificationQueueMonitor.stop());
   }
 
+  // #432 (SQL-REVIEW §85.9, owner decisions W1 (A) / W3 / W8, O5 / O6 / O8): the DURABLE audit shipping sweep
+  // (core/audit-ship/audit-ship-sweep.ts). With a sink: each maintenance slot it ships what is still pending in
+  // core.audit_ship_pending (written by the audit_log / login_history triggers in the audited transaction) straight from
+  // PostgreSQL to this process's sink — no Redis on the path — and acks it after the sink accepted it; claims use FOR UPDATE
+  // SKIP LOCKED, so replicas never ship the same row at once. With sink `none` (never production) it does nothing: the daily
+  // retention job's `audit-ship-unshipped` step clears pending rows older than the definer's 24 h floor (O5 (a)). Cadence:
+  // #431's maintenance window (W8).
+  const auditShipIntervalMs = (() => {
+    try {
+      return auditShipSweepIntervalMs(resolveBusinessScanPlanning({ get: (key: string) => environmentService.get(key as never) }));
+    } catch (error) {
+      return refuseStartup(error);
+    }
+  })();
+  const auditShipSweeper = new AuditShipSweeper(
+    {
+      sinkMode: auditSinkMode,
+      sink: securityMonitoring.sink,
+      withTransaction: (fn) => runtimeDataSource.transaction((manager) => fn(manager)),
+      runForOrganisation: (organisationId, fn) =>
+        runScopedForOrg(appContext.get(TenantContextService), organisationId, null, (manager) => fn(manager), { readOnly: true }),
+      logger,
+    },
+    auditShipIntervalMs,
+  );
+  refusalHold.onRefusal(() => auditShipSweeper.stop());
+  logger.log(
+    auditSinkMode === 'none'
+      ? 'security audit events: CREWFLOW_AUDIT_SINK=none — no outbox sweep; the daily retention job clears pending rows older than 24 h'
+      : `security audit events: durable outbox sweep every ${auditShipIntervalMs / 60_000} min on the maintenance slots (core.audit_ship_pending; ALERT when the oldest pending row is over 2 h)`,
+  );
+
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
   // runtime role, HWS, Redis preflight, wake-listener identity, daily-check identity). Only now does any consumer or scan
   // Worker take a job. Never when held.
@@ -871,6 +906,7 @@ async function bootstrap(): Promise<void> {
     held: () => refusalHold.held,
     onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
   });
+  auditShipSweeper.start(); // after the last start-up gate, like every job processor
   beat();
 
   // eslint-disable-next-line no-console
@@ -902,6 +938,7 @@ async function bootstrap(): Promise<void> {
       // Phase D: no new wake-up or claim run; the LISTEN session closes (its in-flight runs are runtime cycles → drained below).
       coordinator?.stop();
       notificationQueueMonitor?.stop();
+      await auditShipSweeper.stop(); // the run in flight commits or rolls back on its own; no new run
       await wakeListener?.stop().catch(() => undefined);
       // AI Phase 1: in-flight AI turns stop calling the model now and finalise as AI_WORKER_INTERRUPTED (no partial re-run).
       const abortedTurns = aiTurns.abortAll();

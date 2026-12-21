@@ -224,6 +224,35 @@ jobs:
             }
             process.exit(bad);' "${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
           exit $status
+      # #432 (owner-approved, SQL-REVIEW §85.9a): T23 of the audit-ship outbox spec on every supported major, not only on
+      # ci-server's 16. The real claim function at a 100k backlog, calls 1-6 on one fresh connection (PG18's SQL-function
+      # plan cache makes calls 1-5 custom plans unless the function forces a generic one): each must use
+      # audit_ship_pending_claim_idx and finish in under 1 s. With it, the two start-up gate cases (§85.9a item 2: the
+      # trigger gate on this major's real catalog, including an enqueue trigger re-created with WHEN (false)). Only these
+      # three are selected here (the rest of the spec runs on ci-server); the check below fails the step unless exactly
+      # these three ran and passed.
+      - name: '#432 T23 audit-ship claim plan (calls 1-6 at 100k) and the trigger start-up gate, on PostgreSQL ${{ matrix.pg }}'
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
+            packages/rab-server/src/__tests__/integration/audit-ship-outbox.integration.spec.ts -t '^#432 audit-ship outbox \(integration, migration AuditShipOutbox1786724400000 applied\) (T23 cost|start-up gate)' \
+            --json "--outputFile=${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const r = require(process.argv[1]);
+            const all = r.testResults.flatMap((f) => f.assertionResults);
+            const ran = all.filter((a) => a.status !== "pending");
+            for (const a of ran) console.log(`${a.title.slice(0, 70)}...: ${a.status}`);
+            const t23 = ran.filter((a) => a.title.startsWith("T23 "));
+            const gate = ran.filter((a) => a.title.startsWith("start-up gate"));
+            const ok = r.testResults.length === 1 && ran.length === 3 && t23.length === 1 && gate.length === 2 && ran.every((a) => a.status === "passed");
+            if (!ok) console.error("T23 and the two start-up gate cases did not each run and pass exactly once on this major");
+            process.exit(ok ? 0 : 1);' "${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=1
+          exit $status
       - name: Lifecycle scenarios (owner login, the real migrate child; transition is covered by ci-migration-security owner-login)
         if: success() || failure()
         run: |

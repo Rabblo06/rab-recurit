@@ -18,6 +18,7 @@ import {
 } from '../packages/rab-server/src/database/boot-checks/owner-login-posture';
 import { createPgClient, resolvePgEnvironment } from '../packages/rab-server/src/database/postgres';
 import { PREAUTH_FORCE_TABLES } from '../packages/rab-server/src/database/typeorm/core/preauth-force-sql';
+import { auditShipOutboxProblems } from '../packages/rab-server/src/database/typeorm/core/audit-ship-outbox-sql';
 import { dispatchTriggerProblems } from '../packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql';
 import { dispatchNotifySettingProblems } from '../packages/rab-server/src/database/typeorm/core/security-posture';
 import type { Client } from 'pg';
@@ -64,6 +65,8 @@ const PREAUTH_FORCED_TABLES = new Set<string>(PREAUTH_FORCE_TABLES);
  * FORCE the owner-only policies (CURRENT_USER = rab_secure_owner) still apply to it, and the runtime logins are denied by a
  * RESTRICTIVE policy on top of holding no privilege. They are never on NOT_FORCED_ALLOWLIST: no pre-auth lookup reads them.
  * Part C3: hws_cutover_activation, the one-way "cutover active" sentinel (instance fact; public SELECT, crewflow-only INSERT).
+ * (#432's audit_ship_pending is not listed: it has an organisation_id column, so the per-table scan already requires ENABLE +
+ * FORCE; its exact state is checked below by auditShipOutboxProblems.)
  */
 const FORCED_NON_TENANT_TABLES = ['deployment_identity', 'deployment_identity_history', 'upgrade_migration', 'hws_cutover_activation'] as const;
 
@@ -490,6 +493,18 @@ async function main(): Promise<void> {
       console.error(`RLS coverage FAILED — the Worker login / dispatch pointer boundary drifted:
 `);
       for (const p of workerProblems) console.error(`  ${p}`);
+      console.error('');
+    }
+
+    // #432 (SQL-REVIEW §85.9, owner decisions W1 / W2): the durable audit-shipping outbox — exact owner / RLS / policy /
+    // trigger (both enqueue triggers enabled) / function / ACL state, and the effective privileges: none for crewflow,
+    // crewflow_app and crewflow_worker; EXECUTE on the six callables for crewflow_owner through rab_secure_owner only.
+    const auditShip = await auditShipOutboxProblems(async (sql) => (await client.query(sql)).rows, { requireOwnerLogin: true });
+    if (auditShip.length > 0) {
+      failed = true;
+      console.error(`RLS coverage FAILED — the audit shipping outbox drifted from its reviewed state:
+`);
+      for (const p of auditShip) console.error(`  ${p}`);
       console.error('');
     }
 
