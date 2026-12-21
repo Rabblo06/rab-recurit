@@ -117,7 +117,8 @@ export async function discoverLateClockInInWorkspace(manager: EntityManager, lat
         WITH due AS MATERIALIZED (
           SELECT sa.id AS assignment_id, sa.organisation_id, sa.workspace_id,
                  ${assignmentTimeSql().start} AS starts_at,
-                 'late-clock-in:' || sa.id::text AS event_key
+                 'late-clock-in:' || sa.id::text AS event_key,
+                 'no-show:' || sa.id::text AS no_show_key
             FROM ${t.shift_assignment} sa
             JOIN ${t.shift} s ON s.id = sa.shift_id
            WHERE sa.status = 'confirmed'
@@ -141,6 +142,10 @@ export async function discoverLateClockInInWorkspace(manager: EntityManager, lat
             WHERE we.event_key = due.event_key
               AND we.status IN ('completed', 'cancelled')
          )
+         -- BUG-004 (W4 (a)): a seat already flagged as a provisional no-show stays 'confirmed' now; the no-show ledger
+         -- (not the old status flip) keeps it from also getting a later late-clock-in notice. Its key is a CTE column
+         -- too (SW-3), so this is one leakproof probe of worker_event_event_key_key as well.
+           AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = due.no_show_key)
          ORDER BY due.starts_at ASC
          LIMIT 500
       `,
@@ -289,7 +294,8 @@ export function nextLateClockInDueInWorkspace(manager: EntityManager, graceMinut
     // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
     `SELECT EXTRACT(EPOCH FROM (min(d.starts_at) + make_interval(mins => $1::int) - clock_timestamp())) * 1000 AS due_in_ms
          FROM (
-           SELECT ${assignmentTimeSql().start} AS starts_at, 'late-clock-in:' || sa.id::text AS event_key
+           SELECT ${assignmentTimeSql().start} AS starts_at, 'late-clock-in:' || sa.id::text AS event_key,
+                  'no-show:' || sa.id::text AS no_show_key
              FROM ${t.shift_assignment} sa
              JOIN ${t.shift} s ON s.id = sa.shift_id
             WHERE sa.status = 'confirmed'
@@ -302,7 +308,8 @@ export function nextLateClockInDueInWorkspace(manager: EntityManager, graceMinut
             SELECT 1 FROM core.worker_event we
              WHERE we.event_key = d.event_key
                AND we.status IN ('completed', 'cancelled')
-          )`,
+          )
+          AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = d.no_show_key)`,
     [graceMinutes, LATE_CLOCK_IN_WINDOW_HOURS],
   );
 }

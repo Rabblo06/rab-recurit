@@ -4838,12 +4838,13 @@ unchanged Dockerfile's (only the compiled test helpers are gone).
 - **Unpatched Chromium / Node / expat shipped silently (scanners blind).** Threat: a stale apk layer or base digest ships
   Chromium 155 (5 Critical / 65 High fixed in 156.0.8078.73/.79), Node 24.20.0 (24.22.1 security release) or libexpat
   2.9.0 (4 High), and neither Trivy nor Docker Scout can flag Chromium (Alpine's secdb stops at 144) or the tarball Node.
-  Control: `packages/rab-docker/rab/security-floors.env` is the one place for the floors (Node 24.22.3, Chromium
+  Control: `packages/rab-docker/rab/security-floors.env` is the one place for the floors (Node 24.24.0, Chromium
   156.0.8078.79-r0, libexpat 2.10.0-r0, Alpine v3.24 only); `security-floors.sh` runs at build time and FAILS the build on
   any version below a floor, a missing package, an unparsable version, or any apk repository other than the stable
   v3.24 main/community (no edge, no tagged repository). A build argument can only raise a floor. Base:
-  `node:24-alpine` index digest with Node 24.22.3 on Alpine 3.24.4 (amd64 + arm64; floor and digest raised 2026-11-19
-  for the 2026-11-10 Node 24 security release). Residual: a floor is only as current as the last edit
+  `node:24.24.0-alpine3.24` index digest with Node 24.24.0 on Alpine 3.24 (amd64 + arm64; floor and digest raised
+  2026-11-19 for the 2026-11-10 Node 24 security release, and again 2026-12-17 to 24.24.0 for CVE-2026-143941, -143942,
+  -143943 and -143948, which the image gate's grype scan flagged on 24.22.3). Residual: a floor is only as current as the last edit
   of that file (H5 release scanning re-checks against Chrome/Node releases).
 - **Runtime process rewrites its own code (persistence).** Threat: before H1 every file under `/app/node_modules` and
   `/app/packages` in the API image was owned by `node`, the API's own runtime user (≈109k writable paths), so a code
@@ -5749,7 +5750,7 @@ writes a warning instead.
 | G-06 | HIGH | The runtime can rebind the deployment identity | Accepted by the owner 2026-11-05 (BC-11): deployment ID and approval token optional, off by default |
 | G-07 | HIGH | Unreviewed DDL at boot with approval mode `none` | Accepted by the owner 2026-11-05, like Twenty (item 13 above): the API migrates on start in production |
 | G-08 | MED | DBA-01 lost; a Worker RCE gets owner credentials | Accepted by the owner 2026-11-05 (BC-08) |
-| G-09 | MED | Pool poisoning: a session-level SET ROLE survives COMMIT | **Mitigated:** RESET ROLE on checkout and at the start of every tenant transaction, plus a `current_user = session_user` assertion |
+| G-09 | MED | Pool poisoning: a session-level SET ROLE survives COMMIT | **Mitigated:** RESET ROLE on checkout and a transaction-local role reset at the start of every tenant transaction (folded into the binding SELECT since TO-1, 2026-12-17), plus a `current_user = session_user` assertion |
 | G-10 | MED | The workspace registry and bound constraints are writable | **Mitigated on normal paths** by M-T2 and the grant-parity guards. The injection case is accepted. |
 | G-11 | MED | No logical backup by the app login | Accepted by the owner 2026-11-05 (BC-12) |
 | G-12 | LOW | The reachability walk must count ADMIN-only memberships and predefined roles | **Done.** The MEMBER-semantics walk follows every `pg_auth_members` edge, is cross-checked with `pg_has_role(…, 'MEMBER')`, and refuses predefined and provider-admin roles. |
@@ -5803,7 +5804,8 @@ Each control below is tested. None of them prevents injection.
       ai-agents suites pass unchanged, and `w45-db5-schema` stays strict.
 - **Boot, runtime and CI guards** (updated in place): they accept the owner login only, run the MEMBER-semantics
   reachability walk, enforce the exact role inventory, check FORCE and ownership, and refuse PostgreSQL below 16.
-- **Pool safety:** RESET ROLE on every pool checkout and at the start of every tenant transaction. A transaction fails
+- **Pool safety:** RESET ROLE on every pool checkout and a transaction-local role reset at the start of every tenant
+  transaction (folded into the binding SELECT since TO-1, 2026-12-17). A transaction fails
   closed when `current_user <> session_user`. Never `DISCARD ALL`.
 - **Semantic posture monitor:**
   - It hashes a canonical form of policies, function bodies and config, triggers, RLS flags, the audit ACL, owners,
@@ -6842,7 +6844,7 @@ primary), as bound parameter `$6`, transaction-local. A new option `readOnly` ad
 `set_config('transaction_read_only', 'on', true)` to that `SELECT`; the Worker's four hot read-only scans use it instead of
 their own `SET TRANSACTION READ ONLY` (ST-01/ST-02). API transactions: 6 → 5 framing statements; Worker scans: 7 → 5.
 
-**Unchanged (owner decision P1-13):** both `RESET ROLE`s (G-09 layers 1 and 2) as their own statements; the
+**Unchanged (owner decision P1-13; layer 2 superseded by TO-1 on 2026-12-17, see the auth-cache layer 1 entry):** both `RESET ROLE`s (G-09 layers 1 and 2) as their own statements; the
 `current_user = session_user` assertion; Admin Inspect's first-statement `SET TRANSACTION READ ONLY` (CF-02); the replica
 path's READ ONLY; the security snapshot's isolation statement; FORCE RLS; transaction-local context. A raw
 `BEGIN READ ONLY` that bypasses TypeORM stays rejected (ST-03: it would end the outer transaction early).
@@ -14000,7 +14002,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   shift_assignment, a NOT NULL same-workspace foreign key, so the total is exactly the rows the pages walk); (3) two steps
   as `listMyHistory`: the page's ids, then the summary row of exactly those ids (fenced LATERAL, `WITH ORDINALITY` keeps the
   order); (4) `set_config('jit', 'off', true)` for this transaction (decision 49 a, same as `listMyHistory`,
-  `OfferService.listMine`, `SearchService`).
+  `OfferService.listMine`, `SearchService`; since auth-cache layer 1 M6, 2026-12-17, set by the binding SELECT only).
 - **Controls unchanged:** permission check (`attendance.view`, layer 2), the resource scope as the FIRST WHERE condition
   (layer 3), field policy (no filter/sort on hidden money), RLS on every joined table (layers 4/5: attendance's staff/venue
   predicate, staff_profile, user, shift, venue, shift_assignment, shift_staff_role, job_role, payroll_record) — every join
@@ -14019,7 +14021,7 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   per-person role names; another manager's staff, another venue and another organisation never appear; the hydrate step
   returns nothing for out-of-scope or foreign ids, and the service's own hydrate statement returns nothing when out-of-scope ids
   are swapped into it (created_by scope, co-manager, venue scope); a foreign staff profile naming the manager as creator
-  never appears (RLS alone rejects it); statement shape: JIT off first, page 1 = 3 statements, later pages 2, the
+  never appears (RLS alone rejects it); statement shape: JIT off first (from the bind since layer 1 M6), page 1 = 3 statements, later pages 2, the
   same for 1 and 50 rows; plan estimate within 10x of the real count where the former join was below a tenth).
   Existing: `attendance-abuse-cases`, `c1-keyset-paging`, `sf2-layer2-offer-scheduling-attendance`,
   `w5-timeline-field-permissions`.
@@ -14383,7 +14385,7 @@ Regression:   auth.service.single-connection.spec.ts and
   manager list, payroll run view, the Worker's workspace -> core orphan count) past `jit_above_cost`, so PostgreSQL
   JIT-compiled them on every execution (7.3 s of an 11 s attendance page). With 2 database CPUs the API pool filled and the
   peak collapsed in its first minute; in local load tests the per-backend JIT memory got PostgreSQL OOM-killed.
-- **Control (database/postgres/jit-off.ts, one value, two layers):**
+- **Control (engine/worker-shared/jit-off.constants.ts, one value, two layers, one definition read by both the API and the Worker since 2026-12-17):**
   1. `set_config('jit', 'off', true)` folded into the binding SELECT that opens a runtime transaction: `bindGucsSql` (every
      runInTenantContext / runInWorkspaceContext transaction, read-only and replica reads, bindCoreIdentityGucs,
      bindMaintenanceSessionGucs), WorkspaceExecutionContext.run, the CEO invitation acceptance and platform-admin organisation
@@ -14392,6 +14394,8 @@ Regression:   auth.service.single-connection.spec.ts and
   2. `-c jit=off` in every connection's startup options (create-pg-pool.ts pgStartupOptions, next to statement_timeout). On a
      direct connection this covers what has no binding statement: autocommit pre-auth lookups, boot gates, the posture
      monitor, the provisioner and drift sessions, the upgrade runner.
+  The search transaction's own JIT-off select (SearchService.search, with its statement_timeout) reads the same constant
+  since 2026-12-19 (PR #426, perf audit 2026-12-19 §13 row 3): byte-identical SQL.
 - **Security effect: none intended.** JIT changes how an expression is evaluated, never which rows a plan returns; RLS, the
   GUC binding, RESET ROLE and the current_user = session_user check are unchanged and still run in the same statement order.
 - **Not chosen:** `ALTER ROLE <runtime role> SET jit = off`. pg_db_role_setting is read by the semantic posture, the
@@ -14407,7 +14411,7 @@ Regression:   auth.service.single-connection.spec.ts and
   `core.worker_list_workspaces`, 100 rows; the one-shot platform-admin bootstrap), sent through a transaction pooler that drops
   startup options keeps JIT; those are single-row or tiny SECURITY DEFINER reads, far below jit_above_cost. The per-query `set_config('jit', 'off', true)` already
   on main in attendance, offers and search is now redundant inside a tenant transaction (left unchanged here; removing it
-  touches attendance code).
+  touches attendance code). Attendance's two and offers' one were removed by auth-cache layer 1 M6 (2026-12-17); search's stays.
 
 ## Shift-report lists — page first, aggregate the page (branch perf/shift-report-list-page-first, 2026-11-21; runtime SQL, no migration)
 - **Finding (M9 load test §4.4, availability):** `GET /attendance/report/shifts` aggregated every shift of the caller's
@@ -14469,6 +14473,192 @@ Regression:   auth.service.single-connection.spec.ts and
   shift is unchanged. C8 shows the worker-bound read sees the pool, while a read without the actor, with no context, or
   with an empty org or workspace sees nothing.
 
+## 2026-12-17 — Auth-cache layer 1: statement merges on the auth path, window 0 (branch perf/auth-layer1; changed runtime SQL SQL-1 to SQL-7, owner-approved plan 2026-12-17; no migration, no cache)
+
+- **Change.** Seven merges cut the statements every authenticated request sends; each check still reads PostgreSQL on every
+  request, in the same transaction and snapshot as before:
+  - M1 (SQL-1, TO-1): G-09 layer 2's role reset moves into the binding SELECT as `set_config('role', NULL, true)` inside
+    a fenced `OFFSET 0` subquery; the outer query reads `current_user` / `session_user` and the transaction fails closed
+    (`TenantSessionRoleError`) when they differ. Transaction-local, as the owner required. NULL is set_config's reset request
+    (the role's DEFAULT, exactly what RESET ROLE did): a login whose default role is another role is still refused, as before.
+  - M2 (SQL-2): the security snapshot's `core.resolve_membership_for_session`, the role reset and the core identity bind are
+    one statement. The token's `sub` / `org` only filter the membership row (text equality, as the previous JavaScript
+    comparison); a disagreeing or missing membership binds nothing and the guard answers 401.
+  - M3 (SQL-3): the snapshot statement also returns the session-liveness flags (same definitions as
+    `SessionValidityService.assertActive`) and `bump_due`; `SessionValidityService.assertLivenessFlags` makes the same denial
+    decision as before. `assertActive` (unchanged, with its UPDATE) now runs only when the bump is due and the request is not
+    background traffic (CF-20); with the AUTH_CONTEXT_CACHE path it always runs, as before.
+  - M4 (SQL-4): the snapshot transaction opens with `START TRANSACTION ISOLATION LEVEL REPEATABLE READ` (one statement);
+    TypeORM's own start / commit / rollback state machine is kept (`repeatable-read-transaction.ts`).
+  - M5 (SQL-5): when the registry is read (routing cache off or missed), the same statement sets `search_path` to the path
+    of the name derived from the server-side workspace id (`businessSearchPath(workspaceSchemaName(id))`, validated before
+    the statement). A cache hit keeps the separate statement.
+  - M6 (SQL-6): three redundant `SELECT set_config('jit', 'off', true)` statements are removed (the bind sets it).
+  - M7 (SQL-7): replica-register reads (and their primary schema resolution) are READ ONLY from the binding SELECT (ST-02)
+    instead of a separate first `SET TRANSACTION READ ONLY`. Admin Inspect keeps its own (CF-02).
+- **Threats considered.**
+  - *Pool poisoning (G-09) with a transaction-local reset.* A poisoned session role is reset for the whole tenant
+    transaction and comes back after COMMIT / ROLLBACK; layer 1 (checkout `RESET ROLE`, unchanged) cleans the connection,
+    and every tenant transaction resets again. Proven on a poisoned connection without the checkout hook for every binder
+    shape and for the M2 statement; identical on PG 16.15, 17.12 and 18.6 (probe, and CI runs the specs on 16, 17 and 18).
+    If the fenced subquery were ever evaluated after the outer `current_user`, the check refuses (availability only).
+  - *Identity from the token.* M2 binds the membership function's own row; the claim is a filter, never a value. A
+    mismatch binds nothing. The function's internal set / restore of `rab.organisation_id` / `rab.user_id` finishes before
+    the outer `set_config` calls (proven: the bound values equal the membership).
+  - *Revocation lag.* None: no value is cached. A revoked permission, a revoked session row, a revoked refresh family, an
+    idle-expired session and a suspended user each fail on the very next request, with and without a due bump, for Bearer
+    and cookie credentials, and for background traffic.
+  - *search_path from the registry read.* The value is the derived canonical name's path, set only when the caller's
+    tenant can see the registry row (FORCE RLS): another tenant's workspace still gets `registry-missing` (404) with nothing
+    set. Every other refusal still throws before the callback, and the transaction rolls back. A resolver answer that is
+    not the canonical name still fails `bindBusinessSchema` and never reaches a `set_config`.
+  - *Read-only.* M7 makes the transaction read-only from its first statement, as before (25006 on any write).
+- **Unchanged:** all five enforcement layers; FORCE RLS and the transaction-local tenant binding in every transaction;
+  `current_user = session_user`; the checkout reset; Admin Inspect's READ ONLY; the REPEATABLE READ snapshot and its 40001
+  retry; the bump threshold (5 minutes) and its UPDATE; `bindMaintenanceSessionGucs` (byte-identical, no role reset).
+- **Layer 1 fails closed (lead decision 2026-12-17, from the security review of this change).** Since layer 2 is
+  transaction-local, the checkout `RESET ROLE` is the only control that cleans the connection itself. If it fails, the
+  client is ended inside the reset's own callback (Terminate goes out before the caller's first statement, so PostgreSQL
+  runs nothing after the failed reset), the caller's statements fail with "Connection terminated", and pg-pool drops the
+  client on release; the next checkout gets a new backend. Before, the failure was only logged and the connection was used.
+  Nothing is retried (an outage gives errors, not a retry storm). No new SQL statement.
+  Tests: `session-role-reset.spec.ts`, `checkout-role-reset-fail-closed.integration.spec.ts` (pg Pool and TypeORM: a
+  checkout whose reset fails with 25P02 never yields a usable connection; a backend killed while idle).
+- **Residual.** Named in TO-1 (CLAUDE.md): a poisoned role reappears on the connection after each tenant transaction until
+  the next checkout, exactly where layer 1 acts, and layer 1 now refuses the connection when it cannot reset it. `MEMBERSHIP_BIND_SQL` is exported for tests; it is not pinned to
+  its callers by `tenant-binder-callers.spec.ts` (its parameters are a session id and a filter, it binds no actor type).
+- **Tests:** `tenant-context.service.spec.ts`, `tenant-context.replica.spec.ts`, `schema-resolver.service.spec.ts` (M5,
+  every refusal code identical to `resolve()`), `business-tables.spec.ts`, `jit-off.spec.ts`,
+  `repeatable-read-transaction.spec.ts` (TypeORM's own start/commit/rollback), `tenant-context-framing.integration.spec.ts`
+  (TO-1 poisoned connection, every binder shape), `auth-security-snapshot.integration.spec.ts` (M2 bind values, claim
+  filter, poisoned owner-login connection, M4 one-statement start), `auth-layer1-next-request-denials.integration.spec.ts`
+  (owner's denial matrix), `attendance-list-query-shape.integration.spec.ts` (M6), plus `user-session-correctness`
+  (bump due / not due), `session-auth-correctness`, `p1c1c-cookie-*`, `p1e`, `p1f`, `sc08`.
+
+## 2026-12-19 — BUG-005: an offer past its expiry is expired at action time, never declined or withdrawn (#431 Q2, owner decision B1 2026-12-19; branch fix/bug-004-005-noshow-flag-offer-expiry; no SQL)
+
+- **Before:** staff decline (`OfferService.decline`), sender withdraw (`OfferService.withdraw`) and the pipeline cancel of
+  a pending offer (`OfferService.cancelBookingWithManager`) compare-and-set only on `status = 'pending'`. An offer whose
+  `expires_at` had passed but which the Worker had not yet marked was recorded as `declined` / `withdrawn`: the offer
+  history said the staff member refused (or the manager withdrew) an offer that had in fact lapsed.
+- **Actor → action → consequence closed:** a staff member (or a manager) acting on a lapsed offer can no longer rewrite
+  its outcome. The action now answers 409 "This offer has expired." and the offer ends `expired`, exactly as accept already
+  did.
+- **Mechanism (layer 2, the service):** inside the action's own transaction, after the existing ownership checks (404 for
+  another staff member's or another tenant's offer is unchanged and comes first, so an outsider can never trigger the
+  expiry) and after the shift row lock, `expireIfPastExpiry` checks `assertTransition(OFFER_TRANSITIONS, pending →
+  expired)` and runs the one canonical `claimExpiredOffer` (CAS `status = 'pending' AND expires_at <= now()`, database
+  time, unchanged). If it claims, the transaction RETURNS (so the expiry, its `offer.expired` audit row, the sender's
+  notification and the realtime event commit) and the 409 is thrown only after the commit; throwing inside would roll the
+  expiry back. If it does not claim, the action continues with its existing statements. `now()` is the transaction's
+  start, so "not expired" holds for the action's own write in the same transaction; the Worker's expiry takes the same
+  shift lock first and then finds the offer no longer pending.
+- **Audit:** `offer.expired` with the acting user as actor and `metadata.attemptedAction` (`decline` / `withdraw` /
+  `cancel`); accept's expiry audit is unchanged. The side effects of the lazy expiry are now one helper shared with
+  accept (`recordOfferExpiry`).
+- **Not changed:** cancelling a `staff_accepted` or `manager_confirmed` booking (no expiry applies); the Worker's
+  expiry scan and timer trigger; the seat (expiry moves only the offer, owner decision 2026-11-06).
+- **SQL:** none new or changed. The existing `claimExpiredOffer` statements (shift lookup + `lockShiftRow` + the expiry
+  CAS + `completeShiftIfSettled`) now also run on the decline, withdraw and pipeline-cancel paths, once per call.
+- **Tests:** `offer-expiry-at-action.integration.spec.ts`: decline, withdraw, pipeline cancel and accept of an expired but
+  unmarked offer each answer 409, leave the offer `expired` (seat still `offered`, no decline reason), commit exactly one
+  `offer.expired` audit row by the acting user and notify the sender, and write no `offer.declined` / `offer.withdrawn`
+  row; a repeat changes nothing; an unexpired offer is still declined / withdrawn; another staff member and another
+  organisation get 404 and the offer stays `pending` (no expiry triggered by an outsider).
+
+## 2026-12-19 — BUG-004: the Worker's provisional no-show is a flag; the seat stays confirmed (P1, owner decision W4 (a) 2026-12-19; SQL-REVIEW §85.10 changes 1–3 approved; branch fix/bug-004-005-noshow-flag-offer-expiry)
+
+### Before
+The shift monitor wrote `shift_assignment.status = 'no_show'` once a confirmed seat had no clock-in 30 minutes after its
+start. Check In and Clock In refuse a `no_show` seat with no attendance (`AttendanceFlaggedMissingException`). So a
+staff member who arrived late was locked out of recording their own attendance by a mark the owner rule of 2026-10-21
+calls only provisional. Their hours then depended on a manager noticing and recording the attendance by hand.
+
+### Actor → action → consequence closed
+An automated, unreviewed Worker decision can no longer deny an otherwise eligible staff member Check In and Clock In, and
+so it can no longer silently cost them recorded hours.
+
+### Mechanism
+- **Worker (change 1):** `flagNoShowLoaded` keeps its claim, its row lock and its re-checks (checked in, attendance, still
+  confirmed on an open shift). It drops the status write. The flag is:
+  - the completed `no-show:<assignment>` worker event;
+  - the manager's notice, which now says a late arrival can still check in;
+  - the `shift_assignment.no_show` audit row, metadata `provisional: true, flagOnly: true`.
+- **Discovery (changes 2 and 3):**
+  - The no-show branch of `discoverShiftMonitorInWorkspace` skips a seat that already has a `no-show:` event or any
+    attendance. Without this, a flagged, still-confirmed seat would be rediscovered and reloaded on every scan.
+  - Both late-clock-in discovery queries (`discoverLateClockInInWorkspace`, `nextLateClockInDueInWorkspace`) skip a
+    seat that has a `no-show:` event. A flagged seat gets no late-clock-in notice after its no-show notice, which was
+    the old outcome when the status moved.
+- **Late for review (TS only):**
+  - Check In and Clock In audit rows carry `lateArrival: true, noShowGraceMinutes: 30` when the first arrival evidence
+    (the Check In, else the clock-in) is at or after start + grace (`isLateArrival` / `lateArrivalMetadata` in
+    `no-show-policy.ts`).
+  - The shift report row has `lateArrival`, derived from columns it already selects. No new column, no new state.
+  - The existing attendance review gate still requires the manager to review every seat before finalising.
+- **Manager decision (layer 2, the service):**
+  - `ShiftReportService.confirmNoShow` keeps its five layers:
+    - route `PermissionGuard(ATTENDANCE_EDIT)`;
+    - `lockSeat` re-checks the permission (403 for staff);
+    - shift scope (404 for another tenant or out of scope);
+    - finalise lock, then the seat row lock;
+    - RLS.
+  - It still runs `assertTransition(confirmed → no_show)`.
+  - It now takes the shift row lock first (parent-first, the same order as clock-in and Record attendance), and after
+    the decision runs the shared `completeShiftIfSettled`. Confirming the last open seat of a running shift now
+    completes the shift, which the Worker's write used to make possible.
+- **Unchanged and still enforced:**
+  - A manager-confirmed (or reopened, or pre-deploy) `no_show` seat still refuses the staff member's Check In / Clock
+    In.
+  - Staff cannot confirm, review or reopen a no-show.
+  - Attendance windows, QR, geofence and Check In-before-Clock In are untouched.
+
+### Pre-deploy data
+- No automatic change (owner decision). Seats the old Worker already marked stay `no_show`.
+- The read-only CLI `attendance:no-show-review-report` (`LegacyNoShowReport`) lists them per organisation / workspace.
+  It runs in each workspace's own tenant context, in a READ ONLY transaction, and refuses superuser / BYPASSRLS
+  sessions. It has no write mode and prints no staff names.
+- Deploy steps: `C:/rab-ai-wt/review-perf/bugs/BUG-004-deploy-steps.md`.
+
+### Residual risks
+These are flagged, not fixed here.
+- **R1 (closed, SQL-REVIEW §85.10a B, approved 2026-12-20):** the late-clock-in timer trigger's pre-check
+  (`decideTimerTrigger`, `timer-trigger.handler.ts`) looked only at its own key, so a late-clock-in timer that fired
+  after the no-show flag could still send a notice. The pre-check SELECT now reads one more column,
+  `EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text) AS no_show_flagged`, and a
+  `late-clock-in` trigger with it set is a no-op (no notice, no worker event). The no-show kind is unchanged.
+  Tests: `dq4b-timer-triggers.integration.spec.ts` (a late-clock-in trigger firing after the flag: no notice, no event;
+  control without the flag: notice and event) and `timer-trigger.handler.spec.ts` (decision order).
+- **R2:** a flagged seat stays open for shift completion (and for the draft timesheet) until a manager records the
+  attendance or confirms the no-show. This is intended: the Worker no longer decides.
+- **R3:** the venue board shows such a seat as late, and provisional no-show counts read 0 (BUG-008, accepted).
+- **R4:** the `confirmNoShow` audit's `provisionalMarkedBy` reads `manager` for a flag-only seat, because the seat was
+  still `confirmed`. The Worker's flag stays visible in its own audit row and worker event.
+
+### SQL
+Only the three approved statement changes above, the new read-only report SELECT (§85.10a A, logged in the deploy
+steps) and the one read-only pre-check column of §85.10a B.
+`confirmNoShow` now also runs the existing `SELECT … FOR UPDATE` on the shift row and the existing
+`completeShiftIfSettled` statements (`countOpenSeats` + the completion compare-and-set).
+
+### Tests
+`rab-worker/src/__tests__/integration/no-show-flag-only.integration.spec.ts` covers:
+- a flagged seat stays `confirmed`, and the late staff member's real Check In and Clock In succeed, with `lateArrival`
+  on both audit rows and on the report row;
+- an on-time Check In is not late;
+- the next scans neither rediscover nor re-process a flagged seat (one event, one audit row, one notice);
+- a flagged seat gets no late-clock-in notice and is not a late-clock-in candidate;
+- a manager's confirmation sets `no_show` (reviewed) and completes the running shift, after which the staff member's
+  Check In is refused;
+- abuse: staff confirming their own no-show get 403; another organisation's staff (Check In, Clock In) and manager
+  (confirm, report) get 404 and nothing changes;
+- the review report lists a pre-deploy `no_show` seat only under its own organisation, skips flag-only seats, and
+  changes nothing.
+
+Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equivalence` (Order B: no late-clock-in
+event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
+`no-show-provisional`.
+
 ## Backend speed sweep SW-core: Worker scan windows, ledger-key rewrites, the unread-count index and a read-only no-show backlog report (branch perf/sw-core-and-rewrites, 2026-12-18; owner approval 2026-12-18 items 3 and 4a-4c; core migration NotificationUnreadUserIndex1786724350000)
 - **What changed.** (1) Three Worker scans read only a bounded time window (owner decisions 2026-12-18; the windows live in
   the queries, never in an index): replacement-staff 5 h after the shift ends (equal to SHIFT_ACTION_WINDOW_HOURS: after
@@ -14476,7 +14666,9 @@ Regression:   auth.service.single-connection.spec.ts and
   `COALESCE(upper(sa.period), s.ends_at)`), provisional no-show 7 days after the shift ends. Inside each window the
   outputs are identical to before (proved on 90 days of local history). (2) The late-clock-in and shift-monitor
   queries compute the `worker_event` key inside a fenced subquery, so the ledger probe is `text = text` (leakproof) and
-  can use the unique index under RLS; same predicates. (3) `core.notification_unread_user_idx` (CONCURRENTLY, owner
+  can use the unique index under RLS; same predicates. Merged with BUG-004 (main, §85.10/§85.10a): the no-show ledger
+  exclusions BUG-004 added (both late-clock-in queries and the shift monitor's no-show discovery branch) use the same fenced
+  key, so they stay index probes too; the flag-only semantics (no status flip) are unchanged. (3) `core.notification_unread_user_idx` (CONCURRENTLY, owner
   `crewflow`). (4) A new operator CLI, `shift:no-show-backlog`, READ ONLY.
 - **Who can call it / whose data.** Only an operator with CLI access to the database (DB_TARGET, ALLOW_PRODUCTION_DB_COMMANDS
   and the deployment identity in production, the restricted owner login). It reads other tenants' seat ids, shift ids,

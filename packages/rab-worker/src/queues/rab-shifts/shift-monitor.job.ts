@@ -1,7 +1,7 @@
 import { effectiveAssignmentTime, assignmentTimeSql } from '@rab/server/modules/scheduling/utils/assignment-time';
 import { PostShiftLifecycleService } from '@rab/server/modules/attendance/services/post-shift-lifecycle.service';
 import { NO_SHOW_GRACE_MINUTES, NO_SHOW_SCAN_WINDOW_DAYS } from '@rab/server/modules/attendance/services/no-show-policy';
-import { assertTransition, NotificationType, NotificationTypeType, POST_SHIFT_COMPLETE_HOURS, POST_SHIFT_EXPIRED_HOURS, SHIFT_ASSIGNMENT_TRANSITIONS, ShiftAssignmentStatus, ShiftStatus, UserStatus } from '@rab/shared';
+import { NotificationType, NotificationTypeType, POST_SHIFT_COMPLETE_HOURS, POST_SHIFT_EXPIRED_HOURS, ShiftAssignmentStatus, ShiftStatus, UserStatus } from '@rab/shared';
 import { BUSINESS_SCAN_FALLBACK_MAX_SECONDS } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { DataSource, EntityManager } from 'typeorm';
 
@@ -160,10 +160,13 @@ function buildReminderWindows(clockInEarlyMinutes: number): ReminderWindowDefini
 // confirmed assignment is flagged as a PROVISIONAL no-show — long enough that
 // a staff member running a few minutes late (a real, common case) is never
 // wrongly flagged. Owner rule 2026-10-21: missing attendance is NOT a
-// confirmed no-show. This job only flags it (`shift_assignment.status =
-// 'no_show'` with `attendance_reviewed_at` still NULL); a manager confirms it
-// (attendance review / confirm-no-show) or records verified attendance, which
-// supersedes it. The worker never confirms, reviews or finalises anything.
+// confirmed no-show. BUG-004 (owner decision W4 (a), 2026-12-19): the mark is a
+// FLAG only — the completed `no-show:<assignment>` worker_event (the ledger), the
+// manager's notification and the `shift_assignment.no_show` audit row. The seat
+// stays `confirmed`, so a late arrival can still check in and clock in (marked
+// late for the manager's review). A manager confirms the no-show (confirm-no-show
+// performs `confirmed → no_show`) or records verified attendance. The worker
+// never changes the seat's status, confirms, reviews or finalises anything.
 // One shared threshold with the manager-side confirmation (no-show-policy.ts).
 const NO_SHOW_GRACE_MS = NO_SHOW_GRACE_MINUTES * 60 * 1000;
 
@@ -307,6 +310,10 @@ export async function discoverShiftMonitorInWorkspace(manager: EntityManager): P
   // round-trips, not a micro-optimisation.
   //   reminders: shifts that have NOT started, starting within a day — soonest first.
   //   no-shows: shifts already past the grace period — most recent first, so stale rows sink to the back.
+  // BUG-004 (SQL-REVIEW §85.10 change 2): the no-show branch skips a seat already flagged (its `no-show:<assignment>` ledger
+  // row) or with attendance, since the flag no longer changes the seat's status. SW-3: the ledger key is a column of the
+  // fenced derived table n (OFFSET 0 keeps it from being flattened), so the probe is `text = text` (leakproof) and uses
+  // worker_event_event_key_key under RLS instead of hashing the organisation's whole worker_event history on every tick.
   const t = businessTables(manager);
   const combinedCandidates = await manager.query<ScanCandidate[]>(
     // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
@@ -321,15 +328,22 @@ export async function discoverShiftMonitorInWorkspace(manager: EntityManager): P
           ORDER BY ${assignmentTimeSql().start} ASC
           LIMIT 500)
         UNION ALL
-        (SELECT sa.id AS assignment_id, sa.organisation_id, sa.workspace_id, ${assignmentTimeSql().start} AS starts_at
-           FROM ${t.shift_assignment} sa
-           JOIN ${t.shift} s ON s.id = sa.shift_id
-          WHERE sa.status = 'confirmed'
-            AND s.status NOT IN ('cancelled', 'completed')
-            AND ${assignmentTimeSql().start} <= now() - make_interval(secs => $1)
-            AND s.ends_at > now() - make_interval(days => $2)
-            AND sa.checked_in_at IS NULL
-          ORDER BY ${assignmentTimeSql().start} DESC
+        (SELECT n.assignment_id, n.organisation_id, n.workspace_id, n.starts_at
+           FROM (
+             SELECT sa.id AS assignment_id, sa.organisation_id, sa.workspace_id, ${assignmentTimeSql().start} AS starts_at,
+                    'no-show:' || sa.id::text AS event_key
+               FROM ${t.shift_assignment} sa
+               JOIN ${t.shift} s ON s.id = sa.shift_id
+              WHERE sa.status = 'confirmed'
+                AND s.status NOT IN ('cancelled', 'completed')
+                AND ${assignmentTimeSql().start} <= now() - make_interval(secs => $1)
+                AND s.ends_at > now() - make_interval(days => $2)
+                AND sa.checked_in_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
+             OFFSET 0
+           ) n
+          WHERE NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = n.event_key)
+          ORDER BY n.starts_at DESC
           LIMIT 500)
       `,
     [NO_SHOW_GRACE_MS / 1000, NO_SHOW_SCAN_WINDOW_DAYS],
@@ -524,16 +538,9 @@ async function flagNoShowLoaded(
     return false;
   }
   const { assignment: noShowAssignment, shift: noShowShift, user: noShowUser } = beforeNoShow;
-
-  assertTransition(SHIFT_ASSIGNMENT_TRANSITIONS, noShowAssignment.status, ShiftAssignmentStatus.NO_SHOW);
-  // Compare-and-set on the status re-read under the lock: never a blind write.
-  const [, flipped] = (await manager.query(`UPDATE ${t.shift_assignment} SET status = 'no_show' WHERE id = $1 AND status = 'confirmed'`, [
-    noShowAssignment.id,
-  ])) as [unknown, number];
-  if (!flipped) {
-    await cancelWorkerEvent(manager, noShowEventId, 'condition_no_longer_true');
-    return false;
-  }
+  // BUG-004 (W4 (a)): no status write. `loadCurrent` re-read the seat under the row lock and returns it only while it is
+  // still `confirmed` on an open shift, so a manager's decision committed meanwhile already cancelled the event above.
+  // The completed worker_event below is the flag; the seat stays `confirmed`.
   // WORK-02 — was `staffProfile.createdBy ?? user.id`: the manager who
   // onboarded this staff member (an HR relationship), falling back to
   // notifying the STAFF MEMBER THEMSELVES as an "operational manager"
@@ -549,7 +556,7 @@ async function flagNoShowLoaded(
       userId: resolvedManager.userId,
       type: NotificationType.SHIFT_ASSIGNMENT_NO_SHOW,
       title: 'Staff member did not clock in',
-      message: `${noShowUser.firstName} ${noShowUser.lastName} has not clocked in for a shift that started at ${effectiveAssignmentTime(noShowAssignment, noShowShift).startsAt.toISOString()}. Record their attendance or confirm the no-show in the shift report.`,
+      message: `${noShowUser.firstName} ${noShowUser.lastName} has not clocked in for a shift that started at ${effectiveAssignmentTime(noShowAssignment, noShowShift).startsAt.toISOString()}. Record their attendance or confirm the no-show in the shift report. If they arrive late they can still check in and clock in, and their attendance is marked for your review.`,
       relatedEntityType: 'shift_assignment',
       relatedEntityId: noShowAssignment.id,
     });
@@ -560,6 +567,8 @@ async function flagNoShowLoaded(
       assignmentId: noShowAssignment.id,
       // Provisional until a manager confirms it or records attendance (owner rule 2026-10-21).
       provisional: true,
+      // BUG-004: a flag only — the seat was left `confirmed`.
+      flagOnly: true,
       notifiedManagerUserId: resolvedManager?.userId ?? null,
       managerResolutionSource: resolvedManager?.source ?? 'none',
     },

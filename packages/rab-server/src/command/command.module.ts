@@ -18,6 +18,7 @@ import { GrantPlatformAdminCommand } from './grant-platform-admin.command';
 import { PingCommand } from './ping.command';
 import { SecretRotationCommand } from './secret-rotation.command';
 import { OutboxReplayCommand } from './outbox-replay.command';
+import { AttendanceNoShowReviewReportCommand } from './attendance-no-show-review-report.command';
 import { ShiftCompleteSettledCommand } from './shift-complete-settled.command';
 import { ShiftNoShowBacklogCommand } from './shift-no-show-backlog.command';
 import { OutboxOperationsService } from '../engine/core-modules/platform-admin/outbox-operations.service';
@@ -80,6 +81,8 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     ShiftCompleteSettledCommand,
     // Backend speed sweep item 4b (owner decision 2026-12-18): the one-off, read-only no-show backlog report.
     ShiftNoShowBacklogCommand,
+    // BUG-004 deploy step: READ-ONLY review of seats already no_show before the deploy.
+    AttendanceNoShowReviewReportCommand,
   ],
 })
 export class CommandModule {}
