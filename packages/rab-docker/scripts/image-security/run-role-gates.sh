@@ -30,7 +30,7 @@ run container container "$role" "$IMAGE"
 run fs fs "$role" "$IMAGE"
 run attest attest "$role" "$LAYOUT" --image "$IMAGE" --image-id "$IMAGE_ID" --revision "$REVISION" --platform "$PLATFORM"
 run scan scan "$role" "$IMAGE" --image-id "$IMAGE_ID" --trivy-cache "$TRIVY_CACHE" --grype-cache "$GRYPE_CACHE"
-run vulns vulns "$role"
+run vulns vulns "$role" --platform "$PLATFORM"
 run secrets secrets "$role"
 # Mandatory native PDF render: a real report through the production renderer, as the Worker runs it (uid 1000, its jobs
 # environment and tmpfs mounts), on a native host.

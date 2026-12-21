@@ -29,7 +29,7 @@ const FIXTURE_PASSWORD = generateFixturePassword();
 
 /**
  * Owner rule 2026-10-21: missing attendance is NOT a confirmed no-show. The shift monitor may only FLAG a provisional
- * no-show (`shift_assignment.status = 'no_show'`, `attendance_reviewed_at` NULL); it never confirms, reviews or
+ * no-show (since BUG-004 the completed `no-show:<assignment>` worker_event; the seat stays `confirmed`); it never confirms, reviews or
  * finalises, and it never overrides a manager's action — including one committed while the worker is mid-cycle (it
  * takes the assignment row lock and compare-and-sets). Real Postgres, RLS on; fixture shape from
  * worker-event-idempotency.integration.spec.ts.
@@ -135,14 +135,15 @@ describeIfDb('provisional no-show (shift monitor) never overrides a manager (int
     await adminDataSource.destroy();
   });
 
-  it('flags a PROVISIONAL no-show only: no review, no attendance, no report finalisation; retries change nothing', async () => {
+  it('flags a PROVISIONAL no-show only (BUG-004: a flag, the seat stays confirmed): no review, no attendance, no report finalisation; retries change nothing', async () => {
     const fx = await seed('provisional');
     const { shiftId, assignmentId } = await overdueSeat(fx);
     await cycle();
-    expect(await seatOf(fx, assignmentId)).toEqual({ status: 'no_show', attendance_reviewed_at: null });
+    expect(await seatOf(fx, assignmentId)).toEqual({ status: 'confirmed', attendance_reviewed_at: null });
+    expect(await eventStatus(fx, assignmentId)).toBe('completed'); // the flag is the no-show ledger row
     const audits = await noShowAudits(fx, assignmentId);
     expect(audits).toHaveLength(1);
-    expect(audits[0]!.metadata).toMatchObject({ provisional: true });
+    expect(audits[0]!.metadata).toMatchObject({ provisional: true, flagOnly: true });
     await withContext(fx, async (m) => {
       expect(await m.query(`SELECT 1 FROM attendance WHERE shift_assignment_id = $1`, [assignmentId])).toHaveLength(0);
       expect(await m.query(`SELECT 1 FROM shift_report WHERE shift_id = $1 AND status = 'finalised'`, [shiftId])).toHaveLength(0);
@@ -152,7 +153,7 @@ describeIfDb('provisional no-show (shift monitor) never overrides a manager (int
     await cycle();
     await cycle();
     expect(await noShowAudits(fx, assignmentId)).toHaveLength(1);
-    expect(await seatOf(fx, assignmentId)).toEqual({ status: 'no_show', attendance_reviewed_at: null });
+    expect(await seatOf(fx, assignmentId)).toEqual({ status: 'confirmed', attendance_reviewed_at: null });
   });
 
   it('does nothing to a seat a manager already acted on (recorded attendance, or confirmed then reopened no-show)', async () => {
