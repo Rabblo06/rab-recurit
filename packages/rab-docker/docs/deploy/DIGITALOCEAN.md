@@ -776,6 +776,93 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
   ACL, new `REDIS_URL`, `$C up -d --force-recreate rab-redis rab-api rab-worker`), `doadmin` (reset it in the cluster's
   Users page, update `PG_ADMIN_URL`; only db-setup / db-harden use it).
 
+### 8.1 Redis (Step 6)
+
+Redis holds two kinds of data, and both are kept, never evicted: **queues** (BullMQ jobs and job schedulers) and
+**correctness state** (login and invite rate limits, MFA challenges, step-up grants, AI budgets, worker leases and
+heartbeats). Caches (sessions, auth context, entity and metadata snapshots) sit next to them and are always rebuilt from
+PostgreSQL on a miss. So the bundled `rab-redis` runs with:
+
+| Setting | Value | Why |
+|---|---|---|
+| `appendonly` / `appendfsync` | `yes` / `everysec` | queued jobs survive a restart; at most ~1 s of writes lost on a crash |
+| `maxmemory-policy` | `noeviction` | a full Redis refuses new writes (visible errors) instead of silently dropping jobs or limits. Never an `*-lru` / `*-lfu` policy. With `WORKER_SCHEDULER=bullmq` the Worker's preflight refuses to start on anything else (both instances when `REDIS_QUEUE_URL` is set) |
+| `maxmemory` | `CREWFLOW_REDIS_MAXMEMORY`, default `512mb` (owner decision 5c) | measured, see below. **At the limit Redis refuses writes** (an `OOM` error), it never evicts |
+| container memory | `mem_limit` at least `768m` in every compose file (image compose: `1600m`) | 1.5x `maxmemory`: the AOF rewrite fork and RSS above `used_memory` |
+| network | the compose network only, no published port, `protected-mode yes` | the production, qa and image compose files publish no Redis port (`tools/compose-one-image.cjs` refuses one) |
+| authentication | a 32+ character password (owner decision 5a; `openssl rand -hex 32`) in every compose file. The image compose uses the ACL file of §4.6. The OpenShip production compose (`docker-compose.production.yml`) defines the same ACL users on the `redis-server` command line (decisions 25.3, R1, R2): `default` ON with a random hash generated at each start and never kept, the app user `crewflow` by its SHA-256 only (`CREWFLOW_REDIS_PASSWORD_SHA256`, which you compute: the plain password never enters the Redis container), and a PING-only `healthcheck` user. Both use `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379`. The local-build, qa and development files still use `requirepass` from `CREWFLOW_REDIS_PASSWORD` | the password exists only inside `REDIS_URL` / `REDIS_QUEUE_URL` for the applications (API, Worker, CLI); the health check logs in as the PING-only user through `REDISCLI_AUTH`, never with a password on its command line; no log line prints a Redis URL (errors are masked). ioredis sends no `CLIENT SETINFO` (owner decision R7), so the restricted user needs nothing beyond the reviewed set |
+
+**maxmemory basis (measured 2026-12-17, redis:7-alpine, AOF everysec, noeviction).** All 13 queues filled to their
+retention caps (1000 completed + 1000 failed jobs each), the scan job schedulers, and the caches of 900 active users
+(sessions, auth contexts, throttle buckets, 6000 entity-cache entries): `used_memory_peak` 68.2 MB (about 65 MiB), RSS
+76 MB, 36 641 keys, AOF 27.9 MB after a rewrite (copy-on-write 1.7 MB). `512mb` is about 7.5 times that peak: the headroom
+is for a waiting backlog while the Worker is down (jobs queue up instead of being refused) and fragmentation. Keep the
+container `mem_limit` at least 1.5 times `maxmemory` (the AOF rewrite fork and RSS above `used_memory`). Raise
+`CREWFLOW_REDIS_MAXMEMORY` (and the limit) when the Health tab warns: it warns at 70 % and alerts at 90 % of `maxmemory`.
+
+**Production boot rule.** The API and the Worker refuse to start in production (any of `NODE_ENV`, `RAB_RUNTIME_ENV`,
+`DB_TARGET` = production) when `REDIS_URL` (or `REDIS_QUEUE_URL`):
+- carries no password, or one shorter than 32 characters, and its host is **not loopback** (owner decision R3,
+  2026-12-19, replacing X1.6). This includes the compose service name `rab-redis`, RFC 1918 and link-local addresses.
+  On loopback (`localhost`, 127.0.0.0/8, `::1`) it only logs a start-up warning;
+- points at a **public** host over plain `redis://`, or while `NODE_TLS_REJECT_UNAUTHORIZED=0` switches certificate
+  checking off;
+- carries a query parameter other than `family`.
+
+**Scope (owner decision 5b): private** means a single-label compose service name such as `rab-redis`, IPv4 loopback,
+RFC 1918 (10/8, 172.16/12, 192.168/16), IPv4 link-local (169.254/16), IPv6 `::1` or link-local `fe80::/10`. Everything
+else is public: any dotted host name (DNS can point it anywhere), IPv6 unique-local `fc00::/7`, and any octal
+(`010.1.1.1`) or hex (`0x0a000001`) address form. A public Redis needs a password AND `rediss://` with certificate
+checking (Node's default; the code never passes a `tls` option). The refusal names the variable and the rule, never the
+URL.
+
+**Optional `REDIS_QUEUE_URL`** (off by default). When set, BullMQ (consumer and scan queues, job schedulers, scan
+wakes) uses it; everything else stays in `REDIS_URL` (caches, rate limits, MFA and step-up state, realtime, and the
+Worker's heartbeats, stats and leases, which the API reads through `REDIS_URL`). Validated like `REDIS_URL`. Use it only
+when queue traffic needs its own instance (memory or CPU); one Redis is the supported default. Both instances must be
+AOF + `noeviction`: `REDIS_URL` still holds rate limits and MFA state (with `WORKER_SCHEDULER=bullmq` the Worker
+refuses to start unless both are).
+
+**Client behaviour.** Request-path caches use a fail-fast client (no offline queue, one retry, 500 ms connect and 150 ms
+command timeouts): with Redis down, every request is answered from PostgreSQL, a little slower. Rate limits and MFA
+fail closed. BullMQ Workers and subscribers wait for Redis (`maxRetriesPerRequest: null`, ready check on, offline
+queue on).
+
+**Health.** Platform admin → Health (the existing tab; no new endpoint; the report is cached 10 s per process): used,
+peak and RSS memory against `maxmemory`, the eviction policy, evicted keys, rejected connections, command errors, AOF
+state and last write, and (on the Worker card) failed jobs and the age of the oldest waiting job per queue. The Redis
+card warns on any evicted key, any rejected connection, a policy other than `noeviction`, or a failing AOF write.
+
+**Clearing a cache.** One namespace at a time, never the whole Redis (the image ACL denies `FLUSHALL` / `FLUSHDB`, and
+`tools/check-no-redis-flushall.cjs` fails CI on either in non-test code: a tripwire for accidents, not a barrier):
+
+```sh
+$C run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js cache:flush usersession \
+  --environment production --actor-email <your platform admin e-mail> --organisation <your own organisation id>
+```
+
+The command line is the only way (no HTTP route, no admin button). `--environment` must equal the container's
+`NODE_ENV` (owner decision R4), so you always say which environment you mean. It needs an ACTIVE platform admin and that
+admin's own organisation, and writes one `ops.cache_flushed` audit row (shipped off-host) before it reports done, failed runs
+included. It never grants access: a revoked session stays revoked after `usersession` is cleared, because the next
+request re-reads the revocation from PostgreSQL.
+
+Namespaces: `entitycache` (`engine:core-entity`: bumps every entry's epoch, deletes nothing), `usersession`
+(`engine:auth-session`), `authctx` (`engine:auth-context`), `metadata` (`engine:metadata`): each deleted by SCAN of its
+own `crewflow:<NODE_ENV>:<namespace>:` prefix and UNLINK in batches of 500. Anything else (`*`, `bull`, a pattern, a
+rate limiter, MFA state) is refused before Redis is contacted; a key under a BullMQ prefix is never deleted, and a
+`BULLMQ_PREFIX` that overlaps a cache namespace refuses the flush. Clearing `usersession` or `authctx` signs nobody
+out: the next request re-reads PostgreSQL. It prints counts only, and a Redis error as its code only (never the host).
+A deploy (`CREWFLOW_DEPLOY_CACHE_FLUSH`) still flushes `entitycache` only.
+
+**Memory pressure.** Pre-auth keys (login and invite limiters, throttler buckets) are created per email or IP digest, so
+a flood of distinct attempts grows Redis. Under `noeviction` a full Redis refuses writes: limiters fail closed (sign-in
+answers 503 until memory is free) and new queue jobs are refused. What is not lost: e-mail, push, realtime, report and
+statement work waits in its PostgreSQL outbox and is picked up by the outbox safety sweep once Redis accepts writes again;
+security audit events are re-sent from PostgreSQL by the audit-ship sweep (#432). What fails visibly: an AI assistant turn
+(the user sees the error and retries; owner decision 3b) and a sign-in attempt (503). The Health tab warns at 70 % and
+alerts at 90 % of `maxmemory`.
+
 ## 9. Security notes (what each fence is for)
 
 - **Database:** reachable only from the droplet (trusted sources), only over TLS verify-full against the cluster's own

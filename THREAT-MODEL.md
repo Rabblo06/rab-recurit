@@ -14806,3 +14806,131 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   definers directly: ack (delete) pending rows, so an event has only its live copy, or disable a trigger (the boot gate
   refuses the next start, the posture monitor reports it). Same residual as G-05 / PT-01; neither can change
   `core.audit_log`. The cluster superuser is exempt from the guard (fixtures, recovery).
+
+## 2026-12-17 — Step 6: Redis set up properly (production Redis URL refusal, `cache:flush <namespace>`, no FLUSHALL; branch perf/redis-setup; no SQL)
+
+- **What:** (1) the API and the Worker refuse to start in a production runtime (any of `NODE_ENV`, `RAB_RUNTIME_ENV`,
+  `DB_TARGET`) when `REDIS_URL` or the new optional `REDIS_QUEUE_URL` points at a host that is not private (private =
+  loopback, RFC 1918, a single-label compose service name; any dotted name, link-local, other IPv6, and any octal or
+  hex address form such as `010.1.1.1` or `0x08080808`, which getaddrinfo would read as a public address, are not private)
+  and carries no password, or carries a password over plain `redis://` (a remote Redis needs `rediss://`). Every
+  environment refuses a value that is not a `redis://` / `rediss://` URL. (2) `cache:flush <namespace>` (nest-commander,
+  same function as the existing script and deploy-prepare) clears ONE allow-listed cache namespace: `entitycache` by
+  epoch bump (unchanged), `usersession`, `authctx`, `metadata` by SCAN of the exact `crewflow:<env>:<ns>:` prefix and
+  UNLINK in batches; a deploy (`CREWFLOW_DEPLOY_CACHE_FLUSH`) still accepts `entitycache` only. A Redis error is reported
+  as its code only (the host never reaches CLI or deploy logs). (3) `tools/check-no-redis-flushall.cjs` (ci-security,
+  protected-table-writes job) fails on FLUSHALL / FLUSHDB outside tests; an ACL denial (`-flushall`) is allowed. It is a
+  tripwire for accidents (a name built at runtime gets past it); the barrier is the image compose ACL. (4) Two client profiles: request-path
+  caches fail fast and answer from PostgreSQL; BullMQ Workers and subscribers wait for Redis. (5) The Health tab reads
+  evicted keys, rejected connections, command errors, AOF state and the oldest waiting job age (read-only `INFO`,
+  `LINDEX`, `HGET`; no new endpoint; cached 10 s per process; platform admins only, as before).
+- **Actor → action → consequence closed:**
+  - an operator points production at a managed or public Redis without a password (or with one over plain TCP) →
+    sessions, auth-context snapshots, rate-limit and MFA state and every queued payload are readable and writable by
+    anyone who can reach that host. Now refused at boot; the message names only the variable and the rule (tests assert
+    the URL, host and password are absent from it).
+  - an operator (or a script) runs `cache:flush` with a crafted namespace (`*`, `bull`, `usersession*`, `a:b`, a rate
+    limiter) → queued jobs, job schedulers, rate limits or MFA challenges are deleted. Refused before Redis is contacted:
+    the namespace must be an exact allow-listed name, the SCAN pattern is built from constants and a validated
+    `NODE_ENV`, every key is re-checked against the namespace prefix and both BullMQ prefixes before UNLINK, and a
+    `BULLMQ_PREFIX` that overlaps a cache namespace refuses the flush.
+  - a developer adds a FLUSHALL / FLUSHDB to production code → every queue, limit and session lost at once. CI fails.
+- **Phase 2 (owner answers 5a-5e and 6, 2026-12-18), superseding the X1.6 "no password" note and the 256mb trade-off above:**
+  - *5a password.* Every compose file now runs a passworded Redis. The image compose keeps its ACL file (default user off,
+    app user `crewflow` by SHA-256, PING-only `healthcheck` user). The production, local-build, qa and dev files use
+    `requirepass` from `CREWFLOW_REDIS_PASSWORD` (`:?` required; 32+ characters, hex, `openssl rand -hex 32`) and build
+    `REDIS_URL=redis://:<pw>@...` for the API and the Worker. The password reaches the applications only through
+    `REDIS_URL` / `REDIS_QUEUE_URL`; the health check reads it from `REDISCLI_AUTH`. Every Redis error logged by the
+    limiters, the step-up / MFA / reset services, the metadata caches, the outbox operations service, the BullMQ
+    scheduler, the scheduler manager and the Worker scheduler tools passes through `maskRedisSecrets` (URL credentials and
+    the password itself replaced); `redis-connection-profiles.spec.ts` scans every file that imports it and fails on a
+    log line printing an error message unmasked. The dev stack now needs `CREWFLOW_REDIS_PASSWORD`
+    in `packages/rab-docker/.env`.
+  - *5b scope.* Private = a single-label compose name, IPv4 loopback, RFC 1918, IPv4 link-local, IPv6 `::1` and
+    `fe80::/10`; everything else is public (dotted names, `fc00::/7`, octal and hex forms). Production refuses to start
+    only when a host is public AND insecure (no password, plain `redis://`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, or a query
+    parameter other than `family`). A private host with no password or a short one logs a start-up warning instead.
+    `redis-tls-verification.spec.ts` fails CI if production code ever passes a `tls` option, `rejectUnauthorized`,
+    `checkServerIdentity` or assigns `NODE_TLS_REJECT_UNAUTHORIZED`.
+  - *5c memory.* `maxmemory 512mb`, `noeviction`, AOF everysec in every compose file; the container limit is at least
+    768m (`CREWFLOW_REDIS_MEM_LIMIT`, image compose 1600m). The Health card warns at 70 % and alerts at 90 % of
+    `maxmemory`. At the limit Redis refuses writes: sign-ins fail closed (503), queue publishes fail. The e-mail outbox
+    (and the other outboxes, same machinery) keep the row in PostgreSQL and the dispatcher's safety sweep publishes it
+    after recovery (`redis-oom-outbox-fallback.integration.spec.ts`, a real Redis driven to OOM in CI); security audit
+    events are re-sent from PostgreSQL by #432 (merges first). Excluded by owner decision 3b: AI assistant turns fail
+    visibly and the user retries.
+  - *5d / 6 cache:flush.* CLI only (no HTTP / GraphQL route imports it; `cache-flush-cli-only.spec.ts`). It needs an
+    ACTIVE platform admin (`--actor-email`) and that admin's own organisation (`--organisation`) and writes one
+    `ops.cache_flushed` audit row (classified platform_admin / warning, shipped off-host) for success and failure alike.
+    It refuses wildcards, other environments and every BullMQ, lock and rate-limit key segment
+    (`isProtectedRedisKey`). It never grants access: `auth-cache-integrity.integration.spec.ts` revokes a session, flushes
+    `usersession` and `authctx` through the real command class (real actor lookup, identity check and RLS-bound audit
+    insert), and checks: a non-admin actor, a foreign organisation and a wildcard are refused with both cache keys intact and
+    no audit row; the real run deletes the planted stale entry of the revoked session and writes exactly two audit rows
+    naming the admin; the revoked session stays 401 while a live session is rebuilt without new privilege.
+    That test found a real gap, now fixed: the audit identity rule lets an ACTIVE platform admin be recorded in any
+    organisation, so `--organisation` could name a tenant the admin does not belong to and put the row in that tenant's
+    audit log. The command now requires the actor's own organisation explicitly (a `core.user` lookup by id and
+    organisation id under that organisation's RLS) before Redis is touched.
+  - *Residual (cache:flush identity):* `--actor-email` is a claim, not a proof. Whoever can run a command in the API
+    container already holds the database and Redis credentials, can name any active platform admin, and the audit row then
+    records what was flushed but not reliably who ran it. Same as `outbox:replay`. The flush also runs before its audit
+    row is written; the identity pre-check and a loud non-zero exit when the row cannot be written are the mitigation.
+  - *Security trade-off (for the owner to veto):* the password sits in the Redis container's environment
+    (`REDISCLI_AUTH`) and command line (`--requirepass`); anyone who can run `docker inspect` on the host can read it.
+    Redis replaces its process title, so `ps` inside other containers does not show it. That host-level reader can
+    already read every env file.
+- **Phase 3 (owner answers 2026-12-19, R1-R7), superseding parts of Phase 2 above:**
+  - *R1 / R2 ACL users in the OpenShip production compose.* `docker-compose.production.yml`'s `rab-redis` no longer uses
+    `requirepass`. It defines the ACL users of `digitalocean/env/redis-users.acl.example` as `--user` config directives on
+    the `redis-server` command line (an OpenShip host has no secret directory to mount an ACL file from): `default` ON
+    (decision 25.3) with the SHA-256 of 32 random bytes made by the entrypoint at every start and never kept; `crewflow`
+    (the app user of `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379`) by `CREWFLOW_REDIS_PASSWORD_SHA256` only, so the
+    plain password never enters the Redis container; `healthcheck` PING-only (`REDISCLI_AUTH=healthcheck`, not a secret).
+    `crewflow` and `default` carry `+@all -@admin -@dangerous +info` plus the five CLIENT subcommands BullMQ uses, minus
+    FLUSHALL, FLUSHDB, KEYS and SWAPDB (CONFIG, DEBUG, SHUTDOWN, ACL are in `@admin`/`@dangerous`). Fail closed: the
+    entrypoint exits 64 before Redis starts when the hash is missing, not 64 lower-case hex characters, or the SHA-256 of
+    an empty value (an unset password variable hashed would otherwise let anyone log in with ""; the same digest is
+    refused for the default user's per-start hash, in case the random read failed); compose's `:?`
+    also refuses to render without it; a hash that does not match the password leaves the API and the Worker unable to
+    log in. `--protected-mode yes`, AOF everysec, noeviction, 512mb, no published port, and the image pinned by digest
+    (`${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:...}`). `compose-one-image.cjs` (`productionRedisAclProblems`) renders
+    the `--user` groups and runs `verify-digitalocean.cjs`'s `lintRedisAcl` on them, so this file and the DigitalOcean ACL
+    file are held to the same rules, and refuses `--requirepass`/`--aclfile`, a committed hash, a tag image, a missing
+    flag, a changed entrypoint, the plain password in the Redis environment and a REDIS_URL without the `crewflow` user.
+  - *R3 password on every network host.* Production now REFUSES to start when a non-loopback Redis host (a compose service
+    name such as `rab-redis`, RFC 1918, link-local, or public) has no password or one shorter than 32 characters. Only
+    `localhost`, `::1` and dotted-decimal `127.x.x.x` keep the start-up warning. Replaces X1.6's "warning only".
+  - *R4 cache:flush environment.* `cache:flush` needs `--environment <name>` equal to the process's `NODE_ENV`; a missing or
+    different value (case included) is refused before Redis or the database is contacted, so a command pointed at the
+    wrong stack does nothing.
+  - *R6.* `NOTIFICATION_UNREAD_CACHE_ENABLED` is `false` by default in every compose file (the switch arrives with PR #439).
+  - *R7 no CLIENT SETINFO.* Every ioredis client sets `disableClientInfo: true` (the three shared profiles and every ad-hoc
+    client); `redis-client-info.spec.ts` scans the API and Worker sources and fails on a `new Redis(` without it. The
+    restricted user is not widened with `client|setinfo`; it is narrowed instead: both `default` and `crewflow` end with
+    `-client|setinfo` (owner decision 2026-12-19, option a), because `+@all` otherwise grants it (@connection/@slow).
+    `verify-digitalocean.cjs` and `compose-one-image.cjs` refuse an ACL without it, and the CI probe expects NOPERM. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
+    QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
+    command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
+    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR go through a CI-only `citest`
+    user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app user.
+    In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
+    static spec, not the job, is what holds application clients to R7 (it also refuses `new IORedis(` / `new Cluster(`,
+    a renamed ioredis import and an explicit `disableClientInfo: false`).
+  - *Security trade-off (for the owner to veto):* the app user's SHA-256 sits in the Redis container's environment, so
+    whoever can run `docker inspect` on the host reads it (it is also in redis-server's start arguments, and Redis would
+    print it in a config error line). It is a hash of a 32+ character random password (not
+    reversible in practice), and that host-level reader can already read the plain password in the API's environment.
+    The entrypoint removes it from the environment Redis itself runs with.
+  - *Residual:* there is no admin ACL user in production (no ACL LOG, CONFIG or INFO-only operator login); operations
+    that need one are a reviewed, temporary change, as on DigitalOcean (`ops` off).
+- **Residual risk:** "private" trusts the deployment's network: a single-label host name resolves through the container
+  network's DNS, and an RFC 1918 address may still be shared with other tenants of a VPC. A compose service name that a
+  hostile container on the same network could claim is outside this rule (the compose network is the boundary).
+- **Tests:** `env.validation.redis.spec.ts` (both refusals, both passes, the any-signal production branch, the shape check,
+  no URL / host / password in any message); `redis-connection-profiles.spec.ts` (private-host table, profiles,
+  `REDIS_QUEUE_URL` selection); `request-path-redis-down.spec.ts` (dead Redis: correct answers from the source of truth,
+  bounded time); `cache-namespace-flush.spec.ts` (crafted namespaces refused before connecting, BullMQ-prefix overlap
+  refused, real-Redis delete of one namespace with `bull:*`, the scan prefix, other namespaces and other environments
+  intact, batch size bound, counts-only output); `tools/check-no-redis-flushall.test.cjs`; `health-indicators.spec.ts`
+  and `admin-health.service.spec.ts` (read-only command set, new figures, queue Redis split and outage).

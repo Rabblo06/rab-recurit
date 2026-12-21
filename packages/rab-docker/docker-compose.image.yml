@@ -125,15 +125,23 @@ services:
       - --maxmemory-policy
       - noeviction
       - --maxmemory
-      - ${CREWFLOW_REDIS_MAXMEMORY:-1gb}
+      # Step 6: sized from a MEASURED peak (docs/deploy/REDIS.md): 13 queues at their retention caps (1000 completed + 1000
+      # failed jobs each) plus a 900-user hold's caches peaked at 65 MiB used_memory; 256mb is ~4x that. Raise it with
+      # CREWFLOW_REDIS_MAXMEMORY (keep mem_limit >= 1.5x maxmemory for the AOF rewrite fork and fragmentation).
+      # Owner decision 5c: 512mb, noeviction, AOF. At the limit Redis REFUSES writes (OOM error), it never evicts.
+      - ${CREWFLOW_REDIS_MAXMEMORY:-512mb}
       - --aclfile
       - /run/secrets/redis-users.acl
     volumes:
       - rab-redis-data:/data
       - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/redis-users.acl:/run/secrets/redis-users.acl:ro
+    # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
+    # decision 5a). Its password is not a secret: the ACL lets that user run PING and nothing else.
+    environment:
+      REDISCLI_AUTH: healthcheck
     healthcheck:
       # PING-only ACL user; answers LOADING (unhealthy) until the AOF is loaded.
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck --pass healthcheck ping | grep -qx PONG"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -684,6 +692,9 @@ services:
       # Turned on, AI also needs ANTHROPIC_API_KEY and the budgets in runtime.env, a platform admin switching the
       # organisation on in Settings -> AI (every organisation starts OFF), and a model the build approves for production.
       AI_ENABLED: ${AI_ENABLED:-false}
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -821,6 +832,9 @@ services:
       RAB_RUNTIME_ENV: production
       # AI: compose.env's AI_ENABLED, default false, the same expression as rab-api (see there).
       AI_ENABLED: ${AI_ENABLED:-false}
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

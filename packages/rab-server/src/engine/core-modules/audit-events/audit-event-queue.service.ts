@@ -24,6 +24,7 @@ import { boundedPublish, closeQueueProducer, createQueueProducerConnection, Prod
 import { AuditEventShipper, AuditRowToShip, PreAuthLoginFailure, registerAuditEventShipper, unregisterAuditEventShipper } from './audit-event-shipping';
 import { maskEmailForAudit } from './build-security-audit-event';
 import { classifyAuditAction } from './security-audit-event-catalogue';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /** Bound on audit-event publishes held for ONE transaction (a bulk payroll approval stays inside it). Beyond it: dropped, logged. */
 export const AUDIT_EVENT_MAX_PER_TRANSACTION = 1_000;
@@ -288,7 +289,7 @@ export class AuditEventQueueService implements OnModuleDestroy {
     this.enabled = config.mode !== 'none';
     this.dropsKey = auditPreAuthDropsKey(process.env.NODE_ENV?.trim() || 'development');
     if (!this.enabled) return;
-    const connection = createQueueProducerConnection(env.get('REDIS_URL'));
+    const connection = createQueueProducerConnection(queueRedisUrlOf(env));
     const queue = new Queue<AuditEventJobData | AuditPreAuthJobData>(AUDIT_EVENT_QUEUE_NAME, { connection }, ProducerRedisConnection);
     queue.on('error', () => undefined);
     this.connection = connection;

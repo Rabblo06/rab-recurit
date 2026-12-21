@@ -319,9 +319,102 @@ jobs:
   # filter output(s) (worker) said there was nothing to run; when the filter said run, every job must succeed, EXCEPT
   # the main/nightly-only jobs on a pull request, which are skipped there (owner decision 2026-12-09, 6); if one does
   # run on a pull request it must still succeed.
+  # Owner answers 2026-12-19 (R1, R2, R7): the queue, QueueEvents, rate-limiter, scheduler and cache:flush suites run as the
+  # RESTRICTED `crewflow` ACL user against docker-compose.production.yml's own rab-redis (its pinned image, ACL entrypoint and
+  # redis-server command line, read from the file by packages/rab-docker/scripts/ci-restricted-redis.cjs). The job fails on
+  # any test failure AND on any denial Redis records in ACL LOG (NOPERM on a command, key or channel, or a failed login) or
+  # any growth of the NOAUTH / NOPERM / WRONGPASS error counters, including one a caller swallowed. `start` first proves the
+  # detector (CONFIG, KEYS, DEBUG, CLIENT SETINFO refused and logged). CI-only additions: a `ciaudit` user limited to ACL LOG
+  # and INFO, and a `citest` user limited to the suites' own FLUSHDB / MONITOR (TEST_REDIS_ADMIN_URL); the crewflow app user
+  # is never widened. The suites' own raw clients skip CLIENT SETINFO in this job
+  # only (CREWFLOW_TEST_REDIS_RESTRICTED_ACL, jest-setup.ts); the application's clients are held to it by
+  # redis-client-info.spec.ts. The three Redis passwords are random per run and masked.
+  restricted-redis-acl:
+    needs: [changed, prepare]
+    if: needs.changed.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+      EMAIL_DRIVER: LOGGER
+      WORKER_SCHEDULER: bullmq
+      CREWFLOW_TEST_REDIS_RESTRICTED_ACL: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries (the migration harness imports them)
+        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
+      - name: Start docker-compose.production.yml's rab-redis (ACL users) and prove the denial detector
+        id: redis
+        run: |
+          set -euo pipefail
+          app="$(openssl rand -hex 32)"
+          audit="$(openssl rand -hex 32)"
+          testadmin="$(openssl rand -hex 32)"
+          echo "::add-mask::${app}"
+          echo "::add-mask::${audit}"
+          echo "::add-mask::${testadmin}"
+          # The Redis ACL hashes are computed HERE (sha256sum), never by JavaScript; masked like the passwords.
+          app_sha="$(printf %s "$app" | sha256sum | cut -d' ' -f1)"
+          audit_sha="$(printf %s "$audit" | sha256sum | cut -d' ' -f1)"
+          testadmin_sha="$(printf %s "$testadmin" | sha256sum | cut -d' ' -f1)"
+          echo "::add-mask::${app_sha}"
+          echo "::add-mask::${audit_sha}"
+          echo "::add-mask::${testadmin_sha}"
+          { echo "REDIS_CI_APP_PASSWORD=${app}"; echo "REDIS_CI_AUDIT_PASSWORD=${audit}"; echo "REDIS_CI_TEST_ADMIN_PASSWORD=${testadmin}"; } >> "$GITHUB_ENV"
+          REDIS_CI_APP_PASSWORD="$app" REDIS_CI_AUDIT_PASSWORD="$audit" REDIS_CI_TEST_ADMIN_PASSWORD="$testadmin" \
+            REDIS_CI_APP_PASSWORD_SHA256="$app_sha" REDIS_CI_AUDIT_PASSWORD_SHA256="$audit_sha" REDIS_CI_TEST_ADMIN_PASSWORD_SHA256="$testadmin_sha" \
+            node packages/rab-docker/scripts/ci-restricted-redis.cjs start
+      - name: Queue, QueueEvents, rate-limiter, scheduler and cache:flush suites as the restricted crewflow user
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"  # a helper refusal fails the step here, not later
+          eval "$test_env"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          # The application uses the crewflow user only. The tests' OWN FLUSHDB / MONITOR go through TEST_REDIS_ADMIN_URL, the
+          # CI-only citest user (those commands and nothing else; helpers/test-redis.ts). The audit password never reaches a test.
+          export REDIS_URL="redis://crewflow:${REDIS_CI_APP_PASSWORD}@localhost:6379"
+          export TEST_REDIS_ADMIN_URL="redis://citest:${REDIS_CI_TEST_ADMIN_PASSWORD}@localhost:6379"
+          unset REDIS_CI_AUDIT_PASSWORD REDIS_CI_APP_PASSWORD REDIS_CI_TEST_ADMIN_PASSWORD
+          # Every queue (registry consumers, producers, metrics, shutdown), QueueEvents (ai-worker, email-delivery-reliability,
+          # dq5b), the schedulers (bullmq-scheduler, scheduler-intervals), the Worker's outbox publishers.
+          worker='(queue-registry-consumers|bullmq-scheduler|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers)\.integration'
+          # The rate limiters (HTTP throttler, login, MFA, reset e-mail, AI), the session and auth caches, the other caches,
+          # cache:flush (the real command class and the namespace flush), the AI turn queue, the admin queue, outbox and
+          # health operations.
+          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush)\.integration|cache-namespace-flush)\.spec'
+          status=0
+          mkdir -p "${RUNNER_TEMP}/jest-results"
+          # --skip-nx-cache: the environment (REDIS_URL, the restricted user) is not part of the nx task hash.
+          npx nx run-many -t test -p rab-worker --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${worker}" \
+            --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-worker.json" || status=$?
+          npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${server}" \
+            --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-server.json" || status=$?
+          # Every selected file ran and passed something (a suite that skipped itself would prove nothing).
+          node -e 'const fs=require("fs");let bad=0;for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`::error::no jest result: ${f}`);bad=1;continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");const ok=t.status==="passed"&&n("failed")===0&&n("passed")>0;console.log(`${ok?"OK":"FAILED-FILE"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(!ok)bad=1}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(!r.numTotalTestSuites)bad=1}process.exit(bad)' "${RUNNER_TEMP}"/jest-results/restricted-worker.json "${RUNNER_TEMP}"/jest-results/restricted-server.json || status=1
+          exit $status
+      - name: No ACL denial was recorded while the suites ran as crewflow
+        if: always() && steps.redis.outcome == 'success'
+        run: node packages/rab-docker/scripts/ci-restricted-redis.cjs check
+      - name: Stop Redis and PostgreSQL
+        if: always()
+        run: |
+          node packages/rab-docker/scripts/ci-restricted-redis.cjs stop || true
+          docker rm -f disposable-postgres > /dev/null 2>&1 || true
+
   ci-worker-gate:
     name: ci-worker gate
-    needs: [changed, prepare, test, phase-d, test-search-path-trap]
+    needs: [changed, prepare, test, phase-d, test-search-path-trap, restricted-redis-acl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
