@@ -297,7 +297,7 @@ export class ManagerService {
    * Built for the Platform Super Admin, per the owner's own explicit requirement: "Super Admin =
    * Normal authorised Crewflow workspace experience + extra Admin Panel in Settings." `platform_
    * admin` and this CEO-shaped operational role are architecturally independent and stay that way —
-   * confirmed via `AuthSecuritySnapshotService.loadSecurityRow` (never references `platform_admin`)
+   * confirmed via `AuthSecuritySnapshotService.loadSecurityAndLivenessRow` (never references `platform_admin`)
    * and `core.is_active_platform_admin()` (never references `user_role`/`role`/`role_permission`).
    * Granting this can never make an ordinary CEO/Manager become a platform admin, and revoking
    * platform_admin can never remove this operational role — the two flags are read, and must stay

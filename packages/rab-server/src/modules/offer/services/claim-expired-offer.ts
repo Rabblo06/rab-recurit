@@ -5,6 +5,9 @@ import { businessTables } from '../../../engine/core-modules/tenant/business-tab
 import { JobOffer } from '../entities/job-offer.entity';
 import { completeShiftIfSettled, lockShiftRow } from '../../scheduling/utils/complete-shift-if-settled';
 
+/** The 409 text every staff/manager action on an offer past its expiry answers with (accept, decline, withdraw, cancel). */
+export const OFFER_EXPIRED_MESSAGE = 'This offer has expired.';
+
 /**
  * PHASE 6 — the ONE canonical `PENDING -> EXPIRED` transition, a real
  * atomic claim (`UPDATE ... WHERE status = 'pending' AND expires_at <=
