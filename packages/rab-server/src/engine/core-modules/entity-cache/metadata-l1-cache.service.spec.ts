@@ -117,6 +117,9 @@ describeIfRedis('MetadataL1CacheService (real Redis)', () => {
     writeFileSync(
       script,
       `const Redis = require(${JSON.stringify(require.resolve('ioredis'))});
+       // As jest-setup.ts does in this process: in ci-worker restricted-redis-acl the test's own raw clients skip
+       // CLIENT SETINFO (the restricted crewflow user is refused it); the application's clients are held to it elsewhere.
+       if (process.env.CREWFLOW_TEST_REDIS_RESTRICTED_ACL === 'true') Redis.defaultOptions.disableClientInfo = true;
        const [url, channel] = process.argv.slice(2);
        const sub = new Redis(url); const pub = new Redis(url);
        sub.on('message', (_c, raw) => { process.send({ got: JSON.parse(raw) }); });
@@ -148,16 +151,16 @@ describeIfRedis('MetadataL1CacheService (real Redis)', () => {
     await waitFor(() => l1.isLive());
     l1.set(l1.ticket('workspace_schema_resolution', 'ws-k'), { schemaName: 'k', schemaVersion: 1 });
     const clearsBefore = l1.stats().resubscribeClears;
-    const admin = new Redis(REDIS_URL!);
-    try {
-      await admin.client('KILL', 'TYPE', 'pubsub');
-      // Deaf: must not serve (an invalidation published now would be lost).
-      await waitFor(() => !l1.isLive() || l1.stats().resubscribeClears > clearsBefore, 3000);
-      await waitFor(() => l1.isLive() && l1.stats().resubscribeClears > clearsBefore, 10_000);
-      expect(l1.get('workspace_schema_resolution', 'ws-k')).toBeUndefined();
-    } finally {
-      admin.disconnect();
-    }
+    // The subscription connection is dropped under the service: its socket is destroyed, which ioredis handles exactly as
+    // a connection the server closed ('close', then reconnect and autoResubscribe). Not CLIENT KILL: the restricted
+    // crewflow user (ci-worker restricted-redis-acl) and the CI-only citest user are both refused it, and neither is widened.
+    const subscriber = (l1 as unknown as { subscriber: { stream?: { destroy(): void } } | null }).subscriber;
+    expect(subscriber?.stream).toBeDefined();
+    subscriber!.stream!.destroy();
+    // Deaf: must not serve (an invalidation published now would be lost).
+    await waitFor(() => !l1.isLive() || l1.stats().resubscribeClears > clearsBefore, 3000);
+    await waitFor(() => l1.isLive() && l1.stats().resubscribeClears > clearsBefore, 10_000);
+    expect(l1.get('workspace_schema_resolution', 'ws-k')).toBeUndefined();
   });
 
   it('Redis unreachable: never live, so behaviour is exactly the pre-L1 path', async () => {

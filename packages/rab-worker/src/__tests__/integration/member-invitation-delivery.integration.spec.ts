@@ -21,6 +21,7 @@ import { RoleDefinitionDto } from '@rab/server/modules/identity/dto/role-definit
 import { EmailOutboxJobType, EmailOutboxStatus } from '@rab/shared';
 import { createEmailSendProcessor } from '../../queues/rab-email/email-send.processor';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis-admin';
 import { cancelLeftoverClaimableEmails } from './helpers/email-leftovers';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
@@ -74,7 +75,7 @@ describeIfDb('member invitation delivery (worker revalidation)', () => {
     await admin.initialize();
     factory = new TestIdentityFactory({ app, dataSource, adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
     const redis = new Redis(process.env.REDIS_URL!);
-    const keys = await redis.keys('crewflow:*:invite-rate:*');
+    const keys = await scanKeys(redis, 'crewflow:*:invite-rate:*'); // SCAN: the restricted crewflow user may not run KEYS
     if (keys.length) await redis.del(...keys);
     await redis.quit();
     org = await factory.createOrganisation('inv-deliv');
