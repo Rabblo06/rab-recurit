@@ -597,10 +597,10 @@ export class OfferService {
       );
       const page = legacy ? { data: keys, nextCursor: null } : keysetPage(keys, take, (k) => ({ t: k.keyset_ts, i: k.id }));
       // Hydrate key by key: a fenced (OFFSET 0) LATERAL per id is one primary-key lookup each, whatever the planner
-      // estimates (with `o.id = ANY(<500 ids>)` it went back to starting from the venues). JIT off for this transaction
-      // only: the RLS sub-plans inflate the estimate past jit_above_cost, and compiling (~0.2 s measured) can never pay
-      // off for a few hundred primary-key lookups.
-      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // estimates (with `o.id = ANY(<500 ids>)` it went back to starting from the venues). JIT is off for this transaction
+      // already (every tenant transaction's binding statement sets it, JIT_OFF_SET_CONFIG; M6 removed the separate statement
+      // that was here): the RLS sub-plans inflate the estimate past jit_above_cost, and compiling (~0.2 s measured) can
+      // never pay off for a few hundred primary-key lookups.
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
