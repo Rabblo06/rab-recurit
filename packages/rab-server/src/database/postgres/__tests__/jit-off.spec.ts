@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { bindGucsSql } from '../../../engine/core-modules/tenant/tenant-context.service';
+import { bindGucsSql, MEMBERSHIP_BIND_SQL } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { stripComments } from '../../../__tests__/helpers/strip-comments';
 import { JIT_OFF_SET_CONFIG, JIT_OFF_STARTUP_OPTION } from '../../../engine/worker-shared/jit-off.constants';
 import { pgStartupOptions } from '../create-pg-pool';
@@ -32,10 +32,14 @@ describe('JIT off (engine/worker-shared/jit-off.constants.ts)', () => {
   });
 
   it('layer 1: every variant of the tenant binding statement carries it exactly once', () => {
-    for (const extras of [{}, { readOnly: true }, { searchPath: 'core' }, { searchPath: 'core', readOnly: true }]) {
+    for (const base of [{}, { readOnly: true }, { searchPath: 'core' }, { searchPath: 'core', readOnly: true }]) {
+     for (const extras of [base, { ...base, resetRole: true }]) {
       const sql = bindGucsSql(extras);
       expect(sql.split(JIT_OFF_SET_CONFIG)).toHaveLength(2);
+     }
     }
+    // M2: the auth snapshot's membership + identity bind carries it too.
+    expect(MEMBERSHIP_BIND_SQL.split(JIT_OFF_SET_CONFIG)).toHaveLength(2);
   });
 
   it.each(Object.entries(OWN_BINDERS).map(([file, [sites, what]]) => [file, sites, what] as const))(
