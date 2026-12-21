@@ -18,6 +18,9 @@ import { ShiftAssignment } from '@rab/server/modules/scheduling/entities/shift-a
 import { toTstzRange } from '@rab/server/modules/scheduling/utils/tstzrange';
 import { StaffProfile } from '@rab/server/modules/staff/entities/staff-profile.entity';
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
+import { ShiftNoShowBacklogCommand } from '@rab/server/command/shift-no-show-backlog.command';
+import { NoShowBacklogReportService } from '@rab/server/modules/attendance/services/no-show-backlog-report';
+import { NO_SHOW_SCAN_WINDOW_DAYS } from '@rab/server/modules/attendance/services/no-show-policy';
 import { runShiftMonitorCycle } from '../../queues/rab-shifts/shift-monitor.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
@@ -274,5 +277,82 @@ describeIfDb('provisional no-show (shift monitor) never overrides a manager (int
     expect(await seatOf(fx, assignmentId)).toEqual({ status: 'confirmed', attendance_reviewed_at: null });
     expect(await noShowAudits(fx, assignmentId)).toHaveLength(0);
     expect(await eventStatus(fx, assignmentId)).toBe('cancelled');
+  });
+
+  // Owner decision 2026-12-18 (backend speed sweep item 4b): the Worker's no-show scan looks back at most
+  // NO_SHOW_SCAN_WINDOW_DAYS after the shift ends; older never-flagged seats are listed once, read-only, by
+  // `shift:no-show-backlog` for a manager's manual review.
+  describe('the 7-day no-show window and the read-only roll-out backlog report', () => {
+    const DAY_H = 24;
+    const seatSql = (fx: Fx) => `"${businessSchema(fx.workspaceId)}".shift_assignment`;
+    /** Everything the report must never change: the org's seats, events, notifications and audit rows. */
+    const snapshot = async (fx: Fx) => ({
+      seats: await adminDataSource.query(`SELECT id, status, checked_in_at, attendance_reviewed_at FROM ${seatSql(fx)} WHERE organisation_id = $1 ORDER BY id`, [fx.organisationId]),
+      events: await adminDataSource.query(`SELECT event_key, status FROM core.worker_event WHERE organisation_id = $1 ORDER BY event_key`, [fx.organisationId]),
+      notifications: (await adminDataSource.query(`SELECT count(*)::int AS n FROM core.notification WHERE organisation_id = $1`, [fx.organisationId]))[0].n,
+      audits: (await adminDataSource.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE organisation_id = $1`, [fx.organisationId]))[0].n,
+    });
+
+    it('W1: a seat on a shift that ended under 7 days ago is still flagged; one that ended over 7 days ago is never flagged by the Worker', async () => {
+      expect(NO_SHOW_SCAN_WINDOW_DAYS).toBe(7);
+      const fx = await seed('nswindow');
+      const inside = await overdueSeat(fx, 6 * DAY_H); // the shift ended about 5 days 17 h ago
+      const outside = await overdueSeat(fx, 8 * DAY_H); // the shift ended about 7 days 17 h ago
+      await cycle();
+      // BUG-004 (W4 (a)): the flag is the completed no-show ledger row; the seat itself stays confirmed.
+      expect(await seatOf(fx, inside.assignmentId)).toEqual({ status: 'confirmed', attendance_reviewed_at: null });
+      expect(await eventStatus(fx, inside.assignmentId)).toBe('completed');
+      expect(await noShowAudits(fx, inside.assignmentId)).toHaveLength(1);
+      expect(await seatOf(fx, outside.assignmentId)).toEqual({ status: 'confirmed', attendance_reviewed_at: null });
+      expect(await eventStatus(fx, outside.assignmentId)).toBeNull();
+      expect(await noShowAudits(fx, outside.assignmentId)).toHaveLength(0);
+    });
+
+    it('W2: shift:no-show-backlog lists exactly the old never-flagged seat, per workspace, and writes and sends nothing', async () => {
+      const fx = await seed('nsbacklog');
+      const old = await overdueSeat(fx, 8 * DAY_H);
+      await overdueSeat(fx, 6 * DAY_H); // inside the window: the Worker's job, never the report's
+      const oldWithEvent = await overdueSeat(fx, 9 * DAY_H); // the Worker already decided this one (its claim is a no-op)
+      await adminDataSource.query(
+        `INSERT INTO core.worker_event (organisation_id, workspace_id, event_key, event_type, entity_type, entity_id, status, claimed_at, processed_at)
+         VALUES ($1, $2, $3, 'no_show', 'shift_assignment', $4, 'cancelled', now(), now())`,
+        [fx.organisationId, fx.workspaceId, `no-show:${oldWithEvent.assignmentId}`, oldWithEvent.assignmentId],
+      );
+      const oldCheckedIn = await overdueSeat(fx, 10 * DAY_H); // checked in: proved arrival, never a no-show
+      await adminDataSource.query(`UPDATE ${seatSql(fx)} SET checked_in_at = lower(period), check_in_source = 'staff', check_in_location_verified = false WHERE id = $1`, [oldCheckedIn.assignmentId]);
+      const before = await snapshot(fx);
+
+      const report = await new NoShowBacklogReportService(dataSource, tenantContext).report({ organisationId: fx.organisationId });
+      expect(report.seats).toEqual([
+        expect.objectContaining({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, assignmentId: old.assignmentId, shiftId: old.shiftId, venueName: 'nsbacklog Venue', shiftStatus: 'confirmed' }),
+      ]);
+      expect(report.workspaces).toHaveLength(1);
+      expect(report.workspaces[0]).toMatchObject({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, backlogSeats: 1 });
+      const unfinished = Object.values(report.workspaces[0]!.unfinishedPastShifts).reduce((n, byStatus) => n + (byStatus.confirmed ?? 0), 0);
+      expect(unfinished).toBe(4); // every fixture shift has ended and is still 'confirmed'
+
+      const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+      try {
+        await new ShiftNoShowBacklogCommand(dataSource, tenantContext).run([], { organisation: fx.organisationId });
+        const lines = log.mock.calls.map((c) => String(c[0]));
+        expect(lines.filter((l) => l.includes(' seat '))).toEqual([expect.stringContaining(`assignment=${old.assignmentId} shift=${old.shiftId}`)]);
+        expect(lines.some((l) => l.includes(`workspace=${fx.workspaceId} backlog_seats=1`))).toBe(true);
+        expect(lines.at(-1)).toMatch(/report \(read-only\): 1 seat\(s\) in 1 workspace\(s\) for manual review; nothing was changed and nothing was sent/);
+      } finally {
+        log.mockRestore();
+      }
+      expect(await snapshot(fx)).toEqual(before);
+    });
+
+    it('W3 fail closed and tenant-scoped: a superuser session is refused; --organisation never shows another organisation', async () => {
+      await expect(new NoShowBacklogReportService(adminDataSource, tenantContext).report()).rejects.toThrow(/never a superuser/);
+      const a = await seed('nsisoa');
+      const b = await seed('nsisob');
+      const bOld = await overdueSeat(b, 8 * DAY_H);
+      const report = await new NoShowBacklogReportService(dataSource, tenantContext).report({ organisationId: a.organisationId });
+      expect(report.seats.map((r) => r.assignmentId)).not.toContain(bOld.assignmentId);
+      expect(report.workspaces.map((w) => w.organisationId)).toEqual([a.organisationId]);
+      expect(() => new ShiftNoShowBacklogCommand(dataSource, tenantContext).parseOrganisation('not-a-uuid')).toThrow(/must be a UUID/);
+    });
   });
 });

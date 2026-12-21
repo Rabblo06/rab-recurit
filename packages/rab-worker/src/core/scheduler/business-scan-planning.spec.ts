@@ -330,14 +330,22 @@ describe('next-due SQL pins (read only, the scan\'s own predicate, database cloc
 
   it('values are bound parameters, never interpolated (the settings and policy constants)', async () => {
     expect((await captured('offer-expiry'))[0]!.sql).toContain(`WHERE status = 'pending'`);
-    expect((await captured('late-clock-in'))[0]!.params).toEqual([10]);
+    expect((await captured('late-clock-in'))[0]!.params).toEqual([10, 24]); // grace, LATE_CLOCK_IN_WINDOW_HOURS (owner 2026-12-18)
     expect((await captured('attendance-monitor'))[0]!.params).toEqual([30]);
     expect((await captured('shift-report-scheduler'))[0]!.params).toEqual([60]);
     const monitor = (await captured('shift-monitor'))[0]!;
     expect(monitor.params![0]).toEqual(expect.arrayContaining([24 * 3600, 2 * 3600, 30 * 60, 15 * 60]));
     expect(monitor.params![1]).toEqual(expect.arrayContaining(['shift-reminder-24h', 'shift-reminder-2h', 'shift-reminder-30m', 'clock-in-window-open']));
-    expect(monitor.sql).toContain(`we.event_key = w.slug || ':' || sa.id::text`);
-    expect(monitor.sql).toContain(`we.event_key = 'no-show:' || sa.id::text`);
+    // SW-3: the ledger keys are columns of fenced derived tables (OFFSET 0), so the worker_event probe stays an index lookup.
+    expect(monitor.sql).toContain(`w.slug || ':' || sa.id::text AS event_key`);
+    expect(monitor.sql).toContain(`'no-show:' || sa.id::text AS event_key`);
+    expect(monitor.sql).toContain('we.event_key = r.event_key');
+    expect(monitor.sql).toContain('we.event_key = n.event_key');
+    expect(monitor.sql.match(/OFFSET 0/g)).toHaveLength(2);
+    const late = (await captured('late-clock-in'))[0]!.sql;
+    expect(late).toContain(`'late-clock-in:' || sa.id::text AS event_key`);
+    expect(late).toContain('we.event_key = d.event_key');
+    expect(late).toContain('OFFSET 0');
   });
 });
 
