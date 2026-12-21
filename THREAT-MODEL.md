@@ -14934,3 +14934,43 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   refused, real-Redis delete of one namespace with `bull:*`, the scan prefix, other namespaces and other environments
   intact, batch size bound, counts-only output); `tools/check-no-redis-flushall.test.cjs`; `health-indicators.spec.ts`
   and `admin-health.service.spec.ts` (read-only command set, new figures, queue Redis split and outage).
+
+## 2026-12-21 — Compose split: the bundled db through one allowed `include:`, a standalone external-db file for OpenShip (owner decisions 2026-12-19 compose split 3.1-3.5, audit X14; branch perf/compose-split-v2; no SQL)
+
+- **What:** the bundled PostgreSQL `db` and its data volume moved from `docker-compose.image.yml` and
+  `docker-compose.production.yml` into `docker-compose.bundled-db.yml`, which both pull in with `include:`. New
+  `docker-compose.external-db.yml`: a standalone copy of production.yml without the bundled db (no `include:`, no db, no
+  bundled-db volumes, mounts or network, `CREWFLOW_BUNDLED_DB` the literal `'0'`, no bundled superuser URL), for OpenShip
+  with your own database. The `db` entrypoint (bundled file, dev, QA) refuses `CREWFLOW_BUNDLED_DB` other than exactly `1`
+  first (exit 64), and db renders the switch so the gates can check it equals its replica count. Rendered models of the
+  image and production files are unchanged except db's environment and entrypoint (verified by diffing the old and new
+  `docker compose config` output).
+- **Actor → action → consequence closed:**
+  - a contributor adds an `include:` that pulls a compose file from another directory, an absolute path, a git repository
+    or an OCI artifact (or adds one to any other compose file) → a service or volume the raw-text gates never read joins
+    the deployment. Refused: `scripts/compose-include.cjs` (owner-login gate, text; credential-isolation gate, parser)
+    allows only `include: [docker-compose.bundled-db.yml]` in the short form, only in the image and production files, and
+    the included file may itself hold only `x-logging`, `services.db` and `volumes.crewflow-db-data`, and include nothing.
+    The raw-text checks of the including files run on the included file too.
+  - an operator sets `CREWFLOW_BUNDLED_DB=0` (your own database) on a platform that ignores `deploy.replicas` (OpenShip) →
+    the bundled db would start anyway beside the real database, holding a superuser and a volume nobody watches. The db
+    now refuses before the password check, the lock and the volume (3.2 b); where it does not run (0 replicas) nothing
+    changes.
+  - the OpenShip file drifts from production (a security key, a Redis setting, R6) → production's controls silently
+    missing on the temporary deployment. CI derives the expected file from production.yml and refuses any other content
+    difference (text and parsed YAML), and checks the rendered model (exactly five services, no bundled-db resource,
+    switch 0, R6 off).
+- **Residual risks:**
+  - Compose resolves the include path against the project directory. A deploy run with another `--project-directory`
+    fails to render (fail closed), it never picks up a different file silently unless one with that exact name was put
+    in that directory; the runbooks keep the two files side by side.
+  - `include:` handling on OpenShip is the owner's statement (not re-verified from OpenShip source here). The OpenShip
+    file has no `include:`, so it does not depend on it.
+  - The `include:` scan covers compose files under `packages/`; a compose file elsewhere in the repository is not a
+    deploy file and is not scanned.
+- **SQL:** none.
+- **Tests:** `scripts/compose-include.test.cjs` (each `include:` refusal), `scripts/compose-external-db.test.cjs` (each
+  external-file refusal, standalone render), new denial cases in `compose-owner-login.test.cjs` (the entrypoint switch
+  check, run under a real `sh`; the rendered switch vs replicas), `staging/verify-image-compose.test.cjs`,
+  `compose-one-image.test.cjs` (no db in the external combination), `compose-credential-isolation.test.cjs` (no CA mount
+  without a bundled db).

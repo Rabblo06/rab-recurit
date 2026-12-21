@@ -48,7 +48,10 @@
  *     has ACL users (below), and still must never be reachable from outside that network. Not covered (accepted, recorded
  *     in THREAT-MODEL): a forwarder in another service that proxies to rab-redis:6379 and publishes its own port, and
  *     anything outside the committed files.
- *   - docker-compose.production.yml only (productionRedisAclProblems, owner answers 2026-12-19 R2 (a)): rab-redis's ACL users
+ *   - compose split (owner decisions 2026-12-19, 3.1-3.4): docker-compose.external-db.yml (the standalone copy of production
+ *     for your own database, OpenShip's file) is a deploy combination of its own, with production's digest default and Redis
+ *     ACL rules; it must have NO bundled `db` (EXTERNAL_DB_COMBOS), every other deploy combination must have it.
+ *   - docker-compose.production.yml and docker-compose.external-db.yml only (productionRedisAclProblems, owner answers 2026-12-19 R2 (a)): rab-redis's ACL users
  *     on the command line break the rules of digitalocean/env/redis-users.acl.example (verify-digitalocean.cjs lintRedisAcl),
  *     or its image, flags, entrypoint, environment, health check or the app's REDIS_URL user differ from the reviewed shape.
  * Scope (owner decision D): the DEPLOY files only. The test-only compose files (system e2e, H6 runtime test, cost harness,
@@ -70,7 +73,13 @@ const DEPLOY_COMBOS = Object.freeze([
   ['docker-compose.image.yml', 'staging/rehearsal/docker-compose.image-rehearsal.yml'],
   // Owner decisions 24 / 25 (2026-11-21): the DigitalOcean production shape.
   ['docker-compose.image.yml', 'digitalocean/docker-compose.digitalocean.yml'],
+  // Owner decisions 2026-12-19 (compose split 3.4, X14): the standalone file for your own database (OpenShip imports it).
+  ['docker-compose.external-db.yml'],
 ]);
+
+/** The deploy combinations with NO bundled db (compose split 3.4): a db service there is refused. */
+const EXTERNAL_DB_COMBOS = Object.freeze(['docker-compose.external-db.yml']);
+const isExternalDb = (combo) => combo.length === 1 && EXTERNAL_DB_COMBOS.includes(combo[0]);
 
 /**
  * X1.6: files that get ONLY the Redis rule (checkRedisPrivate). docker-compose.local-build.yml builds from source, so the
@@ -88,7 +97,7 @@ const ONE_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0
 // The same reference with the ONE allowed default: a full release index digest (docker-compose.production.yml only).
 const PINNED_DIGEST_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0-9./_:-]+)@\$\{CREWFLOW_IMAGE_TAG:-sha256:[0-9a-f]{64}\}$/;
 /** The deploy combinations whose image line may carry the pinned release digest as its default (owner decision 2026-11-12). */
-const DEFAULT_DIGEST_COMBOS = Object.freeze(['docker-compose.production.yml']);
+const DEFAULT_DIGEST_COMBOS = Object.freeze(['docker-compose.production.yml', 'docker-compose.external-db.yml']);
 const allowsDefaultDigest = (combo) => combo.length === 1 && DEFAULT_DIGEST_COMBOS.includes(combo[0]);
 /** DB-SETUP: the bundled db's image expression (no-interpolate render): the official postgres repository, a full digest. */
 const DB_IMAGE_REF = /^\$\{CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:[0-9a-f]{64}\}$/;
@@ -106,7 +115,7 @@ function durationSeconds(v) {
  * Pure check of one rendered (non-interpolated) model. Returns a list of problems. `allowDefaultDigest`: the image line may
  * be `${CREWFLOW_IMAGE_TAG:-sha256:<64 hex>}` (docker-compose.production.yml only); otherwise it must have no default.
  */
-function checkModel(model, label, { allowDefaultDigest = false } = {}) {
+function checkModel(model, label, { allowDefaultDigest = false, externalDb = false } = {}) {
   const problems = [];
   const p = (msg) => problems.push(`${label}: ${msg}`);
   const services = model?.services ?? {};
@@ -171,7 +180,9 @@ function checkModel(model, label, { allowDefaultDigest = false } = {}) {
 
   // DB-SETUP: the bundled database and the Worker wrapper.
   const db = services.db;
-  if (!db) p('db: the bundled database service is missing (DB-SETUP D3: it replaces docker-compose.local-db.yml)');
+  if (externalDb) {
+    if (db) p('db: the external-database file must have no bundled db service (owner decisions 2026-12-19, compose split 3.4)');
+  } else if (!db) p('db: the bundled database service is missing (DB-SETUP D3: it replaces docker-compose.local-db.yml)');
   else {
     if (db.build !== undefined) p('db: has a build section');
     if (!DB_IMAGE_REF.test(String(db.image ?? ''))) p(`db: image must be \${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:<64 hex>} (the official postgres repository by digest), got ${JSON.stringify(db.image)}`);
@@ -427,7 +438,7 @@ function main() {
       problems.push(`${label}: docker compose config failed: ${String(e.stderr || e.message).trim().slice(0, 400)}`);
       continue;
     }
-    const found = checkModel(model, label, { allowDefaultDigest: allowsDefaultDigest(combo) })
+    const found = checkModel(model, label, { allowDefaultDigest: allowsDefaultDigest(combo), externalDb: isExternalDb(combo) })
       .concat(allowsDefaultDigest(combo) ? productionRedisAclProblems(model, label) : []);
     console.log(`[compose-one-image] ${found.length ? 'FAIL' : 'PASS'} ${label}`);
     problems = problems.concat(found);
@@ -450,5 +461,5 @@ function main() {
   console.log(`[compose-one-image] OK: ${DEPLOY_COMBOS.length} deploy combinations use one image variable (${IMAGE_VAR}), API first, Worker after; no Redis port is reachable from the host in any of the ${DEPLOY_COMBOS.length + REDIS_ONLY_COMBOS.length} combinations`);
 }
 
-module.exports = { checkModel, checkRedisPrivate, productionRedisAclProblems, REDIS_IMAGE_REF, retiredTargetVolumeProblems, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, allowsDefaultDigest };
+module.exports = { checkModel, checkRedisPrivate, productionRedisAclProblems, REDIS_IMAGE_REF, retiredTargetVolumeProblems, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, allowsDefaultDigest, EXTERNAL_DB_COMBOS, isExternalDb };
 if (require.main === module) main();

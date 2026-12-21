@@ -56,6 +56,15 @@
  * crewflow_owner one also on server / worker) and the file never names production's PG_DATABASE_PASSWORD /
  * PG_DATABASE_APP_PASSWORD (nonProductionDbSetupChecks); and the db entrypoint takes the one-server-per-volume kernel lock
  * before anything else (dbServerLockChecks, M1).
+ * COMPOSE SPLIT (owner decisions 2026-12-19, 3.1-3.4): production.yml (and image.yml) carry the bundled db through
+ * `include: [docker-compose.bundled-db.yml]`, so the committed db TEXT the dev / QA copies are compared with is that file's
+ * (and production.yml / image.yml have no db text of their own); every file is rendered with that file staged in the
+ * throw-away project directory (compose resolves `include:` there). With the parser: every compose file of the repository
+ * either has no include: or (image.yml, production.yml only) exactly [docker-compose.bundled-db.yml], and that file holds
+ * only db and its data volume (compose-include.cjs). docker-compose.external-db.yml (OpenShip with your own database) is
+ * checked like production (every credential rule, the db-setup contract with NO bundled CA mount and the wrapper required),
+ * renders exactly its five services and nothing of the bundled db, and its parsed YAML equals production.yml's minus the
+ * bundled db (compose-external-db.cjs).
  * Exit 0 = all checks passed, 1 = a check failed, 2 = docker compose is unavailable (CI must have it).
  * Prints service names, variable NAMES and check results only; never a value.
  *
@@ -70,6 +79,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { dbSetupEntrypointForm, dbSetupStartProblems, WAIT_SECONDS_DEFAULT } = require('./db-setup-wait.cjs');
+const { stageIncludedFiles, BUNDLED_DB_FILE, BUNDLED_DB_PATH, composeFilesInPackages, includeParseProblems, bundledDbParseProblems } = require('./compose-include.cjs');
+const { externalParseParityProblems, externalModelProblems } = require('./compose-external-db.cjs');
 
 const REPO = path.resolve(__dirname, '../../..');
 const SENTINEL_PASSWORD = 'SENTINEL-MIGRATOR-PW-0f3a9c'; // gitleaks:allow (synthetic marker the check plants, not a credential)
@@ -85,6 +96,10 @@ const APP_SENTINEL_PASSWORD = 'SENTINELAPPPW7d2c90e1b4a6f8c35'; // gitleaks:allo
 const OPS_ONLY_NAMES = ['CREWFLOW_OPS_RUN', 'PG_OPS_APP_DATABASE_URL', 'CREWFLOW_OPS_ACTOR_SOURCE', 'CREWFLOW_OPS_ACTOR_ID', 'CREWFLOW_OPS_CHANGE_REF'];
 
 const PRODUCTION_FILE = 'packages/rab-docker/docker-compose.production.yml';
+/** Compose split (owner decisions 2026-12-19): the included bundled-db file and the standalone OpenShip external-db file. */
+const BUNDLED_FILE = `packages/rab-docker/${BUNDLED_DB_FILE}`;
+const EXTERNAL_FILE = 'packages/rab-docker/docker-compose.external-db.yml';
+const IMAGE_FILE = 'packages/rab-docker/docker-compose.image.yml';
 /**
  * [compose file, migration service (null = none, O3), runtime services [api, worker], production?, bundled db + db-setup?]
  * Part F2 (X2.3): dev and QA run Part A's setup (bundled db + db-setup, the API migrates on start), so neither has a
@@ -92,6 +107,8 @@ const PRODUCTION_FILE = 'packages/rab-docker/docker-compose.production.yml';
  */
 const FILES = [
   [PRODUCTION_FILE, null, ['rab-api', 'rab-worker'], true, true],
+  // Compose split 3.3 / 3.4: production's standalone copy without the bundled db (db-setup yes, bundled db no; see main()).
+  [EXTERNAL_FILE, null, ['rab-api', 'rab-worker'], true, true],
   // LOCAL/DEV ONLY build-from-source copy of the production contract (owner decision 2026-11-11): same credential rules.
   // Not yet on Part A's setup (it still takes a crewflow_owner URL per service), so the db-setup contract is not checked.
   ['packages/rab-docker/docker-compose.local-build.yml', null, ['rab-api', 'rab-worker'], true, false],
@@ -144,6 +161,8 @@ function render(rel, exec = execFileSync) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-isolation-'));
   const project = path.join(tmp, 'rab-docker');
   fs.mkdirSync(project);
+  // Compose resolves `include:` against the project directory: the committed docker-compose.bundled-db.yml, copied.
+  stageIncludedFiles(project);
   fs.mkdirSync(path.join(tmp, 'rab-server'));
   fs.writeFileSync(path.join(tmp, 'rab-server', '.env'), '');
   fs.writeFileSync(path.join(project, '.env'), '');
@@ -302,7 +321,11 @@ function retiredTargetVolumeChecks(rel, model) {
  * helm/twenty/templates/deployment-server.yaml:82-155, deployment-worker.yaml:81-88). Pure: [ok, label] pairs.
  * `runtimeNames` = [api, worker]. Labels name services and variables only, never a value.
  */
-function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHarden = false } = {}) {
+function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHarden = false, bundledCa = true } = {}) {
+  // bundledCa false (docker-compose.external-db.yml, 3.4): no service mounts anything at the bundled db's CA directory.
+  const caOk = (svc) => (bundledCa ? mountAt(svc, DB_CA_DIR)?.read_only === true : mountAt(svc, DB_CA_DIR) === undefined);
+  const caLabel = bundledCa ? 'mounts the db CA read-only' : 'mounts no bundled db CA (there is no bundled db, 3.4)';
+  const wrapperRequired = rel === PRODUCTION_FILE || rel === EXTERNAL_FILE;
   const out = [];
   const setup = services['db-setup'];
   out.push([Boolean(setup), `${rel}: has the one-shot db-setup service`]);
@@ -314,9 +337,9 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
     out.push([dbSetupEntrypointForm(setup.entrypoint) !== null && !setup.command, `${rel}: db-setup runs exactly ./db-setup.sh or exactly the wait-for-db wrapper (entrypoint, no command)`]);
     out.push([String(setup.restart ?? 'no') === 'no', `${rel}: db-setup restart is "no" (one-shot)`]);
     out.push([!(setup.ports ?? []).length, `${rel}: db-setup publishes no port`]);
-    const start = dbSetupStartProblems(services, { requireWait: rel === PRODUCTION_FILE, renderedWait: WAIT_SECONDS_DEFAULT });
-    out.push([start.length === 0, `${rel}: db-setup waits for the database itself (wrapper, no depends_on${rel === PRODUCTION_FILE ? ', required here' : ''}) or starts after a healthy db${start.length ? ` (${start.join('; ')})` : ''}`]);
-    out.push([mountAt(setup, DB_CA_DIR)?.read_only === true, `${rel}: db-setup mounts the db CA read-only`]);
+    const start = dbSetupStartProblems(services, { requireWait: wrapperRequired, renderedWait: WAIT_SECONDS_DEFAULT });
+    out.push([start.length === 0, `${rel}: db-setup waits for the database itself (wrapper, no depends_on${wrapperRequired ? ', required here' : ''}) or starts after a healthy db${start.length ? ` (${start.join('; ')})` : ''}`]);
+    out.push([caOk(setup), `${rel}: db-setup ${caLabel}`]);
     out.push([!Object.prototype.hasOwnProperty.call(setup.environment ?? {}, 'APP_SECRET'), `${rel}: db-setup has no APP_SECRET (never part of a database credential)`]);
     out.push([String(setup.user ?? '') === '1000:1000' && setup.read_only === true, `${rel}: db-setup runs as 1000:1000 with a read-only root`]);
     setupUrl = envOf(setup).PG_DATABASE_URL;
@@ -333,7 +356,7 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
     const urls = Object.entries(env).filter(([k, v]) => k !== 'PG_DATABASE_URL' && DB_URL_VALUE.test(String(v ?? ''))).map(([k]) => k);
     out.push([urls.length === 0, `${rel}: ${name} carries no other database URL in any variable${urls.length ? ` (found in ${urls.join(', ')})` : ''}`]);
     out.push([Object.prototype.hasOwnProperty.call(env, 'PG_ADMIN_URL') && String(env.PG_ADMIN_URL ?? '') === '', `${rel}: ${name} pins PG_ADMIN_URL to "" (the admin login reaches db-setup only)`]);
-    out.push([mountAt(svc, DB_CA_DIR)?.read_only === true, `${rel}: ${name} mounts the db CA read-only`]);
+    out.push([caOk(svc), `${rel}: ${name} ${caLabel}`]);
   }
   if (services[apiName]) {
     out.push([services[apiName].depends_on?.['db-setup']?.condition === 'service_completed_successfully', `${rel}: ${apiName} starts only after db-setup completed successfully`]);
@@ -341,7 +364,7 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
   // PG_ADMIN_URL with a value: db-setup and db-harden only.
   const admins = Object.entries(services).filter(([n, svc]) => !ADMIN_SERVICES.includes(n) && String(envOf(svc ?? {}).PG_ADMIN_URL ?? '') !== '').map(([n]) => n);
   out.push([admins.length === 0, `${rel}: only db-setup / db-harden have a PG_ADMIN_URL value${admins.length ? ` (found on ${admins.join(', ')})` : ''}`]);
-  out.push(...dbHardenContractChecks(rel, services, apiName, { required: requireHarden }));
+  out.push(...dbHardenContractChecks(rel, services, apiName, { required: requireHarden, bundledCa }));
   // Security review I6: db-setup, the API and the Worker run ONE image (they cannot drift apart).
   const images = [setup, services[apiName], services[workerName]].map((s) => String(s?.image ?? ''));
   out.push([images[0] !== '' && images.every((i) => i === images[0]), `${rel}: db-setup, ${apiName} and ${workerName} run the same image`]);
@@ -355,7 +378,7 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
  * PG_DATABASE_URL, CREWFLOW_BUNDLED_DB_ADMIN_URL), restart "no", no port, the CA read-only, no APP_SECRET, 1000:1000 with a
  * read-only root, and NO depends_on (it polls by itself; OpenShip drops conditions). No service may depend on it.
  */
-function dbHardenContractChecks(rel, services, apiName, { required = false } = {}) {
+function dbHardenContractChecks(rel, services, apiName, { required = false, bundledCa = true } = {}) {
   const out = [];
   const waiters = Object.entries(services).filter(([, svc]) => {
     const deps = svc?.depends_on;
@@ -376,7 +399,8 @@ function dbHardenContractChecks(rel, services, apiName, { required = false } = {
   out.push([!(h.ports ?? []).length, `${rel}: db-harden publishes no port`]);
   const deps = h.depends_on;
   out.push([!deps || (Array.isArray(deps) ? deps.length === 0 : Object.keys(deps).length === 0), `${rel}: db-harden has no depends_on (it waits for the database and the ledger by itself)`]);
-  out.push([mountAt(h, DB_CA_DIR)?.read_only === true, `${rel}: db-harden mounts the db CA read-only`]);
+  if (bundledCa) out.push([mountAt(h, DB_CA_DIR)?.read_only === true, `${rel}: db-harden mounts the db CA read-only`]);
+  else out.push([mountAt(h, DB_CA_DIR) === undefined, `${rel}: db-harden mounts no bundled db CA (there is no bundled db, 3.4)`]);
   out.push([!Object.prototype.hasOwnProperty.call(env, 'APP_SECRET'), `${rel}: db-harden has no APP_SECRET`]);
   out.push([String(h.user ?? '') === '1000:1000' && h.read_only === true, `${rel}: db-harden runs as 1000:1000 with a read-only root`]);
   for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']) {
@@ -472,7 +496,7 @@ function rawDbServiceText(text) {
 function rawDbTextParityChecks(rel, text, productionText) {
   const mine = rawDbServiceText(text);
   const theirs = rawDbServiceText(productionText);
-  return [[mine !== null && theirs !== null && mine === theirs, `${rel}: the committed db service text is ${PRODUCTION_FILE}'s, word for word (after $$ -> $ and the password variable)`]];
+  return [[mine !== null && theirs !== null && mine === theirs, `${rel}: the committed db service text is ${BUNDLED_FILE}'s, word for word (after $$ -> $ and the password variable)`]];
 }
 
 /**
@@ -552,7 +576,14 @@ function rawEnvFiles(rel, YAML = loadYamlParser()) {
   if (!YAML || typeof YAML.parse !== 'function') throw new Error('the yaml parser (root devDependency "yaml") did not load');
   const doc = YAML.parse(fs.readFileSync(path.join(REPO, rel), 'utf8'), { merge: true });
   const out = {};
-  for (const [name, svc] of Object.entries(doc.services ?? {})) {
+  // Compose split 3.1: the services of the ONE allowed included file count as the file's own (any other include is refused
+  // by includeParseProblems, and its services would be missing here: "the parsed YAML lists every rendered service" fails).
+  const services = { ...(doc?.services ?? {}) };
+  if (Array.isArray(doc?.include) && doc.include.length === 1 && doc.include[0] === BUNDLED_DB_FILE) {
+    const included = YAML.parse(fs.readFileSync(BUNDLED_DB_PATH, 'utf8'), { merge: true });
+    for (const [name, svc] of Object.entries(included?.services ?? {})) if (!(name in services)) services[name] = svc;
+  }
+  for (const [name, svc] of Object.entries(services)) {
     const list = svc.env_file === undefined ? [] : Array.isArray(svc.env_file) ? svc.env_file : [svc.env_file];
     out[name] = list.map((e) => (typeof e === 'string' ? e : e.path ?? ''));
   }
@@ -579,8 +610,35 @@ function main(options = {}) {
     console.error('[compose-isolation] docker compose is not available');
     return 2;
   }
+  // Compose split 3.1, with the parser (what a line check cannot see: quoted or complex keys, aliases, flow mappings).
+  for (const file of composeFilesInPackages()) {
+    let problems;
+    try {
+      problems = includeParseProblems(YAML, file, fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+      problems = [`${path.relative(REPO, file)}: its include: could not be checked (${String(error.message).split('\n')[0]})`];
+    }
+    check(problems.length === 0, `${path.relative(REPO, file).split(path.sep).join('/')}: include: is allowed (3.1: only image.yml / production.yml, only ${BUNDLED_DB_FILE})${problems.length ? ` (${problems.join('; ')})` : ''}`);
+  }
+  let bundledShape;
+  try {
+    bundledShape = bundledDbParseProblems(YAML, fs.readFileSync(BUNDLED_DB_PATH, 'utf8'));
+  } catch (error) {
+    bundledShape = [`cannot be checked (${String(error.message).split('\n')[0]})`];
+  }
+  check(bundledShape.length === 0, `${BUNDLED_FILE}: holds only db and crewflow-db-data, and includes nothing${bundledShape.length ? ` (${bundledShape.join('; ')})` : ''}`);
+  // The committed db text lives ONLY in the included file (production.yml and image.yml include it).
+  for (const rel of [PRODUCTION_FILE, IMAGE_FILE]) {
+    let own;
+    try { own = rawDbServiceText(fs.readFileSync(path.join(REPO, rel), 'utf8')); } catch { own = 'unreadable'; }
+    check(own === null, `${rel}: has no db service text of its own (it includes ${BUNDLED_DB_FILE})`);
+  }
+  const bundledText = (() => {
+    try { return fs.readFileSync(BUNDLED_DB_PATH, 'utf8'); } catch { return ''; }
+  })();
   let productionModel = null;
   let productionText = null;
+  let productionRawText = null;
   for (const [rel, migrateName, runtimeNames, production, dbSetup] of FILES) {
     let model;
     try {
@@ -607,13 +665,29 @@ function main(options = {}) {
     for (const [ok, label] of appPasswordChecks(rel, services, runtimeNames)) check(ok, label);
     for (const [ok, label] of retiredTargetVolumeChecks(rel, model)) check(ok, label);
     if (dbSetup) {
-      for (const [ok, label] of dbSetupContractChecks(rel, services, runtimeNames, { requireHarden: rel === PRODUCTION_FILE })) check(ok, label);
+      const external = rel === EXTERNAL_FILE;
+      for (const [ok, label] of dbSetupContractChecks(rel, services, runtimeNames, { requireHarden: rel === PRODUCTION_FILE || external, bundledCa: !external })) check(ok, label);
       for (const [ok, label] of dbVolumeMountChecks(rel, services)) check(ok, label);
-      for (const [ok, label] of dbServerLockChecks(rel, services)) check(ok, label);
       const text = fs.readFileSync(path.join(REPO, rel), 'utf8');
-      if (rel === PRODUCTION_FILE) {
+      if (external) {
+        // Compose split 3.3 / 3.4: no bundled db at all, and production.yml's document minus exactly the bundled db.
+        const modelProblems = externalModelProblems(model, rel);
+        check(modelProblems.length === 0, `${rel}: renders exactly its five services and nothing of the bundled db${modelProblems.length ? ` (${modelProblems.join('; ')})` : ''}`);
+        let parity;
+        try {
+          parity = externalParseParityProblems(YAML, text, productionRawText ?? fs.readFileSync(path.join(REPO, PRODUCTION_FILE), 'utf8'), rel);
+        } catch (error) {
+          parity = [`cannot be compared (${String(error.message).split('\n')[0]})`];
+        }
+        check(parity.length === 0, `${rel}: its parsed YAML is ${PRODUCTION_FILE}'s minus the bundled db, nothing else${parity.length ? ` (${parity.join('; ')})` : ''}`);
+      } else for (const [ok, label] of dbServerLockChecks(rel, services)) check(ok, label);
+      if (external) {
+        // Checked above: no bundled db, so no parity with production's db and no dev / QA pinning.
+      } else if (rel === PRODUCTION_FILE) {
         productionModel = model;
-        productionText = text;
+        productionRawText = text;
+        // The committed db TEXT is the included file's (compose split 3.1).
+        productionText = bundledText;
         // Against itself: production's own network is internal and its db volumes are project-scoped (never external).
         for (const [ok, label] of bundledDbParityChecks(rel, model, model)) check(ok, label);
       } else {
@@ -624,7 +698,7 @@ function main(options = {}) {
     }
     const migrate = migrateName ? services[migrateName] : undefined;
     // A migration service (none is committed today): on an owner-login file nothing may read .env.migrate.
-    const ownerLogin = rel === 'packages/rab-docker/docker-compose.production.yml' || rel === 'packages/rab-docker/docker-compose.local-build.yml';
+    const ownerLogin = rel === 'packages/rab-docker/docker-compose.production.yml' || rel === EXTERNAL_FILE || rel === 'packages/rab-docker/docker-compose.local-build.yml';
     if (migrateName) check(Boolean(migrate), `${rel}: service ${migrateName} exists`);
     else {
       // O3: the API migrates on start; a migration service would be a second migrating process.
@@ -700,6 +774,8 @@ module.exports = {
   nonProductionDbSetupChecks,
   dbServerLockChecks,
   PRODUCTION_FILE,
+  BUNDLED_FILE,
+  EXTERNAL_FILE,
   DB_SENTINEL_PASSWORD,
   APP_SENTINEL_PASSWORD,
   render,
