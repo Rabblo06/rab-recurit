@@ -14659,6 +14659,39 @@ Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equ
 event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
 `no-show-provisional`.
 
+## Backend speed sweep SW-structure: three per-workspace scan indexes through workspace structure level 31 (branch perf/sw-workspace-indexes, 2026-12-18; owner approval 2026-12-18 item 3; core migration WorkspaceScanIndexes1786724360000 + workspace step 0.8.0_WorkspaceScanIndexes_1786724360000, release 0.8.0 only)
+- **What changed.** Three partial indexes on every workspace schema, all keyed on constants, never on `now()`:
+  `shift_live_ends_idx` `shift (ends_at) WHERE status NOT IN ('cancelled','completed')` (SW-4, the windowed Worker scans),
+  `job_offer_owner_active_idx` `job_offer (organisation_id, created_by) WHERE status IN ('pending','staff_accepted')` (SW-5,
+  the dashboard active-offer count) and `shift_cancelled_idx` `shift (id) WHERE status = 'cancelled'` (SW-6, the
+  cancellation follow-up). New workspaces get them from the provisioning template (both provisioners); existing workspaces
+  get them from the workspace upgrade runner, which builds each one with `CREATE INDEX CONCURRENTLY` outside any
+  transaction before the level-31 step. No table, column, policy, grant or function privilege changes; no data is read or
+  written by the build.
+- **Who runs it / whose data.** Only the upgrade runner at start-up (the restricted owner login, which takes the `crewflow`
+  role for the build, exactly like every other workspace structure step). No HTTP route, job or user input reaches it.
+- **Controls.** (1) The three definitions are frozen constants; the runner validates each (identifier pattern, exactly one
+  `{schema}`, `ON {schema}.<table> USING`, no `;`, `$`, comment, UNIQUE or CONCURRENTLY text) and renders it only for the
+  validated derived schema name. (2) Refused inside a transaction (probe + 25001), refused for a data step, refused when the
+  name is taken by something that is not an index on that table. (3) Re-runnable: an INVALID leftover of a failed build is
+  dropped CONCURRENTLY and rebuilt; a VALID index with another definition is refused and nothing is dropped. (4) Afterwards
+  each index must be VALID, ready, byte-identical to the declaration and owned by `crewflow` (the table owner; PostgreSQL
+  gives an index its table's owner, so it can never be `crewflow_owner`). (5) The step then runs the normal level-31 step:
+  verify (index count 117) and the declared fingerprint. Any refusal records a failed step and blocks the workspace (503)
+  until a clean start retries it, as for every structural step. (6) The session's role, search_path and lock_timeout are
+  restored; the existing session-clean check fails the run closed if a role leaks.
+- **Drift.** The workspace drift check now also reads the three indexes of every level-31 workspace and reports DRIFTED when
+  one is missing, INVALID, defined differently or owned by another role.
+- **Behaviour change.** None for users. A level-30 workspace is unavailable while its three builds run (seconds on 90 days
+  of history; each build waits at most 60 s for its lock, then fails and is retried on the next start).
+- **RLS.** Unchanged: FORCE RLS and every policy on `shift` and `job_offer` stay as they are; the indexes only change plans.
+- **Regression tests.** `ws-scan-indexes.integration.spec.ts` (CONCURRENTLY outside a transaction as crewflow, idempotent,
+  INVALID rebuild, refusal inside a transaction, other-definition refusal with nothing dropped, owner and session restore,
+  verify index count, drift on an INVALID or dropped index, migration predecessor and down() refusals, down/up round trip);
+  `workspace-command-runner.spec.ts` (declaration validation, data-step refusal, probe and 25001 refusals, name taken);
+  `workspace-schema-drift.spec.ts` (missing, INVALID, wrong owner; a level-30 workspace is not asked);
+  `structure-level-31.spec.ts`.
+
 ## Backend speed sweep SW-core: Worker scan windows, ledger-key rewrites, the unread-count index and a read-only no-show backlog report (branch perf/sw-core-and-rewrites, 2026-12-18; owner approval 2026-12-18 items 3 and 4a-4c; core migration NotificationUnreadUserIndex1786724350000)
 - **What changed.** (1) Three Worker scans read only a bounded time window (owner decisions 2026-12-18; the windows live in
   the queries, never in an index): replacement-staff 5 h after the shift ends (equal to SHIFT_ACTION_WINDOW_HOURS: after
