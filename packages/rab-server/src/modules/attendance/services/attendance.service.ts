@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignment-time';
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
+import { lateArrivalMetadata } from './no-show-policy';
 import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
@@ -480,8 +481,9 @@ export class AttendanceService {
    *
    * Layers: route PermissionGuard(ATTENDANCE_CLOCK) + staff_app → the booking is resolved from the verified session's
    * own staff profile + `shiftId` (another staff member's shift is a 404, never a 403) → workspace-bound transaction →
-   * shift_assignment RLS. Validated under the booking's row lock: booking confirmed (provisional no-show →
-   * ATTENDANCE_FLAGGED_MISSING), shift open, the attendance window, the optional Shift QR (source 'qr'), and — when the
+   * shift_assignment RLS. Validated under the booking's row lock: booking confirmed (a `no_show` seat — a manager's
+   * decision, or a mark from before BUG-004 — → ATTENDANCE_FLAGGED_MISSING; the Worker's flag no longer changes the seat,
+   * so it never blocks: a late arrival is audited `lateArrival` for the manager's review), shift open, the attendance window, the optional Shift QR (source 'qr'), and — when the
    * venue enforces its geofence — fresh location evidence inside the radius (strict policy, always). Idempotent: a repeat
    * returns the original check-in unchanged (no new timestamp, no new evidence, no second audit row).
    */
@@ -538,6 +540,7 @@ export class AttendanceService {
           distanceM: evidence.distanceM,
           accuracyM: evidence.accuracyM,
           geofenceEnforced: venue.enforceGeofence,
+          ...lateArrivalMetadata(effectiveAssignmentTime(assignment, shift).startsAt, new Date()),
         },
       });
       const fresh = await manager.findOneByOrFail(ShiftAssignment, { id: assignment.id });
@@ -637,7 +640,11 @@ export class AttendanceService {
       await this.auditService.record(manager, ctx, AuditAction.STAFF_CLOCKED_IN, {
         entityType: 'attendance',
         entityId: attendance.id,
-        metadata: { shiftId: shift.id, method: 'staff', checkedIn: !!assignment.checkedInAt },
+        metadata: {
+          shiftId: shift.id, method: 'staff', checkedIn: !!assignment.checkedInAt,
+          // BUG-004: the first arrival evidence (the Check In, else this clock-in) decides "late for review".
+          ...lateArrivalMetadata(effectiveAssignmentTime(assignment, shift).startsAt, assignment.checkedInAt ?? new Date()),
+        },
       });
       await this.emitAttendanceChanged(manager, ctx, attendance.id); // C1b realtime
 
@@ -1054,9 +1061,9 @@ export class AttendanceService {
         params,
       );
       const page = legacy ? { data: keys, nextCursor: null } : keysetPage(keys, take, (k) => ({ t: k.keyset_ts, i: k.id }));
-      // Key by key (fenced LATERAL, one primary-key lookup each) with JIT off for this transaction, as in
-      // OfferService.listMine (measured: ~12 ms of execution behind ~240 ms of JIT compilation for 500 rows).
-      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // Key by key (fenced LATERAL, one primary-key lookup each). JIT is off for this transaction already: every tenant
+      // transaction's binding statement sets it (JIT_OFF_SET_CONFIG; M6 removed the separate statement that was here).
+      // Measured before JIT was off everywhere: ~12 ms of execution behind ~240 ms of JIT compilation for 500 rows.
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
@@ -1143,11 +1150,10 @@ export class AttendanceService {
       const sortColumn = ATTENDANCE_SORT_COLUMNS[sortKey ?? 'clockInAt'] ?? ATTENDANCE_SORT_COLUMNS.clockInAt;
       const direction = (dto.direction ?? 'desc').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-      // JIT off for this transaction only, as in listMyHistory / OfferService.listMine / SearchService (decision 49 a):
-      // the RLS sub-plans inflate every estimate here past jit_above_cost, and compiling (~0.14-0.24 s per statement,
-      // measured, plus LLVM memory in every backend) can never pay off for a page of 50. Planner setting only: no RLS,
-      // role, scope or search_path change.
-      await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // JIT is off for this transaction (decision 49 a): every tenant transaction's binding statement sets it
+      // (JIT_OFF_SET_CONFIG), so M6 removed the separate statement that was here. The RLS sub-plans inflate every estimate
+      // here past jit_above_cost, and compiling (~0.14-0.24 s per statement, measured, plus LLVM memory in every backend)
+      // can never pay off for a page of 50.
 
       // Owner decision 60 (21 Nov): the exact total is counted for page 1 only. Counting every matching row was 9% of
       // database time at the load-test spike, and a later page only needs to know whether another page follows, which

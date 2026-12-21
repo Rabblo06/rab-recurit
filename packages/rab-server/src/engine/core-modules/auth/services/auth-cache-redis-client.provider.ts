@@ -2,6 +2,7 @@ import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import Redis from 'ioredis';
 
 import { EnvironmentService } from '../../environment/environment.service';
+import { REQUEST_PATH_CACHE_REDIS_OPTIONS } from '../../../worker-shared/redis-connection-profiles';
 
 /**
  * P1E — a SEPARATE `ioredis` client from `ThrottlerRedisClientProvider`/`EmailQueueService`'s own
@@ -20,14 +21,8 @@ export class AuthCacheRedisClientProvider implements OnModuleDestroy {
   readonly client: Redis;
 
   constructor(env: EnvironmentService) {
-    this.client = new Redis(env.get('REDIS_URL'), {
-      maxRetriesPerRequest: 1,
-      enableOfflineQueue: false,
-      connectTimeout: 500,
-      commandTimeout: 150,
-      lazyConnect: false,
-      retryStrategy: (times) => Math.min(times * 200, 2000),
-    });
+    // Step 6: profile (a), the request-path cache profile (redis-connection-profiles.ts), unchanged values.
+    this.client = new Redis(env.get('REDIS_URL'), { ...REQUEST_PATH_CACHE_REDIS_OPTIONS });
     // Never let an ioredis connection-error event become an unhandled 'error' crash — every call
     // site already treats a failed operation as a cache miss; this just stops Node logging it as
     // an uncaught exception on top of that.

@@ -310,6 +310,21 @@ describe('AuditEventQueueService (X1.1 producer)', () => {
     ]);
   });
 
+  it('owner decision 3a: the durable login_history id is the payload key and the jobId; a non-UUID is dropped', async () => {
+    const { p, publish } = producer();
+    const id = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+    p.shipPreAuthLoginFailure({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password', loginHistoryId: id });
+    p.shipPreAuthLoginFailure({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password', loginHistoryId: 'not-a-uuid' });
+    p.shipPreAuthLoginFailure({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password' });
+    await flush();
+    const jobs = publish.mock.calls.map((c) => c[0]);
+    expect(jobs[0].data.loginHistoryId).toBe(id);
+    expect(jobs[0].opts.jobId).toBe(`audit-preauth.${id}`);
+    expect(jobs[1].data).not.toHaveProperty('loginHistoryId');
+    expect(jobs[2].data).not.toHaveProperty('loginHistoryId');
+    expect(jobs[1].opts.jobId).toMatch(/^audit-preauth\.[0-9a-f-]{36}$/);
+  });
+
   it('drain waits (bounded) for publishes in flight', async () => {
     let release!: () => void;
     const publish = jest.fn(() => new Promise<void>((r) => (release = r)));

@@ -24,6 +24,7 @@ import { boundedPublish, closeQueueProducer, createQueueProducerConnection, Prod
 import { AuditEventShipper, AuditRowToShip, PreAuthLoginFailure, registerAuditEventShipper, unregisterAuditEventShipper } from './audit-event-shipping';
 import { maskEmailForAudit } from './build-security-audit-event';
 import { classifyAuditAction } from './security-audit-event-catalogue';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /** Bound on audit-event publishes held for ONE transaction (a bulk payroll approval stays inside it). Beyond it: dropped, logged. */
 export const AUDIT_EVENT_MAX_PER_TRANSACTION = 1_000;
@@ -42,6 +43,7 @@ const preAuthCode = (value: unknown, max: number): string => {
   const text = String(value ?? '').slice(0, max);
   return PREAUTH_CODE.test(text) ? text : 'unknown';
 };
+const LOGIN_HISTORY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** How long shutdown waits for publishes already in flight (a CLI command exits right after its commit). */
 export const AUDIT_EVENT_DRAIN_TIMEOUT_MS = 3_500;
 
@@ -161,8 +163,10 @@ export class AuditEventProducer implements AuditEventShipper {
         ...(failure.providerReason ? { providerReason: preAuthCode(failure.providerReason, 64) } : {}),
         email: maskEmailForAudit(failure.email).slice(0, 128),
         at: this.now(),
+        // Owner decision 3a: the durable row's id (de-duplication key with the sweep's re-ship), only in UUID shape.
+        ...(typeof failure.loginHistoryId === 'string' && LOGIN_HISTORY_ID.test(failure.loginHistoryId) ? { loginHistoryId: failure.loginHistoryId.toLowerCase() } : {}),
       };
-      job = registeredSystemScopedJob(AUDIT_EVENT_QUEUE_NAME, AUDIT_PREAUTH_JOB_NAME, data, { jobId: auditPreAuthJobId(randomUUID()) });
+      job = registeredSystemScopedJob(AUDIT_EVENT_QUEUE_NAME, AUDIT_PREAUTH_JOB_NAME, data, { jobId: auditPreAuthJobId(data.loginHistoryId ?? randomUUID()) });
     } catch (error) {
       this.deps.logger.warn(`pre-auth audit event not queued (${(error as Error)?.name ?? 'Error'}): refused before Redis`);
       return;
@@ -285,7 +289,7 @@ export class AuditEventQueueService implements OnModuleDestroy {
     this.enabled = config.mode !== 'none';
     this.dropsKey = auditPreAuthDropsKey(process.env.NODE_ENV?.trim() || 'development');
     if (!this.enabled) return;
-    const connection = createQueueProducerConnection(env.get('REDIS_URL'));
+    const connection = createQueueProducerConnection(queueRedisUrlOf(env));
     const queue = new Queue<AuditEventJobData | AuditPreAuthJobData>(AUDIT_EVENT_QUEUE_NAME, { connection }, ProducerRedisConnection);
     queue.on('error', () => undefined);
     this.connection = connection;

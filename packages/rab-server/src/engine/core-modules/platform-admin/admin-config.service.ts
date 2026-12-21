@@ -69,6 +69,8 @@ export const ENVIRONMENT_ALLOWLIST: readonly EnvEntry[] = [
   { group: 'Database', key: 'PG_EXPECTED_MIGRATE_CONNECTIONS', kind: 'value' },
   { group: 'Database', key: 'PG_PROVIDER_RESERVED_CONNECTIONS', kind: 'value' },
   { group: 'Redis', key: 'REDIS_URL', kind: 'secret' },
+  // Step 6: optional separate queue Redis (unset = REDIS_URL). A URL that may carry a password: Set / Not set only.
+  { group: 'Redis', key: 'REDIS_QUEUE_URL', kind: 'secret' },
   { group: 'Redis', key: 'BULLMQ_PREFIX', kind: 'value' },
   { group: 'Worker', key: 'WORKER_SCHEDULER', kind: 'value' },
   { group: 'Worker', key: 'WORKER_SCHEDULER_RECONCILE_SECONDS', kind: 'value' },

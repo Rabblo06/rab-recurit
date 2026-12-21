@@ -22,7 +22,7 @@ function side(name: string, failWith?: Error) {
     query: jest.fn(async (sql: string) => {
       calls.push(sql);
       // Owner-login pool safety (G-09): the GUC bind also returns current_user / session_user, which must be equal.
-      return sql.startsWith(`SELECT set_config('rab.organisation_id'`) ? [{ cu: 'crewflow_owner', su: 'crewflow_owner' }] : undefined;
+      return sql.includes(`set_config('rab.organisation_id'`) ? [{ cu: 'crewflow_owner', su: 'crewflow_owner' }] : undefined;
     }),
   } as unknown as EntityManager;
   const dataSource = {
@@ -48,6 +48,10 @@ const resolver = () => ({ resolve: jest.fn().mockResolvedValue('workspace_deadbe
 const CTX = { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' };
 /** Part C4: the cases that ran with the HWS switch off now run with no workspace, which binds 'core' exactly as off mode did. */
 const CORE_CTX = { ...CTX, workspaceId: null };
+/** Layer 1 (2026-12-17): the binding SELECT, with the transaction-local role reset (TO-1) as the subquery's first item. */
+const FOLDED_BIND = /^SELECT current_user::text AS cu, session_user::text AS su FROM \(SELECT set_config\('role', NULL, true\), set_config\('rab.organisation_id', \$1, true\)/;
+/** M7: READ ONLY is set by the binding SELECT (ST-02), the transaction's first statement. */
+const READ_ONLY_ITEM = `set_config('transaction_read_only', 'on', true)`;
 
 describe('TenantContextService useReplica (B4)', () => {
   // C2-7: the bound search_path values below are pinned with the test-only trap OFF (the trap CI job sets it for every suite;
@@ -68,12 +72,14 @@ describe('TenantContextService useReplica (B4)', () => {
     const service = new TenantContextService(primary.dataSource, resolver(), replica);
     await service.runInTenantContext(CORE_CTX, async () => 1);
     expect(replica.routeRead).not.toHaveBeenCalled();
-    expect(primary.calls[0]).toBe('RESET ROLE'); // pool safety (G-09): first statement of every tenant transaction
-    expect(primary.calls[1]).toMatch(/^SELECT set_config\('rab.organisation_id'/);
+    // pool safety (G-09, TO-1): the first statement of every tenant transaction resets the role, in the bind itself.
+    expect(primary.calls[0]).toMatch(FOLDED_BIND);
+    expect(primary.calls[0]).not.toContain(READ_ONLY_ITEM);
     expect(primary.calls).not.toContain('SET TRANSACTION READ ONLY');
+    expect(primary.calls).not.toContain('RESET ROLE');
   });
 
-  it('routes an opted-in read to the replica: READ ONLY first, then the same transaction-local GUC bind with search_path folded in (T-1)', async () => {
+  it('routes an opted-in read to the replica: ONE first statement binds READ ONLY (M7), the role reset (TO-1), the GUCs and search_path (T-1)', async () => {
     const primary = side('primary');
     const rep = side('replica');
     const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: rep.dataSource }));
@@ -84,15 +90,15 @@ describe('TenantContextService useReplica (B4)', () => {
     }, { useReplica: true });
     expect(result).toBe('core');
     expect(primary.dataSource.transaction).not.toHaveBeenCalled();
-    expect(rep.calls[0]).toBe('SET TRANSACTION READ ONLY');
-    expect(rep.calls[1]).toBe('RESET ROLE'); // pool safety (G-09), allowed inside a READ ONLY transaction
-    expect(rep.calls[2]).toMatch(/set_config\('rab.organisation_id', \$1, true\).*set_config\('rab.admin_scope', '', true\)/);
-    // T-1 / ST-01: the known schema ('core') is bound in the same SELECT ($6), not a fourth statement. CF-02-style
-    // first-statement READ ONLY is unchanged on this path (ST-02 leaves the replica path as it was).
-    expect(rep.calls[2]).toContain(`set_config('search_path', $6, true)`);
-    expect(rep.calls[2]).not.toContain('transaction_read_only');
-    expect((rep.manager.query as jest.Mock).mock.calls[2][1][5]).toBe('core');
-    expect(rep.calls).toHaveLength(3);
+    expect(rep.calls[0]).toMatch(FOLDED_BIND); // pool safety (G-09): the role reset is allowed inside a READ ONLY transaction
+    expect(rep.calls[0]).toMatch(/set_config\('rab.organisation_id', \$1, true\).*set_config\('rab.admin_scope', '', true\)/);
+    // T-1 / ST-01: the known schema ('core') is bound in the same SELECT ($6). M7: so is READ ONLY (ST-02), in this
+    // transaction's first statement, before any read; no separate SET TRANSACTION READ ONLY.
+    expect(rep.calls[0]).toContain(`set_config('search_path', $6, true)`);
+    expect(rep.calls[0]).toContain(READ_ONLY_ITEM);
+    expect((rep.manager.query as jest.Mock).mock.calls[0][1][5]).toBe('core');
+    expect(rep.calls).toHaveLength(1);
+    expect(rep.calls).not.toContain('SET TRANSACTION READ ONLY');
     expect(rep.calls.join()).not.toMatch(/\bSET (SESSION|ROLE)\b|set_config\([^)]*false\)/); // nothing session-scoped
     expect(databaseMetrics.snapshot().replica.reads).toBe(1);
   });
@@ -104,12 +110,16 @@ describe('TenantContextService useReplica (B4)', () => {
     const service = new TenantContextService(primary.dataSource, schemaResolver, replicaStub({ dataSource: rep.dataSource }));
     await service.runInWorkspaceContext(CTX, async () => undefined, { useReplica: true });
     expect((schemaResolver.resolve as jest.Mock).mock.calls[0][0]).toBe(primary.manager);
-    expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
+    // M7: the primary resolution transaction is READ ONLY from its first statement, the bind.
+    expect(primary.calls[0]).toMatch(FOLDED_BIND);
+    expect(primary.calls[0]).toContain(READ_ONLY_ITEM);
+    expect(primary.calls).not.toContain('SET TRANSACTION READ ONLY');
     // The primary resolution binds no search_path at all; the replica binds the already-validated schema in its one
     // binding SELECT (T-1 / ST-01: known before the bind, so folded in as the bound $6).
     expect(primary.calls.join()).not.toContain('search_path');
     const bind = (rep.manager.query as jest.Mock).mock.calls.find((c) => c[0].includes('search_path'));
-    expect(bind[0]).toMatch(/^SELECT set_config\('rab.organisation_id'.*set_config\('search_path', \$6, true\)/);
+    expect(bind[0]).toMatch(FOLDED_BIND);
+    expect(bind[0]).toMatch(/set_config\('search_path', \$6, true\), set_config\('transaction_read_only', 'on', true\) OFFSET 0\) AS bind$/);
     expect(bind[1][5]).toBe('workspace_deadbeefdeadbeefdeadbeefdeadbeef');
     expect(rep.calls).not.toContain(`SELECT set_config('search_path', $1, true)`);
   });
@@ -120,7 +130,9 @@ describe('TenantContextService useReplica (B4)', () => {
       const primary = side('primary');
       const service = new TenantContextService(primary.dataSource, resolver(), replicaStub({ dataSource: null, reason }));
       await service.runInTenantContext(CORE_CTX, async () => undefined, { useReplica: true });
-      expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
+      expect(primary.calls[0]).toMatch(FOLDED_BIND);
+      expect(primary.calls[0]).toContain(READ_ONLY_ITEM); // M7: READ ONLY from the first statement
+      expect(primary.calls).not.toContain('SET TRANSACTION READ ONLY');
       const fallbacks = databaseMetrics.snapshot().replica.fallbacks as Record<string, number>;
       if (reason === 'not-configured') expect(Object.values(fallbacks).every((n) => n === 0)).toBe(true);
       else expect(fallbacks[reason]).toBe(1);
@@ -131,7 +143,8 @@ describe('TenantContextService useReplica (B4)', () => {
     const primary = side('primary');
     const service = new TenantContextService(primary.dataSource, resolver());
     await service.runInTenantContext(CORE_CTX, async () => 7, { useReplica: true });
-    expect(primary.calls[0]).toBe('SET TRANSACTION READ ONLY');
+    expect(primary.calls[0]).toMatch(FOLDED_BIND);
+    expect(primary.calls[0]).toContain(READ_ONLY_ITEM);
   });
 
   it('a replica connection failure re-runs the read once on the primary', async () => {

@@ -127,6 +127,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'shift.completed_by_repair': c('platform_admin', 'warning'),
   'ops.user_session_backfill_applied': c('platform_admin', 'warning'),
   'ops.hws_backfill_applied': c('platform_admin', 'warning'),
+  'ops.cache_flushed': c('platform_admin', 'warning'), // Step 6: one run of the cache:flush CLI (namespace + key counts)
   // ── payroll approval ────────────────────────────────────────────────────────────────────────────────────────────
   'payroll_record.approved': c('payroll_approval', 'warning'),
   'payroll_record.rejected': c('payroll_approval', 'warning'),

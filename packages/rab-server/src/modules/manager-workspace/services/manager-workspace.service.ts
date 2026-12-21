@@ -397,7 +397,7 @@ export class ManagerWorkspaceService {
    * is authorization-relevant, so it is never trusted from outside) means a CEO/Super-Admin/Venue
    * Manager's personal workspace is purely additive: owned (`manager_workspace.owner_user_id`),
    * schema-provisioned, subdomain-routable — and otherwise completely inert. Confirmed safe by a
-   * second, independent fact: `AuthSecuritySnapshotService.loadSecurityRow` (the actual permission
+   * second, independent fact: `AuthSecuritySnapshotService.loadSecurityAndLivenessRow` (the actual permission
    * resolver) never references `manager_workspace` at all — owning one grants no permission
    * anywhere in this codebase today.
    */

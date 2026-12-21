@@ -356,4 +356,118 @@ describeIfDb('AuthSecuritySnapshotService — consolidated security snapshot cor
       await staffView(token).expect(401);
     });
   });
+
+  // ================================================================================================ LAYER 1 (M2 / M4)
+  // M2 (SQL-2): membership resolution, the transaction-local role reset (TO-1) and the core identity bind are ONE statement.
+  // On real PostgreSQL: the bound GUCs are the membership function's values (never overwritten by its own internal
+  // set/restore), the claim only filters, and on the owner login a poisoned session-level role is reset inside the
+  // transaction and is back after COMMIT (transaction-local; the pool checkout RESET ROLE cleans the connection).
+  describe('layer 1: the merged membership + identity bind (M2)', () => {
+    const bound = (m: EntityManager) =>
+      m.query(
+        `SELECT current_setting('rab.organisation_id', true) AS org, current_setting('rab.workspace_id', true) AS ws, current_setting('rab.user_id', true) AS uid,
+                current_setting('rab.role', true) AS role, current_setting('rab.actor_type', true) AS actor, current_setting('jit') AS jit,
+                current_user::text AS cu, session_user::text AS su`,
+      ) as Promise<Array<Record<string, string>>>;
+
+    it('binds exactly the membership row (organisation, workspace, user; role and actor type empty) and returns it', async () => {
+      const org = await factory.createOrganisation('l1-m2-bind');
+      const manager = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'm2-bind' });
+      const sid = decodeSid(await factory.login(manager));
+      const out = await dataSource.transaction(async (m) => {
+        const membership = await tenantContext.resolveMembershipAndBindCoreIdentity(m, sid, { userId: manager.userId, organisationId: org.id });
+        return { membership, gucs: (await bound(m))[0]! };
+      });
+      expect(out.membership).toEqual({ userId: manager.userId, organisationId: org.id, workspaceId: manager.workspaceId ?? null });
+      expect(out.gucs).toMatchObject({ org: org.id, ws: manager.workspaceId ?? '', uid: manager.userId, role: '', actor: '', jit: 'off' });
+      expect(out.gucs.cu).toBe(out.gucs.su);
+    });
+
+    it('a claim that does not name the membership binds nothing and returns null (the guard answers 401)', async () => {
+      const org = await factory.createOrganisation('l1-m2-claim');
+      const manager = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'm2-claim' });
+      const other = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'm2-claim-other' });
+      const sid = decodeSid(await factory.login(manager));
+      for (const claim of [
+        { userId: other.userId, organisationId: org.id },
+        { userId: manager.userId, organisationId: '00000000-0000-4000-8000-00000000dead' },
+        { userId: manager.userId.toUpperCase(), organisationId: org.id }, // exact text, as the JavaScript comparison was
+      ]) {
+        const out = await dataSource.transaction(async (m) => ({
+          membership: await tenantContext.resolveMembershipAndBindCoreIdentity(m, sid, claim),
+          gucs: (await bound(m))[0]!,
+        }));
+        expect(out.membership).toBeNull();
+        expect(out.gucs.uid ?? '').toBe('');
+        expect(out.gucs.org ?? '').toBe('');
+      }
+      // An unknown session: null too.
+      await expect(
+        dataSource.transaction((m) => tenantContext.resolveMembershipAndBindCoreIdentity(m, '00000000-0000-4000-8000-00000000beef', { userId: manager.userId, organisationId: org.id })),
+      ).resolves.toBeNull();
+    });
+
+    it('owner login, poisoned session role: reset inside the statement (transaction-local), back after COMMIT', async () => {
+      const [{ login }] = (await dataSource.query(`SELECT session_user::text AS login`)) as Array<{ login: string }>;
+      if (login !== 'crewflow_owner') {
+        // Only the owner login can hold another role; the runtime login has nothing to poison. Covered for the binders on
+        // every PG version by tenant-context-framing.integration.spec.ts (owner login). The CI step that proves TO-1 on
+        // PG 16 / 17 / 18 sets TO1_REQUIRE_OWNER_LOGIN=true, so there a non-owner login fails instead of passing silently.
+        if (process.env.TO1_REQUIRE_OWNER_LOGIN === 'true') throw new Error(`TO1_REQUIRE_OWNER_LOGIN: the login is ${login}, not crewflow_owner`);
+        console.warn('[layer 1 M2 poison] not the owner login: the poisoned-role half is not exercised here (NOT a pass).'); // eslint-disable-line no-console
+        return;
+      }
+      const org = await factory.createOrganisation('l1-m2-poison');
+      const manager = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'm2-poison' });
+      const sid = decodeSid(await factory.login(manager));
+      const runner = dataSource.createQueryRunner();
+      await runner.connect(); // one connection for the whole case
+      try {
+        await runner.query(`SELECT set_config('role', 'rab_secure_owner', false)`); // session level, outside a transaction
+        expect((await runner.query(`SELECT current_user::text AS cu`))[0].cu).toBe('rab_secure_owner');
+        await runner.startTransaction('REPEATABLE READ');
+        const membership = await tenantContext.resolveMembershipAndBindCoreIdentity(runner.manager, sid, { userId: manager.userId, organisationId: org.id });
+        const inside = (await bound(runner.manager))[0]!;
+        await runner.commitTransaction();
+        expect(membership).toEqual(expect.objectContaining({ userId: manager.userId, organisationId: org.id }));
+        expect(inside).toMatchObject({ cu: 'crewflow_owner', su: 'crewflow_owner', uid: manager.userId });
+        expect((await runner.query(`SELECT current_user::text AS cu`))[0].cu).toBe('rab_secure_owner'); // transaction-local
+      } finally {
+        await runner.query('RESET ROLE').catch(() => undefined);
+        await runner.release();
+      }
+    });
+
+    it('M4: the security snapshot transaction is REPEATABLE READ, opened by one statement', async () => {
+      const org = await factory.createOrganisation('l1-m4');
+      const manager = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'm4' });
+      const token = await factory.login(manager);
+      /* eslint-disable @typescript-eslint/no-var-requires */
+      const pg = require('pg');
+      /* eslint-enable @typescript-eslint/no-var-requires */
+      const sent: string[] = [];
+      const original = pg.Client.prototype.query;
+      pg.Client.prototype.query = function (this: unknown, config: unknown, ...rest: unknown[]) {
+        const text = typeof config === 'string' ? config : (config as { text?: string } | null)?.text;
+        if (typeof text === 'string') sent.push(text.replace(/\s+/g, ' ').trim());
+        return original.call(this, config, ...rest);
+      };
+      try {
+        await staffView(token).expect(200);
+      } finally {
+        pg.Client.prototype.query = original;
+      }
+      const start = sent.indexOf('START TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(sent[start + 1]).toMatch(/core\.resolve_membership_for_session\(\$1\)/);
+      expect(sent).not.toContain('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      // The checkout reset (layer 1) is not a transaction statement: it is never between a START and its COMMIT.
+      let inTx = false;
+      for (const s of sent) {
+        if (/^START TRANSACTION/.test(s)) inTx = true;
+        else if (/^(COMMIT|ROLLBACK)/.test(s)) inTx = false;
+        else if (s === 'RESET ROLE') expect(inTx).toBe(false);
+      }
+    });
+  });
 });

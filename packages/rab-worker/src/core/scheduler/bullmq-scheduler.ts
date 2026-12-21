@@ -4,6 +4,7 @@ import { DelayedError, Job, MetricsTime, UnrecoverableError, Worker } from 'bull
 import * as os from 'node:os';
 import type Redis from 'ioredis';
 
+import { maskRedisSecrets } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { WORKER_SCHEDULER_STATUS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import {
   BusinessScanCadenceAdopter,
@@ -378,11 +379,11 @@ export function createConsumerWorkers(
     });
     if (def.key !== 'shiftStatements') {
       worker.on('failed', (job, err) => {
-        logger.warn(`${def.logName} job ${job?.id} failed (attempt ${job?.attemptsMade}): ${err.message}`);
+        logger.warn(`${def.logName} job ${job?.id} failed (attempt ${job?.attemptsMade}): ${maskRedisSecrets(err.message)}`);
       });
     }
     worker.on('error', (err) => {
-      logger.error(`${def.logName} worker error`, err);
+      logger.error(`${def.logName} worker error: ${maskRedisSecrets(err?.message ?? 'unknown')}`, maskRedisSecrets(err?.stack ?? ''));
     });
     workers.set(def.key, worker);
   }
@@ -390,8 +391,20 @@ export function createConsumerWorkers(
 }
 
 export interface BullmqSchedulerDeps {
+  /** The Worker's coordination Redis (REDIS_URL): scheduler status, scan outcomes. */
   redis: Redis;
+  /**
+   * Step 6: the BullMQ Redis (REDIS_QUEUE_URL when set): the preflight, the scheduler manager, the scan Workers, the wake
+   * producer and the sweep backoff (a key under the scan prefix). Omitted = `redis` (one Redis, today's behaviour).
+   */
+  queueRedis?: Redis;
+  /** The URL of the BullMQ Redis (queueRedis), for the preflight's authentication check only; never logged. */
   redisUrl: string;
+  /**
+   * The URL of `redis` (REDIS_URL) when it differs from the BullMQ Redis. Security review L2: REDIS_URL still holds rate
+   * limits, MFA / step-up state, leases and heartbeats, so a split deployment preflights it too (noeviction required).
+   */
+  coordinationRedisUrl?: string;
   /** Direct crewflow_app connection (a factory pgClientConfig) for the dedicated scan-lock connection. */
   lockConnection: ClientConfig;
   prefix: string;
@@ -473,10 +486,14 @@ export function assertScanQueueSettings(jobs: readonly ScanJobDefinition[] = SCA
 }
 
 export async function startBullmqScheduler(deps: BullmqSchedulerDeps): Promise<BullmqScheduler> {
-  const { redis, runtime, logger } = deps;
+  const { runtime, logger } = deps;
   assertScanQueueSettings();
   assertSupportedBullmqApi();
-  const preflight = await assertRedisReadyForBullmq(redis, deps.redisUrl, logger);
+  const preflight = await assertRedisReadyForBullmq(deps.queueRedis ?? deps.redis, deps.redisUrl, logger);
+  if (deps.queueRedis && deps.queueRedis !== deps.redis) {
+    // Step 6 split: the REDIS_URL Redis must be noeviction as well (same refusal, same messages, never the URL).
+    await assertRedisReadyForBullmq(deps.redis, deps.coordinationRedisUrl ?? '', logger);
+  }
   logger.log(`bullmq scheduler: Redis maxmemory-policy=${preflight.maxmemoryPolicy} version=${preflight.redisVersion ?? 'unknown'} authenticated=${preflight.authenticated}`);
   runtime.enableSchedulerProgress();
 
@@ -506,9 +523,10 @@ async function startOnScanLock(
   onManager: (manager: CrewflowSchedulerManager) => void,
 ): Promise<BullmqScheduler> {
   const { redis, runtime, registry, logger } = deps;
+  const queueRedis = deps.queueRedis ?? redis;
   deps.onScanLock?.(scanLock);
   const isEnabled = deps.isEnabled ?? (() => true);
-  const manager = new CrewflowSchedulerManager({ connection: redis, prefix: deps.prefix, jobs: deps.jobs, intervalOf: deps.intervalOf, isEnabled, logger });
+  const manager = new CrewflowSchedulerManager({ connection: queueRedis, prefix: deps.prefix, jobs: deps.jobs, intervalOf: deps.intervalOf, isEnabled, logger });
   onManager(manager);
   const instance = `${os.hostname()}:${process.pid}`;
   const writeStatus = (report: ReconcileReport) =>
@@ -581,10 +599,10 @@ async function startOnScanLock(
 
   const recordOutcome = redisScanOutcomeRecorder(redis);
   // Idle-quiet B1: the outbox safety sweeps' backoff (shared by every replica, in Redis) and the Worker's own wakes.
-  const outboxSweep = { backoff: new OutboxSweepBackoff(redis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(redis, deps.prefix) };
+  const outboxSweep = { backoff: new OutboxSweepBackoff(queueRedis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(queueRedis, deps.prefix) };
   // A Redis outage may have lost wakes (the producers fail open): every reconnect drops the backoff, so the next sweeps run
   // at the base interval. ioredis emits 'ready' after each (re)connect; the first one has already passed here.
-  redis.on('ready', () => void outboxSweep.backoff.resetAll());
+  queueRedis.on('ready', () => void outboxSweep.backoff.resetAll());
   for (const queue of SCAN_QUEUE_NAMES) {
     const defs = byQueue.get(queue);
     if (!defs) continue;
@@ -605,7 +623,7 @@ async function startOnScanLock(
       queue,
       async (job: Job) => processScanJob(job),
       {
-        connection: redis,
+        connection: queueRedis,
         prefix: deps.prefix,
         // D-Q1: from the queue registry (asserted equal to SCAN_JOBS above). One slot per distinct scan on the queue:
         // different scans never wait for each other (as in interval mode, where every loop has its own timer); the same
@@ -619,7 +637,7 @@ async function startOnScanLock(
       },
     );
     // Throttled: during a Redis outage every reconnect attempt re-emits on every Worker sharing the connection.
-    worker.on('error', throttled(60_000, (err: Error) => logger.error(`scan worker ${queue} error: ${err.message}`)));
+    worker.on('error', throttled(60_000, (err: Error) => logger.error(`scan worker ${queue} error: ${maskRedisSecrets(err.message)}`)));
     scanWorkers.push(worker);
   }
 
@@ -630,13 +648,13 @@ async function startOnScanLock(
         runtime.markReconcileOk();
         void writeStatus(result.report);
       } else {
-        logger.warn(`bullmq scheduler reconcile failed: ${result.error.message}`);
+        logger.warn(`bullmq scheduler reconcile failed: ${maskRedisSecrets(result.error.message)}`);
       }
     });
   } else {
     manager.startPeriodicVerify(deps.reconcileMs, (result) => {
       if (result.ok) onVerified(result.report, false);
-      else logger.warn(`bullmq scheduler verify failed (read-only; this Worker never registers): ${result.error.message}`);
+      else logger.warn(`bullmq scheduler verify failed (read-only; this Worker never registers): ${maskRedisSecrets(result.error.message)}`);
     });
   }
 

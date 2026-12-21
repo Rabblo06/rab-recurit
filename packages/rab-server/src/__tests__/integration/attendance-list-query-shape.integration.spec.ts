@@ -386,7 +386,7 @@ describeIfDb('GET /attendance list: same rows as the former statements, sane pla
     }
   });
 
-  it('query shape: JIT off first; page 1 = count + keys + hydrate, later pages = keys + hydrate, same count for 1 and 50 rows', async () => {
+  it('query shape: JIT off from the bind (M6: no own statement); page 1 = count + keys + hydrate, later pages = keys + hydrate, same count for 1 and 50 rows', async () => {
     const original = tenantContext.runInWorkspaceContext.bind(tenantContext);
     const log: string[] = [];
     const spy = jest.spyOn(tenantContext, 'runInWorkspaceContext').mockImplementation(((ctx: AuthContext, fn: (m: EntityManager) => Promise<unknown>) =>
@@ -397,10 +397,13 @@ describeIfDb('GET /attendance list: same rows as the former statements, sane pla
       })) as typeof tenantContext.runInWorkspaceContext);
     const listStatements = async (dto: ListAttendanceDto) => {
       log.length = 0;
-      await attendance.list(ctxOf(fx.manager), dto);
-      const jit = log.findIndex((s) => s.includes(`set_config('jit', 'off', true)`));
-      expect(jit).toBeGreaterThanOrEqual(0);
-      return log.slice(jit + 1);
+      const jitInside = await attendance.list(ctxOf(fx.manager), dto).then(() => log.some((s) => s.includes(`set_config('jit'`)));
+      // M6 (layer 1): JIT is off from the transaction's binding statement (jit-off.spec.ts, tenant-context-framing), so the
+      // list no longer sends its own set_config('jit', ...). The list's statements start at its count / keys query.
+      expect(jitInside).toBe(false);
+      const first = log.findIndex((s) => /^SELECT count\(\*\)::int AS count FROM |^SELECT a\.id FROM /.test(s));
+      expect(first).toBeGreaterThanOrEqual(0);
+      return log.slice(first);
     };
     try {
       const page1 = await listStatements({ limit: 50 } as ListAttendanceDto);

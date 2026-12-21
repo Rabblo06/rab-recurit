@@ -7,7 +7,7 @@
  */
 interface MockWorker {
   name: string;
-  opts: { autorun?: boolean };
+  opts: { autorun?: boolean; connection?: unknown };
   closes: number;
   runs: number;
 }
@@ -15,6 +15,9 @@ const mockWorkers: MockWorker[] = [];
 const mockLocks = { opened: 0, closed: 0 };
 const mockManagers = { created: 0, closed: 0, verifyFailures: 0 };
 const mockFail = { onWorker: 0 };
+/** Step 6: which client / URL each preflight ran against, and the connection the manager got. */
+const mockPreflight: Array<{ client: unknown; url: string }> = [];
+const mockManagerConnections: unknown[] = [];
 
 jest.mock('bullmq', () => {
   const actual = jest.requireActual('bullmq');
@@ -25,7 +28,7 @@ jest.mock('bullmq', () => {
     constructor(
       readonly name: string,
       _processor: unknown,
-      readonly opts: { autorun?: boolean },
+      readonly opts: { autorun?: boolean; connection?: unknown },
     ) {
       if (mockFail.onWorker > 0 && mockWorkers.length + 1 === mockFail.onWorker) throw new Error('Connection is closed.');
       mockWorkers.push(this);
@@ -62,14 +65,18 @@ jest.mock('../locking/scan-lock', () => ({
 
 jest.mock('./redis-preflight', () => ({
   assertSupportedBullmqApi: () => undefined,
-  assertRedisReadyForBullmq: async () => ({ maxmemoryPolicy: 'noeviction', redisVersion: '7', authenticated: false }),
+  assertRedisReadyForBullmq: async (client: unknown, url: string) => {
+    mockPreflight.push({ client, url });
+    return { maxmemoryPolicy: 'noeviction', redisVersion: '7', authenticated: false };
+  },
   RedisPreflightError: class RedisPreflightError extends Error {},
 }));
 
 jest.mock('./scheduler-manager', () => ({
   CrewflowSchedulerManager: class {
-    constructor() {
+    constructor(opts: { connection: unknown }) {
       mockManagers.created += 1;
+      mockManagerConnections.push(opts.connection);
     }
     async verify() {
       if (mockManagers.verifyFailures > 0) {
@@ -126,6 +133,32 @@ beforeEach(() => {
   mockLocks.opened = mockLocks.closed = 0;
   mockManagers.created = mockManagers.closed = mockManagers.verifyFailures = 0;
   mockFail.onWorker = 0;
+  mockPreflight.length = 0;
+  mockManagerConnections.length = 0;
+});
+
+describe('Step 6: REDIS_QUEUE_URL split', () => {
+  const queueRedis = { ...redis, on: () => undefined };
+
+  it('BullMQ (preflight, manager, scan Workers) uses the queue Redis; REDIS_URL is preflighted too (noeviction)', async () => {
+    const scheduler = await startBullmqScheduler(
+      deps({ queueRedis, redisUrl: 'redis://queue-redis:6379', coordinationRedisUrl: 'redis://rab-redis:6379', autorunScanWorkers: false }),
+    );
+    expect(mockPreflight).toEqual([
+      { client: queueRedis, url: 'redis://queue-redis:6379' },
+      { client: redis, url: 'redis://rab-redis:6379' },
+    ]);
+    expect(mockManagerConnections).toEqual([queueRedis]);
+    expect(scheduler.scanWorkers.length).toBeGreaterThan(0);
+    expect(mockWorkers.every((w) => w.opts.connection === queueRedis)).toBe(true);
+  });
+
+  it('without a separate queue Redis: one preflight, everything on the one client (unchanged)', async () => {
+    await startBullmqScheduler(deps({ autorunScanWorkers: false }));
+    expect(mockPreflight).toEqual([{ client: redis, url: 'redis://localhost:6379' }]);
+    expect(mockManagerConnections).toEqual([redis]);
+    expect(mockWorkers.every((w) => w.opts.connection === redis)).toBe(true);
+  });
 });
 
 describe('F1: workers created stopped', () => {

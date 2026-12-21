@@ -1,0 +1,253 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+import {
+  isLoopbackRedisHost,
+  isPrivateRedisHost,
+  isQueueRedisSplit,
+  maskRedisSecrets,
+  QUEUE_CONNECTION_REDIS_OPTIONS,
+  queueRedisUrl,
+  queueRedisUrlOf,
+  REQUEST_PATH_CACHE_REDIS_OPTIONS,
+  redisUrlProductionProblem,
+  redisUrlProductionWarning,
+  redisUrlShapeProblem,
+  SUBSCRIBER_REDIS_OVERRIDES,
+} from './redis-connection-profiles';
+
+/** Step 6: the Redis client profiles and URL rules shared by the API and the Worker. */
+describe('redis-connection-profiles', () => {
+  it('request-path profile fails fast: no offline queue, one retry, short timeouts, bounded backoff', () => {
+    expect(REQUEST_PATH_CACHE_REDIS_OPTIONS).toMatchObject({ enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 500, commandTimeout: 150, disableClientInfo: true });
+    const retry = REQUEST_PATH_CACHE_REDIS_OPTIONS.retryStrategy!;
+    expect(retry(1)).toBe(200);
+    expect(retry(1_000)).toBe(2_000);
+    expect(Object.isFrozen(REQUEST_PATH_CACHE_REDIS_OPTIONS)).toBe(true);
+  });
+
+  it('queue / subscriber profile waits: maxRetriesPerRequest null (BullMQ Workers), ready check, offline queue on', () => {
+    expect(QUEUE_CONNECTION_REDIS_OPTIONS).toEqual({ maxRetriesPerRequest: null, enableReadyCheck: true, enableOfflineQueue: true, disableClientInfo: true });
+    expect(SUBSCRIBER_REDIS_OVERRIDES).toMatchObject({ maxRetriesPerRequest: null, enableReadyCheck: true, enableOfflineQueue: true, commandTimeout: undefined });
+    // A subscriber duplicated from a request-path client must not inherit its command timeout.
+    expect({ ...REQUEST_PATH_CACHE_REDIS_OPTIONS, ...SUBSCRIBER_REDIS_OVERRIDES }.commandTimeout).toBeUndefined();
+  });
+
+  it('REDIS_QUEUE_URL is used for BullMQ when set (non-blank), REDIS_URL otherwise', () => {
+    expect(queueRedisUrl({ REDIS_URL: 'redis://a:6379' })).toBe('redis://a:6379');
+    expect(queueRedisUrl({ REDIS_URL: 'redis://a:6379', REDIS_QUEUE_URL: '   ' })).toBe('redis://a:6379');
+    expect(queueRedisUrl({ REDIS_URL: 'redis://a:6379', REDIS_QUEUE_URL: ' redis://q:6379 ' })).toBe('redis://q:6379');
+    expect(isQueueRedisSplit({ REDIS_URL: 'redis://a:6379' })).toBe(false);
+    expect(isQueueRedisSplit({ REDIS_QUEUE_URL: 'redis://q:6379' })).toBe(true);
+    const get = (values: Record<string, unknown>) => ({ get: (key: string) => values[key] });
+    expect(queueRedisUrlOf(get({ REDIS_URL: 'redis://a:6379', REDIS_QUEUE_URL: 'redis://q:6379' }))).toBe('redis://q:6379');
+    expect(queueRedisUrlOf(get({ REDIS_URL: 'redis://a:6379', REDIS_QUEUE_URL: 42 }))).toBe('redis://a:6379');
+  });
+
+  it.each([
+    ['localhost', true],
+    ['127.0.0.1', true],
+    ['127.8.9.10', true],
+    ['[::1]', true],
+    ['10.0.0.1', true],
+    ['172.16.0.1', true],
+    ['172.31.255.254', true],
+    ['192.168.0.1', true],
+    ['rab-redis', true],
+    ['redis', true],
+    ['172.15.0.1', false],
+    ['172.32.0.1', false],
+    ['192.169.0.1', false],
+    // Owner decision 5c: link-local IS private (169.254.0.0/16, fe80::/10).
+    ['169.254.169.254', true],
+    ['169.254.0.1', true],
+    ['[fe80::1]', true],
+    ['[febf:ffff::1]', true],
+    ['[fec0::1]', false],
+    ['169.253.0.1', false],
+    ['100.64.0.1', false],
+    ['[fc00::1]', false],
+    ['[::]', false],
+    ['[::ffff:a00:1]', false],
+    ['[fe80::1%25eth0]', false],
+    ['8.8.8.8', false],
+    ['999.1.1.1', false],
+    ['12345', false],
+    ['rab-redis.internal', false],
+    ['localhost.', false],
+    ['redis.example.com', false],
+    ['fd00::1', false],
+    ['::ffff:10.0.0.1', false],
+    ['-bad', false],
+    // Security review L1: octal / hex forms getaddrinfo would read as public addresses.
+    ['010.1.1.1', false],
+    ['0127.0.0.1', false],
+    ['0172.16.0.1', false],
+    ['10.01.1.1', false],
+    ['0x7f000001', false],
+    ['0x08080808', false],
+    ['0X0A000001', false],
+    ['', false],
+  ])('isPrivateRedisHost(%p) = %p', (host, expected) => {
+    expect(isPrivateRedisHost(host)).toBe(expected);
+  });
+
+  it('production rule: unset is left to the "required" rule; the message never carries the URL', () => {
+    expect(redisUrlProductionProblem('REDIS_QUEUE_URL', undefined)).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_QUEUE_URL', '  ')).toBeNull();
+    const secret = ['pw', 'canary', '91'].join('-');
+    const message = redisUrlProductionProblem('REDIS_URL', `redis://u:${secret}@redis.example.com:6379`)!;
+    expect(message).toMatch(/^REDIS_URL /);
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain('redis.example.com');
+  });
+});
+
+/**
+ * Owner decisions 5c (2026-12-18) and R3 (2026-12-19), one test per case: a missing or short password is refused on every
+ * host except loopback (Compose service names, RFC 1918 and link-local included), and only warns on loopback. A public
+ * host also needs rediss:// with certificate checking.
+ */
+describe('production Redis URL scope (owner decisions 5c / R3)', () => {
+  const PW = 'a'.repeat(40); // a synthetic 40-character value, not a credential
+  const SHORT = 'b'.repeat(31); // one character under the minimum, synthetic
+  const SECRET = ['canary', 'pw', '7f3e9a1b2c4d5e6f7a8b9c0d1e2f3a4b'].join('-'); // synthetic marker
+
+  it.each([
+    ['localhost', 'localhost'],
+    ['loopback IPv4', '127.0.0.1'],
+    ['loopback IPv4, another 127/8 address', '127.10.0.2'],
+    ['loopback IPv6', '[::1]'],
+  ])('LOOPBACK (%s): no or a short password is accepted, with a warning', (_label, host) => {
+    expect(isLoopbackRedisHost(host)).toBe(true);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://${host}:6379`)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', `redis://${host}:6379`)).toMatch(/carries no password/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://:${SHORT}@${host}:6379`)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', `redis://:${SHORT}@${host}:6379`)).toMatch(/shorter than 32/);
+    expect(redisUrlProductionWarning('REDIS_URL', `redis://:${PW}@${host}:6379`)).toBeNull();
+  });
+
+  it.each([
+    ['a Compose service name', 'rab-redis'],
+    ['RFC 1918 10/8', '10.1.2.3'],
+    ['RFC 1918 172.16/12', '172.20.0.5'],
+    ['RFC 1918 192.168/16', '192.168.1.10'],
+    ['link-local 169.254/16', '169.254.10.20'],
+    ['link-local fe80::/10', '[fe80::5]'],
+  ])('PRIVATE, not loopback (%s): no or a short password → refused; 32+ characters → accepted over redis://', (_label, host) => {
+    expect(isLoopbackRedisHost(host)).toBe(false);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://${host}:6379`)).toMatch(/no password and its host is not loopback/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://crewflow:${SHORT}@${host}:6379`)).toMatch(/shorter than 32 .* not loopback/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://crewflow:${PW}@${host}:6379`)).toBeNull();
+    expect(redisUrlProductionWarning('REDIS_URL', `redis://${host}:6379`)).toBeNull(); // refused, never only warned
+  });
+
+  it.each(['0127.0.0.1', '127.0.0.256', '127.0.0', 'localhost.', 'localhost.example.com', '::ffff:127.0.0.1', '2130706433'])(
+    'not loopback: %p',
+    (host) => {
+      expect(isLoopbackRedisHost(host)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['a dotted host name', 'redis.example.com'],
+    ['a public IPv4', '203.0.113.7'],
+    ['CGNAT 100.64/10', '100.64.1.1'],
+    ['a unique-local IPv6', '[fd00::1]'],
+    ['an IPv4-mapped IPv6', '[::ffff:10.0.0.1]'],
+    ['an octal form of 10.0.0.1', '012.0.0.1'],
+  ])('PUBLIC (%s): no or a short password → refused; password over redis:// → refused; over rediss:// → accepted', (_label, host) => {
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://${host}:6379`)).toMatch(/no password and its host is not loopback/);
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://${host}:6379`)).toMatch(/no password and its host is not loopback/);
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${SHORT}@${host}:6380`)).toMatch(/shorter than 32/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://:${PW}@${host}:6379`)).toMatch(/plain redis:\/\//);
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@${host}:6380`)).toBeNull();
+  });
+
+  it('PUBLIC rediss:// with certificate checking switched off (NODE_TLS_REJECT_UNAUTHORIZED=0): refused', () => {
+    const url = `rediss://:${PW}@redis.example.com:6380`;
+    expect(redisUrlProductionProblem('REDIS_URL', url, { NODE_TLS_REJECT_UNAUTHORIZED: '0' })).toMatch(/NODE_TLS_REJECT_UNAUTHORIZED=0/);
+    expect(redisUrlProductionProblem('REDIS_URL', url, { NODE_TLS_REJECT_UNAUTHORIZED: '1' })).toBeNull();
+  });
+
+  it.each(['tls', 'rejectUnauthorized', 'checkServerIdentity', 'host', 'password'])('a query parameter (%p) is refused: ioredis would copy it into its options', (key) => {
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380/0?${key}=x`)).toMatch(/query parameter/);
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://rab-redis:6379?${key}=`)).toMatch(/query parameter/);
+  });
+
+  it('`family` is the one query parameter allowed', () => {
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380?family=6`)).toBeNull();
+  });
+
+  it('ioredis turns TLS on only for a literal lower-case rediss:// prefix: an upper-case scheme or surrounding whitespace is refused everywhere', () => {
+    expect(redisUrlShapeProblem('REDIS_URL', `REDISS://:${PW}@redis.example.com:6380`)).toMatch(/lower-case/);
+    expect(redisUrlShapeProblem('REDIS_URL', ` rediss://:${PW}@redis.example.com:6380`)).toMatch(/whitespace/);
+    expect(redisUrlShapeProblem('REDIS_URL', `rediss://:${PW}@redis.example.com:6380\n`)).toMatch(/whitespace/);
+    expect(redisUrlProductionProblem('REDIS_URL', `Rediss://:${PW}@redis.example.com:6380`)).toMatch(/lower-case/);
+  });
+
+  it('no message or warning ever carries the URL, the host or the password', () => {
+    const urls = [`redis://u:${SECRET}@redis.example.com:6379`, `redis://:${SECRET}@203.0.113.7:6379?tls=`, `redis://:${SECRET.slice(0, 8)}@rab-redis:6379`];
+    for (const url of urls) {
+      for (const text of [redisUrlProductionProblem('REDIS_URL', url), redisUrlProductionWarning('REDIS_URL', url)]) {
+        if (!text) continue;
+        expect(text).not.toContain(SECRET.slice(0, 8));
+        expect(text).not.toMatch(/redis\.example\.com|203\.0\.113|rab-redis:/);
+        expect(text).not.toMatch(/rediss?:\/\/[A-Za-z0-9[]/);
+      }
+    }
+  });
+
+  it('maskRedisSecrets masks every Redis URL and the configured passwords in an error text', () => {
+    const url = `redis://:${SECRET}@rab-redis:6379`;
+    const text = `connect failed for ${url} (auth ${SECRET}); also rediss://other:pw@x.example:6380/0`;
+    const masked = maskRedisSecrets(text, [url]);
+    expect(masked).not.toContain(SECRET);
+    expect(masked).not.toContain('x.example');
+    expect(masked).toContain('redis://<redacted>');
+    expect(maskRedisSecrets('ECONNREFUSED', [url])).toBe('ECONNREFUSED');
+  });
+
+  it('every Redis-facing source file logs error messages only through maskRedisSecrets (review F4)', () => {
+    // A file that imports maskRedisSecrets talks to Redis; each of its log lines that prints an error message must mask it.
+    // The named files below must stay in that set, so removing the import cannot silently drop a file from the scan.
+    const roots = [join(__dirname, '..', '..'), join(__dirname, '..', '..', '..', '..', 'rab-worker', 'src')];
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) {
+          if (name !== 'node_modules' && name !== '__tests__') walk(path);
+        } else if (name.endsWith('.ts') && !name.endsWith('.spec.ts') && name !== 'redis-connection-profiles.ts') {
+          files.push(path);
+        }
+      }
+    };
+    roots.forEach(walk);
+    const redisFacing = files.filter((path) => /\bmaskRedisSecrets\b/.test(readFileSync(path, 'utf8')));
+    const names = redisFacing.map((path) => relative(join(__dirname, '..', '..', '..', '..'), path).split('\\').join('/'));
+    for (const required of [
+      'rab-server/src/engine/metadata/cache/metadata-cache.service.ts',
+      'rab-server/src/engine/core-modules/entity-cache/metadata-l1-cache.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/login-attempt-limiter.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/mfa-challenge.service.ts',
+      'rab-server/src/engine/core-modules/auth/services/step-up-reauth.service.ts',
+      'rab-server/src/engine/core-modules/platform-admin/outbox-operations.service.ts',
+      'rab-worker/src/core/scheduler/bullmq-scheduler.ts',
+      'rab-worker/src/main.ts',
+    ]) {
+      expect(names).toContain(required);
+    }
+    const offenders: string[] = [];
+    redisFacing.forEach((path, i) => {
+      readFileSync(path, 'utf8')
+        .split('\n')
+        .forEach((line, n) => {
+          if (/\b(?:logger|console)\.(?:debug|log|warn|error|verbose)\(/.test(line) && /\.message\b/.test(line) && !/maskRedisSecrets|redactConnectionStrings/.test(line)) {
+            offenders.push(`${names[i]}:${n + 1}`);
+          }
+        });
+    });
+    expect(offenders).toEqual([]);
+  });
+});
