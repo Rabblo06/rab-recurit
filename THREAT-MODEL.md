@@ -15228,3 +15228,52 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
+
+- **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
+  `workspace_schema_resolution`) gains its invalidation callers. Every caller clears AFTER its own commit and awaits the
+  clear before returning, so the next request on every replica reads the new state; a Redis failure is logged (warning,
+  after the shared mechanism's three INCR attempts) and never fails the state change.
+  - Organisation suspension (`OrganisationSuspensionService.suspend`): `invalidateAll()`, a new global routing epoch
+    (`crewflow:{env}:entitycache:workspace_schema_map:all:epoch`). Every cached resolution carries the routing epoch it was
+    read under; a value with another stamp (or none: an older image) is dropped and decided from PostgreSQL. Chosen over
+    per-workspace clears because listing an organisation's workspaces would be a new SQL statement.
+  - Provisioning READY / FAILED (`WorkspaceProvisioningService`): `invalidate(workspaceId)`.
+  - Upgrade-step block / unblock and the HWS cutover (block, lift, activation): already cleared by the migrate-on-start
+    child's environment-wide `entitycache` epoch bump (`bumpEntityCacheAfterUpgrade`, the cutover's `flushBlockCache`),
+    which covers this kind; while a block changed or is in force a failed bump refuses to serve (exit 68). Unchanged.
+- **Actor → action → consequence closed:** a platform admin suspends an organisation, a failed upgrade step blocks a
+  workspace, or the HWS cutover starts copying a workspace → with the routing cache ON, another API or Worker replica
+  keeps routing that workspace's requests to its schema from a resolution cached before the change, for up to the 300 s
+  TTL (a blocked or half-copied schema served; a stale route kept for a tenant an admin just shut off). Now every replica
+  re-reads the registry on its next request: blocked and cut-over workspaces are refused 503 `upgrading` there, and a
+  suspended organisation's sessions are refused 401 by the live security snapshot (`OrganisationSuspendedGuard`), which
+  never depended on this cache.
+- **Why the stamp, not a key epoch:** an unreadable routing epoch (Redis blip) reads as `0`; folded into the key it could
+  route a clear to the wrong key and miss it. Stamped into the value, a mismatch in either direction only causes a
+  PostgreSQL re-read, never a stale hit (fail closed). A fill that read the old routing epoch before a suspension and
+  writes after it is stamped with the old epoch and is never served (unit test). If dropping a mismatched entry fails,
+  the PostgreSQL answer is returned uncached.
+- **Not hooked, with reason:** reactivation and an unblock (the cache holds only READY resolutions; lifting a refusal
+  cannot make one wrong, and the runner's bump covers the unblock anyway); Initial Manager replacement
+  (`mark_workspace_schema_superseded` refuses READY / MIGRATING workspaces, so a superseded workspace was never cached);
+  `migrate-workspace-schemas` (CLI) and per-module migrator failures (they only raise `module_version` or write a
+  non-blocking `migration_error`; neither makes a cached READY route refusable, and the resolver re-checks the floors on
+  every hit); workspace rename (routing is keyed by the workspace id; the host-label cache already clears on rename);
+  workspace deletion / suspension (no code path changes `manager_workspace.status` or deletes a workspace today; one added
+  later MUST call `invalidate(workspaceId)` after its commit); the Worker (it writes none of these states; it reads the
+  same keys through the same class).
+- **Residual:** (1) between the runner's block commit and its bump (seconds, during a start) a replica can still serve a
+  cached route (pre-existing, reviewed in Part C3 L-4 / P2). (2) A failed clear on suspension (Redis down for all three
+  attempts) leaves cached routes for up to 300 s; suspension itself is still enforced on the next request by the live
+  security snapshot, so this is routing hygiene, not access. (3) With the flag ON each lookup costs one more Redis GET
+  (the routing epoch); with it OFF nothing touches Redis (unit test).
+- **Tests:** `workspace-metadata-cache.service.spec.ts` (flag off: no Redis call; cross-replica invalidate; invalidateAll;
+  unstamped / foreign-stamped values refused; INCR failing; the fill race; Redis down; a throwing mechanism logged),
+  `organisation-suspension.routing-cache.spec.ts` (cleared once after commit, not on rollback / inspect refusal, Redis
+  down does not fail the suspension, reactivation clears nothing), `workspace-provisioning.routing-cache.spec.ts`
+  (READY / FAILED clear after commit; ALREADY_READY, DEFERRED, 404 do not), and the real-PostgreSQL, real-Redis
+  `workspace-routing-every-replica.integration.spec.ts` (two replicas with their own Redis connections: block, cut-over and
+  suspension each refused on the next request on both; the hazard shown before each clear). The integration suite also
+  runs as the restricted `crewflow` Redis user (ci-worker `restricted-redis-acl`).

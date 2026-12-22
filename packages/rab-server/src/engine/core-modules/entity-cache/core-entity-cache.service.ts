@@ -94,6 +94,9 @@ export type EntityCacheKind =
   // module, same Redis deployment — this is not a new cache, just the existing one's correctness
   // fix. See WorkspaceMetadataCacheService's own doc comment for the full before/after.
   | 'workspace_schema_resolution'
+  // C2: the single global routing epoch every cached `workspace_schema_resolution` value is stamped with (id `all`); bumped
+  // when every workspace's resolution must be dropped at once (organisation suspension). See WorkspaceMetadataCacheService.
+  | 'workspace_schema_map'
   // Wave 3 lane H (C13): host label -> routable workspace (WorkspaceHostResolverService). Keyed `<map epoch>:<label>`;
   // `workspace_host_map` is the single global epoch bumped when every label must be dropped at once (organisation
   // suspension/reactivation). Routing context only — never an authorisation input, see that service's doc comment.
