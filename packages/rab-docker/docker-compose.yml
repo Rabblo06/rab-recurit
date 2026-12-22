@@ -90,6 +90,16 @@ services:
       - -c
       - |
         set -eu
+        # BEGIN crewflow-db bundled switch check
+        # Owner decision 2026-12-19 (compose split 3.2 b): CREWFLOW_BUNDLED_DB=0 (your own database) is refused where this
+        # bundled db actually runs. Plain Compose gives this service 0 replicas then, so it never starts; a platform that
+        # ignores deploy.replicas (OpenShip), `docker compose run db` or `--scale db=1` would still start it: it stops here,
+        # FIRST, before the password check, the lock and the volume. Only exactly 1 (unset = 1) runs the bundled db.
+        if [ "$${CREWFLOW_BUNDLED_DB:-1}" != 1 ]; then
+          echo 'crewflow-db: REFUSED - CREWFLOW_BUNDLED_DB is not 1, so the bundled database must not run (your own database: it has 0 replicas; a platform that ignores deploy.replicas, such as OpenShip, uses docker-compose.external-db.yml, which has no db service). Nothing was touched.' >&2
+          exit 64
+        fi
+        # END crewflow-db bundled switch check
         # BEGIN crewflow-db password check
         # PG_DATABASE_PASSWORD (this service's POSTGRES_PASSWORD) is REQUIRED while this bundled db runs. Checked here, at start,
         # not with a compose `:?` (that would demand it with your own database too, CREWFLOW_BUNDLED_DB=0, where this service
@@ -168,6 +178,8 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_DB: crewflow
+      # Compose split 3.2 (b): the same switch as deploy.replicas below, so the entrypoint can refuse 0 where this db runs.
+      CREWFLOW_BUNDLED_DB: ${CREWFLOW_BUNDLED_DB:-1}
       # T-2 (owner decision D4): an environment variable, like Twenty (OpenShip has no secret files).
       # Required while this db runs (the entrypoint above refuses an empty value, exit 64); not with CREWFLOW_BUNDLED_DB=0.
       POSTGRES_PASSWORD: ${CREWFLOW_DEV_DB_PASSWORD:?set CREWFLOW_DEV_DB_PASSWORD in packages/rab-docker/.env (hex only, openssl rand -hex 32)}
