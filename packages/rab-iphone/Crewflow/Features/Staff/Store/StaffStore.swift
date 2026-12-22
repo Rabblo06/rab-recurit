@@ -182,11 +182,13 @@ final class StaffStore: ObservableObject {
 
     /// The 30 s reconcile poll (`PollScheduler` task): reconcile, plus the
     /// unread count on every second run (the bell's shared 60 s policy, as on
-    /// Flutter and the web). Every store keeps its last good data; the first
-    /// failure of THIS run is rethrown so the scheduler backs off (or honours
-    /// `Retry-After`).
-    func pollReconcile(background: Bool) async throws {
-        let readsUnread = reconcilePolls % 2 == 0
+    /// Flutter and the web). `unreadEveryRun`: the reconcile is already at
+    /// least 60 s apart (the 120 s realtime safety net), so the count rides
+    /// every run, never slower than the bell's own realtime fallback. Every
+    /// store keeps its last good data; the first failure of THIS run is
+    /// rethrown so the scheduler backs off (or honours `Retry-After`).
+    func pollReconcile(background: Bool, unreadEveryRun: Bool = false) async throws {
+        let readsUnread = unreadEveryRun || reconcilePolls % 2 == 0
         reconcilePolls += 1
         if readsUnread {
             async let reconcileRun: Void = reconcile(background: background)

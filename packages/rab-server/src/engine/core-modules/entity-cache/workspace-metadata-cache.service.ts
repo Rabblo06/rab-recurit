@@ -23,8 +23,8 @@ import { CoreEntityCacheService } from './core-entity-cache.service';
  * `manager_workspace.status`, and — independently of whether one ever does — the actual
  * "is this session currently allowed to use this workspace" decision is enforced entirely by
  * `core.resolve_membership_for_session`/`resolve_membership_for_user`, called live against
- * Postgres on every single request with no cache of its own (`AuthSecuritySnapshotService.
- * resolveMembership()`), structurally outside and before this cache is ever consulted. A workspace
+ * Postgres on every single request with no cache of its own (`AuthSecuritySnapshotService.build()`, through
+ * `TenantContextService.resolveMembershipAndBindCoreIdentity()`), structurally outside and before this cache is ever consulted. A workspace
  * this cache still happily routes schema queries for is not the same thing as a workspace a given
  * session is still allowed to reach — those are two different questions, and only the second one
  * is a security decision; this cache only ever answers the first.

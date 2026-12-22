@@ -128,6 +128,23 @@ Rules, all enforced by `image_gate.py static` / `vulns`:
   the summary). It never hides the finding from the evidence. An unused decision is reported so it can be removed.
 - **A decision never covers a FIXABLE finding** (review F3). If either scanner knows a fixed version, the finding fails
   in every mode whatever the register says (the summary notes the decision as "IGNORED"). Fix it by upgrading.
+- **The one exception: `fix-unpublished`** (owner decision 2026-12-18, #427). It is for a fixed Alpine release that is
+  not yet published for one architecture, so the image cannot be fixed by upgrading there. Alpine's security data is
+  per branch, so the scanners call the finding fixable on every architecture. Such an entry:
+  - also carries `platforms` (for example `["linux/arm64"]`) and `fixed_version` (an Alpine `X.Y.Z-rN`);
+  - lasts at most **14 days**;
+  - applies only on an image job for a listed platform (`vulns --platform`), never on another platform and never on a
+    job that names none;
+  - applies only when `fixed_version` is a fix version the scanners report and the installed version is below it.
+
+  Both `static` (every PR) and `vulns` read that platform's Alpine `main` and `community` `APKINDEX` for the floors'
+  `ALPINE_BRANCH`. The entry **fails the gate** in any of these cases:
+  - any listed package already has a version at or above `fixed_version` (the fix is published: rebuild and remove
+    the entry);
+  - a listed package is missing from the index;
+  - the index cannot be read (fail closed).
+
+  `platforms` may also scope the other decision types, but for them F3 is unchanged.
 - `IMAGE_GATE_TODAY` (a self-test date override) is refused in release mode and in CI, so it can never move an expiry.
 - Entries are added in a PR that links the owner's written decision. An agent or a CI job never adds one on its own
   initiative.

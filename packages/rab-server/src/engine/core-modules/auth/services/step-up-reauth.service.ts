@@ -9,6 +9,7 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import { MfaFactorService } from './mfa-factor.service';
 import { PasswordHashingService } from './password-hashing.service';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 type StepUpCtx = Pick<AuthContext, 'organisationId' | 'workspaceId' | 'userId'> & Partial<Pick<AuthContext, 'sessionId' | 'inspectedBy'>>;
 
@@ -382,7 +383,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.set(this.grantKey(sessionId), JSON.stringify({ u: userId, mfa, at: Date.now(), via: 'sign_in' } satisfies StepUpGrant), 'PX', windowMs);
     } catch (error) {
-      this.logger.warn(`sign-in step-up grant not recorded: ${(error as Error).message}`);
+      this.logger.warn(`sign-in step-up grant not recorded: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -402,7 +403,7 @@ export class StepUpReauthService {
       await this.redis.client.set(this.grantKey(targetSessionId), raw, 'PX', remaining);
       await this.redis.client.del(this.grantKey(sourceSessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant not carried over the login handoff: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant not carried over the login handoff: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -412,7 +413,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.del(this.grantKey(sessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant clear failed: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant clear failed: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -537,12 +538,12 @@ export class StepUpReauthService {
         this.audit.record(manager, ctx, AuditAction.STEP_UP_FAILED, { targetUserId: ctx.userId, metadata: action ? { reason, action } : { reason } }),
       );
     } catch (error) {
-      this.logger.warn(`step-up failure audit not written: ${(error as Error).message}`);
+      this.logger.warn(`step-up failure audit not written: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`step-up grant store unavailable (Redis): ${(error as Error)?.message ?? 'unknown'}; refused with 503`);
+    this.logger.warn(`step-up grant store unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown')}; refused with 503`);
     return new ServiceUnavailableException({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'STEP_UP_UNAVAILABLE', message: 'This is temporarily unavailable. Try again in a moment.', retryAfter: 5 });
   }
 }

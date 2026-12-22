@@ -167,10 +167,12 @@ describe('root yarn start: no separate provisioner process', () => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const rootPackage = require('../../../../../package.json') as { scripts: Record<string, string> };
 
-  it('does not run rab-worker:provision, and still starts the Worker after the server listens on :3000', () => {
+  it('does not run rab-worker:provision, and still starts the Worker after the server answers 2xx on :3000/healthz', () => {
     const start = rootPackage.scripts.start!;
     expect(start).not.toContain('rab-worker:provision');
-    expect(start).toContain('npx wait-on tcp:3000 && npx nx run rab-worker:start');
+    // Perf step 7 / owner item 8b (review L2): a repeatedly refused API holds :3000 with a 503-only responder while it
+    // waits, so an open port no longer means "booted"; wait for a 2xx from /healthz instead.
+    expect(start).toContain('npx wait-on http-get://localhost:3000/healthz && npx nx run rab-worker:start');
     expect(start).toContain('npx nx run-many -t start -p rab-server rab-front');
   });
 

@@ -41,7 +41,8 @@ describe('staff write guard in workspace schemas (structure level 29)', () => {
   });
 
   it('release 0.8.0 registers it as level 29, after the sync, additive (no drop), with its provision literal mapped to 29 and a v2 fingerprint per major', () => {
-    // #334 L4: level 30 (VenueManagerStaffWorkerScan, one policy) follows it in the same bucket.
+    // #334 L4: level 30 (VenueManagerStaffWorkerScan, one policy) and the speed sweep's level 31 (WorkspaceScanIndexes) follow it
+    // in the same bucket.
     const list = WORKSPACE_UPGRADE_COMMANDS['0-8']!;
     expect(list.indexOf(STAFF_WRITE_GUARD)).toBe(2);
     expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(29);

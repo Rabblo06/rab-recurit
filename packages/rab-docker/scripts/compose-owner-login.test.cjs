@@ -982,8 +982,16 @@ test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.
 });
 
 test('PR #125 finding 6: bundledDbEnvironmentProblems (shared with the deployed-model check) accepts the committed env and a real-shaped password', () => {
-  const ok = { POSTGRES_USER: 'postgres', POSTGRES_DB: 'crewflow', POSTGRES_PASSWORD: 'a'.repeat(64), POSTGRES_INITDB_ARGS: gate.DB_INITDB_ARGS, PGDATA: '/var/lib/postgresql/pgdata', HOME: '/tmp' };
+  const ok = { POSTGRES_USER: 'postgres', POSTGRES_DB: 'crewflow', CREWFLOW_BUNDLED_DB: '1', POSTGRES_PASSWORD: 'a'.repeat(64), POSTGRES_INITDB_ARGS: gate.DB_INITDB_ARGS, PGDATA: '/var/lib/postgresql/pgdata', HOME: '/tmp' };
   assert.deepEqual(gate.bundledDbEnvironmentProblems(ok), []);
+  assert.deepEqual(gate.bundledDbEnvironmentProblems(ok, { replicas: 1 }), []);
+  // Owner decision 2026-12-19 (compose split 3.2 b): db receives the switch, rendered exactly as its replica count.
+  const { CREWFLOW_BUNDLED_DB: _switch, ...noSwitch } = ok;
+  assertRefused(gate.bundledDbEnvironmentProblems(noSwitch), /db: CREWFLOW_BUNDLED_DB is not set \(its entrypoint refuses 0/);
+  for (const v of ['2', 'true', '', 'yes']) assertRefused(gate.bundledDbEnvironmentProblems({ ...ok, CREWFLOW_BUNDLED_DB: v }), /db: CREWFLOW_BUNDLED_DB must render 0 or 1/);
+  assertRefused(gate.bundledDbEnvironmentProblems({ ...ok, CREWFLOW_BUNDLED_DB: '0' }, { replicas: 1 }), /db: CREWFLOW_BUNDLED_DB renders 0 but deploy\.replicas is 1/);
+  assertRefused(gate.bundledDbEnvironmentProblems(ok, { replicas: 0 }), /db: CREWFLOW_BUNDLED_DB renders 1 but deploy\.replicas is 0/);
+  assert.deepEqual(gate.bundledDbEnvironmentProblems({ ...ok, CREWFLOW_BUNDLED_DB: '0' }, { replicas: 0, requirePassword: false }), []);
   assertRefused(gate.bundledDbEnvironmentProblems({ ...ok, POSTGRES_PASSWORD: 'short' }), /POSTGRES_PASSWORD is missing or not 32\+ URL-safe/);
   assertRefused(gate.bundledDbEnvironmentProblems({ ...ok, POSTGRES_PASSWORD: '' }), /POSTGRES_PASSWORD is missing/);
   for (const msg of gate.bundledDbEnvironmentProblems({ ...ok, POSTGRES_PASSWORD: 'Kq7-unique-marker' })) assert.ok(!msg.includes('Kq7-unique-marker'), msg);
@@ -1209,7 +1217,8 @@ test('DENIAL dbHardenProblems: missing, any depends_on, a service depending on i
 test('I-2: the db entrypoint refuses an empty password always, and a weak one only on a FIRST initialisation (empty PGDATA)', (t) => {
   let sh = 'sh';
   try { execFileSync(sh, ['-c', 'true']); } catch { t.skip('no POSIX sh'); return; }
-  const prod = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.production.yml'), 'utf8');
+  // Compose split (owner decisions 2026-12-19, 3.1): the bundled db lives in docker-compose.bundled-db.yml.
+  const prod = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.bundled-db.yml'), 'utf8');
   const m = /# BEGIN crewflow-db password check\n([\s\S]*?)# END crewflow-db password check/.exec(prod);
   assert.ok(m, 'the password-check block is in the db entrypoint');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'crewflow-db-pw-'));
@@ -1246,11 +1255,77 @@ test('I-2: the db entrypoint refuses an empty password always, and a weak one on
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  // The four files that carry the bundled db have the same block (dev and QA are verbatim copies; their parity gate checks
-  // the rest of the service).
-  for (const f of ['docker-compose.image.yml', 'docker-compose.yml', 'docker-compose.qa.yml']) {
+  // The three files that carry the bundled db have the same block (dev and QA are verbatim copies; their parity gate checks
+  // the rest of the service). image.yml and production.yml no longer carry it: they include docker-compose.bundled-db.yml.
+  for (const f of ['docker-compose.yml', 'docker-compose.qa.yml']) {
     assert.equal(/# BEGIN crewflow-db password check\n[\s\S]*?# END crewflow-db password check/.exec(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'))?.[0], m[0], f);
   }
+  for (const f of ['docker-compose.image.yml', 'docker-compose.production.yml', 'docker-compose.external-db.yml']) {
+    assert.ok(!/^ {2}db:$/m.test(fs.readFileSync(path.join(__dirname, '..', f), 'utf8')), `${f} has no db service text of its own`);
+  }
+});
+
+// Owner decision 2026-12-19 (compose split 3.2 b): the db entrypoint refuses CREWFLOW_BUNDLED_DB other than 1 FIRST, where the
+// bundled db runs although the switch says your own database (a platform that ignores deploy.replicas, `run`, `--scale`).
+// Run for real (sh) from the committed docker-compose.bundled-db.yml.
+test('DENIAL 3.2 b: the db entrypoint refuses CREWFLOW_BUNDLED_DB=0 (and anything but 1) before the password check and the volume', (t) => {
+  const sh = 'sh';
+  try { execFileSync(sh, ['-c', 'true']); } catch { t.skip('no POSIX sh'); return; }
+  const text = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.bundled-db.yml'), 'utf8');
+  const m = /# BEGIN crewflow-db bundled switch check\n([\s\S]*?)# END crewflow-db bundled switch check/.exec(text);
+  assert.ok(m, 'the switch-check block is in the db entrypoint');
+  assert.ok(text.indexOf('# BEGIN crewflow-db bundled switch check') < text.indexOf('# BEGIN crewflow-db password check'), 'the switch check comes first');
+  // Compose's `$$` is a literal `$`.
+  const script = `set -eu\n${m[1].split('$$').join('$')}echo RUNS\n`;
+  const run = (value) => {
+    const env = { ...process.env };
+    delete env.CREWFLOW_BUNDLED_DB;
+    if (value !== undefined) env.CREWFLOW_BUNDLED_DB = value;
+    try {
+      return { code: 0, out: execFileSync(sh, ['-c', script], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) };
+    } catch (e) {
+      return { code: e.status, out: `${e.stdout ?? ''}${e.stderr ?? ''}` };
+    }
+  };
+  for (const [label, value, code, pattern] of [
+    ['unset (the default: the bundled db)', undefined, 0, /RUNS/],
+    ['1', '1', 0, /RUNS/],
+    ['empty (compose renders it as 1)', '', 0, /RUNS/],
+    ['0 (your own database)', '0', 64, /REFUSED - CREWFLOW_BUNDLED_DB is not 1/],
+    ['yes', 'yes', 64, /REFUSED - CREWFLOW_BUNDLED_DB is not 1/],
+    ['01', '01', 64, /REFUSED - CREWFLOW_BUNDLED_DB is not 1/],
+  ]) {
+    const r = run(value);
+    assert.equal(r.code, code, `${label}: ${r.out}`);
+    assert.match(r.out, pattern, label);
+  }
+  for (const f of ['docker-compose.yml', 'docker-compose.qa.yml']) {
+    assert.equal(/# BEGIN crewflow-db bundled switch check\n[\s\S]*?# END crewflow-db bundled switch check/.exec(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'))?.[0], m[0], f);
+  }
+});
+
+test('DENIAL 3.2 b: the rendered db carries CREWFLOW_BUNDLED_DB like its replicas, and its entrypoint refuses 0 first', { skip }, () => {
+  assertRefused(problemsAfter((s) => { delete s.db.environment.CREWFLOW_BUNDLED_DB; }), /db: CREWFLOW_BUNDLED_DB is not set/);
+  assertRefused(problemsAfter((s) => { s.db.environment.CREWFLOW_BUNDLED_DB = '0'; }), /db: CREWFLOW_BUNDLED_DB renders 0 but deploy\.replicas is 1/);
+  const noGuard = /does not refuse CREWFLOW_BUNDLED_DB other than 1 \(exit 64\) first/;
+  assertRefused(problemsAfter((s) => { s.db.entrypoint = s.db.entrypoint.map((x) => x.replace(/ *# BEGIN crewflow-db bundled switch check[\s\S]*?# END crewflow-db bundled switch check\n/, '')); }), noGuard);
+  assertRefused(problemsAfter((s) => { s.db.entrypoint = s.db.entrypoint.map((x) => x.replace('!= 1 ]; then', '= 0 ]; then')); }), noGuard);
+  assertRefused(problemsAfter((s) => { s.db.entrypoint = s.db.entrypoint.map((x) => x.replace(/(REFUSED - CREWFLOW_BUNDLED_DB is not 1[^\n]*\n\s*)exit 64/, (_m, keep) => `${keep}exit 0`)); }), noGuard);
+  // Moved after the password check: refused.
+  assertRefused(
+    problemsAfter((s) => {
+      s.db.entrypoint = s.db.entrypoint.map((x) => {
+        const g = x.match(/ *# BEGIN crewflow-db bundled switch check[\s\S]*?# END crewflow-db bundled switch check\n/);
+        if (!g) return x;
+        const without = x.replace(g[0], '');
+        const end = '# END crewflow-db password check\n';
+        assert.ok(without.includes(end), 'the password check is in the rendered entrypoint');
+        const at = without.indexOf(end) + end.length;
+        return without.slice(0, at) + g[0] + without.slice(at);
+      });
+    }),
+    noGuard,
+  );
 });
 
 test('dbSettingsProblems: the shared rule of the compose.env lint and the --environment preflight', () => {

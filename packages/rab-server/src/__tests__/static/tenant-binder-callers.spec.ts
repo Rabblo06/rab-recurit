@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 import { stripComments } from '../helpers/strip-comments';
@@ -16,6 +17,11 @@ import { stripComments } from '../helpers/strip-comments';
  *    maintenance sessions it exists for (the Worker's orphan connection acts as crewflow through a session-level SET ROLE
  *    that RESET ROLE would drop), and wrong anywhere else: a request path calling it would skip the RESET ROLE without
  *    needing any `actorType: 'worker'` literal.
+ *
+ * 3. `MEMBERSHIP_BIND_SQL` / `resolveMembershipAndBindCoreIdentity` (auth-cache layer 1, M2; owner-approved 2026-12-18): the
+ *    auth snapshot's membership + role reset + identity bind in one statement. It binds a live session's own membership
+ *    with rab.role and rab.actor_type '' (never 'worker'); still, only the auth security snapshot may run it. The SQL
+ *    constant has NO external user (the method runs it); the method is allowed only in auth-security-snapshot.service.ts.
  *
  * In the non-test sources of rab-server and rab-worker, a file that names a pinned function in code (comments stripped with
  * the TypeScript parser) and is not on its list fails, and so does a listed file that stops naming it (no stale entries).
@@ -44,6 +50,13 @@ const MAINTENANCE_CALLERS: Record<string, string> = {
 const PINNED: Record<string, Record<string, string>> = {
   bindGucsSql: {},
   bindMaintenanceSessionGucs: MAINTENANCE_CALLERS,
+  // (owner-approved 2026-12-18) layer 1 M2: run only through the method below, never by name elsewhere.
+  MEMBERSHIP_BIND_SQL: {},
+  // (owner-approved 2026-12-18) layer 1 M2: the auth security snapshot only.
+  resolveMembershipAndBindCoreIdentity: {
+    'rab-server/engine/core-modules/auth/services/auth-security-snapshot.service.ts':
+      "AuthSecuritySnapshotService.build: the per-request membership + role reset + identity bind (M2), in its REPEATABLE READ transaction",
+  },
 };
 
 const nameOf = (fn: string) => new RegExp(String.raw`\b${fn}\b`);
@@ -63,12 +76,14 @@ const code = (f: string) => {
   return text;
 };
 
-function callers(re: RegExp): string[] {
+const ROOTS: ReadonlyArray<readonly [string, string]> = [
+  ['rab-server', SERVER_SRC],
+  ['rab-worker', WORKER_SRC],
+];
+
+function callers(re: RegExp, roots: ReadonlyArray<readonly [string, string]> = ROOTS): string[] {
   const found: string[] = [];
-  for (const [pkg, root] of [
-    ['rab-server', SERVER_SRC],
-    ['rab-worker', WORKER_SRC],
-  ] as const) {
+  for (const [pkg, root] of roots) {
     for (const f of sources(root)) {
       const rel = `${pkg}/${path.relative(root, f).replace(/\\/g, '/')}`;
       if (rel === DEFINITION) continue;
@@ -83,6 +98,8 @@ describe('the tenant binder exports have exactly the reviewed callers (static)',
     const text = code(path.join(SERVER_SRC, 'engine/core-modules/tenant/tenant-context.service.ts'));
     expect(text).toMatch(/export async function bindMaintenanceSessionGucs\(/);
     expect(text).toMatch(/export function bindGucsSql\(/);
+    expect(text).toMatch(/export const MEMBERSHIP_BIND_SQL =/);
+    expect(text).toMatch(/async resolveMembershipAndBindCoreIdentity\(/);
     expect(sources(SERVER_SRC).length).toBeGreaterThan(200);
     expect(sources(WORKER_SRC).length).toBeGreaterThan(50);
   });
@@ -102,6 +119,25 @@ describe('the tenant binder exports have exactly the reviewed callers (static)',
     expect(re.test(stripComments("import { bindMaintenanceSessionGucs as b } from './x';"))).toBe(true);
     expect(re.test(stripComments('await ns.bindMaintenanceSessionGucs(q, ctx);'))).toBe(true);
     expect(nameOf('bindGucsSql').test('bindGucsSqlText')).toBe(false);
+  });
+
+  it('(owner-approved 2026-12-18) a file outside the list that runs the M2 bind is caught: the scan names it, so the list no longer matches', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'binder-callers-'));
+    try {
+      fs.writeFileSync(path.join(tmp, 'rogue.service.ts'), 'export const r = (t: any, m: any) => t.resolveMembershipAndBindCoreIdentity(m, sid, claim);\n');
+      fs.writeFileSync(path.join(tmp, 'rogue-sql.ts'), "import { MEMBERSHIP_BIND_SQL } from './x';\nexport const q = (m: any) => m.query(MEMBERSHIP_BIND_SQL, []);\n");
+      fs.writeFileSync(path.join(tmp, 'commented.ts'), '// resolveMembershipAndBindCoreIdentity / MEMBERSHIP_BIND_SQL in a comment only\nexport const x = 1;\n');
+      const roots = [...ROOTS, ['rab-server', tmp] as const];
+      const method = callers(nameOf('resolveMembershipAndBindCoreIdentity'), roots);
+      const sql = callers(nameOf('MEMBERSHIP_BIND_SQL'), roots);
+      expect(method).toContain('rab-server/rogue.service.ts');
+      expect(method).not.toEqual(Object.keys(PINNED.resolveMembershipAndBindCoreIdentity!).sort());
+      expect(sql).toEqual(['rab-server/rogue-sql.ts']);
+      expect(sql).not.toEqual(Object.keys(PINNED.MEMBERSHIP_BIND_SQL!).sort());
+      expect([...method, ...sql]).not.toContain('rab-server/commented.ts');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('every entry carries a reason', () => {
