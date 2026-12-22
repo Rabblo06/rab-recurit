@@ -25,6 +25,8 @@ jest.mock('../database/workspace-discovery', () => ({
 }));
 
 import { validate } from '@rab/server/engine/core-modules/environment/env.validation';
+import { isMaintenanceWindowScan } from './maintenance-window';
+import { isOutboxDispatchScan } from './outbox-sweep';
 import {
   nextPlannedRunAt,
   PLAN_MARGIN_MS,
@@ -125,9 +127,10 @@ describe('idle-quiet B2: fallback schedulers (scheduler plan)', () => {
       expect(plan.intervalOf(def)).toBe(resolveIntervalMs(def, env as never));
       expect(plan.alignOf(def)).toBe(true);
     }
-    // Everything else (dispatchers, maintenance) is untouched: never aligned, same interval as before.
+    // Perf step 7 (maintenance-window.ts): the housekeeping scans and the outbox safety sweeps are aligned too (they share
+    // the window's slots); every other scan (the AI stale-turn sweep, the combined shift scan) is never aligned.
     for (const def of SCAN_JOBS.filter((d) => !planned.includes(d) && !['payroll-period-attention', 'staff-document-expiry'].includes(d.jobName))) {
-      expect(plan.alignOf(def)).toBe(false);
+      expect([def.jobName, plan.alignOf(def)]).toEqual([def.jobName, isMaintenanceWindowScan(def) || isOutboxDispatchScan(def)]);
     }
   });
 
