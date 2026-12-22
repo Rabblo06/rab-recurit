@@ -6,6 +6,7 @@ import {
   requestHostHeader,
   requestOriginHeader,
 } from './request-host.util';
+import { applyEdgeProxy } from '../../utils/edge-proxy.util';
 
 const TRUSTED_PROXY = ['10.0.0.5/32'];
 const config: HostClassificationConfig = {
@@ -90,5 +91,35 @@ describe('classifyRequestOrigin', () => {
     ['not a url', { kind: 'invalid', label: null }],
   ])('%s → %j', (raw, expected) => {
     expect(classifyRequestOrigin(raw, config)).toEqual(expected);
+  });
+});
+
+describe('requestHostHeader — BUG-001 edge mode (CREWFLOW_EDGE_PROXY_SECRET set)', () => {
+  const SECRET = 's'.repeat(64);
+  const edgeReq = (headers: Record<string, string>, remoteAddress = '104.16.0.1') => {
+    const req = { headers: { ...headers } as Record<string, string | string[] | undefined>, socket: { remoteAddress } };
+    applyEdgeProxy(req, SECRET);
+    return req;
+  };
+
+  it('the Worker with the matching secret: its X-Forwarded-Host is the request host', () => {
+    const req = edgeReq({ host: 'api.example.com', 'x-forwarded-host': 'acme.workspaces.example.com', 'x-crewflow-proxy-secret': SECRET });
+    expect(requestHostHeader(req, [], true)).toBe('acme.workspaces.example.com');
+  });
+
+  it('abuse: a forged X-Forwarded-Host without the secret is ignored, even from a "trusted" proxy peer', () => {
+    const req = edgeReq({ host: 'api.example.com', 'x-forwarded-host': 'victim.workspaces.example.com' }, '10.0.0.5');
+    expect(requestHostHeader(req, TRUSTED_PROXY, true)).toBeUndefined();
+  });
+
+  it('abuse: a direct call to the API origin cannot pick a workspace by spoofing Host', () => {
+    const req = edgeReq({ host: 'victim.workspaces.example.com' });
+    expect(requestHostHeader(req, [], true)).toBeUndefined();
+    expect(classifyRequestHost(requestHostHeader(req, [], true), config)).toEqual(classifyRequestHost(undefined, config));
+  });
+
+  it('without a configured secret (development, tests) the existing rules are unchanged', () => {
+    const plain = { headers: { host: 'acme.workspaces.example.com', 'x-forwarded-host': 'victim.workspaces.example.com' }, socket: { remoteAddress: '203.0.113.9' } };
+    expect(requestHostHeader(plain, TRUSTED_PROXY, false)).toBe('acme.workspaces.example.com');
   });
 });

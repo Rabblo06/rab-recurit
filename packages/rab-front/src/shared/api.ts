@@ -9,12 +9,15 @@ export { registerStepUpHandler } from './lib/step-up-retry';
 
 installUserActivityTracking();
 
+// BUG-001: one address for the web app and the API, like Twenty's `window.location.origin`. A production build calls
+// `/rest/v1` on the page's own host (the edge Worker on that address forwards it to the API; vite.config.ts refuses any
+// other production VITE_API_URL). Development keeps the local API default unless VITE_API_URL says otherwise.
+export const API_BASE_URL = import.meta.env.VITE_API_URL ?? (import.meta.env.PROD ? '/rest/v1' : 'http://localhost:3000/rest/v1');
+
 export const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL ?? 'http://localhost:3000/rest/v1',
-  // The refresh cookie is HttpOnly and Path-scoped to /rest/v1/auth (see
-  // rab-server's refresh-cookie.constants.ts) — this only controls whether
-  // the browser is ALLOWED to attach/accept it on cross-origin calls to the
-  // API's own origin; it doesn't widen what the cookie is sent to.
+  baseURL: API_BASE_URL,
+  // The session and refresh cookies are HttpOnly and host-only (rab-server's auth-cookie-policy.ts). Same-origin in
+  // production, so this only matters for a development API on another port; it never widens what a cookie is sent to.
   withCredentials: true,
 });
 
