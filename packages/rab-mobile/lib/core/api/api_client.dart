@@ -15,9 +15,10 @@ import '../storage/secure_storage.dart';
 const kClientCapabilitiesHeader = 'X-Client-Capabilities';
 const kClientCapabilities = 'mfa-verify';
 
-/// Marks a timer- or background-driven request (polling). The server still fully authenticates it but does not slide
-/// the session's idle window, so an unattended open app cannot keep a session alive forever. User-initiated requests
-/// (taps, pull-to-refresh, the refresh on app resume) never send it. Mirrors iOS `RequestOptions.backgroundPoll`.
+/// Marks an automatic request (polling, the refresh on returning from the background, realtime-driven reads). The
+/// server still fully authenticates it but does not slide the session's idle window, so an unattended open app cannot
+/// keep a session alive forever. User-initiated requests (taps, pull-to-refresh, opening a screen or tab) never send
+/// it. Mirrors iOS `RequestOptions.backgroundPoll`; resume: `resumeRefreshIsBackground` (owner I1).
 const kBackgroundRequestHeader = 'X-Crewflow-Background';
 
 class ApiException implements Exception {
@@ -258,7 +259,7 @@ class ApiClient {
     await _storage.delete(key: _refreshTokenKey);
   }
 
-  /// [background]: a timer/poll-driven read (sends [kBackgroundRequestHeader]); never set it for a user action.
+  /// [background]: an automatic read (sends [kBackgroundRequestHeader]); never set it for a user action.
   Future<dynamic> get(String path, {bool background = false}) =>
       _request('GET', path, background: background);
 

@@ -100,7 +100,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
 
   /// Staff check in on their own phones: the rows are re-read every
   /// [pollInterval] ±20 % while this screen is visible and the app is in the
-  /// foreground, plus once on resume ([PollScheduler]).
+  /// foreground, plus once on resume after real backgrounding, all marked
+  /// background ([PollScheduler]).
   static const pollInterval = Duration(seconds: 30);
   late final PollScheduler _poll;
 

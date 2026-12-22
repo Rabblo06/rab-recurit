@@ -498,7 +498,8 @@ void main() {
       lifecycle(tester, foreground);
       await tester.pump();
       expect(server.log, hasLength(2));
-      expect(server.log.last.background, isNull, reason: 'resume = user');
+      // Owner I1: a resume refresh is automatic, so it is marked too.
+      expect(server.log.last.background, '1', reason: 'resume = automatic');
       notifications.dispose();
     });
   });
@@ -566,7 +567,7 @@ void main() {
     );
 
     testWidgets('AppShell reconcile: 30 s ±20 % background reads, none in the '
-        'background, a foreground read on resume', (tester) async {
+        'background, one background-marked read on resume', (tester) async {
       final server = _Server();
       await tester.pumpWidget(
         MultiProvider(
@@ -613,7 +614,18 @@ void main() {
       await tester.pump();
       final resumed = server.since(from).where(reconcile).toList();
       expect(resumed, hasLength(2));
-      expect(resumed.every((r) => r.background == null), isTrue);
+      expect(resumed.every((r) => r.background == '1'), isTrue);
+
+      // Audit F3: a system dialog or the notification shade (inactive only,
+      // e.g. the location prompt during clock-in) is not a return: nothing.
+      await tester.pumpAndSettle();
+      from = server.log.length;
+      lifecycle(tester, [AppLifecycleState.inactive]);
+      await tester.pump();
+      lifecycle(tester, [AppLifecycleState.resumed]);
+      await tester.pump();
+      await tester.pump();
+      expect(server.since(from), isEmpty);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -688,7 +700,7 @@ void main() {
         hasLength(1),
         reason: 'one refresh on resume, not one per timer',
       );
-      expect(resumed.every((r) => r.background == null), isTrue);
+      expect(resumed.every((r) => r.background == '1'), isTrue);
       await tester.pumpWidget(const SizedBox());
     });
 

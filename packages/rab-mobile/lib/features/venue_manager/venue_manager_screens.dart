@@ -22,6 +22,7 @@ import 'package:provider/provider.dart';
 import '../../core/auth/auth_provider.dart';
 import '../../core/api/api_client.dart';
 import '../../core/motion/shift_motion.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/polling/stale_refresh_notice.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
@@ -228,17 +229,17 @@ class _VenueManagerShellState extends State<VenueManagerShell>
 
   /// The full refresh on resume runs only after the app was really in the
   /// background (hidden/paused), not after a notification shade or a system
-  /// dialog (`inactive` only) — it reads every list.
-  bool _wasBackgrounded = false;
+  /// dialog (`inactive` only) — it reads every list. It is automatic, so it is
+  /// marked background (owner I1).
+  final _resume = ResumeGate();
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.paused) {
-      _wasBackgrounded = true;
-    } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
-      _wasBackgrounded = false;
-      context.read<VenueManagerProvider>().refresh(silent: true);
+    if (_resume.shouldRefresh(state)) {
+      context.read<VenueManagerProvider>().refresh(
+        silent: true,
+        background: resumeRefreshIsBackground,
+      );
     }
   }
 

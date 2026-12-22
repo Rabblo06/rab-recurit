@@ -225,11 +225,18 @@ class AttendanceProvider extends ChangeNotifier {
 
   /// `GET /attendance/me/shift/:shiftId/check-in`. Silent: a failure keeps
   /// whatever was known (the offer's own fields still apply).
-  Future<CheckInState?> loadCheckIn(String shiftId) async {
+  ///
+  /// [background]: the re-read that is part of the clock screen's resume
+  /// refresh (`X-Crewflow-Background`).
+  Future<CheckInState?> loadCheckIn(
+    String shiftId, {
+    bool background = false,
+  }) async {
     try {
       final data =
           await _api.get(
                 '/attendance/me/shift/${Uri.encodeComponent(shiftId)}/check-in',
+                background: background,
               )
               as Map<String, dynamic>;
       final state = CheckInState.fromJson(data);
