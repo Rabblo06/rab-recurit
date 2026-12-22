@@ -387,7 +387,7 @@ Lighthouse `/login`, local `vite preview`, median of 5 (same laptop, same method
 
 Lighthouse in CI (live single stack, uncompressed transfer; median of 5; W1 run 51178893121, W2 run 51182427195, W3
 run 51183138752; W3's bundle is byte-identical to W2's, so the W2/W3 difference is the runner's noise, up to about 5
-points). W5: the `perf-web-lighthouse` run on the W5 PR.
+points). The W5 comparison, as medians of 3 CI runs, follows this table.
 
 | page / preset | W1 score, LCP, TBT | W2 | W3 (same bundle as W2) |
 | --- | --- | --- | --- |
@@ -403,6 +403,35 @@ points). W5: the `perf-web-lighthouse` run on the W5 PR.
 | /payroll desktop | 82, 3077, 0 | 85, 2594, 0 | 86, 2515, 0 |
 
 CLS is the same in every run (/shifts mobile 0.116-0.117 throughout).
+
+Final CI comparison: **median of 3 CI runs per page and preset** (each run is itself the median of 5 Lighthouse
+runs). W1 = run 51178893121 + run 51182143634 attempts 1-2 (both commits build the same bundle); W2/W3 = run
+51182427195 + run 51183138752 attempts 1-2 (W2 and W3 build byte-identical bundles); W5 = run 51186254861 attempts
+1-3. Scores; LCP and TBT in ms.
+
+| page / preset | W1 score | W2/W3 | **W5** | W1 LCP | W2/W3 | **W5** | W1 TBT | W2/W3 | **W5** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| /login mobile | 69 | 70 | **70** | 12942 | 11386 | **11143** | 32 | 36 | **38** |
+| /login desktop | 87 | 90 | **90** | 2368 | 2021 | **2032** | 0 | 0 | **0** |
+| / mobile | 81 | 85 | **84** | 2560 | 2559 | **2563** | 339 | 257 | **303** |
+| / desktop | 85 | 88 | **89** | 2473 | 2156 | **2092** | 0 | 0 | **0** |
+| /shifts mobile | 84 | 85 | **84** | 2557 | 2555 | **2557** | 115 | 131 | **171** |
+| /shifts desktop | 99 | 99 | **99** | 566 | 525 | **527** | 0 | 0 | **0** |
+| /offers mobile | 89 | 89 | **89** | 2555 | 2557 | **2556** | 105 | 143 | **154** |
+| /offers desktop | 99 | 99 | **99** | 566 | 528 | **528** | 0 | 0 | **0** |
+| /payroll mobile | 89 | 90 | **89** | 2555 | 2556 | **2556** | 109 | 136 | **173** |
+| /payroll desktop | 82 | 85 | **85** | 3077 | 2594 | **2651** | 0 | 0 | **0** |
+
+CLS is unchanged in every run (/shifts mobile 0.116 throughout; everything else 0.000-0.003).
+
+Reading it:
+- W1 -> W5 the desktop scores rise 3-4 points on /login, / and /payroll, and desktop LCP drops 300-430 ms on
+  those three. That comes from W2's smaller first download, not from Vite 8.
+- W2 -> W5 is flat within noise for score and LCP. Mobile TBT on the signed-in pages is 10-40 ms higher in the W5
+  medians (/shifts 131 -> 171, /payroll 136 -> 173). That is inside the run-to-run spread seen on one bundle (W2 vs
+  W3, same bytes: / 257 vs 70), so it is not proven to be a regression; it is recorded here, not hidden.
+- In CI /login mobile is a steady 69-70 in all nine runs (LCP ~11 s, because the live stack serves uncompressed
+  files under mobile throttling). The 80-83 /login figures are the local `vite preview` runs, a different setup.
 
 ### Bundle after W5
 
