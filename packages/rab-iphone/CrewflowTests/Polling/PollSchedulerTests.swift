@@ -236,6 +236,129 @@ final class PollSchedulerTests: XCTestCase {
         XCTAssertFalse(poll.isScheduled)
     }
 
+    // MARK: Interval change (realtime safety net)
+
+    func testSetIntervalReArmsTheArmedTimerWithTheNewInterval() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+
+        poll.setInterval(120)
+        XCTAssertEqual(poll.interval, 120)
+        XCTAssertEqual(poll.lastDelay, 120)
+        await waitUntil { clock.pending == 1 }
+        clock.advance(30)
+        await settle()
+        XCTAssertTrue(probe.triggers.isEmpty, "the old 30 s timer was replaced, not kept")
+        XCTAssertEqual(clock.pending, 1)
+
+        clock.advance(90.1)
+        await waitUntil { probe.triggers.count == 1 }
+        XCTAssertEqual(probe.triggers, [.timer], "changing the interval never runs anything by itself")
+        await waitUntil { clock.pending == 1 }
+        XCTAssertEqual(poll.lastDelay, 120, "re-armed at the new interval after the run")
+    }
+
+    func testSetIntervalToTheSameValueKeepsTheArmedTimer() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+        let armed = clock.requested.count
+
+        poll.setInterval(30)
+        poll.setInterval(0)
+        poll.setInterval(-5)
+        await settle()
+        XCTAssertEqual(clock.requested.count, armed, "no re-arm: the jittered schedule is untouched")
+        XCTAssertEqual(poll.interval, 30)
+        XCTAssertTrue(probe.triggers.isEmpty)
+    }
+
+    func testSetIntervalBackToThirtySecondsTakesEffectAtOnce() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+        poll.setInterval(120)
+        clock.advance(60)
+        await settle()
+
+        poll.setInterval(30) // the stream dropped
+        XCTAssertEqual(poll.lastDelay, 30)
+        await waitUntil { clock.pending == 1 }
+        clock.advance(30.1)
+        await waitUntil { probe.triggers == [.timer] }
+    }
+
+    func testSetIntervalWhileHiddenOrBackgroundedArmsNothing() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+
+        poll.setVisible(false)
+        await waitUntil { clock.pending == 0 }
+        poll.setInterval(120)
+        await settle()
+        XCTAssertEqual(clock.pending, 0, "a hidden screen still has no timer")
+        poll.setVisible(true)
+        await waitUntil { probe.triggers == [.visible] }
+        await waitUntil { poll.isScheduled }
+        XCTAssertEqual(poll.lastDelay, 120)
+
+        poll.setForeground(false)
+        await waitUntil { clock.pending == 0 }
+        poll.setInterval(30)
+        await settle()
+        XCTAssertEqual(clock.pending, 0, "a backgrounded app still has no timer")
+        XCTAssertEqual(probe.triggers, [.visible])
+    }
+
+    func testSetIntervalDuringARunDoesNotStartAnotherAndAppliesAfterIt() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        let gate = Latch()
+        probe.gate = gate
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+        clock.advance(30)
+        await waitUntil { probe.running == 1 }
+
+        poll.setInterval(120)
+        await settle()
+        XCTAssertEqual(clock.pending, 0, "no timer while a run is in flight")
+        XCTAssertEqual(probe.triggers, [.timer])
+
+        await gate.open()
+        await waitUntil { clock.pending == 1 }
+        XCTAssertEqual(poll.lastDelay, 120)
+        XCTAssertEqual(probe.maxConcurrent, 1)
+    }
+
+    func testSetIntervalKeepsBackoffRelativeToTheNewInterval() async {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        probe.failure = APIError.server(status: 503)
+        let poll = makeScheduler(clock: clock)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+        clock.advance(30)
+        await waitUntil { poll.failures == 1 && clock.pending == 1 }
+        XCTAssertEqual(poll.lastDelay, 60)
+
+        poll.setInterval(120)
+        XCTAssertEqual(poll.lastDelay, 240, "still backed off (×2), from the new interval")
+        poll.setInterval(30)
+        XCTAssertEqual(poll.lastDelay, 60)
+    }
+
     func testManualTriggerIsNotBackground() {
         XCTAssertFalse(PollTrigger.manual.isBackground)
         XCTAssertTrue(PollTrigger.timer.isBackground)
