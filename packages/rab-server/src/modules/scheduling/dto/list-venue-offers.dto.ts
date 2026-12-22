@@ -1,6 +1,7 @@
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsDateString, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 
 import { KeysetPaginationDto } from '../../../engine/dto/pagination.dto';
+import { CALENDAR_DAY_PATTERN } from '../utils/utc-day-range';
 
 /**
  * `status` is a small, closed set of *view* filters, not raw `ShiftStatus`
@@ -21,4 +22,20 @@ export class ListVenueOffersDto extends KeysetPaginationDto {
   @IsString()
   @MaxLength(200)
   q?: string;
+
+  /**
+   * BUG-006: the shift-date filter is applied by the server (the web Offers page used to apply it in the browser, to the
+   * first page only). Inclusive UTC calendar days (`YYYY-MM-DD` only) on `shift.starts_at`: the same day basis as
+   * `GET /offers`' `shiftDateFrom/To` and as the browser filter it replaces. Absent = no bound, so a caller that sends
+   * neither (Venue Offers, Up Next) gets exactly the list it got before. The service re-checks both (`utcDayRange`).
+   */
+  @IsOptional()
+  @Matches(CALENDAR_DAY_PATTERN)
+  @IsDateString({ strict: true })
+  shiftDateFrom?: string;
+
+  @IsOptional()
+  @Matches(CALENDAR_DAY_PATTERN)
+  @IsDateString({ strict: true })
+  shiftDateTo?: string;
 }
