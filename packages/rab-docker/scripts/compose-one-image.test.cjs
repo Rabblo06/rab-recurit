@@ -493,10 +493,12 @@ test('DENIAL: one service with the default, another without (one expression for 
   assert.ok(problems.some((p) => /rab-worker: image differs from rab-api/.test(p)), JSON.stringify(problems));
 });
 
-test('only the production.yml combination may carry a default', () => {
+test('only the production.yml combination (and its standalone external-db copy, compose split 3.4) may carry a default', () => {
   const allowed = DEPLOY_COMBOS.filter(allowsDefaultDigest).map((c) => c.join(' + '));
-  assert.deepEqual(allowed, ['docker-compose.production.yml']);
+  assert.deepEqual(allowed, ['docker-compose.production.yml', 'docker-compose.external-db.yml']);
   assert.equal(allowsDefaultDigest(['docker-compose.production.yml', 'staging/docker-compose.staging.yml']), false);
+  assert.equal(allowsDefaultDigest(['docker-compose.external-db.yml', 'staging/docker-compose.staging.yml']), false);
+  assert.equal(allowsDefaultDigest(['docker-compose.image.yml']), false);
   assert.ok(PINNED_DIGEST_IMAGE_REF.test(withDefault(DIGEST)));
 });
 
@@ -507,6 +509,8 @@ test('committed files: production.yml pins one full digest on every app service;
   assert.equal(prod.length, 4, 'rab-api, rab-worker, db-setup and db-harden (rab-ops was removed)');
   assert.equal(new Set(prod).size, 1, 'the same expression on every app service');
   assert.ok(PINNED_DIGEST_IMAGE_REF.test(prod[0]), prod[0]);
+  // Compose split 3.4: the standalone external-db copy pins the very same expression on the same four services.
+  assert.deepEqual(imageLines(read('docker-compose.external-db.yml')), prod);
   const image = imageLines(read('docker-compose.image.yml'));
   assert.ok(image.length >= 2, 'the image compose app services');
   for (const line of image) {
@@ -516,6 +520,18 @@ test('committed files: production.yml pins one full digest on every app service;
 });
 
 // DB-SETUP (owner decisions D1 a / D3, T-5): the bundled db and the Worker wrapper.
+test('DENIAL compose split 3.4: the external-db combination must have NO bundled db; every other deploy combination must', () => {
+  const { EXTERNAL_DB_COMBOS, isExternalDb } = require('./compose-one-image.cjs');
+  assert.deepEqual([...EXTERNAL_DB_COMBOS], ['docker-compose.external-db.yml']);
+  assert.ok(DEPLOY_COMBOS.some(isExternalDb), 'the external-db file is a checked deploy combination');
+  assert.equal(isExternalDb(['docker-compose.external-db.yml', 'staging/docker-compose.staging.yml']), false);
+  const m = good();
+  assert.ok(checkModel(m, 'fixture', { externalDb: true }).some((p) => /db: the external-database file must have no bundled db service/.test(p)));
+  delete m.services.db;
+  assert.ok(!checkModel(m, 'fixture', { externalDb: true }).some((p) => /^fixture: db:/.test(p)), 'no db: accepted there');
+  refused(m, /db: the bundled database service is missing/);
+});
+
 test('DENIAL DB-SETUP: no bundled db, a db image by tag / from another repository / without the digest default', () => {
   let m = good();
   delete m.services.db;
@@ -558,10 +574,16 @@ test('committed files: production.yml and image.yml pin the SAME bundled db imag
   const { DB_IMAGE_REF } = require('./compose-one-image.cjs');
   const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
   const dbImage = (text) => [...text.matchAll(/^\s+image:\s*(\$\{CREWFLOW_POSTGRES_IMAGE[^}]*\})\s*$/gm)].map((x) => x[1]);
-  const prod = dbImage(read('docker-compose.production.yml'));
-  const image = dbImage(read('docker-compose.image.yml'));
+  // Compose split (owner decisions 2026-12-19, 3.1): ONE db definition, in docker-compose.bundled-db.yml, included by both,
+  // so the two cannot pin different images; neither they nor the external-db file carries a db image of its own.
+  const prod = dbImage(read('docker-compose.bundled-db.yml'));
+  for (const f of ['docker-compose.production.yml', 'docker-compose.image.yml', 'docker-compose.external-db.yml']) assert.deepEqual(dbImage(read(f)), [], f);
+  for (const f of ['docker-compose.production.yml', 'docker-compose.image.yml']) assert.match(read(f), /^include:\n {2}- docker-compose\.bundled-db\.yml$/m, f);
+  for (const combo of [['docker-compose.production.yml'], ['docker-compose.image.yml']]) {
+    const rendered = render(combo).services.db?.image;
+    assert.deepEqual([rendered], prod, `${combo}: renders the included db image`);
+  }
   assert.equal(prod.length, 1);
-  assert.deepEqual(image, prod);
   assert.ok(DB_IMAGE_REF.test(prod[0]), prod[0]);
   assert.ok(!fs.existsSync(path.join(__dirname, '..', 'docker-compose.local-db.yml')), 'docker-compose.local-db.yml is retired (DB-SETUP D3)');
 });
@@ -619,7 +641,7 @@ test('DB-SETUP + PR #124: the bundled db has no profile and passes the any-profi
   const m = good();
   m.services.db.profiles = ['db'];
   refused(m, /db: has profiles/);
-  for (const f of ['docker-compose.production.yml', 'docker-compose.image.yml']) {
+  for (const f of ['docker-compose.bundled-db.yml']) {
     const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
     const dbBlock = text.slice(text.indexOf('\n  db:\n'), text.indexOf('\n  rab-', text.indexOf('\n  db:\n')));
     assert.ok(dbBlock.length > 100 && !/^\s+profiles\s*:/m.test(dbBlock), `${f}: the committed db has no profiles key`);
@@ -839,7 +861,8 @@ test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly
   assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info',
     '--user', 'citest', 'on', 'resetpass', `#${'e'.repeat(64)}`, 'resetkeys', '~*', 'resetchannels', ...CITEST_COMMANDS]);
   // The CI-only test user can never reach application data or administration (no key access, no command beyond its set).
-  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
+  // CLIENT KILL: owner decision 2026-12-22 (H3 (b)), for metadata-l1-cache.service.spec's server-side pubsub kill; CI-only.
+  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info', '+client|kill']);
   // A production file that fails its own lint is never started.
   m.services['rab-redis'].command.push('--requirepass', 'x');
   assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) }), /does not pass its own lint/);

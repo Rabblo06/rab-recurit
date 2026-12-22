@@ -1,5 +1,7 @@
 import { CookieOptions } from 'express';
 
+import type { AuthCookieAttributes } from './cookie-attributes';
+
 /**
  * Web's long-lived refresh credential moved out of JS-readable storage
  * (localStorage) into this HttpOnly cookie — see rab-workforce-architecture.md
@@ -9,15 +11,11 @@ import { CookieOptions } from 'express';
  * defend against) — see `PLATFORM_HEADER` below for how a request opts into
  * that legacy body-based shape.
  *
- * `rab-front` (Vercel) and `rab-server` (Render) are genuinely different
- * origins in production — this is a real cross-site cookie, not same-site,
- * so `SameSite=None; Secure` is the only configuration the browser will
- * honour there at all. Local dev's two localhost ports ARE same-site (the
- * host component matches; only the port differs, which SameSite ignores),
- * so `Lax` + no `Secure` works there without needing HTTPS locally — using
- * `None` in dev would just make the cookie silently rejected (browsers
- * refuse `SameSite=None` without `Secure`, and `Secure` cookies require
- * HTTPS), not more secure.
+ * BUG-001: the web app and the API share ONE public address (the web host's own `/rest/v1`), so this is a
+ * first-party cookie. Secure / SameSite come from the caller (`auth-cookie-policy.ts`, from
+ * `AUTH_COOKIE_SAME_SITE`, default `lax`). It used to be `SameSite=None` in production for a cross-site
+ * Vercel/Render topology, which Safari ITP, Firefox Total Cookie Protection, Brave and Chrome with
+ * third-party cookies off block or partition: sign-in succeeded and the next request was "not signed in".
  */
 export const REFRESH_COOKIE_NAME = 'rab_rt';
 
@@ -34,27 +32,25 @@ export const REFRESH_COOKIE_PATH = '/rest/v1/auth';
 export const CLIENT_PLATFORM_HEADER = 'x-client-platform';
 export const MOBILE_PLATFORM_VALUE = 'mobile';
 
-export function buildRefreshCookieOptions(isProduction: boolean, maxAgeMs: number): CookieOptions {
+export function buildRefreshCookieOptions(attributes: AuthCookieAttributes, maxAgeMs: number): CookieOptions {
   return {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
+    secure: attributes.secure,
+    sameSite: attributes.sameSite,
     path: REFRESH_COOKIE_PATH,
     maxAge: maxAgeMs,
     // No `domain` set — omitting it scopes the cookie to the exact host
-    // that issued it (the API's own origin), the narrowest possible
-    // option. A wildcard like `.rab.example.com` would leak this cookie to
-    // every future Workspace subdomain the moment hostname-based routing
-    // ships — deliberately not done, see the architecture doc's own
-    // deferred-Increment-2 note on that feature.
+    // that issued it, the narrowest possible option. A wildcard like
+    // `.rab.example.com` would leak this cookie to every Workspace
+    // subdomain — deliberately not done.
   };
 }
 
-export function clearRefreshCookieOptions(isProduction: boolean): CookieOptions {
+export function clearRefreshCookieOptions(attributes: AuthCookieAttributes): CookieOptions {
   return {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
+    secure: attributes.secure,
+    sameSite: attributes.sameSite,
     path: REFRESH_COOKIE_PATH,
   };
 }

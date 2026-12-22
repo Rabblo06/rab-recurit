@@ -389,6 +389,12 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow_app|using=false|check=false',
     "+ policy|upgrade_organisation_step|upgrade_organisation_step_select|r|permissive=true|roles=public|using=((current_setting('rab.upgrade_scope'::text, true) = ANY (ARRAY['upgrade'::text, 'status'::text])) AND ((core.current_org() IS NULL) OR (organisation_id = core.current_org())))|check=",
   ],
+  // #439 Step 9 (SQL-REVIEW §85.8 §8, owner-approved 2026-12-19): the one tenant policy of the NEW table
+  // core.notification_inbox_revision, added only. Owner, FORCE RLS and grants are pinned by the golden posture snapshots and
+  // the migration's own post-condition; no runtime login gains a privilege. Measured on PG16.
+  '1786724385000-NotificationInboxRevision': [
+    '+ policy|notification_inbox_revision|notification_inbox_revision_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
+  ],
   // #432 transactional outbox (SQL-REVIEW §85.9, owner decisions W1 / W2 / W3, 2026-12-19; THREAT-MODEL "Durable off-host
   // audit shipping"): the two policies of the NEW table core.audit_ship_pending, added only — the definer-only permissive
   // policy (CURRENT_USER = rab_secure_owner, true only inside the outbox definers) and the RESTRICTIVE deny-all for the three

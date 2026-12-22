@@ -14912,8 +14912,14 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     `verify-digitalocean.cjs` and `compose-one-image.cjs` refuse an ACL without it, and the CI probe expects NOPERM. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
     QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
     command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
-    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR go through a CI-only `citest`
-    user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app user.
+    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR / CLIENT KILL go through a CI-only
+    `citest` user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app
+    user. CLIENT KILL (owner decision 2026-12-22, H3 (b)) is for `metadata-l1-cache.service.spec`'s server-side
+    `CLIENT KILL TYPE pubsub`; the job's start probe expects `crewflow` to get NOPERM for it, and
+    `tools/check-redis-acl-no-client-kill.cjs` (ci-security) fails if any production or app ACL definition
+    (`docker-compose.production.yml`, both `redis-users.acl.example` files, the staging rehearsal's ACL, or a new
+    unreviewed file that defines Redis users) grants it through `+client|kill`, `+client`, `+@admin`, `+@dangerous`, or
+    `+@all` / `allcommands` without `-@admin -@dangerous` after it, or leaves it granted as the last matching rule.
     In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
     static spec, not the job, is what holds application clients to R7 (it also refuses `new IORedis(` / `new Cluster(`,
     a renamed ioredis import and an explicit `disableClientInfo: false`).
@@ -15007,6 +15013,221 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   CREATEROLE wording is pinned by the rules spec because the CI database carries a valid CREATEROLE mark), `database-boot-gate-rules.spec.ts` (Neon text, denial unchanged),
   `run-prestart-shell-tests.cjs`
   (8l2-8l4: helper waits, helper failure falls back, 0 = no wait).
+
+## 2026-12-21 — Compose split: the bundled db through one allowed `include:`, a standalone external-db file for OpenShip (owner decisions 2026-12-19 compose split 3.1-3.5, audit X14; branch perf/compose-split-v2; no SQL)
+
+- **What:** the bundled PostgreSQL `db` and its data volume moved from `docker-compose.image.yml` and
+  `docker-compose.production.yml` into `docker-compose.bundled-db.yml`, which both pull in with `include:`. New
+  `docker-compose.external-db.yml`: a standalone copy of production.yml without the bundled db (no `include:`, no db, no
+  bundled-db volumes, mounts or network, `CREWFLOW_BUNDLED_DB` the literal `'0'`, no bundled superuser URL), for OpenShip
+  with your own database. The `db` entrypoint (bundled file, dev, QA) refuses `CREWFLOW_BUNDLED_DB` other than exactly `1`
+  first (exit 64), and db renders the switch so the gates can check it equals its replica count. Rendered models of the
+  image and production files are unchanged except db's environment and entrypoint (verified by diffing the old and new
+  `docker compose config` output).
+- **Actor → action → consequence closed:**
+  - a contributor adds an `include:` that pulls a compose file from another directory, an absolute path, a git repository
+    or an OCI artifact (or adds one to any other compose file) → a service or volume the raw-text gates never read joins
+    the deployment. Refused: `scripts/compose-include.cjs` (owner-login gate, text; credential-isolation gate, parser)
+    allows only `include: [docker-compose.bundled-db.yml]` in the short form, only in the image and production files, and
+    the included file may itself hold only `x-logging`, `services.db` and `volumes.crewflow-db-data`, and include nothing.
+    The raw-text checks of the including files run on the included file too.
+  - an operator sets `CREWFLOW_BUNDLED_DB=0` (your own database) on a platform that ignores `deploy.replicas` (OpenShip) →
+    the bundled db would start anyway beside the real database, holding a superuser and a volume nobody watches. The db
+    now refuses before the password check, the lock and the volume (3.2 b); where it does not run (0 replicas) nothing
+    changes.
+  - the OpenShip file drifts from production (a security key, a Redis setting, R6) → production's controls silently
+    missing on the temporary deployment. CI derives the expected file from production.yml and refuses any other content
+    difference (text and parsed YAML), and checks the rendered model (exactly five services, no bundled-db resource,
+    switch 0, R6 off).
+- **Residual risks:**
+  - Compose resolves the include path against the project directory. A deploy run with another `--project-directory`
+    fails to render (fail closed), it never picks up a different file silently unless one with that exact name was put
+    in that directory; the runbooks keep the two files side by side.
+  - `include:` handling on OpenShip is the owner's statement (not re-verified from OpenShip source here). The OpenShip
+    file has no `include:`, so it does not depend on it.
+  - The `include:` scan covers compose files under `packages/`; a compose file elsewhere in the repository is not a
+    deploy file and is not scanned.
+- **SQL:** none.
+- **Tests:** `scripts/compose-include.test.cjs` (each `include:` refusal), `scripts/compose-external-db.test.cjs` (each
+  external-file refusal, standalone render), new denial cases in `compose-owner-login.test.cjs` (the entrypoint switch
+  check, run under a real `sh`; the rendered switch vs replicas), `staging/verify-image-compose.test.cjs`,
+  `compose-one-image.test.cjs` (no db in the external combination), `compose-credential-isolation.test.cjs` (no CA mount
+  without a bundled db).
+
+## 2026-12-19 — BUG-001: one app address — the web app and the API on the same site through the edge Worker (branch fix/bug-001-one-address, PR #441; owner decisions option (c) and audit answers L1 (b), L4; no new or changed SQL)
+- **Problem:** the console (Cloudflare) and the API (OpenShip) were on different sites, so the session and refresh cookies
+  had to be `SameSite=None`. Browsers that block third-party cookies (Safari by default, Firefox strict, Chrome's
+  third-party cookie controls) dropped them: a user signed in and was signed straight back out on the next load. `None`
+  also made every cross-site request carry the session, leaving the Origin check as the only CSRF barrier.
+- **Change (one address):** the console's Cloudflare Worker (`packages/rab-edge`, `run_worker_first` on `/rest` and
+  `/rest/*`) forwards `/rest/v1/*` to the API, so the page and the API share one origin. This release covers the single app
+  address only (L1 (b)); workspace addresses, `WORKSPACE_HOST_ROUTING_ENABLED`,
+  `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED` and `AUTH_LOGIN_HANDOFF_ENABLED` stay off in production and the compose gate
+  that refuses them is unchanged (BUG-002 / L1b). The production web build refuses any `VITE_API_URL` except `/rest/v1`
+  (or unset), so a stray absolute URL cannot bring back the cross-site setup.
+- **Change (trusting the edge):** the Worker sends `X-Forwarded-Host`, appends to `X-Forwarded-For` and adds
+  `X-Crewflow-Proxy-Secret` (`CREWFLOW_EDGE_PROXY_SECRET`, at least 32 characters, held as a Worker secret and an API env
+  var). `EdgeProxyMiddleware` runs before the workspace-host middleware and compares the secret in constant time
+  (sha256 + `timingSafeEqual`): matching secret → forwarded host and client IP are used; no secret header → a direct
+  request, whose forwarded headers are ignored; a wrong or truncated secret → 403 `UNTRUSTED_PROXY` before any route runs,
+  never downgraded to "direct". Production refuses to start without the secret when the build uses `/rest/v1`.
+- **Change (cookies):** default `SameSite=Lax`. `AUTH_COOKIE_SAME_SITE=none` is refused at start-up in production unless
+  `AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE` carries a written reason (20+ characters); the start-up log names the
+  override, never its reason. With `AUTH_COOKIE_HOST_PREFIX_ENABLED=true` production cookies are host-only `__Host-`
+  cookies (Secure, Path=/, no Domain) on the app address; a sibling host cannot plant one.
+- **Change (logging):** every refused Origin is logged once (`TrustedOrigins`), up to 256 distinct origins, each cut to
+  200 characters and JSON-quoted; past the cap one "log is full" line, then nothing per origin. Memory stays bounded
+  whatever an attacker sends.
+- **Change (static front):** the CSP and the other security headers move into the Cloudflare front's `_headers`
+  (`connect-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, nosniff, `X-Frame-Options:
+  DENY`, HSTS, Permissions-Policy, `Referrer-Policy: strict-origin-when-cross-origin`). `vercel.json` no longer rewrites
+  `/rest/*` to `index.html`, so a stale Vercel deploy answers `/rest/v1` with a 404, never a 200 HTML page, and its CSP is
+  `connect-src 'self'` too.
+- **Change (caching, L4):** the Worker adds `Cache-Control: no-store` to a `/rest/*` response only when the API sent no
+  `Cache-Control`; the API's own value (for example `private, no-cache` with an ETag) passes through unchanged, so
+  revalidation and 304s keep working.
+- **Threats considered:** (1) a client forging `X-Forwarded-Host`/`X-Forwarded-For` straight at the API origin: ignored
+  without the secret, refused with a wrong one. (2) Secret leakage: it travels only Worker → API over TLS, is never
+  logged or echoed in an error body, and is masked in CI. (3) CSRF: Lax stops cross-site subresource and POST requests
+  from carrying the session; the Origin check stays as the second barrier (integration abuse tests). (4) An operator
+  re-enabling `None` by habit: start-up refusal without a written reason. (5) Log flooding through random Origins: capped
+  set. (6) A cached authenticated response at the edge or in the browser: `no-store` by default, `private` when the API
+  says so. (7) The API answering on its old address: still possible for direct calls (mobile, server-to-server); cookies
+  issued there are host-only to that address and the web app never uses it.
+- **Tests:** rab-server `edge-proxy.util.spec.ts`, `request-host`/`client-ip` edge specs, `one-address.spec.ts` (secret,
+  build URL, `None` override), `refused-origin-log.spec.ts`, `auth-cookie-same-site.spec.ts`; the integration abuse spec
+  `bug-001-one-address.integration.spec.ts` (forged host without/with wrong secret, cross-site logout/mutation/refresh
+  refused, `__Host-` cookie attributes, legacy cookie name refused, idle and absolute expiry through the edge, the
+  platform admin's 30-minute idle / 24-hour policy); `packages/rab-edge/test/worker.test.mjs` (forwarding, secret,
+  L4 both cases, 304 passthrough); rab-front `production-api-url.spec.ts` and `security-headers.spec.ts`; the live
+  Playwright `one-address-session.spec.ts` in Chromium, Firefox, WebKit and Firefox with third-party cookies blocked
+  (sign-in/reload/sign-out, close and reopen, two tabs, account switch, TOTP second factor).
+- **Residual / trade-offs:** the rollback hatches (`CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE` at build,
+  `AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE` at run time) bring back the cross-site setup on purpose; each needs a
+  written reason and logs a warning. The Origin fallback for direct (non-edge) requests is kept for mobile and tooling.
+  Every user signs in once after the switch (the old cookies were set for the API address). While host routing is off,
+  `X-Forwarded-Host` has no functional effect, so the owner's pre-switch check can only confirm reachability; the client
+  IP on the Devices page after the switch shows whether OpenShip's proxy appends `X-Forwarded-For`. Password reset and
+  e2e-level expiry are not in the live browser run (no worker sends mail there; no database access from the browser
+  process); they are covered at the integration level.
+
+## Step 9 — fewer and slimmer reads on the polled staff endpoints, the pipeline and the dashboard (branch perf/server-bytes-n1, 2026-12-18; runtime SQL only, no migration; SQL in review-perf/step9-sql.md, owner approval pending)
+- **What changed:** `GET /offers/mine` reads only the caller's staff-profile id (was the full row); `GET /attendance/me/active`
+  reads the caller's active attendance id in one statement joined on the caller's own staff profile (was two full-row
+  reads); the offer pipeline reads the server clock, the transaction clock and the venue / role names in one statement and
+  hands the shift row it already loaded (and that transaction's `now()`) to the report loader; the dashboard resolves the
+  staff / venue / shift member-access policies in one pass (`MemberAccessPolicyService.resolveManyTx`, scope resolved once
+  in that call; for a custom member, roles, object rules and field rules read once with `object_key = ANY(...)`) and counts
+  staff total and active in one statement.
+- **Controls kept (five layers):** every guard and every service-level permission check runs as before
+  (`assertPermissionTx` OFFER_RESPOND / ATTENDANCE_CLOCK; SCHEDULE_VIEW / OFFER_WITHDRAW / REPORT_VIEW / OFFER_SEND in the
+  pipeline; the five dashboard flags). The user filter is the verified session's; every table is still read in the caller's
+  tenant transaction under RLS. The report loader still checks the shift's organisation and the caller's ownership
+  (`assertShiftOwned`) on the reused row; a row for another shift id is ignored and the requested id is read again. Member access keeps its rules exactly:
+  every custom role must allow the object (override or the role's baseline), a field is visible only if every role leaves
+  it visible, every role's record filter is ANDed in, and anything unexpected denies; the scope is reused only inside one
+  service call and transaction (no cross-request memo). No response field was removed (each is read by Flutter or iPhone).
+- **Tests:** the existing member-access, dashboard, pipeline, attendance and offer suites (unit + integration) unchanged and
+  passing; the scope / deny rules of `resolveTx` now run through `resolveManyTx`. Added after the security review:
+  `member-access-resolve-many.spec.ts` (the batched result equals the pre-Step-9 per-object algorithm for conflicting role
+  overrides, one-role field overrides, record filters, rules of other objects, no roles, no workspace, non-delegated
+  scopes, duplicate keys) and `shift-report-loaded-shift.spec.ts` (a reused row from another organisation or outside the
+  caller's scope is a 404 before anything else is read; a row for another id is ignored and the requested id re-read).
+
+## Step 9 — the web query cache belongs to one signed-in identity (branch perf/web-query-cache-identity, 2026-12-18; client only, no SQL, no server change)
+- **What changed:** `rab-front` binds its one `QueryClient` to the session store (`shared/lib/query-cache-scope.ts`,
+  wired in `App.tsx`). Whenever the signed-in user id changes from one account to another, or to signed out, on any path
+  (a background refresh that finds another account on the shared cookie, a session that ends, an explicit sign-out), the
+  whole cache (queries and mutations) is emptied synchronously, before React renders again. In-flight reads are cancelled
+  and their answers dropped.
+- **Actor -> action -> consequence considered:** person B signs in on a browser where person A's tab is still open ->
+  A's tab picks up B's session on a path that does not reload (a cookie identity re-check or token refresh; the
+  cross-tab broadcast already reloads the page) -> before this, only the explicit sign-out/sign-in screens called
+  `qc.clear()`, so A's cached rows (staff, payroll, notifications) could be rendered next to B's identity until each
+  query refetched. Now the cache is empty before the next render, and a read started for A that answers late never
+  lands in the cache (tests). The server already refuses every request outside B's own scope; this closes only the
+  client-side display gap.
+- **Workspace:** the workspace is the host; moving to another workspace is always a full page load on another origin,
+  and the cache is in memory only (never persisted), so a cached row cannot cross workspaces.
+- **Not changed:** the cache never controls access (the server authorises every request); the first sign-in of a page
+  load keeps the public reads made before it (workspace host, sign-in configuration) and the `['me']` value seeded for
+  that same user. After that first identity, every change clears, signed out -> signed in included (security review: a
+  read sent while signed out could have gone out on another person's cookie). Residual (review, info): component-local
+  state (an open drawer, a form) is not reset by an in-tab identity change; the cross-tab path reloads the page. Polling stays paused in hidden tabs (TanStack `refetchIntervalInBackground: false`, the shared
+  `pollingOptions` policy).
+- **Tests:** `shared/lib/query-cache-scope.spec.ts` (same-identity refresh keeps the cache; another account or sign-out
+  empties queries and mutations; a late answer for the previous account never lands; unbinding stops it).
+
+## Step 9 — notification inbox revision, unread-badge cache and conditional GET (branch perf/notif-revision-etag, 2026-12-18; core migration NotificationInboxRevision1786724385000; SQL in review-perf/step9-sql.md, owner approval pending)
+- **What changed:** `core.notification_inbox_revision` (one row per organisation + user, `revision bigint`) goes up by one in
+  the SAME transaction as every INSERT into / UPDATE of `core.notification`. `GET /notifications` and
+  `GET /notifications/unread-count` return an ETag built from it and answer `If-None-Match` with 304 after a primary-key
+  read, without building the list or the count. `GET /notifications/unread-count` can answer from Redis
+  (`NOTIFICATION_UNREAD_CACHE_ENABLED`, default off).
+- **Table (layers 3-5):** ENABLE + FORCE RLS in the creating migration, owner `crewflow`, one policy
+  `organisation_id = core.current_org()` USING + WITH CHECK; `crewflow_app`: SELECT, INSERT (organisation_id, user_id),
+  UPDATE (revision, updated_at) only, no DELETE / TRUNCATE. Zero rows with no tenant context; another organisation reads
+  nothing, its INSERT is refused (42501) and its UPDATE touches nothing (integration test). The bump triggers are SECURITY
+  INVOKER (never a definer), so they write only as the session's own role under that policy.
+- **Concurrency:** statement-level triggers record the touched inboxes in a transaction-local setting (a rolled-back
+  savepoint or transaction undoes it); a deferred constraint trigger bumps them once, sorted, at COMMIT. No lock is taken
+  before commit, so two notifiers in opposite order cannot deadlock (integration test) and no long queue forms on a busy
+  inbox.
+- **Deleted recipient (fail-safe, found by CI):** a user or organisation deleted later in the same transaction as a
+  notification to it (the notification goes by ON DELETE CASCADE) used to fail the whole COMMIT on this table's foreign
+  key. Effect: a deletion or a worker cancel that shared a transaction with a notify was rolled back. The flush now
+  catches only `foreign_key_violation` and then upserts pair by pair, same order, skipping the gone ones. Nothing else is
+  caught. A skipped pair has no inbox left to cache. Test: "a recipient deleted later in the same transaction never
+  fails the COMMIT" (integration), plus the rab-worker deletion-safety abuse case. A forged other-organisation pair
+  still fails the COMMIT with 42501 (abuse test).
+  - Review residuals (low, kept): the fallback opens one subtransaction per pair, so a batch of more than 64 pairs with
+    a deleted recipient overflows the subtransaction cache until commit. An organisation delete racing a notifier can
+    deadlock at commit, which existed before this change; PostgreSQL aborts one side, so it fails closed. A pending pair
+    for a user that does not exist used to abort the commit and is now skipped silently, which also removes a weak
+    "does this user id exist anywhere" oracle.
+- **ETag (actor -> action -> consequence considered):** another user replaying a captured tag -> the tag is a SHA-256 of
+  environment, the verified session's organisation, workspace and user (and the Admin-Inspect admin), endpoint and
+  revision, so it never matches their own inbox -> 200 with their own data (test: same organisation and another one). A
+  revoked session -> the guards run first -> 401, never 304 (test). A stale cache in a shared proxy -> `Cache-Control:
+  private, no-cache` (never stored by a shared cache, always revalidated) and `Vary: Authorization, Cookie`. A 304 carries
+  no body, so `If-None-Match: *` (honoured, as RFC 9110 and Express already do) reveals nothing. The revision is read
+  BEFORE the body, so a tag can only be older than its body (one extra 200), never newer (a frozen list).
+- **Unread cache:** key `crewflow:{env}:notifunread:{org}:{workspace|none}:{user}:r{revision}`, built only from the
+  verified session and the revision read in the caller's tenant transaction; TTL 300 s as a backstop. A late fill from an
+  older revision is refused by a Lua high-water check (test). The value is a badge number for the caller's own inbox: it
+  never grants or denies anything; a miss, a malformed value, Redis down or the flag off reads PostgreSQL (test with
+  Redis failing). Request-path Redis client (one retry, no offline queue, 150 ms timeout). Residual: someone who can write
+  to Redis can change a badge number (no MAC: display data only, the list itself always comes from PostgreSQL).
+- **Residual / follow-up:** a notification DELETE path does not exist today; one added later MUST add a DELETE trigger, or
+  the list ETag would keep answering 304 for a changed list (stated in the migration). `notifunread` goes on the
+  `cache:flush` allow-list once #430 merges (owner decision 5a).
+- **Security review (separate reviewer, 2026-12-18): no critical / high / medium; three low residuals, kept and stated:**
+  - `SET CONSTRAINTS ... IMMEDIATE` (or a disabled trigger) in a transaction that writes notifications would skip the
+    bump (the deferred flush then fires before the statement trigger records the inbox), leaving a stale 304 until the
+    next write. No runtime code does it; `notification-inbox-revision-guard.spec.ts` fails the build if any source adds
+    `SET CONSTRAINTS`, and a disabled trigger shows in the semantic posture goldens (enabled state per core trigger).
+  - The bump runs at COMMIT under the session's own tenant binding (SECURITY INVOKER, WITH CHECK): a transaction that
+    writes notifications for organisation A and is re-bound to another organisation before COMMIT fails the whole commit
+    (fails closed, an availability coupling). Rule: notifications are committed under their own organisation binding;
+    no notification writer re-binds today. The pending list is a string, so one transaction notifying thousands of
+    distinct users costs O(n^2) string work (sub-second at 5,000).
+  - DELETE / TRUNCATE are not tracked (above). Not added now: a DELETE trigger would also fire inside the user /
+    organisation cascades, and its deferred bump would then insert a revision row for a user or organisation deleted in
+    the same transaction (a foreign-key failure that would block the deletion). A future purge adds a bump that skips
+    deleted owners, with its own SQL review.
+- **Owner pre-merge conditions (§85.8), proven by tests (2026-12-22):**
+  - (1) DELETE, proof route: `notification-delete-paths.spec.ts` fails the build if any runtime source (rab-server incl.
+    migrations and CLI, rab-worker, tools, rab-docker) deletes or truncates `core.notification` directly (raw SQL, TypeORM
+    delete/remove, query builders, repositories); `notification-inbox-revision-delete-proof.integration.spec.ts` checks on
+    a migrated database that both tables cascade from the same two parents (user, organisation), that no function, rule
+    or DELETE trigger touches `core.notification`, and that a user delete removes the notifications and the revision row
+    together.
+  - (2) Idle: `platform-admin-idle-30min.integration.spec.ts` shows, for a platform administrator on the web, Flutter and
+    Swift header sets, that background polls, 304 replies, the SSE connect and heartbeat, and a token refresh leave
+    `idle_expires_at` unchanged; one real action extends it by exactly 30 minutes; after 30 idle minutes every request,
+    the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
+    background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
+    guard runs before the handler).
 
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 

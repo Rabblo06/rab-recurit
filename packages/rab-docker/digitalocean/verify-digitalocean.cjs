@@ -43,6 +43,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseEnvText, lintEnvText } = require('../scripts/compose-owner-login.cjs');
+const { stageIncludedFiles, BUNDLED_DB_FILE } = require('../scripts/compose-include.cjs');
 
 const DOCKER_DIR = path.resolve(__dirname, '..');
 const IMAGE_FILE = path.join(DOCKER_DIR, 'docker-compose.image.yml');
@@ -593,6 +594,10 @@ function render({ composeEnvText = null, composeEnvPath = null, files = [IMAGE_F
   try {
     const project = path.join(tmp, 'project');
     fs.mkdirSync(project);
+    // Compose split (owner decisions 2026-12-19, 3.1): image.yml includes docker-compose.bundled-db.yml from the project
+    // directory (with your own database it has 0 replicas). A weakened copy under test brings its own copy when it has one.
+    const sibling = path.join(path.dirname(files[0]), BUNDLED_DB_FILE);
+    stageIncludedFiles(project, fs.existsSync(sibling) ? sibling : undefined);
     let envFile = composeEnvPath;
     if (!envFile) {
       envFile = path.join(tmp, 'compose.env');

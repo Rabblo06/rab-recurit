@@ -1001,16 +1001,22 @@ export class AttendanceService {
         maxAgeSeconds: this.env.get('LOCATION_EVIDENCE_MAX_AGE_SECONDS'),
         maxFutureSkewSeconds: this.env.get('LOCATION_EVIDENCE_MAX_FUTURE_SKEW_SECONDS'),
       };
-      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId } });
-      if (!staffProfile) return { attendance: null, serverNow, clockInEarlyMinutes, locationEvidence };
       // "Currently on shift" — on_break is never written by this feature's
       // own code (no staff-facing break button — see the class doc comment)
       // but is included for correctness alongside clocked_in, matching the
       // same future-proofing as the `attendance_one_active_per_staff` index.
-      const attendance = await manager.findOne(Attendance, {
-        where: { staffProfileId: staffProfile.id, status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]) },
-      });
-      return { attendance: attendance ? await this.loadSummary(manager, attendance.id) : null, serverNow, clockInEarlyMinutes, locationEvidence };
+      // Step 9: the caller's own staff profile and its active attendance, ids only, in one statement (was two full-row
+      // reads, ~3.7 KB of unused columns per 30 s poll). Same rows: no staff profile ⇒ no row ⇒ null, as before; both
+      // tables still read under the caller's tenant context / RLS, and the user filter is the verified session's.
+      const active = await manager
+        .createQueryBuilder(Attendance, 'a')
+        .select('a.id', 'id')
+        .innerJoin(StaffProfile, 'sp', 'sp.id = a.staff_profile_id')
+        .where('sp.user_id = :userId', { userId: ctx.userId })
+        .andWhere('a.status IN (:...statuses)', { statuses: [AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK] })
+        .limit(1)
+        .getRawOne<{ id: string }>();
+      return { attendance: active ? await this.loadSummary(manager, active.id) : null, serverNow, clockInEarlyMinutes, locationEvidence };
     });
   }
 

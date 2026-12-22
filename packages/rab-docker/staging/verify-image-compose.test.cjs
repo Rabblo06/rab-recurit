@@ -330,6 +330,8 @@ const NO_PASSWORD_BUNDLED_URL = 'postgresql://postgres:@db:5432/crewflow?sslmode
  */
 const bundledDb = (replicas, { admin, app, password = true } = {}) => (v) => {
   v.services.db.deploy = { ...v.services.db.deploy, replicas };
+  // Compose split 3.2 b: the db renders the same CREWFLOW_BUNDLED_DB variable (its entrypoint refuses anything but 1).
+  v.services.db.environment.CREWFLOW_BUNDLED_DB = String(replicas);
   // db-harden (owner decision 2026-11-18, M1) renders db-setup's database settings from the same compose.env variables.
   for (const admin_ of ['db-setup', 'db-harden']) {
     const e = v.services[admin_].environment;
@@ -368,6 +370,11 @@ test('DENIAL environment mode (owner decision 2026-11-18): password rules, an ad
   // PG_DATABASE_APP_PASSWORD unset for the bundled db: the rendered crewflow_owner URL has an empty password.
   assertRefused(deployed(bundledDb(1, { app: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full' })), /db-setup: PG_DATABASE_URL: has no password/);
   assertRefused(deployed((v) => { v.services['db-setup'].environment.CREWFLOW_BUNDLED_DB = '0'; }), /db-setup: CREWFLOW_BUNDLED_DB differs from db's replica count/);
+  // Owner decision 2026-12-19 (compose split 3.2 b): the db's own switch renders exactly its replicas, and is never missing.
+  assertRefused(deployed((v) => { v.services.db.environment.CREWFLOW_BUNDLED_DB = '0'; }), /db: CREWFLOW_BUNDLED_DB renders 0 but deploy.replicas is 1/);
+  assertRefused(deployed((v) => { bundledDb(0, { app: EXTERNAL_OWNER_URL, password: false })(v); v.services.db.environment.CREWFLOW_BUNDLED_DB = '1'; }), /db: CREWFLOW_BUNDLED_DB renders 1 but deploy.replicas is 0/);
+  assertRefused(deployed((v) => { delete v.services.db.environment.CREWFLOW_BUNDLED_DB; }), /db: CREWFLOW_BUNDLED_DB is not set/);
+  assertRefused(deployed((v) => { v.services.db.environment.CREWFLOW_BUNDLED_DB = 'yes'; }), /db: CREWFLOW_BUNDLED_DB must render 0 or 1/);
   for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', 'CREWFLOW_BUNDLED_DB', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']) {
     assertRefused(deployed((v) => { delete v.services['db-setup'].environment[key]; }), new RegExp(`db-setup: ${key} is missing in the deployed model`));
   }

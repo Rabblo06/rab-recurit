@@ -250,6 +250,10 @@
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },
     {
+      "key": "core.notification_inbox_revision(organisation_id) -> core.organisation",
+      "reason": "new in NotificationInboxRevision1786724385000 (#439, owner-approved 2026-12-19, SQL-REVIEW §85.8 §8b): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision); the primary key leads with user_id for the user-delete cascade"
+    },
+    {
       "key": "core.notification_preference(organisation_id) -> core.organisation",
       "reason": "pre-existing on 2026-11-21 (index-fix list): organisation-delete cascade child; organisations are rarely deleted (index-fix L6, owner decision)"
     },

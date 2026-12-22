@@ -14,6 +14,7 @@ import { InvitationRateLimitService } from '../../engine/core-modules/rate-limit
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { Organisation } from '../../modules/identity/entities';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -93,7 +94,7 @@ describeIfDb('Members: custom workspace roles, email-first invitations, member a
     });
     // Fresh rate-limit state for this run (the suite's own Redis DB; keys are namespaced to invite-rate only).
     const redis = new Redis(process.env.REDIS_URL!);
-    const keys = await redis.keys('crewflow:test:invite-rate:*');
+    const keys = await scanKeys(redis, 'crewflow:test:invite-rate:*'); // SCAN: the restricted crewflow user may not run KEYS
     if (keys.length) await redis.del(...keys);
     await redis.quit();
 

@@ -127,6 +127,9 @@ jobs:
               # Owner answers 2026-12-19 (R1/R2/R7): ci-worker's restricted-redis-acl job starts the production rab-redis from
               # these files; a change to them must run it.
               - 'packages/rab-docker/docker-compose.production.yml'
+              # Compose split (owner decisions 2026-12-19, 3.1): production.yml includes this file, so it is part of the
+              # render that job takes rab-redis from.
+              - 'packages/rab-docker/docker-compose.bundled-db.yml'
               - 'packages/rab-docker/scripts/ci-restricted-redis.cjs'
               - 'packages/rab-docker/scripts/compose-one-image.cjs'
               - 'packages/rab-docker/digitalocean/verify-digitalocean.cjs'
@@ -178,3 +181,6 @@ jobs:
               - 'package.json'
               - 'yarn.lock'
               - 'nx.json'
+              # BUG-001: the edge Worker (and its unit tests, run by ci-e2e's spec-coverage job; the live single stack serves
+              # the web app through it).
+              - 'packages/rab-edge/**'
