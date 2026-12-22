@@ -147,6 +147,44 @@ structural changes.
     boundary: the owner login can act as `crewflow` anyway. Any other
     session-level SET ROLE needs its own SECURITY TRADE-OFF review and an
     entry here.
+  - **TO-1 (owner decision 2026-12-17, auth-cache layer 1):** G-09 layer 2,
+    the per-transaction role reset, is folded into the binding statement
+    instead of a separate `RESET ROLE`. Every TenantContextService binder
+    and the auth snapshot's membership bind still reset and check the role.
+    ```
+    SECURITY TRADE-OFF (TO-1)
+    Decision:   G-09 layer 2 is set_config('role', NULL, true) inside the
+                binding SELECT (a fenced OFFSET 0 subquery). The outer query
+                then reads current_user / session_user, and the transaction
+                fails closed (TenantSessionRoleError) if they differ. NULL
+                is set_config's reset request: the role returns to its
+                DEFAULT exactly as RESET ROLE did, so a login started with
+                another role (-c role=..., ALTER ROLE ... SET role) is still
+                refused ('none' would have run it as the login itself).
+    Reason:     Saves one round trip per tenant transaction (two per request).
+    Risk:       The reset is transaction-local. A poisoned session-level role
+                is back on the connection after COMMIT or ROLLBACK. Layer 1
+                (RESET ROLE on every pool checkout) is what cleans the
+                connection. Each tenant transaction resets again. If
+                PostgreSQL ever read current_user before the inner
+                set_config, the check sees the un-reset role and refuses
+                (availability, never escalation).
+    Mitigation: Layer 1 (session-role-reset.ts) still resets on every
+                checkout and now fails closed: if that reset fails, the
+                client is ended before the caller's first statement and
+                dropped by the pool (lead decision 2026-12-17). The
+                current_user = session_user check is unchanged.
+                Poisoned-connection tests (tenant-context-framing,
+                auth-security-snapshot, checkout-role-reset-fail-closed
+                integration specs) run in CI on PG 16, 17 and 18
+                (ci-twenty-tests "TO-1 role reset" step). They cover every binder
+                shape, the M2 statement, and the reverts after COMMIT and
+                ROLLBACK. Measured identical on PG 16.15, 17.12 and 18.6. If a
+                version behaves differently, that version keeps the separate
+                statement.
+    Reversal:   Send RESET_ROLE_SQL before the bind again and drop
+                TX_ROLE_RESET_ITEM (tenant-context.service.ts).
+    ```
 - **New database objects are owned by a schema role, never by the login.**
   - Tables, functions and schemas belong to `crewflow` (through
     `withCrewflowCoreCreate`) or `rab_secure_owner`.

@@ -27,6 +27,28 @@ export interface QueueCounts {
   delayed: number;
 }
 
+/**
+ * Step 6: the age in seconds of the oldest job waiting in a queue (null when nothing waits or the job hash has no
+ * timestamp). BullMQ pushes a new job on the LEFT of `wait` (LPUSH, FIFO) and its Workers take from the RIGHT, so the oldest
+ * waiting job id is `LINDEX wait -1` (or `paused -1` when the queue is paused); its `timestamp` field is the enqueue time in
+ * ms. Two read-only commands per queue; a job that is taken between the two reads is simply not reported (null).
+ */
+export async function oldestWaitingAgeSeconds(client: HealthRedisReader, queue: HealthQueueRef, nowMs: number): Promise<number | null> {
+  const key = (suffix: string) => `${queue.prefix}:${queue.name}:${suffix}`;
+  const id = (await client.lindex(key('wait'), -1)) ?? (await client.lindex(key('paused'), -1));
+  if (!id) return null;
+  const timestamp = Number(await client.hget(key(id), 'timestamp'));
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+  return Math.max(0, Math.round((nowMs - timestamp) / 1000));
+}
+
+/** Seconds as a short operator-facing duration. */
+export function formatAge(seconds: number): string {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 7_200) return `${Math.round(seconds / 60)} min`;
+  return `${Math.round(seconds / 3_600)} h`;
+}
+
 export async function readQueueCounts(client: HealthRedisReader, queue: HealthQueueRef): Promise<QueueCounts> {
   const key = (suffix: string) => `${queue.prefix}:${queue.name}:${suffix}`;
   const [wait, paused, prioritized, active, delayed, failed] = await Promise.all([
@@ -49,17 +71,36 @@ export function heartbeatAgeSeconds(value: string | null, nowMs: number): number
 
 export async function workerIndicator(
   client: HealthRedisReader,
-  input: { heartbeatKey: string; heartbeatTtlSeconds: number; queues: readonly HealthQueueRef[]; nowMs?: () => number },
+  input: {
+    heartbeatKey: string;
+    heartbeatTtlSeconds: number;
+    queues: readonly HealthQueueRef[];
+    nowMs?: () => number;
+    /** Step 6: the BullMQ Redis (REDIS_QUEUE_URL) the queue keys are read from; the heartbeat stays in `client` (REDIS_URL). */
+    queueClient?: HealthRedisReader;
+  },
 ): Promise<AdminHealthCard> {
-  const [beat, counts] = await Promise.all([client.get(input.heartbeatKey), Promise.all(input.queues.map((q) => readQueueCounts(client, q)))]);
-  const age = heartbeatAgeSeconds(beat, (input.nowMs ?? Date.now)());
+  const now = (input.nowMs ?? Date.now)();
+  const queueClient = input.queueClient ?? client;
+  const [beat, counts, oldest] = await Promise.all([
+    client.get(input.heartbeatKey),
+    Promise.all(input.queues.map((q) => readQueueCounts(queueClient, q))),
+    Promise.all(input.queues.map((q) => oldestWaitingAgeSeconds(queueClient, q, now))),
+  ]);
+  const age = heartbeatAgeSeconds(beat, now);
   const totals = counts.reduce((t, c) => ({ failed: t.failed + c.failed, waiting: t.waiting + c.waiting }), { failed: 0, waiting: 0 });
-  const queueText = `${totals.failed} failed · ${totals.waiting} waiting across ${input.queues.length} queue${input.queues.length === 1 ? '' : 's'}`;
+  const oldestOverall = oldest.reduce<number | null>((max, a) => (a !== null && (max === null || a > max) ? a : max), null);
+  const queueText = `${totals.failed} failed · ${totals.waiting} waiting across ${input.queues.length} queue${input.queues.length === 1 ? '' : 's'}${
+    oldestOverall !== null ? ` · oldest waiting ${formatAge(oldestOverall)}` : ''
+  }`;
   const facts = [
     { label: 'Heartbeat', value: age === null ? 'Not seen' : `${age} s ago${age > input.heartbeatTtlSeconds ? ' (stale)' : ''}` },
+    { label: 'Oldest waiting job', value: oldestOverall === null ? 'None waiting' : formatAge(oldestOverall) },
     ...input.queues.map((q, i) => ({
       label: q.name,
-      value: `${counts[i]!.failed} failed · ${counts[i]!.waiting} waiting · ${counts[i]!.prioritized} prioritized · ${counts[i]!.active} active · ${counts[i]!.delayed} delayed`,
+      value: `${counts[i]!.failed} failed · ${counts[i]!.waiting} waiting · ${counts[i]!.prioritized} prioritized · ${counts[i]!.active} active · ${counts[i]!.delayed} delayed${
+        oldest[i] !== null ? ` · oldest waiting ${formatAge(oldest[i]!)}` : ''
+      }`,
     })),
   ];
   if (age === null) return { key: 'worker', status: 'unavailable', detail: `No worker heartbeat seen. · ${queueText}`, latencyMs: null, facts };

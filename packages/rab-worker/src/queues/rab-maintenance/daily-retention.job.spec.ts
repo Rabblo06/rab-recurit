@@ -1,6 +1,11 @@
 import { DataSource } from 'typeorm';
 
+import { securityAuditSinkConfig } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
+
 import {
+  auditShipPurgeEnabled,
+  AUDIT_SHIP_PURGE_BATCH,
+  AUDIT_SHIP_PURGE_MAX_BATCHES,
   capScaleFor,
   DAILY_RETENTION_CAPPED_WARN_RUNS,
   DAILY_RETENTION_STEP_BUDGET_MS,
@@ -15,6 +20,7 @@ import {
   errorLabelOf,
   reportDailyRetentionResult,
   resolveDailyRetentionConfig,
+  runAuditShipUnshippedPurge,
   runDailyRetentionCycle,
 } from './daily-retention.job';
 import { runOutboxRetentionCycle } from './outbox-retention.job';
@@ -78,6 +84,7 @@ describe('daily retention job (idle-quiet E)', () => {
       ['oauth-transaction-state', 'ran', 'purge'],
       ['outbox', 'ran', 'purge'],
       ['ai-conversations', 'ran', 'purge'],
+      ['audit-ship-unshipped', 'skipped', undefined],
     ]);
     // Batches: 1 000 token rows per call; the outbox step keeps OUTBOX_RETENTION_BATCH_SIZE; every step gets the same pause.
     expect(runTokenCleanup).toHaveBeenCalledWith(deps.runtimeDataSource, { batchSize: TOKEN_CLEANUP_BATCH, pauseMs: 200, sleep });
@@ -93,6 +100,7 @@ describe('daily retention job (idle-quiet E)', () => {
       'daily retention: step oauth-transaction-state deleted: oauth_transaction_state=7 batches=1',
       'daily retention: step outbox deleted: email_outbox=10 push_delivery=0 realtime_event=2 worker_event=3',
       'daily retention: step ai-conversations deleted: ai_conversation=4 ai_usage=1',
+      'daily retention: step audit-ship-unshipped skipped (disabled)',
     ]);
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -108,6 +116,7 @@ describe('daily retention job (idle-quiet E)', () => {
     expect(result.steps.slice(2).map((s) => [s.step, s.status, s.skipped])).toEqual([
       ['outbox', 'skipped', 'disabled'],
       ['ai-conversations', 'skipped', 'disabled'],
+      ['audit-ship-unshipped', 'skipped', 'disabled'],
     ]);
     const log = logger();
     reportDailyRetentionResult(result, log);
@@ -138,12 +147,93 @@ describe('daily retention job (idle-quiet E)', () => {
       ['oauth-transaction-state', 'failed', 'SQLSTATE 08006'],
       ['outbox', 'failed', 'TypeError'],
       ['ai-conversations', 'ran', undefined],
+      ['audit-ship-unshipped', 'skipped', undefined],
     ]);
     const log = logger();
     expect(() => reportDailyRetentionResult(result, log)).toThrow('daily retention: 3 step(s) failed: auth-tokens, oauth-transaction-state, outbox (details in the worker log)');
     const printed = JSON.stringify([log.log.mock.calls, log.warn.mock.calls, log.error.mock.calls]);
     expect(printed).not.toMatch(/secret-host|example\.test|boom/);
     expect(log.log).toHaveBeenCalledWith('daily retention: step ai-conversations deleted: ai_conversation=4 ai_usage=1');
+  });
+
+  it('#432 O5 (a): the audit-ship purge step runs only when the sink is none (auditShipPurge), capped per run, isolated', async () => {
+    const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 1500, batches: 2, capped: false });
+    const { deps, sleep } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
+    const off = await runDailyRetentionCycle(deps, config());
+    expect(runAuditShipPurge).not.toHaveBeenCalled();
+    expect(off.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'skipped', skipped: 'disabled', rows: {} });
+
+    const on = await runDailyRetentionCycle(deps, config({ auditShipPurge: true, capScale: 24 }));
+    expect(runAuditShipPurge).toHaveBeenCalledWith(deps.runtimeDataSource, { pauseMs: 200, sleep, maxBatches: AUDIT_SHIP_PURGE_MAX_BATCHES * 24 });
+    expect(on.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'ran', mode: 'purge', rows: { audit_ship_pending: 1500 }, batches: 2, capped: false });
+    const log = logger();
+    reportDailyRetentionResult(on, log);
+    expect(log.log).toHaveBeenCalledWith('daily retention: step audit-ship-unshipped deleted: audit_ship_pending=1500 batches=2');
+
+    runAuditShipPurge.mockRejectedValue(Object.assign(new Error('x@secret'), { code: '42501' }));
+    const failed = await runDailyRetentionCycle(deps, config({ auditShipPurge: true }));
+    expect(failed.steps.slice(0, 4).every((s) => s.status === 'ran')).toBe(true);
+    expect(failed.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'failed', rows: {}, error: 'SQLSTATE 42501' });
+  });
+
+  // §85.9a item 4 (owner, 20 Dec): step 5 is skipped whenever CREWFLOW_AUDIT_SINK is not none. Each case also checks the
+  // Worker's decision against the server's own sink parser: runs only where the parser accepts the env AND says `none`.
+  const parserSaysNone = (env: Record<string, string>) => {
+    try {
+      return securityAuditSinkConfig(env).mode === 'none';
+    } catch {
+      return false;
+    }
+  };
+  it.each([
+    ['stdout', { CREWFLOW_AUDIT_SINK: 'stdout' }],
+    ['file', { CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/var/log/crewflow-audit.jsonl' }],
+    ['file without its path (does not validate)', { CREWFLOW_AUDIT_SINK: 'file' }],
+    ['an unknown value (does not validate)', { CREWFLOW_AUDIT_SINK: 'syslog' }],
+    ['a differently cased none (does not validate)', { CREWFLOW_AUDIT_SINK: 'NONE' }],
+    ['none with surrounding spaces (does not validate)', { CREWFLOW_AUDIT_SINK: ' none' }],
+    ['stdout in production', { CREWFLOW_AUDIT_SINK: 'stdout', NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'refuse' }],
+    ['none in production (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', NODE_ENV: 'production' }],
+    ['unset in production (does not validate)', { RAB_RUNTIME_ENV: 'production' }],
+    ['none with a stray sink file (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FILE: '/tmp/x' }],
+    ['none with an invalid failure policy (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FAILURE: 'ignore' }],
+  ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 is skipped and the purge never called when the sink is %s', async (_label, env) => {
+    const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 1, batches: 1, capped: false });
+    const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
+    expect(parserSaysNone(env)).toBe(false);
+    const enabled = auditShipPurgeEnabled(env);
+    expect(enabled).toBe(false);
+    const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
+    expect(runAuditShipPurge).not.toHaveBeenCalled();
+    expect(result.steps[4]).toEqual({ step: 'audit-ship-unshipped', status: 'skipped', skipped: 'disabled', rows: {} });
+  });
+
+  it.each([
+    ['none', { CREWFLOW_AUDIT_SINK: 'none' }],
+    ['unset (the sink rule: unset = none)', {}],
+    ['empty (the sink rule: empty = none)', { CREWFLOW_AUDIT_SINK: '' }],
+    ['none with failure policy log', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FAILURE: 'log' }],
+  ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 runs, and calls the purge once, only when the sink is %s', async (_label, env) => {
+    const runAuditShipPurge = jest.fn().mockResolvedValue({ purged: 3, batches: 1, capped: false });
+    const { deps } = depsWith({ runAuditShipPurge: runAuditShipPurge as unknown as typeof runAuditShipUnshippedPurge });
+    expect(parserSaysNone(env)).toBe(true);
+    const enabled = auditShipPurgeEnabled(env);
+    expect(enabled).toBe(true);
+    const result = await runDailyRetentionCycle(deps, config({ auditShipPurge: enabled }));
+    expect(runAuditShipPurge).toHaveBeenCalledTimes(1);
+    expect(result.steps[4]).toMatchObject({ step: 'audit-ship-unshipped', status: 'ran', rows: { audit_ship_pending: 3 } });
+  });
+
+  it('#432 runAuditShipUnshippedPurge: bounded batches through the definer only; stops when a batch comes back short, or at its cap', async () => {
+    const calls: Array<[string, unknown[]]> = [];
+    const counts = [AUDIT_SHIP_PURGE_BATCH, AUDIT_SHIP_PURGE_BATCH, 7];
+    const ds = { query: jest.fn(async (sql: string, params: unknown[]) => (calls.push([sql, params]), [{ n: String(counts.shift() ?? 0) }])) } as unknown as DataSource;
+    const sleep = jest.fn().mockResolvedValue(undefined);
+    expect(await runAuditShipUnshippedPurge(ds, { pauseMs: 200, sleep, maxBatches: 10 })).toEqual({ purged: 2 * AUDIT_SHIP_PURGE_BATCH + 7, batches: 3, capped: false });
+    expect(calls).toEqual(Array.from({ length: 3 }, () => ['SELECT core.audit_ship_pending_purge_unshipped($1) AS n', [AUDIT_SHIP_PURGE_BATCH]]));
+    expect(sleep).toHaveBeenCalledTimes(2);
+    const full = { query: jest.fn(async () => [{ n: AUDIT_SHIP_PURGE_BATCH }]) } as unknown as DataSource;
+    expect(await runAuditShipUnshippedPurge(full, { pauseMs: 0, sleep, maxBatches: 2 })).toEqual({ purged: 2 * AUDIT_SHIP_PURGE_BATCH, batches: 2, capped: true });
   });
 
   it('a token step failure inside the token cycle (Q2 isolation) is reported per step with its SQLSTATE only', async () => {

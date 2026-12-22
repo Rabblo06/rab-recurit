@@ -34,8 +34,19 @@ const iso = (value: Date | string): string | null => {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
 
+/**
+ * Owner decision 3a: how a consumer de-duplicates. Every event carries the id of the durable row it was built from
+ * (`detail.auditLogId` / `detail.loginHistoryId`); the live copy and the sweep's re-ship of the same row carry the SAME id,
+ * and the re-ship also says `detail.reshipped: true`. The sink (stdout, append-only) keeps both lines: it tolerates
+ * duplicates, and the collector dedupes by that id.
+ */
+export interface SecurityEventShipOptions {
+  /** True for the durable sweep's copy (audit-ship sweep in the Worker). */
+  reshipped?: boolean;
+}
+
 /** The sink event for a committed audit row, or null when its action is not in the security catalogue. */
-export function buildAuditRowSecurityEvent(row: AuditLogShippingRow, processLabel: string): SecurityAuditEvent | null {
+export function buildAuditRowSecurityEvent(row: AuditLogShippingRow, processLabel: string, options: SecurityEventShipOptions = {}): SecurityAuditEvent | null {
   const classification = classifyAuditAction(row.action);
   if (!classification) return null;
   const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata) ? (row.metadata as Record<string, unknown>) : {};
@@ -54,6 +65,7 @@ export function buildAuditRowSecurityEvent(row: AuditLogShippingRow, processLabe
       entityType: row.entity_type,
       entityId: row.entity_id,
       metadata,
+      ...(options.reshipped ? { reshipped: true } : {}),
     },
   };
 }
@@ -102,12 +114,15 @@ export function maskEmailForAudit(raw: unknown): string {
   return `${Array.from(local)[0]}***@${domain.slice(0, 128)}`;
 }
 
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export type LoginFailureReason = 'invalid_credentials' | 'ambiguous_accounts' | 'provider_sign_in_refused';
 
 /** The pre-authentication login failure: no organisation, no user id (the response is uniform; so is this event). */
 export function buildLoginFailedSecurityEvent(
-  input: { email: unknown; reason: LoginFailureReason; provider: string; detailReason?: string; occurredAt?: number },
+  input: { email: unknown; reason: LoginFailureReason; provider: string; detailReason?: string; occurredAt?: number; loginHistoryId?: string },
   processLabel: string,
+  options: SecurityEventShipOptions = {},
 ): SecurityAuditEvent {
   return {
     type: LOGIN_FAILED_EVENT_TYPE,
@@ -123,6 +138,8 @@ export function buildLoginFailedSecurityEvent(
       provider: String(input.provider).slice(0, 32),
       email: maskEmailForAudit(input.email),
       ...(typeof input.occurredAt === 'number' && Number.isFinite(input.occurredAt) ? { occurredAt: new Date(input.occurredAt).toISOString() } : {}),
+      ...(typeof input.loginHistoryId === 'string' && UUID_SHAPE.test(input.loginHistoryId) ? { loginHistoryId: input.loginHistoryId.toLowerCase() } : {}),
+      ...(options.reshipped ? { reshipped: true } : {}),
     },
   };
 }

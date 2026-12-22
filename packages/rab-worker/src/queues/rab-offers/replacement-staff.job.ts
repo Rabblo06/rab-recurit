@@ -70,6 +70,14 @@ interface ScanCandidate {
   workspace_id: string | null;
 }
 
+/**
+ * Backend speed sweep SW-2: the scan reads only shifts that ended less than this many hours ago. It equals the server's
+ * SHIFT_ACTION_WINDOW_HOURS (modules/scheduling/utils/shift-action-window.ts, owner decision 2026-10-17), after which no
+ * offer can be sent, accepted or confirmed for the shift; kept as a Worker constant because the Worker may not deep-import
+ * server modules (tools/check-import-boundaries.cjs), and pinned equal to it by replacement-staff-workflow A6.
+ */
+export const REPLACEMENT_SCAN_WINDOW_HOURS = 5;
+
 export async function runReplacementStaffCycle(
   ownerDataSource: DataSource,
   tenantContext: TenantContextService,
@@ -79,19 +87,35 @@ export async function runReplacementStaffCycle(
 
   const candidates = await discoverInWorkspaces(ownerDataSource, tenantContext, async (manager) => {
       const t = businessTables(manager);
-      return await manager.query<ScanCandidate[]>(`
-        SELECT sa.id AS assignment_id, o.id AS offer_id, s.id AS shift_id, s.organisation_id, s.workspace_id
-        FROM ${t.job_offer} o
-        JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
-        JOIN ${t.shift} s ON s.id = sa.shift_id
-        LEFT JOIN ${t.replacement_request} rr ON rr.declined_shift_assignment_id = sa.id
-        WHERE o.status IN ('declined', 'expired')
-          AND s.status NOT IN ('cancelled', 'completed')
-          AND s.filled_count < s.required_count
-          AND rr.id IS NULL
-        ORDER BY o.responded_at ASC NULLS LAST, o.expires_at ASC
-        LIMIT 200
-      `);
+      // Backend speed sweep SW-2 (owner-approved with corrections, 2026-12-18): driven from the shifts that can still get a
+      // replacement, not from every offer ever declined. The previous form walked every shift_assignment of the workspace
+      // and probed its shift (34,382 buffers / 46 ms per tick at 90 days of history); this one reads the live, under-filled
+      // shifts first. Inside the window below, same rows and order: LEFT JOIN … rr.id IS NULL is NOT EXISTS because
+      // declined_shift_assignment_id is UNIQUE, and every other predicate is unchanged.
+      // The window (owner correction: past shifts do not always end completed/cancelled, so the status filter alone does
+      // not bound the scan): a replacement_request only ever leads to an offer through approve → OfferService.send, which
+      // refuses once now() >= ends_at + SHIFT_ACTION_WINDOW_HOURS (assertShiftActionWindowOpen 'send', owner decision
+      // 2026-10-17). A request created after that could never be approved, so nothing outside the window needs this job.
+      return await manager.query<ScanCandidate[]>(
+        `
+        WITH live AS MATERIALIZED (
+          SELECT s.id, s.organisation_id, s.workspace_id
+            FROM ${t.shift} s
+           WHERE s.status NOT IN ('cancelled', 'completed')
+             AND s.filled_count < s.required_count
+             AND s.ends_at > now() - make_interval(hours => $1)
+        )
+        SELECT sa.id AS assignment_id, o.id AS offer_id, live.id AS shift_id, live.organisation_id, live.workspace_id
+          FROM live
+          JOIN ${t.shift_assignment} sa ON sa.shift_id = live.id
+          JOIN ${t.job_offer} o ON o.shift_assignment_id = sa.id
+         WHERE o.status IN ('declined', 'expired')
+           AND NOT EXISTS (SELECT 1 FROM ${t.replacement_request} rr WHERE rr.declined_shift_assignment_id = sa.id)
+         ORDER BY o.responded_at ASC NULLS LAST, o.expires_at ASC
+         LIMIT 200
+      `,
+        [REPLACEMENT_SCAN_WINDOW_HOURS],
+      );
   });
 
   let created = 0;

@@ -15,6 +15,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { UserSessionCacheService } from '../../engine/core-modules/auth/services/user-session-cache.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -120,7 +121,7 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
     expect(JSON.stringify(cached)).not.toContain(cookie); // raw cookie never stored in the payload
 
     // Prove a key actually exists in Redis, not just that cacheService.get() can parse a plausible value.
-    const keys = await redisProvider.client.keys(`crewflow:*:usersession:${hash}`);
+    const keys = await scanKeys(redisProvider.client, `crewflow:*:usersession:${hash}`);
     expect(keys.length).toBe(1);
 
     const second = await meWith(cookie);
@@ -174,7 +175,7 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
     // directly, bypassing that write-time guard — simulating how one could genuinely appear there
     // in production despite it (clock skew between a writer and a reader, or any other path that
     // doesn't go through this service's own set()).
-    const keys = await redisProvider.client.keys(`crewflow:*:usersession:${hash}`);
+    const keys = await scanKeys(redisProvider.client, `crewflow:*:usersession:${hash}`);
     expect(keys.length).toBe(1);
     await redisProvider.client.set(
       keys[0]!,

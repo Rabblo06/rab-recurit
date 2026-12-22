@@ -195,6 +195,16 @@ export class EnvironmentVariables {
   REDIS_URL!: string;
 
   /**
+   * Step 6: optional separate Redis for BullMQ only (consumer and scan queues, job schedulers). Unset (the default) =
+   * REDIS_URL for everything. Caches, rate limits, MFA / step-up state and the Worker's coordination state (heartbeats,
+   * stats, leases) stay in REDIS_URL. Validated like REDIS_URL (env.validation.ts: redis:// or rediss://; in production a
+   * host that is not private needs a password and rediss://). The queue Redis must be persistent (AOF) and noeviction.
+   */
+  @IsOptional()
+  @IsString()
+  REDIS_QUEUE_URL?: string;
+
+  /**
    * Root secret. Refusing to boot without it is deliberate — see
    * rab-workforce-architecture.md §5.5. Wave 2 lane A2: it is never used
    * directly as a signing/MAC key any more, only as HKDF input with a purpose

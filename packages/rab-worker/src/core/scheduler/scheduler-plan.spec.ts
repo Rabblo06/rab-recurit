@@ -4,6 +4,7 @@ import { isScanJobEnabled, resolveIntervalMs, SCAN_JOBS, schedulerIdOf } from '.
 import { buildSchedulerPlan, enabledSchedulerIds, resolveWorkerSchedulerRole, SchedulerRoleError } from './scheduler-plan';
 import { dispatchIntervalOf, resolveDispatchConfig } from '../wake/dispatch-config';
 import { intervalModeOutboxPollMs } from './outbox-sweep';
+import { plannedScanJob } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the API's start-up registration and the Worker build the scan
@@ -98,6 +99,40 @@ describe('scheduler plan (O3 C2: one schedule for the API registration and the W
     // tick; compared here with B2 planning off, so only the B1 cap is under test.)
     const bullmqUnplanned = buildSchedulerPlan(envOf({ ...flags, WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }));
     expect(interval.intervalOf(byJob('offer-expiry'))).toBe(bullmqUnplanned.intervalOf(byJob('offer-expiry')));
+  });
+
+  it('perf step 7: under bullmq with planning on, the housekeeping scans run on the maintenance window (aligned, rounded up)', () => {
+    const byJob = (name: string) => SCAN_JOBS.find((d) => d.jobName === name)!;
+    const plan = buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq' }));
+    expect(plan.maintenanceWindowMs).toBe(1_800_000);
+    expect(plan.intervalOf(byJob('account-invite-cleanup'))).toBe(1_800_000); // 900 s -> one window
+    expect(plan.intervalOf(byJob('login-handoff-cleanup'))).toBe(1_800_000); // 15 min -> one window
+    expect(plan.intervalOf(byJob('daily-retention'))).toBe(86_400_000);
+    expect(plan.intervalOf(byJob('storage-cleanup'))).toBe(86_400_000);
+    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health', 'email-dispatch', 'report-export']) {
+      expect([name, plan.alignOf(byJob(name))]).toEqual([name, true]);
+      expect(plan.intervalOf(byJob(name)) % 300_000).toBe(0);
+    }
+    // Business timers: unchanged by step 7 (B2's fallback tick, or their own pinned interval).
+    const off = buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }));
+    for (const def of SCAN_JOBS.filter((d) => !['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health'].includes(d.jobName))) {
+      expect([def.jobName, plan.intervalOf(def)]).toEqual([def.jobName, plannedScanJob(def.jobName) ? 1_800_000 : off.intervalOf(def)]);
+    }
+    expect(plan.alignOf(byJob('ai-stale-turn-sweep'))).toBe(false);
+    // A 900 s window: the 900 s invite clean-up keeps its own interval.
+    expect(buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: '900' })).intervalOf(byJob('account-invite-cleanup'))).toBe(900_000);
+  });
+
+  it('perf step 7: planning off, interval mode or combined shift scans: no window, every cadence and alignment as before', () => {
+    const byJob = (name: string) => SCAN_JOBS.find((d) => d.jobName === name)!;
+    const modes: Array<Record<string, string>> = [{ WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }, { WORKER_SCHEDULER: 'interval' }, { WORKER_SCHEDULER: 'bullmq', WORKER_SHIFT_SCAN_MODE: 'combined' }];
+    for (const over of modes) {
+      const plan = buildSchedulerPlan(envOf(over));
+      expect(plan.maintenanceWindowMs).toBeNull();
+      expect(plan.intervalOf(byJob('account-invite-cleanup'))).toBe(900_000);
+      expect(plan.intervalOf(byJob('login-handoff-cleanup'))).toBe(15 * 60_000);
+      for (const def of SCAN_JOBS) expect([def.jobName, plan.alignOf(def)]).toEqual([def.jobName, false]);
+    }
   });
 
   it('prefix: crewflow:<NODE_ENV>:bull unless BULLMQ_PREFIX', () => {

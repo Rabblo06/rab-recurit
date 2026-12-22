@@ -203,18 +203,18 @@ describeIfDb('D-Q4a characterisation: separate shift scans (equivalence baseline
 
     expect(await statusOf(s.s1)).toEqual({ assignment: 'confirmed', attendance: null });
     expect(await statusOf(s.s2)).toEqual({ assignment: 'confirmed', attendance: null });
-    expect(await statusOf(s.s3)).toEqual({ assignment: 'no_show', attendance: null });
+    expect(await statusOf(s.s3)).toEqual({ assignment: 'confirmed', attendance: null }); // BUG-004: the no-show is a flag; the seat stays confirmed
     expect(await statusOf(s.s4)).toEqual({ assignment: 'confirmed', attendance: 'missing_clock_out' });
   });
 
-  it('Order B (shift-monitor → late-clock-in): S3 is flipped to no-show first and gets NO late-clock-in event', async () => {
+  it('Order B (shift-monitor → late-clock-in): S3 is flagged as a no-show first and gets NO late-clock-in event (the no-show ledger excludes it, BUG-004)', async () => {
     const s = await seedAll('dq4B');
     await monitor();
     await late();
     await attendance();
     expect(await eventsOf(s.s3)).toEqual(['no-show=completed@own-scope']);
     expect(await eventsOf(s.s2)).toEqual(['late-clock-in=completed@own-scope']);
-    expect(await statusOf(s.s3)).toEqual({ assignment: 'no_show', attendance: null });
+    expect(await statusOf(s.s3)).toEqual({ assignment: 'confirmed', attendance: null }); // BUG-004: the no-show is a flag; the seat stays confirmed
   });
 
   it('idempotent: a second pass of all three scans creates no new event and no new notification', async () => {
@@ -338,7 +338,7 @@ describeIfDb('D-Q4a characterisation: separate shift scans (equivalence baseline
     await late();
     expect(await eventsOf(s.s3)).toEqual(['no-show=completed@own-scope']);
     expect(await eventsOf(s.s2)).toEqual(['late-clock-in=completed@own-scope']);
-    expect(await statusOf(s.s3)).toEqual({ assignment: 'no_show', attendance: null });
+    expect(await statusOf(s.s3)).toEqual({ assignment: 'confirmed', attendance: null }); // BUG-004: the no-show is a flag; the seat stays confirmed
   });
 
   it('D-Q4a idempotent: a second combined pass, and a rollback to SEPARATE mode after it, create no new event and no new notification', async () => {

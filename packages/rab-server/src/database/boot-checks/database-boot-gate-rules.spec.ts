@@ -15,7 +15,9 @@ import {
   FORCE_RLS_SPOT_CHECK_TABLES,
   FORCE_RLS_SQL,
   isDatabaseUnreachable,
+  isNeonHost,
   isProductionProcess,
+  neonSqlEditorLines,
   OWNER_LOGIN,
   parseBootFacts,
   RLS_DISABLED_TENANT_TABLES_SQL,
@@ -495,6 +497,62 @@ describe('gate 1, CREATEROLE after the schema bootstrap (owner decisions 2026-11
       'role',
       /has CREATEROLE after the schema bootstrap, and no admin marked it/,
     );
+  });
+
+  describe('perf step 7: the CREATEROLE refusal on Neon names Neon\'s SQL Editor and the same two statements, one per line', () => {
+    const NEON = 'ep-cool-darkness-123456.eu-west-2.aws.neon.tech';
+    const TWO_LINES = "run these two lines in Neon's SQL Editor (as neondb_owner), then start again:\nALTER ROLE crewflow_owner NOCREATEROLE;\nCOMMENT ON ROLE crewflow_owner IS NULL;";
+    const refusedOnHost = (f: ReturnType<typeof facts>, host: string | undefined): DatabaseBootGateError => {
+      try {
+        assertCreateRoleGate(f, true, 'api process', host);
+      } catch (error) {
+        if (error instanceof DatabaseBootGateError) return error;
+        throw error;
+      }
+      throw new Error('expected a refusal');
+    };
+
+    it('neonSqlEditorLines: exactly the two statements the gate already names (no new SQL)', () => {
+      expect(neonSqlEditorLines(OWNER_LOGIN)).toBe(TWO_LINES);
+      const [, first, second] = neonSqlEditorLines(OWNER_LOGIN).split('\n');
+      const generic = refusalOf(facts(true, true, true)).message;
+      expect(generic).toContain(`${first} ${second}`); // the same text the non-Neon refusal already carries
+    });
+
+    it('a Neon host (any case, pooled or direct, trailing dot): both refusals and the warning end with the two lines', () => {
+      for (const host of [NEON, NEON.toUpperCase(), 'ep-cool-darkness-123456-pooler.eu-west-2.aws.neon.tech', `${NEON}.`]) {
+        expect(isNeonHost(host)).toBe(true);
+        for (const f of [facts(true, false), facts(true, true, true)]) {
+          const e = refusedOnHost(f, host);
+          expect(e.gate).toBe('role');
+          expect(e.message.endsWith(`\n${TWO_LINES}`)).toBe(true);
+        }
+        expect(assertCreateRoleGate(facts(true, true, false), true, 'worker process', host)[0]!.endsWith(`\n${TWO_LINES}`)).toBe(true);
+      }
+    });
+
+    it('DENIAL stays a denial: a Neon host changes only the text, never the decision (still refused; outside production still silent)', () => {
+      expect(() => assertCreateRoleGate(facts(true, false), true, 'api process', NEON)).toThrow(DatabaseBootGateError);
+      expect(() => assertCreateRoleGate(facts(true, true, true), true, 'api process', NEON)).toThrow(DatabaseBootGateError);
+      expect(assertCreateRoleGate(facts(false, false), true, 'api process', NEON)).toEqual([]);
+      expect(assertCreateRoleGate(facts(true, false), false, 'api process', NEON)).toEqual([]);
+    });
+
+    it('any other host (or none): no Neon text, the message is exactly as before', () => {
+      for (const host of [undefined, '', 'db', '127.0.0.1', 'neon.tech.example.com', 'evil-neon.tech', 'db.example.com', 'x.neon.tech.evil.com']) {
+        expect(isNeonHost(host)).toBe(false);
+        expect(refusedOnHost(facts(true, false), host).message).toBe(refusalOf(facts(true, false)).message);
+        expect(refusedOnHost(facts(true, false), host).message).not.toMatch(/Neon|neondb_owner|\n/);
+      }
+    });
+
+    it('evaluateBootGates passes the gate connection host: a production API on Neon is refused at gate 1 with the two lines', async () => {
+      await refusedAt(
+        evaluateBootGates(input(prodDb({ login_createrole: true, login_createrole_pending: true, login_createrole_mark_expired: true }), { env: PROD_ENV, connectionHost: NEON })),
+        'role',
+        /grace period \(the admin's mark\) has expired[\s\S]*\nrun these two lines in Neon's SQL Editor \(as neondb_owner\), then start again:\nALTER ROLE crewflow_owner NOCREATEROLE;\nCOMMENT ON ROLE crewflow_owner IS NULL;$/,
+      );
+    });
   });
 
   it.each(['api', 'worker'] as const)('production %s: an EXPIRED mark is REFUSED at gate 1 (the Worker gets the same rule as the API)', async (processName) => {

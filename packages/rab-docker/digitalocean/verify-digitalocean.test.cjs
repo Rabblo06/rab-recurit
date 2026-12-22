@@ -221,6 +221,15 @@ test('ACL: the template passes; the default user must be ON with its own SHA-256
   assertRefused(v.lintRedisAcl(def((l) => l.replace(/#b{64}/, '#BADHASH'))), /not 64 lower-case hex/);
 });
 
+test('ACL (owner decision 2026-12-19, R7 option a): both users must deny CLIENT SETINFO, after +@all; it is never granted', () => {
+  const acl = aclTemplate();
+  assert.ok(/-client\|setinfo$/m.test(acl), 'the template denies client|setinfo');
+  const both = (fn) => acl.split('\n').map((l) => (/^user (default|crewflow) /.test(l) ? fn(l) : l)).join('\n');
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' -client|setinfo', ''))), /user crewflow: -client\|setinfo is missing/);
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' +@all', ' -client|setinfo +@all').replace(/ -client\|setinfo$/, ''))), /user crewflow: -client\|setinfo must come after \+@all/);
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' -client|setinfo', ' +client|setinfo'))), /permission \+client\|setinfo is not allowed/);
+});
+
 test('ACL: the app user needs its password; only the PING-only health-check user may have none', () => {
   const acl = aclTemplate();
   assertRefused(v.lintRedisAcl(acl.replace(/user crewflow on #a{64}/, 'user crewflow on nopass')), /user crewflow: enabled without a password/);

@@ -43,6 +43,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseEnvText, lintEnvText } = require('../scripts/compose-owner-login.cjs');
+const { stageIncludedFiles, BUNDLED_DB_FILE } = require('../scripts/compose-include.cjs');
 
 const DOCKER_DIR = path.resolve(__dirname, '..');
 const IMAGE_FILE = path.join(DOCKER_DIR, 'docker-compose.image.yml');
@@ -341,11 +342,13 @@ function lintRuntimeEnv(text, { template = false } = {}) {
 const APP_ACL_ALLOWED = Object.freeze([
   'resetkeys', '~*', 'resetchannels', '&*', '+@all', '-@admin', '-@dangerous', '+info',
   '+client|setname', '+client|getname', '+client|id', '+client|info', '+client|list', '-flushall', '-flushdb', '-keys', '-swapdb',
+  // Owner decision 2026-12-19 (R7, option a): CLIENT SETINFO is in @connection/@slow, so +@all grants it; it is denied.
+  '-client|setinfo',
 ]);
 /** The only ACL users that may be enabled (env/redis-users.acl.example): any other enabled user is refused. */
 const ACL_KNOWN_USERS = Object.freeze(['default', 'crewflow', 'healthcheck', 'ops']);
 /** Denials both users must carry after `+@all`. */
-const APP_ACL_REQUIRED_DENIALS = Object.freeze(['-@admin', '-@dangerous', '-flushall', '-flushdb', '-keys', '-swapdb']);
+const APP_ACL_REQUIRED_DENIALS = Object.freeze(['-@admin', '-@dangerous', '-flushall', '-flushdb', '-keys', '-swapdb', '-client|setinfo']);
 
 /**
  * The real redis-users.acl (decision 25.3). Lines: `user <name> <rules...>`. Never includes a value.
@@ -390,7 +393,7 @@ function lintRedisAcl(text) {
   for (const [name, rules] of [['default', def], ['crewflow', app]]) {
     if (!rules) continue;
     const p = perms(rules);
-    for (const t of p) if (!APP_ACL_ALLOWED.includes(t)) problems.push(`user ${name}: permission ${t} is not allowed (only the reviewed set: +@all minus @admin, @dangerous, flushall, flushdb, keys, swapdb, plus info and five client subcommands)`);
+    for (const t of p) if (!APP_ACL_ALLOWED.includes(t)) problems.push(`user ${name}: permission ${t} is not allowed (only the reviewed set: +@all minus @admin, @dangerous, flushall, flushdb, keys, swapdb, client|setinfo, plus info and five client subcommands)`);
     const lastAll = p.lastIndexOf('+@all');
     if (lastAll < 0) problems.push(`user ${name}: must start its command rules from +@all (the app's command set)`);
     for (const d of APP_ACL_REQUIRED_DENIALS) {
@@ -591,6 +594,10 @@ function render({ composeEnvText = null, composeEnvPath = null, files = [IMAGE_F
   try {
     const project = path.join(tmp, 'project');
     fs.mkdirSync(project);
+    // Compose split (owner decisions 2026-12-19, 3.1): image.yml includes docker-compose.bundled-db.yml from the project
+    // directory (with your own database it has 0 replicas). A weakened copy under test brings its own copy when it has one.
+    const sibling = path.join(path.dirname(files[0]), BUNDLED_DB_FILE);
+    stageIncludedFiles(project, fs.existsSync(sibling) ? sibling : undefined);
     let envFile = composeEnvPath;
     if (!envFile) {
       envFile = path.join(tmp, 'compose.env');
