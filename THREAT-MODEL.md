@@ -15127,3 +15127,27 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   overrides, one-role field overrides, record filters, rules of other objects, no roles, no workspace, non-delegated
   scopes, duplicate keys) and `shift-report-loaded-shift.spec.ts` (a reused row from another organisation or outside the
   caller's scope is a 404 before anything else is read; a row for another id is ignored and the requested id re-read).
+
+## Step 9 — the web query cache belongs to one signed-in identity (branch perf/web-query-cache-identity, 2026-12-18; client only, no SQL, no server change)
+- **What changed:** `rab-front` binds its one `QueryClient` to the session store (`shared/lib/query-cache-scope.ts`,
+  wired in `App.tsx`). Whenever the signed-in user id changes from one account to another, or to signed out, on any path
+  (a background refresh that finds another account on the shared cookie, a session that ends, an explicit sign-out), the
+  whole cache (queries and mutations) is emptied synchronously, before React renders again. In-flight reads are cancelled
+  and their answers dropped.
+- **Actor -> action -> consequence considered:** person B signs in on a browser where person A's tab is still open ->
+  A's tab picks up B's session on a path that does not reload (a cookie identity re-check or token refresh; the
+  cross-tab broadcast already reloads the page) -> before this, only the explicit sign-out/sign-in screens called
+  `qc.clear()`, so A's cached rows (staff, payroll, notifications) could be rendered next to B's identity until each
+  query refetched. Now the cache is empty before the next render, and a read started for A that answers late never
+  lands in the cache (tests). The server already refuses every request outside B's own scope; this closes only the
+  client-side display gap.
+- **Workspace:** the workspace is the host; moving to another workspace is always a full page load on another origin,
+  and the cache is in memory only (never persisted), so a cached row cannot cross workspaces.
+- **Not changed:** the cache never controls access (the server authorises every request); the first sign-in of a page
+  load keeps the public reads made before it (workspace host, sign-in configuration) and the `['me']` value seeded for
+  that same user. After that first identity, every change clears, signed out -> signed in included (security review: a
+  read sent while signed out could have gone out on another person's cookie). Residual (review, info): component-local
+  state (an open drawer, a form) is not reset by an in-tab identity change; the cross-tab path reloads the page. Polling stays paused in hidden tabs (TanStack `refetchIntervalInBackground: false`, the shared
+  `pollingOptions` policy).
+- **Tests:** `shared/lib/query-cache-scope.spec.ts` (same-identity refresh keeps the cache; another account or sign-out
+  empties queries and mutations; a late answer for the previous account never lands; unbinding stops it).
