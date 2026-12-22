@@ -466,6 +466,19 @@ export class EnvironmentVariables {
   CORE_ENTITY_CACHE_ENABLED: boolean = false;
 
   /**
+   * Step 9 — the Redis unread-badge cache (`NotificationUnreadCacheService`): `GET /notifications/unread-count` answers from
+   * `crewflow:{env}:notifunread:{org}:{workspace}:{user}:r{revision}`, the revision being `core.notification_inbox_revision`
+   * (bumped in the same transaction as every notification insert / read-state change). Display data only, never an access
+   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `false` for
+   * the same reason `AUTH_CONTEXT_CACHE_ENABLED` above is: turning it on is a deployment decision, not a retroactive one.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = false;
+
+  /**
    * Redis checkpoint — Workspace Metadata Cache (`WorkspaceMetadataCacheService`). Caches only
    * NON-AUTHORITATIVE, workspace-scoped data that every HWS-mode request already resolves anyway
    * (today: `SchemaResolverService`'s successful schema-name/version resolution). Never consulted
