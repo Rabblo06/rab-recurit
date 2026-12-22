@@ -14661,6 +14661,46 @@ Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equ
 event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
 `no-show-provisional`.
 
+## 2026-12-22 — BUG-008: provisional no-show counts read the Worker's flag again (P3; branch fix/bug-008-provisional-no-show-counts; read-only SQL, no migration; SQL PENDING OWNER REVIEW)
+
+### Before
+Since BUG-004 the Worker flags a late seat with the completed `no-show:<assignment>` worker event and leaves it
+`confirmed`. Three reads still counted a provisional no-show as `status = 'no_show'` without a manager review, so a
+flagged seat was invisible to them (accepted temporarily as BUG-004 R3):
+- the AI attendance summary (`AttendanceService.assistantAttendanceSummary`, `noShows.provisional`);
+- the shift vacancy read (`loadShiftVacancy`, `provisionalNoShows`, shown on the venue offer pipeline's replacement panel);
+- the attendance-exceptions export (`report-builders.ts`, the "No-show / Not yet reviewed" rows).
+
+### Actor → action → consequence closed
+A manager reading these figures no longer sees 0 provisional no-shows while the Worker has flagged seats, so an unresolved
+absence is not hidden from the summary, the replacement panel or the exported exceptions report.
+
+### Mechanism
+- One definition (`no-show-policy.ts`): `noShowFlagKeySql` selects the flag key inside a fenced derived table (`OFFSET 0`)
+  and only for a seat that is still `confirmed`, has no Check In and no attendance row; `provisionalNoShowSql` is "legacy
+  unreviewed `no_show`" OR "flag key present AND a `completed` worker event with that key in the same organisation".
+- Read-only. No permission, scope, status or vacancy rule changes: `occupiedSeatSql`, `vacancyFromCounts` and the
+  callers' guards, permission re-checks and scope predicates are untouched.
+- Tenant isolation, layered: the seat side keeps its RLS and the callers' scope predicates; the worker_event side is under
+  worker_event's FORCE RLS (organisation + workspace) and the statement repeats `we.organisation_id = <seat organisation>`.
+  Another organisation's ledger row carrying this seat's key never counts (tested).
+- The non-leakproof `'no-show:' || id::text` is a column of the fenced table, so the worker_event probe is a leakproof
+  `text = text` on `worker_event_event_key_key` under RLS (the §85.5a pattern), not a scan of the organisation's ledger.
+
+### Residual risks (flagged, not decided here)
+- **R1:** terminal worker events are purged after `OUTBOX_RETENTION_WORKER_EVENT_DAYS` (default 30). A flagged seat left
+  unresolved for longer than that drops out of these counts and the report (the seat itself stays unresolved for shift
+  completion). Owner decision needed if older periods must keep it.
+- **R2:** a Check In after the flag resolves it for these counts (the Worker's own flag condition). Business rule to confirm.
+- **R3:** other no-show figures still read the seat status only (shift report list `noShows`, sent-shifts `offerCounts.noShow`,
+  the venue board's ATTENDANCE MISSING lane); unchanged here and listed for the owner.
+
+### Tests
+`rab-server/src/__tests__/integration/provisional-no-show-counts.integration.spec.ts` (runtime login, RLS, real statements):
+a flagged unresolved seat and a legacy unreviewed `no_show` count as provisional; attendance, a Check In, a cancelled flag
+or no flag do not; another organisation's ledger row with this seat's key never counts; another organisation sees only its
+own; no tenant context → 0 everywhere and no ledger row readable.
+
 ## Backend speed sweep SW-structure: three per-workspace scan indexes through workspace structure level 31 (branch perf/sw-workspace-indexes, 2026-12-18; owner approval 2026-12-18 item 3; core migration WorkspaceScanIndexes1786724360000 + workspace step 0.8.0_WorkspaceScanIndexes_1786724360000, release 0.8.0 only)
 - **What changed.** Three partial indexes on every workspace schema, all keyed on constants, never on `now()`:
   `shift_live_ends_idx` `shift (ends_at) WHERE status NOT IN ('cancelled','completed')` (SW-4, the windowed Worker scans),
