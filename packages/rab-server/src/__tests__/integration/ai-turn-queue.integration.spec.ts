@@ -23,6 +23,8 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const CANARY = 'CANARY-P2-7f3c1e-question-text';
+/** The UTC day `offset` days from `day` (both `YYYY-MM-DD`). */
+const shiftDay = (day: string, offset: number) => utcDay(new Date(Date.parse(`${day}T00:00:00.000Z`) + offset * 86_400_000));
 
 describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration)', () => {
   jest.setTimeout(240_000);
@@ -44,7 +46,9 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
   });
   // A fresh organisation per test: fake-running turns keep their reservations, so one org would exhaust its day.
   let n = 0;
+  let budgetDays: string[];
   beforeEach(async () => {
+    budgetDays = [-1, 0, 1].map((offset) => shiftDay(utcDay(), offset));
     org = await aiOrganisation(kit, `ai-p2-queue-${++n}`);
   });
   afterEach(() => {
@@ -68,7 +72,39 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
   };
   const running = (turnId: string) => until(async () => (await turnRow(kit, turnId)).status === 'running');
   const slots = () => kit.redis.zrange(quota.slotKey(org.orgId), 0, -1);
-  const budgetUse = async () => Number((await kit.redis.get(quota.budgetKey(org.orgId, utcDay()))) ?? 0);
+  const dayUse = async (day: string) => Number((await kit.redis.get(quota.budgetKey(org.orgId, day))) ?? 0);
+  /**
+   * The organisation's budget summed over every UTC day a test can touch: the day before the test started (a turn backdated
+   * across midnight is reserved and refunded there, see backdateTurn), that day, and the next (a test running through
+   * midnight). Each test has a fresh organisation, so nothing else is on those counters and the sum is exact.
+   */
+  const budgetUse = async () => {
+    let total = 0;
+    for (const day of budgetDays) total += await dayUse(day);
+    return total;
+  };
+  /**
+   * Sets a queued turn's created_at to `createdAtSql` (an SQL expression; it may use the row's own created_at) and moves
+   * the turn's reservation with it. Production reserves on the UTC day the turn is created and refunds on
+   * utcDay(created_at), which are the same day. Backdating only the row across UTC midnight would break that: the
+   * reservation would stay on today's counter and the refund would go to the previous day's counter, which does not exist,
+   * so AI_BUDGET_ADJUST_SCRIPT drops it (the 00:01 UTC failure: Expected 44000, Received 88000).
+   */
+  const backdateTurn = async (turnId: string, createdAtSql: string) => {
+    const [old] = await kit.owner.query(`SELECT created_at, reserved_tokens FROM core.ai_message WHERE id = $1`, [turnId]);
+    await kit.owner.query(`UPDATE core.ai_message SET created_at = ${createdAtSql} WHERE id = $1`, [turnId]);
+    const [moved] = await kit.owner.query(`SELECT created_at FROM core.ai_message WHERE id = $1`, [turnId]);
+    const fromDay = utcDay(new Date(old.created_at));
+    const toDay = utcDay(new Date(moved.created_at));
+    if (fromDay !== toDay) {
+      const reserved = Number(old.reserved_tokens);
+      const fromKey = quota.budgetKey(org.orgId, fromDay);
+      const toKey = quota.budgetKey(org.orgId, toDay);
+      const ttl = await kit.redis.ttl(fromKey);
+      await kit.redis.multi().decrby(fromKey, reserved).incrby(toKey, reserved).expire(toKey, ttl > 0 ? ttl : 2 * 86_400).exec();
+    }
+    return { fromDay, toDay };
+  };
   /** A turn left "running" under a live lease nobody holds (a predecessor without a model call). */
   const fakeRunning = (turnId: string) =>
     kit.owner.query(`UPDATE core.ai_message SET status = 'running', lease_token = gen_random_uuid(), lease_expires_at = now() + interval '5 minutes', started_at = now() WHERE id = $1`, [turnId]);
@@ -166,10 +202,35 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
       const before = await budgetUse();
       const second = await ask(kit, org.token, conversationId, 'Cap second');
       expect((await budgetUse()) - before).toBeGreaterThan(0);
-      await kit.owner.query(`UPDATE core.ai_message SET created_at = now() - interval '200 seconds' WHERE id = $1`, [second.turnId]);
+      await backdateTurn(second.turnId, `now() - interval '200 seconds'`);
       expect(await run(conversationId, second.turnId)).toBe('failed');
       expect(await turnRow(kit, second.turnId)).toMatchObject({ status: 'failed', error_code: 'AI_SERVICE_UNAVAILABLE' });
       expect(counting.calls.n).toBe(0);
+      expect(await budgetUse()).toBe(before);
+    } finally {
+      await endFake(first.turnId);
+    }
+  });
+
+  it('T2-3 across UTC midnight: a successor created on the previous UTC day is refunded on the counter of that day, exactly', async () => {
+    const counting = countingDeterministicModel();
+    kit.setModel(counting.model);
+    const conversationId = await newConversation(kit, org.token);
+    const first = await ask(kit, org.token, conversationId, 'Midnight first');
+    await fakeRunning(first.turnId);
+    try {
+      const before = await budgetUse();
+      const second = await ask(kit, org.token, conversationId, 'Midnight second');
+      const reserved = (await budgetUse()) - before;
+      expect(reserved).toBeGreaterThan(0);
+      // 200 s before the UTC midnight that began the turn's own day: always the previous day, and always past the wait cap.
+      const { fromDay, toDay } = await backdateTurn(second.turnId, `(date_trunc('day', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '200 seconds'`);
+      expect(toDay).toBe(shiftDay(fromDay, -1));
+      expect(await dayUse(toDay)).toBe(reserved);
+      expect(await run(conversationId, second.turnId)).toBe('failed');
+      expect(await turnRow(kit, second.turnId)).toMatchObject({ status: 'failed', error_code: 'AI_SERVICE_UNAVAILABLE' });
+      expect(counting.calls.n).toBe(0);
+      expect(await dayUse(toDay)).toBe(0);
       expect(await budgetUse()).toBe(before);
     } finally {
       await endFake(first.turnId);
