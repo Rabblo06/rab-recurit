@@ -10,6 +10,8 @@ export default {
     '^.+\\.[tj]s$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.spec.json', isolatedModules: true }],
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
+  // domutils 4 is ESM only; Node's real loader serves it, as require(esm) does in production (see the helper).
+  moduleNameMapper: { '^domutils$': '<rootDir>/src/__tests__/helpers/domutils-node-loader.ts' },
   // Fails the whole run before any fixture is written unless TEST_DATABASE_URL / TEST_DATABASE_ADMIN_URL (or its deprecated
   // name TEST_DATABASE_URL_UNPOOLED) are set and agree
   // (see src/jest-global-setup.ts and src/database/typeorm/core/test-database-guard.ts).
