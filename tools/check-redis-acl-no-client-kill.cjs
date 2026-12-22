@@ -30,6 +30,9 @@ const path = require('node:path');
 /** Production / app ACL definitions: path, how to read it, and the users it must define. */
 const COVERED = Object.freeze([
   { file: 'packages/rab-docker/docker-compose.production.yml', kind: 'compose', users: ['default', 'crewflow', 'healthcheck'] },
+  // The production stack without the bundled database (#446): docker-compose.production.yml minus the db service, the same
+  // Redis command line (scripts/compose-external-db.cjs keeps the two equal), so it is read and held to the same rule.
+  { file: 'packages/rab-docker/docker-compose.external-db.yml', kind: 'compose', users: ['default', 'crewflow', 'healthcheck'] },
   { file: 'packages/rab-docker/env/redis-users.acl.example', kind: 'aclfile', users: ['default', 'crewflow', 'healthcheck', 'ops'] },
   { file: 'packages/rab-docker/digitalocean/env/redis-users.acl.example', kind: 'aclfile', users: ['default', 'crewflow', 'healthcheck', 'ops'] },
   // The staging image rehearsal writes the app ACL file it runs with (APP_PERMS is substituted into the user lines).
