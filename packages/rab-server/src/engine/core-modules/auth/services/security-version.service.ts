@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { Organisation, PlatformAdmin, Role, User } from '../../identity/entities';
 import { forgetTxPermissions } from '../../permissions/tx-permission-memo';
+import { invalidateUserSessionCacheAfterCommit } from './user-session-cache-invalidation';
 import { ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL } from '../../../../database/typeorm/core/role-wide-categories-sql';
 
 /**
@@ -28,6 +29,8 @@ export class SecurityVersionService {
     await manager.increment(User, { id: userId }, 'securityVersion', 1);
     // Phase X C5: an authority change inside this transaction; later layer-2 checks in it re-read the permission set.
     forgetTxPermissions(manager);
+    // C1 (L3 "security-version bumps delete at once", H13): the user's cached cookie lookups go right after commit.
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, 'user_security_version');
   }
 
   /** Bump after `core.role_permission` changes for this role — once per role, never fanned out to its holders. */
@@ -40,12 +43,14 @@ export class SecurityVersionService {
   async bumpOrganisation(manager: EntityManager, organisationId: string): Promise<void> {
     await manager.increment(Organisation, { id: organisationId }, 'securityVersion', 1);
     forgetTxPermissions(manager); // C5
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'organisation', organisationId }, 'organisation_security_version'); // C1
   }
 
   /** Bump after a platform-admin grant/revoke. Called from all three real write paths (service + two CLIs). */
   async bumpPlatformAdmin(manager: EntityManager, userId: string): Promise<void> {
     await manager.increment(PlatformAdmin, { userId }, 'securityVersion', 1);
     forgetTxPermissions(manager); // C5
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, 'platform_admin_security_version'); // C1
   }
 
   /**

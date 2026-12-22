@@ -9,6 +9,7 @@ import { RefreshToken, UserSession } from '../../../identity/entities';
 import { PlatformAdminService } from '../../../platform-admin/platform-admin.service';
 import { RefreshTokenReuseError } from './refresh-token-reuse.error';
 import { deactivateAllPushDevicesForOrganisation, deactivateAllPushDevicesForUser, deactivatePushDevicesIfNoLiveSession } from '../../../push/push-device-deactivation';
+import { invalidateUserSessionCacheAfterCommit } from '../../services/user-session-cache-invalidation';
 
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -315,6 +316,8 @@ export class RefreshTokenService {
     // C1b push (D5): same transaction. No session → device link yet, so a device goes only once no live session is left.
     const [session] = await manager.query<Array<{ user_id: string }>>(`SELECT user_id FROM core.user_session WHERE id = $1`, [familyId]);
     if (session) await deactivatePushDevicesIfNoLiveSession(manager, session.user_id, `session_revoked:${reason}`);
+    // C1 (C2 (b)): the session's cached cookie lookups go right after this transaction commits (by session id, no SQL).
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'session', sessionId: familyId }, reason);
   }
 
   /**
@@ -334,6 +337,8 @@ export class RefreshTokenService {
     );
     // C1b push (D5): every session ended (password change/reset, suspension, sign-out-everywhere, deletion) → every device.
     await deactivateAllPushDevicesForUser(manager, userId, `sessions_revoked:${reason}`);
+    // C1 (H13): every cached cookie lookup of this user goes right after this transaction commits (the user index).
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, reason);
   }
 
   /**
@@ -357,6 +362,8 @@ export class RefreshTokenService {
     );
     // C1b push (D5): organisation suspension → every device of the organisation, same transaction.
     await deactivateAllPushDevicesForOrganisation(manager, organisationId, `sessions_revoked:${reason}`);
+    // C1 (H13): every cached cookie lookup of this organisation goes right after this transaction commits (the org index).
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'organisation', organisationId }, reason);
   }
 
   /**
@@ -380,6 +387,9 @@ export class RefreshTokenService {
     // C1b push (D5): deliberately NO push deactivation — the surviving session keeps the account alive and nothing
     // links a session to a device, so the revoked sessions' devices cannot be told apart from the survivor's (never
     // guess). Exact per-session deactivation: docs/plans/C1-PUSH-SESSION-LINK-MIGRATION.md.
+    // C1 (H13): the user's cached cookie lookups go right after commit — ALL of them, the kept session's too (its next
+    // request simply reads PostgreSQL once and caches again); stricter than sorting entries, and needs no SQL.
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, reason);
   }
 
   /**

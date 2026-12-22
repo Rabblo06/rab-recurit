@@ -6,6 +6,8 @@ import {
   parseKeyringEnvVar,
   productionKeyMaterialProblems,
   resolveAuthCacheMacKey,
+  resolveUserSessionCacheKey,
+  USER_SESSION_CACHE_KEY_LABEL,
   weakKeyMaterialReason,
 } from './keyring.util';
 
@@ -37,6 +39,31 @@ describe('keyring.util — wave 2 lane A2 key separation', () => {
       const purpose = [derivePurposeKey(STRONG, 'jwt-access', 'derived-v1'), resolveAuthCacheMacKey(STRONG, undefined).key].map((k) => k.toString('hex'));
       expect(purpose).not.toContain(legacyEnc);
       expect(purpose).not.toContain(oldCacheMac);
+    });
+  });
+
+  describe('resolveUserSessionCacheKey (C1, owner H12)', () => {
+    it('is HKDF-SHA256 of the auth-context cache MAC key with its own label — no new secret', () => {
+      for (const dedicated of [undefined, STRONG_2]) {
+        const mac = resolveAuthCacheMacKey(STRONG, dedicated).key;
+        const expected = Buffer.from(hkdfSync('sha256', mac, Buffer.alloc(0), USER_SESSION_CACHE_KEY_LABEL, 32));
+        expect(resolveUserSessionCacheKey(STRONG, dedicated).equals(expected)).toBe(true);
+      }
+      expect(USER_SESSION_CACHE_KEY_LABEL).toBe('crewflow/c1-session-cache/v1');
+    });
+
+    it('differs from the MAC key, every purpose key and the input secrets', () => {
+      const key = resolveUserSessionCacheKey(STRONG, undefined).toString('hex');
+      const others = [
+        resolveAuthCacheMacKey(STRONG, undefined).key,
+        resolveAuthCacheMacKey(STRONG, STRONG_2).key,
+        derivePurposeKey(STRONG, 'jwt-access', 'derived-v1'),
+        derivePurposeKey(STRONG, 'auth-cache-hmac', 'derived-v1'),
+        Buffer.from(STRONG, 'utf8'),
+        Buffer.from(hkdfSync('sha256', Buffer.from(STRONG, 'utf8'), Buffer.alloc(0), USER_SESSION_CACHE_KEY_LABEL, 32)),
+      ].map((k) => k.toString('hex'));
+      expect(others).not.toContain(key);
+      expect(resolveUserSessionCacheKey(STRONG, STRONG_2).toString('hex')).not.toBe(key);
     });
   });
 

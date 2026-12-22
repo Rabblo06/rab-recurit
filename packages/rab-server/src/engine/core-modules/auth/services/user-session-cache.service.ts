@@ -1,32 +1,64 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { createHmac } from 'node:crypto';
 
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import type { EntityManager } from 'typeorm';
+
+import { AfterCommitPublisher } from '../../after-commit/after-commit-publisher';
 import { EnvironmentService } from '../../environment/environment.service';
+import { resolveUserSessionCacheKey } from '../../secret-encryption/keyring.util';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import {
+  registerUserSessionCacheInvalidator,
+  unregisterUserSessionCacheInvalidator,
+  type UserSessionCacheInvalidator,
+  type UserSessionCacheTarget,
+} from './user-session-cache-invalidation';
 
 /**
- * Redis checkpoint — Twenty-style Redis-first UserSession cache ("Cache 1"), deliberately SEPARATE
- * from `AuthContextCacheService` ("Cache 2", the P1E AuthSecuritySnapshot cache) — different
- * namespace, different env flag (`USER_SESSION_CACHE_ENABLED`), different Redis key prefix, never
- * merged into one unversioned object. Reuses `AuthCacheRedisClientProvider`'s existing fail-fast
- * client (same Redis deployment, same `REDIS_URL`) — no new Redis client.
+ * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default false), deliberately SEPARATE from
+ * `AuthContextCacheService` ("Cache 2") — different namespace, flag and key prefix. Reuses `AuthCacheRedisClientProvider`'s
+ * fail-fast client (same Redis, same `REDIS_URL`); no new client.
  *
- * What this caches: `core.auth_find_session_by_web_token_hash`'s result — the opaque
- * `crewflow_session` cookie's hash resolved to `{sessionId, userId, organisationId,
- * applicationTarget, absoluteExpiresAt}`. This is a PURE IDENTITY lookup, never an authorization
- * decision: the function it shortcuts has never filtered by `revoked_at`/`idle_expires_at` (a
- * revoked session's row still exists and still matches its hash) — the real liveness decision
- * happens entirely in `SessionValidityService.assertActive()`, which runs UNCONDITIONALLY on every
- * request, cache hit or miss, and is never itself cached by this service. A cache HIT here can
- * therefore never let a revoked/idle-expired session authenticate — it only ever saves the ONE
- * Postgres round trip this specific lookup would otherwise cost, not the round trip that actually
- * enforces liveness. This is the concrete answer to "versioned keys alone don't close every
- * revocation race": this cache doesn't rely on versioning OR invalidation for that race at all —
- * it structurally cannot decide revocation either way, because it was never asked to.
+ * Owner decisions: 2026-12-17 TO-4, 2026-12-19 C1 (a) "TO-4 plus L3's HMAC key, re-check after caching, and immediate
+ * deletes" and C2 (b) "a second cache key by session id (no SQL)", 2026-12-22 H12 / H13.
  *
- * Never caches: `revoked_at`, `idle_expires_at`, the raw cookie value, any refresh-token material,
- * or a password. `absoluteExpiresAt` is cached because it is set once at session creation and never
- * changes afterward (unlike `idle_expires_at`, bumped on nearly every request) — safe to treat as
- * static for this cache entry's whole life.
+ * WHAT IS CACHED: `core.auth_find_session_by_web_token_hash`'s result — the `crewflow_session` cookie's hash resolved to
+ * `{sessionId, userId, organisationId, applicationTarget, absoluteExpiresAt}`. A PURE IDENTITY lookup, never an
+ * authorization decision. A hit saves exactly that one statement and the pool checkout `RESET ROLE` before it (2 statements
+ * per cookie request). Liveness is NOT cached and never read from here: revocation, idle and absolute expiry, the security
+ * version and the cookie-hash binding (F-06) are checked in PostgreSQL on EVERY request, hit or miss, by the security
+ * snapshot's statement (`AuthSecuritySnapshotService` / `SessionValidityService.assertLivenessFlags`). Never cached: the raw
+ * cookie, the cookie hash itself (only an HMAC of it names the key), `revoked_at`, `idle_expires_at`, any refresh-token
+ * material or password. `absoluteExpiresAt` is fixed at session creation; the TTL is `min(60 s, time left)` and a read of an
+ * entry past it is a miss.
+ *
+ * KEYS (H12): every key name is `crewflow:<env>:usersession:v1:<kind>:<HMAC-SHA256(K, kind "\n" value)>`, K =
+ * `resolveUserSessionCacheKey` (HKDF of the auth-context MAC key with its own label; no new secret). A Redis reader learns no
+ * cookie hash, session, user or organisation id from a name, and nobody without K can name (so plant) an entry for a cookie.
+ * The kind is inside the HMAC input, so a value of one kind can never name a key of another (no cross-kind, cross-session or
+ * cross-tenant collision short of an HMAC-SHA256 collision).
+ *   tok  the entry (JSON projection), TTL <= 60 s;
+ *   sid  C2 (b): a set of the session's entry keys, so a single-session revoke deletes without the cookie hash;
+ *   user / org  H13: sets of the user's / organisation's entry keys, so a bulk revoke deletes them at once.
+ * The three index sets get TTL `USER_SESSION_CACHE_INDEX_TTL_SECONDS` (> the entry TTL) on every fill, so each outlives every
+ * entry it lists.
+ *
+ * INVALIDATION (L3 "immediate deletes", H13): every revoke / security-version path calls
+ * `invalidateUserSessionCacheAfterCommit` (user-session-cache-invalidation.ts lists them); this service deletes the indexed
+ * entries right AFTER the transaction commits (AfterCommitPublisher: never before, discarded on rollback, detached so a slow
+ * Redis never delays the revoke). A failed or skipped delete is logged (warn), never silent, never turns the revoke into an
+ * error, and leaves at most one entry TTL (60 s) during which PostgreSQL still refuses the session on every request.
+ *
+ * RE-CHECK AFTER CACHING (L3, Twenty's `assertNotRevokedAfterCaching`): the guard writes the entry BEFORE it runs the
+ * security snapshot, so the snapshot's existing liveness statement is the re-read after caching (no new SQL). When it refuses
+ * (401) a request whose identity came from, or was just written to, this cache, the guard deletes that entry
+ * (`invalidateEntry`). A revoke that commits while a request is filling the cache therefore can't leave a usable entry: the
+ * fill's own liveness read (after its SET) sees the revoke and deletes the entry, and a SET that lands after the revoke's
+ * delete is caught the same way.
+ *
+ * FAIL CLOSED: any Redis failure (timeout, disconnect, malformed or unexpected value) is a miss — the request takes the
+ * uncached PostgreSQL path, never an "allowed". Logged (warn, at most once per WARN_INTERVAL_MS per operation, so a Redis
+ * outage can't flood the log). No log line contains a key, the key material, a cookie, a cookie hash or an id.
  */
 export interface CachedSessionProjection {
   sessionId: string;
@@ -37,66 +69,250 @@ export interface CachedSessionProjection {
   absoluteExpiresAt: string;
 }
 
-const MAX_TTL_SECONDS = 60;
+/** Entry TTL ceiling (owner TO-4: <= 60 s, capped at the session's absolute expiry). */
+export const USER_SESSION_CACHE_MAX_TTL_SECONDS = 60;
+/** Index-set TTL (owner H13: the index keys get a TTL). Refreshed on every fill; always longer than any listed entry's TTL. */
+export const USER_SESSION_CACHE_INDEX_TTL_SECONDS = 120;
+/** Entries deleted per Redis round trip by a bulk revoke. */
+const DELETE_BATCH = 500;
+const WARN_INTERVAL_MS = 30_000;
+const KEY_VERSION = 'v1';
+
+type KeyKind = 'tok' | 'sid' | 'user' | 'org';
+type Operation = 'get' | 'set';
+
+/** Removes anything key-like from a Redis error message before it is logged (names carry no secret, but are not needed). */
+function safeReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/crewflow:[^\s'"]*/g, '<key>').slice(0, 200);
+}
+
+/** Revoke reasons are code constants (`logout`, `password_reset`, `session_revoked:<x>` ...); anything else is not echoed. */
+function safeLabel(reason: string): string {
+  return /^[a-z0-9_:-]{1,64}$/i.test(reason) ? reason : 'a security change';
+}
+
+function isProjection(value: unknown): value is CachedSessionProjection {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.sessionId === 'string' &&
+    typeof v.userId === 'string' &&
+    typeof v.organisationId === 'string' &&
+    typeof v.applicationTarget === 'string' &&
+    typeof v.absoluteExpiresAt === 'string'
+  );
+}
+
+const STALE_WINDOW = `the entries expire within ${USER_SESSION_CACHE_MAX_TTL_SECONDS} s and PostgreSQL still refuses the session on every request`;
 
 @Injectable()
-export class UserSessionCacheService {
+export class UserSessionCacheService implements UserSessionCacheInvalidator, OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(UserSessionCacheService.name);
+  private readonly keyNameKey: Buffer;
+  private readonly lastWarnAt: Record<Operation, number> = { get: 0, set: 0 };
+  private readonly afterCommitDeletes: AfterCommitPublisher;
 
   constructor(
     private readonly env: EnvironmentService,
     private readonly redis: AuthCacheRedisClientProvider,
-  ) {}
+  ) {
+    this.keyNameKey = resolveUserSessionCacheKey(String(this.env.get('APP_SECRET')), this.env.get('APP_AUTH_CACHE_HMAC_KEY'));
+    this.afterCommitDeletes = new AfterCommitPublisher({
+      failureMessage: (name) => `user session cache delete after commit failed (${name}); ${STALE_WINDOW}`,
+      maxPerTransaction: 64,
+      maxInFlight: 256,
+      logger: this.logger,
+      onSkipped: (tasks) => this.logger.warn(`user session cache delete skipped (${tasks}; too many deletes in flight); ${STALE_WINDOW}`),
+      onDiscardedBySavepointRollback: (tasks) => this.logger.warn(`user session cache delete discarded by a savepoint rollback (${tasks}); ${STALE_WINDOW}`),
+    });
+  }
+
+  onModuleInit(): void {
+    registerUserSessionCacheInvalidator(this);
+  }
+
+  onModuleDestroy(): void {
+    unregisterUserSessionCacheInvalidator(this);
+  }
 
   isEnabled(): boolean {
     return this.env.get('USER_SESSION_CACHE_ENABLED');
   }
 
-  private buildKey(hash: string): string {
+  private keyName(kind: KeyKind, value: string): string {
     const envName = this.env.get('NODE_ENV');
-    // `hash` is ALREADY a sha256 hex digest of the raw cookie token, computed by the caller before
-    // this method is ever reached — the raw token itself never appears in this class, in Redis, or
-    // in any log line this class could produce.
-    return `crewflow:${envName}:usersession:${hash}`;
+    const digest = createHmac('sha256', this.keyNameKey).update(kind).update('\n').update(value).digest('hex');
+    return `crewflow:${envName}:usersession:${KEY_VERSION}:${kind}:${digest}`;
+  }
+
+  /** Redis key of the entry for a cookie hash (`hash` is the sha256 hex digest the guard already computed). */
+  tokenEntryKey(hash: string): string {
+    return this.keyName('tok', hash);
+  }
+
+  /** Redis key of a session's / user's / organisation's index set. */
+  indexKey(target: UserSessionCacheTarget): string {
+    switch (target.kind) {
+      case 'session':
+        return this.keyName('sid', target.sessionId);
+      case 'user':
+        return this.keyName('user', target.userId);
+      case 'organisation':
+        return this.keyName('org', target.organisationId);
+    }
+  }
+
+  private warnThrottled(operation: Operation, error: unknown): void {
+    const now = Date.now();
+    if (now - this.lastWarnAt[operation] < WARN_INTERVAL_MS) return;
+    this.lastWarnAt[operation] = now;
+    this.logger.warn(`user session cache ${operation.toUpperCase()} failed; the request continues on the uncached PostgreSQL path: ${safeReason(error)}`);
   }
 
   /**
-   * Never throws — any Redis failure (timeout, disconnect, malformed payload) is treated as a
-   * plain miss, same contract as `AuthContextCacheService.get()`. Also returns a miss (never a
-   * stale hit) for an entry whose `absoluteExpiresAt` has passed, even if Redis's own TTL hasn't
-   * expired it yet — the hard upper bound this checkpoint requires ("never serve a session after
-   * its absolute expiry") enforced here independently of Redis's own clock.
+   * Never throws — any Redis failure (timeout, disconnect, malformed payload) is a plain miss. Also a miss (never a stale
+   * hit) for an entry whose `absoluteExpiresAt` has passed, even if Redis's own TTL hasn't expired it yet.
    */
   async get(hash: string): Promise<CachedSessionProjection | null> {
     if (!this.isEnabled()) return null;
     try {
-      const raw = await this.redis.client.get(this.buildKey(hash));
+      const raw = await this.redis.client.get(this.tokenEntryKey(hash));
       if (!raw) return null;
-      const data = JSON.parse(raw) as CachedSessionProjection;
-      if (new Date(data.absoluteExpiresAt).getTime() <= Date.now()) return null;
-      return data;
+      let data: unknown;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        // A parse error message quotes the value; never log it. A plain miss.
+        data = null;
+      }
+      if (!isProjection(data)) {
+        this.warnThrottled('get', new Error('an entry that is not a session projection was ignored'));
+        return null;
+      }
+      const expiresAt = new Date(data.absoluteExpiresAt).getTime();
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+      return {
+        sessionId: data.sessionId,
+        userId: data.userId,
+        organisationId: data.organisationId,
+        applicationTarget: data.applicationTarget,
+        absoluteExpiresAt: data.absoluteExpiresAt,
+      };
     } catch (error) {
-      this.logger.debug(`user session cache GET failed, treating as miss: ${(error as Error).message}`);
+      this.warnThrottled('get', error);
       return null;
     }
   }
 
   /**
-   * Best-effort — never throws, never delays the response already being served. TTL is
-   * `min(60s, time remaining until absoluteExpiresAt)` — the explicit dual bound this checkpoint
-   * requires. A session already past its absolute deadline, or one expiring in under a second, is
-   * not cached at all (nothing meaningful to save).
+   * Best-effort: never throws. Writes the entry and adds it to its session, user and organisation index sets in ONE
+   * MULTI/EXEC, so an entry is never in Redis without its indexes (a bulk revoke always finds it). TTL is
+   * `min(60 s, time left until absoluteExpiresAt)`; a session already past, or within a second of, its deadline is not cached.
+   * True when the entry was written (the guard then deletes it again if this request's liveness check refuses the session).
    */
-  async set(hash: string, data: CachedSessionProjection): Promise<void> {
-    if (!this.isEnabled()) return;
+  async set(hash: string, data: CachedSessionProjection): Promise<boolean> {
+    if (!this.isEnabled()) return false;
     const msUntilExpiry = new Date(data.absoluteExpiresAt).getTime() - Date.now();
-    if (msUntilExpiry <= 0) return;
-    const ttlSeconds = Math.min(MAX_TTL_SECONDS, Math.floor(msUntilExpiry / 1000));
-    if (ttlSeconds <= 0) return;
+    if (!Number.isFinite(msUntilExpiry) || msUntilExpiry <= 0) return false;
+    const ttlSeconds = Math.min(USER_SESSION_CACHE_MAX_TTL_SECONDS, Math.floor(msUntilExpiry / 1000));
+    if (ttlSeconds <= 0) return false;
+    const projection: CachedSessionProjection = {
+      sessionId: data.sessionId,
+      userId: data.userId,
+      organisationId: data.organisationId,
+      applicationTarget: data.applicationTarget,
+      absoluteExpiresAt: new Date(data.absoluteExpiresAt).toISOString(),
+    };
+    const entry = this.tokenEntryKey(hash);
     try {
-      await this.redis.client.set(this.buildKey(hash), JSON.stringify(data), 'EX', ttlSeconds);
+      let tx = this.redis.client.multi().set(entry, JSON.stringify(projection), 'EX', ttlSeconds);
+      for (const index of this.indexesOf(projection)) tx = tx.sadd(index, entry).expire(index, USER_SESSION_CACHE_INDEX_TTL_SECONDS);
+      const results = await tx.exec();
+      if (!results || results.some(([error]) => error)) {
+        // Never leave an entry its indexes may not list: take it out again (a failure here is bounded by the entry TTL).
+        await this.redis.client.del(entry).catch(() => undefined);
+        this.warnThrottled('set', new Error('MULTI/EXEC did not complete'));
+        return false;
+      }
+      return true;
     } catch (error) {
-      this.logger.debug(`user session cache SET failed, continuing without caching: ${(error as Error).message}`);
+      this.warnThrottled('set', error);
+      return false;
     }
+  }
+
+  /**
+   * L3 re-check: deletes ONE entry (and its index memberships) — called by the guard when PostgreSQL refused a session whose
+   * identity came from, or was just written to, this cache. Runs whatever the flag says. Never throws; a failure is logged.
+   */
+  async invalidateEntry(hash: string, projection: Pick<CachedSessionProjection, 'sessionId' | 'userId' | 'organisationId'>): Promise<boolean> {
+    const entry = this.tokenEntryKey(hash);
+    try {
+      let tx = this.redis.client.multi().del(entry);
+      for (const index of this.indexesOf(projection)) tx = tx.srem(index, entry);
+      const results = await tx.exec();
+      if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
+      return true;
+    } catch (error) {
+      this.logger.warn(`user session cache delete of a refused session's entry failed; ${STALE_WINDOW}: ${safeReason(error)}`);
+      return false;
+    }
+  }
+
+  /**
+   * H13 / C2 (b): deletes every entry listed in the target's index set — one session (`sid`), every session of a user, or
+   * every session of an organisation — in batches, removing exactly the deleted members from the set (an entry a concurrent
+   * fill adds meanwhile stays listed; that fill's own liveness re-check deletes it if its session is revoked). Runs whatever
+   * the flag says (an entry written by another replica, or before the flag was switched off, is still deleted). Never throws:
+   * a failure is logged (warn) with the target kind and the reason only, and reported as `ok: false`.
+   */
+  async invalidate(target: UserSessionCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
+    const index = this.indexKey(target);
+    let deleted = 0;
+    try {
+      const members = await this.redis.client.smembers(index);
+      for (let i = 0; i < members.length; i += DELETE_BATCH) {
+        const batch = members.slice(i, i + DELETE_BATCH);
+        const results = await this.redis.client
+          .multi()
+          .del(...batch)
+          .srem(index, ...batch)
+          .exec();
+        if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
+        deleted += Number(results[0]?.[1] ?? 0);
+      }
+      return { ok: true, deleted };
+    } catch (error) {
+      this.logger.warn(`user session cache delete failed (${target.kind}, after ${safeLabel(reason)}); ${STALE_WINDOW}: ${safeReason(error)}`);
+      return { ok: false, deleted };
+    }
+  }
+
+  /**
+   * `UserSessionCacheInvalidator`: deletes the target's entries right after `manager`'s outermost commit — never before,
+   * discarded by a rollback (nothing was revoked), detached from the caller. With no open transaction the change already
+   * committed, so the delete starts at once. A task that can't be registered is logged, never silent.
+   */
+  afterCommit(manager: EntityManager, target: UserSessionCacheTarget, reason: string): void {
+    const runner = manager.queryRunner;
+    if (!runner || runner.isReleased || !runner.isTransactionActive) {
+      void this.invalidate(target, reason);
+      return;
+    }
+    const registered = this.afterCommitDeletes.defer(manager, async () => {
+      await this.invalidate(target, reason);
+    });
+    if (!registered) {
+      this.logger.warn(`user session cache delete could not be scheduled after commit (${target.kind}, after ${safeLabel(reason)}); ${STALE_WINDOW}`);
+    }
+  }
+
+  private indexesOf(projection: Pick<CachedSessionProjection, 'sessionId' | 'userId' | 'organisationId'>): string[] {
+    return [
+      this.indexKey({ kind: 'session', sessionId: projection.sessionId }),
+      this.indexKey({ kind: 'user', userId: projection.userId }),
+      this.indexKey({ kind: 'organisation', organisationId: projection.organisationId }),
+    ];
   }
 }
