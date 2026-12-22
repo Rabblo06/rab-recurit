@@ -338,7 +338,7 @@ services:
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET (see the header of docker-compose.qa.yml)}
       EMAIL_DRIVER: LOGGER
       CORS_ORIGINS: http://127.0.0.1:5174,http://localhost:5174
-      # Same loopback alias as the front's VITE_API_URL, so the SameSite session cookie survives a reload.
+      # The page's own address (the front proxies /rest/v1 here, BUG-001), so the SameSite session cookie survives a reload.
       APP_URL: http://127.0.0.1:5174
       ACCOUNTS_URL: http://127.0.0.1:5174
       # TRUSTED_PROXY_CIDRS is unset: no reverse proxy sits in front of QA, so X-Forwarded-For is never trusted.
@@ -472,7 +472,12 @@ services:
       - ../..:/app
       - rab-qa-front-node-modules:/app/node_modules
     environment:
-      VITE_API_URL: http://127.0.0.1:3101/rest/v1
+      # BUG-001: one address for the web app and the API, as in production (there the edge Worker, packages/rab-edge, does
+      # this). The browser calls /rest/v1 on 127.0.0.1:5174 and Vite forwards it to the API with the browser's Host, so
+      # the session cookie is first-party. The API stays reachable directly at http://127.0.0.1:3101 (mobile, curl).
+      # Previous value, for rollback: VITE_API_URL: http://127.0.0.1:3101/rest/v1 (and drop VITE_API_PROXY_TARGET).
+      VITE_API_URL: /rest/v1
+      VITE_API_PROXY_TARGET: http://server:3000
     command: sh -c "corepack enable && yarn install --immutable && cd packages/rab-front && npx vite --port 5173 --host 0.0.0.0"
     ports:
       - '127.0.0.1:5174:5173'
