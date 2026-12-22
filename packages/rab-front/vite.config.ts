@@ -1,5 +1,5 @@
-import react from '@vitejs/plugin-react';
-import { defineConfig, loadEnv, type PluginOption } from 'vite';
+import react from '@vitejs/plugin-react-swc';
+import { defineConfig, loadEnv, type PluginOption, type UserConfig } from 'vite';
 
 import { bundleGraphPlugin, PERF_OUT_DIR } from './perf/bundle-graph-plugin';
 import { chunkSizeLimitPlugin } from './perf/chunk-size-limit-plugin';
@@ -15,7 +15,7 @@ import { assertProductionApiUrl } from './production-api-url';
  * workspace host in this topology, and the session cookie is then host-only on that workspace host. Without it the app
  * calls VITE_API_URL cross-origin, and on `*.localhost` a SameSite=Lax session cookie for `localhost:3000` is cross-site.
  */
-export default defineConfig(async ({ command, mode }) => {
+export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
   const env = loadEnv(mode, __dirname, 'VITE_');
   // W1 (web speed, measure): ANALYZE=true adds the bundle visualizer and the chunk-graph report (perf/BASELINE.md). Off by
   // default, so an ordinary build neither loads the plugin nor writes the report. The output goes to dist/perf/rab-front,
@@ -50,6 +50,15 @@ export default defineConfig(async ({ command, mode }) => {
     build: {
       outDir: '../../dist/packages/rab-front',
       emptyOutDir: true,
+      // W5 (Phase C, owner decision Q18): Lightning CSS MINIFIES the CSS (Vite 8's default, stated so it cannot drift);
+      // the CSS TRANSFORMER stays PostCSS (`css.transformer` below). JavaScript: Vite 8's Oxc minifier.
+      cssMinify: 'lightningcss',
+      // Vite 8's default target ('baseline-widely-available': Chrome/Edge 111, Firefox 114, Safari 16.4) would drop
+      // browsers the app supports today. Keep Vite 6's default ('modules') until the owner decides otherwise.
+      target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
+    },
+    css: {
+      transformer: 'postcss',
     },
     server: {
       port: 5173,
