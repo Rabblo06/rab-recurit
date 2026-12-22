@@ -182,7 +182,9 @@ final class PollTimerHandle: @unchecked Sendable {
 /// data on screen. Only `.timer` runs are background traffic.
 @MainActor
 final class PollScheduler: ObservableObject {
-    let interval: TimeInterval
+    /// The nominal interval; `setInterval` changes it (e.g. the slower
+    /// realtime safety net while the live stream is connected).
+    private(set) var interval: TimeInterval
     let jitter: Double
     let maxBackoff: TimeInterval
     /// False when the owner already does its own (larger) refresh on resume,
@@ -282,6 +284,18 @@ final class PollScheduler: ObservableObject {
     /// restarts the interval from its end. Pull-to-refresh / user actions.
     func refreshNow() async {
         await run(.manual, queue: true)
+    }
+
+    /// Changes the nominal interval. A no-op when the value is unchanged (the
+    /// armed timer and its jitter are kept). Otherwise an armed timer is
+    /// re-armed with the new interval, jittered and backed off exactly as
+    /// before; nothing runs immediately, and a run in flight is not touched
+    /// (the next delay is computed when it ends). Same rule as Flutter
+    /// `PollScheduler.setInterval`.
+    func setInterval(_ value: TimeInterval) {
+        guard value > 0, value != interval else { return }
+        interval = value
+        if timer.isArmed { schedule() }
     }
 
     /// Restarts the interval from now without running anything (after the

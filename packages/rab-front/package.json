@@ -21,14 +21,17 @@
     "sileo": "patch:sileo@npm%3A0.1.6#~/.yarn/patches/sileo-npm-0.1.6-4a517477db.patch"
   },
   "devDependencies": {
+    "@jest/environment": "^30.5.2",
+    "@jest/environment-jsdom-abstract": "^30.5.2",
     "@testing-library/dom": "^10.4.0",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.1.0",
     "@testing-library/user-event": "^14.5.2",
+    "@types/jsdom": "^30.0.0",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
-    "jest-environment-jsdom": "^29.7.0",
+    "jsdom": "patch:jsdom@npm%3A31.3.0#~/.yarn/patches/jsdom-npm-31.3.0-05aa25c5b4.patch",
     "vite": "^6.4.6"
   }
 }
