@@ -247,13 +247,16 @@ export class AuthService {
       }
     }
     if (ambiguous) {
+      // Owner decision 3a: the id is chosen here so the live audit copy carries the SAME loginHistoryId as the durable
+      // sweep's re-ship of this row (the collector dedupes by it). Still no RETURNING (see the comment below).
+      const loginHistoryId = randomUUID();
       await this.dataSource.query(
-        `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+        `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [loginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
       );
       // X1.1: no organisation and no audit row exist yet: a system-scoped audit-queue job, fire-and-forget (never awaited).
-      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password', loginHistoryId });
       // Only someone holding the password of BOTH accounts ever sees this, so it discloses nothing the uniform message protects.
       throw new UnauthorizedException({
         code: 'AMBIGUOUS_ACCOUNTS',
@@ -268,17 +271,19 @@ export class AuthService {
     // confirmed live: identical to `login_history_insert`'s `WITH CHECK
     // true`, this insert only succeeds under `rab_app` with no context
     // bound when RETURNING is omitted entirely.
+    // Owner decision 3a: the id is chosen here (same reason as above).
+    const failedLoginHistoryId = randomUUID();
     if (!matched) await this.dataSource.query(
-      `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+      `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [failedLoginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
     );
 
     if (!matched) {
       // X1.1: the pre-auth login failure — no organisation, no audit row: queued fire-and-forget (never awaited; dropped and
       // counted above the 10,000 audit backlog, owner decision 2026-11-12). The
       // event is the same for a wrong e-mail and a wrong password (uniform, like the response) and masks the address.
-      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password', loginHistoryId: failedLoginHistoryId });
       throw new UnauthorizedException('Invalid email or password.');
     }
 

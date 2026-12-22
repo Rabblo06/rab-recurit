@@ -25,6 +25,13 @@
 # OpenShip deployment from this file: before this version merges, the owner must disable that auto-deploy or accept that
 # the temporary deployment stops (its database has no crewflow_owner). NEEDS OWNER APPROVAL.
 #
+# COMPOSE SPLIT (owner decisions 2026-12-19, 3.1-3.5): the bundled `db` and its data volume are in
+# docker-compose.bundled-db.yml, pulled in by the `include:` below (resolved against the project directory). OpenShip
+# parses compose files itself and ignores `include:`: OpenShip with your own database (e.g. Neon) imports
+# docker-compose.external-db.yml instead, a STANDALONE copy of this file without the bundled db (no db, no db volumes, no
+# crewflow-db network, CREWFLOW_BUNDLED_DB pinned '0'). scripts/compose-external-db.cjs keeps it word for word in step with
+# this file (comments excepted): an edit here is made there too.
+#
 # This file mirrors docker-compose.image.yml's runtime contract (same image variable, services, commands, isolation keys,
 # environment keys) with per-service environment instead of env_file. Where the two differ, docker-compose.image.yml wins.
 #
@@ -118,6 +125,12 @@
 # Dockerfile are gone; the API and the Worker build the SAME image (rab/Dockerfile) and differ only by command.
 
 name: rab-production
+
+# The bundled PostgreSQL `db` and its data volume live in docker-compose.bundled-db.yml (owner decisions 2026-12-19, compose
+# split 3.1): the ONE allowed include, resolved against the project directory. With your own database (CREWFLOW_BUNDLED_DB=0)
+# it gets 0 replicas and never starts.
+include:
+  - docker-compose.bundled-db.yml
 
 x-logging: &logging
   driver: json-file
@@ -272,6 +285,9 @@ x-crewflow-optional-env: &optional-env
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
+  # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+  # with PR #439; an unknown key is ignored until then).
+  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
   # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
   # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}
@@ -381,188 +397,146 @@ x-crewflow-optional-env: &optional-env
 
 services:
 
-  # ---------------------------------------------------------------------------
-  # db — the BUNDLED PostgreSQL (DB-SETUP, owner decisions D1 a / D3 / D4; like Twenty's `db`). The default database (mode a):
-  # the client sets only PG_DATABASE_PASSWORD (its superuser password, `openssl rand -hex 32`: letters and digits only, it is
-  # interpolated into db-setup's bundled admin URL). Never published, on the internal crewflow-db network only.
-  # TLS (D1 a): on the first start (and whenever the certificate is missing, invalid or within 30 days of expiry) the
-  # entrypoint below creates its OWN CA and a server certificate for the name `db` (EC P-256, 10 years) with the image's
-  # openssl; the CA's private key is deleted right after signing, so nothing can issue another certificate for `db`. The
-  # server key stays in the data volume (0600, never shared); the CA certificate goes to the crewflow-db-ca volume, which
-  # rab-api and rab-worker mount read-only (api-prestart.sh / worker-start.sh point PG_SSL_CA_CERT_PATH at it when the URL's
-  # host is `db`): sslmode=verify-full holds with no client step. A regenerated certificate reaches the app at its next start.
-  # AUTHENTICATION: the server reads the pg_hba.conf the entrypoint writes on every start (hba_file): SCRAM over the socket,
-  # hostssl + SCRAM for every TCP login (a plain-TCP connection is refused), no trust, no peer (initdb also gets SCRAM for
-  # the cluster's own, unused, file). Even a process inside this container needs the password (`docker compose exec -e PGPASSWORD db psql -U postgres -d crewflow`, PGPASSWORD = PG_DATABASE_PASSWORD).
-  # pg_isready (the health check) does not authenticate. The image reads the superuser password ONLY when the data volume is
-  # empty (first start): changing PG_DATABASE_PASSWORD later does not change it (ALTER ROLE postgres PASSWORD ... first).
-  # YOUR OWN DATABASE (like Twenty's Helm db.enabled=false): CREWFLOW_BUNDLED_DB=0, PG_DATABASE_URL (the crewflow_owner
-  # URL) and, to have db-setup create crewflow_owner, PG_ADMIN_URL (its admin URL); direct host, sslmode=verify-full. This service then gets 0 replicas and never starts, and PG_DATABASE_PASSWORD is NOT needed
-  # (owner decision 2026-11-17: no dummy password): it is required only while this db runs, which its entrypoint, db-setup
-  # and the env-file lint / --environment preflight check (a compose `:?` cannot depend on CREWFLOW_BUNDLED_DB).
-  # Image: postgres:16 (Debian, 16.16), by its multi-platform index digest. CREWFLOW_POSTGRES_IMAGE may name a Debian
-  # postgres:16, :17 or :18 image by digest. VOLUME LAYOUT, the same for all three (a fresh named volume takes the ownership
-  # of the image directory it is mounted on, and as uid 999 the db can only use volumes whose root it can write):
-  #   crewflow-db-data -> /var/lib/postgresql (postgres-owned in every major): PGDATA=pgdata/ (fixed, so a changed major
-  #                       refuses to start on the old files instead of initialising an empty cluster), the TLS key in tls/;
-  #   crewflow-db-ca   -> /var/tmp (world-writable with the sticky bit in every major; nothing else uses it): ca.crt only;
-  #   /var/lib/postgresql/data, the 16/17 images' default data directory and VOLUME, is an empty read-only tmpfs, so no
-  #   anonymous volume is ever created there and nothing can be written to it by mistake.
-  # A major upgrade is a dump/restore (or pg_upgrade) into a new volume, never a silent image change.
-  # ---------------------------------------------------------------------------
-  db:
-    # PostgreSQL 16.16 (checked 2026-11-17): this is the official library/postgres multi-platform INDEX digest of postgres:16
-    # (Debian trixie; amd64, arm64 and the other official platforms). On Docker Hub (registry-1.docker.io/v2/library/postgres)
-    # the tags 16, 16.16, 16-trixie and 16.16-trixie resolve to exactly this digest, and its amd64 and arm64 image configs
-    # carry PG_MAJOR=16 and PG_VERSION=16.16-1.pgdg13+1. A minor release (16.15 before): same data format, an existing data
-    # volume starts as-is. A bump is a reviewed change of this line in every file that copies this service (and of PG16_IMAGE
-    # in .github/workflows/upgrade-with-data.yaml), never a tag.
-    image: ${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f}
+  rab-redis:
+    # redis:7-alpine (7.4.12) by its multi-platform INDEX digest, read 2026-11-18: the same digest as .github/ci-images/redis
+    # and the CI Redis services (Dependabot renews them together). CREWFLOW_REDIS_IMAGE may name another redis image, by digest
+    # only (scripts/compose-one-image.cjs refuses a tag). A bump is a reviewed change of this line, never a tag.
+    image: ${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+    # AOF (fsync every second) + noeviction (an evicting policy can drop BullMQ jobs and locks) + an explicit maxmemory sized
+    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps). Owner decisions 5a-5c: AOF fsync every
+    # second, noeviction, maxmemory 512mb; at the limit Redis REFUSES writes (OOM error), never evicts. Never published (no
+    # ports/expose, checked by compose-one-image.cjs), and protected-mode stays on.
+    # ACL USERS ON THE COMMAND LINE (owner answers 2026-12-19, R2 (a); decision 25.3), the SAME rules as
+    # digitalocean/env/redis-users.acl.example (compose-one-image.cjs runs verify-digitalocean.cjs's lintRedisAcl on them). A
+    # platform without a host secret directory cannot mount an ACL file, so the users are config directives here:
+    #   default      ON, with the SHA-256 of 32 random bytes made at every start and never kept (nobody can log in as it;
+    #                25.3: a disabled default user loses AOF data on Redis 7.4). Same command set as crewflow.
+    #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
+    #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
+    #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
+    #                uses, and never CLIENT SETINFO (owner decision 2026-12-19, option a: `-client|setinfo`; +@all would
+    #                otherwise grant it, it is in @connection/@slow). The app switches ioredis CLIENT SETINFO off (R7).
+    #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
+    # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
+    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
+    # let anyone log in with an empty password), refuses the same empty digest for the default user's hash (a failed random
+    # read), and removes the variable from the environment
+    # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
-        # BEGIN crewflow-db password check
-        # PG_DATABASE_PASSWORD (this service's POSTGRES_PASSWORD) is REQUIRED while this bundled db runs. Checked here, at start,
-        # not with a compose `:?` (that would demand it with your own database too, CREWFLOW_BUNDLED_DB=0, where this service
-        # has 0 replicas and never starts: owner decision 2026-11-17, no dummy password). Before the volume is touched.
-        if [ -z "$${POSTGRES_PASSWORD:-}" ]; then
-          echo 'crewflow-db: REFUSED - PG_DATABASE_PASSWORD is required for the bundled database (compose.env; 32+ random characters, e.g. 64 hex). With your own database set CREWFLOW_BUNDLED_DB=0 and its URL instead (compose.env.example).' >&2
+        # BEGIN crewflow-redis acl
+        app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
+        unset CREWFLOW_REDIS_PASSWORD_SHA256
+        case "$$app_hash" in
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;
+          *) app_ok=1 ;;
+        esac
+        if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
+          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters, and never the SHA-256 of an empty value (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
           exit 64
         fi
-        # Review of PR #230, I-2: on the FIRST initialisation only (no cluster in the data volume yet), the password must be 32+
-        # characters of A-Z a-z 0-9 _ - (it is interpolated unencoded into db-setup's bundled URL). An existing volume ignores
-        # the value (the image reads it only on an empty PGDATA), so it is never refused there.
-        if [ ! -s "$${PGDATA}/PG_VERSION" ]; then
-          case "$${POSTGRES_PASSWORD}" in
-            *[!A-Za-z0-9_-]*) crewflow_pw_ok=no ;;
-            *) if [ "$${#POSTGRES_PASSWORD}" -ge 32 ]; then crewflow_pw_ok=yes; else crewflow_pw_ok=no; fi ;;
+        default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
+        case "$$default_hash" in
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;
+          *) default_ok=1 ;;
+        esac
+        if [ "$$default_ok" != 1 ] || [ "$${#default_hash}" -ne 64 ] || [ "$$default_hash" = "$$app_hash" ]; then
+          echo 'rab-redis: REFUSED - could not make the default user hash. Nothing was started.' >&2
+          exit 70
+        fi
+        for arg do
+          shift
+          case "$$arg" in
+            '#@default-hash@') arg="#$$default_hash" ;;
+            '#@app-hash@') arg="#$$app_hash" ;;
           esac
-          if [ "$$crewflow_pw_ok" != yes ]; then
-            echo 'crewflow-db: REFUSED - PG_DATABASE_PASSWORD must be 32+ characters of A-Z a-z 0-9 _ - for a new bundled database (64 hex characters recommended). Value not shown.' >&2
-            exit 64
-          fi
-          unset crewflow_pw_ok
-        fi
-        # END crewflow-db password check
-        # The data volume root arrives world-writable (copied from the image): only postgres may write it.
-        chmod 0755 /var/lib/postgresql
-        # ONE server per data volume (2026-10-15 incident: two postgres servers on one data directory corrupt it). A kernel
-        # lock on the volume itself, taken before anything here touches the volume, held by the server for its whole life (fd 8
-        # survives every exec and is inherited by every postgres process); any second container on this volume refuses.
-        exec 8>/var/lib/postgresql/.crewflow-server.lock
-        flock -n 8 || { echo 'crewflow-db: another server already holds this data volume - refusing' >&2; exit 1; }
-        cd /var/lib/postgresql
-        if ! { [ -s tls/server.key ] && [ -s tls/server.crt ] && [ -s /var/tmp/ca.crt ] &&
-          openssl verify -CAfile /var/tmp/ca.crt tls/server.crt >/dev/null 2>&1 &&
-          openssl x509 -checkend 2592000 -noout -in tls/server.crt >/dev/null 2>&1; }; then
-          echo 'crewflow-db: creating the bundled database CA and server certificate (CN/SAN db)'
-          rm -rf /var/lib/postgresql/tls.new
-          ( umask 077; mkdir /var/lib/postgresql/tls.new )
-          cd /var/lib/postgresql/tls.new
-          openssl req -x509 -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout ca.key -out ca.crt -days 3650 -subj '/CN=crewflow bundled db CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
-          openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout server.key -out server.csr -subj '/CN=db' 2>/dev/null
-          printf 'subjectAltName=DNS:db\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > server.ext
-          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 3649 -extfile server.ext 2>/dev/null
-          rm -f ca.key ca.srl server.csr server.ext
-          chmod 0600 server.key
-          chmod 0644 server.crt ca.crt
-          if [ "$$(id -u)" = 0 ]; then chown -R postgres:postgres /var/lib/postgresql/tls.new; fi
-          cd /var/lib/postgresql
-          rm -rf /var/lib/postgresql/tls
-          mv tls.new tls
-          cp tls/ca.crt /var/tmp/ca.crt.new
-          chmod 0644 /var/tmp/ca.crt.new
-          mv /var/tmp/ca.crt.new /var/tmp/ca.crt
-        fi
-        # TLS-only network logins (PR #125 review, finding 5), written on every start so an existing volume gets it too:
-        # SCRAM over the socket; every TCP login must be TLS (hostssl) and SCRAM; there is no plain `host` line at all.
-        printf 'local all all scram-sha-256\nhostssl all all 0.0.0.0/0 scram-sha-256\nhostssl all all ::/0 scram-sha-256\n' > /var/lib/postgresql/tls/pg_hba.conf.new
-        chmod 0600 /var/lib/postgresql/tls/pg_hba.conf.new
-        if [ "$$(id -u)" = 0 ]; then chown postgres:postgres /var/lib/postgresql/tls/pg_hba.conf.new; fi
-        mv /var/lib/postgresql/tls/pg_hba.conf.new /var/lib/postgresql/tls/pg_hba.conf
+          set -- "$$@" "$$arg"
+        done
+        unset app_hash default_hash app_ok default_ok
+        # END crewflow-redis acl
         exec docker-entrypoint.sh "$$@"
-      - crewflow-db
+      - rab-redis
     command:
-      - postgres
-      - -c
-      - ssl=on
-      - -c
-      - ssl_cert_file=/var/lib/postgresql/tls/server.crt
-      - -c
-      - ssl_key_file=/var/lib/postgresql/tls/server.key
-      - -c
-      - ssl_min_protocol_version=TLSv1.2
-      - -c
-      - hba_file=/var/lib/postgresql/tls/pg_hba.conf
-      - -c
-      - password_encryption=scram-sha-256
+      - redis-server
+      - --protected-mode
+      - 'yes'
+      - --appendonly
+      - 'yes'
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
+      - --maxmemory
+      - ${CREWFLOW_REDIS_MAXMEMORY:-512mb}
+      - --user
+      - default
+      - 'on'
+      - resetpass
+      - '#@default-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - '-client|setinfo'
+      - --user
+      - crewflow
+      - 'on'
+      - resetpass
+      - '#@app-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - '-client|setinfo'
+      - --user
+      - healthcheck
+      - 'on'
+      - nopass
+      - resetkeys
+      - resetchannels
+      - '-@all'
+      - '+ping'
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_DB: crewflow
-      # T-2 (owner decision D4): an environment variable, like Twenty (OpenShip has no secret files).
-      # Required while this db runs (the entrypoint above refuses an empty value, exit 64); not with CREWFLOW_BUNDLED_DB=0.
-      POSTGRES_PASSWORD: ${PG_DATABASE_PASSWORD:-}
-      # SCRAM for socket and TCP logins alike: no trust (the image default for loopback TCP) and no peer.
-      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256 --data-checksums
-      # The cluster lives in a subdirectory of the data volume, beside the server's TLS key (tls/); fixed for every major.
-      PGDATA: /var/lib/postgresql/pgdata
-      # psql history and the like go to the private tmpfs, never to a volume.
-      HOME: /tmp
-    volumes:
-      - crewflow-db-data:/var/lib/postgresql
-      # Holds only ca.crt: mounted read-only by rab-api and rab-worker.
-      - crewflow-db-ca:/var/tmp
-    networks: [crewflow-db]
-    healthcheck:
-      # TCP, not the socket: the image's first-start init runs a socket-only temporary server, which must not count.
-      test: ["CMD-SHELL", "pg_isready -q -h localhost -p 5432 -U postgres -d crewflow"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 60s
-    # Twenty's Helm `db.enabled`: CREWFLOW_BUNDLED_DB (compose.env) 1 = run this bundled db (the default); 0 = your own
-    # database in PG_DATABASE_URL (+ PG_ADMIN_URL): no db container is created. In docker-compose.production.yml and
-    # docker-compose.image.yml nothing depends on db (owner instruction 2026-11-18, Twenty's Helm wait-for-db): db-setup waits
-    # for the database itself (OpenShip skips a dependent of a service without a container). OpenShip ignores
-    # deploy.replicas: there, switch the db service off in OpenShip itself. 0 without your own database fails closed: db-setup
-    # refuses (exit 64: PG_DATABASE_URL still names the bundled host db) and rab-api never starts. The compose.env lint and the
-    # --environment preflight accept only 0 or 1, and 0 only with a PG_DATABASE_URL (and any PG_ADMIN_URL) whose host is
-    # not `db`.
-    # Development and QA never set it (they have no external database).
-    deploy:
-      replicas: ${CREWFLOW_BUNDLED_DB:-1}
-    restart: unless-stopped
-    # SIGINT = PostgreSQL fast shutdown (checkpoint, then exit); give it time before SIGKILL.
-    stop_signal: SIGINT
-    stop_grace_period: 90s
-    logging: *logging
-    # The image's own postgres user (999:999 in the Debian image): it initialises the cluster as that user, no capability.
-    user: '999:999'
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    tmpfs:
-      - /var/run/postgresql:uid=999,gid=999,mode=2775
-      - /tmp:uid=999,gid=999,mode=0700
-      # The 16/17 images' default data directory (their VOLUME): empty and read-only, never an anonymous volume.
-      - /var/lib/postgresql/data:uid=999,gid=999,mode=0555,size=64k
-    shm_size: 256m
-    pids_limit: 256
-    mem_limit: ${CREWFLOW_POSTGRES_MEM_LIMIT:-1024m}
-    cpus: ${CREWFLOW_POSTGRES_CPUS:-2}
-
-  rab-redis:
-    image: redis:7-alpine
-    # AOF + noeviction (an evicting policy can drop BullMQ jobs and locks). No ACL file here: a platform without a host
-    # secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished (docker-compose.image.yml
-    # has the ACL).
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+      # The SHA-256 (hex) of CREWFLOW_REDIS_PASSWORD, computed by the owner on their own machine (never the password itself).
+      CREWFLOW_REDIS_PASSWORD_SHA256: ${CREWFLOW_REDIS_PASSWORD_SHA256:?set CREWFLOW_REDIS_PASSWORD_SHA256 (the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters)}
+      # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
+      # decision 5a). Not a secret: that user may run PING and nothing else.
+      REDISCLI_AUTH: healthcheck
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - rab-redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # PING-only ACL user; answers LOADING (unhealthy) until the AOF is loaded.
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -892,7 +866,7 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://rab-redis:6379
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -991,7 +965,7 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://rab-redis:6379
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -1040,7 +1014,6 @@ networks:
 
 volumes:
   rab-redis-data:
-  # The bundled db: its cluster and server TLS key; and its CA certificate (shared read-only with db-setup, rab-api and
-  # rab-worker).
-  crewflow-db-data:
+  # The bundled db's CA certificate (shared read-only with db-setup, db-harden, rab-api and rab-worker). Its cluster and
+  # server TLS key are crewflow-db-data, declared with db in docker-compose.bundled-db.yml.
   crewflow-db-ca:

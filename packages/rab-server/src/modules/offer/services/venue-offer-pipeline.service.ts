@@ -27,6 +27,7 @@ import { User } from '../../identity/entities';
 import { AvailabilityService } from '../../scheduling/services/availability.service';
 import { ShiftReportService } from '../../attendance/services/shift-report.service';
 import { OfferService } from './offer.service';
+import { OFFER_EXPIRED_MESSAGE } from './claim-expired-offer';
 import { ReplacementRequestService } from './replacement-request.service';
 import { loadShiftVacancy } from './shift-vacancy';
 import { OfferKind } from '../constants/offer-kind';
@@ -276,8 +277,8 @@ export class VenueOfferPipelineService {
     });
   }
 
-  async cancel(ctx: AuthContext, id: string, offerId: string, reason?: string) {
-    return this.tenant.runInWorkspaceContext(ctx, async (manager) => {
+  async cancel(ctx: AuthContext, id: string, offerId: string, reason?: string): Promise<void> {
+    const outcome = await this.tenant.runInWorkspaceContext(ctx, async (manager) => {
       const shift = await this.owned(
         manager,
         ctx,
@@ -285,7 +286,7 @@ export class VenueOfferPipelineService {
         PermissionFlag.OFFER_WITHDRAW,
         true,
       );
-      await this.offers.cancelBookingWithManager(
+      return this.offers.cancelBookingWithManager(
         manager,
         ctx,
         shift,
@@ -293,6 +294,8 @@ export class VenueOfferPipelineService {
         reason,
       );
     });
+    // BUG-005: the expiry claimed instead of the cancellation has committed with the transaction above; only now the 409.
+    if (outcome === 'expired') throw new ConflictException(OFFER_EXPIRED_MESSAGE);
   }
 
   async replace(ctx: AuthContext, id: string, ids: string[], availabilityAcknowledgements: readonly AvailabilityAcknowledgement[] = []) {

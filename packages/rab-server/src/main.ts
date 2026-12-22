@@ -2,6 +2,8 @@ import { releaseEarlyBootSignalGuard } from './engine/utils/early-boot-signal-gu
 import 'dotenv/config';
 import './instrument';
 
+import { Logger } from '@nestjs/common';
+import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import helmet from 'helmet';
 import { DataSource } from 'typeorm';
@@ -20,10 +22,25 @@ import { installSessionRoleResetOnDataSource } from './database/postgres/session
 import { startSecurityPostureMonitoring } from './engine/core-modules/health/security-readiness';
 import { reportPlatformAdminMfaOverride } from './engine/core-modules/environment/platform-admin-mfa-production';
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
+import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
+import { clearBootRefusals, waitAfterBootRefusal } from './engine/utils/boot-refusal-backoff';
 
-/** Refuses to start: prints a sanitised reason and exits non-zero before any listener or connection is opened. */
-function refuseStartup(error: unknown): never {
+/** What a refusal must close before it waits (perf step 7: the back-off wait holds no database or Redis connection). */
+const opened: { app?: INestApplication; stopMonitoring?: () => void } = {};
+let refusal: Promise<never> | undefined;
+/** Upper bound on closing the half-started app before the wait (a hung close must not turn the refusal into a hang). */
+const REFUSAL_CLOSE_TIMEOUT_MS = 10_000;
+
+/**
+ * Refuses to start: prints a sanitised reason, closes what this start opened, waits the growing back-off (perf step 7,
+ * engine/utils/boot-refusal-backoff.ts: 15 s, 30 s, 60 s ... at most 30 min, counted in Redis across restarts, so a
+ * restart policy cannot turn a refusal into a restart storm against the database) and exits non-zero. Idempotent: a second
+ * refusal while the first one waits returns the same promise. The app's listener is never opened before a refusal; after
+ * more than 3 refusals in a row the wait itself serves only a 503 health responder on PORT (owner item 8b).
+ */
+function refuseStartup(error: unknown): Promise<never> {
+  if (refusal) return refusal;
   const message = error instanceof Error ? error.message : 'unknown error';
   // eslint-disable-next-line no-console
   console.error(
@@ -33,7 +50,28 @@ function refuseStartup(error: unknown): never {
         ? `[hws-startup-guard] refused: ${message}`
         : message,
   );
-  process.exit(1);
+  refusal = (async (): Promise<never> => {
+    let closed = true;
+    try {
+      opened.stopMonitoring?.();
+      if (opened.app) {
+        let timer: NodeJS.Timeout | undefined;
+        closed = await Promise.race([
+          opened.app.close().then(() => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), REFUSAL_CLOSE_TIMEOUT_MS);
+          }),
+        ]).finally(() => timer && clearTimeout(timer));
+      }
+    } catch {
+      closed = false;
+    }
+    // Review L3: a close that failed or hung may still hold database / Redis connections; exiting releases them, so no
+    // wait then (the wait must never hold a connection). Otherwise the growing back-off.
+    if (closed) await waitAfterBootRefusal({ label: 'rab-server' });
+    process.exit(1);
+  })();
+  return refusal;
 }
 
 async function bootstrap(): Promise<void> {
@@ -42,19 +80,19 @@ async function bootstrap(): Promise<void> {
   // Phase B boot gates (role, version, extensions, deployment identity, FORCE RLS, TLS, pending migrations), before Nest.
   const gateReport = await runDatabaseBootGates('api').catch(refuseStartup);
   const app = await NestFactory.create(AppModule);
+  opened.app = app;
   await assertRuntimeDbRole(app.get(DataSource), 'API server');
   // Owner-login architecture (Agent 3's controls): RESET ROLE on every checkout of the request pool (idempotent; the
   // tenant context installs it too), then the external security audit sink and the semantic posture monitor, whose drift
   // turns /readyz and /healthz 503 (security-readiness.ts; memory only). An invalid audit-sink configuration refuses to start.
   installSessionRoleResetOnDataSource(app.get(DataSource));
-  const securityMonitoring = (() => {
-    try {
-      return startSecurityPostureMonitoring({ dataSource: app.get(DataSource), baseline: gateReport.semanticBaseline, processLabel: 'api process' });
-    } catch (error) {
-      return refuseStartup(error);
-    }
-  })();
+  // A refusal here propagates to bootstrap()'s catch (refuseStartup), like every other step.
+  const securityMonitoring = startSecurityPostureMonitoring({ dataSource: app.get(DataSource), baseline: gateReport.semanticBaseline, processLabel: 'api process' });
+  opened.stopMonitoring = securityMonitoring.stop;
   const environmentService = app.get(EnvironmentService);
+  // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a password shorter than
+  // 32 characters is a WARNING, never a refusal (env validation already refused a public Redis without password + TLS).
+  for (const warning of redisProductionWarnings(process.env)) new Logger('Redis').warn(warning);
   // Owner decision 2 + review of #327: env validation already refused a production start with platform-admin MFA off and
   // no override; an active break-glass override is logged and audited here, every start (an unwritable event refuses).
   await reportPlatformAdminMfaOverride({
@@ -141,6 +179,12 @@ async function bootstrap(): Promise<void> {
   await app.listen(port);
   // eslint-disable-next-line no-console
   console.log(`rab-server listening on :${port}`);
+  // Perf step 7: started — the next refusal waits from the base again (best effort; the count also expires on its own).
+  await clearBootRefusals();
 }
 
-bootstrap();
+// Every failure that reaches bootstrap() (the refusals above, and anything else that throws there, e.g. the runtime role
+// check or listen) takes the same path: sanitised message, close, growing back-off, exit 1. Before perf step 7 such an
+// error outside the explicit refusals was an unhandled rejection that exited at once. NOT covered: a failure inside
+// NestFactory.create (module / provider init, environment validation): Nest's default abortOnError exits 1 itself.
+bootstrap().catch(refuseStartup);

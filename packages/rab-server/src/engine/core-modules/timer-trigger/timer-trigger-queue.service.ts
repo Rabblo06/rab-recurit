@@ -16,6 +16,7 @@ import {
   TimerTriggerSettings,
   timerTriggerJobId,
 } from '../../worker-shared/timer-trigger.contract';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /** Bound on triggers held for ONE transaction (a 200-recipient bulk send stays inside it; beyond it the backstop scan). */
 export const TIMER_TRIGGER_MAX_PER_TRANSACTION = 500;
@@ -65,7 +66,7 @@ export class TimerTriggerQueueService implements OnModuleDestroy {
   constructor(env: EnvironmentService) {
     this.settings = resolveTimerTriggerSettings({ get: (key) => env.get(key as never) });
     if (this.settings.mode !== 'off') {
-      this.connection = createQueueProducerConnection(env.get('REDIS_URL'));
+      this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
       this.queue = new Queue<TimerTriggerJobData>(TIMER_TRIGGER_QUEUE_NAME, { connection: this.connection }, ProducerRedisConnection);
       this.queue.on('error', () => undefined);
     }

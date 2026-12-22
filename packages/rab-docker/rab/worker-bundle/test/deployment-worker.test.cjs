@@ -337,7 +337,18 @@ test(
 // 999:999 with a read-only root, no capability and no-new-privileges.
 test('H6 production file: nothing but rab-api publishes a port; the only PostgreSQL service is the bundled db, unpublished and internal', { skip }, () => {
   const doc = loadCompose('packages/rab-docker/docker-compose.production.yml');
-  const services = doc.services;
+  // Compose split (owner decisions 2026-12-19, 3.1): the bundled db is defined in docker-compose.bundled-db.yml, which
+  // production includes (exactly that file, nothing else); the two together are what runs.
+  assert.deepEqual(doc.include, ['docker-compose.bundled-db.yml']);
+  const bundled = loadCompose('packages/rab-docker/docker-compose.bundled-db.yml');
+  assert.deepEqual(Object.keys(bundled.services), ['db']);
+  assert.equal(doc.services.db, undefined, 'production defines no db of its own (the included one is the only one)');
+  const services = { ...doc.services, ...bundled.services };
+  // The standalone external-db file (3.3 / 3.4): no PostgreSQL service at all, and nothing but rab-api publishes a port.
+  for (const [name, svc] of Object.entries(loadCompose('packages/rab-docker/docker-compose.external-db.yml').services)) {
+    if (name !== 'rab-api') assert.equal(svc.ports, undefined, `external-db: ${name} publishes a port`);
+    assert.ok(name !== 'db' && !/postgres/i.test(String(svc.image ?? '')), `external-db: ${name} runs PostgreSQL inside this stack`);
+  }
   for (const [name, svc] of Object.entries(services)) {
     if (name !== 'rab-api') assert.equal(svc.ports, undefined, `${name} publishes a port`);
     if (name !== 'db') assert.ok(!/postgres/i.test(String(svc.image ?? '')), `${name} runs PostgreSQL inside this stack`);

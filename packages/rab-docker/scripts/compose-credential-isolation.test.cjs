@@ -131,6 +131,27 @@ test('Part F2: the Part A contract shape passes every dbSetupContractChecks chec
   assert.deepEqual(failedLabels(isolation.dbSetupContractChecks('f.yml', partA(), RUNTIME)), []);
 });
 
+test('DENIAL 3.4 (external-db): with no bundled db, a service that still mounts the db CA directory fails', () => {
+  // The standalone external-db file has no crewflow-db-ca volume; nothing may mount anything at /run/crewflow/db-ca there.
+  const strip = (svcs) => {
+    for (const k of ['db-setup', 'server', 'worker']) svcs[k].volumes = [];
+    delete svcs.db;
+    return svcs;
+  };
+  assert.deepEqual(failedLabels(isolation.dbSetupContractChecks('f.yml', strip(partA()), RUNTIME, { bundledCa: false })), []);
+  for (const k of ['db-setup', 'server', 'worker']) {
+    const s = strip(partA());
+    s[k].volumes = [vol('crewflow-db-ca', '/run/crewflow/db-ca', true)];
+    refusedBy(isolation.dbSetupContractChecks('f.yml', s, RUNTIME, { bundledCa: false }), new RegExp(`${k} mounts no bundled db CA`));
+  }
+  // The bundled files keep the old rule: no CA mount there fails.
+  refusedBy(isolation.dbSetupContractChecks('f.yml', strip(partA()), RUNTIME), /mounts the db CA read-only/);
+  // db-harden, when present, follows the same rule.
+  const h = strip(partA());
+  h['db-harden'] = { ...h['db-setup'], entrypoint: ['./db-setup.sh', 'harden'], depends_on: undefined, volumes: [vol('crewflow-db-ca', '/run/crewflow/db-ca', true)] };
+  refusedBy(isolation.dbHardenContractChecks('f.yml', h, 'server', { bundledCa: false }), /db-harden mounts no bundled db CA/);
+});
+
 test('DENIAL (Part F2): a missing db-setup, or one that is not the one-shot ./db-setup.sh shape, fails', () => {
   const none = partA();
   delete none['db-setup'];
@@ -500,12 +521,20 @@ test('#136 b (static): the committed dev file declares exactly the external crew
   const YAML = isolation.loadYamlParser();
   const vols = (rel) => YAML.parse(fs.readFileSync(path.join(REPO, rel), 'utf8'), { merge: true }).volumes ?? {};
   assert.deepEqual(vols('packages/rab-docker/docker-compose.yml')['crewflow-db-data'], { name: 'crewflow_dev_db_data', external: true });
-  for (const rel of ['packages/rab-docker/docker-compose.qa.yml', isolation.PRODUCTION_FILE]) {
+  for (const rel of ['packages/rab-docker/docker-compose.qa.yml']) {
     for (const key of ['crewflow-db-data', 'crewflow-db-ca']) assert.equal(vols(rel)[key], null, `${rel}: ${key} is a plain project volume`);
+  }
+  // Compose split (owner decisions 2026-12-19, 3.1): production keeps the CA volume; the data volume moved, with db, into
+  // the included docker-compose.bundled-db.yml, still a plain project volume (the existing volume stays attached).
+  assert.equal(vols(isolation.PRODUCTION_FILE)['crewflow-db-ca'], null, 'production: crewflow-db-ca is a plain project volume');
+  assert.ok(!Object.prototype.hasOwnProperty.call(vols(isolation.PRODUCTION_FILE), 'crewflow-db-data'), 'production: crewflow-db-data lives in the included file');
+  assert.equal(vols(isolation.BUNDLED_FILE)['crewflow-db-data'], null, 'bundled-db: crewflow-db-data is a plain project volume');
+  for (const key of ['crewflow-db-data', 'crewflow-db-ca']) {
+    assert.ok(!Object.prototype.hasOwnProperty.call(vols(isolation.EXTERNAL_FILE), key), `external-db: declares no ${key}`);
   }
   assert.equal(vols('packages/rab-docker/docker-compose.yml')['crewflow-db-ca'], null, 'dev: crewflow-db-ca stays project-scoped');
   // Owner decision 2026-11-18: the setup volume is retired in every committed compose file.
-  for (const rel of ['packages/rab-docker/docker-compose.yml', 'packages/rab-docker/docker-compose.qa.yml', isolation.PRODUCTION_FILE, 'packages/rab-docker/docker-compose.image.yml', 'packages/rab-docker/docker-compose.local-build.yml']) {
+  for (const rel of ['packages/rab-docker/docker-compose.yml', 'packages/rab-docker/docker-compose.qa.yml', isolation.PRODUCTION_FILE, 'packages/rab-docker/docker-compose.image.yml', 'packages/rab-docker/docker-compose.local-build.yml', isolation.BUNDLED_FILE, isolation.EXTERNAL_FILE]) {
     assert.ok(!Object.prototype.hasOwnProperty.call(vols(rel), 'crewflow-db-target'), `${rel}: declares no crewflow-db-target volume`);
     assert.ok(!/crewflow-db-target:\/run|\/run\/crewflow\/db-target/.test(fs.readFileSync(path.join(REPO, rel), 'utf8').replace(/^\s*#.*$/gm, '')), `${rel}: mounts nothing at /run/crewflow/db-target`);
   }
@@ -524,7 +553,12 @@ test('DENIAL (security review I6): db-setup, the API and the Worker must run one
 test('the committed dev and QA db text equals production\'s and takes the one-server lock (static, no docker)', () => {
   const fs = require('node:fs');
   const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
-  const prod = read(isolation.PRODUCTION_FILE);
+  // Compose split (owner decisions 2026-12-19, 3.1): production's db is the one in the included docker-compose.bundled-db.yml;
+  // production, image and external-db carry no db text of their own.
+  const prod = read(isolation.BUNDLED_FILE);
+  for (const rel of [isolation.PRODUCTION_FILE, 'packages/rab-docker/docker-compose.image.yml', isolation.EXTERNAL_FILE]) {
+    assert.equal(isolation.rawDbServiceText(read(rel)), null, `${rel}: no db service text`);
+  }
   assert.match(isolation.rawDbServiceText(prod), /flock -n 8 \|\|/);
   for (const rel of ['packages/rab-docker/docker-compose.yml', 'packages/rab-docker/docker-compose.qa.yml']) {
     assert.deepEqual(failedLabels(isolation.rawDbTextParityChecks(rel, read(rel), prod)), [], rel);

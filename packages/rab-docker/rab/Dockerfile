@@ -7,14 +7,15 @@
 # through a build-time bind mount (nothing is copied into an image); a version below a floor FAILS the build, there is no
 # warn-only mode. A build argument of the same name can only RAISE a floor, never lower it.
 #
-# node:24-alpine (= 24.22.3-alpine3.24) = Node 24.22.3 on Alpine 3.24.4, pinned by its multi-arch OCI INDEX digest
-# (linux/amd64 + linux/arm64/v8 + linux/s390x). Verified 2026-11-19 from the Docker Hub registry API: the 24-alpine,
-# 24.22.3-alpine and 24.22.3-alpine3.24 tags all resolve to this index, whose amd64 and arm64 configs carry
-# NODE_VERSION=24.22.3 on alpine-minirootfs-3.24.4. Node 24.22.3 fixes the 2026-11 Node 24 security release (Alpine secdb
-# nodejs 24.22.3-r0). The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
+# node:24.24.0-alpine3.24 = Node 24.24.0 on Alpine 3.24, pinned by its multi-arch OCI INDEX digest (linux/amd64 +
+# linux/arm64/v8 + linux/s390x, every platform on base alpine:3.24). Verified 2026-12-17 with
+# `docker buildx imagetools inspect node:24.24.0-alpine3.24`. The alpine3.24 variant on purpose: the plain 24-alpine and
+# 24.24.0-alpine tags moved to Alpine 3.25, and security-floors.env holds apk to ALPINE_BRANCH=v3.24. Node 24.24.0 fixes
+# CVE-2026-143941, -143942, -143943 and -143948 (High; the image gate's grype finding on 24.22.3, 2026-12-17).
+# (Was node:24-alpine = 24.22.3-alpine3.24, digest 116b800c..., 2026-11-19.) The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
 # 3.5.9-r1 from v3.24/main (CVE-2026-88822, -88823, -95691, -95692, -107496). All three FROM lines (base, worker-modules,
 # rab) use the SAME digest: keep them in step.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS base
 ARG MIN_NODE_VERSION
 # The Node that compiles the native modules (argon2) in `deps` is held to the same floor as the runtime.
 RUN --mount=type=bind,source=packages/rab-docker/rab/security-floors.sh,target=/tmp/security-floors.sh \
@@ -121,7 +122,7 @@ RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tm
 # packages) reaches the final stage, on top of the API tree above. The Worker tree is pruned exactly like the API tree first
 # (node-gyp also reaches it through bullmq > msgpackr > msgpackr-extract), or the delta would carry node-gyp's tree back;
 # its roots are both processes this tree serves: @rab/worker and @rab/server.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS worker-modules
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS worker-modules
 WORKDIR /app
 COPY package.json yarn.lock .yarnrc.yml ./
 COPY .yarn ./.yarn
@@ -159,7 +160,7 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
 # Chromium's dependency tree (ffmpeg, libxml2, cups, pulse, …) or its unfixable advisories; it re-checks
 # apk-absent:chromium, a build-time guard refuses every OS package of the former browser stack by name, and the image gate
 # fails on any browser-stack package (policy.json forbidden_apk/_npm).
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS rab
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS rab
 ARG MIN_NODE_VERSION
 ARG MIN_LIBEXPAT_VERSION
 WORKDIR /app
@@ -264,6 +265,7 @@ RUN set -eu; \
     test -f /app/packages/rab-worker/dist/main.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/workspace-schema/provision-workspace-schema.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/boot-refusal-wait.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \

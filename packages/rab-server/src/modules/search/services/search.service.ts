@@ -8,6 +8,7 @@ import { ResourceScopeService, ResourceScope } from '../../../engine/core-module
 import { MemberAccessPolicyService, ObjectAccessPolicy } from '../../identity/member-access/member-access-policy.service';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
+import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 import { SearchDto } from '../dto/search.dto';
 import { isStatementTimeout, tooBroad } from '../exceptions/search.exceptions';
 import { buildSearchQuery, SearchQuery } from './search-query';
@@ -118,7 +119,8 @@ export class SearchService {
       // Transaction-local (is_local = true): RLS policy functions inflate the planner's cost estimates far past
       // jit_above_cost, so JIT compilation (seconds) dwarfed the sub-second query itself in the 50k benchmark
       // (docs/evidence/w5-data/benchmark). A bounded statement_timeout keeps one search from holding a connection.
-      await manager.query(`SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5000', true)`);
+      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); no request value reaches this statement.
+      await manager.query(`SELECT ${JIT_OFF_SET_CONFIG}, set_config('statement_timeout', '5000', true)`);
       // W6-E2E-06: the four view-permission checks run in THIS transaction (same queries, same tenant context, same
       // answers as `userHasPermission`), instead of four extra parallel transactions per keystroke — each one held its own
       // pooled connection and repeated the tenant-context setup, which under load queued behind the search itself.

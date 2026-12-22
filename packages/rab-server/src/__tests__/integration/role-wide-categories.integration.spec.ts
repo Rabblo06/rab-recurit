@@ -122,11 +122,13 @@ describeIfDb('role-wide CEO permission categories (§76a, integration)', () => {
         () => 'allowed',
         (e: unknown) => (e instanceof ForbiddenException ? 'forbidden' : `error:${String(e)}`),
       );
-      const row = (await (snapshot as unknown as { loadSecurityRow: (m: EntityManager, u: string, o: string) => Promise<{ effective_permissions: string[] | null }> }).loadSecurityRow(
-        m,
-        user,
-        org,
-      )) as { effective_permissions: string[] | null };
+      // R4: the auth snapshot's security statement (layer 1 M3: it also reads the session-liveness flags, for a session id;
+      // a never-issued one here, which only makes those flags false; effective_permissions does not depend on it).
+      const row = (await (
+        snapshot as unknown as {
+          loadSecurityAndLivenessRow: (m: EntityManager, u: string, o: string, sid: string, hash: string | null) => Promise<{ effective_permissions: string[] | null }>;
+        }
+      ).loadSecurityAndLivenessRow(m, user, org, '00000000-0000-4000-8000-000000000000', null)) as { effective_permissions: string[] | null };
       const r4 = (row.effective_permissions ?? []).includes(key);
       return { r1, r2, r3, r4, assert };
     });

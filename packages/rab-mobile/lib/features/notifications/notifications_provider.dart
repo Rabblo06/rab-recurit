@@ -70,6 +70,42 @@ class NotificationsProvider extends ChangeNotifier {
   void setRealtimeLive(bool live) =>
       _poll.setInterval(live ? realtimeFallbackPollInterval : pollInterval);
 
+  /// The badge's own cadence right now ([pollInterval], or
+  /// [realtimeFallbackPollInterval] while the realtime stream is live).
+  Duration get badgeInterval => _poll.interval;
+
+  /// Step 9, one timer per screen: a screen that already polls (the staff
+  /// `AppShell` reconcile) reads the badge on its own timer through
+  /// [pollUnreadCount] and parks this provider's timer meanwhile. Releasing it
+  /// resumes this timer with one read, deferred to a microtask so a release
+  /// that is part of tearing the whole signed-in subtree down (logout, account
+  /// switch) never sends a request: by then this provider is disposed too.
+  ///
+  /// Counted, not a flag: a new owner can mount before the old one is disposed
+  /// (Flutter runs the new State's initState first), and the timer resumes only
+  /// when the last owner has left.
+  void setBadgeReadByScreen(bool readByScreen) {
+    if (_disposed) return;
+    if (readByScreen) {
+      _badgeOwners++;
+      _poll.setVisible(false);
+    } else {
+      if (_badgeOwners > 0) _badgeOwners--;
+      if (_badgeOwners > 0) return;
+      scheduleMicrotask(() {
+        if (!_disposed && _badgeOwners == 0) _poll.setVisible(true);
+      });
+    }
+  }
+
+  int _badgeOwners = 0;
+
+  /// One unread-count read for a screen's own poll. Throws on failure (the
+  /// last count stays on screen) so that poll can back off or honour
+  /// `Retry-After`.
+  Future<void> pollUnreadCount({bool background = false}) =>
+      _refreshUnreadCount(background: background);
+
   Future<void> markRead(String id) async {
     try {
       await _api.post('/notifications/$id/read');

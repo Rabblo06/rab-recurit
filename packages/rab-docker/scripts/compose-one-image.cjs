@@ -44,10 +44,16 @@
  *     macvlan or ipvlan (Redis would sit directly on the host or the LAN); any other service with network_mode
  *     service:<that Redis> is refused too (it shares the Redis namespace). `expose:` is also refused, as a review-hygiene
  *     rule: it publishes nothing, but a Redis service then carries no port declaration at all. X1.6 (owner decision
- *     2026-11-12): the production Redis has no password and is protected by the private Compose network only, exactly as
- *     Twenty's packages/twenty-docker/docker-compose.yml `redis` service (no ports, no password); so it must never be
- *     reachable from outside that network. Not covered (accepted, recorded in THREAT-MODEL): a forwarder in another
- *     service that proxies to rab-redis:6379 and publishes its own port, and anything outside the committed files.
+ *     2026-11-12) kept the production Redis on the private Compose network only, as Twenty's `redis` service; it now also
+ *     has ACL users (below), and still must never be reachable from outside that network. Not covered (accepted, recorded
+ *     in THREAT-MODEL): a forwarder in another service that proxies to rab-redis:6379 and publishes its own port, and
+ *     anything outside the committed files.
+ *   - compose split (owner decisions 2026-12-19, 3.1-3.4): docker-compose.external-db.yml (the standalone copy of production
+ *     for your own database, OpenShip's file) is a deploy combination of its own, with production's digest default and Redis
+ *     ACL rules; it must have NO bundled `db` (EXTERNAL_DB_COMBOS), every other deploy combination must have it.
+ *   - docker-compose.production.yml and docker-compose.external-db.yml only (productionRedisAclProblems, owner answers 2026-12-19 R2 (a)): rab-redis's ACL users
+ *     on the command line break the rules of digitalocean/env/redis-users.acl.example (verify-digitalocean.cjs lintRedisAcl),
+ *     or its image, flags, entrypoint, environment, health check or the app's REDIS_URL user differ from the reviewed shape.
  * Scope (owner decision D): the DEPLOY files only. The test-only compose files (system e2e, H6 runtime test, cost harness,
  * BullMQ integration, the weakened rehearsal) and the dev stacks (docker-compose.yml, docker-compose.qa.yml,
  * docker-compose.local-build.yml) are deliberately not checked, except that docker-compose.local-build.yml (the former
@@ -67,7 +73,13 @@ const DEPLOY_COMBOS = Object.freeze([
   ['docker-compose.image.yml', 'staging/rehearsal/docker-compose.image-rehearsal.yml'],
   // Owner decisions 24 / 25 (2026-11-21): the DigitalOcean production shape.
   ['docker-compose.image.yml', 'digitalocean/docker-compose.digitalocean.yml'],
+  // Owner decisions 2026-12-19 (compose split 3.4, X14): the standalone file for your own database (OpenShip imports it).
+  ['docker-compose.external-db.yml'],
 ]);
+
+/** The deploy combinations with NO bundled db (compose split 3.4): a db service there is refused. */
+const EXTERNAL_DB_COMBOS = Object.freeze(['docker-compose.external-db.yml']);
+const isExternalDb = (combo) => combo.length === 1 && EXTERNAL_DB_COMBOS.includes(combo[0]);
 
 /**
  * X1.6: files that get ONLY the Redis rule (checkRedisPrivate). docker-compose.local-build.yml builds from source, so the
@@ -85,7 +97,7 @@ const ONE_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0
 // The same reference with the ONE allowed default: a full release index digest (docker-compose.production.yml only).
 const PINNED_DIGEST_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0-9./_:-]+)@\$\{CREWFLOW_IMAGE_TAG:-sha256:[0-9a-f]{64}\}$/;
 /** The deploy combinations whose image line may carry the pinned release digest as its default (owner decision 2026-11-12). */
-const DEFAULT_DIGEST_COMBOS = Object.freeze(['docker-compose.production.yml']);
+const DEFAULT_DIGEST_COMBOS = Object.freeze(['docker-compose.production.yml', 'docker-compose.external-db.yml']);
 const allowsDefaultDigest = (combo) => combo.length === 1 && DEFAULT_DIGEST_COMBOS.includes(combo[0]);
 /** DB-SETUP: the bundled db's image expression (no-interpolate render): the official postgres repository, a full digest. */
 const DB_IMAGE_REF = /^\$\{CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:[0-9a-f]{64}\}$/;
@@ -103,7 +115,7 @@ function durationSeconds(v) {
  * Pure check of one rendered (non-interpolated) model. Returns a list of problems. `allowDefaultDigest`: the image line may
  * be `${CREWFLOW_IMAGE_TAG:-sha256:<64 hex>}` (docker-compose.production.yml only); otherwise it must have no default.
  */
-function checkModel(model, label, { allowDefaultDigest = false } = {}) {
+function checkModel(model, label, { allowDefaultDigest = false, externalDb = false } = {}) {
   const problems = [];
   const p = (msg) => problems.push(`${label}: ${msg}`);
   const services = model?.services ?? {};
@@ -168,7 +180,9 @@ function checkModel(model, label, { allowDefaultDigest = false } = {}) {
 
   // DB-SETUP: the bundled database and the Worker wrapper.
   const db = services.db;
-  if (!db) p('db: the bundled database service is missing (DB-SETUP D3: it replaces docker-compose.local-db.yml)');
+  if (externalDb) {
+    if (db) p('db: the external-database file must have no bundled db service (owner decisions 2026-12-19, compose split 3.4)');
+  } else if (!db) p('db: the bundled database service is missing (DB-SETUP D3: it replaces docker-compose.local-db.yml)');
   else {
     if (db.build !== undefined) p('db: has a build section');
     if (!DB_IMAGE_REF.test(String(db.image ?? ''))) p(`db: image must be \${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:<64 hex>} (the official postgres repository by digest), got ${JSON.stringify(db.image)}`);
@@ -322,6 +336,89 @@ function redisHostExposureProblems(service, networks = {}) {
   return problems;
 }
 
+/**
+ * docker-compose.production.yml's rab-redis (owner answers 2026-12-19, R2 (a); decision 25.3): the ACL users are config
+ * directives on the redis-server command line, with the SAME rules as digitalocean/env/redis-users.acl.example. This renders
+ * the `--user` groups as ACL-file lines (the two '#@...@' placeholders replaced by distinct dummy hashes) and runs
+ * verify-digitalocean.cjs's lintRedisAcl on them, so both files are held to one rule set. It also refuses: a command without
+ * redis-server, protected-mode yes, AOF everysec, noeviction and a maxmemory; --requirepass or --aclfile; a committed hash;
+ * an image that is not pinned by digest; an entrypoint that does not fill the placeholders, refuse (exit 64) a missing or
+ * malformed CREWFLOW_REDIS_PASSWORD_SHA256 and exec the image's entrypoint; the plain CREWFLOW_REDIS_PASSWORD in rab-redis;
+ * a health check that is not the PING-only user through REDISCLI_AUTH; and a REDIS_URL on rab-api / rab-worker that does not
+ * log in as the crewflow user. Pure (the model is `docker compose config --no-interpolate` output).
+ */
+const REDIS_IMAGE_REF = /^\$\{CREWFLOW_REDIS_IMAGE:-redis(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}\}$/;
+const REDIS_REQUIRED_FLAGS = Object.freeze([['--protected-mode', 'yes'], ['--appendonly', 'yes'], ['--appendfsync', 'everysec'], ['--maxmemory-policy', 'noeviction']]);
+const REDIS_REFUSED_FLAGS = Object.freeze(['--requirepass', '--aclfile', '--masterauth', '--enable-debug-command', '--rename-command']);
+const REDIS_PLACEHOLDERS = Object.freeze({ default: '#@default-hash@', crewflow: '#@app-hash@' });
+const REDIS_ENTRYPOINT_LINES = Object.freeze([
+  'set -eu',
+  'app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"',
+  'unset CREWFLOW_REDIS_PASSWORD_SHA256',
+  'exit 64',
+  // The SHA-256 of an empty value is refused for both hashes (an unset password variable; a failed random read).
+  `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;`,
+  `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;`,
+  'default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"',
+  `'#@default-hash@') arg="#$$default_hash" ;;`,
+  `'#@app-hash@') arg="#$$app_hash" ;;`,
+  'exec docker-entrypoint.sh "$$@"',
+]);
+const PRODUCTION_REDIS_URL = /^redis:\/\/crewflow:\$\{CREWFLOW_REDIS_PASSWORD:\?[^}]*\}@rab-redis:6379$/;
+function productionRedisAclProblems(model, label) {
+  const problems = [];
+  const p = (msg) => problems.push(`${label}: rab-redis: ${msg}`);
+  const services = model?.services ?? {};
+  const s = services['rab-redis'];
+  if (!s) return [`${label}: rab-redis is missing`];
+  if (!REDIS_IMAGE_REF.test(String(s.image ?? ''))) p('image must be ${CREWFLOW_REDIS_IMAGE:-redis[:tag]@sha256:<64 hex>} (pinned by digest, never a tag)');
+  const cmd = Array.isArray(s.command) ? s.command.map(String) : [];
+  if (cmd[0] !== 'redis-server') p('command must start with redis-server (a list, one argument per item)');
+  for (const [flag, value] of REDIS_REQUIRED_FLAGS) {
+    const at = cmd.indexOf(flag);
+    if (at < 0 || cmd[at + 1] !== value || cmd.lastIndexOf(flag) !== at) p(`command must carry ${flag} ${value} exactly once`);
+  }
+  if (cmd.filter((t) => t === '--maxmemory').length !== 1) p('command must carry --maxmemory exactly once');
+  for (const flag of REDIS_REFUSED_FLAGS) if (cmd.includes(flag)) p(`command must not carry ${flag} (the ACL users below are the only authentication)`);
+  // The --user groups, as ACL-file lines.
+  const lines = [];
+  const seen = { default: 0, crewflow: 0 };
+  for (let i = 0; i < cmd.length; i += 1) {
+    if (cmd[i] !== '--user') continue;
+    const group = [];
+    for (let j = i + 1; j < cmd.length && !cmd[j].startsWith('--'); j += 1) group.push(cmd[j]);
+    const name = group[0];
+    const filled = group.map((t) => {
+      if (t === REDIS_PLACEHOLDERS[name]) { seen[name] += 1; return `#${(name === 'default' ? 'd' : 'a').repeat(64)}`; }
+      if (t.startsWith('#')) p(`user ${name}: a committed password hash (only the placeholder ${REDIS_PLACEHOLDERS[name] ?? '(none for this user)'} is allowed; the entrypoint fills it)`);
+      return t;
+    });
+    lines.push(['user', ...filled].join(' '));
+  }
+  if (seen.default !== 1) p(`user default: must carry the placeholder ${REDIS_PLACEHOLDERS.default} exactly once (the per-start random hash)`);
+  if (seen.crewflow !== 1) p(`user crewflow: must carry the placeholder ${REDIS_PLACEHOLDERS.crewflow} exactly once (CREWFLOW_REDIS_PASSWORD_SHA256)`);
+  if (!lines.some((l) => /^user healthcheck\s/.test(l))) p('user healthcheck: missing (the PING-only health check user)');
+  // Lazy: verify-digitalocean.cjs is only needed for this production check.
+  const { lintRedisAcl } = require('../digitalocean/verify-digitalocean.cjs');
+  for (const problem of lintRedisAcl(lines.join('\n'))) p(`ACL (the same rules as digitalocean/env/redis-users.acl.example): ${problem}`);
+  // The entrypoint: fills the placeholders, fails closed on the hash, execs the image's entrypoint.
+  const ep = Array.isArray(s.entrypoint) ? s.entrypoint.map(String) : [];
+  const scriptLines = String(ep[2] ?? '').split(/\r?\n/).map((l) => l.trim());
+  if (ep.length !== 4 || ep[0] !== '/bin/sh' || ep[1] !== '-c' || ep[3] !== 'rab-redis') p('entrypoint must be ["/bin/sh", "-c", <the ACL script>, "rab-redis"]');
+  for (const line of REDIS_ENTRYPOINT_LINES) if (!scriptLines.includes(line)) p(`entrypoint script is missing the line: ${line}`);
+  // Environment: the hash (required), the health check's non-secret REDISCLI_AUTH, never the plain password.
+  const env = envOfService(s);
+  if (!/^\$\{CREWFLOW_REDIS_PASSWORD_SHA256:\?[^}]+\}$/.test(String(env.CREWFLOW_REDIS_PASSWORD_SHA256 ?? ''))) p('environment CREWFLOW_REDIS_PASSWORD_SHA256 must be ${CREWFLOW_REDIS_PASSWORD_SHA256:?<message>} (required)');
+  if (env.REDISCLI_AUTH !== 'healthcheck') p('environment REDISCLI_AUTH must be "healthcheck" (the PING-only user; never the app password)');
+  for (const [k, v] of Object.entries(env)) if (/\$\{CREWFLOW_REDIS_PASSWORD[:}]/.test(String(v))) p(`environment ${k} carries CREWFLOW_REDIS_PASSWORD (the plain password never enters the Redis container; it gets the SHA-256 only)`);
+  if (!/--user healthcheck\b/.test(asText(s.healthcheck?.test))) p('healthcheck must run redis-cli --user healthcheck (PING-only, through REDISCLI_AUTH)');
+  for (const name of ['rab-api', 'rab-worker']) {
+    const url = String(envOfService(services[name]).REDIS_URL ?? '');
+    if (!PRODUCTION_REDIS_URL.test(url)) problems.push(`${label}: ${name}: REDIS_URL must be redis://crewflow:\${CREWFLOW_REDIS_PASSWORD:?...}@rab-redis:6379 (the crewflow ACL user)`);
+  }
+  return problems;
+}
+
 function render(files) {
   const args = ['compose', '--project-directory', DOCKER_DIR];
   for (const f of files) args.push('-f', path.resolve(DOCKER_DIR, f)); // relative to packages/rab-docker, or absolute
@@ -341,7 +438,8 @@ function main() {
       problems.push(`${label}: docker compose config failed: ${String(e.stderr || e.message).trim().slice(0, 400)}`);
       continue;
     }
-    const found = checkModel(model, label, { allowDefaultDigest: allowsDefaultDigest(combo) });
+    const found = checkModel(model, label, { allowDefaultDigest: allowsDefaultDigest(combo), externalDb: isExternalDb(combo) })
+      .concat(allowsDefaultDigest(combo) ? productionRedisAclProblems(model, label) : []);
     console.log(`[compose-one-image] ${found.length ? 'FAIL' : 'PASS'} ${label}`);
     problems = problems.concat(found);
   }
@@ -363,5 +461,5 @@ function main() {
   console.log(`[compose-one-image] OK: ${DEPLOY_COMBOS.length} deploy combinations use one image variable (${IMAGE_VAR}), API first, Worker after; no Redis port is reachable from the host in any of the ${DEPLOY_COMBOS.length + REDIS_ONLY_COMBOS.length} combinations`);
 }
 
-module.exports = { checkModel, checkRedisPrivate, retiredTargetVolumeProblems, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, allowsDefaultDigest };
+module.exports = { checkModel, checkRedisPrivate, productionRedisAclProblems, REDIS_IMAGE_REF, retiredTargetVolumeProblems, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, allowsDefaultDigest, EXTERNAL_DB_COMBOS, isExternalDb };
 if (require.main === module) main();

@@ -37,6 +37,8 @@ on:
       - packages/rab-docker/postgres-init/owner-login/**
       - packages/rab-docker/scripts/compose-owner-login*.cjs
       - packages/rab-docker/scripts/compose-one-image*.cjs
+      - packages/rab-docker/scripts/compose-include*.cjs
+      - packages/rab-docker/scripts/compose-external-db*.cjs
       - packages/rab-docker/rab/worker-bundle/worker-bundle-health.cjs
       - packages/rab-docker/rab/api-prestart.sh
       - packages/rab-docker/rab/worker-start.sh
@@ -57,6 +59,8 @@ on:
       - packages/rab-docker/postgres-init/owner-login/**
       - packages/rab-docker/scripts/compose-owner-login*.cjs
       - packages/rab-docker/scripts/compose-one-image*.cjs
+      - packages/rab-docker/scripts/compose-include*.cjs
+      - packages/rab-docker/scripts/compose-external-db*.cjs
       - packages/rab-docker/rab/worker-bundle/worker-bundle-health.cjs
       - packages/rab-docker/rab/api-prestart.sh
       - packages/rab-docker/rab/worker-start.sh
@@ -107,6 +111,14 @@ jobs:
           } > "$t/compose.env"
           D=packages/rab-docker
           I="$D/docker-compose.image.yml"; S="$D/staging/docker-compose.staging.yml"
+          # Compose split (owner decisions 2026-12-19, 3.1): image.yml includes docker-compose.bundled-db.yml, which Compose
+          # resolves against the PROJECT directory. Without the copy there it must refuse to render (the include is real and
+          # local); with an identical copy it renders the committed db.
+          if docker compose --env-file "$t/compose.env" --project-directory "$t/project" -f "$I" config -q 2>/dev/null; then
+            echo "::error::docker-compose.image.yml rendered without docker-compose.bundled-db.yml in the project directory"
+            exit 1
+          fi
+          cp "$D/docker-compose.bundled-db.yml" "$t/project/"
           # DB-SETUP D3: docker-compose.local-db.yml is retired (the bundled db is in the image compose).
           test ! -e "$D/docker-compose.local-db.yml"
           # O3: docker-compose.migrate-on-start.yml is folded into the image compose (the API migrates on start).
@@ -152,6 +164,24 @@ jobs:
               exit 1
             fi
           done
+          # Compose split 3.3 / 3.4 (audit X14): docker-compose.external-db.yml works ON ITS OWN, in an empty project directory
+          # (no bundled-db copy, no include), in both own-database modes, without PG_DATABASE_PASSWORD; it has no db service.
+          X="$D/docker-compose.external-db.yml"
+          mkdir -p "$t/project-ext"
+          for e in compose-own-admin.env compose-own-owner.env; do
+            { cat "$t/$e"; for k in ACCOUNTS_URL APP_SECRET APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK CREWFLOW_REDIS_PASSWORD CREWFLOW_REDIS_PASSWORD_SHA256 EMAIL_DRIVER S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/ext-$e"
+            echo "docker compose config: $X ($e, standalone)"
+            docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config -q
+            if docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config --services | grep -qx db; then
+              echo "::error::docker-compose.external-db.yml renders a db service"
+              exit 1
+            fi
+          done
+          grep -v '^APP_SECRET=' "$t/ext-compose-own-owner.env" > "$t/ext-missing.env"
+          if docker compose --env-file "$t/ext-missing.env" --project-directory "$t/project-ext" -f "$X" config -q 2>/dev/null; then
+            echo "::error::docker-compose.external-db.yml rendered without APP_SECRET"
+            exit 1
+          fi
       - name: Gate self-tests (static and full)
         run: node --test packages/rab-docker/scripts/compose-owner-login.test.cjs packages/rab-docker/scripts/compose-owner-login.full.test.cjs
       - name: Owner-login gate (full)

@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { AuthCacheRedisClientProvider } from '../auth/services/auth-cache-redis-client.provider';
 import { EnvironmentService } from '../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from './token-bucket';
+import { maskRedisSecrets } from '../../worker-shared/redis-connection-profiles';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -98,7 +99,7 @@ export class InvitationRateLimitService {
     try {
       reply = await this.redis.client.eval(TOKEN_BUCKET_SCRIPT, keys.length, ...keys, specs);
     } catch (error) {
-      this.logger.warn(`Invitation rate limit unavailable (Redis): ${(error as Error).message}`);
+      this.logger.warn(`Invitation rate limit unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}`);
       throw this.unavailable();
     }
     if (!Array.isArray(reply) || reply.length !== 3) {

@@ -610,7 +610,7 @@ export default function VenueOfferPipeline() {
               </span>
             )}
             <span>
-              <strong title={row.name}>{row.name}</strong>
+              <strong title={row.name}>{row.name}</strong>{' '}
               <small>{data.shift.roleName}</small>
             </span>
           </button>
