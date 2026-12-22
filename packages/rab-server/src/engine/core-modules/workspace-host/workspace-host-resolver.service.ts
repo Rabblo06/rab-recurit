@@ -125,7 +125,8 @@ export class WorkspaceHostResolverService {
   }
 
   /**
-   * Which workspace host this request addresses. The request host (Host, or X-Forwarded-Host from a trusted proxy) wins
+   * Which workspace host this request addresses. The request host (Host, or X-Forwarded-Host from a trusted proxy; in edge
+   * mode only the edge Worker's secret-verified X-Forwarded-Host, see requestHostHeader) wins
    * when it names a workspace host — the same-origin topology where `<label>.<base>/rest/v1` is proxied to the API.
    * Otherwise the browser Origin is used — the topology where the API sits on its own fixed host and every page calls it
    * cross-origin. Both are values a browser sets and page script cannot forge; a non-browser client that forges either
@@ -135,7 +136,7 @@ export class WorkspaceHostResolverService {
   async resolveRequest(req: MinimalHostRequest): Promise<WorkspaceHostContext> {
     if (!this.isRoutingEnabled()) return { kind: 'none' };
     const config = this.classificationConfig(this.baseDomain()!);
-    const fromHost = classifyRequestHost(requestHostHeader(req, this.env.trustedProxyCidrs), config);
+    const fromHost = classifyRequestHost(requestHostHeader(req, this.env.trustedProxyCidrs, this.env.edgeProxyConfigured), config);
     const fromOrigin = classifyRequestOrigin(requestOriginHeader(req), config);
 
     let chosen: HostCandidate;
@@ -166,7 +167,7 @@ export class WorkspaceHostResolverService {
     const origin = requestOriginHeader(req);
     if (origin === undefined) return true;
     if (origin === null) return false;
-    const host = requestHostHeader(req, this.env.trustedProxyCidrs);
+    const host = requestHostHeader(req, this.env.trustedProxyCidrs, this.env.edgeProxyConfigured);
     if (!host) return false;
     try {
       return new URL(origin).host.toLowerCase() === host.trim().toLowerCase();
@@ -185,7 +186,7 @@ export class WorkspaceHostResolverService {
   originMayReadRequestHost(origin: string, req: MinimalHostRequest): boolean {
     if (!this.isRoutingEnabled()) return true;
     const config = this.classificationConfig(this.baseDomain()!);
-    const fromHost = classifyRequestHost(requestHostHeader(req, this.env.trustedProxyCidrs), config);
+    const fromHost = classifyRequestHost(requestHostHeader(req, this.env.trustedProxyCidrs, this.env.edgeProxyConfigured), config);
     if (fromHost.kind === 'none') return true;
     if (this.env.corsOrigins.includes(origin)) return true;
     if (fromHost.kind !== 'label') return false;

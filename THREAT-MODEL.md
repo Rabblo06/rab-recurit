@@ -15048,6 +15048,110 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   `compose-one-image.test.cjs` (no db in the external combination), `compose-credential-isolation.test.cjs` (no CA mount
   without a bundled db).
 
+## 2026-12-19 — BUG-001: one app address — the web app and the API on the same site through the edge Worker (branch fix/bug-001-one-address, PR #441; owner decisions option (c) and audit answers L1 (b), L4; no new or changed SQL)
+- **Problem:** the console (Cloudflare) and the API (OpenShip) were on different sites, so the session and refresh cookies
+  had to be `SameSite=None`. Browsers that block third-party cookies (Safari by default, Firefox strict, Chrome's
+  third-party cookie controls) dropped them: a user signed in and was signed straight back out on the next load. `None`
+  also made every cross-site request carry the session, leaving the Origin check as the only CSRF barrier.
+- **Change (one address):** the console's Cloudflare Worker (`packages/rab-edge`, `run_worker_first` on `/rest` and
+  `/rest/*`) forwards `/rest/v1/*` to the API, so the page and the API share one origin. This release covers the single app
+  address only (L1 (b)); workspace addresses, `WORKSPACE_HOST_ROUTING_ENABLED`,
+  `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED` and `AUTH_LOGIN_HANDOFF_ENABLED` stay off in production and the compose gate
+  that refuses them is unchanged (BUG-002 / L1b). The production web build refuses any `VITE_API_URL` except `/rest/v1`
+  (or unset), so a stray absolute URL cannot bring back the cross-site setup.
+- **Change (trusting the edge):** the Worker sends `X-Forwarded-Host`, appends to `X-Forwarded-For` and adds
+  `X-Crewflow-Proxy-Secret` (`CREWFLOW_EDGE_PROXY_SECRET`, at least 32 characters, held as a Worker secret and an API env
+  var). `EdgeProxyMiddleware` runs before the workspace-host middleware and compares the secret in constant time
+  (sha256 + `timingSafeEqual`): matching secret → forwarded host and client IP are used; no secret header → a direct
+  request, whose forwarded headers are ignored; a wrong or truncated secret → 403 `UNTRUSTED_PROXY` before any route runs,
+  never downgraded to "direct". Production refuses to start without the secret when the build uses `/rest/v1`.
+- **Change (cookies):** default `SameSite=Lax`. `AUTH_COOKIE_SAME_SITE=none` is refused at start-up in production unless
+  `AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE` carries a written reason (20+ characters); the start-up log names the
+  override, never its reason. With `AUTH_COOKIE_HOST_PREFIX_ENABLED=true` production cookies are host-only `__Host-`
+  cookies (Secure, Path=/, no Domain) on the app address; a sibling host cannot plant one.
+- **Change (logging):** every refused Origin is logged once (`TrustedOrigins`), up to 256 distinct origins, each cut to
+  200 characters and JSON-quoted; past the cap one "log is full" line, then nothing per origin. Memory stays bounded
+  whatever an attacker sends.
+- **Change (static front):** the CSP and the other security headers move into the Cloudflare front's `_headers`
+  (`connect-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, nosniff, `X-Frame-Options:
+  DENY`, HSTS, Permissions-Policy, `Referrer-Policy: strict-origin-when-cross-origin`). `vercel.json` no longer rewrites
+  `/rest/*` to `index.html`, so a stale Vercel deploy answers `/rest/v1` with a 404, never a 200 HTML page, and its CSP is
+  `connect-src 'self'` too.
+- **Change (caching, L4):** the Worker adds `Cache-Control: no-store` to a `/rest/*` response only when the API sent no
+  `Cache-Control`; the API's own value (for example `private, no-cache` with an ETag) passes through unchanged, so
+  revalidation and 304s keep working.
+- **Threats considered:** (1) a client forging `X-Forwarded-Host`/`X-Forwarded-For` straight at the API origin: ignored
+  without the secret, refused with a wrong one. (2) Secret leakage: it travels only Worker → API over TLS, is never
+  logged or echoed in an error body, and is masked in CI. (3) CSRF: Lax stops cross-site subresource and POST requests
+  from carrying the session; the Origin check stays as the second barrier (integration abuse tests). (4) An operator
+  re-enabling `None` by habit: start-up refusal without a written reason. (5) Log flooding through random Origins: capped
+  set. (6) A cached authenticated response at the edge or in the browser: `no-store` by default, `private` when the API
+  says so. (7) The API answering on its old address: still possible for direct calls (mobile, server-to-server); cookies
+  issued there are host-only to that address and the web app never uses it.
+- **Tests:** rab-server `edge-proxy.util.spec.ts`, `request-host`/`client-ip` edge specs, `one-address.spec.ts` (secret,
+  build URL, `None` override), `refused-origin-log.spec.ts`, `auth-cookie-same-site.spec.ts`; the integration abuse spec
+  `bug-001-one-address.integration.spec.ts` (forged host without/with wrong secret, cross-site logout/mutation/refresh
+  refused, `__Host-` cookie attributes, legacy cookie name refused, idle and absolute expiry through the edge, the
+  platform admin's 30-minute idle / 24-hour policy); `packages/rab-edge/test/worker.test.mjs` (forwarding, secret,
+  L4 both cases, 304 passthrough); rab-front `production-api-url.spec.ts` and `security-headers.spec.ts`; the live
+  Playwright `one-address-session.spec.ts` in Chromium, Firefox, WebKit and Firefox with third-party cookies blocked
+  (sign-in/reload/sign-out, close and reopen, two tabs, account switch, TOTP second factor).
+- **Residual / trade-offs:** the rollback hatches (`CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE` at build,
+  `AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE` at run time) bring back the cross-site setup on purpose; each needs a
+  written reason and logs a warning. The Origin fallback for direct (non-edge) requests is kept for mobile and tooling.
+  Every user signs in once after the switch (the old cookies were set for the API address). While host routing is off,
+  `X-Forwarded-Host` has no functional effect, so the owner's pre-switch check can only confirm reachability; the client
+  IP on the Devices page after the switch shows whether OpenShip's proxy appends `X-Forwarded-For`. Password reset and
+  e2e-level expiry are not in the live browser run (no worker sends mail there; no database access from the browser
+  process); they are covered at the integration level.
+
+## Step 9 — fewer and slimmer reads on the polled staff endpoints, the pipeline and the dashboard (branch perf/server-bytes-n1, 2026-12-18; runtime SQL only, no migration; SQL in review-perf/step9-sql.md, owner approval pending)
+- **What changed:** `GET /offers/mine` reads only the caller's staff-profile id (was the full row); `GET /attendance/me/active`
+  reads the caller's active attendance id in one statement joined on the caller's own staff profile (was two full-row
+  reads); the offer pipeline reads the server clock, the transaction clock and the venue / role names in one statement and
+  hands the shift row it already loaded (and that transaction's `now()`) to the report loader; the dashboard resolves the
+  staff / venue / shift member-access policies in one pass (`MemberAccessPolicyService.resolveManyTx`, scope resolved once
+  in that call; for a custom member, roles, object rules and field rules read once with `object_key = ANY(...)`) and counts
+  staff total and active in one statement.
+- **Controls kept (five layers):** every guard and every service-level permission check runs as before
+  (`assertPermissionTx` OFFER_RESPOND / ATTENDANCE_CLOCK; SCHEDULE_VIEW / OFFER_WITHDRAW / REPORT_VIEW / OFFER_SEND in the
+  pipeline; the five dashboard flags). The user filter is the verified session's; every table is still read in the caller's
+  tenant transaction under RLS. The report loader still checks the shift's organisation and the caller's ownership
+  (`assertShiftOwned`) on the reused row; a row for another shift id is ignored and the requested id is read again. Member access keeps its rules exactly:
+  every custom role must allow the object (override or the role's baseline), a field is visible only if every role leaves
+  it visible, every role's record filter is ANDed in, and anything unexpected denies; the scope is reused only inside one
+  service call and transaction (no cross-request memo). No response field was removed (each is read by Flutter or iPhone).
+- **Tests:** the existing member-access, dashboard, pipeline, attendance and offer suites (unit + integration) unchanged and
+  passing; the scope / deny rules of `resolveTx` now run through `resolveManyTx`. Added after the security review:
+  `member-access-resolve-many.spec.ts` (the batched result equals the pre-Step-9 per-object algorithm for conflicting role
+  overrides, one-role field overrides, record filters, rules of other objects, no roles, no workspace, non-delegated
+  scopes, duplicate keys) and `shift-report-loaded-shift.spec.ts` (a reused row from another organisation or outside the
+  caller's scope is a 404 before anything else is read; a row for another id is ignored and the requested id re-read).
+
+## Step 9 — the web query cache belongs to one signed-in identity (branch perf/web-query-cache-identity, 2026-12-18; client only, no SQL, no server change)
+- **What changed:** `rab-front` binds its one `QueryClient` to the session store (`shared/lib/query-cache-scope.ts`,
+  wired in `App.tsx`). Whenever the signed-in user id changes from one account to another, or to signed out, on any path
+  (a background refresh that finds another account on the shared cookie, a session that ends, an explicit sign-out), the
+  whole cache (queries and mutations) is emptied synchronously, before React renders again. In-flight reads are cancelled
+  and their answers dropped.
+- **Actor -> action -> consequence considered:** person B signs in on a browser where person A's tab is still open ->
+  A's tab picks up B's session on a path that does not reload (a cookie identity re-check or token refresh; the
+  cross-tab broadcast already reloads the page) -> before this, only the explicit sign-out/sign-in screens called
+  `qc.clear()`, so A's cached rows (staff, payroll, notifications) could be rendered next to B's identity until each
+  query refetched. Now the cache is empty before the next render, and a read started for A that answers late never
+  lands in the cache (tests). The server already refuses every request outside B's own scope; this closes only the
+  client-side display gap.
+- **Workspace:** the workspace is the host; moving to another workspace is always a full page load on another origin,
+  and the cache is in memory only (never persisted), so a cached row cannot cross workspaces.
+- **Not changed:** the cache never controls access (the server authorises every request); the first sign-in of a page
+  load keeps the public reads made before it (workspace host, sign-in configuration) and the `['me']` value seeded for
+  that same user. After that first identity, every change clears, signed out -> signed in included (security review: a
+  read sent while signed out could have gone out on another person's cookie). Residual (review, info): component-local
+  state (an open drawer, a form) is not reset by an in-tab identity change; the cross-tab path reloads the page. Polling stays paused in hidden tabs (TanStack `refetchIntervalInBackground: false`, the shared
+  `pollingOptions` policy).
+- **Tests:** `shared/lib/query-cache-scope.spec.ts` (same-identity refresh keeps the cache; another account or sign-out
+  empties queries and mutations; a late answer for the previous account never lands; unbinding stops it).
+
 ## Step 9 — notification inbox revision, unread-badge cache and conditional GET (branch perf/notif-revision-etag, 2026-12-18; core migration NotificationInboxRevision1786724385000; SQL in review-perf/step9-sql.md, owner approval pending)
 - **What changed:** `core.notification_inbox_revision` (one row per organisation + user, `revision bigint`) goes up by one in
   the SAME transaction as every INSERT into / UPDATE of `core.notification`. `GET /notifications` and

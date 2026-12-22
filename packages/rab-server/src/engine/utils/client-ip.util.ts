@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 
 import ipaddr from 'ipaddr.js';
 
+import { edgeProxyVerdictOf } from './edge-proxy.util';
 import { isTrustedProxyPeer } from './trusted-proxy.util';
 
 /**
@@ -84,6 +85,12 @@ export function describeClientIp(raw: string | null | undefined): ClientIpDescri
  * proxy is added to `TRUSTED_PROXY_CIDRS`.
  */
 export function resolveClientIp(req: MinimalClientIpRequest, trustedProxyCidrs: readonly string[]): string {
+  // BUG-001 option c: a request the edge Worker forwarded WITH the matching secret (edge-proxy.util.ts) carries the
+  // browser's address as the first X-Forwarded-For entry, written by the Worker after it stripped the browser's own.
+  // Never believed without the secret; every other request keeps the rules below unchanged.
+  const edge = edgeProxyVerdictOf(req);
+  if (edge?.kind === 'proxied' && edge.clientIp) return edge.clientIp;
+
   const immediatePeer = req.socket?.remoteAddress;
 
   if (!isTrustedProxyPeer(immediatePeer, trustedProxyCidrs)) {

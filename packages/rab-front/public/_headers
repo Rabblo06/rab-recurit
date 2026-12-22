@@ -9,7 +9,16 @@
 # Referer carries the origin only, never a path or query string (XA-08: the forgot-password address in the URL never
 # reaches a third party such as the font host).
 #
-# Nothing in this repository deploys this file to an edge today; the <meta name="referrer"> in index.html is the
-# effective control. This file applies once the front is served by Cloudflare static assets / Pages.
+# The Cloudflare Worker (packages/rab-edge, static assets) applies this file to every static response, including the SPA
+# fallback index.html. It does not apply to /rest/* (those answers come from the API through the Worker, with the API's
+# own headers).
+#
+# BUG-001 (audit 2026-12-19, L1): the security headers formerly only in vercel.json live here, so the Cloudflare-served
+# front has a CSP. connect-src is 'self' only: the web app calls the API on its own address (/rest/v1).
 /*
   Referrer-Policy: strict-origin-when-cross-origin
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()

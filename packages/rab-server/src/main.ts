@@ -24,6 +24,8 @@ import { reportPlatformAdminMfaOverride } from './engine/core-modules/environmen
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
 import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
+import { assertOneAddressProduction, OneAddressInputs, sameSiteNoneOverrideActive } from './engine/core-modules/environment/one-address';
+import { authCookieSameSiteStartupWarning } from './engine/core-modules/auth/constants/cookie-attributes';
 import { clearBootRefusals, waitAfterBootRefusal } from './engine/utils/boot-refusal-backoff';
 
 /** What a refusal must close before it waits (perf step 7: the back-off wait holds no database or Redis connection). */
@@ -90,6 +92,27 @@ async function bootstrap(): Promise<void> {
   const securityMonitoring = startSecurityPostureMonitoring({ dataSource: app.get(DataSource), baseline: gateReport.semanticBaseline, processLabel: 'api process' });
   opened.stopMonitoring = securityMonitoring.stop;
   const environmentService = app.get(EnvironmentService);
+  // BUG-001 (fail closed): production serves the web app and the API on one address through the edge Worker; refuse to
+  // start without its proxy secret, with a web API URL other than the relative /rest/v1, or with AUTH_COOKIE_SAME_SITE=none
+  // and no written override (one-address.ts). API only: the Worker process never receives web traffic.
+  const oneAddress: OneAddressInputs = {
+    isProduction: environmentService.get('NODE_ENV') === 'production' || isProductionRuntime(process.env),
+    edgeProxySecret: environmentService.edgeProxySecret,
+    viteApiUrl: environmentService.get('VITE_API_URL'),
+    sameSite: environmentService.get('AUTH_COOKIE_SAME_SITE'),
+    sameSiteNoneOverride: environmentService.get('AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE'),
+  };
+  try {
+    assertOneAddressProduction(oneAddress);
+  } catch (error) {
+    return refuseStartup(error);
+  }
+  const sameSiteWarning = authCookieSameSiteStartupWarning(environmentService.get('AUTH_COOKIE_SAME_SITE'));
+  if (sameSiteWarning) console.warn(sameSiteWarning); // eslint-disable-line no-console
+  if (sameSiteNoneOverrideActive(oneAddress)) {
+    // Names only, never the reason text (it may name people or tickets).
+    console.warn('[auth-cookies] WARNING: AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE is set: production runs with SameSite=None (BUG-001 rollback).'); // eslint-disable-line no-console
+  }
   // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a password shorter than
   // 32 characters is a WARNING, never a refusal (env validation already refused a public Redis without password + TLS).
   for (const warning of redisProductionWarnings(process.env)) new Logger('Redis').warn(warning);

@@ -248,10 +248,11 @@ export class AuthController {
 
   /**
    * `/refresh` is the one route Web authenticates using ONLY the ambient
-   * cookie — no Bearer token (there isn't one yet) and, since production
-   * cross-site cookies need `SameSite=None`, no same-site browser default
-   * either. Strict Origin validation is what actually closes the CSRF gap
-   * `SameSite=None` opens: the `Origin` header is set by the browser itself
+   * cookie — no Bearer token (there isn't one yet). SameSite is NOT relied on
+   * as the CSRF control: it is `Lax` by default (BUG-001: one address for web
+   * and API), but `AUTH_COOKIE_SAME_SITE=none` remains an opt-in, and Lax
+   * still lets a same-site sibling host send it. Strict Origin validation is
+   * what actually closes the CSRF gap: the `Origin` header is set by the browser itself
    * and cannot be overridden by page JavaScript on a cross-origin request,
    * so a forged request from an untrusted page either carries no Origin
    * (rejected here) or an Origin this allowlist doesn't contain (also
@@ -420,8 +421,8 @@ export class AuthController {
     response.clearCookie(authCookieName('session', mode), authCookieClearOptions('session', mode));
     if (mode.hostPrefix) {
       // Wave 2 lane A2: host mode clears BOTH names, so no legacy copy outlives a logout.
-      response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode.isProduction));
-      response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode.isProduction));
+      response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
+      response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
     }
   }
 

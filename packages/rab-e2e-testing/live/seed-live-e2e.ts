@@ -19,6 +19,8 @@
  *    `manager.c.e2e@…`, the specs' default addresses).
  *  - QA_UI (ui-corrections-live): an owner Internal Manager, two Venue Managers (one active, one invite-expired) and three Staff.
  *  - QA_IDENTITIES (devices-sessions-live): two managers in two organisations.
+ *  - one-address-session (BUG-001): one manager per single-* browser project, `mfa.<project>.e2e@example.test`, for the
+ *    MFA journey through the edge (same per-run password as every identity above).
  *
  * Outputs (E2E_LIVE_OUT, a scratch directory — never the repository):
  *   live.env           E2E_SEED_PASSWORD / E2E_MANAGER_PASSWORD (+ emails) for `source` by the runner
@@ -250,6 +252,14 @@ async function main(): Promise<void> {
   // ---------------------------------------------------------------- QA_IDENTITIES (devices-sessions-live)
   const qaA = (await factory.createCeo(await organisation('e2e-live-qa-a', 'QA Devices A (synthetic e2e)'), { permissions: 'production' })) as Identity;
   const qaB = (await factory.createCeo(await organisation('e2e-live-qa-b', 'QA Devices B (synthetic e2e)'), { permissions: 'production' })) as Identity;
+
+  // ---------------------------------------------------------------- one-address-session MFA (BUG-001)
+  // One manager per single-* browser project (each project enrols its own authenticator through the edge; an enrolment
+  // is permanent, so the projects cannot share one). The spec derives the address from its project name.
+  for (const project of ['single-chromium', 'single-firefox', 'single-webkit', 'single-firefox-third-party-cookies-blocked']) {
+    const m = (await factory.createCeo(await organisation(`e2e-live-mfa-${project}`, `MFA ${project} (synthetic e2e)`), { permissions: 'production' })) as Identity;
+    await profile(m, 'Mfa', project, `mfa.${project}.e2e@example.test`);
+  }
 
   // Every manager here finished workspace onboarding (otherwise the console redirects to /onboarding).
   await q(`UPDATE core.manager_workspace SET onboarding_completed_at = now() WHERE organisation_id = ANY($1::uuid[]) AND onboarding_completed_at IS NULL`, [orgIds]);
