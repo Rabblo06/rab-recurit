@@ -15104,3 +15104,26 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   IP on the Devices page after the switch shows whether OpenShip's proxy appends `X-Forwarded-For`. Password reset and
   e2e-level expiry are not in the live browser run (no worker sends mail there; no database access from the browser
   process); they are covered at the integration level.
+
+## Step 9 — fewer and slimmer reads on the polled staff endpoints, the pipeline and the dashboard (branch perf/server-bytes-n1, 2026-12-18; runtime SQL only, no migration; SQL in review-perf/step9-sql.md, owner approval pending)
+- **What changed:** `GET /offers/mine` reads only the caller's staff-profile id (was the full row); `GET /attendance/me/active`
+  reads the caller's active attendance id in one statement joined on the caller's own staff profile (was two full-row
+  reads); the offer pipeline reads the server clock, the transaction clock and the venue / role names in one statement and
+  hands the shift row it already loaded (and that transaction's `now()`) to the report loader; the dashboard resolves the
+  staff / venue / shift member-access policies in one pass (`MemberAccessPolicyService.resolveManyTx`, scope resolved once
+  in that call; for a custom member, roles, object rules and field rules read once with `object_key = ANY(...)`) and counts
+  staff total and active in one statement.
+- **Controls kept (five layers):** every guard and every service-level permission check runs as before
+  (`assertPermissionTx` OFFER_RESPOND / ATTENDANCE_CLOCK; SCHEDULE_VIEW / OFFER_WITHDRAW / REPORT_VIEW / OFFER_SEND in the
+  pipeline; the five dashboard flags). The user filter is the verified session's; every table is still read in the caller's
+  tenant transaction under RLS. The report loader still checks the shift's organisation and the caller's ownership
+  (`assertShiftOwned`) on the reused row; a row for another shift id is ignored and the requested id is read again. Member access keeps its rules exactly:
+  every custom role must allow the object (override or the role's baseline), a field is visible only if every role leaves
+  it visible, every role's record filter is ANDed in, and anything unexpected denies; the scope is reused only inside one
+  service call and transaction (no cross-request memo). No response field was removed (each is read by Flutter or iPhone).
+- **Tests:** the existing member-access, dashboard, pipeline, attendance and offer suites (unit + integration) unchanged and
+  passing; the scope / deny rules of `resolveTx` now run through `resolveManyTx`. Added after the security review:
+  `member-access-resolve-many.spec.ts` (the batched result equals the pre-Step-9 per-object algorithm for conflicting role
+  overrides, one-role field overrides, record filters, rules of other objects, no roles, no workspace, non-delegated
+  scopes, duplicate keys) and `shift-report-loaded-shift.spec.ts` (a reused row from another organisation or outside the
+  caller's scope is a 404 before anything else is read; a row for another id is ignored and the requested id re-read).
