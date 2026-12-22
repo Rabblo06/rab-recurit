@@ -14,6 +14,7 @@ import {
   IconClock, IconBan, IconCheck, IconX, IconUsers, IconChevronDown, IconDots,
 } from '@tabler/icons-react';
 import { api } from '../../shared/api';
+import { pollingOptions } from '../../shared/lib/polling';
 import { LIST_PAGE_SIZE } from '../../shared/table-toolbar/pageSize';
 import { toast } from '../../shared/lib/toast';
 import { getApiErrorMessage } from '../../shared/lib/apiError';
@@ -174,6 +175,9 @@ const fmtMoney = (pence: number) => `£${(pence / 100).toFixed(2)}`;
 const fmtDate = (d: string) => new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const fmtTime = (d: string) => new Date(d).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
+/** WB1 (owner, OWNER-ANSWERS-AUDIT-2026-12-19): the venue-request poll, nominal 30 s (was 10 s); jittered ±20 % by `pollingOptions`. */
+export const VENUE_REQUESTS_POLL_MS = 30_000;
+
 export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: { fixedStatus?: string; title?: string } = {}) {
   const navigate = useNavigate();
   const reducedMotion = useReducedMotion();
@@ -187,7 +191,8 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
   const venueStatus = activeStatus.startsWith('venue:') ? activeStatus.slice(6) : '';
   const requestParams = { q: search || undefined, status: venueStatus || undefined };
   const requests = useQuery({
-    queryKey: ['venue-offers', requestParams], refetchInterval: 10000, enabled: !fixedStatus,
+    // WB1: 30 s on the shared polling policy (was a raw 10 s: jitter, backoff and the tab-visible catch-up now apply).
+    queryKey: ['venue-offers', requestParams], ...pollingOptions(VENUE_REQUESTS_POLL_MS), enabled: !fixedStatus,
     queryFn: async () => (await api.get<{ data: VenueRequest[]; total: number }>('/shifts/requests', { params: requestParams })).data,
   });
   const venueRequests = (fixedStatus ? [] : requests.data?.data ?? []).filter(request => {

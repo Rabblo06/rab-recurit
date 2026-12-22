@@ -51,6 +51,7 @@ import { StaffModule } from './modules/staff/staff.module';
 import { StaffDocumentModule } from './modules/staff/staff-document.module';
 import { VenueModule } from './modules/venue/venue.module';
 import { AiModule } from './modules/ai/ai.module';
+import { CacheControlInterceptor } from './engine/core-modules/http-cache/cache-control.interceptor';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
 
 @Module({
@@ -118,6 +119,9 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     // — the more specific one — is actually checked first at runtime.
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
     { provide: APP_FILTER, useClass: InvalidTransitionFilter },
+    // WB3: the default Cache-Control of every API answer (engine/core-modules/http-cache). First, so the answer to a
+    // malformed identifier below carries it too.
+    { provide: APP_INTERCEPTOR, useClass: CacheControlInterceptor },
     // Malformed record identifiers are refused before any query (see UuidPathParamsInterceptor).
     { provide: APP_INTERCEPTOR, useClass: UuidPathParamsInterceptor },
   ],

@@ -15228,3 +15228,43 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — Web WB3: cache headers on API answers; WB2 full reload on sign-out; WB1 Offers poll 30 s
+
+Owner answers WB1-WB3 (OWNER-ANSWERS-AUDIT-2026-12-19) and L4 (the Worker adds `no-store` only when the API sent no
+`Cache-Control`).
+
+- **Threat (WB3):** a person signs out on a shared computer, and the next person reads the earlier person's payroll,
+  timesheets, staff details or identity from the browser's HTTP cache (back button, disk cache, devtools), or a shared
+  cache between the browser and the API keeps a copy of an authenticated answer.
+- **Control:** `CacheControlInterceptor` (global `APP_INTERCEPTOR`, `engine/core-modules/http-cache/`) writes a default
+  `Cache-Control` before each handler runs, from one policy file (`cache-control-policy.ts`):
+  - `no-store` on every route under these prefixes (each with the prefix itself and every path below it): `/payroll`
+    (runs, records, the payroll month, CSV exports, payslips and statements, adjustments, holiday pay), `/reports`
+    (attendance and timesheet exports), `/attendance`, `/staff` (profiles, contact details, documents, reviews, pay
+    rates, time off), `/staff-documents`, `/me/time-off`, `/profile`, `/auth` (identity, tokens, second-factor setup
+    and recovery codes). This applies whether or not the request is authenticated, so a 401/404 on these routes is
+    not cached either.
+  - `private, no-cache` on every other authenticated answer: only the browser may keep it, and it revalidates before
+    every use (the ETag routes still answer 304, PR #439); no shared cache may keep it.
+  - nothing on an unauthenticated answer outside the list; the edge Worker (`packages/rab-edge/src/worker.mjs`) then
+    adds `no-store`, unchanged, as L4 says.
+  - A handler that sets its own `Cache-Control` (notifications' ETag replies, file previews, downloads) keeps it,
+    because the default is written before the handler.
+  - Sign-out (`POST /auth/logout`) also sends `Clear-Site-Data: "cache"`, so what `private, no-cache` let the
+    browser keep is dropped when the person signs out. The server-side revoke is unchanged.
+- **Control (WB2):** every web sign-out (settings Log out, the onboarding sign-out, the wrong-workspace gate, the
+  onboarding route guard, and a sign-out broadcast from another tab) clears this tab's `sessionStorage` and does a full
+  page load of `/login`, so no React state, query cache or in-memory token survives into the next session. If the
+  server revoke fails, the warning toast is kept in `sessionStorage` across the reload and shown once on the login page.
+- **WB1:** the Offers venue-request poll runs every 30 s (was 10 s) on the shared polling policy (jitter, paused when
+  the tab is hidden).
+- **Tests:** `cache-control.interceptor.spec.ts` (policy table, handler-set headers kept, 404 and public routes),
+  `cache-control-headers.integration.spec.ts` (real API on a migrated database: the headers per route, the 401 case,
+  login no-store, logout `Clear-Site-Data`), `sign-out.spec.ts`, `LogoutDialog.spec.tsx`,
+  `WorkspacePreparationScreen.spec.tsx`, `Offers.venuePoll.spec.tsx`.
+- **Residual / owner decision:** lists that carry names and pay rates outside the prefixes above (offers, shifts,
+  managers, members, the admin user list) get `private, no-cache`, not `no-store`: the browser may keep a copy until
+  sign-out clears it. `Clear-Site-Data` is not honoured by every browser (older Safari); there, `private, no-cache`
+  answers stay in the disk cache until evicted. A new route that returns personal data needs a prefix added to
+  `NO_STORE_ROUTE_PREFIXES`; nothing enforces that automatically.

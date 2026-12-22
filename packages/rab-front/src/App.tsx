@@ -2,10 +2,10 @@ import CookieNotice from './shell/CookieNotice';
 import { MotionConfig } from 'framer-motion';
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { lazyWithPreload } from './shared/lib/lazyWithPreload';
-import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { MutationCache, QueryClient, QueryClientProvider, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
-import { api, broadcastLogout, withAuthLock } from './shared/api';
-import { markUnauthenticated } from './shared/lib/auth-session';
+import { api } from './shared/api';
+import { signOut } from './shared/lib/sign-out';
 import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
 import { useMyWorkspace } from './shared/hooks/useMyWorkspace';
 import { SessionBootstrap, useSessionStatus } from './shared/lib/SessionProvider';
@@ -338,7 +338,6 @@ function OnboardingGate({ children }: { children: JSX.Element }) {
  *    retroactively flip an already-settled "not stale" verdict.
  */
 function OnboardingRouteGuard({ children }: { children: JSX.Element }) {
-  const nav = useNavigate();
   const qc = useQueryClient();
   const { refetch } = useMyWorkspace();
   const signingOutRef = useRef(false);
@@ -357,19 +356,10 @@ function OnboardingRouteGuard({ children }: { children: JSX.Element }) {
   useEffect(() => {
     if (verdict !== 'stale' || signingOutRef.current) return;
     signingOutRef.current = true;
-    (async () => {
-      try {
-        await withAuthLock(() => api.post('/auth/logout'));
-      } catch {
-        // Best-effort: still clear the local session and leave the stale form either way — see
-        // this component's own doc comment on why this never claims server-side success it didn't get.
-      }
-      markUnauthenticated();
-      broadcastLogout();
-      qc.clear();
-      nav('/login', { replace: true });
-    })();
-  }, [verdict, qc, nav]);
+    // Best-effort revoke, then the shared sign-out (WB2: full page load, sessionStorage cleared); this replaces the stale
+    // form's history entry — see this component's own doc comment on why it never claims server-side success it didn't get.
+    void signOut({ queryClient: qc, replace: true });
+  }, [verdict, qc]);
 
   // Never render the stale onboarding form: not before this mount's own fresh check has resolved
   // (`verdict === 'checking'`), not once confirmed stale, not during the sign-out itself.
