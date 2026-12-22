@@ -7,6 +7,7 @@ import request from 'supertest';
 
 import { cacheControlFor, NO_STORE, NO_STORE_ROUTE_PREFIXES, PRIVATE_NO_CACHE } from './cache-control-policy';
 import { CacheControlInterceptor } from './cache-control.interceptor';
+import { applyGlobalValidationPipe } from '../../utils/global-validation-pipe';
 
 /** Owner WB3: the default Cache-Control of every API answer (no database: a small app with the real interceptor). */
 describe('cacheControlFor (WB3 policy)', () => {
@@ -115,7 +116,7 @@ describe('CacheControlInterceptor (WB3)', () => {
       controllers: [FakeApiController],
       providers: [{ provide: APP_INTERCEPTOR, useClass: CacheControlInterceptor }],
     }).compile();
-    app = moduleRef.createNestApplication();
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication({ logger: false }));
     await app.init();
   });
 
