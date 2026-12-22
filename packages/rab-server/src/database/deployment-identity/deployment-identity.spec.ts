@@ -292,6 +292,9 @@ describe('deployment identity: the marker decision (pure)', () => {
       'packages/rab-docker/docker-compose.yml',
       'packages/rab-docker/docker-compose.qa.yml',
       'packages/rab-docker/docker-compose.production.yml',
+      // Compose split (owner decisions 2026-12-19, 3.1 / 3.3): production's included db file and its standalone copy.
+      'packages/rab-docker/docker-compose.bundled-db.yml',
+      'packages/rab-docker/docker-compose.external-db.yml',
       'packages/rab-e2e-testing/system/docker-compose.e2e.yml',
       'packages/rab-docker/rab/worker-bundle/test/integration/docker-compose.bullmq-test.yml',
     ];
