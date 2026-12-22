@@ -325,8 +325,9 @@ jobs:
   # any test failure AND on any denial Redis records in ACL LOG (NOPERM on a command, key or channel, or a failed login) or
   # any growth of the NOAUTH / NOPERM / WRONGPASS error counters, including one a caller swallowed. `start` first proves the
   # detector (CONFIG, KEYS, DEBUG, CLIENT SETINFO refused and logged). CI-only additions: a `ciaudit` user limited to ACL LOG
-  # and INFO, and a `citest` user limited to the suites' own FLUSHDB / MONITOR (TEST_REDIS_ADMIN_URL); the crewflow app user
-  # is never widened. The suites' own raw clients skip CLIENT SETINFO in this job
+  # and INFO, and a `citest` user limited to the suites' own FLUSHDB / MONITOR / CLIENT KILL (TEST_REDIS_ADMIN_URL; CLIENT KILL:
+  # owner decision 2026-12-22, H3 (b), CI-only); the crewflow app user is never widened, and tools/check-redis-acl-no-client-kill.cjs
+  # (ci-security) fails if a production or app ACL ever grants CLIENT KILL. The suites' own raw clients skip CLIENT SETINFO in this job
   # only (CREWFLOW_TEST_REDIS_RESTRICTED_ACL, jest-setup.ts); the application's clients are held to it by
   # redis-client-info.spec.ts. The three Redis passwords are random per run and masked.
   restricted-redis-acl:
@@ -381,8 +382,8 @@ jobs:
           test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"  # a helper refusal fails the step here, not later
           eval "$test_env"
           unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
-          # The application uses the crewflow user only. The tests' OWN FLUSHDB / MONITOR go through TEST_REDIS_ADMIN_URL, the
-          # CI-only citest user (those commands and nothing else; helpers/test-redis.ts). The audit password never reaches a test.
+          # The application uses the crewflow user only. The tests' OWN FLUSHDB / MONITOR / CLIENT KILL go through
+          # TEST_REDIS_ADMIN_URL, the CI-only citest user (those commands and nothing else; helpers/test-redis.ts). The audit password never reaches a test.
           export REDIS_URL="redis://crewflow:${REDIS_CI_APP_PASSWORD}@localhost:6379"
           export TEST_REDIS_ADMIN_URL="redis://citest:${REDIS_CI_TEST_ADMIN_PASSWORD}@localhost:6379"
           unset REDIS_CI_AUDIT_PASSWORD REDIS_CI_APP_PASSWORD REDIS_CI_TEST_ADMIN_PASSWORD
@@ -398,7 +399,8 @@ jobs:
           # health operations.
           # Added with the checker: the admin queue metrics follow-up, AI titles and turns, the metadata cache, the release floor's
           # entity-cache epoch bump, the e-mail queue producer and the attendance per-user throttle. Then the invitation, OAuth
-          # handoff, field-permission and search suites and the L1 metadata cache, whose own setup moved off KEYS / CLIENT KILL.
+          # handoff, field-permission and search suites and the L1 metadata cache, whose own setup moved off KEYS (its
+          # server-side CLIENT KILL TYPE pubsub runs as the citest user, owner decision 2026-12-22, H3 (b)).
           server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush|admin-panel-followup|ai-title|ai-turn|metadata-cache|release-floor|email-unique-across-organisations|google-oauth-handoff|member-invitation|member-role-record-field-permissions|w5-search)\.integration|cache-namespace-flush|email-queue\.service|attendance-per-user-throttle\.guard|metadata-l1-cache\.service)\.spec'
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"

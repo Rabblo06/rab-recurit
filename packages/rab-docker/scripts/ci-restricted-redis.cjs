@@ -13,15 +13,18 @@
  * Two CI-only additions, neither of which changes `crewflow`, `default` or `healthcheck`:
  *   ciaudit  ACL LOG and INFO only (`-@all +acl|log +info`): production has no admin user that could read them.
  *   citest   the suites' OWN setup and observation commands the app user may not run, and nothing else: FLUSHDB (a test's
- *            reset) and MONITOR (admin-health-indicators' observer), plus what an ioredis connection needs (PING, INFO,
- *            SELECT, QUIT, CLIENT SETNAME/GETNAME/ID/INFO). `~*` only so FLUSHDB may act on every key; with -@all it reads
- *            and writes no key by itself. The tests reach it as TEST_REDIS_ADMIN_URL
+ *            reset), MONITOR (admin-health-indicators' observer) and CLIENT KILL (metadata-l1-cache.service.spec's
+ *            server-side `CLIENT KILL TYPE pubsub`, owner decision 2026-12-22, H3 (b): CI-only, this user only), plus what an
+ *            ioredis connection needs (PING, INFO, SELECT, QUIT, CLIENT SETNAME/GETNAME/ID/INFO). `~*` only so FLUSHDB may
+ *            act on every key; with -@all it reads and writes no key by itself. tools/check-redis-acl-no-client-kill.cjs
+ *            (ci-security) fails if a production or app ACL definition ever grants CLIENT KILL. The tests reach it as
+ *            TEST_REDIS_ADMIN_URL
  *            (helpers/test-redis.ts); the application under test always uses REDIS_URL, the crewflow user.
  * Two detectors: ACL LOG (every NOPERM on a command, key or channel, and every failed login, with who and what) and the
  * INFO errorstats counters NOAUTH / NOPERM / WRONGPASS (a client that never authenticated gets NOAUTH, which ACL LOG does
  * not record). `start` snapshots the counters after its own probes; `check` fails if any grew.
  * `start` proves the detector before any suite runs: as `crewflow` it runs a few commands production must deny (CONFIG GET,
- * KEYS, DEBUG, CLIENT SETINFO; never a flush or SHUTDOWN), logs in as `default` with a wrong password and runs GET as
+ * KEYS, DEBUG, CLIENT SETINFO, CLIENT KILL on a client id that does not exist; never a flush or SHUTDOWN), logs in as `default` with a wrong password and runs GET as
  * `healthcheck`; each must be refused AND appear in ACL LOG. Then the log is reset.
  * Passwords come from the environment only (generated per run in the workflow); nothing here prints one or a hash.
  */
@@ -34,7 +37,7 @@ const { render, productionRedisAclProblems } = require('./compose-one-image.cjs'
 const CONTAINER = 'crewtest-r-restricted-redis';
 const PRODUCTION = 'docker-compose.production.yml';
 /** The CI-only test user's whole command set (see the header). */
-const CITEST_COMMANDS = Object.freeze(['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
+const CITEST_COMMANDS = Object.freeze(['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info', '+client|kill']);
 /**
  * The three SHA-256 values come from the workflow's shell step (`printf %s "$pw" | sha256sum`), never from this script:
  * no JavaScript here hashes a password. The plain passwords are still read, but only to log in (redis-cli AUTH through
@@ -164,8 +167,11 @@ function start() {
   expectRefused('crewflow DEBUG', 'crewflow', app, ['DEBUG', 'SLEEP', '0'], /NOPERM|DEBUG command not allowed/, { logged: false });
   expectRefused('crewflow CLIENT SETINFO (R7)', 'crewflow', app, ['CLIENT', 'SETINFO', 'LIB-NAME', 'ci'], /NOPERM/);
   expectRefused('crewflow ACL LOG', 'crewflow', app, ['ACL', 'LOG'], /NOPERM/);
+  // H3 (b), owner 2026-12-22: only the CI-only citest user may run CLIENT KILL; the app user never. The id matches no client.
+  expectRefused('crewflow CLIENT KILL (only the CI-only citest user may)', 'crewflow', app, ['CLIENT', 'KILL', 'ID', '999999999'], /NOPERM/);
   expectRefused('healthcheck GET', 'healthcheck', 'healthcheck', ['GET', 'x'], /NOPERM/);
   ok('citest PING', 'citest', testAdmin, ['PING'], 'PONG');
+  ok('citest CLIENT KILL (the metadata L1 cache suite; this id matches no client)', 'citest', testAdmin, ['CLIENT', 'KILL', 'ID', '999999999'], '0');
   expectRefused('citest GET (the test user is limited to its own setup commands)', 'citest', testAdmin, ['GET', 'x'], /NOPERM/);
   expectRefused('citest CONFIG GET', 'citest', testAdmin, ['CONFIG', 'GET', 'maxmemory'], /NOPERM/);
   expectRefused('default with a guessed password', 'default', app, ['PING'], /WRONGPASS|invalid username-password/i);

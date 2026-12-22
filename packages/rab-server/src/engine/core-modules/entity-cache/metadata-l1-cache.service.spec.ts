@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import Redis from 'ioredis';
 
+import { testRedisAdminUrl } from '../../../__tests__/integration/helpers/test-redis';
 import { AuthCacheRedisClientProvider } from '../auth/services/auth-cache-redis-client.provider';
 import { EnvironmentService } from '../environment/environment.service';
 import { CoreEntityCacheService } from './core-entity-cache.service';
@@ -151,16 +152,19 @@ describeIfRedis('MetadataL1CacheService (real Redis)', () => {
     await waitFor(() => l1.isLive());
     l1.set(l1.ticket('workspace_schema_resolution', 'ws-k'), { schemaName: 'k', schemaVersion: 1 });
     const clearsBefore = l1.stats().resubscribeClears;
-    // The subscription connection is dropped under the service: its socket is destroyed, which ioredis handles exactly as
-    // a connection the server closed ('close', then reconnect and autoResubscribe). Not CLIENT KILL: the restricted
-    // crewflow user (ci-worker restricted-redis-acl) and the CI-only citest user are both refused it, and neither is widened.
-    const subscriber = (l1 as unknown as { subscriber: { stream?: { destroy(): void } } | null }).subscriber;
-    expect(subscriber?.stream).toBeDefined();
-    subscriber!.stream!.destroy();
-    // Deaf: must not serve (an invalidation published now would be lost).
-    await waitFor(() => !l1.isLive() || l1.stats().resubscribeClears > clearsBefore, 3000);
-    await waitFor(() => l1.isLive() && l1.stats().resubscribeClears > clearsBefore, 10_000);
-    expect(l1.get('workspace_schema_resolution', 'ws-k')).toBeUndefined();
+    // The server drops the subscription (CLIENT KILL TYPE pubsub). The app user may not run CLIENT KILL; in ci-worker's
+    // restricted-redis-acl job this goes through TEST_REDIS_ADMIN_URL, the CI-only citest user (owner decision 2026-12-22,
+    // H3 (b)); everywhere else TEST_REDIS_ADMIN_URL is unset and it is this suite's own Redis, as before.
+    const admin = new Redis(process.env.TEST_REDIS_ADMIN_URL ? testRedisAdminUrl() : REDIS_URL!);
+    try {
+      await admin.client('KILL', 'TYPE', 'pubsub');
+      // Deaf: must not serve (an invalidation published now would be lost).
+      await waitFor(() => !l1.isLive() || l1.stats().resubscribeClears > clearsBefore, 3000);
+      await waitFor(() => l1.isLive() && l1.stats().resubscribeClears > clearsBefore, 10_000);
+      expect(l1.get('workspace_schema_resolution', 'ws-k')).toBeUndefined();
+    } finally {
+      admin.disconnect();
+    }
   });
 
   it('Redis unreachable: never live, so behaviour is exactly the pre-L1 path', async () => {

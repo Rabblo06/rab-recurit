@@ -839,7 +839,8 @@ test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly
   assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info',
     '--user', 'citest', 'on', 'resetpass', `#${'e'.repeat(64)}`, 'resetkeys', '~*', 'resetchannels', ...CITEST_COMMANDS]);
   // The CI-only test user can never reach application data or administration (no key access, no command beyond its set).
-  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
+  // CLIENT KILL: owner decision 2026-12-22 (H3 (b)), for metadata-l1-cache.service.spec's server-side pubsub kill; CI-only.
+  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info', '+client|kill']);
   // A production file that fails its own lint is never started.
   m.services['rab-redis'].command.push('--requirepass', 'x');
   assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) }), /does not pass its own lint/);

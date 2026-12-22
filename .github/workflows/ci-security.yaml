@@ -255,6 +255,14 @@ jobs:
         run: node --test tools/check-restricted-redis-suites.test.cjs
       - name: Every real-Redis suite runs as the restricted crewflow user (ci-worker restricted-redis-acl)
         run: node tools/check-restricted-redis-suites.cjs
+      # Owner decision 2026-12-22 (H3 (b)): only the CI-only citest user may run CLIENT KILL. No production or app Redis ACL
+      # (docker-compose.production.yml, both redis-users.acl.example files, the staging rehearsal's ACL) may grant it:
+      # +client|kill, +client, +@admin, +@dangerous, or +@all / allcommands without -@admin -@dangerous after it. Node
+      # built-ins plus `git ls-files`, same job, so the ci-security-gate `needs` list is unchanged.
+      - name: The no-CLIENT-KILL ACL check's own tests
+        run: node --test tools/check-redis-acl-no-client-kill.test.cjs
+      - name: No production or app Redis ACL grants CLIENT KILL (only the CI-only citest user may)
+        run: node tools/check-redis-acl-no-client-kill.cjs
 
   # Supply chain: every `uses:` in .github/workflows/** and .github/actions/** is a full 40-character commit SHA with a
   # `# vX.Y.Z` comment (local ./ actions exempt; docker:// needs a digest). --remote asks the GitHub API that each SHA is a
