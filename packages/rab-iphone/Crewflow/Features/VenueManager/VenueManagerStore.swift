@@ -77,8 +77,9 @@ final class VenueManagerStore: ObservableObject {
     ///
     /// - Parameters:
     ///   - silent: keep the current content on screen (resume, after a change).
-    ///   - background: `X-Crewflow-Background: 1`. Nothing timer-driven calls
-    ///     the full refresh any more; kept for callers that need it.
+    ///   - background: `X-Crewflow-Background: 1`, for the automatic callers
+    ///     (resume, push arrival, realtime event or reconnect). Nothing
+    ///     timer-driven calls the full refresh any more.
     func refresh(silent: Bool = false, background: Bool = false) async {
         pendingLoud = pendingLoud || !silent
         pendingForeground = pendingForeground || !background
@@ -86,6 +87,14 @@ final class VenueManagerStore: ObservableObject {
             guard let self else { return }
             await self.runRefresh()
         }
+    }
+
+    /// Returning to the app after it was really in the background (the shell
+    /// asks `ResumeGate`): the full refresh, silent and background-flagged.
+    /// It is automatic traffic, so it never slides the idle window by itself
+    /// (owner I1); the person's next real action does.
+    func refreshOnResume() async {
+        await refresh(silent: true, background: true)
     }
 
     /// Reads the merged flags of every caller this run serves: loud if any was loud, foreground if any was the person.
@@ -343,6 +352,14 @@ final class VenueManagerStore: ObservableObject {
         let report = try await repository.report(shiftId, options: background ? .backgroundPoll : nil)
         guard report.shiftId == shiftId else { throw VenueManagerError.reportMismatch }
         return report
+    }
+
+    /// One page of Reports (`current`) or History (`history`). `background`
+    /// marks the automatic re-read after the shared refresh (S9 / F1); the
+    /// screen's first page, pull-to-refresh, Retry, "load more" and the
+    /// reload on coming back from a report are the person's own reads.
+    func reportList(bucket: VMReportBucket, page: Int = 1, background: Bool = false) async throws -> ReportListPage {
+        try await repository.reports(bucket: bucket.rawValue, page: page, options: background ? .backgroundPoll : nil)
     }
 
     /// Confirmed seats of ONE shift: the report rows with `report.view`,

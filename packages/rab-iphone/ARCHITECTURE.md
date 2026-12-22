@@ -111,8 +111,13 @@ Rules built in (do not re-implement in a feature):
   push deactivate). On `error.isUncertainOutcome` (timeout, offline, 5xx)
   after clock-in/clock-out/accept/decline/`/shifts/request`: **reload the
   state, never resend.**
-- Use `options: .backgroundPoll` for automatic polling (sends
-  `X-Crewflow-Background: 1`, so polling does not keep an idle session alive).
+- Use `options: .backgroundPoll` for every automatic request (sends
+  `X-Crewflow-Background: 1`, so it does not keep an idle session alive):
+  timers, the refresh on returning from the background, push arrivals,
+  realtime events and reconnects, and re-reads those trigger (owner I1).
+  Pull-to-refresh, taps and opening a screen are the person's own reads and
+  are never marked. Refresh on resume only through `ResumeGate` (after a
+  real `.background`, never on `inactive → active`).
 - A response that arrives after sign-out/account switch throws
   `APIError.sessionChanged`; ignore it (the toast centre already does).
 - Date-times decode from ISO-8601 with or without fractional seconds. Payroll

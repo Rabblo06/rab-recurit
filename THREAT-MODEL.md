@@ -15228,3 +15228,13 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — iPhone I1: every automatic request marked background; resume refresh only after real backgrounding (branch fix/iphone-i1-background-marking; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-iphone` only; no new routes, no new headers. Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19), audit S9 / F1 and O2.
+- **Threats and controls:**
+  - *An idle session kept alive by the app alone (platform admin 30 min, everyone else 7 days):* the refresh on returning from the background (Staff shell, Venue Manager shell, Teams, the clock screen with its team and check-in re-reads) and the Venue Manager report lists' re-read after a shared refresh now send `X-Crewflow-Background: 1`, like the timers, push arrivals and realtime traffic already did. Pull-to-refresh, taps and opening a screen stay unmarked. The server side is `platform-admin-idle-30min.integration.spec.ts` (Swift header set); the client side is `CrewflowTests/Polling/BackgroundMarkingTests.swift`, which runs every automatic call site against a recording server and fails on any unmarked request.
+  - *S9 / F1 — hidden report lists reading in the background:* Reports / History re-read after a store refresh only while on screen (selected tab, not covered by a pushed report, app not in the background); a refresh missed while hidden is read once when the list is shown again.
+  - *O2 — refreshes on `inactive → active`* (notification shade, Control Centre, a system alert): resume refreshes run only after a real `.background` (`ResumeGate`).
+- **Platform admin on iPhone:** there is no admin surface; a platform administrator gets the console entry screen, which loads no mobile data, so no poll or resume refresh runs for one.
+- **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. This is the owner's I1 rule; becoming visible on a tab is still treated as the person's own read.

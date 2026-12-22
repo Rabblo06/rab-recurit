@@ -31,8 +31,10 @@ struct VMTeamsView: View {
     @Environment(\.shellTabActive) private var tabActive
     /// Staff check in on their own phones: rows refresh every 30 s ±20 %
     /// while this screen is on screen in the selected tab and the app is in
-    /// the foreground (background-flagged); resume reloads on its own.
+    /// the foreground (background-flagged); resume reloads on its own, only
+    /// after real backgrounding and background-flagged too (`ResumeGate`).
     @StateObject private var poll = PollScheduler(interval: 30, refreshOnResume: false)
+    @State private var resume = ResumeGate()
     @State private var report: ShiftReportDetail?
     @State private var clock: VMServerClock?
     @State private var error: String?
@@ -78,7 +80,7 @@ struct VMTeamsView: View {
         .onChange(of: tabActive) { active in poll.setVisible(onScreen && active) }
         .onChange(of: scenePhase) { phase in
             poll.setForeground(phase != .background)
-            if phase == .active { Task { await load(silent: true) } }
+            if resume.shouldRefresh(on: phase) { Task { await load(silent: true, background: true) } }
         }
         .sheet(item: $sheet, onDismiss: sheetDismissed) { sheet in
             switch sheet {
@@ -116,9 +118,10 @@ struct VMTeamsView: View {
         if let next = VMServerClock(serverNow: fresh.serverNow) { clock = next }
     }
 
-    /// - Parameter background: only the timer's reads are background
-    ///   traffic (`X-Crewflow-Background: 1`); resume and pull-to-refresh
-    ///   are the person's own activity.
+    /// - Parameter background: the timer's and resume's reads are background
+    ///   traffic (`X-Crewflow-Background: 1`); opening the screen,
+    ///   pull-to-refresh and coming back from a sheet or review are the
+    ///   person's own activity.
     /// - Returns: the failure, for the poller's backoff (nil on success).
     @MainActor
     @discardableResult

@@ -2,9 +2,10 @@ import SwiftUI
 
 /// Venue Manager app content for the shell in App/Shells.swift: one
 /// `VenueManagerStore` for the signed-in identity (the shell is rebuilt on
-/// every identity change), the four tabs, a silent full refresh on resume
-/// from the background, and the realtime stream (Phase C1b; the server
-/// answers 204 while `REALTIME_ENABLED=false`, which disables it).
+/// every identity change), the four tabs, a silent, background-flagged full
+/// refresh on resume from the background, and the realtime stream (Phase
+/// C1b; the server answers 204 while `REALTIME_ENABLED=false`, which
+/// disables it).
 struct VenueManagerRootView: View {
     let tabs: [ShellTab]
     @EnvironmentObject private var environment: AppEnvironment
@@ -24,7 +25,7 @@ private struct VenueManagerTabs: View {
     @StateObject private var store: VenueManagerStore
     @StateObject private var realtime: RealtimeClient
     @Environment(\.scenePhase) private var scenePhase
-    @State private var wasBackgrounded = false
+    @State private var resume = ResumeGate()
 
     init(tabs: [ShellTab], repository: VenueManagerRepository, userId: String) {
         self.tabs = tabs
@@ -48,13 +49,11 @@ private struct VenueManagerTabs: View {
         .onDisappear { realtime.setVisible(false) }
         .onChange(of: scenePhase) { phase in
             realtime.setForeground(phase != .background)
-            if phase == .background { wasBackgrounded = true }
             // The full refresh reads every list: only after the app was
             // really in the background, not after the notification shade or
-            // a system dialog (`inactive` only).
-            if phase == .active, wasBackgrounded {
-                wasBackgrounded = false
-                Task { await store.refresh(silent: true) }
+            // a system dialog (`inactive` only). Background-flagged (I1).
+            if resume.shouldRefresh(on: phase) {
+                Task { await store.refreshOnResume() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .crewflowPushActivity)) { note in

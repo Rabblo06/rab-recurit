@@ -33,7 +33,7 @@ final class PollSchedulerTests: XCTestCase {
         clock.advance(0.2)
         await waitUntil { probe.triggers.count == 1 }
         XCTAssertEqual(probe.triggers, [.timer])
-        XCTAssertTrue(PollTrigger.timer.isBackground, "only timer runs are background traffic")
+        XCTAssertTrue(PollTrigger.timer.isBackground, "timer runs are background traffic")
         await waitUntil { clock.pending == 1 }
         XCTAssertEqual(clock.requested.count, 2, "re-armed after the run, never overlapping it")
     }
@@ -90,7 +90,7 @@ final class PollSchedulerTests: XCTestCase {
 
         poll.setForeground(true)
         await waitUntil { probe.triggers == [.resume] }
-        XCTAssertFalse(PollTrigger.resume.isBackground)
+        XCTAssertTrue(PollTrigger.resume.isBackground, "a resume refresh is automatic traffic (owner I1)")
     }
 
     func testResumeOnlyReArmsWhenTheOwnerRefreshesItself() async {
