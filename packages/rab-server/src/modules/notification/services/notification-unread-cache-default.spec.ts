@@ -33,7 +33,7 @@ describe('NOTIFICATION_UNREAD_CACHE_ENABLED stays false by default', () => {
     const lines = compose.flatMap((name) =>
       readFileSync(join(DOCKER, name), 'utf8')
         .split('\n')
-        .filter((line) => line.includes('NOTIFICATION_UNREAD_CACHE_ENABLED'))
+        .filter((line) => line.includes('NOTIFICATION_UNREAD_CACHE_ENABLED') && !line.trim().startsWith('#'))
         .map((line) => ({ file: name, value: line.trim() })),
     );
     expect(lines.map((l) => l.file)).toEqual(expect.arrayContaining(['docker-compose.yml', 'docker-compose.production.yml']));
