@@ -30,7 +30,7 @@ import {
 import { assertRedisReadyForBullmq, assertSupportedBullmqApi } from './redis-preflight';
 import { CrewflowSchedulerManager, ReconcileReport, VerifyReport } from './scheduler-manager';
 import { captureLegacyBatchLimit } from '../wake/legacy-batch-limit';
-import { createScanWakeProducer, isOutboxDispatchScan, OutboxSweepBackoff, outboxSweepBackoffKey, ScanWakeProducer, wakeRedelayMs } from './outbox-sweep';
+import { createScanWakeProducer, isOutboxDispatchScan, OUTBOX_SWEEP_MAX_DOUBLINGS, OutboxSweepBackoff, outboxSweepBackoffKey, ScanWakeProducer, wakeRedelayMs } from './outbox-sweep';
 import { lockDurationMsFor, SCAN_JOBS, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
 
 /** The loop options both scheduler modes hand to WorkerRuntime for one scan (same name, stats keys, metric key). */
@@ -440,6 +440,11 @@ export interface BullmqSchedulerDeps {
    * BusinessScanWakeService, through the contract's process registry; null: none). Test seam.
    */
   cadenceAdopter?: () => BusinessScanCadenceAdopter | null;
+  /**
+   * Perf step 7 (maintenance-window.ts): the maintenance window in ms (scheduler-plan.ts `maintenanceWindowMs`), or null
+   * (default): the outbox safety sweeps back off to the window's slots instead of the next doubling.
+   */
+  maintenanceWindowMs?: number | null;
 }
 
 export interface BullmqScheduler {
@@ -599,7 +604,10 @@ async function startOnScanLock(
 
   const recordOutcome = redisScanOutcomeRecorder(redis);
   // Idle-quiet B1: the outbox safety sweeps' backoff (shared by every replica, in Redis) and the Worker's own wakes.
-  const outboxSweep = { backoff: new OutboxSweepBackoff(queueRedis, outboxSweepBackoffKey(deps.prefix)), wake: createScanWakeProducer(queueRedis, deps.prefix) };
+  const outboxSweep = {
+    backoff: new OutboxSweepBackoff(queueRedis, outboxSweepBackoffKey(deps.prefix), OUTBOX_SWEEP_MAX_DOUBLINGS, deps.maintenanceWindowMs ?? null),
+    wake: createScanWakeProducer(queueRedis, deps.prefix),
+  };
   // A Redis outage may have lost wakes (the producers fail open): every reconnect drops the backoff, so the next sweeps run
   // at the base interval. ioredis emits 'ready' after each (re)connect; the first one has already passed here.
   queueRedis.on('ready', () => void outboxSweep.backoff.resetAll());

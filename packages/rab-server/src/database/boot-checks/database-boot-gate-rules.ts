@@ -300,28 +300,49 @@ export function assertRoleGate(facts: BootGateFacts, expected: readonly BootRole
  * Worker would refuse for the whole grace period. The expiry bounds the window for both processes.
  * Outside production nothing is reported (test and development databases keep a CREATEROLE crewflow_owner). Returns the
  * warnings. Pure.
+ *
+ * Perf step 7 (operator text only, no new SQL): when the gate's connection host is a Neon endpoint (`*.neon.tech`), where
+ * there is no db-harden admin login and the operator's admin is the project's `neondb_owner`, the refusal (and the
+ * warning) end with the same two statements as two lines to paste into Neon's SQL Editor (neonSqlEditorLines).
  */
 export function assertCreateRoleGate(
   facts: Pick<BootGateFacts, 'who' | 'loginCreateRole' | 'loginCreateRolePending' | 'loginCreateRoleMarkExpired'>,
   production: boolean,
   label: string,
+  connectionHost?: string,
 ): string[] {
   if (!production || !facts.loginCreateRole) return [];
+  const neon = isNeonHost(connectionHost) ? `\n${neonSqlEditorLines(facts.who)}` : '';
   if (!facts.loginCreateRolePending) {
     throw new DatabaseBootGateError(
       'role',
-      `the ${label} login "${facts.who}" has CREATEROLE after the schema bootstrap, and no admin marked it as waiting for it. Remove it as your admin: ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; (with an admin login, db-harden / db-setup do it: docker compose up -d). A release that needs it back says so in its notes.`,
+      `the ${label} login "${facts.who}" has CREATEROLE after the schema bootstrap, and no admin marked it as waiting for it. Remove it as your admin: ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; (with an admin login, db-harden / db-setup do it: docker compose up -d). A release that needs it back says so in its notes.${neon}`,
     );
   }
   if (facts.loginCreateRoleMarkExpired) {
     throw new DatabaseBootGateError(
       'role',
-      `the ${label} login "${facts.who}" still has CREATEROLE and its grace period (the admin's mark) has expired. The schema bootstrap is complete: as your admin run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; then start again (with an admin login, db-harden / db-setup do it: docker compose up -d).`,
+      `the ${label} login "${facts.who}" still has CREATEROLE and its grace period (the admin's mark) has expired. The schema bootstrap is complete: as your admin run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; then start again (with an admin login, db-harden / db-setup do it: docker compose up -d).${neon}`,
     );
   }
   return [
-    `the login "${facts.who}" still has CREATEROLE, marked by an admin for the schema bootstrap; db-harden removes it once the schema is complete (mode c: run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; before the mark expires, or the next start is refused).`,
+    `the login "${facts.who}" still has CREATEROLE, marked by an admin for the schema bootstrap; db-harden removes it once the schema is complete (mode c: run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; before the mark expires, or the next start is refused).${neon}`,
   ];
+}
+
+/** A Neon endpoint host (the same `.neon.tech` suffix pg-url-policy.ts recognises). Case-insensitive; a trailing dot is ignored. */
+export function isNeonHost(host: string | undefined): boolean {
+  if (typeof host !== 'string') return false;
+  return host.trim().toLowerCase().replace(/\.$/, '').endsWith('.neon.tech');
+}
+
+/**
+ * The operator text for a Neon database: the two statements this gate already names (assertCreateRoleGate), one per line,
+ * to run as the project's `neondb_owner`. `who` is always the code constant OWNER_LOGIN (gate 1 refuses any other login
+ * before this gate), never a value read from the environment.
+ */
+export function neonSqlEditorLines(who: string): string {
+  return [`run these two lines in Neon's SQL Editor (as neondb_owner), then start again:`, `ALTER ROLE ${who} NOCREATEROLE;`, `COMMENT ON ROLE ${who} IS NULL;`].join('\n');
 }
 
 /**
@@ -683,7 +704,7 @@ export async function evaluateBootGates(input: EvaluateBootGatesInput): Promise<
   const [factsRow] = await query(BOOT_FACTS_SQL);
   const facts = parseBootFacts(factsRow);
   assertRoleGate(facts, expectedRolesFor(processName, input.cliCommand, claimMode), label);
-  const createRoleWarnings = assertCreateRoleGate(facts, production, label);
+  const createRoleWarnings = assertCreateRoleGate(facts, production, label, input.connectionHost);
   assertDatabaseOwnershipGate(facts, production, label);
   assertVersionGate(facts);
   // After the version gate: the walk and the inventory read PG16-only pg_auth_members columns (D10: < 16 is refused).
