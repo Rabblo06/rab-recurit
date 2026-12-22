@@ -14912,8 +14912,14 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     `verify-digitalocean.cjs` and `compose-one-image.cjs` refuse an ACL without it, and the CI probe expects NOPERM. A CI job (`ci-worker`, restricted Redis ACL) runs the queue,
     QueueEvents, rate-limiter, scheduler and cache:flush suites as the `crewflow` user against this exact rab-redis
     command line and fails on any ACL denial recorded in `ACL LOG` or any growth of the NOAUTH / NOPERM / WRONGPASS
-    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR go through a CI-only `citest`
-    user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app user.
+    error counters. The suites' own KEYS calls became SCAN; their own FLUSHDB / MONITOR / CLIENT KILL go through a CI-only
+    `citest` user limited to those commands (`TEST_REDIS_ADMIN_URL`, `helpers/test-redis.ts`), never through a wider app
+    user. CLIENT KILL (owner decision 2026-12-22, H3 (b)) is for `metadata-l1-cache.service.spec`'s server-side
+    `CLIENT KILL TYPE pubsub`; the job's start probe expects `crewflow` to get NOPERM for it, and
+    `tools/check-redis-acl-no-client-kill.cjs` (ci-security) fails if any production or app ACL definition
+    (`docker-compose.production.yml`, both `redis-users.acl.example` files, the staging rehearsal's ACL, or a new
+    unreviewed file that defines Redis users) grants it through `+client|kill`, `+client`, `+@admin`, `+@dangerous`, or
+    `+@all` / `allcommands` without `-@admin -@dangerous` after it, or leaves it granted as the last matching rule.
     In that job only, the test files' own raw clients also skip SETINFO (`jest-setup.ts`), so the
     static spec, not the job, is what holds application clients to R7 (it also refuses `new IORedis(` / `new Cluster(`,
     a renamed ioredis import and an explicit `disableClientInfo: false`).

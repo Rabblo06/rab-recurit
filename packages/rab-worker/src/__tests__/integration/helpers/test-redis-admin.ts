@@ -53,3 +53,18 @@ export async function wipeTestRedis(admin: Redis, app: Redis): Promise<void> {
   const reply = await admin.flushdb();
   if (reply !== 'OK') throw new Error(`test Redis wipe: FLUSHDB replied ${String(reply)}, not OK`);
 }
+
+/**
+ * Every key matching `pattern`, by SCAN (cursor loop), never KEYS: the restricted `crewflow` user may not run KEYS. The same
+ * helper as rab-server's helpers/test-redis.ts `scanKeys`.
+ */
+export async function scanKeys(client: Redis, pattern: string): Promise<string[]> {
+  const found = new Set<string>();
+  let cursor = '0';
+  do {
+    const [next, batch] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
+    cursor = next;
+    for (const key of batch) found.add(key);
+  } while (cursor !== '0');
+  return [...found];
+}

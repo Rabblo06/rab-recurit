@@ -3,6 +3,7 @@ import Redis from 'ioredis';
 import { WORKER_STATS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import { firstRunDelayFromStamp } from '../../core/scheduler/bullmq-scheduler';
 import { DAILY_FIRST_SEEN_KEY_PREFIX, recordDailyFirstSeen } from '../../core/scheduler/daily-first-seen';
+import { scanKeys } from './helpers/test-redis-admin';
 
 /**
  * D-Q5a (§5.3, audit §13 #9) against a REAL Redis (REDIS_URL = the disposable test Redis): the "first seen without a
@@ -30,7 +31,7 @@ describeIf('D-Q5a daily first-seen record (real Redis)', () => {
   });
 
   afterAll(async () => {
-    const keys = await a.keys(`${DAILY_FIRST_SEEN_KEY_PREFIX}last${tag}*`);
+    const keys = await scanKeys(a, `${DAILY_FIRST_SEEN_KEY_PREFIX}last${tag}*`); // SCAN: crewflow may not run KEYS
     if (keys.length) await a.del(...keys);
     await a.quit();
     await b.quit();
