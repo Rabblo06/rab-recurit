@@ -1,6 +1,6 @@
 import { recordAvatarStyle } from '../../shared/lib/recordAvatarColor';
 import RecordOpenAction from '../../shared/components/RecordOpenAction';
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { IconSend } from '@tabler/icons-react';
 import BulkActionBar from '../../shared/components/BulkActionBar';
 import { ListViewSelect } from '../../shared/table-toolbar/ListPresentation';
@@ -10,7 +10,7 @@ import {
   type PayrollPeriodRow, type RecordFilter, type RecordsTab, type SortKey,
 } from './payrollModel';
 import { StagePill } from './StagePill';
-import { useVirtualTableRows } from './useVirtualTableRows';
+import { useVirtualTableRows, type VirtualRowProps } from './useVirtualTableRows';
 
 export interface RecordsViewProps {
   rows: PayrollPeriodRow[];
@@ -43,26 +43,30 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
   const [view, setView] = useState<'' | 'ready' | 'rejected'>('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
 
-  const tabCounts = {
+  // Memoised: a long list re-renders on every scroll frame (only the drawn rows change), so the whole-month passes
+  // below run when the data, the view or the selection changes, not per frame.
+  const tabCounts = useMemo(() => ({
     all: rows.length,
     in_progress: rows.filter((r) => isOpenStage(r.stage)).length,
     completed: rows.filter((r) => r.stage === 'completed').length,
-  };
+  }), [rows]);
   const visible = useMemo(
     () => applyRecordsView(rows, { tab, search, sort, filter: { stage: view || filter.stage, venue: filter.venue } }),
     [rows, tab, search, sort, view, filter],
   );
-  const visibleIds = visible.map((r) => r.attendanceId);
-  const selectedRows = visible.filter((r) => selected.has(r.attendanceId));
+  const { visibleIds, staffCount, pendingFigures } = useMemo(() => ({
+    visibleIds: visible.map((r) => r.attendanceId),
+    staffCount: new Set(visible.map((r) => r.staffProfileId)).size,
+    pendingFigures: visible.some((r) => r.amountPence === null),
+  }), [visible]);
+  const selectedRows = useMemo(() => visible.filter((r) => selected.has(r.attendanceId)), [visible, selected]);
   const eligible = selectedRows.filter(isApprovable);
   const allSelected = visible.length > 0 && selectedRows.length === visible.length;
-  const staffCount = new Set(visible.map((r) => r.staffProfileId)).size;
-  const pendingFigures = visible.some((r) => r.amountPence === null);
   // A month can hold thousands of records: only the rows in view are drawn. Selection, select-all and bulk approval
   // keep working on `visible` / `selected`, never on the drawn rows.
   const rowsView = useVirtualTableRows({ count: visible.length, columns: 9, resetKey: `${tab}|${search}|${sort}|${view}|${filter.stage}|${filter.venue}` });
 
-  const toggle = (id: string) => setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  const toggle = useCallback((id: string) => setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; }), []);
   const clear = () => setSelected(new Set());
 
   const submit = async () => {
@@ -105,17 +109,7 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
           </thead>
           <tbody {...rowsView.bodyProps}>
             {rowsView.renderRows((index, rowProps) => { const r = visible[index]!; return (
-              <tr key={r.attendanceId} {...rowProps} className={selected.has(r.attendanceId) ? 'row-selected' : undefined}>
-                <td className="checkbox-col"><input type="checkbox" aria-label={`Select ${r.staffName} ${dayKey(r.startsAt, timezone)}`} checked={selected.has(r.attendanceId)} onChange={() => toggle(r.attendanceId)} /></td>
-                <td><button type="button" onClick={event => { event.stopPropagation(); document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } })); }} className="user-cell record-chip object-name-chip"><span className="payroll-avatar" style={recordAvatarStyle(r.staffName)} aria-hidden="true">{r.staffName?.charAt(0).toUpperCase()}</span>{r.staffName}</button><RecordOpenAction label={`Open staff ${r.staffName}`} onOpen={() => document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } }))}/></td>
-                <td className="cell-muted">{r.venueName}</td>
-                <td className="cell-muted">{fmtDate(r.startsAt, timezone)}</td>
-                <td className="cell-muted">{fmtPeriod(r.allocation?.payrollPeriod ?? null)}{r.allocation?.status === 'carried_forward' ? ' · late' : ''}</td>
-                <td className="cell-muted">{fmtPayday(r.allocation)}</td>
-                <td className="cell-muted">{fmtHours(r.workedMinutes)}</td>
-                <td className="cell-primary">{fmtMoney(r.amountPence)}</td>
-                <td><StagePill stage={r.stage} /></td>
-              </tr>
+              <RecordRow key={r.attendanceId} r={r} timezone={timezone} selected={selected.has(r.attendanceId)} onToggle={toggle} rowIndex={rowProps['data-index']} ariaRowIndex={rowProps['aria-rowindex']} measureRef={rowProps.ref} />
             ); })}
             {visible.length === 0 && (
               <tr><td colSpan={9} className="payroll-muted payroll-empty-cell">{rows.length ? 'No records match this view.' : 'No payroll records this month.'}</td></tr>
@@ -145,3 +139,26 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
     </section>
   );
 }
+
+/**
+ * One record row. Memoised so that scrolling a long month renders only the rows that come into view, not every drawn
+ * row again (each row formats two dates).
+ */
+const RecordRow = memo(function RecordRow({ r, timezone, selected, onToggle, rowIndex, ariaRowIndex, measureRef }: {
+  r: PayrollPeriodRow; timezone: string; selected: boolean; onToggle: (id: string) => void;
+  rowIndex?: number; ariaRowIndex?: number; measureRef?: VirtualRowProps['ref'];
+}) {
+  return (
+    <tr data-index={rowIndex} aria-rowindex={ariaRowIndex} ref={measureRef} className={selected ? 'row-selected' : undefined}>
+      <td className="checkbox-col"><input type="checkbox" aria-label={`Select ${r.staffName} ${dayKey(r.startsAt, timezone)}`} checked={selected} onChange={() => onToggle(r.attendanceId)} /></td>
+      <td><button type="button" onClick={event => { event.stopPropagation(); document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } })); }} className="user-cell record-chip object-name-chip"><span className="payroll-avatar" style={recordAvatarStyle(r.staffName)} aria-hidden="true">{r.staffName?.charAt(0).toUpperCase()}</span>{r.staffName}</button><RecordOpenAction label={`Open staff ${r.staffName}`} onOpen={() => document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } }))}/></td>
+      <td className="cell-muted">{r.venueName}</td>
+      <td className="cell-muted">{fmtDate(r.startsAt, timezone)}</td>
+      <td className="cell-muted">{fmtPeriod(r.allocation?.payrollPeriod ?? null)}{r.allocation?.status === 'carried_forward' ? ' · late' : ''}</td>
+      <td className="cell-muted">{fmtPayday(r.allocation)}</td>
+      <td className="cell-muted">{fmtHours(r.workedMinutes)}</td>
+      <td className="cell-primary">{fmtMoney(r.amountPence)}</td>
+      <td><StagePill stage={r.stage} /></td>
+    </tr>
+  );
+});

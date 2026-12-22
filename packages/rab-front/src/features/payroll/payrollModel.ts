@@ -49,7 +49,19 @@ export interface AllocationView {
 
 export const UNALLOCATED_LABEL = 'Unallocated — no payroll calendar period';
 
-const shortDate = (d: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(`${d}T00:00:00Z`));
+/**
+ * Intl.DateTimeFormat is costly to construct and the Records table formats dates for every row it draws (W4), so each
+ * locale/options pair is built once and reused. Output is identical; an invalid time zone still throws, as before.
+ */
+const formatters = new Map<string, Intl.DateTimeFormat>();
+function dateFormat(locale: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${locale}|${JSON.stringify(options)}`;
+  let f = formatters.get(key);
+  if (!f) { f = new Intl.DateTimeFormat(locale, options); formatters.set(key, f); }
+  return f;
+}
+
+const shortDate = (d: string) => dateFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(`${d}T00:00:00Z`));
 export const fmtCalendarDate = shortDate;
 export const fmtPeriod = (p: { start: string; end: string } | null): string => (p ? `${shortDate(p.start)} – ${shortDate(p.end)}` : EM_DASH);
 export const fmtPayday = (a: AllocationView | null | undefined): string => (!a || !a.payday ? (a?.status === 'unallocated' ? UNALLOCATED_LABEL : EM_DASH) : shortDate(a.payday));
@@ -102,7 +114,7 @@ export function monthLabel(month: string): string {
 
 /** YYYY-MM-DD of an instant in a timezone (the organisation's — the same one the server used to pick the month). */
 export function dayKey(iso: string, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+  return dateFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
 }
 
 export interface CalendarCell { key: string; day: number; weekend: boolean }
@@ -186,7 +198,7 @@ export function staffSummaries(rows: PayrollPeriodRow[]): StaffSummary[] {
 export const fmtHours = (minutes: number | null): string => (minutes === null ? EM_DASH : `${(minutes / 60).toFixed(2).replace(/\.00$/, '')} hrs`);
 export const fmtMoney = (pence: number | null): string => (pence === null ? EM_DASH : formatPence(pence));
 export const fmtDate = (iso: string, timeZone: string): string =>
-  new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(iso));
+  dateFormat('en-GB', { timeZone, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(iso));
 
 /** Owner wording for a bulk result: "8 records approved. 2 require attention." */
 export function bulkMessage(approved: number, blocked: number): string {
