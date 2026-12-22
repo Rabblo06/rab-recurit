@@ -67,8 +67,13 @@ async function signOut(page: Page): Promise<void> {
 // A navigation the browser itself abandoned because another one started (the app's own post-sign-in or cross-tab
 // sign-out navigation): Firefox reports NS_BINDING_ABORTED, Chromium a page that is no longer attached, both
 // "interrupted by another navigation" (Firefox NS_ERROR_FAILURE when it was asked to stop at 'commit'). Seen in CI on
-// 0704301e4, c01c26bdd and 2e91e9f30.
-const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed/;
+// 0704301e4, c01c26bdd and 2e91e9f30. WebKit says "Frame load interrupted": the cross-tab sign-out sets
+// location.href = '/login' (api.ts clearSessionAndRedirect) while the tab is still on '/', WebKit sends that document
+// request only later, so 'load' and 'networkidle' above still report the OLD document, and the reload then supersedes
+// the app's own /login load; Playwright pins that abort on page.reload (CI run 50961256798, af9cece00).
+const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed|Frame load interrupted/;
+/** How long a retry waits for the navigation that superseded the abandoned one to finish loading. */
+const SUPERSEDING_LOAD_MS = 10_000;
 const FRESH_MARKER = '__e2eBeforeFullLoad';
 
 /**
@@ -89,6 +94,9 @@ async function fullLoad(page: Page): Promise<void> {
       return;
     } catch (error) {
       if (attempt >= 3 || !ABANDONED_NAVIGATION.test(String(error))) throw error;
+      // The navigation that won is usually still loading (in WebKit, often our own reload): let it land before the next
+      // attempt, or that attempt would abandon it in turn. Bounded: when it already loaded there is no event to wait for.
+      await page.waitForEvent('load', { timeout: SUPERSEDING_LOAD_MS }).catch(() => undefined);
     }
   }
 }
