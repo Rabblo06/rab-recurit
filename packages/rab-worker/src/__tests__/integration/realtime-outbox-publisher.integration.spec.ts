@@ -338,11 +338,15 @@ describeIfDb('realtime outbox publisher — Redis Pub/Sub distribution (integrat
 
   // ---------------------------------------------------------------- 11
 
-  it('11. Redis reconnect: a subscriber connection that drops and reconnects still receives events published after it reconnects', async () => {
+  it('11. Redis reconnect (R1): a dropped connection drops its subscriptions and says so; a re-subscription after it reconnects receives events, the old handler never does', async () => {
     const manager = await factory.createInternalManager(await factory.createOrganisation(), { label: 'pub11' });
+    const channel = realtimeUserChannel(TEST_ENV, manager.userId);
+    const staleReceived: unknown[] = [];
     const received: unknown[] = [];
     const sub = newSubscriber();
-    await sub.subscribe(realtimeUserChannel(TEST_ENV, manager.userId), () => received.push(1));
+    await sub.subscribe(channel, () => staleReceived.push(1));
+    const lost = jest.fn();
+    sub.onceLinkLost(lost);
 
     // Force the subscriber's own underlying connection to drop and let ioredis's retryStrategy reconnect it.
     const subClient = (sub as unknown as { client: Redis }).client;
@@ -353,11 +357,19 @@ describeIfDb('realtime outbox publisher — Redis Pub/Sub distribution (integrat
     // `true`, the subsequent `once('ready')` wait never resolves and the test times out.
     subClient.disconnect(true);
     await new Promise((resolve) => subClient.once('ready', resolve));
+    // R1: the loss was reported (on 'close', before this 'ready'; the gateway closes its streams from it), and the link
+    // is up again under a new generation with none of the dead link's subscriptions.
+    expect(lost).toHaveBeenCalledWith('connection_closed');
+    expect(sub.linkUp).toBe(true);
+    expect(sub.linkGeneration).toBe(1);
 
+    // Re-subscribed after the reconnect, as each reconnecting gateway stream does.
+    await sub.subscribe(channel, () => received.push(1));
     await seedEvent(manager);
     await runRealtimeOutboxPublishCycle(dataSource, tenantContext, (ch, msg) => redisProvider.client.publish(ch, msg), TEST_ENV, { scopes: scopesFor(manager) });
     await waitForMessages(1, received);
     expect(received).toHaveLength(1);
+    expect(staleReceived).toHaveLength(0);
   });
 
   // ---------------------------------------------------------------- 12

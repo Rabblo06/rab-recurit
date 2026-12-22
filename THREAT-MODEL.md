@@ -15228,3 +15228,48 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — Realtime R1: streams close when the gateway loses its Redis link, and nothing re-attaches after recovery (audit 2026-12-19 §4 R1, owner M4; branch fix/realtime-r1-redis-link-loss; no SQL)
+
+- **What:** `RealtimeSubscriber` (the ONE shared Pub/Sub connection per API instance) now tracks its link: `up` only
+  between ioredis `ready` and the next `close` / `end`, or a PING liveness probe that gets no answer within 5 s (every
+  15 s, only while a channel is subscribed). On a loss it drops every channel subscription of that link
+  (`autoResubscribe` off, the handler map cleared), increments `linkGeneration`, and fires every `onceLinkLost` listener
+  once. The SSE gateway completes every open stream from that listener; a keepalive tick on a stream whose link
+  generation changed completes it instead of writing `: keepalive`; while the link is down a new stream is refused with
+  503 `REALTIME_UNAVAILABLE` + `Retry-After: 5` before it opens (re-checked at subscribe time, as the caps are). Also: a
+  refused SUBSCRIBE no longer leaves a channel entry that later handlers join and then receive nothing on, and a second
+  handler on a channel waits for the first one's SUBSCRIBE reply. `REALTIME_ENABLED` stays off by default; no client
+  code changed.
+- **Actor → action → consequence closed:**
+  - Redis restarts, fails over, or the network drops the subscriber connection → before: every open stream stayed open,
+    the keepalive timer kept writing `: keepalive`, so all three clients' watchdogs believed the stream was healthy while
+    every event published meanwhile was lost (Pub/Sub keeps no backlog), and nothing told the client to re-fetch. Now the
+    streams end at once; the web, Flutter and iPhone clients treat an ended stream or a 5xx as a drop, reconnect with
+    their jittered 1 s to 30 s backoff and reconcile (re-fetch) after the reconnect.
+  - a user's session is revoked (or idles out, or a role changes) while the gateway has no Redis link → the stream can
+    never resume delivering to it: it was closed on the loss, its handler is never re-attached after recovery (no
+    autoResubscribe; a handler of an older generation cannot remove or join a newer one), and the client's reconnect is a
+    brand-new request through `JwtAuthGuard`, which refuses the revoked session (401). Every new stream after recovery
+    still runs the per-stream heartbeat re-check (session liveness, security vector, mobile JWT expiry).
+  - a half-open TCP link (no FIN or RST, behind a NAT or load balancer) → the socket never closes, so without the probe
+    the streams would look connected for hours. The unanswered PING counts as a loss and forces a fresh connection.
+- **Residual risks:**
+  - Events published during the outage are not replayed; clients recover them by re-fetching through the ordinary
+    authorised API (unchanged design: realtime is a hint, PostgreSQL is the truth).
+  - Detection of a half-open link takes up to 20 s (probe interval + timeout); a socket close is detected at once.
+  - A loss closes every stream on the instance together, so its clients reconnect within their backoff window together
+    (bounded by the per-instance, per-organisation and per-user caps; the reconnect-storm work is R3, separate).
+  - Logs carry the reason, counts and durations only; an ioredis error message goes through `maskRedisSecrets`. The
+    loss and the recovery are logged once each per outage, never per refused request.
+- **SQL:** none.
+- **Tests:** `realtime-subscriber.spec.ts` (19, unit: state machine, listeners, refused and in-flight SUBSCRIBE, probe,
+  masked logging), `realtime-gateway.controller.spec.ts` (+6, unit: 503 before and at subscribe, every stream completed
+  on a loss, keepalive generation guard, setup-time loss, heartbeat re-check after recovery),
+  `realtime-gateway.redis-link-loss.spec.ts` (3, real Redis with a server-side `CLIENT KILL TYPE pubsub`: streams closed
+  within 2 s, `PUBSUB NUMSUB` 0 after recovery, the closed stream gets nothing, a new stream receives; heartbeat closes a
+  session revoked during the outage; unreachable Redis is a 503), `realtime-redis-link-loss.integration.spec.ts` (whole
+  app, real PostgreSQL and Redis: the revoked cookie session's reconnect is 401, a live Bearer session reconnects and
+  receives), and the worker's `realtime-outbox-publisher.integration.spec.ts` test 11 now asserts the new contract (a
+  re-subscription after the reconnect receives, the old handler never does). Both real-Redis suites run in ci-worker's
+  restricted-redis-acl job too, as the `crewflow` user; their CLIENT KILL goes through the CI-only `citest` user.
