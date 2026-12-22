@@ -15065,3 +15065,16 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     organisation cascades, and its deferred bump would then insert a revision row for a user or organisation deleted in
     the same transaction (a foreign-key failure that would block the deletion). A future purge adds a bump that skips
     deleted owners, with its own SQL review.
+- **Owner pre-merge conditions (§85.8), proven by tests (2026-12-22):**
+  - (1) DELETE, proof route: `notification-delete-paths.spec.ts` fails the build if any runtime source (rab-server incl.
+    migrations and CLI, rab-worker, tools, rab-docker) deletes or truncates `core.notification` directly (raw SQL, TypeORM
+    delete/remove, query builders, repositories); `notification-inbox-revision-delete-proof.integration.spec.ts` checks on
+    a migrated database that both tables cascade from the same two parents (user, organisation), that no function, rule
+    or DELETE trigger touches `core.notification`, and that a user delete removes the notifications and the revision row
+    together.
+  - (2) Idle: `platform-admin-idle-30min.integration.spec.ts` shows, for a platform administrator on the web, Flutter and
+    Swift header sets, that background polls, 304 replies, the SSE connect and heartbeat, and a token refresh leave
+    `idle_expires_at` unchanged; one real action extends it by exactly 30 minutes; after 30 idle minutes every request,
+    the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
+    background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
+    guard runs before the handler).
