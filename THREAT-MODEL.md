@@ -15228,3 +15228,27 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
+
+- **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and
+  applied its "Shift date" filter in the browser. A venue request beyond the first 50 never appeared, so an Internal
+  Manager could miss a Venue Manager's request waiting for approval. Not a disclosure: a correctness gap in what the
+  manager is shown.
+- **Change:** `ListVenueOffersDto` gains `shiftDateFrom` / `shiftDateTo` (optional `YYYY-MM-DD`, inclusive UTC days on
+  `shift.starts_at`, the same day basis as `GET /offers`). `SchedulingService.listVenueOffers` adds them as two
+  parameterised `AND` predicates after every existing condition, before the count. The page sends them with an explicit
+  `limit` and walks the existing keyset cursor ("Load more venue requests"); no date is filtered in the browser.
+- **Layers, all unchanged and still in front of the new predicates:** guard (`STAFFING_REQUEST_APPROVE`,
+  `ManagerApplication`) → service (`assertFlagTx` re-check) → org scope (`shift.organisation_id` from the verified
+  session, never the client) → RLS (`shift_tenant` on the runtime login) → the workspace schema. The filter can only
+  narrow; it cannot widen any of them.
+- **Input:** both dates are validated in the DTO (`@Matches(YYYY-MM-DD)` + strict ISO date) and again in the service
+  (`utcDayRange`, so a job / CLI / service call gets a 400, never a database error for `2026-02-30` or year 0000).
+  Unknown fields (`organisationId`, `workspaceId`, a raw `status`) stay a 400 (`forbidNonWhitelisted`); `limit` stays
+  capped at 200 (400 above). A cursor from another tenant is only an ordering bound.
+- **Compatibility:** a caller that sends neither date (Venue Offers, Up Next) runs byte-identical SQL to before.
+- **Tests:** `bug-006-venue-requests-date-paging.integration.spec.ts` (day boundaries, exactly 50 / 51 / last page by
+  cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
+  never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
+  `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
