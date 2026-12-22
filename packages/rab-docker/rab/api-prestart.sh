@@ -43,8 +43,9 @@
 #   5. execs main.js ONLY after exit 0 or a verified 70 (main.js runs its own boot gates as well; a 70 leaves no migration
 #      pending, so its gate 7 passes unchanged). A fresh-install failure never serves: the child never reports 70 for one,
 #      and the relay below vetoes a 70 result that names one, names a failed migration, or names no failed command.
-# Every failure other than a configuration refusal waits CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS (default 15, 0-300) before
-# exiting, so a restart policy cannot turn a broken release into a tight restart storm against the database.
+# Every failure other than a configuration refusal waits before exiting, growing from CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS
+# (default 15, 0-300; 0 = no wait) with each consecutive refusal (perf step 7, fail_after_delay below), so a restart policy
+# cannot turn a broken release into a tight restart storm against the database.
 # The Worker never runs this, and never migrates: its entrypoint is worker-start.sh (the same refusals, never the admin).
 set -eu
 
@@ -177,11 +178,19 @@ case "${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}" in
 esac
 FAILURE_DELAY="${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}"
 if [ "$FAILURE_DELAY" -gt 300 ]; then refuse 'CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS must be a whole number of seconds from 0 to 300 (unset = 15).'; fi
+# Perf step 7: the wait GROWS with consecutive refusals (FAILURE_DELAY x 2^(n-1): 15 s, 30 s, 60 s ... at most 30 min; 5 min
+# when Redis cannot count), counted in Redis across restarts by boot-refusal-wait.js (no database connection) and reset by
+# main.js once it listens, so a restart policy (or a platform that ignores restart delays) cannot turn a refusal into a
+# restart storm against the database. The fixed FAILURE_DELAY is the fallback when that helper is missing or fails.
 fail_after_delay() {
   echo "api-prestart: REFUSED - $2 (exit $1)" >&2
   if [ "$FAILURE_DELAY" -gt 0 ]; then
-    echo "api-prestart: waiting ${FAILURE_DELAY}s before exiting (bounded backoff; CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS)" >&2
-    run_step sleep "$FAILURE_DELAY" || true
+    if [ -f "$SCRIPTS/boot-refusal-wait.js" ] && run_step node "$SCRIPTS/boot-refusal-wait.js"; then
+      :
+    else
+      echo "api-prestart: waiting ${FAILURE_DELAY}s before exiting (bounded backoff; CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS)" >&2
+      run_step sleep "$FAILURE_DELAY" || true
+    fi
   fi
   exit "$1"
 }

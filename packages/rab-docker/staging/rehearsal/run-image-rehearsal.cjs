@@ -91,7 +91,7 @@ const SECRETS = {
 // owner, not silenced. The file lives in a private mkdtemp directory removed at the end; `ops` stays disabled.
 const SECRETS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'crewflow-s-rehearsal-'));
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
-const APP_PERMS = 'resetkeys ~* resetchannels &* +@all -@admin -@dangerous +info +client|setname +client|getname +client|id +client|info +client|list -flushall -flushdb -keys -swapdb';
+const APP_PERMS = 'resetkeys ~* resetchannels &* +@all -@admin -@dangerous +info +client|setname +client|getname +client|id +client|info +client|list -flushall -flushdb -keys -swapdb -client|setinfo';
 fs.writeFileSync(path.join(SECRETS_DIR, 'redis-users.acl'), [
   `user default off resetpass ${APP_PERMS}`,
   `user crewflow on #${sha(SECRETS.S_REDIS_PASSWORD)} ${APP_PERMS}`,

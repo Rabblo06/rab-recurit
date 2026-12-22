@@ -20,6 +20,7 @@ export class AiRedisClientProvider implements OnModuleInit, OnModuleDestroy {
       connectTimeout: 2_000,
       commandTimeout: 2_000,
       retryStrategy: (attempt) => Math.min(attempt * 200, 2_000),
+      disableClientInfo: true, // R7: no CLIENT SETINFO (redis-connection-profiles.ts)
     });
     this.client.on('error', () => undefined);
   }

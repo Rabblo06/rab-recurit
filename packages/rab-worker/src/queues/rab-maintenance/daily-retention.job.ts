@@ -24,6 +24,10 @@ import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from '.
  *                           (report = counts only). One tenant scope at a time (TenantContextService; FORCE RLS applies).
  *   4. ai-conversations     AI conversations idle > AI_RETENTION_DAYS (floor 30 d) + the usage ledger > 400 d. Gated by
  *                           AI_RETENTION_MODE (default off). One organisation at a time, bound as the tenant context.
+ *   5. audit-ship-unshipped #432 (owner decisions W3 / O5 (a)): audit-ship outbox rows (core.audit_ship_pending) still unshipped
+ *                           24 h after enqueue (floor fixed in SQL), ONLY while CREWFLOW_AUDIT_SINK=none — no destination,
+ *                           so nothing will ever ship them (development and tests; production refuses to start with `none`).
+ *                           Never core.audit_log. System scope (the definer is the only path; no tenant context).
  *
  * WHAT IT NEVER DELETES: audit_log (insert-only), attendance, payroll and anything they depend on (6-year legal
  * retention). NEVER_DELETE_TABLE_PATTERNS is checked against DAILY_RETENTION_TARGETS when this module loads (fail closed:
@@ -46,7 +50,7 @@ import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from '.
  */
 
 /** The retention steps, in run order. */
-export const DAILY_RETENTION_STEPS = Object.freeze(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations'] as const);
+export const DAILY_RETENTION_STEPS = Object.freeze(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations', 'audit-ship-unshipped'] as const);
 export type DailyRetentionStepName = (typeof DAILY_RETENTION_STEPS)[number];
 
 export interface DailyRetentionTarget {
@@ -77,6 +81,12 @@ export const DAILY_RETENTION_TARGETS: readonly DailyRetentionTarget[] = Object.f
     window: 'AI_RETENTION_DAYS since the last message (floor 30 d)',
   },
   { step: 'ai-conversations', fn: 'core.ai_usage_purge_expired(interval)', tables: ['core.ai_usage'], window: 'AI_USAGE_RETENTION_DAYS (400 d)' },
+  {
+    step: 'audit-ship-unshipped',
+    fn: 'core.audit_ship_pending_purge_unshipped(integer)',
+    tables: ['core.audit_ship_pending'],
+    window: '24 h after enqueue (fixed in SQL); only while CREWFLOW_AUDIT_SINK=none',
+  },
 ]);
 
 /**
@@ -151,6 +161,54 @@ export interface DailyRetentionConfig {
   outbox: OutboxRetentionConfig;
   /** AI_RETENTION_MODE. */
   aiMode: 'off' | 'report' | 'purge';
+  /** #432 O5 (a): true ONLY when the security audit sink is `none` (no destination); absent = the step is skipped. */
+  auditShipPurge?: boolean;
+}
+
+/** #432: rows per call of core.audit_ship_pending_purge_unshipped (the definer clamps to 10 000), and calls per run (× capScale). */
+export const AUDIT_SHIP_PURGE_BATCH = 1_000;
+export const AUDIT_SHIP_PURGE_MAX_BATCHES = 20;
+
+/**
+ * #432 §85.9a item 4: whether step 5 (audit-ship-unshipped) may run: only when the security audit sink configuration is
+ * exactly `none` AND would validate. Unset and empty mean `none` (the sink's own rule, security-audit-sink.ts). Every other
+ * value (`stdout`, `file`, a typo, a different case), and every `none` the sink rules refuse (production, a stray
+ * CREWFLOW_AUDIT_SINK_FILE, an invalid CREWFLOW_AUDIT_SINK_FAILURE), skips the step: a destructive step fails closed. Read
+ * from the raw environment so this file (and the processor) add no rab-server import (import-boundary ratchet); the Worker
+ * has already refused to start on an invalid sink configuration, and daily-retention.job.spec.ts compares this decision
+ * with the server's own parser (`securityAuditSinkConfig`) on every case.
+ */
+export function auditShipPurgeEnabled(env: Record<string, string | undefined>): boolean {
+  const mode = env.CREWFLOW_AUDIT_SINK;
+  if (!(mode === undefined || mode === '' || mode === 'none')) return false;
+  if (env.NODE_ENV === 'production' || env.RAB_RUNTIME_ENV?.trim() === 'production') return false; // production requires a sink
+  if (env.CREWFLOW_AUDIT_SINK_FILE?.trim()) return false; // a sink file without CREWFLOW_AUDIT_SINK=file does not validate
+  const failure = env.CREWFLOW_AUDIT_SINK_FAILURE;
+  return failure === undefined || failure === '' || failure === 'refuse' || failure === 'log';
+}
+
+/**
+ * #432 O5 (a): clears audit-ship outbox rows unshipped for over 24 h, in bounded batches, through the reviewed definer only
+ * (its 24 h floor cannot be lowered by the caller). Called by the daily job only while the sink is `none`.
+ */
+export async function runAuditShipUnshippedPurge(
+  runtimeDataSource: DataSource,
+  options: { pauseMs: number; sleep?: (ms: number) => Promise<void>; maxBatches: number; budgetMs?: number; now?: () => number },
+): Promise<{ purged: number; batches: number; capped: boolean }> {
+  const now = options.now ?? Date.now;
+  const deadline = options.budgetMs !== undefined ? now() + options.budgetMs : Number.POSITIVE_INFINITY;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let purged = 0;
+  let batches = 0;
+  while (batches < options.maxBatches && now() < deadline) {
+    const rows = (await runtimeDataSource.query(`SELECT core.audit_ship_pending_purge_unshipped($1) AS n`, [AUDIT_SHIP_PURGE_BATCH])) as Array<{ n: number | string }>;
+    const n = Number(rows[0]?.n ?? 0);
+    batches += 1;
+    purged += n;
+    if (n < AUDIT_SHIP_PURGE_BATCH) return { purged, batches, capped: false };
+    if (options.pauseMs > 0) await sleep(options.pauseMs);
+  }
+  return { purged, batches, capped: true };
 }
 
 /** Reads the configuration from the validated environment (EnvironmentService.get). */
@@ -212,6 +270,7 @@ export interface DailyRetentionDeps {
   /** Test seams: the step implementations (default: the real cycles). */
   runTokenCleanup?: typeof runTokenCleanupCycle;
   runOutboxRetention?: typeof runOutboxRetentionCycle;
+  runAuditShipPurge?: typeof runAuditShipUnshippedPurge;
 }
 
 /** SQLSTATE (five characters) when the driver gave one, else the error's class name; never the message. */
@@ -295,6 +354,23 @@ export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: D
     }
   } catch (error) {
     steps.push({ step: 'ai-conversations', status: 'failed', rows: {}, error: errorLabelOf(error) });
+  }
+
+  // 5. #432 O5 (a): unshipped audit-ship outbox rows over 24 h, only while the sink is `none`.
+  try {
+    if (config.auditShipPurge !== true) {
+      steps.push({ step: 'audit-ship-unshipped', status: 'skipped', skipped: 'disabled', rows: {} });
+    } else {
+      const r = await (deps.runAuditShipPurge ?? runAuditShipUnshippedPurge)(deps.runtimeDataSource, {
+        pauseMs,
+        sleep: deps.sleep,
+        maxBatches: AUDIT_SHIP_PURGE_MAX_BATCHES * capScale,
+        ...budget,
+      });
+      steps.push({ step: 'audit-ship-unshipped', status: 'ran', mode: 'purge', rows: { audit_ship_pending: r.purged }, batches: r.batches, capped: r.capped });
+    }
+  } catch (error) {
+    steps.push({ step: 'audit-ship-unshipped', status: 'failed', rows: {}, error: errorLabelOf(error) });
   }
 
   return { steps };

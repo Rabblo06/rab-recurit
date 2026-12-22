@@ -347,6 +347,18 @@ r = run('migrate-69-retry', MIGRATE_ON, { ctl: { 'migrate-seq': '69,0' } });
 check('8k exit 69 (lock timeout) is retried with backoff; the second attempt succeeds -> main starts', r.code === 0 && /attempt=2/.test(r.out) && /retrying in 10s/.test(r.out) && line(r.out, 'main'), r.out);
 r = run('migrate-delay', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '66' } });
 check('8l a failure waits CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS before exiting (bounded backoff)', r.code === 66 && /waiting 2s before exiting/.test(r.out), r.out);
+// Perf step 7: with the growing back-off helper in the image (boot-refusal-wait.js, stubbed: it reports its argv/env and
+// exits with /ctl/backoff), the helper does the wait and the fixed sleep is skipped; a failing helper falls back to it.
+// With FAILURE_DELAY=0 the helper never runs. The exit code is the child's in every case.
+const BACKOFF_HELPER = `${SCRIPTS_DIR}/boot-refusal-wait.js`;
+fs.writeFileSync(path.join(stubs, 'backoff.js'), stub('backoff'));
+const withHelper = ['-v', `${path.join(stubs, 'backoff.js')}:${BACKOFF_HELPER}:ro`];
+r = run('migrate-backoff-helper', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '67' }, dockerArgs: withHelper });
+check('8l2 perf step 7: the growing back-off helper waits instead of the fixed sleep; same exit code; main never runs', r.code === 67 && Boolean(line(r.out, 'backoff')) && !/waiting 2s before exiting/.test(r.out) && !line(r.out, 'main'), r.out);
+r = run('migrate-backoff-helper-fails', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '67', backoff: '1' }, dockerArgs: withHelper });
+check('8l3 perf step 7: a failing helper falls back to the fixed wait; same exit code', r.code === 67 && Boolean(line(r.out, 'backoff')) && /waiting 2s before exiting/.test(r.out), r.out);
+r = run('migrate-backoff-zero', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '0' }, { ctl: { 'migrate-seq': '67' }, dockerArgs: withHelper });
+check('8l4 perf step 7: CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS=0 -> no helper, no wait', r.code === 67 && !line(r.out, 'backoff') && !/waiting/.test(r.out), r.out);
 
 const TOKEN = `pending-1-${'a'.repeat(64)}`;
 r = run('migrate-token', { ...MIGRATE_ON, CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: TOKEN }, { ctl: { 'migrate-seq': '0' } });

@@ -47,6 +47,8 @@
  *   objects      (after gate 7) FORCE on every core tenant table, the 16 pre-auth tables (M-T1, each with its exact
  *                owner-only definer policy) and the deployment-identity tables; expected ownership; nothing unexpected owned
  *                by the login or the owner roles in core / public / other schemas (owner-login-posture.ts).
+ *   audit-ship-triggers  (#432, after gate 7) both outbox enqueue triggers (core.audit_log, core.login_history) exist,
+ *                are ENABLED ('O') and fire the reviewed functions (audit-ship-trigger-gate.ts).
  *   8. grants    (Phase D) the Worker can EXECUTE the due-work functions and, in global mode, the dispatch-claim functions.
  *                A non-Worker process CAN execute the dispatch-claim functions with one login: recorded as a boot WARNING
  *                on every start (BC-08, DBA-01 lost — accepted by the owner 2026-11-05), not a refusal.
@@ -76,6 +78,7 @@ import {
 } from './database-boot-gate-rules';
 import { checkSchemaCompatibility } from './schema-compatibility';
 import { assertSemanticPostureAtBoot, SemanticPostureError } from '../posture-drift/semantic-posture-monitor';
+import { auditShipTriggerProblems } from './audit-ship-trigger-gate';
 import type { SemanticPosture } from '../posture-drift/semantic-posture';
 
 export * from './database-boot-gate-rules';
@@ -183,6 +186,13 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
             });
           },
         });
+        // #432 (owner requirement, SQL-REVIEW §85.9): both audit-ship outbox enqueue triggers present and ENABLED, else
+        // refuse (fail closed): without them a lost live copy of a security event would never be shipped. After
+        // evaluateBootGates, so no migration is pending and the outbox migration is applied.
+        const auditShipTriggers = await auditShipTriggerProblems(query);
+        if (auditShipTriggers.length) {
+          throw new DatabaseBootGateError('audit-ship-triggers', `${label}: ${auditShipTriggers.join('; ')}. Re-apply the reviewed triggers (AuditShipOutbox1786724400000) before starting.`);
+        }
         // Semantic posture (M0 §6.4 control 4): the database's security objects equal the reviewed golden for this major.
         // Production refuses when no golden exists for the major; elsewhere that is a warning. The snapshot is the
         // baseline for the posture monitor (SemanticPostureMonitor, started by the API / Worker after boot).

@@ -1,4 +1,5 @@
 import { ConflictException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { Request, Response } from 'express';
 import { DataSource } from 'typeorm';
 
@@ -309,15 +310,19 @@ export class OAuthSignInFlowService {
   private async recordFailure(provider: OAuthProvider, email: string | null, error: unknown, stage: 'callback' | 'complete'): Promise<void> {
     const reason = error instanceof ProviderSignInError ? error.reason : (error as Error)?.message?.includes('expired or was already used') ? 'state_invalid' : (error as Error)?.name ?? 'unknown';
     this.logger.warn(`oauth_sign_in_failed provider=${provider} stage=${stage} reason=${reason}`);
+    // Owner decision 3a: the id is chosen here so the live audit copy and the durable sweep's re-ship carry the same
+    // loginHistoryId. When the insert fails there is no durable row, so the live copy carries no id.
+    let loginHistoryId: string | undefined = randomUUID();
     try {
       await this.dataSource.query(
-        `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES (NULL, NULL, $1, NULL, NULL, false, $2)`,
-        [email ? email.toLowerCase().slice(0, 320) : '', provider],
+        `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, NULL, NULL, $2, NULL, NULL, false, $3)`,
+        [loginHistoryId, email ? email.toLowerCase().slice(0, 320) : '', provider],
       );
     } catch {
       // Observability must never turn a refused sign-in into a 500.
+      loginHistoryId = undefined;
     }
     // X1.1: the pre-auth provider sign-in failure — no organisation, no audit row: queued fire-and-forget (never awaited).
-    shipPreAuthLoginFailure({ email, reason: 'provider_sign_in_refused', provider, providerReason: reason });
+    shipPreAuthLoginFailure({ email, reason: 'provider_sign_in_refused', provider, providerReason: reason, ...(loginHistoryId ? { loginHistoryId } : {}) });
   }
 }

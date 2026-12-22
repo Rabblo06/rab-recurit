@@ -29,6 +29,7 @@ import {
   wakeRunAt,
 } from '../../worker-shared/business-scan-planning.contract';
 import { registerBusinessScanWaker, unregisterBusinessScanWaker } from './business-scan-wake-hook';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * The id bucket of a plan for `runAtMs`, made at `nowMs`: the due-time bucket, but always AFTER the bucket of `nowMs`. The
@@ -97,7 +98,7 @@ export class BusinessScanWakeService implements OnModuleDestroy, BusinessScanCad
     if (this.connection) return;
     this.loadRetryIntervals();
     const prefix = resolveScanPrefix(String(this.get('NODE_ENV') ?? 'development'), this.get('BULLMQ_PREFIX') as string | undefined);
-    const connection = createQueueProducerConnection(String(this.get('REDIS_URL')));
+    const connection = createQueueProducerConnection(queueRedisUrlOf({ get: this.get }));
     for (const queueName of new Set(PLANNED_SCAN_JOBS.map((j) => j.queue))) {
       const queue = new Queue(queueName, { connection, prefix }, ProducerRedisConnection);
       queue.on('error', () => undefined);

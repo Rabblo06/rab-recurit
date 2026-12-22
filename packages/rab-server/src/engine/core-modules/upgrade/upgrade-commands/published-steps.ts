@@ -36,5 +36,7 @@ export const PUBLISHED_VERSION_STEPS: Readonly<Record<string, readonly string[]>
     '0.8.0_StaffWriteGuard_1786723620000',
     // #334 L4: workspace structure level 30, the worker-only venue_manager_staff read (0.8.0 still being prepared).
     '0.8.0_VenueManagerStaffWorkerScan_1786724010000',
+    // Backend speed sweep SW-4/5/6: workspace structure level 31, three partial indexes (0.8.0 still being prepared).
+    '0.8.0_WorkspaceScanIndexes_1786724360000',
   ]),
 });

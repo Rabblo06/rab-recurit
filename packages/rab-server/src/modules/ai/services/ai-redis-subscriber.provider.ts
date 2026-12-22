@@ -48,6 +48,7 @@ export class AiRedisSubscriberProvider implements OnModuleDestroy {
       retryStrategy: (attempt) => (this.closed ? null : Math.min(attempt * 200, 2_000)),
       // ioredis re-subscribes every channel after a reconnect by itself.
       autoResubscribe: true,
+      disableClientInfo: true, // R7: no CLIENT SETINFO (redis-connection-profiles.ts)
     });
     client.on('error', () => undefined);
     client.on('message', (channel: string, message: string) => this.dispatch(channel, message));

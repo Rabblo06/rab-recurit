@@ -190,7 +190,7 @@ Helm chart, with the Crewflow controls kept where Twenty has none:
 
 | Variable | Service | Range | Default | Effect |
 |---|---|---|---|---|
-| `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` | rab-api | 0–300 | 15 | Delay before a failed start exits, so a restart loop does not hammer the database. |
+| `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` | rab-api | 0–300 | 15 | The first wait before a refused start exits; each consecutive refusal doubles it (15 s, 30 s, 60 s … at most 30 min; 5 min when Redis cannot count; counted in Redis, reset by a successful start; 0 = no wait), so a restart loop does not hammer the database, even on a platform that ignores restart delays. |
 | `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` | rab-worker | 30–900 | 120 | An event loop silent this long is a stall; the watchdog kills the process and Docker restarts it. |
 | `CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS` | rab-worker | 0–3600 | **0, committed** (O3) | The Worker starts after a healthy API, so it does not wait for the schema itself. Not settable in `runtime.env`. |
 
@@ -433,13 +433,17 @@ alone while an older Worker keeps running.
 - The API log shows the job schedulers registered.
 - The Worker log shows `bullmq scheduler (consume only, DISABLE_CRON_JOBS_REGISTRATION=true): all <n> enabled Crewflow schedulers present`. A MISSING scheduler is an ERROR: restart the API, which registers them again.
 
-**3.5a Uptime monitor on `/readyz` (X2.4; idle-quiet moved it off `/healthz`).** Crewflow sends no alerts of its own
-(as in Twenty). Point the provider's uptime monitor (or any external HTTP checker) at the API through the edge:
+**3.5a Uptime monitors: `/healthz` often, `/readyz` rarely (X2.4; idle-quiet; perf step 7 aligned this with
+[`DIGITALOCEAN.md`](../deploy/DIGITALOCEAN.md) and the small-database guide).** Crewflow sends no alerts of its own (as in
+Twenty). Point the provider's uptime monitor (or any external HTTP checker) at the API through the edge, with two rules:
 
-- URL: `https://<api host>/readyz`, method `GET`, no credentials, no token, no cookie. Never put a secret in the
-  monitor's URL or headers.
-- Interval 1 to 5 minutes; timeout 10 s; alert after 2 consecutive failures.
-- Alert on anything but HTTP 200 (a 503, a timeout or a connection error).
+- The frequent one: `https://<api host>/healthz`, interval 1 to 5 minutes. It never touches the database or Redis
+  (process alive, plus the in-memory posture flag: 503 on drift), so it never keeps a scale-to-zero database awake.
+- The dependency one: `https://<api host>/readyz`, no more often than every 10 to 15 minutes (each poll can wake the
+  database; see below).
+- Both: method `GET`, no credentials, no token, no cookie (never put a secret in the monitor's URL or headers); timeout
+  10 s; alert after 2 consecutive failures.
+- Alert on anything but HTTP 200 (a 503, a timeout or a connection error). On `/readyz`:
   - 200 means the API answered, PostgreSQL answered a ping within 5 s, a NEW database login succeeded, Redis answered a
     PING, and the database's security objects had not changed at the last running posture check. The three dependency
     probes are reused for 15-30 s per API process (`HEALTH_READYZ_CACHE_SECONDS`, default 20); the running posture check
@@ -447,8 +451,9 @@ alone while an older Worker keeps running.
   - 503 means the database or Redis is unreachable, the runtime login is refused, or the security posture drifted.
     Posture drift stays 503 until a restart passes the boot check again.
   - Every probe set can wake a scale-to-zero database: a monitor polling every N minutes keeps it awake about that
-    often. `/healthz` is the container health check: process-alive plus the in-memory posture flag (no database, no
-    Redis). It turns 503 on drift but never shows a dependency outage or `upgradeFailed`, so do not alert on it alone.
+    often, which is why `/readyz` is the rare rule. `/healthz` is also the container health check: process-alive plus the
+    in-memory posture flag (no database, no Redis). It turns 503 on drift but never shows a dependency outage or
+    `upgradeFailed`, so do not alert on it alone: keep the `/readyz` rule too.
 - Optional second rule: alert when the 200 body contains `"upgradeFailed":true`. That is a failed upgrade served
   degraded (C3, section 2), or a patch start's `.0` command deferred under `upgrade --force` (3.6 (e): expected until a
   start completes that command). The body never names the migration or step; the name is in the API's start-up log.

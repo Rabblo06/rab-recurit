@@ -733,3 +733,116 @@ test('owner decision 2026-11-18 (static): no committed compose file declares or 
     assert.ok(!/crewflow-db-target|\/run\/crewflow\/db-target/.test(text), `${f}: names the retired setup volume outside a comment`);
   }
 });
+
+// ---- Owner answers 2026-12-19 (R2 (a), decision 25.3): docker-compose.production.yml's rab-redis defines its ACL users on the
+// redis-server command line, held to the rules of digitalocean/env/redis-users.acl.example (lintRedisAcl). Denials first.
+test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoint, environment and REDIS_URL user', { skip: noCompose }, () => {
+  const { productionRedisAclProblems } = require('./compose-one-image.cjs');
+  const fresh = () => render(['docker-compose.production.yml']);
+  assert.deepEqual(productionRedisAclProblems(fresh(), 'prod'), []);
+  const cmdOf = (m) => m.services['rab-redis'].command;
+  const userGroup = (m, name) => {
+    const c = cmdOf(m);
+    const at = c.findIndex((t, i) => t === '--user' && c[i + 1] === name);
+    let end = at + 1;
+    while (end < c.length && !c[end].startsWith('--')) end += 1;
+    return [at, end];
+  };
+  const swap = (m, from, to) => { const c = cmdOf(m); c[c.indexOf(from)] = to; };
+  for (const [edit, re] of [
+    // The default user (25.3): ON, never off, never nopass, its own per-start hash.
+    [(m) => swap(m, '#@default-hash@', 'nopass'), /user default: must carry the placeholder #@default-hash@ exactly once/],
+    [(m) => { const [a] = userGroup(m, 'default'); cmdOf(m)[a + 2] = 'off'; }, /user default: must be ON with a password/],
+    [(m) => swap(m, '#@default-hash@', '#@app-hash@'), /user default: a committed password hash|user crewflow: must carry the placeholder/],
+    // The app user: by the placeholder only; a committed hash or a clear-text password is refused.
+    [(m) => swap(m, '#@app-hash@', `#${'c'.repeat(64)}`), /user crewflow: a committed password hash/],
+    [(m) => swap(m, '#@app-hash@', '>clear-text'), /clear-text password|user crewflow: must carry the placeholder/],
+    // Command set: +@all must be followed by the denials; nothing outside the reviewed set (no +client|setinfo, R7).
+    [(m) => { const [a, e] = userGroup(m, 'crewflow'); cmdOf(m).splice(e, 0, '+client|setinfo'); void a; }, /user crewflow: permission \+client\|setinfo is not allowed/],
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-flushall', a); if (i < e) c.splice(i, 1); }, /user crewflow: -flushall is missing/],
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-@dangerous', a); if (i < e) c.splice(i, 1); }, /user crewflow: -@dangerous is missing/],
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'default'); const i = c.indexOf('-keys', a); if (i < e) c.splice(i, 1); }, /user default: -keys is missing/],
+    // Owner decision 2026-12-19 (R7, option a): the app user never gets CLIENT SETINFO.
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'crewflow'); const i = c.indexOf('-client|setinfo', a); if (i < e) c.splice(i, 1); }, /user crewflow: -client\|setinfo is missing/],
+    // healthcheck: PING only.
+    [(m) => { const c = cmdOf(m); const [a] = userGroup(m, 'healthcheck'); c.splice(c.indexOf('+ping', a), 0, '+info'); }, /user healthcheck: must be PING-only/],
+    [(m) => { const c = cmdOf(m); const [a, e] = userGroup(m, 'healthcheck'); c.splice(a, e - a); }, /user healthcheck: missing/],
+    // An extra enabled user.
+    [(m) => cmdOf(m).push('--user', 'backdoor', 'on', 'nopass', '+@all'), /user backdoor: an enabled user that is not one of/],
+    // Flags.
+    [(m) => cmdOf(m).push('--requirepass', 'x'), /must not carry --requirepass/],
+    [(m) => cmdOf(m).push('--aclfile', '/x'), /must not carry --aclfile/],
+    [(m) => { const c = cmdOf(m); c[c.indexOf('--protected-mode') + 1] = 'no'; }, /--protected-mode yes exactly once/],
+    [(m) => { const c = cmdOf(m); c[c.indexOf('--maxmemory-policy') + 1] = 'allkeys-lru'; }, /--maxmemory-policy noeviction exactly once/],
+    [(m) => { const c = cmdOf(m); c[c.indexOf('--appendonly') + 1] = 'no'; }, /--appendonly yes exactly once/],
+    // Image: by digest only.
+    [(m) => { m.services['rab-redis'].image = 'redis:7-alpine'; }, /image must be .*pinned by digest/],
+    [(m) => { m.services['rab-redis'].image = '${CREWFLOW_REDIS_IMAGE:-redis:7-alpine}'; }, /image must be .*pinned by digest/],
+    // Entrypoint: fail closed on the hash, fill the placeholders, exec the image entrypoint.
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace('exit 64', 'true'); }, /entrypoint script is missing the line: exit 64/],
+    [(m) => { m.services['rab-redis'].entrypoint = undefined; }, /entrypoint must be/],
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].split('|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)').join(')'); }, /entrypoint script is missing the line: ''\|\*\[!0-9a-f\]\*\|e3b0/],
+    // Environment: the hash is required; REDISCLI_AUTH is the healthcheck user; the plain password never enters.
+    [(m) => { m.services['rab-redis'].environment.CREWFLOW_REDIS_PASSWORD_SHA256 = '${CREWFLOW_REDIS_PASSWORD_SHA256:-}'; }, /CREWFLOW_REDIS_PASSWORD_SHA256 must be .*required/],
+    [(m) => { m.services['rab-redis'].environment.REDISCLI_AUTH = '${CREWFLOW_REDIS_PASSWORD:?x}'; }, /REDISCLI_AUTH must be "healthcheck"|carries CREWFLOW_REDIS_PASSWORD/],
+    [(m) => { m.services['rab-redis'].environment.X = '${CREWFLOW_REDIS_PASSWORD}'; }, /environment X carries CREWFLOW_REDIS_PASSWORD/],
+    [(m) => { m.services['rab-redis'].healthcheck.test = ['CMD-SHELL', 'redis-cli ping']; }, /healthcheck must run redis-cli --user healthcheck/],
+    // The app logs in as crewflow.
+    [(m) => { m.services['rab-api'].environment.REDIS_URL = 'redis://:${CREWFLOW_REDIS_PASSWORD:?x}@rab-redis:6379'; }, /rab-api: REDIS_URL must be redis:\/\/crewflow:/],
+    [(m) => { m.services['rab-worker'].environment.REDIS_URL = 'redis://default:${CREWFLOW_REDIS_PASSWORD:?x}@rab-redis:6379'; }, /rab-worker: REDIS_URL must be redis:\/\/crewflow:/],
+  ]) {
+    const m = fresh();
+    edit(m);
+    const problems = productionRedisAclProblems(m, 'prod');
+    assert.ok(problems.some((p) => re.test(p)), `${re}: ${JSON.stringify(problems)}`);
+  }
+});
+
+const posixSh = (() => { try { execFileSync('sh', ['-c', 'true'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing or malformed hash and replaces the placeholders', { skip: noCompose || (!posixSh && 'no POSIX sh') }, () => {
+  const m = render(['docker-compose.production.yml']);
+  const script = m.services['rab-redis'].entrypoint[2].split('$$').join('$').replace('exec docker-entrypoint.sh "$@"', 'printf "%s\\n" "$@"');
+  const run = (hash) => require('node:child_process').spawnSync('sh', ['-c', script, 'rab-redis', ...m.services['rab-redis'].command], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, ...(hash === undefined ? {} : { CREWFLOW_REDIS_PASSWORD_SHA256: hash }) },
+  });
+  // The last one is the SHA-256 of an empty value (an unset password variable hashed): it would let anyone log in with "".
+  for (const bad of [undefined, '', 'abc', 'A'.repeat(64), `${'a'.repeat(63)}g`, 'a'.repeat(65), require('node:crypto').createHash('sha256').update('').digest('hex')]) {
+    const r = run(bad);
+    assert.equal(r.status, 64, `hash ${JSON.stringify(bad)}: ${r.stderr}`);
+    assert.match(r.stderr, /REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be/);
+    assert.equal(r.stdout, '');
+  }
+  const hash = 'e'.repeat(64);
+  const r = run(hash);
+  assert.equal(r.status, 0, r.stderr);
+  const args = r.stdout.trim().split('\n');
+  assert.ok(!args.some((a) => a.includes('@default-hash@') || a.includes('@app-hash@')), 'a placeholder survived');
+  assert.equal(args[args.indexOf('crewflow') + 3], `#${hash}`);
+  const def = args[args.indexOf('default') + 3];
+  assert.match(def, /^#[0-9a-f]{64}$/);
+  assert.notEqual(def, `#${hash}`);
+  // A new random default hash on every start.
+  assert.notEqual(run(hash).stdout.trim().split('\n')[args.indexOf('default') + 3], def);
+});
+
+test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only the CI-only audit and test users', { skip: noCompose }, () => {
+  const { productionRedisRunSpec, interpolate, CITEST_COMMANDS } = require('./ci-restricted-redis.cjs');
+  const m = render(['docker-compose.production.yml']);
+  const spec = productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) });
+  assert.match(spec.image, /^redis:7-alpine@sha256:[0-9a-f]{64}$/);
+  assert.equal(spec.entrypoint, '/bin/sh');
+  assert.equal(spec.args[0], '-c');
+  assert.ok(!spec.args[1].includes('$$') && spec.args[1].includes('exec docker-entrypoint.sh "$@"'));
+  assert.equal(spec.args[2], 'rab-redis');
+  const cmd = m.services['rab-redis'].command.map((t) => interpolate(t, {}));
+  assert.deepEqual(spec.args.slice(3, 3 + cmd.length), cmd);
+  assert.deepEqual(spec.args.slice(3 + cmd.length), ['--user', 'ciaudit', 'on', 'resetpass', `#${'f'.repeat(64)}`, 'resetkeys', 'resetchannels', '-@all', '+acl|log', '+info',
+    '--user', 'citest', 'on', 'resetpass', `#${'e'.repeat(64)}`, 'resetkeys', '~*', 'resetchannels', ...CITEST_COMMANDS]);
+  // The CI-only test user can never reach application data or administration (no key access, no command beyond its set).
+  assert.deepEqual([...CITEST_COMMANDS], ['-@all', '+flushdb', '+monitor', '+ping', '+info', '+select', '+quit', '+client|setname', '+client|getname', '+client|id', '+client|info']);
+  // A production file that fails its own lint is never started.
+  m.services['rab-redis'].command.push('--requirepass', 'x');
+  assert.throws(() => productionRedisRunSpec(m, { auditHash: 'f'.repeat(64), testAdminHash: 'e'.repeat(64) }), /does not pass its own lint/);
+  assert.throws(() => interpolate('${CI_UNSET_REQUIRED:?needed}', {}), /CI_UNSET_REQUIRED is not set \(needed\)/);
+  assert.equal(interpolate('${CI_UNSET_DEFAULT:-512mb}', {}), '512mb');
+});

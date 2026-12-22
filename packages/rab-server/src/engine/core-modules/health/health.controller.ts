@@ -10,7 +10,11 @@ import { securityIndicator } from './readiness.service';
  * monitor has seen no drift; 503 with `security: {status:'down', reason:'security-posture-drift'}` after drift (memory only:
  * securityReady(), set by the monitor's own timer, never a query here), and 503 `shutting_down` during a graceful stop. The
  * HTTP server only listens after main.ts's boot gates passed (runtime identity, RLS, semantic posture, migrations), so
- * "answers" already means "booted". The container health check uses it, so drift still turns the container unhealthy
+ * "answers 200" already means "booted". One exception, never a 200: after more than 3 refused starts in a row, the refusing
+ * process answers every request with 503 + Retry-After (GET /healthz and /readyz with `startup: start-refused-repeatedly`
+ * and the count) while it waits out its back-off (engine/utils/boot-refusal-backoff.ts, owner item 8b). Probes must check
+ * for a 2xx, never only an open port. The container
+ * health check uses it, so drift still turns the container unhealthy
  * (security review F1 on #384: change when checks run, never what they protect).
  *
  * The dependency checks (database ping, fresh database login, Redis) and `upgradeFailed` are GET /readyz
