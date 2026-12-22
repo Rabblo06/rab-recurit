@@ -1,4 +1,5 @@
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
@@ -10,6 +11,7 @@ import {
   IconClipboardCheck,
 } from '@tabler/icons-react';
 import { api } from '../../shared/api';
+import { runAutomatic } from '../../shared/lib/user-activity';
 import PageHeader from '../../shared/components/PageHeader';
 import { ListSkeleton } from '../../shared/components/LoadingState';
 import { ListError, useRetryUnlessPermanent } from '../../shared/table-toolbar/ListPresentation';
@@ -142,7 +144,9 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
   const [now, setNow] = useState(() => new Date());
   const [timeline, setTimeline] = useState<Shift | null>(null);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 30000);
+    // I1: the clock tick is automatic. Rendered synchronously inside the automatic window, so the fetch a new London day
+    // (a new query key) starts is marked background like a poll.
+    const timer = window.setInterval(() => runAutomatic(() => flushSync(() => setNow(new Date()))), 30000);
     return () => window.clearInterval(timer);
   }, []);
   const retry = useRetryUnlessPermanent();

@@ -15228,3 +15228,40 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
     the stream and the refresh get 401. Residual (pre-existing CF-20 design, not this PR): the web marks a request as
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
+
+## 2026-12-22 — Web I1: every automatic request marked background, whatever the input timing (branch fix/web-i1-background-marking; client only, no SQL, no server behaviour change)
+
+- **Surface:** `packages/rab-front` only; no new routes, no new header (`X-Crewflow-Background: 1`, as before and as on
+  iPhone #457 / Android #463). Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19, audit §16 Idle). The server-side replay
+  `platform-admin-idle-30min.integration.spec.ts` keeps the web header set; its web token refresh now carries the marker,
+  as the client's automatic refresh does (the refresh route is unguarded, so the marker changes nothing there).
+- **What changed:** before, the web marked a request only after 60 s without input (CF-20), so a poll, a tab-visible
+  catch-up or the visibility `/auth/me` re-check sent within a minute of any click slid the idle window, and the raw
+  `/auth/me` re-check was never marked. Now (`shared/lib/user-activity.ts`, `shared/lib/automatic-queries.ts`):
+  - every TanStack interval tick (the shared polling policy and the raw `refetchInterval`s: Offers, Reports, Up Next),
+    the tab-visible and back-online refetches, and every later request of such a fetch (the next page of an infinite
+    list, a retry) are marked;
+  - realtime-event and reconnect refreshes (`RealtimeProvider`), the Up Next clock's day rollover, the AI suggestion
+    expiry re-read, the AI stream reconnects, the visibility `/auth/me` re-check, a boot retry after an unreachable API,
+    and the identity re-check (`/auth/me`, `/auth/refresh`) behind a marked request's 401 are marked at the call site;
+  - the 60 s CF-20 rule stays as a safety net.
+  The person's own navigation and actions (a screen opening, a filter, a button, the refresh after their own action,
+  the page load) stay unmarked: real input closes every automatic window at once.
+- **Tests:** `automatic-requests.spec.tsx` drives every trigger through the real `api` client and real TanStack Query
+  against a recording adapter (and the person's own requests stay unmarked, even with a poll in flight);
+  `automatic-requests.sweep.spec.ts` fails the build on any new poll, interval, page listener, raw transport or
+  request-file timer that is not classified; `PlatformAdminIdle30Min.spec.tsx` keeps a platform administrator's Health
+  tab open for 30 minutes without input (with tab switches) and requires every request to be marked, then the next real
+  action unmarked.
+- **Threats and controls:**
+  - *A tab left open keeps a session alive (platform admin 30 min, everyone else their own idle limit):* closed for the
+    automatic traffic above; reading without interacting no longer extends the idle window.
+  - *Forged marker:* it can only shorten the sender's own session (unchanged, CF-20).
+- **Security trade-off (vetoable):** a person who only reads (a dashboard left on screen, no click or key) no longer
+  extends their idle window, even when the screen keeps refreshing; their next real action does. This is the owner's I1
+  rule, the same trade-off as #457 / #463. In the other direction, a request the person's own action sends after waiting
+  on the network, while an automatic refresh that started after their last input is still running, is also marked; that
+  can only shorten the window, never extend it, and their next input-driven request slides it again.
+- **Residual:** a browser back/forward navigation is not DOM input; a read it sends while an automatic refresh is in
+  flight is marked (fails toward a shorter session). Static assets (lazy route chunks) are not API requests and never
+  touch the session.
