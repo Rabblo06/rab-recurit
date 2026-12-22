@@ -17,8 +17,10 @@ import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/rea
  * - Column widths are measured from the first drawn window and then held (`table-layout: fixed`), so they do not jump
  *   as different rows scroll in; they are measured again when the row set or the scroller's width changes.
  * - Selection, select-all, bulk actions and exports never read the DOM: callers keep working on their data arrays.
- * - Scrolling is passive: the virtualizer only listens to `scroll`, which the idle sign-out tracker does not count
- *   (it counts pointerdown/keydown/wheel/touchstart on window), and it sends no requests.
+ * - Scrolling is passive: the virtualizer adds only passive listeners on the scroller (`scroll`, `scrollend`,
+ *   `touchstart/end/cancel`, and `wheel` in Safari), never calls preventDefault/stopPropagation and sends no requests.
+ *   The idle sign-out tracker (shared/lib/user-activity.ts) listens on window in the capture phase, so it sees every
+ *   wheel/touch/key input exactly as before; the virtualizer's own scrollTop corrections are not input events.
  */
 export const VIRTUALIZE_ABOVE_ROWS = 100;
 /** `--table-row-height` (index.css). Rows are measured once drawn; this is only the first estimate. */
@@ -56,9 +58,11 @@ function spacer(key: string, height: number, columns: number): ReactNode {
   );
 }
 
-export function useVirtualTableRows({ count, columns, resetKey = '' }: {
+export function useVirtualTableRows({ count, getRowKey, columns, resetKey = '' }: {
   /** Number of data rows (not counting the header). */
   count: number;
+  /** The record key of row `index` (stable per record, the same key the row is rendered with). Keep it memoised on the data. */
+  getRowKey: (index: number) => string;
   /** Number of columns, for the spacer rows' colSpan. */
   columns: number;
   /** Changes whenever the row set is re-filtered or re-sorted; column widths are then measured again. */
@@ -69,7 +73,8 @@ export function useVirtualTableRows({ count, columns, resetKey = '' }: {
   const [scrollMargin, setScrollMargin] = useState(0);
   const [colWidths, setColWidths] = useState<number[] | null>(null);
   const [widthKey, setWidthKey] = useState(resetKey);
-  const focusedIndex = useRef<number | null>(null);
+  // The record (not the position) that holds focus, so it stays drawn even when a refetch, sort or filter moves it.
+  const focusedKey = useRef<string | null>(null);
 
   const scroller = table?.closest<HTMLElement>(PAGE_SCROLLER) ?? null;
   // Before the table is mounted the scroller is unknown: assume the normal page and draw only the first window, so a
@@ -81,21 +86,27 @@ export function useVirtualTableRows({ count, columns, resetKey = '' }: {
     setColWidths(null);
   }
 
+  // Re-created when the data changes (getRowKey is memoised on it), so a moved focused row is found again.
   const rangeExtractor = useCallback((range: Range) => {
     const indexes = defaultRangeExtractor(range);
-    const focused = focusedIndex.current;
-    if (focused !== null && focused < range.count && !indexes.includes(focused)) {
+    const key = focusedKey.current;
+    if (key === null) return indexes;
+    let focused = -1;
+    for (let i = 0; i < range.count; i++) if (getRowKey(i) === key) { focused = i; break; }
+    if (focused >= 0 && !indexes.includes(focused)) {
       indexes.push(focused);
       indexes.sort((a, b) => a - b);
     }
     return indexes;
-  }, []);
+  }, [getRowKey]);
 
   const virtualizer = useVirtualizer<HTMLElement, HTMLTableRowElement>({
     count,
     enabled: virtualized,
     getScrollElement: () => scroller,
     estimateSize: () => VIRTUAL_ROW_ESTIMATE_PX,
+    // Measured heights follow the record, not the position, across sorts and filters.
+    getItemKey: getRowKey,
     // A row that measures 0 (not laid out yet) keeps the estimate instead of collapsing the window onto every row.
     measureElement: (el) => el.getBoundingClientRect().height || VIRTUAL_ROW_ESTIMATE_PX,
     overscan: VIRTUAL_OVERSCAN_ROWS,
@@ -154,10 +165,11 @@ export function useVirtualTableRows({ count, columns, resetKey = '' }: {
   const bodyProps: VirtualTableRows['bodyProps'] = virtualized ? {
     onFocus: (e) => {
       const row = (e.target as HTMLElement).closest<HTMLElement>('tr[data-index]');
-      focusedIndex.current = row ? Number(row.dataset.index) : null;
+      const index = row ? Number(row.dataset.index) : NaN;
+      focusedKey.current = Number.isInteger(index) && index < count ? getRowKey(index) : null;
     },
     onBlur: (e) => {
-      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) focusedIndex.current = null;
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) focusedKey.current = null;
     },
   } : {};
 

@@ -140,6 +140,29 @@ describe('Payroll records: long months draw only the visible rows', () => {
     expect(box.closest('tr')).toHaveAttribute('aria-rowindex', '5');
   });
 
+  it('keeps the focused record drawn when new data moves it to another position', async () => {
+    const old = records(2000);
+    const view = (rows: PayrollPeriodRow[]) => (
+      <div className="page-scroll" data-testid="scroller">
+        <PayrollRecordsView rows={rows} timezone="Europe/London" filter={{ stage: '', venue: '' }} canApprove busy={false} onBulkApprove={jest.fn()} />
+      </div>
+    );
+    const { rerender } = render(view(old));
+    const box = screen.getByLabelText(/^Select Staff 0003 /);
+    act(() => box.focus());
+    // A refetch brings 100 newer records: the focused one moves from row 3 to row 103, outside the drawn window.
+    const newer = Array.from({ length: 100 }, (_, i) => ({ ...record(5000 + i), attendanceId: `new-${i}`, staffName: `New ${i}`,
+      startsAt: new Date(Date.UTC(2026, 9, 29, 12) - i * 60_000).toISOString() }));
+    rerender(view([...newer, ...old]));
+    expect(box).toBeInTheDocument();
+    expect(box).toHaveFocus();
+    expect(box.closest('tr')).toHaveAttribute('aria-rowindex', '105');
+    const scroller = screen.getByTestId('scroller');
+    act(() => { scroller.scrollTop = 1500 * VIRTUAL_ROW_ESTIMATE_PX; fireEvent.scroll(scroller); });
+    await waitFor(() => expect(screen.getByText('Staff 1400')).toBeInTheDocument());
+    expect(box).toHaveFocus();
+  });
+
   it(`renders every row, exactly as before, for ${VIRTUALIZE_ABOVE_ROWS} records or fewer`, () => {
     mount(records(VIRTUALIZE_ABOVE_ROWS));
     expect(dataRows()).toHaveLength(VIRTUALIZE_ABOVE_ROWS);

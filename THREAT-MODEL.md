@@ -15260,14 +15260,18 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   fewer render every row as before. If there is no page scroller, or the page is being printed, every row is rendered.
 - **Actor -> action -> consequence considered:** a manager selects all records and approves -> if the selection or the
   bulk call were built from the drawn rows, records off-screen would silently be left out of (or, after a scroll, wrongly
-  added to) the approval. Here the selection is a Set of attendance ids kept over the filtered data (`visible`), and
-  select-all and bulk approve read that Set, never the DOM. The 2,000-row tests show select-all sending every eligible
+  added to) the approval. Here the selection is a Set of attendance ids in React state. Select-all selects every
+  filtered record (`visibleIds`, from the whole `visible` array), and bulk approve sends `selected ∩ visible`. Neither
+  reads the DOM. The 2,000-row tests show select-all sending every eligible
   id and a selection surviving scroll-out and scroll-back. The server still decides eligibility per record
   (`/payroll/records/bulk-approve`). Nothing here changes which records a person may see: the rows come from the same
   response, and permissions, filters, sorting, CSV export and statement links are unchanged.
 - **Idle sign-out (CF-20):** the activity tracker counts `pointerdown`, `keydown`, `wheel` and `touchstart` on `window`
-  (capture phase). The virtualizer only listens to `scroll`, which was never counted. Wheel-scrolling therefore counts
-  as activity exactly as before, and drawing rows during a scroll makes no request and records no activity.
+  in the capture phase, so it sees every input before any element does. The virtualizer adds only passive listeners on
+  the scroller (`scroll`, `scrollend`, `touchstart`/`touchend`/`touchcancel`, and `wheel` in Safari). It never calls
+  `preventDefault`/`stopPropagation` and never calls `noteUserActivity`. Its own `scrollTop` corrections (scroll
+  anchoring after rows are measured) are not input events. Wheel-scrolling therefore counts as activity exactly as
+  before, and drawing rows makes no request and records no activity (security review, 2026-12-22).
 - **Not changed:** money formatting and `@rab/shared` money/duration code, the approve/reject flows, the Approved Shift
   Statement watcher, and the payroll lock. Residual (info): the browser's own find-in-page (Ctrl+F) cannot reach rows
   that are not drawn in a 100+ row list. The page's search box filters the whole month, as before.

@@ -64,7 +64,8 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
   const allSelected = visible.length > 0 && selectedRows.length === visible.length;
   // A month can hold thousands of records: only the rows in view are drawn. Selection, select-all and bulk approval
   // keep working on `visible` / `selected`, never on the drawn rows.
-  const rowsView = useVirtualTableRows({ count: visible.length, columns: 9, resetKey: `${tab}|${search}|${sort}|${view}|${filter.stage}|${filter.venue}` });
+  const rowKey = useCallback((index: number) => visible[index]!.attendanceId, [visible]);
+  const rowsView = useVirtualTableRows({ count: visible.length, getRowKey: rowKey, columns: 9, resetKey: `${tab}|${search}|${sort}|${view}|${filter.stage}|${filter.venue}` });
 
   const toggle = useCallback((id: string) => setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; }), []);
   const clear = () => setSelected(new Set());

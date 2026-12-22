@@ -1,5 +1,5 @@
 import { motion as arcMotion } from 'framer-motion';
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { formatPence } from '@rab/shared';
 import { api } from '../../shared/api';
@@ -124,7 +124,8 @@ export default function PayrollRunsView({ capabilities }: { capabilities: Record
   const cal = calendar.data?.calendars ?? [];
   const r = run.data;
   // A run lists every staff member paid in the period: only the rows in view are drawn.
-  const staffRows = useVirtualTableRows({ count: r?.staff.length ?? 0, columns: 7, resetKey: r?.id ?? '' });
+  const staffKey = useCallback((index: number) => r!.staff[index]!.staffProfileId, [r]);
+  const staffRows = useVirtualTableRows({ count: r?.staff.length ?? 0, getRowKey: staffKey, columns: 7, resetKey: r?.id ?? '' });
 
   return (
     <div className="payroll-runs">

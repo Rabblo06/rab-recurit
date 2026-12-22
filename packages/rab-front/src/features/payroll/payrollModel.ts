@@ -57,7 +57,11 @@ const formatters = new Map<string, Intl.DateTimeFormat>();
 function dateFormat(locale: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   const key = `${locale}|${JSON.stringify(options)}`;
   let f = formatters.get(key);
-  if (!f) { f = new Intl.DateTimeFormat(locale, options); formatters.set(key, f); }
+  if (!f) {
+    f = new Intl.DateTimeFormat(locale, options);
+    if (formatters.size >= 64) formatters.clear(); // a handful of formats x the zones in use; never unbounded
+    formatters.set(key, f);
+  }
   return f;
 }
 
