@@ -149,10 +149,22 @@ hashes).
 | /login | mobile | 80 | 5124 | 70 | 0.004 | 1373 | 2108 | 72, 62, 81, 80, 84 |
 | /login | desktop | 98 | 1124 | 43 | 0.001 | 382 | 823 | 98, 98, 98, 98, 98 |
 
-`/`, `/shifts`, `/offers`, `/payroll` (and `/login` again on the edge stack): **not measured yet**. A local live stack
-(API + PostgreSQL + Chromium + Lighthouse) does not fit this laptop's memory budget, and GitHub Actions has created no
-workflow runs since 18:27 UTC on 2026-12-22, so `perf-web-lighthouse` has not run. Its first run's `summary.md` (job
-summary and the `perf-web-lighthouse` artifact) is the baseline for those four pages.
+All five pages on the live `single` stack in CI (`perf-web-lighthouse` run 51178893121, ubuntu-latest, PR #468 at
+`f6d261927`; production build served UNCOMPRESSED by the edge adapter, signed in as the seeded synthetic admin for the
+four console pages; every run landed on the page asked for):
+
+| page | preset | score | LCP ms | TBT ms | CLS | FCP ms | Speed Index ms | the 5 scores |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| /login | mobile | 69 | 12801 | 18 | 0.000 | 2561 | 4524 | 69, 69, 69, 69, 70 |
+| /login | desktop | 86 | 2368 | 0 | 0.000 | 565 | 1407 | 86, 87, 86, 86, 87 |
+| / | mobile | 81 | 2557 | 339 | 0.001 | 2557 | 5586 | 80, 81, 81, 81, 83 |
+| / | desktop | 85 | 2464 | 0 | 0.003 | 569 | 1479 | 85, 85, 85, 85, 85 |
+| /shifts | mobile | 84 | 2557 | 115 | 0.116 | 2557 | 5477 | 84, 85, 84, 84, 84 |
+| /shifts | desktop | 99 | 566 | 0 | 0.001 | 566 | 1430 | 98, 99, 99, 98, 99 |
+| /offers | mobile | 89 | 2555 | 105 | 0.003 | 2555 | 5400 | 89, 89, 88, 89, 89 |
+| /offers | desktop | 99 | 566 | 0 | 0.000 | 566 | 1368 | 99, 99, 99, 99, 99 |
+| /payroll | mobile | 90 | 2556 | 86 | 0.000 | 2556 | 4928 | 89, 91, 89, 90, 90 |
+| /payroll | desktop | 82 | 3077 | 0 | 0.000 | 565 | 1400 | 83, 82, 82, 83, 82 |
 
 ## What the numbers say
 
