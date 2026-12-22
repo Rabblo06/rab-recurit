@@ -14661,6 +14661,49 @@ Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equ
 event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
 `no-show-provisional`.
 
+## 2026-12-22 — BUG-009: audit_log → organisation is ON DELETE RESTRICT (P3; branch fix/bug-009-audit-log-restrict; core migration AuditLogOrganisationRestrict1786724410000; SQL PENDING OWNER REVIEW)
+
+### Before
+`core.audit_log.organisation_id → core.organisation(id)` was `ON DELETE CASCADE`: a hard delete of an organisation would
+erase its whole audit trail, which A11 keeps for 6 years and which is insert-only. No code path deletes an organisation
+today, and the delete already fails, but only by accident: an RI action runs as the referencing table's owner, and
+crewflow (owner of audit_log) has no DELETE on it, so the cascade stopped with 42501 "permission denied for table
+audit_log". A later owner change or grant would have made the cascade work silently.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as superuser)
+→ deletes an organisation that has audit rows → the delete is refused by the foreign key itself (23503; PostgreSQL 18
+reports `restrict_violation` 23001) and every audit row stays, whatever the grants.
+
+### Mechanism
+- New migration, the existing one untouched: the same-named constraint is dropped and re-added `ON DELETE RESTRICT NOT
+  VALID` in one short statement (ACCESS EXCLUSIVE on audit_log only for the swap), committed, then `VALIDATE CONSTRAINT`
+  in a second step (SHARE UPDATE EXCLUSIVE: audit inserts keep flowing while existing rows are checked). `transaction =
+  false`, listed in `NON_TRANSACTIONAL_MIGRATIONS`; `lock_timeout` 10 s; re-runnable (a no-op on the target state, a
+  half-applied NOT VALID constraint is validated on re-run); post-checks action, validation and shape; refuses to run
+  without crewflow authority. down() restores `ON DELETE CASCADE` the same way.
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change; the posture goldens hold no core foreign
+  key and are unchanged.
+
+### Residual risks (flagged, not decided here)
+- **R1:** with RESTRICT the RI check (`SELECT ... FOR KEY SHARE` on audit_log, as its owner) needs UPDATE, which crewflow
+  does not have, so with today's grants an organisation delete is refused with 42501 before 23503 can be raised, even for
+  an organisation with no audit rows. Today it is refused earlier still: `core.report_export_file` (owner rab_secure_owner,
+  no DELETE) stops every organisation delete with 42501. No organisation can be hard-deleted at all; an offboarding feature
+  needs an owner decision on retention first.
+- **R2:** other A11 6-year tables still `ON DELETE CASCADE` from `core.organisation` (attendance, attendance_correction,
+  attendance_break, attendance_sync_receipt, attendance_device_key, payroll_record, payroll_run, payroll_run_line,
+  payroll_run_event, payroll_adjustment, payroll_record_holiday_pay, payroll_calendar, payroll_calendar_period, payslip,
+  payslip_document, organisation_payroll_setting; also shift, shift_assignment, shift_report, shift_staff_review,
+  stored_file, report_export, report_export_file). Listed for the owner, not changed here.
+
+### Tests
+`rab-server/src/__tests__/integration/audit-log-organisation-restrict.integration.spec.ts`: the deployed constraint is the
+validated RESTRICT key; with the deployed grants the delete is refused and the audit rows stay; with the privilege walls
+granted back inside a rolled-back transaction the delete fails on the constraint (23503 / 23001) and the rows stay, while
+under down()'s CASCADE the same delete erases them (the regression); an organisation without audit rows still deletes;
+up() is a no-op on the deployed state; down()/up() round trip; refusal without authority.
+
 ## Backend speed sweep SW-structure: three per-workspace scan indexes through workspace structure level 31 (branch perf/sw-workspace-indexes, 2026-12-18; owner approval 2026-12-18 item 3; core migration WorkspaceScanIndexes1786724360000 + workspace step 0.8.0_WorkspaceScanIndexes_1786724360000, release 0.8.0 only)
 - **What changed.** Three partial indexes on every workspace schema, all keyed on constants, never on `now()`:
   `shift_live_ends_idx` `shift (ends_at) WHERE status NOT IN ('cancelled','completed')` (SW-4, the windowed Worker scans),
