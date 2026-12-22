@@ -11,6 +11,7 @@ import { notifyApiError } from '../../shared/lib/mutationFeedback';
 import { PAYSLIP_PDF_RULE, uploadErrorOptions, validateUploadFile } from '../../shared/lib/upload';
 import { useUploadProgress } from '../../shared/hooks/useUploadProgress';
 import { EM_DASH, fmtCalendarDate, fmtPeriod } from './payrollModel';
+import { useVirtualTableRows } from './useVirtualTableRows';
 
 interface PeriodRef { id: string; start: string; end: string; payday: string; note: string | null; needsConfirmation: boolean }
 interface PeriodRunSummary { period: PeriodRef; run: { id: string; status: 'prepared' | 'finalised'; records: number; grossPence: number } | null }
@@ -122,6 +123,8 @@ export default function PayrollRunsView({ capabilities }: { capabilities: Record
 
   const cal = calendar.data?.calendars ?? [];
   const r = run.data;
+  // A run lists every staff member paid in the period: only the rows in view are drawn.
+  const staffRows = useVirtualTableRows({ count: r?.staff.length ?? 0, columns: 7, resetKey: r?.id ?? '' });
 
   return (
     <div className="payroll-runs">
@@ -184,11 +187,12 @@ export default function PayrollRunsView({ capabilities }: { capabilities: Record
           </header>
           <p className="payroll-muted">{r.totals.records} records · {r.totals.staff} staff · {hours(r.totals.minutes)} · {formatPence(r.totals.grossPence)} gross{r.totals.lateCount ? ` · ${r.totals.lateCount} late approval${r.totals.lateCount === 1 ? '' : 's'}` : ''}</p>
           <div className="payroll-table-scroll">
-            <table className="table payroll-table">
-              <thead><tr><th>Staff</th><th>Shifts</th><th>Hours</th><th>Gross</th><th>Payslip</th><th>Net (provider)</th><th aria-label="Actions" /></tr></thead>
-              <tbody>
-                {r.staff.map((s) => (
-                  <tr key={s.staffProfileId}>
+            <table className="table payroll-table" ref={staffRows.tableRef} {...staffRows.tableProps}>
+              {staffRows.colgroup}
+              <thead><tr {...staffRows.headerRowProps}><th>Staff</th><th>Shifts</th><th>Hours</th><th>Gross</th><th>Payslip</th><th>Net (provider)</th><th aria-label="Actions" /></tr></thead>
+              <tbody {...staffRows.bodyProps}>
+                {staffRows.renderRows((index, rowProps) => { const s = r.staff[index]!; return (
+                  <tr key={s.staffProfileId} {...rowProps}>
                     <td>{s.staffName}{s.staffRef ? <span className="payroll-muted"> · {s.staffRef}</span> : null}{s.lateCount ? <span className="payroll-muted"> · {s.lateCount} late</span> : null}</td>
                     <td className="cell-muted">{s.records}</td>
                     <td className="cell-muted">{hours(s.minutes)}</td>
@@ -218,7 +222,7 @@ export default function PayrollRunsView({ capabilities }: { capabilities: Record
                       )}
                     </td>
                   </tr>
-                ))}
+                ); })}
               </tbody>
             </table>
           </div>

@@ -15252,3 +15252,27 @@ event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4
   cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
   never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
   `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
+
+## 2026-12-22 — W4: long payroll tables draw only the rows in view (owner task "make the web app fast", branch perf/w4-virtual-rows; client only, no SQL, no server change)
+- **What changed:** `rab-front` Payroll → Records (a month of attendance joined with payroll records, all loaded at once
+  from `GET /payroll/period`) and the payroll run's staff table draw only the rows in view plus 12 rows of overscan
+  above and below (`features/payroll/useVirtualTableRows.tsx`, `@tanstack/react-virtual`, MIT). Lists of 100 rows or
+  fewer render every row as before. If there is no page scroller, or the page is being printed, every row is rendered.
+- **Actor -> action -> consequence considered:** a manager selects all records and approves -> if the selection or the
+  bulk call were built from the drawn rows, records off-screen would silently be left out of (or, after a scroll, wrongly
+  added to) the approval. Here the selection is a Set of attendance ids kept over the filtered data (`visible`), and
+  select-all and bulk approve read that Set, never the DOM. The 2,000-row tests show select-all sending every eligible
+  id and a selection surviving scroll-out and scroll-back. The server still decides eligibility per record
+  (`/payroll/records/bulk-approve`). Nothing here changes which records a person may see: the rows come from the same
+  response, and permissions, filters, sorting, CSV export and statement links are unchanged.
+- **Idle sign-out (CF-20):** the activity tracker counts `pointerdown`, `keydown`, `wheel` and `touchstart` on `window`
+  (capture phase). The virtualizer only listens to `scroll`, which was never counted. Wheel-scrolling therefore counts
+  as activity exactly as before, and drawing rows during a scroll makes no request and records no activity.
+- **Not changed:** money formatting and `@rab/shared` money/duration code, the approve/reject flows, the Approved Shift
+  Statement watcher, and the payroll lock. Residual (info): the browser's own find-in-page (Ctrl+F) cannot reach rows
+  that are not drawn in a 100+ row list. The page's search box filters the whole month, as before.
+- **Tests:** `features/payroll/PayrollRecordsView.virtual.spec.tsx` (DOM bounded to viewport + overscan for 2,000 rows;
+  `aria-rowcount`/`aria-rowindex`; spacer rows aria-hidden; scrolling draws the right rows; select-all approves all
+  2,000; selection and focus survive scrolling; ≤100 rows unchanged; fail-open without a scroller; printing draws every
+  row), `PayrollRunsView.spec.tsx` (600-staff run), e2e `web/payroll-virtual-rows.spec.ts` (real-browser layout and
+  scrolling, mocked API).

@@ -10,6 +10,7 @@ import {
   type PayrollPeriodRow, type RecordFilter, type RecordsTab, type SortKey,
 } from './payrollModel';
 import { StagePill } from './StagePill';
+import { useVirtualTableRows } from './useVirtualTableRows';
 
 export interface RecordsViewProps {
   rows: PayrollPeriodRow[];
@@ -57,6 +58,9 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
   const allSelected = visible.length > 0 && selectedRows.length === visible.length;
   const staffCount = new Set(visible.map((r) => r.staffProfileId)).size;
   const pendingFigures = visible.some((r) => r.amountPence === null);
+  // A month can hold thousands of records: only the rows in view are drawn. Selection, select-all and bulk approval
+  // keep working on `visible` / `selected`, never on the drawn rows.
+  const rowsView = useVirtualTableRows({ count: visible.length, columns: 9, resetKey: `${tab}|${search}|${sort}|${view}|${filter.stage}|${filter.venue}` });
 
   const toggle = (id: string) => setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   const clear = () => setSelected(new Set());
@@ -87,9 +91,10 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
         </label>
       </div>
       <div className="payroll-table-scroll">
-        <table className="table payroll-table">
+        <table className="table payroll-table" ref={rowsView.tableRef} {...rowsView.tableProps}>
+          {rowsView.colgroup}
           <thead>
-            <tr>
+            <tr {...rowsView.headerRowProps}>
               <th className="checkbox-col">
                 <input type="checkbox" aria-label="Select all visible records" disabled={!visible.length} checked={allSelected}
                   ref={(el) => { if (el) el.indeterminate = selectedRows.length > 0 && !allSelected; }}
@@ -98,9 +103,9 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
               <th>Staff</th><th>Venue</th><th>Shift date</th><th>Payroll period</th><th>Payday</th><th>Hours</th><th>Amount</th><th>Status</th>
             </tr>
           </thead>
-          <tbody>
-            {visible.map((r) => (
-              <tr key={r.attendanceId} className={selected.has(r.attendanceId) ? 'row-selected' : undefined}>
+          <tbody {...rowsView.bodyProps}>
+            {rowsView.renderRows((index, rowProps) => { const r = visible[index]!; return (
+              <tr key={r.attendanceId} {...rowProps} className={selected.has(r.attendanceId) ? 'row-selected' : undefined}>
                 <td className="checkbox-col"><input type="checkbox" aria-label={`Select ${r.staffName} ${dayKey(r.startsAt, timezone)}`} checked={selected.has(r.attendanceId)} onChange={() => toggle(r.attendanceId)} /></td>
                 <td><button type="button" onClick={event => { event.stopPropagation(); document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } })); }} className="user-cell record-chip object-name-chip"><span className="payroll-avatar" style={recordAvatarStyle(r.staffName)} aria-hidden="true">{r.staffName?.charAt(0).toUpperCase()}</span>{r.staffName}</button><RecordOpenAction label={`Open staff ${r.staffName}`} onOpen={() => document.dispatchEvent(new CustomEvent('open-user-detail', { detail: { id: r.staffProfileId, type: 'staff' } }))}/></td>
                 <td className="cell-muted">{r.venueName}</td>
@@ -111,7 +116,7 @@ export default function PayrollRecordsView({ rows, timezone, filter, canApprove,
                 <td className="cell-primary">{fmtMoney(r.amountPence)}</td>
                 <td><StagePill stage={r.stage} /></td>
               </tr>
-            ))}
+            ); })}
             {visible.length === 0 && (
               <tr><td colSpan={9} className="payroll-muted payroll-empty-cell">{rows.length ? 'No records match this view.' : 'No payroll records this month.'}</td></tr>
             )}
