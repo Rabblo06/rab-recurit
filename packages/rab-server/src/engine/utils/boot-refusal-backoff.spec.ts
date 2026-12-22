@@ -252,23 +252,63 @@ describe('owner item 8b: alert after more than 3 back-offs (log line + /healthz 
     await expect(call(port, 'GET', '/healthz')).rejects.toThrow(); // closed: nothing listens any more
   });
 
-  it('review L1: a silent socket and a partial-header socket are both closed within ~6 s; errors after the listen never escape', async () => {
+  it('review L1: a silent, a partial-header and a trickling (slow-loris) socket are all closed within ~6 s; errors after the listen never escape', async () => {
     const port = await freePort();
     const responder = await defaultHealthResponder(port, bootRefusalHealthBody(4, 120), 120);
     try {
-      const closedWithin = (payload: string | null) =>
-        new Promise<number>((resolve, reject) => {
+      // `trickle` (slow-loris): one byte every 500 ms, nine of them (the last at ~4.5 s), then nothing. The socket timeout
+      // (5 s idle) cannot fire before ~9.5 s, so only the headers timeout (5 s from the connection, checked every second)
+      // can close it, at ~5-6 s:
+      // always node:http's 408 path below. The drip stops before that close, so no byte is in flight when it happens (a
+      // byte arriving after the server's last read would turn the close into a reset, which may discard the unread 408).
+      const closedWithin = (payload: string | null, trickle = false) =>
+        new Promise<{ ms: number; received: string }>((resolve, reject) => {
           const started = Date.now();
+          let received = '';
+          let next = 0;
+          let drip: NodeJS.Timeout | undefined;
           const socket = connect(port, '127.0.0.1', () => {
-            if (payload !== null) socket.write(payload);
+            if (payload === null) return;
+            if (!trickle) {
+              socket.write(payload);
+              return;
+            }
+            drip = setInterval(() => {
+              if (next < 9 && !socket.destroyed) socket.write(payload[next++]);
+              else clearInterval(drip);
+            }, 500);
           });
+          // BUG-012: the client MUST read. Two server mechanisms race to close an idle or partial socket at ~5 s: the socket
+          // timeout (a bare destroy, so a FIN only) and node:http's headers timeout (an `HTTP/1.1 408` response, then the
+          // close). A client that never reads keeps the 408 unread in its buffer, so it never sees the FIN ('end'), never
+          // ends its own side and never emits 'close', although the server closed the connection at ~5 s: a "socket still
+          // open after 9 s" that measured the test client, not the responder.
+          socket.on('data', (chunk: Buffer) => (received += chunk.toString('latin1')));
           socket.on('error', () => undefined);
-          socket.on('close', () => resolve(Date.now() - started));
-          setTimeout(() => reject(new Error('socket still open after 9 s')), 9_000).unref();
+          socket.on('close', () => {
+            clearInterval(drip);
+            resolve({ ms: Date.now() - started, received });
+          });
+          setTimeout(() => {
+            clearInterval(drip);
+            socket.destroy();
+            reject(new Error('socket still open after 9 s'));
+          }, 9_000).unref();
         });
-      const [silent, partial] = await Promise.all([closedWithin(null), closedWithin('GET /healthz HTTP/1.1\r\nHost: x\r\n')]);
-      expect(silent).toBeLessThan(7_000);
-      expect(partial).toBeLessThan(7_000);
+      const [silent, partial, trickling] = await Promise.all([
+        closedWithin(null),
+        closedWithin('GET /healthz HTTP/1.1\r\nHost: x\r\n'),
+        closedWithin('GET /healthz HTTP/1.1\r\nHost: x\r\n', true),
+      ]);
+      expect(silent.ms).toBeLessThan(7_000);
+      expect(partial.ms).toBeLessThan(7_000);
+      expect(trickling.ms).toBeLessThan(7_000);
+      // Whichever mechanism closed it: nothing at all, or node:http's 408. Never the 503 (no request was ever complete).
+      expect(silent.received).toMatch(/^(|HTTP\/1\.1 408 [^\r\n]*\r\n[\s\S]*)$/);
+      expect(partial.received).toMatch(/^(|HTTP\/1\.1 408 [^\r\n]*\r\n[\s\S]*)$/);
+      // The trickling socket: the headers timeout alone, so always the 408 (the branch that flaked as BUG-012; with the
+      // old non-reading client this socket is "still open after 9 s" every time).
+      expect(trickling.received).toMatch(/^HTTP\/1\.1 408 /);
     } finally {
       await responder.close();
     }
