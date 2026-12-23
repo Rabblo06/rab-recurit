@@ -912,6 +912,10 @@ async function blockR256() {
     p.setPrev(false);
     use(p, { digest: R256 });
     const d0 = deploy(p, 'S7-r256-new-files');
+    // BUG-010: since d01d7df62 db-setup's compose wrapper first waits for the database, then execs ./db-setup.sh, so `up`
+    // can stop (db-harden cannot start) while db-setup is still running. Read its OUTCOME, not that moment: wait (bounded
+    // by the wrapper's own 170 s default wait plus a margin) until it is no longer running.
+    await L.waitFor('db-setup to stop', () => !['running', 'restarting'].includes(p.health('db-setup').split('|')[1]), 300_000, 2000).catch(() => {});
     const s0 = p.health('db-setup');
     const a0 = p.neverStarted('rab-api');
     n(`R256 with this release's compose files alone: deploy exit ${d0.code}; db-setup ${s0}; rab-api ${a0 ? 'never started' : p.health('rab-api')}`);

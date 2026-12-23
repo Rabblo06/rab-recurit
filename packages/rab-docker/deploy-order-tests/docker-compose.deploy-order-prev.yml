@@ -14,11 +14,17 @@
 # previous release's compose files.
 #
 # Such an image has no db-setup.sh either, so db-setup does nothing here (exit 0, rab-api's depends_on is satisfied).
+# db-harden (5ef01fac4, after both releases) runs ./db-setup.sh harden: that release had no such service, so it does nothing
+# here either (exit 0; nothing depends on it). BUG-010: without this the PREV deploy stopped at once on
+# `exec: "./db-setup.sh": stat ./db-setup.sh: no such file or directory` (db-harden's container could not be created).
 # PG_DATABASE_URL below is the production files' own expression (the crewflow_owner URL), repeated so the old image's login
 # is explicit in this overlay.
 
 services:
   db-setup:
+    entrypoint: ["/bin/sh", "-c", "exit 0"]
+
+  db-harden:
     entrypoint: ["/bin/sh", "-c", "exit 0"]
 
   rab-api:

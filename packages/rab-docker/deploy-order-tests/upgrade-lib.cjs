@@ -42,7 +42,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowS = () => Math.floor(Date.now() / 1000);
 
 function newSecrets() {
-  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24) });
+  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24), edgeProxy: hex(32) });
   return secrets;
 }
 
@@ -415,6 +415,10 @@ function writeComposeEnv(project, { repository, digest, pgImage, redisImage, dat
     ...(appPassword ? { PG_DATABASE_APP_PASSWORD: appPassword } : {}),
     ...(ownerLogin ? { PG_DATABASE_URL: databaseUrl } : {}),
     ...(admin ? { PG_ADMIN_URL: admin } : {}),
+    // BUG-001 (0704301e4): a production rab-api refuses to start without the edge Worker's shared secret, a compose.env value
+    // (env/compose.env.example). A fresh random value per run, redacted like every secret; an image older than BUG-001 never
+    // reads it. BUG-010: without it no NEW rab-api ever became healthy.
+    CREWFLOW_EDGE_PROXY_SECRET: secrets.edgeProxy,
     ...extra,
     CREWFLOW_API_MEM_LIMIT: '1024m',
     CREWFLOW_API_CPUS: '2',
