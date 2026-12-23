@@ -18,8 +18,12 @@ export default {
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
   // @react-pdf/renderer is ESM-only; Jest 29's module runtime cannot load it. The mapping hands specs the same package
-  // loaded through Node's own require(esm), exactly as the compiled Worker loads it (see the helper's header).
-  moduleNameMapper: { '^@react-pdf/renderer$': '<rootDir>/src/__tests__/helpers/react-pdf-node-loader.ts' },
+  // loaded through Node's own require(esm), exactly as the compiled Worker loads it (see the helper's header). domutils 4
+  // (htmlparser2 → html-to-text → the email plain-text part, via rab-server's email templates) is ESM-only the same way.
+  moduleNameMapper: {
+    '^@react-pdf/renderer$': '<rootDir>/src/__tests__/helpers/react-pdf-node-loader.ts',
+    '^domutils$': '<rootDir>/../rab-server/src/__tests__/helpers/domutils-node-loader.ts',
+  },
   // Fails the run before any fixture is written unless the TEST_* pair is valid and agrees (live identity proof included).
   globalSetup: '<rootDir>/src/jest-global-setup.ts',
   setupFiles: ['<rootDir>/src/jest-setup.ts'],
