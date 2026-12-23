@@ -269,9 +269,9 @@ describe.each([
         { provide: APP_FILTER, useClass: AllExceptionsFilter },
       ],
     }).compile();
-    const nest = moduleRef.createNestApplication({ logger: false });
-    if (mainUse) nest.use(cacheControlMiddleware);
-    app = applyGlobalValidationPipe(nest);
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication({ logger: false }));
+    // Before init(), so ahead of the body parsers Nest registers there (as main.ts does before listen()).
+    if (mainUse) app.use(cacheControlMiddleware);
     await app.init();
   });
 
@@ -298,13 +298,15 @@ describe.each([
   });
 
   it('error answers are no-store: a guard 401, a handler 404, an unknown route 404 (in and outside /rest/v1), the exception filter 500', async () => {
-    const results = await Promise.all([
-      http().get('/rest/v1/venues'),
-      authed('/rest/v1/staff/missing'),
-      authed('/rest/v1/does-not-exist'),
-      http().get('/not-an-api-path'),
-      http().get('/rest/v1/boom'),
-    ]);
+    // One after another: parallel supertest calls on a server that is not listening race its ephemeral listen.
+    const results: { status: number; headers: Record<string, string> }[] = [];
+    for (const send of [
+      () => http().get('/rest/v1/venues'),
+      () => authed('/rest/v1/staff/missing'),
+      () => authed('/rest/v1/does-not-exist'),
+      () => http().get('/not-an-api-path'),
+      () => http().get('/rest/v1/boom'),
+    ]) results.push(await send());
     expect(results.map((r) => ({ status: r.status, cacheControl: r.headers['cache-control'] }))).toEqual([
       { status: 401, cacheControl: NO_STORE },
       { status: 404, cacheControl: NO_STORE },

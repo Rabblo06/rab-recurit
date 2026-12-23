@@ -111,13 +111,15 @@ describeIfDb('H24: Cache-Control of every API response', () => {
   );
 
   it('error answers are no-store: refused (401), outside the caller’s scope (404), unknown route (404), invalid input (400)', async () => {
-    const results = await Promise.all([
-      http().get('/rest/v1/shifts'),
-      get(`/rest/v1/shifts/${PLACEHOLDER_ID}`),
-      get('/rest/v1/no-such-route'),
-      http().get('/no-such-page'),
-      http().post('/rest/v1/shifts').set('Authorization', `Bearer ${token}`).send({ organisationId: PLACEHOLDER_ID }),
-    ]);
+    // One after another: parallel supertest calls on a server that is not listening race its ephemeral listen.
+    const results: { status: number; headers: Record<string, string> }[] = [];
+    for (const send of [
+      () => http().get('/rest/v1/shifts'),
+      () => get(`/rest/v1/shifts/${PLACEHOLDER_ID}`),
+      () => get('/rest/v1/no-such-route'),
+      () => http().get('/no-such-page'),
+      () => http().post('/rest/v1/shifts').set('Authorization', `Bearer ${token}`).send({ organisationId: PLACEHOLDER_ID }),
+    ]) results.push(await send());
     expect(results.map((r) => ({ status: r.status, cacheControl: r.headers['cache-control'] }))).toEqual([
       { status: 401, cacheControl: NO_STORE },
       { status: 404, cacheControl: NO_STORE },
