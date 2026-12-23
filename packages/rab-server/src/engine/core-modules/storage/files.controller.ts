@@ -211,7 +211,8 @@ export class FilesController {
     response.setHeader('Content-Type', file.mimeType);
     response.setHeader('Content-Disposition', contentDisposition(file.originalFilename, inline));
     response.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    // Owner H24: every API response is no-store, inline previews too (was `private, max-age=3600` for inline images).
+    // Owner H24: files are staff personal details (documents, pictures): no-store, inline previews too (was
+    // `private, max-age=3600` for inline images; /files is on the no-store list, cache-control-policy.ts).
     response.setHeader('Cache-Control', 'no-store');
     response.send(bytes);
   }

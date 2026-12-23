@@ -51,7 +51,7 @@ import { StaffModule } from './modules/staff/staff.module';
 import { StaffDocumentModule } from './modules/staff/staff-document.module';
 import { VenueModule } from './modules/venue/venue.module';
 import { AiModule } from './modules/ai/ai.module';
-import { NoStoreMiddleware } from './engine/core-modules/http-cache/no-store.middleware';
+import { CacheControlMiddleware } from './engine/core-modules/http-cache/cache-control.middleware';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
 
 @Module({
@@ -134,9 +134,9 @@ export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
     // P1A: registered FIRST so the request-correlation AsyncLocalStorage context wraps
     // cookie-parser, every guard, and every DB transaction/query for the whole request.
-    // Owner H24: every response is Cache-Control: no-store (engine/core-modules/http-cache), on every path, including
-    // Nest's own 404 for an unknown route. main.ts also installs it ahead of the body parsers.
-    consumer.apply(NoStoreMiddleware).forRoutes('*');
+    // Owner H24: the Cache-Control of every response (engine/core-modules/http-cache), on every path, including Nest's own
+    // 404 for an unknown route. main.ts also installs it ahead of the body parsers.
+    consumer.apply(CacheControlMiddleware).forRoutes('*');
     consumer.apply(RequestContextMiddleware).forRoutes('*');
     consumer.apply(cookieParser()).forRoutes('*');
   }
