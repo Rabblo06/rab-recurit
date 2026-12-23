@@ -15453,7 +15453,8 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **What it can not do:** the wait runs after the database identity step, so a declared deployment identity whose marker is
   absent is refused there first; every boot gate (role, version, FORCE RLS, posture, identity, pending migrations, TLS)
   still runs after the wait. No job, consumer, Redis client or pool exists while it waits. The Worker never migrates.
-- **SQL:** none new. The classifier step runs only `readCatalogFacts`, i.e. `CATALOG_FACTS_SQL` from `install-state.ts`
+- **SQL:** none new. The classifier step (`engine/worker-shared/empty-database-state.ts`, on the Worker's declared import
+  surface, so the import-boundary ratchet does not grow) runs only `readCatalogFacts`, i.e. `CATALOG_FACTS_SQL` from `install-state.ts`
   (pg_catalog only, read-only), text unchanged, on the Worker's own boot-gate connection; the ledger read is the existing
   `readLedgerNames` statement. (Security review I1 of the implementation: the ledger is not read a second time.)
 - **Also:** `core/runtime/owner-password-wait.*` renamed `owner-login-wait.*` (Q27): the image check

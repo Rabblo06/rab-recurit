@@ -1,6 +1,6 @@
 import { checkSchemaCompatibility } from '@rab/server/database/boot-checks/database-boot-gates';
 import type { SchemaCompatibilityAssessment } from '@rab/server/database/boot-checks/schema-compatibility';
-import { classifyDatabase, readCatalogFacts } from '@rab/server/database/owner-login/install-state';
+import { classifyEmptyDatabase, type EmptyDatabaseVerdict } from '@rab/server/engine/worker-shared/empty-database-state';
 
 /**
  * Owner-login architecture (M0 §7, M0-D: "a bounded wait on schema current"): the Worker NEVER migrates; the API's start
@@ -98,21 +98,8 @@ export function isLedgerAbsentError(error: unknown): boolean {
   return e.gate === 'pending-migrations' && Array.isArray(e.findings) && e.findings.length === 0 && e.ledgerSqlState === '42P01';
 }
 
-/** What the classifier says right after a 42P01 ledger read. */
-export type EmptyDatabaseVerdict = 'empty' | 'ledger-present' | 'other';
-
-/**
- * The install-state classifier (install-state.ts: the catalog-facts read the API's migration runner uses, CATALOG_FACTS_SQL,
- * pg_catalog only, read-only) mapped to the wait's three outcomes: a ledger exists now (created between the two reads) →
- * 'ledger-present', without reading it; otherwise classifyDatabase over no ledger: EMPTY / BOOTSTRAP-PARTIAL → 'empty',
- * anything else (FOREIGN) → 'other'. A read error is thrown unchanged.
- */
-export async function classifyEmptyDatabase(query: WorkerSchemaQuery, expected: readonly string[]): Promise<EmptyDatabaseVerdict> {
-  const facts = await readCatalogFacts(query);
-  if (facts.hasLedger) return 'ledger-present';
-  const { state } = classifyDatabase(facts, expected, []);
-  return state === 'EMPTY' || state === 'BOOTSTRAP-PARTIAL' ? 'empty' : 'other';
-}
+/** What the classifier says right after a 42P01 ledger read (engine/worker-shared/empty-database-state.ts). */
+export { classifyEmptyDatabase, type EmptyDatabaseVerdict };
 
 /**
  * Shared across every re-run of the start-up step (main.ts module scope), so a re-run after a transient error or a refusal
