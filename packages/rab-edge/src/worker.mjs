@@ -16,11 +16,15 @@
 //   - X-Crewflow-Proxy-Secret = the PROXY_SECRET Worker secret. The API trusts the forwarded host/IP only when this
 //     matches its CREWFLOW_EDGE_PROXY_SECRET (constant-time) and refuses a request that presents a wrong one.
 // Method, query, body and every other header (Cookie, Origin, Authorization, If-None-Match, ...) pass through unchanged;
-// every response header passes back unchanged (Set-Cookie included). Cache-Control (owner decision L4): the API's own
-// value is passed through untouched (e.g. `private, no-cache` with an ETag, so 304 revalidation keeps working); only a
-// response that carries none gets `Cache-Control: no-store`, so no API answer is ever cacheable by default. The edge's
-// own refusals (404, 502) are always no-store. Bodies are streamed in
+// every response header passes back unchanged (Set-Cookie included), except Cache-Control: owner decision H24 (23 Dec
+// 2026, replaces L4's pass-through) makes EVERY API response `no-store`, so the edge writes `no-store` on every proxied
+// answer whatever the API sent (the API sends it too: two layers). ETag passes through, so a client that sends its own
+// If-None-Match still gets the API's 304. The edge's own refusals (404, 502) are always no-store. Bodies are streamed in
 // both directions, so Server-Sent Events arrive chunk by chunk.
+//
+// Static files (everything outside /rest) never run this code: Cloudflare serves them from the ASSETS directory and
+// applies packages/rab-front/public/_headers (hashed /assets/* immutable, index.html and the SPA routes no-cache, the
+// sign-in / settings / payroll / staff page routes no-store).
 //
 // Configuration (never in git): API_ORIGIN (a var, https://<api-host>) and PROXY_SECRET (`wrangler secret put`).
 // Missing either fails closed: /rest/* answers 502 and nothing is forwarded.
@@ -87,8 +91,8 @@ export function buildDownstreamHeaders(upstream) {
   }
   const cookies = typeof upstream.getSetCookie === 'function' ? upstream.getSetCookie() : [];
   for (const cookie of cookies) headers.append('set-cookie', cookie);
-  // L4: never overwrite the API's own caching decision; default an unstated one to no-store.
-  if (!upstream.has('cache-control')) headers.set('cache-control', 'no-store');
+  // H24: every API response is no-store, whatever the API sent (replaces L4's pass-through).
+  headers.set('cache-control', 'no-store');
   return headers;
 }
 

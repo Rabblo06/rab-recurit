@@ -1,47 +1,51 @@
+import type { OutgoingHttpHeaders, ServerResponse } from 'node:http';
+
 /**
- * Owner WB3 (OWNER-ANSWERS-AUDIT-2026-12-19): what a browser (or any cache) may keep of an API answer.
+ * Owner decision H24 (23 Dec 2026, replaces WB3's `private, no-cache` split): "every API response", "every response that
+ * sets a cookie" and "error pages" are `Cache-Control: no-store`. This process is only the API (it serves no web page and
+ * no static file), so the rule here is the simplest one that cannot be escaped: EVERY response it writes, on any path,
+ * with any status (2xx, 304, 401, 404, 429, 500, a CORS preflight, a body-parser refusal), with or without a cookie, is
+ * `no-store`.
  *
- *  - `no-store` for payroll and personal data: nothing may keep a copy, not even the browser's own cache.
- *  - `private, no-cache` for every other authenticated answer: only the browser may keep it, and it must revalidate it
- *    with the API before every use (so an ETag route answers 304, PR #439), never a shared cache.
- *  - nothing for an unauthenticated answer outside the `no-store` list: the edge Worker then adds `no-store` (owner L4:
- *    "the Worker adds no-store only when the API sent no Cache-Control", packages/rab-edge/src/worker.mjs).
+ * Enforced when the status line is written, not when a handler runs: `enforceNoStore` wraps `res.writeHead` (which
+ * Node also calls itself, through `_implicitHeader`, for `res.send` / `res.json` / `res.end`), so a value a handler,
+ * an `@Header()`, a library or an exception filter set earlier is replaced, and a header object passed straight to
+ * `writeHead` is corrected too. The ETag / 304 code (PR #439) is kept: an `If-None-Match` a client sends itself still
+ * gets a 304, but a browser keeps no copy of a `no-store` answer, so the web app no longer revalidates (owner's choice).
  *
- * A handler that sets its own `Cache-Control` (notifications' ETag replies, files, the payroll and report downloads)
- * keeps it: the default is written before the handler runs. Sign-out also sends `Clear-Site-Data: "cache"` (auth
- * controller), so what `private, no-cache` let the browser keep is dropped when the person signs out.
+ * The web app's own files are served by the edge (Cloudflare static assets, `packages/rab-front/public/_headers`):
+ * hashed files under /assets/ immutable, index.html `no-cache`, the sensitive page routes `no-store`.
  */
 export const NO_STORE = 'no-store';
-export const PRIVATE_NO_CACHE = 'private, no-cache';
 
-/** The API's route root; anything outside it (health, readiness) is not an API answer this policy covers. */
-const API_ROOT = '/rest/v1';
+const ENFORCED = Symbol.for('crewflow.http-cache.no-store');
 
-/**
- * Route prefixes (under /rest/v1) whose answers are payroll or personal data. Each covers the prefix itself and every
- * path below it (`/staff` covers `/staff/:id/role-rates`, not `/staff-documents`, which is listed on its own).
- */
-export const NO_STORE_ROUTE_PREFIXES: readonly { prefix: string; why: string }[] = [
-  { prefix: '/payroll', why: 'payroll: runs, records, the payroll month, CSV exports, payslips and statements (/payroll/me), adjustments, holiday pay' },
-  { prefix: '/reports', why: 'attendance and timesheet exports, their download links' },
-  { prefix: '/attendance', why: 'attendance records: clock-in/out times, check-in, history, shift reports and attendance reviews' },
-  { prefix: '/staff', why: 'staff personal details: profiles, contact details, documents, reviews, pay rates, time off' },
-  { prefix: '/staff-documents', why: "a staff member's own documents and the document requirements" },
-  { prefix: '/me/time-off', why: "a staff member's own time off" },
-  { prefix: '/profile', why: "the signed-in person's own profile, sessions and devices" },
-  { prefix: '/auth', why: 'identity (/auth/me), tokens on sign-in and refresh, second-factor setup and recovery codes' },
-];
+type Patched = ServerResponse & { [ENFORCED]?: true };
 
-function apiPath(path: string): string | null {
-  const clean = path.split('?')[0]!.replace(/\/+$/, '');
-  if (clean === API_ROOT) return '/';
-  return clean.startsWith(`${API_ROOT}/`) ? clean.slice(API_ROOT.length) : null;
+function correctHeaderArgument(headers: unknown): void {
+  if (!headers || typeof headers !== 'object') return;
+  if (Array.isArray(headers)) {
+    // Node's flat form: [name, value, name, value, ...].
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      if (typeof headers[i] === 'string' && (headers[i] as string).toLowerCase() === 'cache-control') headers[i + 1] = NO_STORE;
+    }
+    return;
+  }
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'cache-control') (headers as OutgoingHttpHeaders)[name] = NO_STORE;
+  }
 }
 
-/** The default `Cache-Control` for an API answer, or `null` to send none (the Worker then adds `no-store`). */
-export function cacheControlFor(path: string, authenticated: boolean): string | null {
-  const route = apiPath(path);
-  if (route === null) return null;
-  if (NO_STORE_ROUTE_PREFIXES.some(({ prefix }) => route === prefix || route.startsWith(`${prefix}/`))) return NO_STORE;
-  return authenticated ? PRIVATE_NO_CACHE : null;
+/** Makes every response written on `res` carry `Cache-Control: no-store`, whatever was set before. Idempotent. */
+export function enforceNoStore(res: ServerResponse): void {
+  const response = res as Patched;
+  if (response[ENFORCED]) return;
+  response[ENFORCED] = true;
+  if (!response.headersSent) response.setHeader('Cache-Control', NO_STORE);
+  const writeHead = response.writeHead;
+  response.writeHead = function writeHeadNoStore(this: ServerResponse, ...args: unknown[]) {
+    if (!this.headersSent) this.setHeader('Cache-Control', NO_STORE);
+    correctHeaderArgument(args[args.length - 1]);
+    return (writeHead as unknown as (...a: unknown[]) => ServerResponse).apply(this, args);
+  } as unknown as ServerResponse['writeHead'];
 }

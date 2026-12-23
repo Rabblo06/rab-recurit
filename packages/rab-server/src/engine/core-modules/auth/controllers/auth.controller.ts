@@ -424,7 +424,7 @@ export class AuthController {
       response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
       response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
     }
-    // WB3: the browser drops whatever `private, no-cache` let it keep for this site (engine/core-modules/http-cache).
+    // WB3/H24: the browser drops what it cached for this site (the static shell and assets; API answers are no-store).
     response.setHeader('Clear-Site-Data', '"cache"');
   }
 

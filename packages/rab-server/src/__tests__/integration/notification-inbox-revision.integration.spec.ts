@@ -252,7 +252,8 @@ describeIfDb('notification inbox revision, conditional GET and unread cache (int
         const first = await http().get(path).set(bearer(accessToken));
         expect(first.status).toBe(200);
         expect(first.headers.etag).toMatch(/^"[A-Za-z0-9_-]{32}"$/);
-        expect(first.headers['cache-control']).toBe('private, no-cache');
+        // Owner H24: every API response is no-store (was `private, no-cache`); the tag and the 304 still work below.
+        expect(first.headers['cache-control']).toBe('no-store');
         expect(first.headers.vary).toMatch(/Authorization/);
         expect(first.headers.vary).toMatch(/Cookie/);
 
@@ -322,7 +323,7 @@ describeIfDb('notification inbox revision, conditional GET and unread cache (int
         expect({ path, status: res.status }).toEqual({ path, status: 401 });
         // The 401 error body may carry Express's own weak tag of that error JSON, never the inbox tag.
         expect(res.headers.etag).not.toBe(tags[path]);
-        expect(res.headers['cache-control']).not.toBe('private, no-cache');
+        expect(res.headers['cache-control']).toBe('no-store');
       }
     });
   });

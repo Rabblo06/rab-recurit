@@ -6,15 +6,17 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { ConditionalResult, NotificationService } from '../services/notification.service';
 import { MobileApplication } from '../../../engine/core-modules/auth/guards/mobile-application.decorator';
+import { NO_STORE } from '../../../engine/core-modules/http-cache/cache-control-policy';
 
 /**
- * Step 9 — writes a conditional GET's outcome (decided by the service, after the guards). `private, no-cache`: a browser
- * or app may keep the body but must revalidate every time, and no shared cache may keep it at all. `Vary` names the two
- * identity carriers, and the tag itself is built from the verified identity, so a tag from another session never matches.
+ * Step 9 — writes a conditional GET's outcome (decided by the service, after the guards). `no-store` (owner H24, every
+ * API response; was `private, no-cache`): nothing keeps the body, so a browser no longer revalidates on its own; a client
+ * that sends its own `If-None-Match` still gets a 304. `Vary` names the two identity carriers, and the tag itself is
+ * built from the verified identity, so a tag from another session never matches.
  */
 function sendConditional<T>(res: Response, result: ConditionalResult<T>): void {
   res.setHeader('ETag', result.etag);
-  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('Cache-Control', NO_STORE);
   res.vary('Authorization');
   res.vary('Cookie');
   if (result.notModified) {

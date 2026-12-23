@@ -27,6 +27,7 @@ import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
 import { assertOneAddressProduction, OneAddressInputs, sameSiteNoneOverrideActive } from './engine/core-modules/environment/one-address';
 import { authCookieSameSiteStartupWarning } from './engine/core-modules/auth/constants/cookie-attributes';
 import { clearBootRefusals, waitAfterBootRefusal } from './engine/utils/boot-refusal-backoff';
+import { noStoreMiddleware } from './engine/core-modules/http-cache/no-store.middleware';
 
 /** What a refusal must close before it waits (perf step 7: the back-off wait holds no database or Redis connection). */
 const opened: { app?: INestApplication; stopMonitoring?: () => void } = {};
@@ -161,6 +162,10 @@ async function bootstrap(): Promise<void> {
   // `login_history`'s IP column) additionally prefers Cloudflare's own
   // `CF-Connecting-IP` header over this resolution, but ONLY for a peer
   // this SAME predicate already trusts — never unconditionally.
+  // Owner H24: every response this API writes is `Cache-Control: no-store`. Registered first, so it also covers what
+  // runs before AppModule's middleware (Nest's body parsers refusing a body, the CORS preflight answer below).
+  app.use(noStoreMiddleware);
+
   app
     .getHttpAdapter()
     .getInstance()

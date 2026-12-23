@@ -211,8 +211,8 @@ export class FilesController {
     response.setHeader('Content-Type', file.mimeType);
     response.setHeader('Content-Disposition', contentDisposition(file.originalFilename, inline));
     response.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    // Object keys are immutable (a replaced avatar is a NEW file id), so images can be cached by the browser.
-    response.setHeader('Cache-Control', inline ? 'private, max-age=3600' : 'no-store');
+    // Owner H24: every API response is no-store, inline previews too (was `private, max-age=3600` for inline images).
+    response.setHeader('Cache-Control', 'no-store');
     response.send(bytes);
   }
 
