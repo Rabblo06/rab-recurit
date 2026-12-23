@@ -164,6 +164,85 @@ test(`sign in, reload, still signed in, sign out (${TOPOLOGY})`, async ({ page, 
   expect([...apiOrigins]).toEqual([webOrigin]);
 });
 
+// ---- TEMPORARY BUG-018 DIAGNOSTIC (removed before the PR is ready). Firefox only, run as the SECOND test of the file
+// (the real failures were always the first sign-in of a later test, in the same browser profile). Each iteration is a
+// new context and a fresh /login load, exactly like a test's first signIn: Continue with email -> fill -> Continue.
+function installDiag(): void {
+  const w = window as unknown as Record<string, any>;
+  const now = () => Math.round(performance.now());
+  const d = (el: any): string => {
+    if (!el || el.nodeType !== 1) return String(el && el.nodeName);
+    const cls = typeof el.className === 'string' && el.className ? '.' + el.className.split(' ')[0] : '';
+    return `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${cls}:${(el.textContent || '').trim().slice(0, 18)}`;
+  };
+  w.__diag = { log: [] as unknown[] };
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'submit', 'invalid', 'compositionstart', 'compositionend', 'input', 'focusin', 'blur']) {
+    window.addEventListener(type, (e) => w.__diag.log.push({ t: now(), ev: type, ph: 'cap', target: d(e.target), trusted: e.isTrusted }), true);
+    window.addEventListener(type, (e) => w.__diag.log.push({ t: now(), ev: type, ph: 'bub', prevented: e.defaultPrevented }), false);
+  }
+  const card = document.querySelector('.auth-form-card');
+  if (card) {
+    new MutationObserver((records) => {
+      for (const r of records) {
+        if (r.type === 'childList' && r.target === card) w.__diag.log.push({ t: now(), ev: 'dom', h1: [...card.querySelectorAll('h1')].map((h) => h.textContent) });
+        if (r.type === 'attributes' && (r.target as Element).parentElement === card) w.__diag.log.push({ t: now(), ev: 'style', v: (r.target as Element).getAttribute('style') });
+      }
+    }).observe(card, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
+  }
+  w.__diagState = () => {
+    const step = document.querySelector('.auth-form-card > div[style]') as HTMLElement | null;
+    const form = document.querySelector('.auth-form-card form') as HTMLFormElement | null;
+    return {
+      t: now(),
+      h1: [...document.querySelectorAll('.auth-form-card h1')].map((h) => h.textContent),
+      stepStyle: step?.getAttribute('style'),
+      stepOpacity: step ? getComputedStyle(step).opacity : null,
+      animations: step ? step.getAnimations().map((a) => ({ state: a.playState, time: a.currentTime })) : null,
+      active: d(document.activeElement),
+      valid: form ? form.checkValidity() : null,
+      value: (document.querySelector('#email') as HTMLInputElement | null)?.value,
+      log: w.__diag.log.slice(-60),
+    };
+  };
+}
+
+test('TEMPORARY BUG-018 diagnostic: a fresh context\'s first Continue, 10 times (Firefox)', async ({ browser, browserName }, testInfo) => {
+  test.skip(browserName !== 'firefox', 'TEMPORARY BUG-018 diagnostic: Firefox only');
+  test.setTimeout(480_000);
+  const started = Date.now();
+  const state = (p: Page) => p.evaluate(() => (window as unknown as Record<string, any>).__diagState?.() ?? null).catch((e) => String(e));
+  let lost = 0;
+  let ran = 0;
+  for (let i = 0; i < 10 && Date.now() - started < 360_000; i++) {
+    const ctx = await browser.newContext({ baseURL: testInfo.project.use.baseURL, storageState: testInfo.project.use.storageState as Parameters<typeof browser.newContext>[0] extends infer O ? O extends { storageState?: infer S } ? S : never : never });
+    observeAuthCalls(ctx);
+    try {
+      const page = await ctx.newPage();
+      await paceSignedOutPageLoad();
+      await page.goto('/login');
+      await page.getByRole('button', { name: 'Continue with email' }).waitFor();
+      await page.evaluate(installDiag);
+      await page.getByRole('button', { name: 'Continue with email' }).click();
+      await page.getByLabel('Email').fill(SEED_EMAIL);
+      await page.getByRole('button', { name: 'Continue', exact: true }).click();
+      ran++;
+      const ok = await page.getByLabel('Password', { exact: true }).waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      if (ok) { console.log(`[BUG-018 diag] ${testInfo.project.name} iteration ${i}: ok ${JSON.stringify((await state(page) as any)?.log?.filter((x: any) => ['click', 'submit', 'invalid'].includes(x.ev)))}`); continue; }
+      lost++;
+      const first = await state(page);
+      await page.evaluate(() => { const w = window as unknown as Record<string, any>; if (w.__diag) w.__diag.log = []; }).catch(() => undefined);
+      await page.getByRole('button', { name: 'Continue', exact: true }).click({ timeout: 5000 }).catch(() => undefined);
+      const secondWorked = await page.getByLabel('Password', { exact: true }).waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      const second = await state(page);
+      console.log(`[BUG-018 diag] ${testInfo.project.name} LOST at iteration ${i}: ${JSON.stringify({ first, secondWorked, second })}`);
+    } finally {
+      await ctx.close();
+    }
+  }
+  console.log(`[BUG-018 diag] ${testInfo.project.name} summary: ${lost} lost of ${ran}`);
+  expect(lost).toBe(0);
+});
+
 test(`close the browser and open it again: still signed in (${TOPOLOGY})`, async ({ browser, page, context, baseURL }) => {
   const webHost = new URL(baseURL!).hostname;
   await signIn(page);
@@ -249,86 +328,4 @@ test(`sign in with a second factor (TOTP) through the single address (${TOPOLOGY
   await reloadSignedIn(page);
   expect(verifyOrigins).toEqual([webOrigin]);
   await signOut(page);
-});
-
-// ---- TEMPORARY BUG-018 DIAGNOSTIC (removed before the PR is ready): records what happens around the email step's
-// Continue click in every engine. No network after the first load: Continue with email -> fill -> Continue -> Back -> Back.
-function installDiag(): void {
-  const w = window as unknown as Record<string, any>;
-  const now = () => Math.round(performance.now());
-  const d = (el: any): string => {
-    if (!el || el.nodeType !== 1) return String(el && el.nodeName);
-    const cls = typeof el.className === 'string' && el.className ? '.' + el.className.split(' ')[0] : '';
-    return `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${cls}:${(el.textContent || '').trim().slice(0, 18)}`;
-  };
-  w.__diag = { log: [] as unknown[] };
-  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'submit', 'invalid', 'compositionstart', 'compositionend', 'input', 'focusin', 'blur']) {
-    window.addEventListener(type, (e) => w.__diag.log.push({ t: now(), ev: type, ph: 'cap', target: d(e.target), trusted: e.isTrusted }), true);
-    window.addEventListener(type, (e) => w.__diag.log.push({ t: now(), ev: type, ph: 'bub', prevented: e.defaultPrevented }), false);
-  }
-  const card = document.querySelector('.auth-form-card');
-  if (card) {
-    new MutationObserver((records) => {
-      for (const r of records) {
-        if (r.type === 'childList' && r.target === card) w.__diag.log.push({ t: now(), ev: 'dom', h1: [...card.querySelectorAll('h1')].map((h) => h.textContent) });
-        if (r.type === 'attributes' && (r.target as Element).parentElement === card) w.__diag.log.push({ t: now(), ev: 'style', v: (r.target as Element).getAttribute('style') });
-      }
-    }).observe(card, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
-  }
-  w.__diagState = () => {
-    const step = document.querySelector('.auth-form-card > div[style]') as HTMLElement | null;
-    const form = document.querySelector('.auth-form-card form') as HTMLFormElement | null;
-    return {
-      t: now(),
-      h1: [...document.querySelectorAll('.auth-form-card h1')].map((h) => h.textContent),
-      stepStyle: step?.getAttribute('style'),
-      stepOpacity: step ? getComputedStyle(step).opacity : null,
-      animations: step ? step.getAnimations().map((a) => ({ state: a.playState, time: a.currentTime })) : null,
-      active: d(document.activeElement),
-      valid: form ? form.checkValidity() : null,
-      value: (document.querySelector('#email') as HTMLInputElement | null)?.value,
-      log: w.__diag.log.slice(-60),
-    };
-  };
-}
-
-test('TEMPORARY BUG-018 diagnostic: the email step Continue, 40 times', async ({ page }, testInfo) => {
-  test.setTimeout(600_000);
-  const load = async () => {
-    await paceSignedOutPageLoad();
-    await page.goto('/login');
-    await page.getByRole('button', { name: 'Continue with email' }).waitFor();
-    await page.evaluate(installDiag);
-  };
-  const visible = (name: string, exact = true, timeout = 4000) =>
-    page.getByLabel(name, { exact }).waitFor({ state: 'visible', timeout }).then(() => true, () => false);
-  await load();
-  let lost = 0;
-  const reports: unknown[] = [];
-  for (let i = 0; i < 40; i++) {
-    await page.evaluate(() => { (window as unknown as Record<string, any>).__diag.log = []; });
-    await page.getByRole('button', { name: 'Continue with email' }).click();
-    await page.getByLabel('Email').fill(SEED_EMAIL);
-    await page.getByRole('button', { name: 'Continue', exact: true }).click();
-    if (!(await visible('Password'))) {
-      lost++;
-      const first = await page.evaluate(() => (window as unknown as Record<string, any>).__diagState());
-      await page.evaluate(() => { (window as unknown as Record<string, any>).__diag.log = []; });
-      await page.getByRole('button', { name: 'Continue', exact: true }).click();
-      const secondWorked = await visible('Password');
-      const second = await page.evaluate(() => (window as unknown as Record<string, any>).__diagState());
-      reports.push({ i, first, secondWorked, second });
-      console.log(`[BUG-018 diag] ${testInfo.project.name} lost click #${lost} at iteration ${i}: ${JSON.stringify({ first, secondWorked, second })}`);
-      if (!secondWorked) { await load(); continue; }
-    }
-    await page.getByRole('button', { name: '← Back to sign in' }).click();
-    await page.getByLabel('Email').waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: '← Back to sign in' }).click();
-    if (!(await page.getByRole('button', { name: 'Continue with email' }).waitFor({ state: 'visible', timeout: 4000 }).then(() => true, () => false))) {
-      console.log(`[BUG-018 diag] ${testInfo.project.name} back to welcome lost at iteration ${i}: ${JSON.stringify(await page.evaluate(() => (window as unknown as Record<string, any>).__diagState()))}`);
-      await load();
-    }
-  }
-  console.log(`[BUG-018 diag] ${testInfo.project.name} summary: ${lost} lost of 40`);
-  expect(lost, JSON.stringify(reports).slice(0, 4000)).toBe(0);
 });
