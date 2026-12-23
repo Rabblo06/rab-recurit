@@ -108,9 +108,10 @@ struct VMReportBucketScreen: View {
             }
         }
         .task { if page == 0 { await reload() } }
-        .onChange(of: store.updatedAt) { refreshed in
-            // The store completed a refresh (resume, push, realtime, the
-            // person's change elsewhere): re-read only while on screen.
+        .onChange(of: store.reportsRefreshedAt) { refreshed in
+            // The store re-read the report totals (a full refresh: resume,
+            // push, reconnect, the person's change elsewhere; or an event
+            // naming the reports, O3): re-read only while on screen.
             guard refreshed != seenRefresh else { return }
             seenRefresh = refreshed
             if reloads.storeRefreshed(visible: visible(tabActive: tabActive)) { automaticReload() }

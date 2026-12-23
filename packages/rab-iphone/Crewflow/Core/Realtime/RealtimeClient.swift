@@ -424,13 +424,161 @@ enum StaffRealtimeRefresh: Hashable, CaseIterable {
     }
 }
 
-/// A Venue Manager identity: offer, shift, request and attendance changes
-/// re-run the full refresh (single-flight, so a burst costs at most one
-/// extra run).
+/// The parts of the Venue Manager store an event can name (audit O3 / owner
+/// M7). Each is one of the store's existing reads; nothing from an event is
+/// written anywhere. Capabilities and the staff directory total are never
+/// event-driven: they change only through the full refresh (first load,
+/// resume, pull-to-refresh, the person's own change, a realtime reconnect).
+enum VMRefreshArea: String, Hashable, CaseIterable, Sendable {
+    /// `/shifts`: the events (times, status, filled seats). Venue and role
+    /// names are reused; re-read only when a shift names one not known yet.
+    case shifts
+    /// `/offers`: each shift's team and the responses.
+    case offers
+    /// The first page of Sent Shifts "All" (with the tab counts), plus the
+    /// first page of the tab on screen when it is another one.
+    case sentShifts
+    /// The Reports / History totals, and the report lists re-read (only
+    /// while on screen, `VMReportReloadPolicy`).
+    case reports
+}
+
+/// A Venue Manager identity: which areas a set of event types refreshes
+/// (audit O3: "refresh only what they name"; before, every event re-ran the
+/// full refresh, 9+ requests). The table is in ARCHITECTURE.md.
+///
+/// - offer responses (sent / accepted / declined / expired / rejected)
+///   change the offer list and the request's offer counts, not a seat;
+/// - `offer.confirmed` / `offer.withdrawn` move a seat as well, so the
+///   shift's filled count and the report rows change too;
+/// - shift edits and cancellations show on the events, Sent Shifts and the
+///   reports; a cancellation also ends the shift's offers;
+/// - a request decision moves the request, and an approval adds a shift;
+/// - attendance changes the reports (the Teams screen polls its own report:
+///   its event is not wired yet, so it stays at 30 s).
+///
+/// An unknown type in one of these families (a newer server) refreshes
+/// every area here, never fewer (fail safe). Other families (notifications,
+/// payroll, navigation) refresh nothing, as before.
 enum VMRealtimeRefresh {
-    static func needsRefresh(_ types: Set<String>) -> Bool {
-        types.contains { type in
-            type.hasPrefix("offer.") || type.hasPrefix("shift.") || type.hasPrefix("shift_request.") || type == "attendance.changed"
+    static func areas(for types: Set<String>) -> Set<VMRefreshArea> {
+        var result = Set<VMRefreshArea>()
+        for type in types {
+            switch type {
+            case "offer.sent", "offer.accepted", "offer.declined", "offer.expired", "offer.rejected":
+                result.formUnion([VMRefreshArea.offers, .sentShifts])
+            case "offer.confirmed", "offer.withdrawn":
+                result.formUnion([VMRefreshArea.offers, .sentShifts, .shifts, .reports])
+            case "shift.updated":
+                result.formUnion([VMRefreshArea.shifts, .sentShifts, .reports])
+            case "shift.cancelled":
+                result.formUnion([VMRefreshArea.shifts, .sentShifts, .reports, .offers])
+            case "shift_request.created", "shift_request.declined":
+                result.insert(.sentShifts)
+            case "shift_request.approved":
+                result.formUnion([VMRefreshArea.sentShifts, .shifts])
+            case "attendance.changed":
+                result.insert(.reports)
+            default:
+                if type.hasPrefix("offer.") || type.hasPrefix("shift.") || type.hasPrefix("shift_request.") || type.hasPrefix("attendance.") {
+                    result.formUnion(VMRefreshArea.allCases)
+                }
+            }
         }
+        return result
+    }
+
+    static func needsRefresh(_ types: Set<String>) -> Bool { !areas(for: types).isEmpty }
+}
+
+/// At most one event-driven refresh of an area every `minimumGap` seconds
+/// (audit O3 / owner M7: 5 s), the first one at once and one trailing
+/// refresh for everything that arrived meanwhile — never dropped. This is
+/// the "first + last" throttle (Combine `throttle(latest: true)`), kept per
+/// area so a burst of attendance events never delays an offer refresh.
+///
+/// Only realtime events pass through here. The person's own actions
+/// (pull-to-refresh, Retry, a change they made) call the store directly and
+/// are never delayed; resume, push arrivals and a realtime reconnect run the
+/// full refresh directly too.
+@MainActor
+final class VMEventRefreshGate {
+    static let minimumGap: TimeInterval = 5
+
+    let gap: TimeInterval
+    /// Runs the areas due now (set by the owner after init).
+    var onFire: (@MainActor (Set<VMRefreshArea>) -> Void)?
+
+    private let sleeper: PollSleeper
+    private let now: () -> TimeInterval
+    private let timer = PollTimerHandle()
+    private var lastFired: [VMRefreshArea: TimeInterval] = [:]
+    /// Areas with a trailing refresh owed.
+    private(set) var waiting = Set<VMRefreshArea>()
+
+    /// `gap` defaults to `minimumGap` (5 s).
+    init(
+        gap: TimeInterval = 5,
+        sleeper: @escaping PollSleeper = PollClock.live,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.gap = gap
+        self.sleeper = sleeper
+        self.now = now
+    }
+
+    /// True while a trailing refresh is armed (tests and diagnostics).
+    var isArmed: Bool { timer.isArmed }
+
+    /// Areas some events named. An area not refreshed in the last `gap`
+    /// seconds refreshes now; otherwise it is owed one trailing refresh,
+    /// `gap` seconds after the last one.
+    func request(_ areas: Set<VMRefreshArea>) {
+        let current = now()
+        var due = Set<VMRefreshArea>()
+        for area in areas where !waiting.contains(area) {
+            if let last = lastFired[area], current - last < gap {
+                waiting.insert(area)
+            } else {
+                due.insert(area)
+                lastFired[area] = current
+            }
+        }
+        if !due.isEmpty { onFire?(due) }
+        arm()
+    }
+
+    private func arm() {
+        guard !waiting.isEmpty, !timer.isArmed else { return }
+        let current = now()
+        let gap = self.gap
+        let next = waiting.compactMap { area -> TimeInterval? in
+            guard let last = lastFired[area] else { return nil }
+            return last + gap
+        }.min() ?? current
+        let delay = max(0, next - current)
+        let sleeper = self.sleeper
+        timer.set(Task { @MainActor [weak self] in
+            do {
+                try await sleeper(delay)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.timer.detach()
+            self.fireDue()
+        })
+    }
+
+    private func fireDue() {
+        let current = now()
+        let due = waiting.filter { area in
+            guard let last = lastFired[area] else { return true }
+            return last + gap <= current + 1e-9
+        }
+        waiting.subtract(due)
+        for area in due { lastFired[area] = current }
+        if !due.isEmpty { onFire?(due) }
+        arm()
     }
 }
