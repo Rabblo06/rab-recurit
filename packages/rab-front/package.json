@@ -2,6 +2,9 @@
   "name": "@rab/front",
   "version": "0.1.0",
   "private": true,
+  "scripts": {
+    "analyze": "ANALYZE=true vite build && node perf/measure-bundle.mjs"
+  },
   "dependencies": {
     "@blobatar/react": "2.7.0",
     "@rab/shared": "workspace:*",
@@ -32,6 +35,7 @@
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "patch:jsdom@npm%3A31.3.0#~/.yarn/patches/jsdom-npm-31.3.0-05aa25c5b4.patch",
+    "rollup-plugin-visualizer": "7.3.0",
     "vite": "^6.4.6"
   }
 }
