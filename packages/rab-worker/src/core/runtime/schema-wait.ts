@@ -1,6 +1,6 @@
 import { checkSchemaCompatibility } from '@rab/server/database/boot-checks/database-boot-gates';
 import type { SchemaCompatibilityAssessment } from '@rab/server/database/boot-checks/schema-compatibility';
-import { classifyDatabaseState } from '@rab/server/database/owner-login/install-state';
+import { classifyDatabase, readCatalogFacts } from '@rab/server/database/owner-login/install-state';
 
 /**
  * Owner-login architecture (M0 §7, M0-D: "a bounded wait on schema current"): the Worker NEVER migrates; the API's start
@@ -102,14 +102,16 @@ export function isLedgerAbsentError(error: unknown): boolean {
 export type EmptyDatabaseVerdict = 'empty' | 'ledger-present' | 'other';
 
 /**
- * The classifier (install-state.ts, the same statements the API's migration runner uses; read-only catalog queries) mapped
- * to the wait's three outcomes: EMPTY / BOOTSTRAP-PARTIAL → 'empty'; a ledger exists now (it was created between the two
- * reads) → 'ledger-present'; anything else (FOREIGN) → 'other'. A classifier error is thrown unchanged.
+ * The install-state classifier (install-state.ts: the catalog-facts read the API's migration runner uses, CATALOG_FACTS_SQL,
+ * pg_catalog only, read-only) mapped to the wait's three outcomes: a ledger exists now (created between the two reads) →
+ * 'ledger-present', without reading it; otherwise classifyDatabase over no ledger: EMPTY / BOOTSTRAP-PARTIAL → 'empty',
+ * anything else (FOREIGN) → 'other'. A read error is thrown unchanged.
  */
 export async function classifyEmptyDatabase(query: WorkerSchemaQuery, expected: readonly string[]): Promise<EmptyDatabaseVerdict> {
-  const c = await classifyDatabaseState(query, expected);
-  if (c.facts.hasLedger) return 'ledger-present';
-  return c.state === 'EMPTY' || c.state === 'BOOTSTRAP-PARTIAL' ? 'empty' : 'other';
+  const facts = await readCatalogFacts(query);
+  if (facts.hasLedger) return 'ledger-present';
+  const { state } = classifyDatabase(facts, expected, []);
+  return state === 'EMPTY' || state === 'BOOTSTRAP-PARTIAL' ? 'empty' : 'other';
 }
 
 /**

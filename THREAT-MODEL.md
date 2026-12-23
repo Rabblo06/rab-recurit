@@ -15453,14 +15453,16 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **What it can not do:** the wait runs after the database identity step, so a declared deployment identity whose marker is
   absent is refused there first; every boot gate (role, version, FORCE RLS, posture, identity, pending migrations, TLS)
   still runs after the wait. No job, consumer, Redis client or pool exists while it waits. The Worker never migrates.
-- **SQL:** none new. `classifyDatabaseState` reuses `CATALOG_FACTS_SQL` (pg_catalog only) and `SELECT name FROM
-  core.migrations` from `install-state.ts`, text unchanged, read-only, on the Worker's own boot-gate connection.
+- **SQL:** none new. The classifier step runs only `readCatalogFacts`, i.e. `CATALOG_FACTS_SQL` from `install-state.ts`
+  (pg_catalog only, read-only), text unchanged, on the Worker's own boot-gate connection; the ledger read is the existing
+  `readLedgerNames` statement. (Security review I1 of the implementation: the ledger is not read a second time.)
 - **Also:** `core/runtime/owner-password-wait.*` renamed `owner-login-wait.*` (Q27): the image check
   `find / -name 'owner-password*'` (deploy-order-tests) stays exactly as it is and no longer matches compiled code.
 - **Tests:** `schema-wait.spec.ts` — the predicate (42P01 only; 42501, no SQLSTATE, findings, other gates, raw driver
   errors are false), empty then migrated, the expiry line and its refusal classification, the shared clock across re-runs,
-  refusal at once for a ledger that cannot be read / a foreign database / a classifier error, the F1 re-check budget, limit
-  0, shutdown, the env range; `classifyEmptyDatabase` over EMPTY, BOOTSTRAP-PARTIAL, a present ledger and five FOREIGN
+  refusal at once for a ledger that cannot be read / a foreign database / a classifier error (decisions refuse, outages are
+  the step's transient retry, the clock kept), a verdict turning FOREIGN mid-wait, a limit that is not a multiple of the
+  poll, the F1 re-check budget, limit 0, shutdown, the env range; `classifyEmptyDatabase` over EMPTY, BOOTSTRAP-PARTIAL, a present ledger and five FOREIGN
   shapes, reading only the catalog when there is no ledger; `waitForWorkerSchemaOn` never classifying at limit 0.
 
 ```

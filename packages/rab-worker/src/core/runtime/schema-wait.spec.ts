@@ -251,11 +251,69 @@ describe('worker schema wait: a still-empty database (BUG-020)', () => {
     }
   });
 
-  it('a classifier error is thrown unchanged (never a wait)', async () => {
-    const boom = Object.assign(new Error('permission denied for table pg_class'), { code: '42501' });
+  it('a classifier error is thrown unchanged (never a wait): a decision is a refusal, an outage is the step\'s transient retry', async () => {
+    for (const [boom, kind] of [
+      [Object.assign(new Error('permission denied for table pg_class'), { code: '42501' }), 'refusal'],
+      [Object.assign(new Error('relation does not exist'), { code: '42P01' }), 'refusal'],
+      [Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' }), 'transient'],
+      [Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }), 'transient'],
+    ] as Array<[Error, string]>) {
+      const shared: EmptyDatabaseClock = { firstSeenAt: null };
+      let n = 0;
+      const e = emptyWait(['empty', boom], 600_000, shared);
+      await expect(
+        waitForCompatibleSchema({
+          check: async () => {
+            n += 1;
+            throw absent();
+          },
+          maxWaitMs: 900_000,
+          log: () => undefined,
+          emptyDatabase: e.wait,
+          ...clock(),
+        }),
+      ).rejects.toBe(boom);
+      expect(n).toBe(2);
+      expect(classifyBootFailure(boom)).toBe(kind);
+      expect(shared.firstSeenAt).toBe(0); // a re-run of the step keeps counting from the first "still empty"
+    }
+  });
+
+  it('a database that stops being empty in another way mid-wait (FOREIGN): the original refusal, at once', async () => {
+    const original = absent();
+    let n = 0;
+    const e = emptyWait(['empty', 'empty', 'other']);
     await expect(
-      waitForCompatibleSchema({ check: async () => Promise.reject(absent()), maxWaitMs: 900_000, log: () => undefined, emptyDatabase: emptyWait([boom]).wait, ...clock() }),
-    ).rejects.toBe(boom);
+      waitForCompatibleSchema({
+        check: async () => {
+          n += 1;
+          throw original;
+        },
+        maxWaitMs: 900_000,
+        log: () => undefined,
+        emptyDatabase: e.wait,
+        ...clock(),
+      }),
+    ).rejects.toBe(original);
+    expect(n).toBe(3);
+  });
+
+  it('a limit that is not a multiple of the poll: the last sleep ends exactly at the limit', async () => {
+    const c = clock();
+    const at: number[] = [];
+    await expect(
+      waitForCompatibleSchema({
+        check: async () => {
+          at.push(c.now());
+          throw absent();
+        },
+        maxWaitMs: 900_000,
+        log: () => undefined,
+        emptyDatabase: emptyWait(['empty'], 25_000).wait,
+        ...c,
+      }),
+    ).rejects.toMatchObject({ name: 'EmptyDatabaseWaitExpiredError', message: expect.stringMatching(/after 25 s \(CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS limit 25 s\)/) });
+    expect(at).toEqual([0, 10_000, 20_000, 25_000]);
   });
 
   it('F1: the ledger appeared between the two reads: checked again at once, at most LEDGER_APPEARED_RECHECKS times', async () => {
@@ -343,9 +401,12 @@ describe('classifyEmptyDatabase: the install-state classifier mapped to the wait
     }
   });
 
-  it('a ledger now exists: "ledger-present" (whatever it holds)', async () => {
-    expect(await classifyEmptyDatabase(fake({ coreExists: true, coreOwner: 'rab_owner', coreRelations: 1, hasLedger: true }, []).query, ['A1'])).toBe('ledger-present');
-    expect(await classifyEmptyDatabase(fake({ coreExists: true, coreOwner: 'rab_owner', coreRelations: 9, hasLedger: true }, ['A1']).query, ['A1'])).toBe('ledger-present');
+  it('a ledger now exists: "ledger-present" (whatever it holds), without reading the ledger', async () => {
+    for (const ledger of [[], ['A1']]) {
+      const f = fake({ coreExists: true, coreOwner: 'rab_owner', coreRelations: 1, hasLedger: true }, ledger);
+      expect(await classifyEmptyDatabase(f.query, ['A1'])).toBe('ledger-present');
+      expect(f.statements).toEqual([CATALOG_FACTS_SQL]);
+    }
   });
 
   it('anything foreign is "other": never a wait', async () => {
