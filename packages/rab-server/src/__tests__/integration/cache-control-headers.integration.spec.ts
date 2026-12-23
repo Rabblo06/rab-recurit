@@ -108,6 +108,12 @@ describeIfDb('H24: every API response is no-store', () => {
     ]);
   });
 
+  it('HEAD and OPTIONS answers are no-store', async () => {
+    const head = await http().head('/rest/v1/venues').set('Authorization', `Bearer ${token}`);
+    const options = await http().options('/rest/v1/venues');
+    expect([head.headers['cache-control'], options.headers['cache-control']]).toEqual([NO_STORE, NO_STORE]);
+  });
+
   it('a response that sets a cookie (web sign-in) is no-store; sign-out is no-store and sends Clear-Site-Data: "cache"', async () => {
     const login = await factory.loginRaw(manager, { applicationTarget: 'manager_web' });
     expect({ status: login.status, cookies: (login.headers['set-cookie']?.length ?? 0) > 0, cacheControl: login.headers['cache-control'] }).toEqual({

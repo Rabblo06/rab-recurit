@@ -25,6 +25,13 @@ type Patched = ServerResponse & { [ENFORCED]?: true };
 function correctHeaderArgument(headers: unknown): void {
   if (!headers || typeof headers !== 'object') return;
   if (Array.isArray(headers)) {
+    // Node's nested form: [[name, value], ...].
+    if (headers.length > 0 && Array.isArray(headers[0])) {
+      for (const pair of headers as unknown[][]) {
+        if (typeof pair[0] === 'string' && pair[0].toLowerCase() === 'cache-control') pair[1] = NO_STORE;
+      }
+      return;
+    }
     // Node's flat form: [name, value, name, value, ...].
     for (let i = 0; i + 1 < headers.length; i += 2) {
       if (typeof headers[i] === 'string' && (headers[i] as string).toLowerCase() === 'cache-control') headers[i + 1] = NO_STORE;

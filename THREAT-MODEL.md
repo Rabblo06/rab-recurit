@@ -15328,7 +15328,14 @@ on some API prefixes, `private, no-cache` on the rest) and L4's "the Worker pass
   gets `no-cache` (the same static shell; no data is in it, and the API answers are `no-store`). (2) The Vercel config
   (`packages/rab-front/vercel.json`, the temporary deploy, out of scope) and the Vite dev server set no H24 headers.
   (3) A Cloudflare zone setting (Browser Cache TTL, a Cache Rule) could override what `_headers` sends; the owner's
-  deploy steps check it. (4) `Clear-Site-Data` is not honoured by every browser (older Safari).
+  deploy steps check it. (4) `Clear-Site-Data` is not honoured by every browser (older Safari). (5) The `/assets/*`
+  rule matches the request path: a request for a MISSING hashed file (an old chunk after a deploy) gets the SPA
+  index.html with `immutable`, kept under that dead URL. A new build never reuses a missing name (the name is the
+  content hash) and Cloudflare uploads all assets before a version goes live, so a current page never asks for it; a
+  404 for missing assets would need the Worker to run first for `/assets/*` (every asset request then billed as a
+  Worker request), which is left to the owner. (6) The event stream's `no-transform` is replaced by plain `no-store`
+  (owner: every API response); Cloudflare streams `text/event-stream` unbuffered. (7) A malformed request line, 431 or
+  socket timeout answered by Node itself carries no API header; through the edge it gets `no-store`.
 
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 

@@ -97,6 +97,12 @@ class FakeApiController {
     res.end('x');
   }
 
+  @Get('raw/nested')
+  rawNested(@Res() res: Response) {
+    res.writeHead(200, [['Content-Type', 'text/plain'], ['Cache-Control', 'public, max-age=86400']] as unknown as string[]);
+    res.end('x');
+  }
+
   @Post('auth/login')
   login(@Res({ passthrough: true }) res: Response) {
     res.cookie('rab_session', 'opaque', { httpOnly: true, sameSite: 'lax' });
@@ -194,6 +200,7 @@ describe.each([
     expect((await authed('/rest/v1/files/preview')).headers['cache-control']).toBe(NO_STORE);
     expect((await http().get('/rest/v1/raw/object')).headers['cache-control']).toBe(NO_STORE);
     expect((await http().get('/rest/v1/raw/array')).headers['cache-control']).toBe(NO_STORE);
+    expect((await http().get('/rest/v1/raw/nested')).headers['cache-control']).toBe(NO_STORE);
   });
 
   it('a HEAD and an OPTIONS answer are no-store', async () => {
