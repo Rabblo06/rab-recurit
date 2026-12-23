@@ -72,6 +72,22 @@ async function signOut(page: Page): Promise<void> {
 // request only later, so 'load' and 'networkidle' above still report the OLD document, and the reload then supersedes
 // the app's own /login load; Playwright pins that abort on page.reload (CI run 50961256798, af9cece00).
 const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed|Frame load interrupted/;
+// Firefox only, BUG-013 (owner, 2026-12-22): a bare "page.reload: <unknown error>" (CI run 51035838087 attempt 1,
+// 856fc664b, single-firefox). The trace shows the reload's own GET / got its 200 headers and was then dropped before the
+// body (receive -1, 9 ms, on a new connection), with no app navigation in between; 25 ms later Firefox issued the same
+// browser-initiated GET / (Sec-Fetch-Site: none, reused connection), which loaded. Playwright passes Juggler's error
+// code through as is, so a code Juggler has no name for arrives as "<unknown error>". Other browsers never match it.
+const FIREFOX_ABANDONED_NAVIGATION = /page\.reload: <unknown error>$/m;
+
+function isAbandonedNavigation(page: Page, error: unknown): boolean {
+  const message = String(error);
+  if (ABANDONED_NAVIGATION.test(message)) return true;
+  return (
+    page.context().browser()?.browserType().name() === 'firefox' &&
+    FIREFOX_ABANDONED_NAVIGATION.test(message)
+  );
+}
+
 /** How long a retry waits for the navigation that superseded the abandoned one to finish loading. */
 const SUPERSEDING_LOAD_MS = 10_000;
 const FRESH_MARKER = '__e2eBeforeFullLoad';
@@ -93,7 +109,7 @@ async function fullLoad(page: Page): Promise<void> {
       await page.reload();
       return;
     } catch (error) {
-      if (attempt >= 3 || !ABANDONED_NAVIGATION.test(String(error))) throw error;
+      if (attempt >= 3 || !isAbandonedNavigation(page, error)) throw error;
       // The navigation that won is usually still loading (in WebKit, often our own reload): let it land before the next
       // attempt, or that attempt would abandon it in turn. Bounded: when it already loaded there is no event to wait for.
       await page.waitForEvent('load', { timeout: SUPERSEDING_LOAD_MS }).catch(() => undefined);
