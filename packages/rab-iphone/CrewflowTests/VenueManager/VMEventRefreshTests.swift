@@ -128,15 +128,15 @@ final class VMEventRefreshTests: XCTestCase {
             "offer.withdrawn": [.offers, .sentShifts, .shifts, .reports],
             "shift.updated": [.shifts, .sentShifts, .reports],
             "shift.cancelled": [.shifts, .sentShifts, .reports, .offers],
-            "shift_request.created": [.sentShifts],
-            "shift_request.declined": [.sentShifts],
+            "shift_request.created": [.sentShifts, .shifts],
+            "shift_request.declined": [.sentShifts, .shifts],
             "shift_request.approved": [.sentShifts, .shifts],
-            "attendance.changed": [.reports],
+            "attendance.changed": [.reports, .shifts],
         ]
         for (type, expected) in table {
             XCTAssertEqual(VMRealtimeRefresh.areas(for: [type]), expected, type)
         }
-        XCTAssertEqual(VMRealtimeRefresh.areas(for: ["offer.accepted", "attendance.changed"]), [.offers, .sentShifts, .reports],
+        XCTAssertEqual(VMRealtimeRefresh.areas(for: ["offer.accepted", "attendance.changed"]), [.offers, .sentShifts, .reports, .shifts],
                        "a coalesced batch is the union of what each type names")
     }
 
@@ -150,7 +150,7 @@ final class VMEventRefreshTests: XCTestCase {
 
     // MARK: - O3: an event refreshes only its named area
 
-    func testAttendanceEventRereadsOnlyTheReports() async {
+    func testAttendanceEventRereadsOnlyTheReportsAndTheShifts() async {
         backend()
         let store = await loadedStore()
         let before = server.requests.count
@@ -159,8 +159,8 @@ final class VMEventRefreshTests: XCTestCase {
 
         await store.refresh(areas: VMRealtimeRefresh.areas(for: ["attendance.changed"]))
 
-        XCTAssertEqual(kinds(after: before), ["reports"], "no capabilities, shifts, venues, roles, offers, sent or directory")
-        XCTAssertEqual(requests(after: before).count, 2, "the two report totals (was 9+ requests)")
+        XCTAssertEqual(kinds(after: before), ["reports", "shifts"], "no capabilities, venues, roles, offers, sent or directory")
+        XCTAssertEqual(requests(after: before).count, 3, "the two report totals and one shifts page (was 9+ requests)")
         assertAllMarked(requests(after: before), "attendance event")
         XCTAssertNotEqual(store.reportsRefreshedAt, reportsBefore, "the report lists on screen re-read")
         XCTAssertEqual(store.updatedAt, updated, "\"Updated at\" stays the last full refresh")
@@ -281,6 +281,43 @@ final class VMEventRefreshTests: XCTestCase {
         XCTAssertEqual(reportReads(after: before), 4, "the full refresh's two totals, then the event's two: queued, never dropped")
     }
 
+    func testThePersonsOwnSentShiftsReadRunsBehindAnAreaRefreshAndTheTimerPollDoesNot() async throws {
+        let caps = Self.allCaps
+        let shifts = Self.knownShift
+        let reportCalls = AtomicCounter()
+        let release = DispatchSemaphore(value: 0)
+        server.setHandler { request in
+            let path = request.url?.path ?? ""
+            switch true {
+            case path.hasSuffix("/auth/capabilities"): return .json(200, caps)
+            case path.hasSuffix("/attendance/report/shifts"):
+                // The first load reads two totals; the event's first read is held.
+                if reportCalls.increment() == 3 { release.wait() }
+                return .fixture("vm_report_list")
+            case path.hasSuffix("/shifts/sent"): return .fixture("vm_sent_shifts")
+            case path.hasSuffix("/shifts"): return .json(200, shifts)
+            case path.hasSuffix("/venues"): return .json(200, #"{"data":[{"id":"v1","name":"Hall"}],"total":1}"#)
+            case path.hasSuffix("/job-roles"): return .json(200, #"[{"id":"r1","name":"Bartender"}]"#)
+            case path.hasSuffix("/offers"): return .json(200, #"{"data":[],"total":0}"#)
+            case path.hasSuffix("/staff/venue-directory"): return .fixture("vm_directory")
+            default: return .json(404, #"{"message":"Not found."}"#)
+            }
+        }
+        let store = await loadedStore()
+        let event = Task { await store.refresh(areas: [.reports]) }
+        await waitUntil { reportCalls.value == 3 }
+
+        let before = server.requests.count
+        try await store.pollSentView(background: true)
+        XCTAssertTrue(requests(after: before).isEmpty, "the timer poll yields to the refresh in flight")
+        try await store.pollSentView(background: false)
+        XCTAssertEqual(kinds(after: before), ["sent"], "a tab choice / coming back is the person's read: never skipped")
+        XCTAssertNil(requests(after: before).first?.value(forHTTPHeaderField: Self.header))
+
+        release.signal()
+        await event.value
+    }
+
     // MARK: - O3: at most once every 5 s per area (the gate)
 
     private func makeGate(_ clock: VirtualClock) -> VMEventRefreshGate {
@@ -372,7 +409,7 @@ final class VMEventRefreshTests: XCTestCase {
         clock.advance(0.5)
         await waitUntil { self.reportReads(after: before) == 4 }
         await settle()
-        XCTAssertEqual(kinds(after: before), ["reports"], "only the named area, both times")
+        XCTAssertEqual(kinds(after: before), ["reports", "shifts"], "only the named areas, both times")
         assertAllMarked(requests(after: before), "event burst")
     }
 

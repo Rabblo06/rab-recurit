@@ -453,9 +453,11 @@ enum VMRefreshArea: String, Hashable, CaseIterable, Sendable {
 ///   shift's filled count and the report rows change too;
 /// - shift edits and cancellations show on the events, Sent Shifts and the
 ///   reports; a cancellation also ends the shift's offers;
-/// - a request decision moves the request, and an approval adds a shift;
-/// - attendance changes the reports (the Teams screen polls its own report:
-///   its event is not wired yet, so it stays at 30 s).
+/// - a request is itself a shift row (pending approval / declined /
+///   approved), so request events move Sent Shifts and the shifts;
+/// - attendance changes the reports, and the first clock-in moves the
+///   shift to `in_progress` (the Teams screen polls its own report: its
+///   event is not wired yet, so it stays at 30 s).
 ///
 /// An unknown type in one of these families (a newer server) refreshes
 /// every area here, never fewer (fail safe). Other families (notifications,
@@ -473,12 +475,10 @@ enum VMRealtimeRefresh {
                 result.formUnion([VMRefreshArea.shifts, .sentShifts, .reports])
             case "shift.cancelled":
                 result.formUnion([VMRefreshArea.shifts, .sentShifts, .reports, .offers])
-            case "shift_request.created", "shift_request.declined":
-                result.insert(.sentShifts)
-            case "shift_request.approved":
+            case "shift_request.created", "shift_request.declined", "shift_request.approved":
                 result.formUnion([VMRefreshArea.sentShifts, .shifts])
             case "attendance.changed":
-                result.insert(.reports)
+                result.formUnion([VMRefreshArea.reports, .shifts])
             default:
                 if type.hasPrefix("offer.") || type.hasPrefix("shift.") || type.hasPrefix("shift_request.") || type.hasPrefix("attendance.") {
                     result.formUnion(VMRefreshArea.allCases)

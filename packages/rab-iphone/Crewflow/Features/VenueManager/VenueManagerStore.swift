@@ -399,12 +399,17 @@ final class VenueManagerStore: ObservableObject {
     /// The Sent Shifts poll: ONLY the first page of the tab on screen
     /// (`/shifts/sent?view=<tab>&page=1&limit=50`), merged into the rows
     /// already loaded (nothing loaded is discarded) together with the
-    /// server's `counts`. Skipped while a full refresh is in flight (no
+    /// server's `counts`. An automatic poll is skipped while a refresh is in flight (no
     /// overlap: that refresh brings fresher data anyway) or before the first
     /// load. Throws on failure, after recording a non-blocking
     /// `refreshFailed` — the rows on screen stay (a 403 clears them).
+    ///
+    /// Only automatic reads are skipped while a refresh runs: the person's
+    /// own read (a tab choice, coming back to the screen) always runs, even
+    /// behind an event-driven area refresh.
     func pollSentView(background: Bool) async throws {
-        guard !refreshFlight.isRunning, updatedAt != nil else { return }
+        guard updatedAt != nil else { return }
+        if background, refreshFlight.isRunning { return }
         let view = sentView
         let stamp = generation
         let page: SentShiftsPage

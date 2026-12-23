@@ -331,9 +331,8 @@ through the gate.
 | `offer.confirmed` / `offer.withdrawn` (a seat moves) | offers, Sent Shifts, shifts, reports |
 | `shift.updated` | shifts, Sent Shifts, reports |
 | `shift.cancelled` | shifts, Sent Shifts, reports, offers |
-| `shift_request.created` / `declined` | Sent Shifts |
-| `shift_request.approved` | Sent Shifts, shifts |
-| `attendance.changed` | reports |
+| `shift_request.created` / `declined` / `approved` (a request is a shift row) | Sent Shifts, shifts |
+| `attendance.changed` (first clock-in sets `in_progress`) | reports, shifts |
 | unknown `offer.*` / `shift.*` / `shift_request.*` / `attendance.*` | every area (fail safe) |
 | `notification.created`, `payroll.record_changed`, others | nothing |
 
