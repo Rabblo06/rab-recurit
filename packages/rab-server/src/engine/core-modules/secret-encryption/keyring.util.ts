@@ -11,6 +11,7 @@ import { createHmac, hkdfSync } from 'node:crypto';
  *                       default kid `derived-v1`. Raw APP_SECRET (`legacy` kid) is verify-only behind
  *                       APP_JWT_LEGACY_VERIFY_ENABLED.
  *   - `auth-cache-hmac` APP_AUTH_CACHE_HMAC_KEY (dedicated), or HKDF-derived from APP_SECRET. Rotation only costs cache misses.
+ *   - C1 session cache  HKDF(the auth-cache-hmac key, 'crewflow/c1-session-cache/v1'): names the user-session cache's keys.
  *   - encryption        APP_ENCRYPTION_KEYRING (unchanged derivation `rab-secret-encryption:<kid>`; legacy
  *                       `rab-secret-encryption` from APP_SECRET for existing ciphertext).
  *   - QR tokens         HKDF(APP_SECRET, 'rab-qr-token-v1') in modules/attendance — unchanged (printed QR codes).
@@ -43,6 +44,21 @@ export function resolveAuthCacheMacKey(appSecret: string, dedicatedKey: string |
     return { key, keyId: `d-${keyFingerprint(key)}` };
   }
   return { key: derivePurposeKey(appSecret, 'auth-cache-hmac', 'derived-v1'), keyId: 'derived-v1' };
+}
+
+/** HKDF `info` label of the C1 user-session cache key (owner H12, 2026-12-22). Its own label: no other key uses it. */
+export const USER_SESSION_CACHE_KEY_LABEL = 'crewflow/c1-session-cache/v1';
+
+/**
+ * C1 (owner decisions 2026-12-19 C1 (a), 2026-12-22 H12): the key that names the user-session cache's Redis keys,
+ * `HMAC-SHA256(<this key>, ...)`. Derived ONLY here, by HKDF-SHA256 of the auth-context cache MAC key
+ * (`resolveAuthCacheMacKey`, so it follows APP_AUTH_CACHE_HMAC_KEY when set, else APP_SECRET) with its own `info` label. No new
+ * secret and no new env var. The MAC key itself is never used to name a key, and nothing learnt from a key name (or from
+ * this key) reveals the MAC key, APP_SECRET or the cookie hash a name was made from. Never logged.
+ */
+export function resolveUserSessionCacheKey(appSecret: string, dedicatedAuthCacheKey: string | undefined): Buffer {
+  const macKey = resolveAuthCacheMacKey(appSecret, dedicatedAuthCacheKey).key;
+  return Buffer.from(hkdfSync('sha256', macKey, Buffer.alloc(0), USER_SESSION_CACHE_KEY_LABEL, DERIVED_KEY_LENGTH));
 }
 
 export interface RawKeyringEntry {

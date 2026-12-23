@@ -15,6 +15,16 @@ export interface AfterCommitPublisherOptions {
    */
   readonly maxInFlight: number;
   readonly logger: { warn(message: string): void };
+  /**
+   * Optional, for a producer whose skipped task must never be silent (the C1 user-session cache delete): called with the
+   * number of tasks NOT run because `maxInFlight` tasks were already in flight. Never allowed to throw into the publisher.
+   */
+  readonly onSkipped?: (tasks: number) => void;
+  /**
+   * Optional, same purpose: called with the number of tasks discarded by a rollback of a SAVEPOINT (the outer transaction
+   * is still open and may yet commit). A rollback of the whole transaction is not reported: nothing it held committed.
+   */
+  readonly onDiscardedBySavepointRollback?: (tasks: number) => void;
 }
 
 /**
@@ -85,14 +95,28 @@ export class AfterCommitPublisher {
   }
 
   private onRollback(runner: QueryRunner): void {
+    const discarded = this.pending.get(runner)?.length ?? 0;
     this.pending.delete(runner);
+    // Still active after a rollback = a savepoint rolled back inside a transaction that may still commit.
+    if (discarded > 0 && runner.isTransactionActive) this.report(this.options.onDiscardedBySavepointRollback, discarded);
+  }
+
+  private report(callback: ((tasks: number) => void) | undefined, tasks: number): void {
+    try {
+      callback?.(tasks);
+    } catch {
+      // A reporting callback never breaks the commit/rollback broadcast.
+    }
   }
 
   /** Concurrently: one slow or hanging task never holds back the others. A task beyond the in-flight bound is skipped. */
   private async flush(tasks: readonly AfterCommitTask[]): Promise<void> {
     await Promise.all(
       tasks.map(async (task) => {
-        if (this.inFlight >= this.options.maxInFlight) return;
+        if (this.inFlight >= this.options.maxInFlight) {
+          this.report(this.options.onSkipped, 1);
+          return;
+        }
         this.inFlight++;
         try {
           await task();

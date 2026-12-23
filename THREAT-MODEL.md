@@ -15312,6 +15312,84 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
 
+## 2026-12-22 — C1 session cache: HKDF/HMAC key, session-id and per-user/organisation index keys, immediate deletes (branch feat/c1-session-cache-invalidation; owner decisions C1 (a), C2 (b), H12, H13, H19; flag stays OFF; no SQL, no migration)
+
+- **What is cached:** for a cookie (web) request only, the result of `core.auth_find_session_by_web_token_hash($1)`:
+  `{sessionId, userId, organisationId, applicationTarget, absoluteExpiresAt}`. Nothing that grants anything: no roles,
+  permissions, status, revocation or idle state. Bearer requests never touch the cache. Behind
+  `USER_SESSION_CACHE_ENABLED`, which stays `false` in the env defaults and in both compose files (switching it on is a
+  later PR, owner H14).
+- **Liveness is never cached.** A hit skips only the lookup statement and its pool checkout (`RESET ROLE`): 2 statements
+  per cookie request. `AuthSecuritySnapshotService.build` (the `WITH user_row ... live ... credential_mismatch` statement,
+  then `assertLivenessFlags`/`assertActive`) still runs in PostgreSQL on every request, hit or miss, and binds
+  `live` to `family_id + user_id + organisation_id` and `credential_mismatch` to the presented cookie's hash (F-06). A
+  stale or forged entry therefore cannot name another session, user or organisation: PostgreSQL refuses it (401).
+- **Key derivation (H12):** `K = HKDF-SHA256(auth-context MAC key, salt empty, info 'crewflow/c1-session-cache/v1', 32)`
+  in `keyring.util.ts` (`resolveUserSessionCacheKey`), the one place it is derived. No new env var or secret. Keys are
+  `crewflow:{env}:usersession:v1:{kind}:HMAC-SHA256(K, kind + '\n' + value)` for kinds `tok` (cookie hash → entry),
+  `sid`, `user`, `org` (index sets). A Redis reader sees no token hash, session id, user id or organisation id (tests:
+  the key is not sha256 of the hash, differs from the MAC key and the other derived keys, and differs per environment).
+  The key, tokens and hashes are never logged.
+- **Owner H19 (2026-12-23), verbatim:** "the Redis cache lasts at most 60 s; every revoke deletes the cache key, then
+  re-checks; if Redis is down, it falls back to PostgreSQL (fail closed)." How each rule is met is in the three bullets
+  below (TTLs, Invalidation + L3 re-check, Failure modes). Also from H19: `bumpRole` stays unhooked; the platform-admin
+  revoke IS hooked (defence in depth); deletes keep running with the flag off.
+- **TTLs (H19 rule 1):** an entry lives `min(USER_SESSION_CACHE_TTL_SECONDS, 60 s, until the session's absolute expiry)`
+  (TO-4). 60 s is a hard-coded ceiling (`USER_SESSION_CACHE_MAX_TTL_SECONDS`); `USER_SESSION_CACHE_TTL_SECONDS` (1–60,
+  default 60) can only shorten it: a value above 60, below 1 or not a whole number refuses to boot (no override), and the
+  service clamps to 60 again (and caches nothing on a non-integer), so not even a validation bypass can raise it. Each fill does one MULTI: SET the entry,
+  then SADD + EXPIRE 120 s on its `sid`, `user` and `org` index sets (H13: an index always outlives what it lists). If
+  that MULTI fails, the entry is deleted again and the request continues uncached.
+- **Invalidation (immediate, after commit):** each revoke primitive calls `invalidateUserSessionCacheAfterCommit`, which
+  runs the delete through `AfterCommitPublisher` on the outermost commit (never before it; nothing on rollback), or at
+  once with no open transaction. A delete is SMEMBERS of the index, then DEL of every listed entry plus SREM of just
+  those members, in batches of 500. H19 rule 2, "deletes the cache key, then re-checks": after each pass the index is read
+  again and anything a concurrent fill added meanwhile is deleted too (at most 3 passes; deleting more than needed is
+  always safe). The authoritative re-check of such a fill is PostgreSQL's (next bullet). Hooked: `RefreshTokenService.revokeFamily` (session; also `revokeByToken`),
+  `revokeAllForUser` (user), `revokeAllForUserExcept` (user, so the kept session refills on its next request),
+  `revokeAllForOrganisation` (organisation), `SecurityVersionService.bumpUser` (user), `bumpOrganisation`
+  (organisation), `bumpPlatformAdmin` (user), `revokeSessionsForPrivilegedGrant` (user), and (H19, defence in depth)
+  `PlatformAdminService.revoke` (user; its own raw `UPDATE core.platform_admin`, unchanged). Through these primitives:
+  logout, session supersede, refresh reuse detection, login handoff, password change/reset/admin reset, MFA
+  enable/disable/admin reset, admin sign-out everywhere, account/staff/manager suspension, user deletion, email change,
+  profile session revokes (one, all, all-but-this), organisation suspension and auth-provider changes, membership
+  changes, onboarding hand-over, the containment script, platform-admin grant (service, CLI, bootstrap) and platform-admin
+  revoke.
+- **L3 re-check after caching:** the guard writes the entry BEFORE the liveness statement runs, so that statement is the
+  re-read. Any 401 for a cookie request that hit or filled the entry deletes that entry (`dropRefusedSessionCacheEntry`).
+  So a revoke that commits between the lookup and the SET (the race) cannot leave a usable entry. 503s and the flag being
+  off delete nothing.
+- **Failure modes (fail closed, H19 rule 3):** Redis down, slow (150 ms command timeout, no offline queue), refusing (ACL)
+  or erroring → a GET is a miss and the request takes the uncached PostgreSQL path (the lookup and the liveness statement
+  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed or timed-out SET leaves the request
+  uncached and deletes the entry again (best effort), so a half-applied MULTI never leaves an unindexed entry. A failed, skipped (in-flight cap) or
+  savepoint-discarded delete is logged as a warning (kind and reason only, no key or id) and never turns a successful
+  revoke into a failure. Warnings are throttled to one per 30 s per operation.
+- **Residual window:** an entry whose delete failed can live up to 60 s. During that time every request using it is still
+  refused by PostgreSQL liveness (and the refusal tries the delete again), so the residual is extra Redis reads, not
+  access. Deletes run even with the flag off (H19: keep), so turning the flag off and on cannot resurrect entries. Not
+  hooked, with the reason (H19: leave): `bumpRole` (no user or organisation to index; the entry holds no role data, and
+  roles are re-read every request).
+- **Known gap (H19 answer 4):** the A7 census job (counting live cache entries against live sessions) does not exist on
+  main; the PR that switches the flag on adds it. Until then the flag stays off.
+- **Tenant isolation:** the `org`/`user` index of organisation A lists only A's entries, so an organisation-wide revoke
+  for A deletes nothing of B's (integration test). The value comes only from the DB lookup keyed by the cookie hash.
+- **Tests:** unit (`user-session-cache.service.spec.ts`, `jwt-auth.guard.session-cache.spec.ts`,
+  `security-version.session-cache.spec.ts`, `after-commit-publisher.spec.ts`, `keyring.util.spec.ts`,
+  `refresh-token.service.spec.ts`, `request-path-redis-down.spec.ts`, and for H19 `env.validation.user-session-cache.spec.ts`
+  and `platform-admin.revoke-session-cache.spec.ts`), plus real-Redis integration
+  (`user-session-redis-cache.integration.spec.ts`, `auth-cache-integrity.integration.spec.ts`, both already run as the
+  restricted Redis user in CI). These cover the race, revoke followed by a request within 60 s, every revoke path, index
+  TTLs, a failed delete being logged while the request is still refused, Redis down, the key shape, tenant isolation, and
+  the statement count with the flag off and on (−2). H19 denials: a TTL above 60 refuses to boot, and a configured 600 s
+  (validation bypassed) still gives an entry of at most 60 s (unit and integration); a fill that lands while the revoke's
+  delete runs is deleted by the re-check pass, and the next request is refused; a revoke racing a fill whose guard-side
+  delete ALSO fails leaves a real HIT that PostgreSQL still refuses (401); Redis down for the revoke and the next request:
+  the revoke commits and the request is refused by PostgreSQL, a live session is served (guard unit test with the real
+  cache service over a dead Redis, including a read that times out, plus integration); the platform-admin revoke deletes
+  the demoted admin's entries after its commit (real cache service and after-commit publisher), and a refused, no-op or
+  rolled-back revoke (inspect-end or audit write failing after the hook) deletes nothing.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15404,6 +15482,7 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   receives), and the worker's `realtime-outbox-publisher.integration.spec.ts` test 11 now asserts the new contract (a
   re-subscription after the reconnect receives, the old handler never does). Both real-Redis suites run in ci-worker's
   restricted-redis-acl job too, as the `crewflow` user; their CLIENT KILL goes through the CI-only `citest` user.
+
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 
 - **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and

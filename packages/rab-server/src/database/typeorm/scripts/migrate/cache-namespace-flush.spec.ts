@@ -131,6 +131,8 @@ describe('cache:flush namespace allow-list (pure)', () => {
 
   it.each([
     `crewflow:production:usersession:${'a'.repeat(64)}`,
+    // C1: the HMAC-named entry and its session / user / organisation index sets are real cache keys too.
+    ...['tok', 'sid', 'user', 'org'].map((kind) => `crewflow:production:usersession:v1:${kind}:${'b'.repeat(64)}`),
     'crewflow:production:authctx:2b0c7d8e-1111-4222-8333-944445555666:abc123:none:1.2.3.4.5.6',
     'crewflow:production:metadata:v1:2b0c7d8e-1111-4222-8333-944445555666:ws:7.1700000000000',
   ])('a real cache key is not protected: %p', (key) => {

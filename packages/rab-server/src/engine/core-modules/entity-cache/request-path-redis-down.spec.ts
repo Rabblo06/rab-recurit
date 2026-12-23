@@ -61,15 +61,22 @@ describe('request-path caches with Redis down (Step 6)', () => {
     await expect(cache.invalidate('user', 'u-1')).resolves.toBeUndefined();
   });
 
-  it('UserSessionCacheService: get is a miss (null) and set resolves, so the session is read from PostgreSQL', async () => {
+  it('UserSessionCacheService: get is a miss (null), set reports nothing written, deletes report failure — the session is read from PostgreSQL', async () => {
     const cache = new UserSessionCacheService(env, provider);
     const projection = { sessionId: 's', userId: 'u', organisationId: 'o', applicationTarget: 'console', absoluteExpiresAt: new Date(Date.now() + 3_600_000).toISOString() };
     const read = await timed(() => cache.get('a'.repeat(64)));
     expect(read.value).toBeNull();
     expect(read.ms).toBeLessThan(BOUND_MS);
     const write = await timed(() => cache.set('a'.repeat(64), projection));
-    expect(write.value).toBeUndefined();
+    expect(write.value).toBe(false);
     expect(write.ms).toBeLessThan(BOUND_MS);
+    // C1 deletes: bounded, never thrown, reported as not done (and logged by the service).
+    const removed = await timed(() => cache.invalidate({ kind: 'user', userId: 'u' }, 'logout'));
+    expect(removed.value.ok).toBe(false);
+    expect(removed.ms).toBeLessThan(BOUND_MS);
+    const one = await timed(() => cache.invalidateEntry('a'.repeat(64), projection));
+    expect(one.value).toBe(false);
+    expect(one.ms).toBeLessThan(BOUND_MS);
   });
 
   it('AuthContextCacheService: get is a miss (null), never a stale grant, and set resolves', async () => {

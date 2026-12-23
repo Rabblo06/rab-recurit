@@ -5,6 +5,7 @@ import { RefreshToken } from '../../../identity/entities';
 import { absoluteSessionTtlMsFor } from '../../session-policy';
 import { RefreshTokenReuseError } from './refresh-token-reuse.error';
 import { REFRESH_TOKEN_TTL_MS, RefreshTokenService } from './refresh-token.service';
+import { registerUserSessionCacheInvalidator, unregisterUserSessionCacheInvalidator } from '../../services/user-session-cache-invalidation';
 
 const MANAGER_WEB_TTL_MS = absoluteSessionTtlMsFor(['manager'], 'manager_web');
 
@@ -428,5 +429,69 @@ describe('RefreshTokenService', () => {
       expect(outcome).toBe('not-found');
       expect(update).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('RefreshTokenService — C1: every revoke deletes the user-session cache entries right after commit (H13)', () => {
+  const service = new RefreshTokenService(fakePlatformAdmin);
+  const recorded: Array<{ target: unknown; reason: string; manager: unknown }> = [];
+  const recorder = { afterCommit: (manager: unknown, target: unknown, reason: string) => void recorded.push({ manager, target, reason }) };
+
+  beforeEach(() => {
+    recorded.length = 0;
+    registerUserSessionCacheInvalidator(recorder as never);
+  });
+  afterEach(() => unregisterUserSessionCacheInvalidator(recorder as never));
+
+  it('revokeFamily (logout, reuse, single-session revoke): by session id, on the revoke’s own transaction', async () => {
+    const manager = buildManager();
+    await service.revokeFamily(manager, 'family-1', 'logout');
+    expect(recorded).toEqual([{ manager, target: { kind: 'session', sessionId: 'family-1' }, reason: 'logout' }]);
+  });
+
+  it('revokeByToken (logout by refresh token) goes through revokeFamily: by session id', async () => {
+    const manager = buildManager({ findOne: jest.fn().mockResolvedValue({ familyId: 'family-2', userId: 'user-1' }) as never });
+    await service.revokeByToken(manager, 'raw-token', 'user-1');
+    expect(recorded.map((r) => r.target)).toEqual([{ kind: 'session', sessionId: 'family-2' }]);
+  });
+
+  it('a refused logout (another user’s token) deletes nothing', async () => {
+    const manager = buildManager({ findOne: jest.fn().mockResolvedValue({ familyId: 'family-3', userId: 'someone-else' }) as never });
+    await service.revokeByToken(manager, 'raw-token', 'user-1');
+    expect(recorded).toEqual([]);
+  });
+
+  it('revokeAllForUser (password change/reset, MFA change, email change, suspension, deletion): the user index', async () => {
+    const manager = buildManager();
+    await service.revokeAllForUser(manager, 'user-1', 'password_changed');
+    expect(recorded).toEqual([{ manager, target: { kind: 'user', userId: 'user-1' }, reason: 'password_changed' }]);
+  });
+
+  it('revokeAllForUserExcept (log out other devices): the user index (the kept session just reads PostgreSQL once)', async () => {
+    const manager = buildManager();
+    await service.revokeAllForUserExcept(manager, 'user-1', 'family-keep', 'revoked_by_user');
+    expect(recorded.map((r) => r.target)).toEqual([{ kind: 'user', userId: 'user-1' }]);
+  });
+
+  it('revokeAllForOrganisation (organisation suspension): the organisation index, that organisation only', async () => {
+    const manager = buildManager();
+    await service.revokeAllForOrganisation(manager, 'org-a', 'organisation_suspended');
+    expect(recorded).toEqual([{ manager, target: { kind: 'organisation', organisationId: 'org-a' }, reason: 'organisation_suspended' }]);
+  });
+
+  it('the cache hook is called AFTER the revoke’s own statements (it registers on the transaction; it never deletes first)', async () => {
+    const order: string[] = [];
+    const manager = buildManager({
+      update: jest.fn(async () => void order.push('update')) as never,
+      query: jest.fn(async () => (order.push('query'), [])) as never,
+    });
+    registerUserSessionCacheInvalidator({ afterCommit: () => void order.push('cache') } as never);
+    try {
+      await service.revokeFamily(manager, 'family-1', 'logout');
+    } finally {
+      registerUserSessionCacheInvalidator(recorder as never);
+    }
+    expect(order[order.length - 1]).toBe('cache');
+    expect(order.indexOf('cache')).toBeGreaterThan(order.indexOf('update'));
   });
 });

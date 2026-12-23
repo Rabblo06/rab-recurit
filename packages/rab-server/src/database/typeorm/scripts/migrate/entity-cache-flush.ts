@@ -4,7 +4,7 @@
  *
  * The namespaces (every key already carries the environment, `crewflow:{env}:...`):
  *   entitycache  (alias engine:core-entity)   crewflow:{env}:entitycache:{kind}:{id}:epoch | :v{epoch}   epoch bump, deletes nothing
- *   usersession  (alias engine:auth-session)  crewflow:{env}:usersession:{sha256}                          SCAN + UNLINK
+ *   usersession  (alias engine:auth-session)  crewflow:{env}:usersession:v1:{tok|sid|user|org}:{hmac}       SCAN + UNLINK
  *   authctx      (alias engine:auth-context)  crewflow:{env}:authctx:...                                    SCAN + UNLINK
  *   metadata     (alias engine:metadata)      crewflow:{env}:metadata:v1:...                                SCAN + UNLINK
  *
@@ -87,7 +87,7 @@ export function bullmqKeyPrefixes(envName: string, bullmqPrefix: string | undefi
  * Owner decision 6 (2026-12-18): key families a flush must NEVER touch, whatever the namespace: BullMQ, locks and leases,
  * every rate limiter, MFA / step-up state, AI state, realtime, cache invalidation and Worker state. Matched per ':'-separated
  * segment (and by the `rab:` / `bull:` roots), so a cache key is never refused for a substring of a UUID or hash. The cache
- * namespaces' own keys (usersession: a sha256; authctx: org, sha256, workspace, version numbers; metadata:v1: org, workspace,
+ * namespaces' own keys (usersession: v1, a kind and an HMAC; authctx: org, sha256, workspace, version numbers; metadata:v1: org, workspace,
  * version) never contain one of these segments; a key that does is skipped and counted, never deleted. Applied to the
  * DELETE namespaces only: entitycache deletes nothing (it INCRs `<base>:epoch`, and an entity id there may be free text such
  * as a host label `ai`).

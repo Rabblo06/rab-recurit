@@ -1,5 +1,7 @@
 import { EntityManager } from 'typeorm';
 
+import { invalidateUserSessionCacheAfterCommit } from '../auth/services/user-session-cache-invalidation';
+
 /**
  * CF-07 (October 15 audit): a promotion to platform admin must not turn the user's existing, long-lived, lower-privilege
  * sessions into platform-admin sessions. Session lifetimes are fixed at issue (`session-policy.ts`): a dormant 180-day
@@ -31,6 +33,8 @@ export async function revokeSessionsForPrivilegedGrant(manager: EntityManager, t
       [targetUserId],
     );
     await manager.query(`UPDATE core."user" SET security_version = security_version + 1 WHERE id = $1`, [targetUserId]);
+    // C1 (H13): the target's cached cookie lookups go right after the grant commits (the user index; no SQL).
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId: targetUserId }, 'platform_admin_granted');
     return { revokedSessions: revokedSessions ?? 0 };
   } finally {
     await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [previous ?? '']);
