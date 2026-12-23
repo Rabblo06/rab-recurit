@@ -66,7 +66,7 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 
 | File | What it is |
 |---|---|
-| `run-upgrade-with-data-tests.cjs` | The driver (cases U1-U7 below). |
+| `run-upgrade-with-data-tests.cjs` | The driver (cases U1-U8 below). |
 | `upgrade-lib.cjs` | Its helpers (projects, secrets, psql as the superuser and as `crewflow_owner`, a lock holder). |
 | `seed-organisations.sql` | Two synthetic organisations: CEO, workspace, membership, roles, venues, a job role, three staff, shifts, assignments, offers, attendance, approved payroll records and a payroll run. `.invalid` addresses only. |
 | `data-facts.sql` | Read-only facts compared before and after: seeded row sets (count + md5 of ids), seeded row CONTENT (md5 of a fixed, reviewed column list per table: tenant keys, references, status, money, minutes, key timestamps), payroll pence and worked minutes, every core foreign key checked row by row, and tenant ownership on every cross-table reference. |
@@ -80,8 +80,9 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 | U4 / U5 | A failed transactional / non-transactional upgrade migration (probe images), OWNER-DB-ULTIMATE Part B3: every attempt exits 66 (`serve: false`), the API never becomes healthy, the Worker never starts, the probe is not recorded (U5: its committed first step stays), data unchanged; the new image without the probe is CURRENT and serves. |
 | U6 | A foreign database (a table in `public`): FOREIGN, `DatabaseStateError` (67), nothing created, Worker never started. |
 | U7 | Two migrate children of the new image race for the advisory lock on a seeded R254 database: one applies every migration after R254, the other waits and finds CURRENT; no duplicate ledger rows. |
+| U8 | R254 -> NEW directly (owner decision H34 (c)): NEW's previous-version check refuses the seeded R254 database (`UpgradeVersionTooOldError`, "only 0.6.0 adopts a database without logbook rows", exit 65, serve:false) in a restart loop; nothing applied, the ledger unchanged name for name, data and RLS unchanged, the Worker never started. |
 
-On PostgreSQL 17 the cases that start from an R254 database (U1–U5, U7) are reported `N/A` with the reason (owner decision H31, 2026-12-23): R254 refuses 17 at boot (`UnsupportedPostgresVersionError`; fingerprints for 16 and 18 only), as S7 is for R256. U6 runs on 17. A pinned older release that supports 17 is a logged follow-up.
+On PostgreSQL 17 the cases that start from an R254 database (U1–U5, U7, U8) are reported `N/A` with the reason (owner decision H31, 2026-12-23): R254 refuses 17 at boot (`UnsupportedPostgresVersionError`; fingerprints for 16 and 18 only), as S7 is for R256. U6 runs on 17. A pinned older release that supports 17 is a logged follow-up.
 
 None of these cases (nor `upgrade-ledger-tests/`) starts a PATCH release (`M.m.p`, p > 0): the images under test are minor releases. A forced patch start whose `.0` command deferred is the one exit-0 start that reports `/healthz` `upgradeFailed: true` (a forced marker row, OWNER-LOGIN-DEPLOYMENT.md 3.6 (e)), so it cannot appear in these runs. A future patch-release case must expect `upgradeFailed: true` there, not treat it as a regression. That path is covered by `cross-upgrade-resume.integration.spec.ts` case 9 and `upgrade-runner-deferral.spec.ts`.
 

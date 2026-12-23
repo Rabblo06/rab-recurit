@@ -44,9 +44,12 @@
  *   U7  two migrate children racing for the lock on a seeded R254 database (the NEW image's migrate child, twice, while
  *       a holder keeps the advisory lock): both wait, one applies exactly NEW's migrations after R254, the other applies 0
  *       and finds CURRENT; no duplicate ledger rows.
+ *   U8  R254 -> NEW directly (owner decision H34 (c)): NEW's previous-version check refuses the seeded R254 database
+ *       (UpgradeVersionTooOldError "only 0.6.0 adopts a database without logbook rows", exit 65, serve:false) in a
+ *       restart loop; nothing applied, the ledger unchanged name for name, the data and RLS unchanged, Worker never started.
  *
  * PostgreSQL 17 (owner decision H31, 2026-12-23): R254 never ran on 17 (it refuses 17 at boot: UnsupportedPostgresVersionError,
- * its workspace fingerprints exist for 16 and 18 only), so the cases that start from an R254 database (U1-U5, U7) are
+ * its workspace fingerprints exist for 16 and 18 only), so the cases that start from an R254 database (U1-U5, U7, U8) are
  * reported N/A on 17 with that reason, exactly as run-db-setup-tests.cjs reports S7 (R256). U6 runs on 17.
  *
  * DB-SETUP: the database is docker-compose.image.yml's bundled `db` (DOT_PG_IMAGE = a DEBIAN postgres image of the major:
@@ -125,7 +128,9 @@ const TOTAL = String(NEW_NAMES.length);
 /** NEW's migrations after R254, in run order: set from the PREV ledger by freshSeeded (the first R254 deploy). */
 let NEWER = [];
 /** The cases that start from an R254 database: N/A on PostgreSQL 17 (owner decision H31; R254 refuses 17 at boot). */
-const R254_CASES = ['U1', 'U2', 'U3', 'U4', 'U5', 'U7'];
+const R254_CASES = ['U1', 'U2', 'U3', 'U4', 'U5', 'U7', 'U8'];
+// The code's own release version (root package.json): the version the previous-version check names in its refusal (U8).
+const CODE_VERSION = JSON.parse(fs.readFileSync(path.join(path.resolve(__dirname, '..', '..', '..'), 'package.json'), 'utf8')).version;
 const R254_NA_17 = 'not applicable on 17: R254 never ran on PostgreSQL 17 (it refuses 17 at boot: UnsupportedPostgresVersionError, fingerprints for 16 and 18 only)';
 const { SEEDED_TABLES, facts, compareFacts, rlsCheck } = L; // shared with run-db-setup-tests.cjs (S7)
 
@@ -407,6 +412,46 @@ async function main() {
     al = u2.logs('rab-api');
     evidence('U2-api-final.log', al);
   }, u2);
+
+  // ---------------------------------------------------------------------------------------------------------------- U8
+  // Owner decision H34 (c), 2026-12-24: R254 -> NEW directly is not an upgrade path. Only 0.6.0 adopts a history without
+  // logbook rows (upgrade-version.ts ADOPTION_RELEASE_VERSION), and each later minor accepts only its listed previous
+  // versions, so NEW refuses the seeded R254 database: exit 65, nothing applied, the ledger and the data unchanged.
+  const u8 = project('u8');
+  await step('U8', `R254 -> NEW (${CODE_VERSION}) directly is refused: UpgradeVersionTooOldError, exit 65, nothing applied, the ledger and the data unchanged, the Worker never started`, async (check) => {
+    await freshSeeded(u8, check);
+    const before = facts(u8);
+    const ledgerBefore = u8.psql('SELECT name FROM core.migrations ORDER BY name');
+    u8.setShortHealth(true); // the refusal is reported in about a minute (the fresh install above used the production window)
+    use(u8, IMG.next);
+    const since = L.watchEvents(u8.name); // live stream: the daemon's replay buffer overflows on a busy host
+    const d = u8.deploy(900_000);
+    evidence('U8-deploy.log', d.out);
+    check(d.code !== 0, `deploy of NEW directly on the seeded R254 database FAILS (exit ${d.code}): compose reports the unhealthy API`);
+    await L.waitFor('a second refusal (restart loop)', () => (u8.logs('rab-api').match(/UpgradeVersionTooOldError/g) || []).length >= 4, 240_000, 5000);
+    const al = u8.logs('rab-api');
+    evidence('U8-api.log', al);
+    const esc = CODE_VERSION.replace(/\./g, '\\.');
+    check(
+      new RegExp(`UpgradeVersionTooOldError: refusing to upgrade this database to ${esc}: only 0\\.6\\.0 adopts a database without logbook rows`).test(al),
+      `refused by the previous-version check: "refusing to upgrade this database to ${CODE_VERSION}: only 0.6.0 adopts a database without logbook rows"`,
+    );
+    check(/Nothing was applied/.test(al), 'the refusal says nothing was applied');
+    const attempts = migrateResult(al);
+    check(
+      attempts.length >= 1 && attempts.every((r) => r.exitCode === 65 && r.serve === false && Array.isArray(r.applied) && r.applied.length === 0),
+      `every attempt (${attempts.length}) exit 65, serve:false, applied [] (${JSON.stringify(attempts.map((r) => [r.exitCode, r.serve, (r.applied || []).length]))})`,
+    );
+    check(/REFUSED - the schema is behind this code \(exit 65\)/.test(al), 'api-prestart: REFUSED - the schema is behind this code (exit 65)');
+    check(Number(u8.health('rab-api').split('|')[3]) >= 1, `the API is in its restart loop (${u8.health('rab-api')})`);
+    check(!u8.health('rab-api').startsWith('healthy|'), `the API never serves (${u8.health('rab-api')})`);
+    check(u8.neverStarted('rab-worker'), 'the Worker was never started');
+    check(!u8.events(since, L.nowS() + 1).some((e) => e.service === 'rab-worker' && e.action === 'start'), 'no rab-worker start event');
+    check(u8.psql('SELECT count(*) FROM core.migrations') === '254', 'nothing applied (254 ledger rows)');
+    check(u8.psql('SELECT name FROM core.migrations ORDER BY name') === ledgerBefore, 'the ledger is unchanged, name for name');
+    compareFacts(check, before, facts(u8), 'after the refusal');
+    rlsCheck(u8, check, 'after the refusal');
+  }, u8);
 
   // ---------------------------------------------------------------------------------------------------------------- U3
   const u3 = project('u3');

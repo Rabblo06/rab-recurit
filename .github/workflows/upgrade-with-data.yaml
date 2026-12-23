@@ -30,6 +30,11 @@ jobs:
       # RED CONTROL (review note 2): the published Phase D image 0e0a6edd, which still has N1 on the owner-login path; it
       # must REFUSE the seeded R254 database (65), proving the suite can fail. Keep it pinned to a pre-U-1a image.
       CONTROL_IMAGE: docker.io/adhin007/adolphus@sha256:d77500433c3a10a4130879faff8dd82b86161bd1f6ee3da41336c4c8b63fb8d7
+      # The published 0.6.0 (the GitHub release "Crewflow v0.6.0 (rebuilt 18 Nov)", rab/v0.6.0, names this digest; the
+      # adoption release). Pulled only to print its resolved digest for the owner (H34): no published 0.7.0 exists yet, so
+      # the R254 -> 0.6.0 -> 0.7.0 -> NEW chain waits for the owner. ASSUMPTION for the owner (upgrade-version.ts): 0.7.0 is
+      # the only 0.7.x published when 0.8.0 ships.
+      V060_IMAGE: docker.io/adhin007/adolphus@sha256:1a561e4becec32861338311d0d6857b10d9d84581c53061fc7c1d3df4af09b6b
       DOT_PROJECT_PREFIX: dou
       REGISTRY_IMAGE: registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
       # DB-SETUP: the suites run the production bundled `db` service, which needs DEBIAN postgres images (index digests,
@@ -68,6 +73,12 @@ jobs:
           set -euo pipefail
           docker pull "$PREV_IMAGE"
           docker pull "$CONTROL_IMAGE"
+          docker pull "$V060_IMAGE"
+          # H34: the published images' digests as Docker Hub resolved them (pull-only login), for the owner to check.
+          for pair in "R254 $PREV_IMAGE" "R256 $CONTROL_IMAGE" "0.6.0 $V060_IMAGE"; do
+            set -- $pair
+            echo "PUBLISHED-DIGEST $1 $(docker image inspect --format '{{join .RepoDigests " "}}' "$2")"
+          done
           # The digest is read back from the local registry itself: a re-pushed image can get a different manifest digest
           # than its Docker Hub one (seen locally: cd7c7e32 is sha256:075b536c… on Hub, sha256:562f0039… after the re-push).
           push() {
@@ -87,7 +98,7 @@ jobs:
             echo "DOT_PROBE_FAIL_DIGEST=$(push dou:probe-DotProbeFail probe-fail)"
             echo "DOT_PROBE_PARTIAL_DIGEST=$(push dou:probe-DotProbePartial probe-partial)"
           } >> "$GITHUB_ENV"
-      - name: Upgrade-with-data cases U1-U7 on PostgreSQL ${{ matrix.pg }}
+      - name: Upgrade-with-data cases U1-U8 on PostgreSQL ${{ matrix.pg }}
         run: |
           set -euo pipefail
           pg_var="PG${{ matrix.pg }}_IMAGE"
