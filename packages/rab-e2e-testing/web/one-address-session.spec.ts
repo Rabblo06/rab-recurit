@@ -206,7 +206,7 @@ function installDiag(): void {
   };
 }
 
-test('TEMPORARY BUG-018 diagnostic: a fresh context\'s first Continue, 10 times (Firefox)', async ({ browser, browserName }, testInfo) => {
+test('TEMPORARY BUG-018 diagnostic: a fresh context\'s first Continue, 10 times, half of them 600 ms after the fill (Firefox)', async ({ browser, browserName }, testInfo) => {
   test.skip(browserName !== 'firefox', 'TEMPORARY BUG-018 diagnostic: Firefox only');
   test.setTimeout(480_000);
   const started = Date.now();
@@ -224,17 +224,21 @@ test('TEMPORARY BUG-018 diagnostic: a fresh context\'s first Continue, 10 times 
       await page.evaluate(installDiag);
       await page.getByRole('button', { name: 'Continue with email' }).click();
       await page.getByLabel('Email').fill(SEED_EMAIL);
+      // EXPERIMENT (temporary): odd iterations click at once, as signIn does; even ones only 600 ms after the fill, when
+      // the fade-in is long over but a Firefox form-history dropdown under the field (if any) has had time to open.
+      const delayed = i % 2 === 0;
+      if (delayed) await page.waitForTimeout(600);
       await page.getByRole('button', { name: 'Continue', exact: true }).click();
       ran++;
       const ok = await page.getByLabel('Password', { exact: true }).waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
-      if (ok) { console.log(`[BUG-018 diag] ${testInfo.project.name} iteration ${i}: ok ${JSON.stringify((await state(page) as any)?.log?.filter((x: any) => ['click', 'submit', 'invalid'].includes(x.ev)))}`); continue; }
+      if (ok) { console.log(`[BUG-018 diag] ${testInfo.project.name} iteration ${i} (${delayed ? 'delayed' : 'immediate'}): ok ${JSON.stringify((await state(page) as any)?.log?.filter((x: any) => ['click', 'submit', 'input', 'mousedown'].includes(x.ev)))}`); continue; }
       lost++;
       const first = await state(page);
       await page.evaluate(() => { const w = window as unknown as Record<string, any>; if (w.__diag) w.__diag.log = []; }).catch(() => undefined);
       await page.getByRole('button', { name: 'Continue', exact: true }).click({ timeout: 5000 }).catch(() => undefined);
       const secondWorked = await page.getByLabel('Password', { exact: true }).waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
       const second = await state(page);
-      console.log(`[BUG-018 diag] ${testInfo.project.name} LOST at iteration ${i}: ${JSON.stringify({ first, secondWorked, second })}`);
+      console.log(`[BUG-018 diag] ${testInfo.project.name} LOST at iteration ${i} (${delayed ? 'delayed' : 'immediate'}): ${JSON.stringify({ first, secondWorked, second })}`);
     } finally {
       await ctx.close();
     }
