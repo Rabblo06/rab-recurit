@@ -16,7 +16,7 @@
 #      PG_SSL_CA_CERT is set (the block below is identical in api-prestart.sh and db-setup.sh;
 #      run-prestart-shell-tests.cjs compares them);
 #   4. execs tini. The Worker itself retries a 28P01 first login (db-setup may still be setting the password) for up to
-#      120 s (core/runtime/owner-password-wait.ts), and refuses, in production, a PG_DATABASE_URL that does not log in as
+#      120 s (core/runtime/owner-login-wait.ts), and refuses, in production, a PG_DATABASE_URL that does not log in as
 #      crewflow_owner or has a transaction-pooler shape before connecting (runtime-db-config.ts checkRuntimeLogin), and a
 #      SUPERUSER / BYPASSRLS / CREATEDB / REPLICATION / unmarked CREATEROLE login once connected (the boot gates).
 # Exit 64 = refusal (fixed message), 70 = unexpected. Never prints a URL, a password, a host or a database name.

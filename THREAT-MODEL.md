@@ -7674,7 +7674,7 @@ image that runs the apps' own derive step on the read-only volume (`--pull never
 1000:1000`; runbook 3.6; SENSITIVE output; not yet run live), or a new password is set with `01-crewflow-owner.sql`.
 
 - **Tests.** owner-credential / owner-password-file / derive-runtime-url / owner-bootstrap / db-target / runtime-login /
-  runtime-db-config / never-in-runtime-env / deployment-identity specs; the Worker's `owner-password-wait` spec; the
+  runtime-db-config / never-in-runtime-env / deployment-identity specs; the Worker's `owner-login-wait` spec; the
   bootstrap harness `bootstrap-owner-login-check.ts` (OWNER-DB-FINAL A6: fresh, restart, lost file, stale file, missing
   database, crewflow_owner URL unchanged, refusals, H1, N1, N2); the prestart shell tests (target and password files, any
   non-empty `PG_DATABASE_URL` refused, APP_SECRET refused by db-setup.sh, the bounded wait, PID 1, one-off); the compose
@@ -15312,6 +15312,54 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
 
+## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
+
+- **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
+  `workspace_schema_resolution`) gains its invalidation callers. Every caller clears AFTER its own commit and awaits the
+  clear before returning, so the next request on every replica reads the new state; a Redis failure is logged (warning,
+  after the shared mechanism's three INCR attempts) and never fails the state change.
+  - Organisation suspension (`OrganisationSuspensionService.suspend`): `invalidateAll()`, a new global routing epoch
+    (`crewflow:{env}:entitycache:workspace_schema_map:all:epoch`). Every cached resolution carries the routing epoch it was
+    read under; a value with another stamp (or none: an older image) is dropped and decided from PostgreSQL. Chosen over
+    per-workspace clears because listing an organisation's workspaces would be a new SQL statement.
+  - Provisioning READY / FAILED (`WorkspaceProvisioningService`): `invalidate(workspaceId)`.
+  - Upgrade-step block / unblock and the HWS cutover (block, lift, activation): already cleared by the migrate-on-start
+    child's environment-wide `entitycache` epoch bump (`bumpEntityCacheAfterUpgrade`, the cutover's `flushBlockCache`),
+    which covers this kind; while a block changed or is in force a failed bump refuses to serve (exit 68). Unchanged.
+- **Actor → action → consequence closed:** a platform admin suspends an organisation, a failed upgrade step blocks a
+  workspace, or the HWS cutover starts copying a workspace → with the routing cache ON, another API or Worker replica
+  keeps routing that workspace's requests to its schema from a resolution cached before the change, for up to the 300 s
+  TTL (a blocked or half-copied schema served; a stale route kept for a tenant an admin just shut off). Now every replica
+  re-reads the registry on its next request: blocked and cut-over workspaces are refused 503 `upgrading` there, and a
+  suspended organisation's sessions are refused 401 by the live security snapshot (`OrganisationSuspendedGuard`), which
+  never depended on this cache.
+- **Why the stamp, not a key epoch:** an unreadable routing epoch (Redis blip) reads as `0`; folded into the key it could
+  route a clear to the wrong key and miss it. Stamped into the value, a mismatch in either direction only causes a
+  PostgreSQL re-read, never a stale hit (fail closed). A fill that read the old routing epoch before a suspension and
+  writes after it is stamped with the old epoch and is never served (unit test). If dropping a mismatched entry fails,
+  the PostgreSQL answer is returned uncached.
+- **Not hooked, with reason:** reactivation and an unblock (the cache holds only READY resolutions; lifting a refusal
+  cannot make one wrong, and the runner's bump covers the unblock anyway); Initial Manager replacement
+  (`mark_workspace_schema_superseded` refuses READY / MIGRATING workspaces, so a superseded workspace was never cached);
+  `migrate-workspace-schemas` (CLI) and per-module migrator failures (they only raise `module_version` or write a
+  non-blocking `migration_error`; neither makes a cached READY route refusable, and the resolver re-checks the floors on
+  every hit); workspace rename (routing is keyed by the workspace id; the host-label cache already clears on rename);
+  workspace deletion / suspension (no code path changes `manager_workspace.status` or deletes a workspace today; one added
+  later MUST call `invalidate(workspaceId)` after its commit); the Worker (it writes none of these states; it reads the
+  same keys through the same class).
+- **Residual:** (1) between the runner's block commit and its bump (seconds, during a start) a replica can still serve a
+  cached route (pre-existing, reviewed in Part C3 L-4 / P2). (2) A failed clear on suspension (Redis down for all three
+  attempts) leaves cached routes for up to 300 s; suspension itself is still enforced on the next request by the live
+  security snapshot, so this is routing hygiene, not access. (3) With the flag ON each lookup costs one more Redis GET
+  (the routing epoch); with it OFF nothing touches Redis (unit test).
+- **Tests:** `workspace-metadata-cache.service.spec.ts` (flag off: no Redis call; cross-replica invalidate; invalidateAll;
+  unstamped / foreign-stamped values refused; INCR failing; the fill race; Redis down; a throwing mechanism logged),
+  `organisation-suspension.routing-cache.spec.ts` (cleared once after commit, not on rollback / inspect refusal, Redis
+  down does not fail the suspension, reactivation clears nothing), `workspace-provisioning.routing-cache.spec.ts`
+  (READY / FAILED clear after commit; ALREADY_READY, DEFERRED, 404 do not), and the real-PostgreSQL, real-Redis
+  `workspace-routing-every-replica.integration.spec.ts` (two replicas with their own Redis connections: block, cut-over and
+  suspension each refused on the next request on both; the hazard shown before each clear). The integration suite also
+  runs as the restricted `crewflow` Redis user (ci-worker `restricted-redis-acl`).
 ## 2026-12-22 — Realtime R1: streams close when the gateway loses its Redis link, and nothing re-attaches after recovery (audit 2026-12-19 §4 R1, owner M4; branch fix/realtime-r1-redis-link-loss; no SQL)
 
 - **What:** `RealtimeSubscriber` (the ONE shared Pub/Sub connection per API instance) now tracks its link: `up` only
@@ -15379,3 +15427,52 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
   never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
   `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
+
+## 2026-12-23 — BUG-020: the Worker waits, bounded, while the database is still empty; every other schema finding stays a refusal (owner decision 2026-12-23, P2; branch fix/bug-020-worker-empty-db-wait; SQL: two existing read-only statements reused verbatim, owner review SQL-REVIEW §95 / H32 pending)
+
+- **Before:** a Worker started before rab-api had created the schema (a platform that ignores `depends_on`, the
+  upgrade-with-data S11 case) logged in as soon as db-setup had stored crewflow_owner, read `core.migrations`, got
+  SQLSTATE 42P01 and refused: "the migration ledger could not be read". Under idle-quiet D a refusal is held for good, so
+  that Worker never started even after rab-api finished migrating. Not a disclosure: an availability gap that needed a
+  manual restart.
+- **Change:** `SchemaCompatibilityError` gains an optional `ledgerSqlState`, set only by `readLedgerNames`. The Worker's
+  schema wait (`rab-worker/src/core/runtime/schema-wait.ts`) waits only when BOTH hold: (1) `isLedgerAbsentError`: the
+  error is that unreadable-ledger refusal (gate `pending-migrations`, no findings) with `ledgerSqlState === '42P01'`; and
+  (2) the install-state classifier, run right after on the same connection, says EMPTY (no `core`, nothing foreign) or
+  BOOTSTRAP-PARTIAL (`core` owned by rab_owner with no relation, no ledger). If the classifier sees a ledger now (created
+  between the two reads), the check runs again at once, at most 3 times (security review F1); past that the original
+  refusal is thrown. A FOREIGN verdict, a classifier error, any other SQLSTATE (42501 on a ledger that exists, none), a
+  ledger with holes, unknown or newer names: all refused exactly as before.
+- **Bound:** `CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS`, whole seconds 0..600, default 600; it can only shorten the wait (601+,
+  signs, units, spaces refuse to start: `SchemaWaitConfigError`). 0 = no wait and the classifier is never called (F4). The
+  limit is a hard TOTAL from the first "still empty", on a monotonic clock held at module scope in `main.ts`, so a re-run of
+  the step after a transient error never restarts it (F3). Polling every 10 s, one "waiting" line, then the schema's normal
+  pending wait takes over once the ledger exists. At the limit: ONE refusal line
+  (`[worker-schema-wait] refused: the database is still empty after N s (CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS limit N s) …`),
+  `EmptyDatabaseWaitExpiredError` is in `REFUSAL_NAMES` (F2), and the Worker is held as for every other refusal.
+- **What it can not do:** the wait runs after the database identity step, so a declared deployment identity whose marker is
+  absent is refused there first; every boot gate (role, version, FORCE RLS, posture, identity, pending migrations, TLS)
+  still runs after the wait. No job, consumer, Redis client or pool exists while it waits. The Worker never migrates.
+- **SQL:** none new. The classifier step runs only `readCatalogFacts`, i.e. `CATALOG_FACTS_SQL` from `install-state.ts`
+  (pg_catalog only, read-only), text unchanged, on the Worker's own boot-gate connection; the ledger read is the existing
+  `readLedgerNames` statement. (Security review I1 of the implementation: the ledger is not read a second time.)
+- **Also:** `core/runtime/owner-password-wait.*` renamed `owner-login-wait.*` (Q27): the image check
+  `find / -name 'owner-password*'` (deploy-order-tests) stays exactly as it is and no longer matches compiled code.
+- **Tests:** `schema-wait.spec.ts` — the predicate (42P01 only; 42501, no SQLSTATE, findings, other gates, raw driver
+  errors are false), empty then migrated, the expiry line and its refusal classification, the shared clock across re-runs,
+  refusal at once for a ledger that cannot be read / a foreign database / a classifier error (decisions refuse, outages are
+  the step's transient retry, the clock kept), a verdict turning FOREIGN mid-wait, a limit that is not a multiple of the
+  poll, the F1 re-check budget, limit 0, shutdown, the env range; `classifyEmptyDatabase` over EMPTY, BOOTSTRAP-PARTIAL, a present ledger and five FOREIGN
+  shapes, reading only the catalog when there is no ledger; `waitForWorkerSchemaOn` never classifying at limit 0.
+
+```
+SECURITY TRADE-OFF (BUG-020-1): an empty database is waited for instead of refused
+Decision:   a 42P01 on the ledger read, confirmed EMPTY / BOOTSTRAP-PARTIAL by the classifier, is retried every 10 s for at
+            most 600 s in total (configurable downward only) before the Worker refuses.
+Reason:     owner decision 2026-12-23 (BUG-020): on a platform that ignores depends_on the Worker can start before rab-api
+            has created the schema; the held refusal then needed a manual restart.
+Risk:       a Worker pointed at the wrong, genuinely empty database waits up to 10 minutes before refusing.
+Mitigation: only an empty or bootstrap-only database qualifies; every foreign, unreadable, holed, ahead or unknown state is
+            refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
+Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
+```
