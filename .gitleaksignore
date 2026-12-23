@@ -55,7 +55,8 @@ ecca38cfd0e21cbcbc239963368db49f26fc54f1:packages/rab-server/src/engine/core-mod
 # name; this entry covers the commit that introduced the literal. Reviewed 2026-11-17.
 e07f065b3e932dff42c9f5110672f5adf21d2f55:packages/rab-server/src/database/postgres/__tests__/pg-ca-pem-parity.spec.ts:generic-api-key:21
 
-# Reviewed false positive (owner H30, 2026-12-23): shared 32-char test fixture key, test-only, also in 5 main specs;
-# not a credential.
+# Reviewed false positives (owner H30 + H36 pending, 2026-12-23), test-only, not credentials:
+# :144 = the shared 32-char test fixture key (also in 5 main specs, since 10-23);
+# :145 = a made-up "alternate app secret" (const ALTERNATE_APP) used by one assertion in this spec only, first added in 5f290eb52; never in any config, env, compose file or doc.
 5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:144
 5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:145
