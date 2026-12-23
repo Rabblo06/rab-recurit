@@ -15318,7 +15318,8 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   off delete nothing.
 - **Failure modes (fail closed, H19 rule 3):** Redis down, slow (150 ms command timeout, no offline queue), refusing (ACL)
   or erroring → a GET is a miss and the request takes the uncached PostgreSQL path (the lookup and the liveness statement
-  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed SET leaves the request uncached. A failed, skipped (in-flight cap) or
+  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed or timed-out SET leaves the request
+  uncached and deletes the entry again (best effort), so a half-applied MULTI never leaves an unindexed entry. A failed, skipped (in-flight cap) or
   savepoint-discarded delete is logged as a warning (kind and reason only, no key or id) and never turns a successful
   revoke into a failure. Warnings are throttled to one per 30 s per operation.
 - **Residual window:** an entry whose delete failed can live up to 60 s. During that time every request using it is still
@@ -15343,7 +15344,8 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   delete ALSO fails leaves a real HIT that PostgreSQL still refuses (401); Redis down for the revoke and the next request:
   the revoke commits and the request is refused by PostgreSQL, a live session is served (guard unit test with the real
   cache service over a dead Redis, including a read that times out, plus integration); the platform-admin revoke deletes
-  the demoted admin's entries after its UPDATE, and a refused or no-op revoke deletes nothing.
+  the demoted admin's entries after its commit (real cache service and after-commit publisher), and a refused, no-op or
+  rolled-back revoke (inspect-end or audit write failing after the hook) deletes nothing.
 
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 

@@ -263,6 +263,9 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
       }
       return true;
     } catch (error) {
+      // A MULTI that timed out on the client may still have applied the SET without its SADDs: take the entry out again too
+      // (best effort; bounded by the entry TTL and refused by PostgreSQL either way).
+      await this.redis.client.del(entry).catch(() => undefined);
       this.warnThrottled('set', error);
       return false;
     }

@@ -406,6 +406,26 @@ describe('UserSessionCacheService — Redis down: fail closed to the uncached pa
     }
   });
 
+  it('a MULTI that times out on the client (the SET may have applied without its SADDs) takes the entry out again too', async () => {
+    const { service, redis } = make();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const realMulti = redis.multi.bind(redis);
+    redis.multi = (() => {
+      const chain = realMulti();
+      chain.exec = async () => {
+        redis.strings.set(service.tokenEntryKey(hashOf('timeout')), JSON.stringify(projection())); // applied server-side, unindexed
+        throw new Error('Command timed out');
+      };
+      return chain;
+    }) as never;
+    try {
+      expect(await service.set(hashOf('timeout'), projection())).toBe(false);
+      expect(redis.strings.has(service.tokenEntryKey(hashOf('timeout')))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('a MULTI that fails after the SET may have landed takes the entry out again (never an unindexed entry)', async () => {
     const { service, redis } = make();
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
