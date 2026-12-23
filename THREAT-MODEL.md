@@ -14661,6 +14661,49 @@ Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equ
 event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
 `no-show-provisional`.
 
+## 2026-12-22 — BUG-009: audit_log → organisation is ON DELETE RESTRICT (P3; branch fix/bug-009-audit-log-restrict; core migration AuditLogOrganisationRestrict1786724410000; SQL PENDING OWNER REVIEW)
+
+### Before
+`core.audit_log.organisation_id → core.organisation(id)` was `ON DELETE CASCADE`: a hard delete of an organisation would
+erase its whole audit trail, which A11 keeps for 6 years and which is insert-only. No code path deletes an organisation
+today, and the delete already fails, but only by accident: an RI action runs as the referencing table's owner, and
+crewflow (owner of audit_log) has no DELETE on it, so the cascade stopped with 42501 "permission denied for table
+audit_log". A later owner change or grant would have made the cascade work silently.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as superuser)
+→ deletes an organisation that has audit rows → the delete is refused by the foreign key itself (23503; PostgreSQL 18
+reports `restrict_violation` 23001) and every audit row stays, whatever the grants.
+
+### Mechanism
+- New migration, the existing one untouched: the same-named constraint is dropped and re-added `ON DELETE RESTRICT NOT
+  VALID` in one short statement (ACCESS EXCLUSIVE on audit_log only for the swap), committed, then `VALIDATE CONSTRAINT`
+  in a second step (SHARE UPDATE EXCLUSIVE: audit inserts keep flowing while existing rows are checked). `transaction =
+  false`, listed in `NON_TRANSACTIONAL_MIGRATIONS`; `lock_timeout` 10 s; re-runnable (a no-op on the target state, a
+  half-applied NOT VALID constraint is validated on re-run); post-checks action, validation and shape; refuses to run
+  without crewflow authority. down() restores `ON DELETE CASCADE` the same way.
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change; the posture goldens hold no core foreign
+  key and are unchanged.
+
+### Residual risks (flagged, not decided here)
+- **R1:** with RESTRICT the RI check (`SELECT ... FOR KEY SHARE` on audit_log, as its owner) needs UPDATE, which crewflow
+  does not have, so with today's grants an organisation delete is refused with 42501 before 23503 can be raised, even for
+  an organisation with no audit rows. Today it is refused earlier still: `core.report_export_file` (owner rab_secure_owner,
+  no DELETE) stops every organisation delete with 42501. No organisation can be hard-deleted at all; an offboarding feature
+  needs an owner decision on retention first.
+- **R2:** other A11 6-year tables still `ON DELETE CASCADE` from `core.organisation` (attendance, attendance_correction,
+  attendance_break, attendance_sync_receipt, attendance_device_key, payroll_record, payroll_run, payroll_run_line,
+  payroll_run_event, payroll_adjustment, payroll_record_holiday_pay, payroll_calendar, payroll_calendar_period, payslip,
+  payslip_document, organisation_payroll_setting; also shift, shift_assignment, shift_report, shift_staff_review,
+  stored_file, report_export, report_export_file). Listed for the owner, not changed here.
+
+### Tests
+`rab-server/src/__tests__/integration/audit-log-organisation-restrict.integration.spec.ts`: the deployed constraint is the
+validated RESTRICT key; with the deployed grants the delete is refused and the audit rows stay; with the privilege walls
+granted back inside a rolled-back transaction the delete fails on the constraint (23503 / 23001) and the rows stay, while
+under down()'s CASCADE the same delete erases them (the regression); an organisation without audit rows still deletes;
+up() is a no-op on the deployed state; down()/up() round trip; refusal without authority.
+
 ## 2026-12-22 — BUG-008: provisional no-show counts read the Worker's flag again (P3; branch fix/bug-008-provisional-no-show-counts; read-only SQL, no migration; SQL PENDING OWNER REVIEW)
 
 ### Before
@@ -15317,6 +15360,50 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   `workspace-routing-every-replica.integration.spec.ts` (two replicas with their own Redis connections: block, cut-over and
   suspension each refused on the next request on both; the hazard shown before each clear). The integration suite also
   runs as the restricted `crewflow` Redis user (ci-worker `restricted-redis-acl`).
+## 2026-12-22 — Realtime R1: streams close when the gateway loses its Redis link, and nothing re-attaches after recovery (audit 2026-12-19 §4 R1, owner M4; branch fix/realtime-r1-redis-link-loss; no SQL)
+
+- **What:** `RealtimeSubscriber` (the ONE shared Pub/Sub connection per API instance) now tracks its link: `up` only
+  between ioredis `ready` and the next `close` / `end`, or a PING liveness probe that gets no answer within 5 s (every
+  15 s, only while a channel is subscribed). On a loss it drops every channel subscription of that link
+  (`autoResubscribe` off, the handler map cleared), increments `linkGeneration`, and fires every `onceLinkLost` listener
+  once. The SSE gateway completes every open stream from that listener; a keepalive tick on a stream whose link
+  generation changed completes it instead of writing `: keepalive`; while the link is down a new stream is refused with
+  503 `REALTIME_UNAVAILABLE` + `Retry-After: 5` before it opens (re-checked at subscribe time, as the caps are). Also: a
+  refused SUBSCRIBE no longer leaves a channel entry that later handlers join and then receive nothing on, and a second
+  handler on a channel waits for the first one's SUBSCRIBE reply. `REALTIME_ENABLED` stays off by default; no client
+  code changed.
+- **Actor → action → consequence closed:**
+  - Redis restarts, fails over, or the network drops the subscriber connection → before: every open stream stayed open,
+    the keepalive timer kept writing `: keepalive`, so all three clients' watchdogs believed the stream was healthy while
+    every event published meanwhile was lost (Pub/Sub keeps no backlog), and nothing told the client to re-fetch. Now the
+    streams end at once; the web, Flutter and iPhone clients treat an ended stream or a 5xx as a drop, reconnect with
+    their jittered 1 s to 30 s backoff and reconcile (re-fetch) after the reconnect.
+  - a user's session is revoked (or idles out, or a role changes) while the gateway has no Redis link → the stream can
+    never resume delivering to it: it was closed on the loss, its handler is never re-attached after recovery (no
+    autoResubscribe; a handler of an older generation cannot remove or join a newer one), and the client's reconnect is a
+    brand-new request through `JwtAuthGuard`, which refuses the revoked session (401). Every new stream after recovery
+    still runs the per-stream heartbeat re-check (session liveness, security vector, mobile JWT expiry).
+  - a half-open TCP link (no FIN or RST, behind a NAT or load balancer) → the socket never closes, so without the probe
+    the streams would look connected for hours. The unanswered PING counts as a loss and forces a fresh connection.
+- **Residual risks:**
+  - Events published during the outage are not replayed; clients recover them by re-fetching through the ordinary
+    authorised API (unchanged design: realtime is a hint, PostgreSQL is the truth).
+  - Detection of a half-open link takes up to 20 s (probe interval + timeout); a socket close is detected at once.
+  - A loss closes every stream on the instance together, so its clients reconnect within their backoff window together
+    (bounded by the per-instance, per-organisation and per-user caps; the reconnect-storm work is R3, separate).
+  - Logs carry the reason, counts and durations only; an ioredis error message goes through `maskRedisSecrets`. The
+    loss and the recovery are logged once each per outage, never per refused request.
+- **SQL:** none.
+- **Tests:** `realtime-subscriber.spec.ts` (19, unit: state machine, listeners, refused and in-flight SUBSCRIBE, probe,
+  masked logging), `realtime-gateway.controller.spec.ts` (+6, unit: 503 before and at subscribe, every stream completed
+  on a loss, keepalive generation guard, setup-time loss, heartbeat re-check after recovery),
+  `realtime-gateway.redis-link-loss.spec.ts` (3, real Redis with a server-side `CLIENT KILL TYPE pubsub`: streams closed
+  within 2 s, `PUBSUB NUMSUB` 0 after recovery, the closed stream gets nothing, a new stream receives; heartbeat closes a
+  session revoked during the outage; unreachable Redis is a 503), `realtime-redis-link-loss.integration.spec.ts` (whole
+  app, real PostgreSQL and Redis: the revoked cookie session's reconnect is 401, a live Bearer session reconnects and
+  receives), and the worker's `realtime-outbox-publisher.integration.spec.ts` test 11 now asserts the new contract (a
+  re-subscription after the reconnect receives, the old handler never does). Both real-Redis suites run in ci-worker's
+  restricted-redis-acl job too, as the `crewflow` user; their CLIENT KILL goes through the CI-only `citest` user.
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 
 - **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and
