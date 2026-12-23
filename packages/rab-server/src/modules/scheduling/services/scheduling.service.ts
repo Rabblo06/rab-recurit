@@ -5,6 +5,7 @@ import { SENT_SHIFT_VIEW_SQL, sentShiftsPageAndCountsSql } from './sent-shifts-s
 import { ListSentShiftsDto, SentShiftView } from '../dto/list-sent-shifts.dto';
 import { isJobRoleInScope } from '../utils/job-role-scope';
 import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
+import { utcDayRange } from '../utils/utc-day-range';
 import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
 import { resolveVenueOfferStatus } from '../../offer/services/venue-offer-presentation';
@@ -1697,6 +1698,8 @@ export class SchedulingService {
       // Phase C1: offset (`page`) or keyset (`cursor`) over `created_at DESC, id DESC` — `id` is the tie-breaker this
       // order lacked (two requests created in the same instant could repeat or vanish across offset pages).
       const after = decodeOptionalKeysetCursor(dto.cursor);
+      // BUG-006: the shift-date filter, checked here too (a 400 for a direct call with a bad day, never a database error).
+      const shiftDays = utcDayRange(dto.shiftDateFrom, dto.shiftDateTo);
       const qb = manager
         .createQueryBuilder(Shift, 'shift')
         .innerJoin(Venue, 'v', 'v.id = shift.venueId')
@@ -1724,6 +1727,10 @@ export class SchedulingService {
           { q: toIlikePattern(dto.q.trim()) },
         );
       }
+      // BUG-006: inclusive UTC days on the shift's start, as the browser used to filter its first page (and as /offers does).
+      // Before the count, so `total` is the filtered list's.
+      if (shiftDays.from) qb.andWhere('shift.startsAt >= :shiftDayFrom', { shiftDayFrom: shiftDays.from });
+      if (shiftDays.toExclusive) qb.andWhere('shift.startsAt < :shiftDayToExclusive', { shiftDayToExclusive: shiftDays.toExclusive });
 
       const total = await qb.getCount();
       const { skip, take } = keysetSkipTake(dto);
