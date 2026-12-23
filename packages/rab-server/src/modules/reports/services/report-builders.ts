@@ -2,6 +2,7 @@ import { haversineDistanceMeters, REPORT_EXPORT_MAX_BYTES, ReportKey, ReportKeyT
 import { EntityManager } from 'typeorm';
 
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { noShowFlagKeySql, provisionalNoShowSql } from '../../attendance/services/no-show-policy';
 import { FieldPolicy } from '../../identity/member-access/field-policy.service';
 import { buildPayrollRunCsv, csvCell, loadPayrollRunView } from '../../payroll/services/payroll-run.service';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
@@ -173,16 +174,25 @@ async function attendanceExceptions(m: EntityManager, job: ReportExportJob, opti
   const { start, end } = assignmentTimeSql('sa', 's');
   const out: Array<{ at: Date; venue: string; staff: string; ref: string; type: string; detail: string }> = [];
 
+  // BUG-008: every `no_show` seat (reviewed → confirmed, else not yet reviewed) plus, since BUG-004, every still-unresolved
+  // `confirmed` seat the Worker flagged (`provisionalNoShowSql`, not yet reviewed). The flag key is a fenced column.
   let q = sqlParams();
   const noShows: Array<{ at: Date; venue: string; first_name: string; last_name: string; staff_ref: string | null; reviewed: boolean }> = withinRows(await m.query(
     // sql-injection-reviewed: table names from businessTables, fragments are code constants; every value is a bound $n parameter.
-    `SELECT ${start} AS at, v.name AS venue, u.first_name, u.last_name, sp.staff_ref, sa.attendance_reviewed_at IS NOT NULL AS reviewed
-       FROM ${t.shift_assignment} sa
-       JOIN ${t.shift} s ON s.id = sa.shift_id
-       JOIN ${t.venue} v ON v.id = s.venue_id
-       JOIN ${t.staff_profile} sp ON sp.id = sa.staff_profile_id
-       JOIN core."user" u ON u.id = sp.user_id
-      WHERE ${staffScope(job, q)} AND sa.status = 'no_show' AND ${periodAndVenue(job, q, start)}
+    `SELECT n.at, n.venue, n.first_name, n.last_name, n.staff_ref, n.attendance_reviewed_at IS NOT NULL AS reviewed
+       FROM (
+         SELECT ${start} AS at, v.name AS venue, u.first_name, u.last_name, sp.staff_ref,
+                sa.organisation_id, sa.status, sa.attendance_reviewed_at,
+                ${noShowFlagKeySql('sa', t.attendance)} AS no_show_key
+           FROM ${t.shift_assignment} sa
+           JOIN ${t.shift} s ON s.id = sa.shift_id
+           JOIN ${t.venue} v ON v.id = s.venue_id
+           JOIN ${t.staff_profile} sp ON sp.id = sa.staff_profile_id
+           JOIN core."user" u ON u.id = sp.user_id
+          WHERE ${staffScope(job, q)} AND sa.status IN ('no_show', 'confirmed') AND ${periodAndVenue(job, q, start)}
+         OFFSET 0
+       ) n
+      WHERE n.status = 'no_show' OR ${provisionalNoShowSql('n')}
       ${LIMIT}`,
     q.params,
   ));

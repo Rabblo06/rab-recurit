@@ -14661,6 +14661,46 @@ Existing worker specs were updated to the flag-only outcome: `dq4-shift-scan-equ
 event for S3), `worker-event-idempotency`, `worker-operations-abuse-cases`, `dq4b-timer-triggers` and
 `no-show-provisional`.
 
+## 2026-12-22 — BUG-008: provisional no-show counts read the Worker's flag again (P3; branch fix/bug-008-provisional-no-show-counts; read-only SQL, no migration; SQL PENDING OWNER REVIEW)
+
+### Before
+Since BUG-004 the Worker flags a late seat with the completed `no-show:<assignment>` worker event and leaves it
+`confirmed`. Three reads still counted a provisional no-show as `status = 'no_show'` without a manager review, so a
+flagged seat was invisible to them (accepted temporarily as BUG-004 R3):
+- the AI attendance summary (`AttendanceService.assistantAttendanceSummary`, `noShows.provisional`);
+- the shift vacancy read (`loadShiftVacancy`, `provisionalNoShows`, shown on the venue offer pipeline's replacement panel);
+- the attendance-exceptions export (`report-builders.ts`, the "No-show / Not yet reviewed" rows).
+
+### Actor → action → consequence closed
+A manager reading these figures no longer sees 0 provisional no-shows while the Worker has flagged seats, so an unresolved
+absence is not hidden from the summary, the replacement panel or the exported exceptions report.
+
+### Mechanism
+- One definition (`no-show-policy.ts`): `noShowFlagKeySql` selects the flag key inside a fenced derived table (`OFFSET 0`)
+  and only for a seat that is still `confirmed`, has no Check In and no attendance row; `provisionalNoShowSql` is "legacy
+  unreviewed `no_show`" OR "flag key present AND a `completed` worker event with that key in the same organisation".
+- Read-only. No permission, scope, status or vacancy rule changes: `occupiedSeatSql`, `vacancyFromCounts` and the
+  callers' guards, permission re-checks and scope predicates are untouched.
+- Tenant isolation, layered: the seat side keeps its RLS and the callers' scope predicates; the worker_event side is under
+  worker_event's FORCE RLS (organisation + workspace) and the statement repeats `we.organisation_id = <seat organisation>`.
+  Another organisation's ledger row carrying this seat's key never counts (tested).
+- The non-leakproof `'no-show:' || id::text` is a column of the fenced table, so the worker_event probe is a leakproof
+  `text = text` on `worker_event_event_key_key` under RLS (the §85.5a pattern), not a scan of the organisation's ledger.
+
+### Residual risks (flagged, not decided here)
+- **R1:** terminal worker events are purged after `OUTBOX_RETENTION_WORKER_EVENT_DAYS` (default 30). A flagged seat left
+  unresolved for longer than that drops out of these counts and the report (the seat itself stays unresolved for shift
+  completion). Owner decision needed if older periods must keep it.
+- **R2:** a Check In after the flag resolves it for these counts (the Worker's own flag condition). Business rule to confirm.
+- **R3:** other no-show figures still read the seat status only (shift report list `noShows`, sent-shifts `offerCounts.noShow`,
+  the venue board's ATTENDANCE MISSING lane); unchanged here and listed for the owner.
+
+### Tests
+`rab-server/src/__tests__/integration/provisional-no-show-counts.integration.spec.ts` (runtime login, RLS, real statements):
+a flagged unresolved seat and a legacy unreviewed `no_show` count as provisional; attendance, a Check In, a cancelled flag
+or no flag do not; another organisation's ledger row with this seat's key never counts; another organisation sees only its
+own; no tenant context → 0 everywhere and no ledger row readable.
+
 ## Backend speed sweep SW-structure: three per-workspace scan indexes through workspace structure level 31 (branch perf/sw-workspace-indexes, 2026-12-18; owner approval 2026-12-18 item 3; core migration WorkspaceScanIndexes1786724360000 + workspace step 0.8.0_WorkspaceScanIndexes_1786724360000, release 0.8.0 only)
 - **What changed.** Three partial indexes on every workspace schema, all keyed on constants, never on `now()`:
   `shift_live_ends_idx` `shift (ends_at) WHERE status NOT IN ('cancelled','completed')` (SW-4, the windowed Worker scans),
@@ -15268,3 +15308,27 @@ Owner answers WB1-WB3 (OWNER-ANSWERS-AUDIT-2026-12-19) and L4 (the Worker adds `
   sign-out clears it. `Clear-Site-Data` is not honoured by every browser (older Safari); there, `private, no-cache`
   answers stay in the disk cache until evicted. A new route that returns personal data needs a prefix added to
   `NO_STORE_ROUTE_PREFIXES`; nothing enforces that automatically.
+
+## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
+
+- **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and
+  applied its "Shift date" filter in the browser. A venue request beyond the first 50 never appeared, so an Internal
+  Manager could miss a Venue Manager's request waiting for approval. Not a disclosure: a correctness gap in what the
+  manager is shown.
+- **Change:** `ListVenueOffersDto` gains `shiftDateFrom` / `shiftDateTo` (optional `YYYY-MM-DD`, inclusive UTC days on
+  `shift.starts_at`, the same day basis as `GET /offers`). `SchedulingService.listVenueOffers` adds them as two
+  parameterised `AND` predicates after every existing condition, before the count. The page sends them with an explicit
+  `limit` and walks the existing keyset cursor ("Load more venue requests"); no date is filtered in the browser.
+- **Layers, all unchanged and still in front of the new predicates:** guard (`STAFFING_REQUEST_APPROVE`,
+  `ManagerApplication`) → service (`assertFlagTx` re-check) → org scope (`shift.organisation_id` from the verified
+  session, never the client) → RLS (`shift_tenant` on the runtime login) → the workspace schema. The filter can only
+  narrow; it cannot widen any of them.
+- **Input:** both dates are validated in the DTO (`@Matches(YYYY-MM-DD)` + strict ISO date) and again in the service
+  (`utcDayRange`, so a job / CLI / service call gets a 400, never a database error for `2026-02-30` or year 0000).
+  Unknown fields (`organisationId`, `workspaceId`, a raw `status`) stay a 400 (`forbidNonWhitelisted`); `limit` stays
+  capped at 200 (400 above). A cursor from another tenant is only an ordering bound.
+- **Compatibility:** a caller that sends neither date (Venue Offers, Up Next) runs byte-identical SQL to before.
+- **Tests:** `bug-006-venue-requests-date-paging.integration.spec.ts` (day boundaries, exactly 50 / 51 / last page by
+  cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
+  never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
+  `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
