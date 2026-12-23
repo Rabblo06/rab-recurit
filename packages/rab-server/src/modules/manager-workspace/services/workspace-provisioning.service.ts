@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
+import { WorkspaceMetadataCacheService } from '../../../engine/core-modules/entity-cache/workspace-metadata-cache.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceHostResolverService } from '../../../engine/core-modules/workspace-host/workspace-host-resolver.service';
@@ -90,6 +91,7 @@ export class WorkspaceProvisioningService {
     private readonly auditService: AuditService,
     private readonly entityCache: CoreEntityCacheService,
     private readonly hostResolver?: WorkspaceHostResolverService,
+    private readonly workspaceMetadataCache?: WorkspaceMetadataCacheService,
   ) {}
 
   async provisionOwnWorkspace(ctx: AuthContext, workspaceId: string): Promise<WorkspaceProvisioningOutcome> {
@@ -163,6 +165,9 @@ export class WorkspaceProvisioningService {
       // Wave 3 lane H (C13): the label just became routable (READY) or stayed unroutable (FAILED) - drop its (possibly
       // negative) cached host answer so the workspace host resolves at once.
       await this.hostResolver?.invalidateLabels(subdomain);
+      // C2 (TO-5): the registry row's lifecycle changed (READY, or a retry that ended FAILED); drop any cached schema
+      // resolution of this workspace so no replica routes from a resolution read before this commit. Best-effort.
+      await this.workspaceMetadataCache?.invalidate(workspaceId);
     }
     return outcome;
   }

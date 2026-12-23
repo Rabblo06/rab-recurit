@@ -2,15 +2,57 @@ import { HttpException, HttpStatus, MessageEvent } from '@nestjs/common';
 
 import { SecurityVersionVector } from '../auth/services/security-version.service';
 import { RealtimeConnectionRegistryService } from './realtime-connection-registry.service';
-import { REALTIME_CAP_RETRY_AFTER_SECONDS, RealtimeGatewayController, realtimeKeepaliveMs } from './realtime-gateway.controller';
+import { REALTIME_CAP_RETRY_AFTER_SECONDS, REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS, RealtimeGatewayController, realtimeKeepaliveMs } from './realtime-gateway.controller';
+import { realtimeUserChannel } from './realtime-envelope';
+import { RealtimeLinkDownError, RealtimeLinkLostListener, RealtimeMessageHandler } from './realtime-subscriber';
 
 const VECTOR: SecurityVersionVector = { sessionVersion: 1, userVersion: 1, rolePermissionVersion: 1, workspaceMembershipVersion: 1, platformAdminVersion: 1, organisationVersion: 1, permissionOverrideFingerprint: '0-0', roleWideCatalogueFingerprint: '0-0' };
+
+/** The gateway's view of `RealtimeSubscriber` (R1: link state, generation, once-per-loss listeners), driven by the test. */
+function fakeLinkSubscriber() {
+  const listeners = new Set<RealtimeLinkLostListener>();
+  const handlers = new Map<string, Set<RealtimeMessageHandler>>();
+  const fake = {
+    linkUp: true,
+    linkGeneration: 0,
+    listenerCount: () => listeners.size,
+    subscribe: jest.fn(async (channel: string, handler: RealtimeMessageHandler): Promise<void> => {
+      if (!fake.linkUp) throw new RealtimeLinkDownError();
+      handlers.set(channel, (handlers.get(channel) ?? new Set()).add(handler));
+    }),
+    unsubscribe: jest.fn(async (channel: string, handler: RealtimeMessageHandler): Promise<void> => {
+      handlers.get(channel)?.delete(handler);
+    }),
+    onceLinkLost: jest.fn((listener: RealtimeLinkLostListener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }),
+    /** What RealtimeSubscriber does on a loss: down, next generation, every handler dropped, every listener once. */
+    loseLink: () => {
+      fake.linkUp = false;
+      fake.linkGeneration += 1;
+      handlers.clear();
+      const fired = [...listeners];
+      listeners.clear();
+      for (const listener of fired) listener('connection_closed');
+    },
+    restoreLink: () => {
+      fake.linkUp = true;
+    },
+    deliver: (channel: string, envelope: Record<string, unknown>) => {
+      for (const handler of handlers.get(channel) ?? []) handler(envelope as never, channel);
+    },
+  };
+  return fake;
+}
 
 function controllerWith(env: Record<string, unknown>, registry: Partial<RealtimeConnectionRegistryService> = new RealtimeConnectionRegistryService()) {
   const tenantContext = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => fn({})) };
   const securityVersion = { readVector: jest.fn(async () => VECTOR) };
   const sessionValidity = { assertActiveReadOnly: jest.fn(async () => undefined) };
-  const subscriber = { subscribe: jest.fn(async () => undefined), unsubscribe: jest.fn(async () => undefined) };
+  const subscriber = fakeLinkSubscriber();
   const controller = new RealtimeGatewayController(
     { get: (key: string) => env[key] } as any,
     tenantContext as any,
@@ -20,7 +62,7 @@ function controllerWith(env: Record<string, unknown>, registry: Partial<Realtime
     registry as any,
     { subscriber } as any,
   );
-  return { controller, registry, subscriber };
+  return { controller, registry, subscriber, sessionValidity };
 }
 
 function requestFor(userId = 'u-1', organisationId = 'o-1') {
@@ -37,7 +79,7 @@ function requestFor(userId = 'u-1', organisationId = 'o-1') {
 const ENABLED = { REALTIME_ENABLED: true, REALTIME_MAX_CONNECTIONS_PER_USER: 2, NODE_ENV: 'test', REALTIME_HEARTBEAT_INTERVAL_MS: 30_000 };
 
 const flush = async () => {
-  for (let i = 0; i < 5; i++) await Promise.resolve();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
 };
 
 describe('RealtimeGatewayController.stream', () => {
@@ -234,6 +276,118 @@ describe('RealtimeGatewayController.stream', () => {
       jest.advanceTimersByTime(60_000);
       await flush();
       expect(seen.filter((m) => m.comment === 'keepalive')).toHaveLength(2); // timer cleared on teardown
+    });
+  });
+
+  describe('R1 — the subscriber loses its Redis link', () => {
+    const channel = realtimeUserChannel('test', 'u-1');
+    const envelope = (eventId: string) => ({ version: 1, eventId, type: 'offer.sent', organisationId: 'o-1', workspaceId: null, targetUserId: 'u-1', entityId: 'e-1', occurredAt: new Date().toISOString() });
+    const thrownBy = (fn: () => unknown): unknown => {
+      try {
+        fn();
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+
+    it('while the link is down a new stream is refused with 503 + Retry-After before it opens; nothing is registered', () => {
+      const { controller, registry, subscriber } = controllerWith(ENABLED);
+      subscriber.loseLink();
+      const req = requestFor();
+      const refused = thrownBy(() => controller.stream(req));
+      expect(refused).toBeInstanceOf(HttpException);
+      expect((refused as HttpException).getStatus()).toBe(HttpStatus.SERVICE_UNAVAILABLE);
+      expect((refused as HttpException).getResponse()).toMatchObject({ code: 'REALTIME_UNAVAILABLE' });
+      expect(req.sentHeaders['retry-after']).toBe(String(REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS));
+      expect((registry as RealtimeConnectionRegistryService).size).toBe(0);
+      expect(subscriber.subscribe).not.toHaveBeenCalled();
+    });
+
+    it('a link lost between the handler and the subscription is a 503 at subscribe time, never an empty 200 stream', () => {
+      const { controller, registry, subscriber } = controllerWith(ENABLED);
+      const stream = controller.stream(requestFor()); // the handler saw a live link
+      subscriber.loseLink();
+      let error: unknown;
+      stream.subscribe({ error: (e) => (error = e) }).unsubscribe();
+      expect((error as HttpException).getStatus()).toBe(HttpStatus.SERVICE_UNAVAILABLE);
+      expect((registry as RealtimeConnectionRegistryService).size).toBe(0);
+    });
+
+    it('every open stream is completed at once on a loss, its slot freed; after recovery only a NEW stream receives events', async () => {
+      const { controller, registry, subscriber } = controllerWith(ENABLED);
+      const oldSeen: MessageEvent[] = [];
+      let oldCompleted = false;
+      const oldSub = controller.stream(requestFor()).subscribe({ next: (m) => oldSeen.push(m), complete: () => (oldCompleted = true) });
+      const otherSub = controller.stream(requestFor('u-2')).subscribe();
+      await flush();
+      subscriber.deliver(channel, envelope('before'));
+      expect(oldSeen.map((m) => m.id).filter(Boolean)).toEqual(['before']);
+      expect((registry as RealtimeConnectionRegistryService).size).toBe(2);
+
+      subscriber.loseLink();
+      expect(oldCompleted).toBe(true);
+      expect((registry as RealtimeConnectionRegistryService).size).toBe(0);
+      expect(subscriber.listenerCount()).toBe(0);
+
+      subscriber.restoreLink();
+      const newSeen: MessageEvent[] = [];
+      const newSub = controller.stream(requestFor()).subscribe((m) => newSeen.push(m));
+      await flush();
+      subscriber.deliver(channel, envelope('after'));
+      expect(newSeen.map((m) => m.id).filter(Boolean)).toEqual(['after']);
+      expect(oldSeen.map((m) => m.id).filter(Boolean)).toEqual(['before']); // the closed stream never hears of it
+      [oldSub, otherSub, newSub].forEach((s) => s.unsubscribe());
+    });
+
+    it('a keepalive never vouches for a dead subscription: a tick after the link generation changed completes the stream instead', async () => {
+      jest.useFakeTimers();
+      const { controller, subscriber } = controllerWith(ENABLED);
+      const seen: MessageEvent[] = [];
+      let completed = false;
+      const sub = controller.stream(requestFor()).subscribe({ next: (m) => seen.push(m), complete: () => (completed = true) });
+      await flush();
+      // A loss whose listener never reached this stream (defence in depth): only the generation moved on.
+      subscriber.linkGeneration += 1;
+      jest.advanceTimersByTime(25_000);
+      await flush();
+      expect(completed).toBe(true);
+      expect(seen.filter((m) => m.comment === 'keepalive')).toHaveLength(0);
+      sub.unsubscribe();
+    });
+
+    it('a link lost while the stream is still setting up completes it, with no `connected` comment and no error log', async () => {
+      const { controller, subscriber } = controllerWith(ENABLED);
+      subscriber.subscribe.mockImplementationOnce(async () => {
+        subscriber.loseLink();
+        throw new RealtimeLinkDownError();
+      });
+      const errorLog = jest.spyOn((controller as unknown as { logger: { error: () => void } }).logger, 'error').mockImplementation(() => undefined);
+      const seen: MessageEvent[] = [];
+      let completed = false;
+      controller.stream(requestFor()).subscribe({ next: (m) => seen.push(m), complete: () => (completed = true) });
+      await flush();
+      expect(completed).toBe(true);
+      expect(seen).toEqual([]);
+      expect(errorLog).not.toHaveBeenCalled();
+    });
+
+    it('after recovery the per-stream security re-check still runs: a session revoked during the outage closes the new stream at its first heartbeat', async () => {
+      jest.useFakeTimers();
+      const { controller, subscriber, sessionValidity } = controllerWith(ENABLED);
+      subscriber.loseLink();
+      subscriber.restoreLink();
+      const seen: MessageEvent[] = [];
+      let completed = false;
+      const sub = controller.stream(requestFor()).subscribe({ next: (m) => seen.push(m), complete: () => (completed = true) });
+      await flush();
+      sessionValidity.assertActiveReadOnly.mockRejectedValue(new Error('session revoked'));
+      jest.advanceTimersByTime(30_000);
+      await flush();
+      expect(completed).toBe(true);
+      subscriber.deliver(channel, envelope('late'));
+      expect(seen.filter((m) => m.id)).toEqual([]);
+      sub.unsubscribe();
     });
   });
 });
