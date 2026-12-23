@@ -140,19 +140,23 @@ function problemsWith(edits = {}, moreFiles = {}) {
 test('DENIAL: each forbidden form fails in each real covered file', () => {
   assert.deepEqual(problemsWith(), []);
   const forms = ['+client|kill', '+client', '+@admin', '+@dangerous', '+@all', 'allcommands'];
+  // After the crewflow user's last rule (-client|setinfo), as a later rule.
+  const composeInject = (form) => (t) => {
+    const lines = t.split('\n');
+    const user = lines.findIndex((l) => l.trim() === '- crewflow');
+    const at = lines.findIndex((l, i) => i > user && l.trim() === "- '-client|setinfo'");
+    lines.splice(at + 1, 0, lines[at].replace("'-client|setinfo'", `'${form}'`));
+    return lines.join('\n');
+  };
   const inject = {
-    // After the crewflow user's last rule (-client|setinfo), as a later rule.
-    'packages/rab-docker/docker-compose.production.yml': (form) => (t) => {
-      const lines = t.split('\n');
-      const user = lines.findIndex((l) => l.trim() === '- crewflow');
-      const at = lines.findIndex((l, i) => i > user && l.trim() === "- '-client|setinfo'");
-      lines.splice(at + 1, 0, lines[at].replace("'-client|setinfo'", `'${form}'`));
-      return lines.join('\n');
-    },
+    'packages/rab-docker/docker-compose.production.yml': composeInject,
+    'packages/rab-docker/docker-compose.external-db.yml': composeInject,
     'packages/rab-docker/env/redis-users.acl.example': (form) => (t) => t.replace(/^(user crewflow .*)$/m, `$1 ${form}`),
     'packages/rab-docker/digitalocean/env/redis-users.acl.example': (form) => (t) => t.replace(/^(user crewflow .*)$/m, `$1 ${form}`),
     'packages/rab-docker/staging/rehearsal/run-image-rehearsal.cjs': (form) => (t) => t.replace("-client|setinfo';", `-client|setinfo ${form}';`),
   };
+  // Every covered file is injected: a file added to COVERED without a denial case here fails.
+  assert.deepEqual(Object.keys(inject).sort(), COVERED.map((c) => c.file).sort());
   for (const [file, edit] of Object.entries(inject)) {
     for (const form of forms) {
       const problems = problemsWith({ [file]: edit(form) });
