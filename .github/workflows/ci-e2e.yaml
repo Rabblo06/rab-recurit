@@ -196,7 +196,9 @@ jobs:
         with:
           name: playwright-results-live
           path: test-results/e2e-live/
-          retention-days: 14
+          # Owner Q12 (2026-12-22): 3 days. A failed run's trace records the run's random E2E password (CI masks it in
+          # logs only); the stack it opens is torn down with the job.
+          retention-days: 3
           if-no-files-found: ignore
       - uses: ./.github/actions/save-cache
         if: always()
