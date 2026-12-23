@@ -422,7 +422,7 @@ final class VMEventRefreshTests: XCTestCase {
         store.applyRealtime(["attendance.changed"])
         await waitUntil { self.reportReads(after: before) == 2 }
         store.applyRealtime(["attendance.changed"])
-        XCTAssertEqual(store.eventGate.waiting, [.reports], "owed a trailing refresh")
+        XCTAssertEqual(store.eventGate.waiting, [.reports, .shifts], "owed a trailing refresh")
         await waitUntil { clock.pending == 1 }
 
         // Pull-to-refresh 1 s later: immediate, unmarked, whatever the gate holds.
@@ -433,7 +433,7 @@ final class VMEventRefreshTests: XCTestCase {
         XCTAssertTrue(ownReads.contains { kind($0) == "capabilities" }, "the full refresh ran now, not after the gap")
         XCTAssertTrue(ownReads.allSatisfy { $0.value(forHTTPHeaderField: Self.header) == nil }, "the person's own read")
 
-        XCTAssertEqual(store.eventGate.waiting, [.reports], "the owed refresh is never dropped")
+        XCTAssertEqual(store.eventGate.waiting, [.reports, .shifts], "the owed refresh is never dropped")
         let trailing = server.requests.count
         clock.advance(4)
         await waitUntil { self.reportReads(after: trailing) == 2 }
