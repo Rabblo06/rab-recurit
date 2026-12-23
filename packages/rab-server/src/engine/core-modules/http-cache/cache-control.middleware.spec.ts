@@ -79,6 +79,16 @@ describe('routeCacheControl / finalCacheControl (H24 policy)', () => {
     `/rest/v1/venue-managers/${ID}/reset-password`,
     '/rest/v1/org-admin/venue-managers',
     '/rest/v1/members',
+    '/rest/v1/workspace',
+    '/rest/v1/roles',
+    '/rest/v1/ai/settings/model-policy',
+    '/rest/v1/audit-logs',
+    `/rest/v1/timeline/payroll-records/${ID}`,
+    `/rest/v1/venues/${ID}/role-rates`,
+    // Express matches routes case-insensitively, so the class is decided on the lower-cased path.
+    '/rest/v1/Payroll/period',
+    '/rest/v1/AUTH/me',
+    `/rest/v1/Staff/${ID}`,
   ])('%s → no-store', (path) => {
     expect(routeCacheControl(path)).toBe(NO_STORE);
     expect(finalCacheControl({ url: path, status: 200, setsCookie: false, handlerValue: PRIVATE_NO_CACHE })).toBe(NO_STORE);
@@ -98,8 +108,10 @@ describe('routeCacheControl / finalCacheControl (H24 policy)', () => {
     `/rest/v1/timeline/shifts/${ID}`,
     '/rest/v1/public/workspace-host',
     '/rest/v1/staffing',
-    '/rest/v1/workspace',
+    '/rest/v1/workspaces-public',
     '/rest/v1/administration',
+    `/rest/v1/venues/${ID}`,
+    '/rest/v1/ai/conversations',
   ])('polled and other data %s → private, no-cache', (path) => {
     expect(routeCacheControl(path)).toBe(PRIVATE_NO_CACHE);
   });

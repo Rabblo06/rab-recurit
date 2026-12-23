@@ -15287,10 +15287,13 @@ before: hashed static files are cached long-term, and index.html is no-cache."
   `no-store` on every route under `NO_STORE_ROUTES` (each prefix and every path below it): `/auth` (sign-in, sign-out,
   refresh, identity, MFA and step-up, set / forgot / reset password, OAuth, login handoff), `/invitations` and
   `/member-invitations` (first password), `/profile`, `/email-change`, `/push/devices` (account settings),
-  `/workspace/security` (security settings), `/admin` (admin settings and the platform admin panel), `/payroll`,
-  `/reports` (timesheet, attendance and payroll exports), `/attendance`, `/timeline/attendance`, `/staff`,
+  `/workspace` (workspace settings, including `/workspace/security`), `/roles`, `/ai/settings`, `/audit-logs`, `/admin`
+  (admin settings and the platform admin panel), `/payroll`, `/timeline/payroll-records`, `/reports` (timesheet,
+  attendance and payroll exports), `/attendance`, `/timeline/attendance`, `/staff`,
   `/timeline/staff`, `/staff-documents`, `/files`, `/time-off`, `/me/time-off`, `/managers`, `/venue-managers`,
-  `/org-admin/venue-managers`, `/members` (personal details); also on every response that sets a cookie, every status
+  `/org-admin/venue-managers`, `/members` (personal details); any path with a `role-rates` (pay rates),
+  `reset-password` or `mfa` segment under any prefix; the class is decided on the lower-cased path, because Express
+  matches routes case-insensitively (`/rest/v1/Payroll` reaches the payroll handler); also on every response that sets a cookie, every status
   400 and above (guards, Nest's 404 for an unknown route, the exception filter, a body the JSON parser refuses) and any
   path outside `/rest/v1`. Everything else is `private, no-cache`, with Express's ETag on every JSON body (and the
   notification routes' own tag, #439), so a browser or app revalidates and an unchanged answer is a 304. There is no
@@ -15335,7 +15338,8 @@ before: hashed static files are cached long-term, and index.html is no-cache."
   `Offers.venuePoll.spec.tsx`.
 - **Residual:** (1) the API no-store list is by route prefix: a new route with personal data outside it gets
   `private, no-cache` until a prefix is added (the browser may keep it until sign-out clears it). Lists that show
-  names but are not on the owner's list (shifts, offers, venue offers, audit log, search) are `private, no-cache`.
+  names but are not on the owner's list (shifts, offers, venue offers, search, AI conversations) are
+  `private, no-cache`.
   (2) The page-route rules are case-sensitive while React Router matches case-insensitively, so `/Payroll` gets
   `no-cache` (the same static shell; no data is in it). (3) The Vercel config (`packages/rab-front/vercel.json`, the
   temporary deploy, out of scope) and the Vite dev server set no H24 headers. (4) A Cloudflare zone setting (Browser

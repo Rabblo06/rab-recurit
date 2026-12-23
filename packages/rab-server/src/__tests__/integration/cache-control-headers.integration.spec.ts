@@ -84,6 +84,10 @@ describeIfDb('H24: Cache-Control of every API response', () => {
     '/rest/v1/managers',
     '/rest/v1/members',
     '/rest/v1/time-off',
+    '/rest/v1/workspace',
+    '/rest/v1/roles',
+    '/rest/v1/audit-logs',
+    '/rest/v1/Payroll/runs',
   ])('no-store list: authenticated %s → no-store', async (path) => {
     const res = await get(path);
     expect(res.status).toBeLessThan(500);

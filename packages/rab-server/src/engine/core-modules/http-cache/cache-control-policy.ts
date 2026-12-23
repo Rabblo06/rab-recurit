@@ -34,12 +34,16 @@ export const NO_STORE_ROUTES: readonly { prefix: string; why: string }[] = [
   { prefix: '/profile', why: "account settings: the signed-in person's own profile, sessions and devices" },
   { prefix: '/email-change', why: 'account settings: email change' },
   { prefix: '/push/devices', why: "account settings: the person's registered devices" },
-  { prefix: '/workspace/security', why: 'security settings: the workspace sign-in and MFA policy' },
+  { prefix: '/workspace', why: 'admin settings: the workspace settings, including its sign-in and MFA policy (/workspace/security)' },
+  { prefix: '/roles', why: 'admin settings: roles and their permissions' },
+  { prefix: '/ai/settings', why: "admin settings: the organisation's AI model, instructions and assistant settings" },
+  { prefix: '/audit-logs', why: 'admin: the audit log (who did what, from which address)' },
   { prefix: '/admin', why: 'admin settings: the platform admin panel, organisations, their settings and security, users, audit, queues' },
   { prefix: '/payroll', why: 'payroll: runs, records, the payroll month, exports, payslips and statements, adjustments, holiday pay' },
   { prefix: '/reports', why: 'timesheets: attendance, hours and payroll exports and their download links' },
   { prefix: '/attendance', why: 'attendance: clock-in/out, history, shift reports and attendance reviews' },
   { prefix: '/timeline/attendance', why: "attendance: one attendance record's history" },
+  { prefix: '/timeline/payroll-records', why: "payroll: one payroll record's history" },
   { prefix: '/staff', why: 'staff personal details: profiles, contact details, reviews, pay rates, time off, password reset' },
   { prefix: '/timeline/staff', why: "staff personal details: one staff member's history" },
   { prefix: '/staff-documents', why: "staff personal details: a staff member's own documents and the document requirements" },
@@ -52,8 +56,16 @@ export const NO_STORE_ROUTES: readonly { prefix: string; why: string }[] = [
   { prefix: '/members', why: 'personal details of workspace members' },
 ];
 
+/**
+ * Path segments that are no-store under ANY prefix: pay rates (`/venues/:id/role-rates`, `/staff/:id/role-rates`),
+ * password reset of another account (`/managers/:id/reset-password`, ...) and MFA (`/admin/users/:id/mfa/reset`).
+ */
+export const NO_STORE_SEGMENTS: readonly string[] = ['role-rates', 'reset-password', 'mfa'];
+
 function apiPath(url: string): string | null {
-  const clean = url.split('?')[0]!.replace(/\/+$/, '');
+  // Express routes match case-insensitively (no `case sensitive routing`), so `/rest/v1/Payroll` reaches the payroll
+  // handler: the class is decided on the lower-cased path.
+  const clean = url.split('?')[0]!.replace(/\/+$/, '').toLowerCase();
   if (clean === API_ROOT) return '/';
   return clean.startsWith(`${API_ROOT}/`) ? clean.slice(API_ROOT.length) : null;
 }
@@ -62,7 +74,8 @@ function apiPath(url: string): string | null {
 export function routeCacheControl(url: string): typeof NO_STORE | typeof PRIVATE_NO_CACHE {
   const route = apiPath(url);
   if (route === null) return NO_STORE;
-  return NO_STORE_ROUTES.some(({ prefix }) => route === prefix || route.startsWith(`${prefix}/`)) ? NO_STORE : PRIVATE_NO_CACHE;
+  if (NO_STORE_ROUTES.some(({ prefix }) => route === prefix || route.startsWith(`${prefix}/`))) return NO_STORE;
+  return route.split('/').some((segment) => NO_STORE_SEGMENTS.includes(segment)) ? NO_STORE : PRIVATE_NO_CACHE;
 }
 
 const directivesOf = (value: string) =>
