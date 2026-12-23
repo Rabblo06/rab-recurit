@@ -23,8 +23,10 @@
  *     that every image resolved to repository@sha256:<64 hex> from an allowed repository (default adhin007/adolphus for
  *     the application images; Redis: any repository, digest required). Prints image references and check names only.
  *
- * DB-SETUP (database setup like Twenty, owner decisions D1 a / D3 / D4 / D5): both files carry the bundled database `db`,
- * and its definition (image, entrypoint, command, environment, volumes, network, health check and every H6 key) must be
+ * DB-SETUP (database setup like Twenty, owner decisions D1 a / D3 / D4 / D5): both files carry the bundled database `db`
+ * (since the compose split, owner decisions 2026-12-19 3.1, through the one allowed `include:` of
+ * docker-compose.bundled-db.yml, resolved against the project directory, so every throw-away project directory here gets a
+ * copy of it), and its definition (image, entrypoint, command, environment, volumes, network, health check and every H6 key) must be
  * IDENTICAL in the two files. Owner decision 2026-11-18 (Twenty's way): PG_DATABASE_URL is ALWAYS the crewflow_owner URL
  * (your own, or the bundled db's built from PG_DATABASE_APP_PASSWORD), and db-setup, rab-api and rab-worker receive the SAME
  * value (compose.env); PG_ADMIN_URL (an admin URL) is committed ONLY on the one-shot db-setup service; db-setup's database
@@ -51,6 +53,7 @@ const REPO = path.resolve(__dirname, '../../..');
 // The bundled db's environment rules, one definition for the committed and the deployed model (PR #125 review, finding 6).
 const { bundledDbEnvironmentProblems, credentialMountProblems, topLevelVolumeProblems, strictSwitchProblems, dbSettingsProblems, DB_SETUP_DB_KEYS, ADMIN_URL_KEY, RETIRED_ADMIN_URL_KEYS, HARDEN_TIMEOUT_KEY, hardenTimeoutOk, AI_ENABLED_KEY, AI_ENABLED_EXPR, AI_ENABLED_DEFAULT } = require('../scripts/compose-owner-login.cjs');
 const { pgCaFileProblem } = require('../scripts/pg-ca-pem.cjs');
+const { stageIncludedFiles, BUNDLED_DB_FILE } = require('../scripts/compose-include.cjs');
 const { dbSetupStartProblems, WAIT_SECONDS_KEY, WAIT_SECONDS_DEFAULT } = require('../scripts/db-setup-wait.cjs');
 const VARIANT = path.join(REPO, 'packages/rab-docker/docker-compose.image.yml');
 const PRODUCTION = path.join(REPO, 'packages/rab-docker/docker-compose.production.yml');
@@ -982,7 +985,9 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
     // PR #125 review, finding 6: the deployed db's environment holds the real password, so it is not compared with the
     // reference render; it is checked against the same rules as the committed one (names and rules only, never a value).
     // Owner decision 2026-11-17: the password is required only while the bundled db runs (replicas 1).
-    for (const msg of bundledDbEnvironmentProblems(ddb.environment ?? {}, { requirePassword: replicas !== 0 })) fail(`${msg} in the deployed model`);
+    // Owner decision 2026-12-19 (compose split 3.2 b): the db's own CREWFLOW_BUNDLED_DB (its entrypoint refuses anything but 1)
+    // must render exactly its replicas, so the switch cannot say "your own database" to db-setup while the bundled db runs.
+    for (const msg of bundledDbEnvironmentProblems(ddb.environment ?? {}, { requirePassword: replicas !== 0, replicas })) fail(`${msg} in the deployed model`);
     if ((ddb.ports ?? []).length) fail(`${DB_SERVICE}: publishes a port in the deployed model`);
   }
   for (const pr of pid1Problems(services, ' in the deployed model')) fail(pr);
@@ -1099,6 +1104,10 @@ function attachEnvFilesFromMarkers(files, resolved, dir) {
 function renderModels(variantPath = VARIANT, productionPath = PRODUCTION) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crewflow-image-verify-'));
   try {
+    // Compose split (3.1): the variant and production include docker-compose.bundled-db.yml from the project directory.
+    // A variant under test from another directory brings its own copy when it has one (tests); else the committed file.
+    const sibling = path.join(path.dirname(variantPath), BUNDLED_DB_FILE);
+    stageIncludedFiles(dir, fs.existsSync(sibling) ? sibling : undefined);
     // Owner login: the shared database.env and runtime.env in a sentinel secret directory. A separated-mode .env.migrate
     // (migrator sentinel) still exists in the project directory, so a file that names it renders and then fails.
     const secrets = path.join(dir, 'secrets');

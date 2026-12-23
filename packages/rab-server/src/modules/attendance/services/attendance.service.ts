@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignment-time';
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
-import { lateArrivalMetadata } from './no-show-policy';
+import { lateArrivalMetadata, noShowFlagKeySql, provisionalNoShowSql } from './no-show-policy';
 import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
@@ -1001,16 +1001,22 @@ export class AttendanceService {
         maxAgeSeconds: this.env.get('LOCATION_EVIDENCE_MAX_AGE_SECONDS'),
         maxFutureSkewSeconds: this.env.get('LOCATION_EVIDENCE_MAX_FUTURE_SKEW_SECONDS'),
       };
-      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId } });
-      if (!staffProfile) return { attendance: null, serverNow, clockInEarlyMinutes, locationEvidence };
       // "Currently on shift" — on_break is never written by this feature's
       // own code (no staff-facing break button — see the class doc comment)
       // but is included for correctness alongside clocked_in, matching the
       // same future-proofing as the `attendance_one_active_per_staff` index.
-      const attendance = await manager.findOne(Attendance, {
-        where: { staffProfileId: staffProfile.id, status: In([AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK]) },
-      });
-      return { attendance: attendance ? await this.loadSummary(manager, attendance.id) : null, serverNow, clockInEarlyMinutes, locationEvidence };
+      // Step 9: the caller's own staff profile and its active attendance, ids only, in one statement (was two full-row
+      // reads, ~3.7 KB of unused columns per 30 s poll). Same rows: no staff profile ⇒ no row ⇒ null, as before; both
+      // tables still read under the caller's tenant context / RLS, and the user filter is the verified session's.
+      const active = await manager
+        .createQueryBuilder(Attendance, 'a')
+        .select('a.id', 'id')
+        .innerJoin(StaffProfile, 'sp', 'sp.id = a.staff_profile_id')
+        .where('sp.user_id = :userId', { userId: ctx.userId })
+        .andWhere('a.status IN (:...statuses)', { statuses: [AttendanceStatus.CLOCKED_IN, AttendanceStatus.ON_BREAK] })
+        .limit(1)
+        .getRawOne<{ id: string }>();
+      return { attendance: active ? await this.loadSummary(manager, active.id) : null, serverNow, clockInEarlyMinutes, locationEvidence };
     });
   }
 
@@ -1199,8 +1205,9 @@ export class AttendanceService {
    *  - `lateClockIns`: of those, clock-ins recorded more than `LATE_CLOCK_IN_GRACE_MINUTES` after the assignment's
    *    effective start (`assignmentTimeSql`). ASSUMPTION FLAGGED FOR THE OWNER (attendance): "late" reuses the SAME grace
    *    the Worker uses to raise the live late-clock-in alert (`isLateClockIn`); no stored "late" fact exists.
-   *  - `noShows`: assignments starting in [from, to) marked no_show — `confirmed` (a manager reviewed it) vs
-   *    `provisional` (the monitor's unreviewed mark, owner rule 2026-10-21: not a confirmed no-show).
+   *  - `noShows`: assignments starting in [from, to) — `confirmed` (a `no_show` a manager reviewed) vs `provisional` (the
+   *    monitor's unreviewed mark, owner rule 2026-10-21: not a confirmed no-show; BUG-008: since BUG-004 also a still
+   *    unresolved `confirmed` seat carrying the Worker's flag, `provisionalNoShowSql`).
    * `attendance.view` re-checked here (layer 2), as on `GET /attendance`.
    */
   async assistantAttendanceSummary(ctx: AuthContext, range: { from: Date; to: Date }): Promise<AssistantAttendanceSummary> {
@@ -1244,14 +1251,21 @@ export class AttendanceService {
         summary.lateClockIns += Number(r.late);
         if (r.status in summary.byStatus) summary.byStatus[r.status as AttendanceStatusType] = Number(r.n);
       }
+      // BUG-008: provisional = a legacy unreviewed `no_show` seat OR a still-unresolved `confirmed` seat the Worker flagged
+      // (`provisionalNoShowSql`; the flag key is a fenced column, so the worker_event probe is leakproof under RLS).
       const [noShow] = await manager.query(
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-        `SELECT count(*) FILTER (WHERE sa.attendance_reviewed_at IS NOT NULL)::int AS confirmed,
-                count(*) FILTER (WHERE sa.attendance_reviewed_at IS NULL)::int AS provisional
-           FROM ${t.shift_assignment} sa
-           JOIN ${t.shift} s ON s.id = sa.shift_id
-           JOIN ${t.staff_profile} sp ON sp.id = sa.staff_profile_id
-          WHERE ${scopeSql} AND sa.status = 'no_show' AND ${start} >= ${from} AND ${start} < ${to}`,
+        `SELECT count(*) FILTER (WHERE n.status = 'no_show' AND n.attendance_reviewed_at IS NOT NULL)::int AS confirmed,
+                count(*) FILTER (WHERE ${provisionalNoShowSql('n')})::int AS provisional
+           FROM (
+             SELECT sa.organisation_id, sa.status, sa.attendance_reviewed_at,
+                    ${noShowFlagKeySql('sa', t.attendance)} AS no_show_key
+               FROM ${t.shift_assignment} sa
+               JOIN ${t.shift} s ON s.id = sa.shift_id
+               JOIN ${t.staff_profile} sp ON sp.id = sa.staff_profile_id
+              WHERE ${scopeSql} AND sa.status IN ('no_show', 'confirmed') AND ${start} >= ${from} AND ${start} < ${to}
+             OFFSET 0
+           ) n`,
         params.slice(0, 3),
       );
       summary.noShows = { confirmed: Number(noShow?.confirmed ?? 0), provisional: Number(noShow?.provisional ?? 0) };

@@ -73,6 +73,16 @@ services:
       - -c
       - |
         set -eu
+        # BEGIN crewflow-db bundled switch check
+        # Owner decision 2026-12-19 (compose split 3.2 b): CREWFLOW_BUNDLED_DB=0 (your own database) is refused where this
+        # bundled db actually runs. Plain Compose gives this service 0 replicas then, so it never starts; a platform that
+        # ignores deploy.replicas (OpenShip), `docker compose run db` or `--scale db=1` would still start it: it stops here,
+        # FIRST, before the password check, the lock and the volume. Only exactly 1 (unset = 1) runs the bundled db.
+        if [ "$${CREWFLOW_BUNDLED_DB:-1}" != 1 ]; then
+          echo 'crewflow-db: REFUSED - CREWFLOW_BUNDLED_DB is not 1, so the bundled database must not run (your own database: it has 0 replicas; a platform that ignores deploy.replicas, such as OpenShip, uses docker-compose.external-db.yml, which has no db service). Nothing was touched.' >&2
+          exit 64
+        fi
+        # END crewflow-db bundled switch check
         # BEGIN crewflow-db password check
         # PG_DATABASE_PASSWORD (this service's POSTGRES_PASSWORD) is REQUIRED while this bundled db runs. Checked here, at start,
         # not with a compose `:?` (that would demand it with your own database too, CREWFLOW_BUNDLED_DB=0, where this service
@@ -151,6 +161,8 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_DB: crewflow
+      # Compose split 3.2 (b): the same switch as deploy.replicas below, so the entrypoint can refuse 0 where this db runs.
+      CREWFLOW_BUNDLED_DB: ${CREWFLOW_BUNDLED_DB:-1}
       # T-2 (owner decision D4): an environment variable, like Twenty (OpenShip has no secret files).
       # Required while this db runs (the entrypoint above refuses an empty value, exit 64); not with CREWFLOW_BUNDLED_DB=0.
       POSTGRES_PASSWORD: ${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD in packages/rab-docker/.env.qa.local (hex only, openssl rand -hex 32)}
@@ -326,7 +338,7 @@ services:
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET (see the header of docker-compose.qa.yml)}
       EMAIL_DRIVER: LOGGER
       CORS_ORIGINS: http://127.0.0.1:5174,http://localhost:5174
-      # Same loopback alias as the front's VITE_API_URL, so the SameSite session cookie survives a reload.
+      # The page's own address (the front proxies /rest/v1 here, BUG-001), so the SameSite session cookie survives a reload.
       APP_URL: http://127.0.0.1:5174
       ACCOUNTS_URL: http://127.0.0.1:5174
       # TRUSTED_PROXY_CIDRS is unset: no reverse proxy sits in front of QA, so X-Forwarded-For is never trusted.
@@ -460,7 +472,12 @@ services:
       - ../..:/app
       - rab-qa-front-node-modules:/app/node_modules
     environment:
-      VITE_API_URL: http://127.0.0.1:3101/rest/v1
+      # BUG-001: one address for the web app and the API, as in production (there the edge Worker, packages/rab-edge, does
+      # this). The browser calls /rest/v1 on 127.0.0.1:5174 and Vite forwards it to the API with the browser's Host, so
+      # the session cookie is first-party. The API stays reachable directly at http://127.0.0.1:3101 (mobile, curl).
+      # Previous value, for rollback: VITE_API_URL: http://127.0.0.1:3101/rest/v1 (and drop VITE_API_PROXY_TARGET).
+      VITE_API_URL: /rest/v1
+      VITE_API_PROXY_TARGET: http://server:3000
     command: sh -c "corepack enable && yarn install --immutable && cd packages/rab-front && npx vite --port 5173 --host 0.0.0.0"
     ports:
       - '127.0.0.1:5174:5173'

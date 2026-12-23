@@ -8,8 +8,8 @@ import { Request } from 'express';
  * silently drift apart. Unchanged reasoning from the original `/auth/refresh`-only check
  * (`AuthController`'s own doc comment, preserved here): cookies are attached automatically by the
  * browser regardless of which site's JavaScript triggered the request (the actual CSRF threat);
- * `SameSite` alone is not trusted in production (`SameSite=None` is required there for the real
- * cross-site Vercel/Render topology, which offers no CSRF protection by itself). The `Origin`
+ * `SameSite` alone is not trusted (BUG-001 made it `Lax` by default, but `AUTH_COOKIE_SAME_SITE=none` is
+ * still an opt-in, and Lax lets every same-site sibling host send the cookie). The `Origin`
  * header is set by the browser itself and cannot be overridden by page JavaScript on a
  * cross-origin request, so a forged request from an untrusted page either carries no Origin
  * (rejected) or an Origin this allowlist doesn't contain (also rejected).

@@ -6,8 +6,8 @@ import type Redis from 'ioredis';
  * user is never widened for a test:
  *  - `scanKeys` lists keys with SCAN (allowed), never KEYS;
  *  - `testRedisAdminUrl` is the URL a test uses for its OWN setup or observation commands that the app user may not run
- *    (FLUSHDB, MONITOR). In the restricted job it is TEST_REDIS_ADMIN_URL, a CI-only `citest` user limited to exactly
- *    those commands (packages/rab-docker/scripts/ci-restricted-redis.cjs); everywhere else it is REDIS_URL, as before.
+ *    (FLUSHDB, MONITOR, CLIENT KILL). In the restricted job it is TEST_REDIS_ADMIN_URL, a CI-only `citest` user limited to
+ *    exactly those commands (packages/rab-docker/scripts/ci-restricted-redis.cjs); everywhere else it is REDIS_URL, as before.
  *    The application under test always uses REDIS_URL (crewflow).
  */
 export function testRedisAdminUrl(): string {

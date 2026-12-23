@@ -760,18 +760,27 @@ void main() {
       server.failing.add('/attendance/me/active');
       server.rateLimited.add('/notifications/unread-count');
       final from = server.log.length;
-      await tester.pump(const Duration(seconds: 37)); // first timer run: badge due
+      // The first timer run (badge due) lands anywhere in 24–36 s (30 s ±20 %,
+      // real jitter), so step one second at a time and measure the Retry-After
+      // window from the 429 itself. A fixed 37 s step left the window up to
+      // 12 s longer than Retry-After: an early first run plus low Retry-After
+      // jitter put the honoured retry inside it (CI run 50959689163).
+      for (var s = 0; s < 37 && server.log.length == from; s++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
       final run = server.since(from);
       expect(run.map((r) => r.path), contains('/notifications/unread-count'));
       server.failing.clear();
       server.rateLimited.clear();
       final after = server.log.length;
+      // The 429 came less than 1 s ago: 199 s more is still inside its 200 s.
       await tester.pump(const Duration(seconds: 199));
       expect(
         server.since(after),
         isEmpty,
         reason: 'Retry-After 200 s honoured, not a 60 s backoff',
       );
+      // Retry-After + at most 20 % jitter: the retry is due by 240 s.
       await tester.pump(const Duration(seconds: 42));
       expect(server.since(after), isNotEmpty);
       await tester.pumpWidget(const SizedBox());
