@@ -46,8 +46,10 @@ import {
  * INVALIDATION (L3 "immediate deletes", H13): every revoke / security-version path calls
  * `invalidateUserSessionCacheAfterCommit` (user-session-cache-invalidation.ts lists them); this service deletes the indexed
  * entries right AFTER the transaction commits (AfterCommitPublisher: never before, discarded on rollback, detached so a slow
- * Redis never delays the revoke). A failed or skipped delete is logged (warn), never silent, never turns the revoke into an
- * error, and leaves at most one entry TTL (60 s) during which PostgreSQL still refuses the session on every request.
+ * Redis never delays the revoke). Owner H19 (2026-12-23) "every revoke deletes the cache key, then re-checks": the delete
+ * re-reads the index after each pass and deletes what a concurrent fill added meanwhile (`invalidate`). A failed or skipped
+ * delete is logged (warn), never silent, never turns the revoke into an error, and leaves at most one entry TTL (<= 60 s,
+ * hard cap) during which PostgreSQL still refuses the session on every request.
  *
  * RE-CHECK AFTER CACHING (L3, Twenty's `assertNotRevokedAfterCaching`): the guard writes the entry BEFORE it runs the
  * security snapshot, so the snapshot's existing liveness statement is the re-read after caching (no new SQL). When it refuses
@@ -56,7 +58,8 @@ import {
  * fill's own liveness read (after its SET) sees the revoke and deletes the entry, and a SET that lands after the revoke's
  * delete is caught the same way.
  *
- * FAIL CLOSED: any Redis failure (timeout, disconnect, malformed or unexpected value) is a miss — the request takes the
+ * FAIL CLOSED (owner H19: "if Redis is down, it falls back to PostgreSQL"): any Redis failure (timeout — the client's
+ * 150 ms command timeout, no offline queue — disconnect, ACL refusal, malformed or unexpected value) is a miss — the request takes the
  * uncached PostgreSQL path, never an "allowed". Logged (warn, at most once per WARN_INTERVAL_MS per operation, so a Redis
  * outage can't flood the log). No log line contains a key, the key material, a cookie, a cookie hash or an id.
  */
@@ -69,12 +72,22 @@ export interface CachedSessionProjection {
   absoluteExpiresAt: string;
 }
 
-/** Entry TTL ceiling (owner TO-4: <= 60 s, capped at the session's absolute expiry). */
+/**
+ * Entry TTL HARD ceiling (owner TO-4, and H19 2026-12-23: "the Redis cache lasts at most 60 s"). Not configurable upward:
+ * `USER_SESSION_CACHE_TTL_SECONDS` may only shorten it (env validation refuses > 60 at boot) and `entryTtlSeconds` clamps
+ * to this constant whatever the config says. Also capped at the session's absolute expiry.
+ */
 export const USER_SESSION_CACHE_MAX_TTL_SECONDS = 60;
 /** Index-set TTL (owner H13: the index keys get a TTL). Refreshed on every fill; always longer than any listed entry's TTL. */
 export const USER_SESSION_CACHE_INDEX_TTL_SECONDS = 120;
 /** Entries deleted per Redis round trip by a bulk revoke. */
 const DELETE_BATCH = 500;
+/**
+ * H19 "every revoke deletes the cache key, then re-checks": after the delete, the index is read again and anything a
+ * concurrent fill added meanwhile is deleted too, up to this many passes in all. (The authoritative re-check of such a fill
+ * is still PostgreSQL's: the fill's own liveness statement runs after its SET and refuses a revoked session.)
+ */
+const MAX_DELETE_PASSES = 3;
 const WARN_INTERVAL_MS = 30_000;
 const KEY_VERSION = 'v1';
 
@@ -138,6 +151,17 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
 
   isEnabled(): boolean {
     return this.env.get('USER_SESSION_CACHE_ENABLED');
+  }
+
+  /**
+   * H19: the entry TTL — `USER_SESSION_CACHE_TTL_SECONDS` (validated 1–60 at boot), never above the hard
+   * `USER_SESSION_CACHE_MAX_TTL_SECONDS` (60) even if validation were bypassed. A value that is not a whole number >= 1
+   * means "don't cache" (fail closed: the request takes the uncached PostgreSQL path), never a longer TTL.
+   */
+  entryTtlSeconds(): number | null {
+    const configured = this.env.get('USER_SESSION_CACHE_TTL_SECONDS') ?? USER_SESSION_CACHE_MAX_TTL_SECONDS;
+    if (typeof configured !== 'number' || !Number.isInteger(configured) || configured < 1) return null;
+    return Math.min(USER_SESSION_CACHE_MAX_TTL_SECONDS, configured);
   }
 
   private keyName(kind: KeyKind, value: string): string {
@@ -215,7 +239,9 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
     if (!this.isEnabled()) return false;
     const msUntilExpiry = new Date(data.absoluteExpiresAt).getTime() - Date.now();
     if (!Number.isFinite(msUntilExpiry) || msUntilExpiry <= 0) return false;
-    const ttlSeconds = Math.min(USER_SESSION_CACHE_MAX_TTL_SECONDS, Math.floor(msUntilExpiry / 1000));
+    const configured = this.entryTtlSeconds();
+    if (configured === null) return false;
+    const ttlSeconds = Math.min(configured, Math.floor(msUntilExpiry / 1000));
     if (ttlSeconds <= 0) return false;
     const projection: CachedSessionProjection = {
       sessionId: data.sessionId,
@@ -262,25 +288,32 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
 
   /**
    * H13 / C2 (b): deletes every entry listed in the target's index set — one session (`sid`), every session of a user, or
-   * every session of an organisation — in batches, removing exactly the deleted members from the set (an entry a concurrent
-   * fill adds meanwhile stays listed; that fill's own liveness re-check deletes it if its session is revoked). Runs whatever
-   * the flag says (an entry written by another replica, or before the flag was switched off, is still deleted). Never throws:
-   * a failure is logged (warn) with the target kind and the reason only, and reported as `ok: false`.
+   * every session of an organisation — in batches, removing exactly the deleted members from the set. H19 "deletes the
+   * cache key, then re-checks": after each pass the index is read AGAIN, and an entry a concurrent fill added meanwhile is
+   * deleted too (at most MAX_DELETE_PASSES passes; deleting more than needed is always safe, the next request refills from
+   * PostgreSQL). A fill that lands after the last pass is caught by PostgreSQL itself: the guard writes the entry BEFORE its
+   * liveness statement, so that statement (which runs after the revoke committed) refuses the session and the guard deletes
+   * the entry. Runs whatever the flag says (an entry written by another replica, or before the flag was switched off, is
+   * still deleted). Never throws: a failure is logged (warn) with the target kind and the reason only, and reported as
+   * `ok: false`.
    */
   async invalidate(target: UserSessionCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
     const index = this.indexKey(target);
     let deleted = 0;
     try {
-      const members = await this.redis.client.smembers(index);
-      for (let i = 0; i < members.length; i += DELETE_BATCH) {
-        const batch = members.slice(i, i + DELETE_BATCH);
-        const results = await this.redis.client
-          .multi()
-          .del(...batch)
-          .srem(index, ...batch)
-          .exec();
-        if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
-        deleted += Number(results[0]?.[1] ?? 0);
+      for (let pass = 0; pass < MAX_DELETE_PASSES; pass++) {
+        const members = await this.redis.client.smembers(index);
+        if (members.length === 0) break;
+        for (let i = 0; i < members.length; i += DELETE_BATCH) {
+          const batch = members.slice(i, i + DELETE_BATCH);
+          const results = await this.redis.client
+            .multi()
+            .del(...batch)
+            .srem(index, ...batch)
+            .exec();
+          if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
+          deleted += Number(results[0]?.[1] ?? 0);
+        }
       }
       return { ok: true, deleted };
     } catch (error) {

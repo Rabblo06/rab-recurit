@@ -10,7 +10,8 @@ import type { EntityManager } from 'typeorm';
  *   - `SecurityVersionService.bumpUser` / `bumpOrganisation` / `bumpPlatformAdmin`: every security-version bump of a user,
  *     an organisation or a platform-admin row (admin MFA reset and admin sign-out-everywhere revoke with their own SQL, then
  *     bump the user, so they arrive here through `bumpUser`);
- *   - `revokeSessionsForPrivilegedGrant` (platform-admin grant: the service and both CLIs).
+ *   - `revokeSessionsForPrivilegedGrant` (platform-admin grant: the service and both CLIs);
+ *   - `PlatformAdminService.revoke` (its own raw UPDATE of `core.platform_admin`; owner H19: hooked as defence in depth).
  *
  * Process-wide, like audit-event-shipping.ts and business-scan-wake-hook.ts: the process's `UserSessionCacheService`
  * registers itself, so plain functions and CLI paths reach it without a new constructor dependency. With nothing

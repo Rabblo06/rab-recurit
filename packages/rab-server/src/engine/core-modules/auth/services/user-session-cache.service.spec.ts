@@ -34,7 +34,7 @@ class FakeRedis {
   readonly strings = new Map<string, string>();
   readonly sets = new Map<string, Set<string>>();
   readonly ttls = new Map<string, number>();
-  failNext: 'all' | 'exec' | 'smembers' | null = null;
+  failNext: 'all' | 'exec' | 'smembers' | 'get' | null = null;
   down = false;
 
   private check(op: string): void {
@@ -224,6 +224,36 @@ describe('UserSessionCacheService — fill, read and TTLs', () => {
   });
 });
 
+describe('UserSessionCacheService — owner H19: the entry lasts at most 60 s, whatever the config says', () => {
+  it('USER_SESSION_CACHE_TTL_SECONDS can shorten the TTL', async () => {
+    const { service, redis } = make({ USER_SESSION_CACHE_TTL_SECONDS: 15 });
+    expect(service.entryTtlSeconds()).toBe(15);
+    expect(await service.set(hashOf('short'), projection())).toBe(true);
+    expect(redis.ttls.get(service.tokenEntryKey(hashOf('short')))).toBe(15);
+  });
+
+  it.each([61, 600, 86_400, Number.MAX_SAFE_INTEGER])('a configured %p (validation bypassed) is clamped to the hard 60 s cap', async (configured) => {
+    const { service, redis } = make({ USER_SESSION_CACHE_TTL_SECONDS: configured });
+    expect(USER_SESSION_CACHE_MAX_TTL_SECONDS).toBe(60);
+    expect(service.entryTtlSeconds()).toBe(60);
+    expect(await service.set(hashOf('long'), projection())).toBe(true);
+    expect(redis.ttls.get(service.tokenEntryKey(hashOf('long')))).toBe(60);
+  });
+
+  it.each([0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '60'])('a configured %p that is not a whole number >= 1 caches nothing (fail closed to PostgreSQL)', async (configured) => {
+    const { service, redis } = make({ USER_SESSION_CACHE_TTL_SECONDS: configured });
+    expect(service.entryTtlSeconds()).toBeNull();
+    expect(await service.set(hashOf('bad'), projection())).toBe(false);
+    expect(redis.strings.size).toBe(0);
+  });
+
+  it('the TTL never exceeds 60 s nor the time left in the session, together', async () => {
+    const { service, redis } = make({ USER_SESSION_CACHE_TTL_SECONDS: 600 });
+    await service.set(hashOf('ends-soon'), projection({ absoluteExpiresAt: new Date(Date.now() + 10_500).toISOString() }));
+    expect(redis.ttls.get(service.tokenEntryKey(hashOf('ends-soon')))).toBe(10);
+  });
+});
+
 describe('UserSessionCacheService — deletes (C2 (b) session id, H13 user and organisation indexes)', () => {
   async function seed() {
     const ctx = make();
@@ -266,6 +296,48 @@ describe('UserSessionCacheService — deletes (C2 (b) session id, H13 user and o
     expect(await service.invalidateEntry(hashOf('a1'), { sessionId: 's-a1', userId: USER_A, organisationId: ORG_A })).toBe(true);
     expect(await live()).toEqual(['a1b', 'a2', 'other', 'b']);
     expect(redis.sets.get(service.indexKey({ kind: 'session', sessionId: 's-a1' }))?.has(service.tokenEntryKey(hashOf('a1')))).toBe(false);
+  });
+
+  it('owner H19 "deletes the key, then re-checks": an entry a concurrent fill adds while the delete runs is deleted by the re-check pass', async () => {
+    const { service, redis, live } = await seed();
+    const late = projection({ sessionId: 's-a1' }); // the revoked session, filled again by a request that read it before the commit
+    const lateKey = service.tokenEntryKey(hashOf('late'));
+    const index = service.indexKey({ kind: 'session', sessionId: 's-a1' });
+    const realMulti = redis.multi.bind(redis);
+    let injected = false;
+    redis.multi = (() => {
+      const chain = realMulti();
+      const exec = chain.exec;
+      chain.exec = async () => {
+        const results = await exec();
+        if (!injected) {
+          // Lands after the first pass read the index and deleted what it listed: a plain delete would miss it.
+          injected = true;
+          redis.strings.set(lateKey, JSON.stringify(late));
+          (redis.sets.get(index) ?? redis.sets.set(index, new Set()).get(index)!).add(lateKey);
+        }
+        return results;
+      };
+      return chain;
+    }) as never;
+    expect(await service.invalidate({ kind: 'session', sessionId: 's-a1' }, 'logout')).toEqual({ ok: true, deleted: 3 });
+    expect(redis.strings.has(lateKey)).toBe(false);
+    expect(redis.sets.has(index)).toBe(false);
+    expect(await live()).toEqual(['a2', 'other', 'b']);
+  });
+
+  it('the re-check is bounded: a fill that keeps landing is chased at most 3 passes, then left to PostgreSQL (the fill’s own liveness re-read)', async () => {
+    const { service, redis } = make();
+    let n = 0;
+    const smembers = jest.spyOn(redis, 'smembers').mockImplementation(async (key: string) => {
+      const member = service.tokenEntryKey(hashOf(`busy-${n++}`));
+      redis.strings.set(member, JSON.stringify(projection()));
+      (redis.sets.get(key) ?? redis.sets.set(key, new Set()).get(key)!).add(member);
+      return [...redis.sets.get(key)!];
+    });
+    const result = await service.invalidate({ kind: 'user', userId: USER_A }, 'password_reset');
+    expect(result).toEqual({ ok: true, deleted: 3 });
+    expect(smembers).toHaveBeenCalledTimes(3);
   });
 
   it('deletes work with the flag OFF too (an entry from another replica, or from before a switch-off, still goes)', async () => {
@@ -313,6 +385,22 @@ describe('UserSessionCacheService — Redis down: fail closed to the uncached pa
       expect(lines.filter((l) => l.includes('SET failed'))).toHaveLength(1);
       expect(lines.filter((l) => l.includes('delete failed'))).toHaveLength(1);
       expect(lines.join('\n')).toMatch(/uncached PostgreSQL path/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a Redis command timeout or ACL refusal on GET is a miss (the request goes to PostgreSQL), never a hit', async () => {
+    const { service, redis } = make();
+    await service.set(hashOf('t'), projection());
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      jest.spyOn(redis, 'get').mockRejectedValueOnce(new Error('Command timed out'));
+      expect(await service.get(hashOf('t'))).toBeNull();
+      redis.failNext = 'get';
+      expect(await service.get(hashOf('t'))).toBeNull();
+      // Back up: the entry is served again.
+      expect(await service.get(hashOf('t'))).not.toBeNull();
     } finally {
       warn.mockRestore();
     }

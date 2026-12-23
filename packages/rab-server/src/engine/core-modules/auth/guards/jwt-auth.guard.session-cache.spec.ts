@@ -1,7 +1,8 @@
-import { HttpException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { HttpException, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { createHash, randomBytes } from 'node:crypto';
 
+import { UserSessionCacheService } from '../services/user-session-cache.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
 
 /**
@@ -35,7 +36,7 @@ const SECURITY = {
   effectivePermissions: new Set<string>(),
 };
 
-function make(opts: { cached?: boolean; enabled?: boolean; snapshot?: () => Promise<unknown>; activeAccount?: () => Promise<boolean> } = {}) {
+function make(opts: { cached?: boolean; enabled?: boolean; snapshot?: () => Promise<unknown>; activeAccount?: () => Promise<boolean>; realCache?: UserSessionCacheService } = {}) {
   const calls: string[] = [];
   const userSessionCache = {
     isEnabled: jest.fn(() => opts.enabled ?? true),
@@ -77,7 +78,7 @@ function make(opts: { cached?: boolean; enabled?: boolean; snapshot?: () => Prom
     new Reflector(),
     dataSource as never,
     env as never,
-    userSessionCache as never,
+    (opts.realCache ?? userSessionCache) as never,
   );
   const request = { cookies: { crewflow_session: TOKEN }, headers: {} as Record<string, string>, method: 'GET', path: '/rest/v1/auth/me' };
   const context = { switchToHttp: () => ({ getRequest: () => request }), getHandler: () => function handler() {}, getClass: () => class Controller {} };
@@ -157,5 +158,45 @@ describe('JwtAuthGuard + C1 user-session cache', () => {
     await expect(guard.canActivate(context)).rejects.toBeInstanceOf(UnauthorizedException);
     expect(userSessionCache.get).not.toHaveBeenCalled();
     expect(userSessionCache.invalidateEntry).not.toHaveBeenCalled();
+  });
+
+  describe('owner H19 "if Redis is down, it falls back to PostgreSQL (fail closed)" — the real cache service over a Redis that is down', () => {
+    const down = () => {
+      const fail = (): Promise<never> => Promise.reject(new Error("Stream isn't writeable and enableOfflineQueue options is false"));
+      const chain: Record<string, () => unknown> = { exec: fail };
+      for (const op of ['set', 'sadd', 'expire', 'del', 'srem']) chain[op] = () => chain;
+      return { get: jest.fn(fail), del: jest.fn(fail), smembers: jest.fn(fail), multi: jest.fn(() => chain) };
+    };
+    const realCache = (client: ReturnType<typeof down>) =>
+      new UserSessionCacheService(
+        { get: (k: string) => ({ NODE_ENV: 'test', APP_SECRET: 'Zk3q8LmW1xT0vB7nR5cY2pH9dF4sJ6gA-unit-only', USER_SESSION_CACHE_ENABLED: true })[k as 'NODE_ENV'] } as never,
+        { client } as never,
+      );
+    let warn: jest.SpyInstance;
+    beforeEach(() => (warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)));
+    afterEach(() => warn.mockRestore());
+
+    it('a revoked session is refused: the lookup and the liveness check both run in PostgreSQL, never "allowed" on a Redis error', async () => {
+      const client = down();
+      const { guard, context, calls, securitySnapshot } = make({ realCache: realCache(client), snapshot: refused });
+      await expect(guard.canActivate(context)).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(client.get).toHaveBeenCalledTimes(1); // the read was tried, failed, and became a miss
+      expect(calls).toEqual(['sql.cookie_lookup', 'snapshot(liveness)']);
+      expect(securitySnapshot.build).toHaveBeenCalledWith(expect.objectContaining({ sid: ROW.sessionId, webSessionTokenHash: HASH }));
+    });
+
+    it('a live session is served from PostgreSQL alone (same statements as with the flag off)', async () => {
+      const { guard, context, calls } = make({ realCache: realCache(down()) });
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+      expect(calls).toEqual(['sql.cookie_lookup', 'snapshot(liveness)']);
+    });
+
+    it('a Redis read that hangs past the command timeout is a miss too (the client rejects it; the guard never waits on Redis for a decision)', async () => {
+      const client = down();
+      client.get.mockImplementation(() => new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Command timed out')), 20)));
+      const { guard, context, calls } = make({ realCache: realCache(client), snapshot: refused });
+      await expect(guard.canActivate(context)).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(calls).toEqual(['sql.cookie_lookup', 'snapshot(liveness)']);
+    });
   });
 });

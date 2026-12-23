@@ -21,6 +21,7 @@ import {
 import { AuthService } from '../../engine/core-modules/auth/services/auth.service';
 import { SecurityVersionService } from '../../engine/core-modules/auth/services/security-version.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
+import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { getRequestContext, subscribeToRequestMetrics, type RequestCompletePayload } from '../../engine/observability/request-context';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -507,6 +508,96 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
       await withRedisDown(async () => {
         expect((await meWith(revoked.cookie)).status).toBe(401);
         expect((await meWith(live.cookie)).status).toBe(200);
+      });
+    });
+
+    describe('owner H19 (2026-12-23): at most 60 s; every revoke deletes the key, then re-checks; Redis down falls back to PostgreSQL', () => {
+      async function withTtlConfig<T>(seconds: unknown, fn: () => Promise<T>): Promise<T> {
+        const env = app.get(EnvironmentService);
+        const real = env.get.bind(env);
+        const spy = jest.spyOn(env, 'get').mockImplementation(((key: string) => (key === 'USER_SESSION_CACHE_TTL_SECONDS' ? seconds : real(key as never))) as never);
+        try {
+          return await fn();
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      it('TTL: a configured 600 s (validation bypassed) still gives an entry of at most 60 s; a configured 5 s gives at most 5 s', async () => {
+        await withTtlConfig(600, async () => {
+          const w = await warm('h19-ttl-600');
+          const ttl = await redisProvider.client.ttl(cacheService.tokenEntryKey(w.hash));
+          expect(ttl).toBeGreaterThan(0);
+          expect(ttl).toBeLessThanOrEqual(60);
+        });
+        await withTtlConfig(5, async () => {
+          const w = await warm('h19-ttl-5');
+          const ttl = await redisProvider.client.ttl(cacheService.tokenEntryKey(w.hash));
+          expect(ttl).toBeGreaterThan(0);
+          expect(ttl).toBeLessThanOrEqual(5);
+        });
+      });
+
+      it('revoke re-check: an entry a concurrent fill writes while the revoke’s delete runs is deleted too, and the next request is refused', async () => {
+        const w = await warm('h19-recheck');
+        const lateHash = sha(`late-fill-${randomBytes(8).toString('hex')}`);
+        const client = redisProvider.client;
+        const realSmembers = client.smembers.bind(client) as unknown as (key: string) => Promise<string[]>;
+        let planted = false;
+        const spy = jest.spyOn(client, 'smembers').mockImplementation((async (key: string) => {
+          const members = await realSmembers(key);
+          if (!planted) {
+            planted = true;
+            // A request that read the session before the revoke committed lands its SET now, after this pass's read.
+            await plant(lateHash, { sessionId: w.sessionId, userId: w.manager.userId, organisationId: w.org.id });
+          }
+          return members;
+        }) as never);
+        try {
+          await inTenant(w, (m) => refreshTokens.revokeFamily(m, w.sessionId, 'logout'));
+          await expectGone(w.hash);
+          await expectGone(lateHash);
+        } finally {
+          spy.mockRestore();
+        }
+        expect(planted).toBe(true);
+        expect(await client.exists(cacheService.indexKey({ kind: 'session', sessionId: w.sessionId }))).toBe(0);
+        expect((await meWith(w.cookie)).status).toBe(401);
+      });
+
+      it('L3 RACE with the guard’s own delete failing too: the stale entry survives, yet the next request is still refused by PostgreSQL', async () => {
+        const w = await warm('h19-race-drop-fails');
+        await cacheService.invalidateEntry(w.hash, { sessionId: w.sessionId, userId: w.manager.userId, organisationId: w.org.id });
+        const realSet = cacheService.set.bind(cacheService);
+        const setSpy = jest.spyOn(cacheService, 'set').mockImplementationOnce(async (hash, data) => {
+          await inTenant(w, (m) => refreshTokens.revokeFamily(m, w.sessionId, 'logout'));
+          await new Promise((r) => setTimeout(r, 150));
+          return realSet(hash, data);
+        });
+        const dropSpy = jest.spyOn(cacheService, 'invalidateEntry').mockResolvedValueOnce(false);
+        try {
+          expect((await meWith(w.cookie)).status).toBe(401);
+          expect(await redisProvider.client.exists(cacheService.tokenEntryKey(w.hash))).toBe(1); // resurrected entry, delete failed
+          expect((await cacheService.get(w.hash))!.sessionId).toBe(w.sessionId); // the next request is a real HIT
+          expect((await meWith(w.cookie)).status).toBe(401); // refused by PostgreSQL all the same
+        } finally {
+          setSpy.mockRestore();
+          dropSpy.mockRestore();
+        }
+        expect(await redisProvider.client.exists(cacheService.tokenEntryKey(w.hash))).toBe(0); // and that refusal removed it
+      });
+
+      it('Redis down for the revoke AND the next request: the revoke commits, the request is checked against PostgreSQL and refused', async () => {
+        const w = await warm('h19-redis-down-throughout');
+        const other = await warm('h19-redis-down-throughout', w);
+        await withRedisDown(async () => {
+          await inTenant(w, (m) => refreshTokens.revokeFamily(m, w.sessionId, 'logout')); // commits; its delete fails (logged)
+          const started = Date.now();
+          expect((await meWith(w.cookie)).status).toBe(401);
+          expect((await meWith(other.cookie)).status).toBe(200);
+          expect(Date.now() - started).toBeLessThan(5_000);
+        });
+        expect((await meWith(w.cookie)).status).toBe(401); // Redis back, the stale entry a HIT: PostgreSQL still refuses it
       });
     });
 
