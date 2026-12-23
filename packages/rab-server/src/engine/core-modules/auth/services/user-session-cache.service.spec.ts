@@ -24,6 +24,10 @@ import {
  * __tests__/integration/user-session-redis-cache.integration.spec.ts, which also runs as the restricted `crewflow` ACL user.
  */
 const APP_SECRET = 'Zk3q8LmW1xT0vB7nR5cY2pH9dF4sJ6gA-unit-only';
+/** The shared dedicated-HMAC test fixture (same value as auth-context-cache.key-separation.spec.ts). Test-only. */
+const DEDICATED = 'p9Qw2Er7Ty1Ui8Op3As6Df0Gh5Jk4LzX';
+/** A second, different app value for the same derivation. Test-only. */
+const ALTERNATE_APP = 'another-secret-another-secret-xx';
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -141,8 +145,8 @@ describe('UserSessionCacheService — C1 keys (owner H12: HKDF of the auth-conte
     const others = [mac, derivePurposeKey(APP_SECRET, 'jwt-access', 'derived-v1'), derivePurposeKey(APP_SECRET, 'auth-cache-hmac', 'derived-v1'), Buffer.from(APP_SECRET)];
     for (const other of others) expect(key.equals(other)).toBe(false);
     // Follows the dedicated APP_AUTH_CACHE_HMAC_KEY when set (no new secret of its own), and changes with it.
-    expect(resolveUserSessionCacheKey(APP_SECRET, 'p9Qw2Er7Ty1Ui8Op3As6Df0Gh5Jk4LzX').equals(key)).toBe(false);
-    expect(resolveUserSessionCacheKey('another-secret-another-secret-xx', 'p9Qw2Er7Ty1Ui8Op3As6Df0Gh5Jk4LzX').equals(resolveUserSessionCacheKey(APP_SECRET, 'p9Qw2Er7Ty1Ui8Op3As6Df0Gh5Jk4LzX'))).toBe(true);
+    expect(resolveUserSessionCacheKey(APP_SECRET, DEDICATED).equals(key)).toBe(false);
+    expect(resolveUserSessionCacheKey(ALTERNATE_APP, DEDICATED).equals(resolveUserSessionCacheKey(APP_SECRET, DEDICATED))).toBe(true);
   });
 
   it('the entry key is an HMAC of the cookie hash, never the plain sha256 (the pre-C1 key), and contains no hash or id', () => {
