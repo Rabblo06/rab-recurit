@@ -99,6 +99,10 @@ const MSG = {
   pgTooOld: 'PostgreSQL 15 is not supported; use 16-18 (PostgreSQL 16, 17 or 18). Nothing was created. Refusing.',
   privileged: (attrs) => `crewflow_owner exists with ${attrs}; Crewflow never runs as a privileged login.`,
   noAdminOption: /has no ADMIN OPTION on crewflow_owner/,
+  // L2 of #259: a member of crewflow_owner other than the admin login's own ADMIN-only grant, refused before any write.
+  foreignMembers: /Another role is a member of crewflow_owner \(beyond this admin login's own ADMIN-only grant to manage it\)/,
+  // db-setup.sh's preamble (L2 of 5ef01fac4), before node runs.
+  notOwnerUrl: /PG_DATABASE_URL does not log in as crewflow_owner: it is always the crewflow_owner URL/,
   ownerOwnsDatabase: /crewflow_owner owns this database/,
   searchPathDefault: /search_path default is set/,
   missingDb: /does not exist/,
@@ -112,6 +116,12 @@ const MSG = {
   ownerUrlAuth: /Without PG_ADMIN_URL db-setup never changes the password/,
   createRoleRemoved: /CREATEROLE was removed from crewflow_owner/,
   createRoleMarked: /crewflow_owner keeps CREATEROLE for it and is marked/,
+  // db-harden (owner decision M1, 5ef01fac4): CREATEROLE removed in the SAME deploy once the ledger is complete.
+  hardenDone: /db-harden: done \(crewflow_owner has no CREATEROLE once the schema is complete\)/,
+  hardenAlready: /crewflow_owner is already NOCREATEROLE and unmarked: nothing to harden/,
+  // database-boot-gate-rules.ts: the boot gate's WARNING for a marked CREATEROLE (accepted while the mark is valid).
+  bootGateMarked: /\[db-boot-gates\] WARNING api process: the login "crewflow_owner" still has CREATEROLE, marked by an admin for the schema bootstrap; db-harden removes it once the schema is complete/,
+  bootGateUnmarked: /has CREATEROLE after the schema bootstrap, and no admin marked it/,
   ownerUrlCreateRoleComplete: /has CREATEROLE although the schema is complete/,
   // api-prestart.sh / worker-start.sh
   adminRefusal: /PG_ADMIN_URL must never be set on the (api|worker) service/,
@@ -178,7 +188,7 @@ async function step(id, owner, title, fn, p) {
     r.checks.push({ ok: false, what: `threw: ${L.redact(e && e.message ? e.message : String(e))}` });
     note(`  FAIL threw: ${e && e.message ? e.message : e}`);
   }
-  if (p && r.status === 'FAIL') for (const svc of ['db', 'db-setup', 'rab-api', 'rab-worker']) evidence(`${id}-failure-${svc}.log`, L.run('docker', ['logs', '--tail', '400', p.container(svc)]).out);
+  if (p && r.status === 'FAIL') for (const svc of ['db', 'db-setup', 'db-harden', 'rab-api', 'rab-worker']) evidence(`${id}-failure-${svc}.log`, L.run('docker', ['logs', '--tail', '400', p.container(svc)]).out);
   note(`=== ${id} ${r.status}`);
   writeResults();
   return r.status === 'PASS';
@@ -394,6 +404,54 @@ function logTexts(p) {
 const setupLog = (p) => p.logs('db-setup');
 const lastReady = (log) => log.trim().split('\n').filter((l) => l.includes('[owner-bootstrap] crewflow_owner is ready')).pop() ?? '';
 const setupExit = (p) => p.inspect('db-setup', '{{.State.Status}}|{{.State.ExitCode}}');
+/** db-harden (owner decision M1): the one-shot that removes CREATEROLE and the mark in the same deploy. */
+const hardenLog = (p) => p.logs('db-harden');
+const hardenExit = (p) => p.inspect('db-harden', '{{.State.Status}}|{{.State.ExitCode}}');
+/** Waits (bounded by its own 1200 s default timeout plus a margin) until db-harden has exited. */
+const waitHarden = (p) => L.waitFor('db-harden to exit', () => p.inspect('db-harden', '{{.State.Status}}') === 'exited', 1_500_000, 3000);
+/** How often `re` occurs in `text`. */
+const occurrences = (text, re) => (String(text).match(new RegExp(re.source, 'g')) || []).length;
+/** The first log line of `service` matching `re`, as epoch ms from `docker logs -t` (null when there is none). */
+function firstLineAt(p, service, re) {
+  const r = L.run('docker', ['logs', '-t', p.container(service)], { timeout: 120_000 });
+  const line = r.out.split('\n').find((l) => re.test(l));
+  const t = line ? Date.parse(line.slice(0, 23) + 'Z') : NaN;
+  return Number.isFinite(t) ? t : null;
+}
+/** crewflow_owner as 01-crewflow-owner.sql / db-setup creates it, but hardened: NOCREATEROLE (db-harden, M1). */
+const hardened01 = (r) => Boolean(r) && exactly01({ ...r, createrole: 't' }) && !T(r.createrole);
+/**
+ * M1, the first deploy: db-harden exited 0 having REMOVED CREATEROLE and the mark (exactly once), and crewflow_owner is the
+ * 01 shape without CREATEROLE. The API's boot gate ran either while the mark was still there (then it must have logged
+ * the marked-CREATEROLE WARNING and accepted it) or after db-harden's removal (nothing to warn about); it never refused.
+ */
+async function checkHardenedFirstDeploy(p, check, n, label) {
+  await waitHarden(p);
+  const hl = hardenLog(p);
+  evidence(`${label}-db-harden.log`, hl);
+  check(hardenExit(p) === 'exited|0' && MSG.hardenDone.test(hl) && occurrences(hl, MSG.createRoleRemoved) === 1 && resultOf(hl).createRole === 'removed', `db-harden removed CREATEROLE and the mark in the SAME deploy and exited 0 (createRole=${resultOf(hl).createRole}, ${hardenExit(p)})`);
+  const r = role(p);
+  check(hardened01(r), `crewflow_owner has exactly the 01 attributes, CREATEROLE removed by db-harden (${roleShape(r)})`);
+  check(roleComment(p) === '', 'the CREATEROLE mark is gone (db-harden cleared it)');
+  const al = p.logs('rab-api');
+  const gateAt = firstLineAt(p, 'rab-api', /\[db-boot-gates\] process=api /);
+  const removedAt = firstLineAt(p, 'db-harden', MSG.createRoleRemoved);
+  const warned = MSG.bootGateMarked.test(al);
+  n(`boot gate at ${gateAt ? new Date(gateAt).toISOString() : '?'}, db-harden removal at ${removedAt ? new Date(removedAt).toISOString() : '?'}; marked-CREATEROLE warning ${warned ? 'logged' : 'not logged'}`);
+  check(gateAt !== null && removedAt !== null && (gateAt < removedAt ? warned : true), "the API boot gate accepted the marked CREATEROLE with its WARNING when it ran before db-harden's removal (else there was nothing to warn about)");
+  check(!MSG.bootGateUnmarked.test(al), 'the API boot gate never refused CREATEROLE on the first deploy');
+}
+/** The next `up` after M1 removed CREATEROLE: db-setup and db-harden both find nothing to do and exit 0. */
+async function checkAlreadyHardened(p, check, label) {
+  await L.waitFor('db-setup to exit', () => p.inspect('db-setup', '{{.State.Status}}') === 'exited', 300_000, 2000);
+  await waitHarden(p);
+  const sl = setupLog(p);
+  const hl = hardenLog(p);
+  evidence(`${label}-db-setup.log`, sl);
+  evidence(`${label}-db-harden.log`, hl);
+  check(setupExit(p) === 'exited|0' && MSG.readyUnchanged.test(lastReady(sl)) && resultOf(sl).createRole === 'none', `db-setup: unchanged, nothing to do for CREATEROLE (createRole=${resultOf(sl).createRole}, ${setupExit(p)})`);
+  check(hardenExit(p) === 'exited|0' && MSG.hardenAlready.test(hl.slice(hl.lastIndexOf('db-harden: mode'))) && occurrences(hl, MSG.createRoleRemoved) === 1, `db-harden: already NOCREATEROLE and unmarked, nothing to harden (${hardenExit(p)})`);
+}
 const bootstrapLines = (log) => log.split('\n').filter((l) => l.includes('[owner-bootstrap]')).map((l) => l.replace(/^.*?\[owner-bootstrap\]/, '[owner-bootstrap]').trim());
 const count = (text, needle) => text.split(needle).length - 1;
 
@@ -507,7 +565,6 @@ function setupStatements(p, from = 0) {
   return out;
 }
 const READ_ONLY_STATEMENT = /^(SELECT|SET |SHOW|BEGIN|COMMIT|ROLLBACK|RESET|DISCARD)\b/i;
-const MARK = 'crewflow:createrole-until-schema-current';
 
 // ------------------------------------------------------------------------------------------------------------ block a
 async function blockBundled() {
@@ -517,7 +574,7 @@ async function blockBundled() {
   use(p); // mode (a): PG_DATABASE_PASSWORD + PG_DATABASE_APP_PASSWORD (= s.owner); no PG_DATABASE_URL, no PG_ADMIN_URL
   let deployed = false;
 
-  await step('A1', 'a', 'mode (a) fresh: the bundled superuser creates crewflow_owner with PG_DATABASE_APP_PASSWORD; CREATEROLE kept and MARKED for the first start; API and Worker healthy on that same URL', async (check, n) => {
+  await step('A1', 'a', 'mode (a) fresh: the bundled superuser creates crewflow_owner with PG_DATABASE_APP_PASSWORD; CREATEROLE kept and MARKED for the first start, then removed by db-harden in the SAME deploy (M1); API and Worker healthy on that same URL', async (check, n) => {
     const d = deploy(p, 'A1-deploy');
     check(d.code === 0, `\`docker compose pull && docker compose up -d\` exit ${d.code} after ${Math.round(d.ms / 1000)} s`);
     await waitApp(p, { api: 900_000 });
@@ -526,13 +583,10 @@ async function blockBundled() {
     evidence('A1-db-setup.log', sl);
     check(setupExit(p) === 'exited|0' && /db-setup: mode bundled/.test(sl) && MSG.readyCreated.test(lastReady(sl)), `db-setup (mode bundled) created crewflow_owner and exited 0 (${setupExit(p)})`);
     check(MSG.createRoleMarked.test(sl) && resultOf(sl).createRole === 'marked', `db-setup kept CREATEROLE for the bootstrap and marked it (createRole=${resultOf(sl).createRole})`);
-    const r = role(p);
-    check(exactly01(r), `crewflow_owner has exactly the 01 attributes, CREATEROLE included (${roleShape(r)})`);
+    await checkHardenedFirstDeploy(p, check, n, 'A1');
     check(p.ownerLoginWorks(s.owner), 'PG_DATABASE_APP_PASSWORD logs in as crewflow_owner (verify-full)');
-    check(roleComment(p) === MARK, 'crewflow_owner carries the CREATEROLE mark (COMMENT ON ROLE)');
     const al = p.logs('rab-api');
     evidence('A1-api.log', al);
-    check(/still has CREATEROLE, marked by db-setup/.test(al), 'the API boot gate accepted the marked CREATEROLE for the first start, with its WARNING');
     const mr = migrateResults(al).pop() || {};
     check(mr.exitCode === 0 && ['EMPTY', 'BOOTSTRAP-PARTIAL'].includes(mr.state), `the first start's migrate child bootstrapped the schema (${mr.state}, exit ${mr.exitCode})`);
     checkSessions(p, check, 'A1');
@@ -546,17 +600,14 @@ async function blockBundled() {
   if (!deployed) return teardown(p);
 
   let afterRemoval = '';
-  await step('A2', 'a', 'the next `up` after the schema is current: db-setup REMOVES CREATEROLE (and the mark); the next ones change nothing; a restart changes nothing', async (check, n) => {
+  await step('A2', 'a', 'the next `up` after db-harden removed CREATEROLE in the first deploy (M1): db-setup and db-harden find nothing to do; the next ones change nothing; a restart changes nothing', async (check, n) => {
     const d = deploy(p, 'A2-second-up');
     check(d.code === 0, `second deploy exit ${d.code}`);
-    await L.waitFor('db-setup to exit', () => p.inspect('db-setup', '{{.State.Status}}') === 'exited', 300_000, 2000);
-    const sl = setupLog(p);
-    evidence('A2-db-setup.log', sl);
-    check(setupExit(p) === 'exited|0' && MSG.createRoleRemoved.test(sl) && resultOf(sl).createRole === 'removed', `db-setup: "CREATEROLE was removed" (createRole=${resultOf(sl).createRole}, ${setupExit(p)})`);
+    await checkAlreadyHardened(p, check, 'A2');
     const r = role(p);
     check(r && !T(r.createrole) && !T(r.super) && !T(r.bypassrls) && !T(r.createdb) && !T(r.replication), `crewflow_owner is NOCREATEROLE now (${roleShape(r)})`);
     check(roleComment(p) === '', 'the mark is gone');
-    n(`right after the second up: rab-api ${p.health('rab-api')}, rab-worker ${p.health('rab-worker')} (their posture baseline still has CREATEROLE)`);
+    n(`right after the second up: rab-api ${p.health('rab-api')}, rab-worker ${p.health('rab-worker')}`);
     const rs = p.compose(['restart', 'rab-api', 'rab-worker'], { timeout: 600_000 });
     keep(p, 'A2-restart', rs.out);
     await waitApp(p);
@@ -576,7 +627,8 @@ async function blockBundled() {
     check(dbSnapshot(p) === afterRemoval, `down + up: ZERO database changes (changed: ${snapDiff(afterRemoval, dbSnapshot(p))})`);
   }, p);
 
-  await step('A3', 'a', 'the boot check: CREATEROLE re-granted by an admin after the NOCREATEROLE step (no mark) -> rab-api refuses to start; the next `up` removes it again and the API recovers', async (check, n) => {
+  await step('A3', 'a', 'the boot check: CREATEROLE re-granted by an admin after the NOCREATEROLE step (no mark) -> rab-api refuses to start; the next `up` removes it again (db-setup or db-harden, M1) and the API recovers', async (check, n) => {
+    const removedBefore = occurrences(setupLog(p), MSG.createRoleRemoved) + occurrences(hardenLog(p), MSG.createRoleRemoved);
     p.psql('ALTER ROLE crewflow_owner CREATEROLE');
     const before = count(p.logs('rab-api'), 'has CREATEROLE after the schema bootstrap');
     const rs = p.compose(['restart', 'rab-api'], { timeout: 300_000 });
@@ -589,9 +641,30 @@ async function blockBundled() {
     const d = deploy(p, 'A3-up');
     check(d.code === 0 || /rab-api/.test(d.out), `the next \`up\` (exit ${d.code}) ran db-setup again`);
     await L.waitFor('db-setup to exit', () => p.inspect('db-setup', '{{.State.Status}}') === 'exited', 300_000, 2000);
-    check(resultOf(setupLog(p)).createRole === 'removed' && !T(role(p).createrole), 'db-setup (its latest run) removed the re-granted CREATEROLE');
-    await waitApp(p, { api: 900_000 });
-    check(true, 'rab-api recovered (restart policy) and is healthy again; the Worker too');
+    await waitHarden(p);
+    const sl = setupLog(p);
+    const hl = hardenLog(p);
+    evidence('A3-db-setup.log', sl);
+    evidence('A3-db-harden.log', hl);
+    // M1: db-setup and db-harden start together on `up`; whichever reads the role first removes the unmarked CREATEROLE,
+    // the other then finds it already removed. Exactly one removal, both exit 0.
+    const removedNow = occurrences(sl, MSG.createRoleRemoved) + occurrences(hl, MSG.createRoleRemoved) - removedBefore;
+    check(removedNow === 1 && setupExit(p) === 'exited|0' && hardenExit(p) === 'exited|0' && !T(role(p).createrole) && roleComment(p) === '', `the next \`up\` removed the re-granted CREATEROLE exactly once (db-setup or db-harden: ${removedNow} removal(s); db-setup ${setupExit(p)}, db-harden ${hardenExit(p)}; ${roleShape(role(p))})`);
+    await p.waitHealthy('rab-api', 900_000);
+    check(true, 'rab-api recovered (restart policy) and is healthy again');
+    // The Worker: if its posture monitor saw the re-grant it shut down, and its restart met the same unmarked-CREATEROLE
+    // boot refusal. Idle-quiet D (boot-supervisor.ts): a refused Worker start is never retried; it stays up, idle and
+    // unhealthy, until an operator restarts it. Then the operator's restart brings it back on the hardened login.
+    const wl = p.logs('rab-worker');
+    const workerRefused = MSG.bootGateUnmarked.test(wl);
+    n(`rab-worker ${p.health('rab-worker')}; its boot gate ${workerRefused ? 'refused the unmarked CREATEROLE (refusal hold)' : 'never refused'}`);
+    if (workerRefused) {
+      check(!p.health('rab-worker').startsWith('healthy|'), 'the refused Worker is held unhealthy (idle-quiet D), it processes nothing');
+      const rs = p.compose(['restart', 'rab-worker'], { timeout: 300_000 });
+      keep(p, 'A3-worker-restart', rs.out);
+    }
+    await p.waitHealthy('rab-worker', 300_000);
+    check(true, `the Worker is healthy on the hardened login (${workerRefused ? "after the operator's restart" : 'it never stopped'})`);
     n(`restart counts: rab-api ${p.inspect('rab-api', '{{.RestartCount}}')}, rab-worker ${p.inspect('rab-worker', '{{.RestartCount}}')}`);
   }, p);
 
@@ -696,7 +769,7 @@ async function blockAdmin() {
   p.psql(`CREATE ROLE dot_admin LOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE PASSWORD '${adminPw}'; GRANT CONNECT, CREATE, TEMPORARY ON DATABASE crewflow TO dot_admin WITH GRANT OPTION;`);
   let deployed = false;
 
-  await step('B1', 'b', 'mode (b), both URLs set, a NON-superuser admin: crewflow_owner created with the password inside PG_DATABASE_URL; API and Worker healthy; the admin URL in no app container', async (check, n) => {
+  await step('B1', 'b', 'mode (b), both URLs set, a NON-superuser admin: crewflow_owner created with the password inside PG_DATABASE_URL; CREATEROLE marked, then removed by db-harden as that admin in the SAME deploy (M1); API and Worker healthy; the admin URL in no app container', async (check, n) => {
     const d = deploy(p, 'B1-deploy');
     check(d.code === 0, `deploy exit ${d.code}`);
     await waitApp(p, { api: 900_000 });
@@ -704,19 +777,19 @@ async function blockAdmin() {
     const sl = setupLog(p);
     evidence('B1-db-setup.log', sl);
     check(/db-setup: mode admin/.test(sl) && MSG.readyCreated.test(lastReady(sl)) && resultOf(sl).createRole === 'marked', `db-setup mode admin: created, CREATEROLE marked (createRole=${resultOf(sl).createRole})`);
-    check(exactly01(role(p)) && p.ownerLoginWorks(appPw), `crewflow_owner exactly 01, the PG_DATABASE_URL password logs in (${roleShape(role(p))})`);
+    await checkHardenedFirstDeploy(p, check, n, 'B1');
+    check(/db-harden: mode admin/.test(hardenLog(p)), 'db-harden ran in mode admin (the NON-superuser PG_ADMIN_URL)');
+    check(p.ownerLoginWorks(appPw), 'the PG_DATABASE_URL password logs in');
     checkSessions(p, check, 'B1');
     checkEnviron(p, check, n, 'B1', [adminPw, s.dbPassword]);
   }, p);
   if (!deployed) return teardown(p);
 
-  await step('B2', 'b', 'the next `up`: the NON-superuser admin removes CREATEROLE (CREATEROLE + ADMIN OPTION on crewflow_owner)', async (check, n) => {
+  await step('B2', 'b', 'the next `up` after the NON-superuser admin (db-harden, M1) removed CREATEROLE in the first deploy: db-setup and db-harden find nothing to do; the apps boot on the NOCREATEROLE crewflow_owner', async (check, n) => {
     const d = deploy(p, 'B2-up');
     check(d.code === 0, `deploy exit ${d.code}`);
-    await L.waitFor('db-setup to exit', () => p.inspect('db-setup', '{{.State.Status}}') === 'exited', 300_000, 2000);
-    const sl = setupLog(p);
-    evidence('B2-db-setup.log', sl);
-    check(MSG.createRoleRemoved.test(sl) && !T(role(p).createrole) && roleComment(p) === '', 'CREATEROLE removed and the mark cleared by dot_admin');
+    await checkAlreadyHardened(p, check, 'B2');
+    check(!T(role(p).createrole) && roleComment(p) === '', 'crewflow_owner stays NOCREATEROLE, the mark cleared (by dot_admin, through db-harden)');
     const rs = p.compose(['restart', 'rab-api', 'rab-worker'], { timeout: 600_000 });
     keep(p, 'B2-restart', rs.out);
     await waitApp(p);
@@ -743,9 +816,8 @@ async function blockAdmin() {
     s['b:wrong'] = wrong;
     const cases = [
       ['a wrong password without the opt-in', { PG_ADMIN_URL: adminUrl, PG_DATABASE_URL: L.ownerUrl(wrong) }, MSG.passwordMismatch],
-      ['no ADMIN OPTION + a wrong password', { PG_ADMIN_URL: L.dbUrl('dot_admin2', admin2Pw), PG_DATABASE_URL: L.ownerUrl(wrong), ...ROTATE }, MSG.noAdminOption],
       ['different databases', { PG_ADMIN_URL: L.dbUrl('dot_admin', adminPw, 'postgres'), PG_DATABASE_URL: L.ownerUrl(cur) }, /name different databases/],
-      ['a non-crewflow_owner PG_DATABASE_URL', { PG_ADMIN_URL: adminUrl, PG_DATABASE_URL: L.dbUrl('dot_admin', adminPw) }, /must log in as crewflow_owner/],
+      ['a non-crewflow_owner PG_DATABASE_URL', { PG_ADMIN_URL: adminUrl, PG_DATABASE_URL: L.dbUrl('dot_admin', adminPw) }, MSG.notOwnerUrl],
       ['a crewflow_owner PG_ADMIN_URL', { PG_ADMIN_URL: L.ownerUrl(cur), PG_DATABASE_URL: L.ownerUrl(cur) }, /PG_ADMIN_URL logs in as crewflow_owner/],
     ];
     for (const [label, env, re] of cases) {
@@ -754,6 +826,32 @@ async function blockAdmin() {
       check(r.code === 64 && re.test(r.out), `${label}: exit ${r.code}, refused`);
       check(dbSnapshot(p) === before, `${label}: nothing changed (changed: ${snapDiff(before, dbSnapshot(p))})`);
     }
+    // Owner decision H31 (2026-12-23, BUG-010). dot_admin created crewflow_owner (B1), so PostgreSQL 16+ gave it an
+    // ADMIN-only membership in crewflow_owner. Seen from a SECOND admin (dot_admin2) that is another role's membership: the
+    // earlier L2 refusal (foreignMembers), its own case. Then, for the ADMIN OPTION check to really run, the test removes
+    // dot_admin's membership (the test admin's extra access), runs the case, and restores the membership exactly.
+    const noAdminEnv = { PG_ADMIN_URL: L.dbUrl('dot_admin2', admin2Pw), PG_DATABASE_URL: L.ownerUrl(wrong), ...ROTATE };
+    const ownerMembers = () => p.psql(`SELECT coalesce(string_agg(r.rolname || ':' || m.admin_option || '/' || coalesce(to_jsonb(m) ->> 'inherit_option', '-') || '/' || coalesce(to_jsonb(m) ->> 'set_option', '-') || '/' || g.rolname, ',' ORDER BY r.rolname), '') FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.grantor WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = 'crewflow_owner')`);
+    const members0 = ownerMembers();
+    n(`members of crewflow_owner: ${members0 || 'none'}`);
+    check(/^dot_admin:true\/false\/false\/[a-z_]+$/.test(members0), `the only member of crewflow_owner is dot_admin, ADMIN only (its creator grant): ${members0 || 'none'}`);
+    {
+      const r = setupOnce(p, 'B4-another-role-is-a-member', noAdminEnv);
+      n(`another role is a member: ${r.boot.join(' / ')}`);
+      check(r.code === 64 && MSG.foreignMembers.test(r.out), `another role (dot_admin) is a member of crewflow_owner, seen from dot_admin2: exit ${r.code}, refused before any write`);
+      check(dbSnapshot(p) === before && ownerMembers() === members0, `another role is a member: nothing changed (changed: ${snapDiff(before, dbSnapshot(p))})`);
+    }
+    p.psql('REVOKE crewflow_owner FROM dot_admin');
+    try {
+      check(ownerMembers() === '', `the test admin's membership removed for the next case (members: ${ownerMembers() || 'none'})`);
+      const r = setupOnce(p, 'B4-no-ADMIN-OPTION-a-wrong-password', noAdminEnv);
+      n(`no ADMIN OPTION + a wrong password: ${r.boot.join(' / ')}`);
+      check(r.code === 64 && MSG.noAdminOption.test(r.out), `no ADMIN OPTION + a wrong password: exit ${r.code}, refused`);
+      check(dbSnapshot(p) === before && ownerMembers() === '', `no ADMIN OPTION + a wrong password: nothing changed (changed: ${snapDiff(before, dbSnapshot(p))})`);
+    } finally {
+      p.psql('GRANT crewflow_owner TO dot_admin WITH ADMIN OPTION, INHERIT FALSE, SET FALSE');
+    }
+    check(ownerMembers() === members0, `dot_admin's membership restored exactly (${ownerMembers() || 'none'})`);
     for (const attr of ['BYPASSRLS', 'SUPERUSER']) {
       p.psql(`ALTER ROLE crewflow_owner ${attr}`);
       const snap = dbSnapshot(p);
@@ -908,7 +1006,7 @@ async function blockR256() {
   const p = project('r256', { ownerInit: true, logging: false });
   const s = L.secrets;
   L.writeSecrets(p.secretsDir); // PG_SSL_CA_CERT_PATH spelled out: R256 has no bundled-db CA rule
-  await step('S7', '7', 'an R256 database upgrades with the SAME compose.env (PG_DATABASE_APP_PASSWORD = its hand-made crewflow_owner password): the password is kept, CREATEROLE marked then removed on the next up; data and RLS identical', async (check, n) => {
+  await step('S7', '7', 'an R256 database upgrades with the SAME compose.env (PG_DATABASE_APP_PASSWORD = its hand-made crewflow_owner password): the password is kept, CREATEROLE marked, then removed by db-harden in the SAME deploy (M1); data and RLS identical', async (check, n) => {
     p.setPrev(false);
     use(p, { digest: R256 });
     const d0 = deploy(p, 'S7-r256-new-files');
@@ -945,10 +1043,17 @@ async function blockR256() {
     L.compareFacts(check, before, L.facts(p), 'upgrade');
     L.rlsCheck(p, check, 'upgrade');
     checkSessions(p, check, 'S7');
+    // M1 (owner decision H31 applies it to every CREATEROLE case, BUG-010): db-harden removes CREATEROLE and the mark in
+    // the same deploy once the ledger is complete; the next `up` then finds nothing to do.
+    await waitHarden(p);
+    const hl = hardenLog(p);
+    evidence('S7-new-db-harden.log', hl);
+    check(hardenExit(p) === 'exited|0' && occurrences(hl, MSG.createRoleRemoved) === 1 && !T(role(p).createrole) && roleComment(p) === '', `db-harden removed CREATEROLE and the mark in the SAME deploy (${hardenExit(p)}, ${roleShape(role(p))})`);
+    const rh = role(p);
+    check(rh && rh.oid === r0.oid && rh.verifierSha === r0.verifierSha, 'crewflow_owner (oid, VERIFIER) still exactly as R256 left it after the hardening');
     const db2 = deploy(p, 'S7-next-up');
     check(db2.code === 0, `the next up: exit ${db2.code}`);
-    await L.waitFor('db-setup to exit', () => p.inspect('db-setup', '{{.State.Status}}') === 'exited', 300_000, 2000);
-    check(resultOf(setupLog(p)).createRole === 'removed' && !T(role(p).createrole), 'the next db-setup removed CREATEROLE');
+    await checkAlreadyHardened(p, check, 'S7-next-up');
     const rs = p.compose(['restart', 'rab-api', 'rab-worker'], { timeout: 600_000 });
     keep(p, 'S7-restart', rs.out);
     await waitApp(p);

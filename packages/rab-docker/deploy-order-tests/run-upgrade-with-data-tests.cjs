@@ -20,7 +20,8 @@
  * Cases (each its own disposable project <prefix>-pg<major>-<case>; run one after another):
  *   U1  seed-then-upgrade: fresh PREV, SEED (seed-organisations.sql: 2 organisations, users, staff, venues, shifts,
  *       assignments, offers, attendance, payroll), facts; [control: N1 image refuses, 65, Worker never started, nothing
- *       applied]; NEW: floor passes, 254 -> 256, entity-cache epoch bump logged, API healthy before the Worker starts; the
+ *       applied]; NEW: floor passes, 254 -> every migration of NEW (NEW_NAMES), entity-cache epoch bump logged, API healthy
+ *       before the Worker starts; the
  *       seeded row sets, money, FKs and tenant ownership unchanged (data-facts.sql); RLS regression as crewflow_owner;
  *       rollback to PREV: AHEAD, serves, data unchanged; then the comparator SELF-CHECK: a rewritten seeded value and a
  *       row moved to the other organisation make compareFacts FAIL, a wrong expectation makes rlsCheck FAIL, and the
@@ -31,16 +32,22 @@
  *       -> the same container applies and becomes healthy; the Worker starts on the next `up -d` (SU-02 behaviour).
  *   U3  crash mid-upgrade, then resume: the second index of OutboxClaimIndexes1786721440000 is blocked by a lock holder;
  *       while it waits the Worker is NOT started; the API container is SIGKILLed; the first index is left VALID without
- *       a ledger row (partial DDL), the migration lock is free; `up -d` resumes: 256, both indexes VALID, data unchanged.
- *   U4  failed transactional migration (C3, continue): PROBE_FAIL -> exit 70, the API serves with upgradeFailed:true, the
- *       Worker starts; 256 applied, the probe not recorded; data unchanged. NEW again -> CURRENT, upgradeFailed:false.
- *   U5  failed NON-transactional migration: PROBE_PARTIAL -> exit 70, serves; its first step (an index) stays, the probe is
- *       not recorded; NEW again -> CURRENT.
+ *       a ledger row (partial DDL), the migration lock is free; `up -d` resumes: every migration of NEW, both indexes VALID,
+ *       data unchanged.
+ *   U4  failed transactional migration (OWNER-DB-ULTIMATE Part B3, which retired C3 "continue"): PROBE_FAIL -> every
+ *       attempt exit 66, serve:false, the API never healthy, the NEW Worker never started; NEW's real migrations applied,
+ *       the probe not recorded; data unchanged. NEW again (the probe removed) -> CURRENT, healthy, upgradeFailed:false.
+ *   U5  failed NON-transactional migration (B3): PROBE_PARTIAL -> exit 66, never serves; its first step (an index) stays,
+ *       the probe is not recorded; NEW again -> CURRENT.
  *   U6  foreign database: an EMPTY database with a non-Crewflow table in `public` -> FOREIGN, DatabaseStateError (67),
  *       nothing created (no core schema), the Worker never started.
  *   U7  two migrate children racing for the lock on a seeded R254 database (the NEW image's migrate child, twice, while
- *       a holder keeps the advisory lock): both wait, one applies exactly 2, the other applies 0 and finds CURRENT; no
- *       duplicate ledger rows.
+ *       a holder keeps the advisory lock): both wait, one applies exactly NEW's migrations after R254, the other applies 0
+ *       and finds CURRENT; no duplicate ledger rows.
+ *
+ * PostgreSQL 17 (owner decision H31, 2026-12-23): R254 never ran on 17 (it refuses 17 at boot: UnsupportedPostgresVersionError,
+ * its workspace fingerprints exist for 16 and 18 only), so the cases that start from an R254 database (U1-U5, U7) are
+ * reported N/A on 17 with that reason, exactly as run-db-setup-tests.cjs reports S7 (R256). U6 runs on 17.
  *
  * DB-SETUP: the database is docker-compose.image.yml's bundled `db` (DOT_PG_IMAGE = a DEBIAN postgres image of the major:
  * the db service runs as 999:999 with the Debian volume layout; an alpine image does not fit it). Its first start runs the
@@ -101,7 +108,25 @@ const IMG = {
 const REGISTRY_CONTAINER = process.env.DOT_REGISTRY_CONTAINER || 'deploy-order-registry';
 // + the one-shot db-setup (PR #125 options A and 2), which runs again on every `up -d` while the old stack may still run.
 const MAX_CONTAINERS = 6;
-const NEWER = ['OutboxClaimIndexes1786721440000', 'RefreshTokenReplacedByIndex1786721450000'];
+/**
+ * NEW's migration chain, from the checkout NEW is built from (the workflow builds NEW from this same commit): every
+ * core/migrations/<13-digit timestamp>-<Name>.ts is one migration named <Name><timestamp>, in TypeORM's run order (by
+ * timestamp). The ledger of an upgraded database must hold exactly these names.
+ */
+const MIGRATIONS_DIR = path.resolve(__dirname, '..', '..', 'rab-server', 'src', 'database', 'typeorm', 'core', 'migrations');
+const NEW_NAMES = fs
+  .readdirSync(MIGRATIONS_DIR)
+  .map((f) => /^(\d{13})-([A-Za-z0-9]+)\.ts$/.exec(f))
+  .filter(Boolean)
+  .sort((a, b) => Number(a[1]) - Number(b[1]))
+  .map((m) => `${m[2]}${m[1]}`);
+if (NEW_NAMES.length <= 254) fail(`expected more than 254 migrations in ${MIGRATIONS_DIR}, found ${NEW_NAMES.length}`);
+const TOTAL = String(NEW_NAMES.length);
+/** NEW's migrations after R254, in run order: set from the PREV ledger by freshSeeded (the first R254 deploy). */
+let NEWER = [];
+/** The cases that start from an R254 database: N/A on PostgreSQL 17 (owner decision H31; R254 refuses 17 at boot). */
+const R254_CASES = ['U1', 'U2', 'U3', 'U4', 'U5', 'U7'];
+const R254_NA_17 = 'not applicable on 17: R254 never ran on PostgreSQL 17 (it refuses 17 at boot: UnsupportedPostgresVersionError, fingerprints for 16 and 18 only)';
 const { SEEDED_TABLES, facts, compareFacts, rlsCheck } = L; // shared with run-db-setup-tests.cjs (S7)
 
 fs.mkdirSync(path.join(OUT, 'evidence'), { recursive: true });
@@ -158,6 +183,12 @@ function use(p, digest) {
 /** `p`: the case's project (failure logs, teardown). `down: false` keeps it running for the next case (U4 -> U5). */
 async function step(id, title, fn, p, { down = true } = {}) {
   if (ONLY.length && !ONLY.includes(id)) return;
+  if (MAJOR === '17' && R254_CASES.includes(id)) {
+    results.push({ id, title: `${R254_NA_17}; ${title}`, status: 'N/A', checks: [], notes: [] });
+    note(`=== ${id} N/A: ${R254_NA_17}`);
+    writeResults();
+    return;
+  }
   const r = { id, title, status: 'NOT RUN', checks: [], notes: [] };
   results.push(r);
   note(`=== ${id} ${title}`);
@@ -202,6 +233,10 @@ async function freshSeeded(p, check, { seed = true } = {}) {
   await p.waitHealthy('rab-api', 300_000);
   await p.waitHealthy('rab-worker', 300_000);
   check(p.psql('SELECT count(*) FROM core.migrations') === '254', 'PREV installed exactly the R254 set (254 ledger rows)');
+  const r254 = new Set(p.psql('SELECT name FROM core.migrations').split('\n').filter(Boolean));
+  check([...r254].every((x) => NEW_NAMES.includes(x)), "every R254 ledger name is one of NEW's migrations");
+  NEWER = NEW_NAMES.filter((x) => !r254.has(x));
+  check(NEWER.length === NEW_NAMES.length - 254 && NEWER[0] === 'OutboxClaimIndexes1786721440000' && NEWER[1] === 'RefreshTokenReplacedByIndex1786721450000', `NEW has ${NEWER.length} migration(s) after R254, the first two R256's (${NEWER.slice(0, 2).join(', ')})`);
   const pg = p.psql('SHOW server_version_num');
   check(pg.startsWith(MAJOR), `PostgreSQL major ${MAJOR} (server_version_num ${pg})`);
   if (seed) {
@@ -296,12 +331,13 @@ async function main() {
     const al = u1.logs('rab-api');
     evidence('U1-new-api.log', al);
     evidence('U1-new-worker.log', u1.logs('rab-worker'));
-    check(/upgrade floor: upgrade floor passed: the ledger contains R254; 2 migration\(s\) to apply/.test(al), 'the API log shows the floor admitting R254 (2 to apply)');
+    check(al.includes(`upgrade floor: upgrade floor passed: the ledger contains R254; ${NEWER.length} migration(s) to apply`), `the API log shows the floor admitting R254 (${NEWER.length} to apply)`);
     check(/fresh install not proven/.test(al), 'the database was NOT a fresh install (tenant rows exist)');
     const res = migrateResult(al).pop() || {};
     check(res.exitCode === 0 && res.state === 'CHAIN-PARTIAL' && JSON.stringify(res.applied) === JSON.stringify(NEWER), `migrate result: exit ${res.exitCode}, ${res.state}, applied ${JSON.stringify(res.applied)}`);
-    check(/entity-cache epoch bumped after 2 applied migration/.test(al), 'the allow-listed entity-cache epoch bump ran once after the applying run');
-    check(u1.psql('SELECT count(*) FROM core.migrations') === '256', 'ledger 254 -> 256');
+    check(al.includes(`entity-cache epoch bumped after ${NEWER.length} applied migration`), 'the allow-listed entity-cache epoch bump ran once after the applying run');
+    check(u1.psql('SELECT count(*) FROM core.migrations') === TOTAL, `ledger 254 -> ${TOTAL}`);
+    check(u1.psql('SELECT name FROM core.migrations ORDER BY name').split('\n').filter(Boolean).join(',') === [...NEW_NAMES].sort().join(','), "the ledger holds exactly NEW's migrations");
     const evs = u1.events(since, L.nowS() + 1);
     evidence('U1-new-events.txt', L.fmtEvents(evs));
     const apiHealthy = evs.find((e) => e.action.startsWith('health_status: healthy') && e.service === 'rab-api');
@@ -355,14 +391,14 @@ async function main() {
       if (!/^[A-Za-z0-9]+$/.test(name) || !/^\d{13}$/.test(ts)) throw new Error('unexpected ledger row');
       return `(${ts}, '${name}')`;
     });
-    u2.psql(`INSERT INTO core.migrations (timestamp, name) VALUES ${[...values, `(1786721450000, '${NEWER[1]}')`].join(', ')}`);
+    u2.psql(`INSERT INTO core.migrations (timestamp, name) VALUES ${[...values, `(${NEWER[1].slice(-13)}, '${NEWER[1]}')`].join(', ')}`);
     await L.waitFor('the hole refusal', () => /not contiguously/.test(u2.logs('rab-api')), 300_000, 5000);
     check(u2.psql(`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('core.email_outbox_claim_idx')`) === '', 'hole (1786721450000 recorded, 1786721440000 not): refused, the 1786721440000 index was not built');
     check(u2.neverStarted('rab-worker'), 'the Worker is still not started');
     // Repair: the same restarting container upgrades; the Worker starts on the next documented command.
     u2.psql(`DELETE FROM core.migrations WHERE name = '${NEWER[1]}'`);
     await u2.waitHealthy('rab-api', 400_000);
-    check(u2.psql('SELECT count(*) FROM core.migrations') === '256', 'after the ledger repair the restarting API applied both migrations (256) and became healthy');
+    check(u2.psql('SELECT count(*) FROM core.migrations') === TOTAL, `after the ledger repair the restarting API applied NEW's migrations (${TOTAL}) and became healthy`);
     check(u2.neverStarted('rab-worker'), 'SU-02: the Worker stays not started until the next `up -d` (compose had already reported the failure)');
     const up = u2.compose(['up', '-d'], { timeout: 600_000 });
     evidence('U2-up-again.log', up.out);
@@ -408,7 +444,7 @@ async function main() {
     check(up.code === 0, `the documented command again resumes: exit ${up.code}`);
     await u3.waitHealthy('rab-api', 300_000);
     await u3.waitHealthy('rab-worker', 300_000);
-    check(u3.psql('SELECT count(*) FROM core.migrations') === '256', 'resumed: ledger 256');
+    check(u3.psql('SELECT count(*) FROM core.migrations') === TOTAL, `resumed: ledger ${TOTAL}`);
     check(u3.psql(`SELECT string_agg(c.relname || '=' || i.indisvalid, ',' ORDER BY c.relname) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('email_outbox_claim_idx', 'push_delivery_claim_idx')`) === 'email_outbox_claim_idx=true,push_delivery_claim_idx=true', 'both indexes VALID (no INVALID leftover)');
     check(u3.psql(`SELECT count(*) - count(DISTINCT name) FROM core.migrations`) === '0', 'no migration recorded twice');
     evidence('U3-api.log', u3.logs('rab-api'));
@@ -417,54 +453,62 @@ async function main() {
 
   // ---------------------------------------------------------------------------------------------------------- U4 + U5
   const u4 = project('u4');
-  await step('U4', 'a failed TRANSACTIONAL upgrade migration (C3 continue): exit 70, serves, Worker starts, data intact; NEW then CURRENT', async (check) => {
+  /**
+   * OWNER-DB-ULTIMATE Part B3 (e0c07a666; owner decision H31, 2026-12-23, BUG-010): a failed upgrade migration refuses the
+   * start (exit 66, serve:false) and the next start retries it; the C3 "continue, exit 70, serve degraded" rule is retired.
+   * `probe` is the failing probe image; `name` its migration. Returns the API log of the refused attempts.
+   */
+  async function refusedProbeUpgrade(p, check, probe, name, label) {
+    p.setShortHealth(true); // the refusal is reported in about a minute, not after the production 900 s window
+    use(p, probe);
+    const d = p.deploy(900_000);
+    evidence(`${label}-deploy.log`, d.out);
+    check(d.code !== 0, `deploy of NEW+${name.replace(/\d+$/, '')} FAILS (exit ${d.code}): compose reports the unhealthy API`);
+    await L.waitFor(`the ${name} refusal`, () => migrateResult(p.logs('rab-api')).some((r) => r.failedMigration === name), 300_000, 5000);
+    const al = p.logs('rab-api');
+    evidence(`${label}-api.log`, al);
+    const res = migrateResult(al);
+    check(res.length >= 1 && res.every((r) => r.exitCode === 66 && r.serve === false && r.failedMigration === name && r.outcome === 'migrationFailed'), `every attempt (${res.length}) refused: exit 66, serve:false, failed ${name} (${res.map((r) => `${r.exitCode}/${r.serve}/${r.failedMigration}`).join(', ')})`);
+    check(/REFUSED - a migration failed: the API does not start/.test(al), 'the API refused to start (B3): it never serves after a failed migration');
+    check(!p.health('rab-api').startsWith('healthy|'), `the API is not healthy (${p.health('rab-api')})`);
+    check(p.neverStarted('rab-worker'), 'the NEW Worker was never started');
+    check(p.psql(`SELECT count(*) FROM core.migrations WHERE name LIKE 'DotProbe%'`) === '0', 'the failed probe is not recorded');
+    return al;
+  }
+  /** NEW without the probe: the next start finds the database CURRENT, serves, and the Worker starts. */
+  async function newAfterProbe(p, check, label) {
+    p.setShortHealth(false);
+    use(p, IMG.next);
+    const r = p.deploy();
+    evidence(`${label}-new-deploy.log`, r.out);
+    check(r.code === 0, `NEW (the probe removed): exit ${r.code}`);
+    await p.waitHealthy('rab-api', 300_000);
+    await p.waitHealthy('rab-worker', 300_000);
+    const last = migrateResult(p.logs('rab-api')).pop() || {};
+    check(last.exitCode === 0 && last.state === 'CURRENT' && last.serve === true, `NEW: the database is CURRENT (${last.state}, exit ${last.exitCode}, serve ${last.serve})`);
+    check(p.psql('SELECT count(*) FROM core.migrations') === TOTAL, `ledger ${TOTAL}, the probe not recorded`);
+    check(/"upgradeFailed":\s*false/.test(p.readyz().body), 'NEW: /readyz upgradeFailed:false');
+  }
+
+  await step('U4', 'a failed TRANSACTIONAL upgrade migration (B3): exit 66, the API never serves, the Worker never starts, the probe not recorded, data intact; NEW then CURRENT', async (check) => {
     await freshSeeded(u4, check);
     const before = facts(u4);
-    use(u4, IMG.probeFail);
-    const d = u4.deploy();
-    evidence('U4-deploy.log', d.out);
-    check(d.code === 0, `deploy of NEW+DotProbeFail: exit ${d.code} (the API serves degraded)`);
-    await u4.waitHealthy('rab-api', 300_000);
-    await u4.waitHealthy('rab-worker', 300_000);
-    const al = u4.logs('rab-api');
-    evidence('U4-api.log', al);
-    const res = migrateResult(al).pop() || {};
-    check(res.exitCode === 70 && res.serve === true && res.failedMigration === 'DotProbeFail1786799990001', `migrate result: exit ${res.exitCode}, serve ${res.serve}, failed ${res.failedMigration}`);
-    // (The result line's `applied` lists only a SUCCESSFUL run's work; after a failure it is empty, so the ledger decides.)
-    check(u4.psql(`SELECT count(*) FROM core.migrations WHERE name IN ('${NEWER[0]}', '${NEWER[1]}')`) === '2', 'the two real migrations were applied (and recorded) before the probe failed');
-    check(/upgrade floor passed/.test(al), 'the floor admitted R254 (no N1 patch needed, unlike the O3 harness)');
-    const hz = u4.readyz();
-    check(/"upgradeFailed":\s*true/.test(hz.body), `/readyz upgradeFailed:true (${hz.body.slice(0, 120)})`);
-    check(u4.psql(`SELECT count(*) FROM core.migrations WHERE name LIKE 'DotProbe%'`) === '0', 'the failed probe is not recorded');
+    const al = await refusedProbeUpgrade(u4, check, IMG.probeFail, 'DotProbeFail1786799990001', 'U4');
+    check(/upgrade floor passed/.test(al), 'the floor admitted R254');
+    // TypeORM applies the pending migrations in order, each in its own transaction, and stops at the first failure: NEW's
+    // real migrations (all older than the probe) were applied and recorded before the probe failed.
+    check(u4.psql(`SELECT count(*) FROM core.migrations WHERE name IN (${NEWER.map((x) => `'${x}'`).join(', ')})`) === String(NEWER.length), `NEW's ${NEWER.length} real migrations were applied (and recorded) before the probe failed`);
     compareFacts(check, before, facts(u4), 'after the failed upgrade');
-    use(u4, IMG.next);
-    const r = u4.deploy();
-    check(r.code === 0, `NEW (without the probe): exit ${r.code}`);
-    await u4.waitHealthy('rab-api', 300_000);
-    check(/"upgradeFailed":\s*false/.test(u4.readyz().body), 'NEW: CURRENT, upgradeFailed:false');
+    await newAfterProbe(u4, check, 'U4');
   }, u4, { down: Boolean(ONLY.length) && !ONLY.includes('U5') }); // U5 continues on this stack; tear it down here only when U5 will not run
 
-  await step('U5', 'a failed NON-transactional migration: exit 70, serves; its committed first step stays, the probe is not recorded; NEW then CURRENT', async (check) => {
+  await step('U5', 'a failed NON-transactional migration (B3): exit 66, never serves; its committed first step stays, the probe is not recorded; NEW then CURRENT', async (check) => {
     if (!u4.inspect('rab-api', '{{.Id}}')) await freshSeeded(u4, check);
     const before = facts(u4);
-    use(u4, IMG.probePartial);
-    const d = u4.deploy();
-    evidence('U5-deploy.log', d.out);
-    check(d.code === 0, `deploy of NEW+DotProbePartial: exit ${d.code}`);
-    await u4.waitHealthy('rab-api', 300_000);
-    await u4.waitHealthy('rab-worker', 300_000);
-    const al = u4.logs('rab-api');
-    evidence('U5-api.log', al);
-    const res = migrateResult(al).pop() || {};
-    check(res.exitCode === 70 && res.serve === true && res.failedMigration === 'DotProbePartial1786799990002', `migrate result: exit ${res.exitCode}, serve ${res.serve}, failed ${res.failedMigration}`);
+    await refusedProbeUpgrade(u4, check, IMG.probePartial, 'DotProbePartial1786799990002', 'U5');
     check(u4.psql(`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('core.dot_probe_partial_idx')`) === 't', 'partial DDL: the probe\'s committed first step (dot_probe_partial_idx) exists without a ledger row');
-    check(u4.psql(`SELECT count(*) FROM core.migrations WHERE name LIKE 'DotProbe%'`) === '0', 'the probe is not recorded');
     compareFacts(check, before, facts(u4), 'after the partial failure');
-    use(u4, IMG.next);
-    const r = u4.deploy();
-    check(r.code === 0, `NEW (without the probe): exit ${r.code}`);
-    await u4.waitHealthy('rab-api', 300_000);
-    check(/"upgradeFailed":\s*false/.test(u4.readyz().body), 'NEW: CURRENT, upgradeFailed:false');
+    await newAfterProbe(u4, check, 'U5');
   }, u4);
 
   // ---------------------------------------------------------------------------------------------------------------- U6
@@ -487,7 +531,7 @@ async function main() {
 
   // ---------------------------------------------------------------------------------------------------------------- U7
   const u7 = project('u7');
-  await step('U7', 'two migrate children race for the lock on a seeded R254 database: one applies 2, the other waits and finds CURRENT', async (check, n) => {
+  await step('U7', 'two migrate children race for the lock on a seeded R254 database: one applies NEW\'s migrations after R254, the other waits and finds CURRENT', async (check, n) => {
     await freshSeeded(u7, check);
     const stop = u7.compose(['stop', 'rab-worker', 'rab-api'], { timeout: 300_000 });
     check(stop.code === 0, 'rab-api and rab-worker stopped (the race is between two one-off migrate children)');
@@ -517,9 +561,9 @@ async function main() {
     n(`child 1: exit ${r1.code} applied ${JSON.stringify(a.applied)} state ${a.state}; child 2: exit ${r2.code} applied ${JSON.stringify(b.applied)} state ${b.state}`);
     check(r1.code === 0 && r2.code === 0, 'both children exit 0');
     const applied = [a.applied || [], b.applied || []].sort((x, y) => y.length - x.length);
-    check(JSON.stringify(applied[0]) === JSON.stringify(NEWER) && applied[1].length === 0, 'exactly one applied the two migrations; the other applied nothing');
+    check(JSON.stringify(applied[0]) === JSON.stringify(NEWER) && applied[1].length === 0, `exactly one applied NEW's ${NEWER.length} migrations after R254; the other applied nothing`);
     check([a.state, b.state].sort().join(',') === 'CHAIN-PARTIAL,CURRENT', `the second found the database CURRENT after waiting (${a.state}, ${b.state})`);
-    check(u7.psql(`SELECT count(*) || '|' || count(DISTINCT name) FROM core.migrations`) === '256|256', 'ledger 256, no duplicate rows');
+    check(u7.psql(`SELECT count(*) || '|' || count(DISTINCT name) FROM core.migrations`) === `${TOTAL}|${TOTAL}`, `ledger ${TOTAL}, no duplicate rows`);
   }, u7);
 
   stopSampler();
@@ -540,7 +584,7 @@ async function main() {
   fs.writeFileSync(path.join(OUT, 'SUMMARY.md'), summary);
   fs.writeFileSync(path.join(OUT, 'run.log'), logLines.join('\n'));
   if (peak.count > MAX_CONTAINERS) note(`CONTAINER CAP EXCEEDED: ${peak.count} > ${MAX_CONTAINERS}`);
-  process.exitCode = results.length > 0 && results.every((r) => r.status === 'PASS') && peak.count <= MAX_CONTAINERS ? 0 : 1;
+  process.exitCode = results.length > 0 && results.some((r) => r.status === 'PASS') && results.every((r) => r.status === 'PASS' || r.status === 'N/A') && peak.count <= MAX_CONTAINERS ? 0 : 1;
 }
 
 main().catch((e) => {
