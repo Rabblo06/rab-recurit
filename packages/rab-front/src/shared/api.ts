@@ -1,18 +1,17 @@
 import axios from 'axios';
 import { applyIdentityFromServer, applyRefreshedToken, getAccessToken, getIdentitySnapshot, getSessionId, getUserId, markUnauthenticated, type IdentitySnapshot } from './lib/auth-session';
 import { shouldAcceptResponse, shouldAdoptBroadcastIdentity, shouldFallBackToLegacyAuth, shouldReplayAfterRefresh } from './lib/identity-guard';
-import { BACKGROUND_REQUEST_HEADER, installUserActivityTracking, isBackgroundRequest } from './lib/user-activity';
+import { BACKGROUND_REQUEST_HEADER, backgroundHeaders, hasBackgroundMarker, installUserActivityTracking, shouldMarkBackground } from './lib/user-activity';
 import { installStepUpRetry } from './lib/step-up-retry';
+import { API_BASE_URL } from './lib/api-base-url';
 
 // Lane D (M10-2): `registerStepUpHandler` lives in lib/step-up-retry (re-exported here for features).
 export { registerStepUpHandler } from './lib/step-up-retry';
 
 installUserActivityTracking();
 
-// BUG-001: one address for the web app and the API, like Twenty's `window.location.origin`. A production build calls
-// `/rest/v1` on the page's own host (the edge Worker on that address forwards it to the API; vite.config.ts refuses any
-// other production VITE_API_URL). Development keeps the local API default unless VITE_API_URL says otherwise.
-export const API_BASE_URL = import.meta.env.VITE_API_URL ?? (import.meta.env.PROD ? '/rest/v1' : 'http://localhost:3000/rest/v1');
+// BUG-001: the API address (lib/api-base-url.ts, the one `import.meta.env` read, kept apart so specs can load this file).
+export { API_BASE_URL };
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
@@ -50,8 +49,9 @@ api.interceptors.request.use((config) => {
   const currentSessionId = getSessionId();
   if (currentSessionId) config.headers['X-Crewflow-Expected-Session-Id'] = currentSessionId;
   config.__identity = getIdentitySnapshot();
-  // CF-20: no real input for a while → automatic traffic; the server will not extend the idle window for it.
-  if (isBackgroundRequest()) config.headers[BACKGROUND_REQUEST_HEADER] = '1';
+  // CF-20 + I1: automatic traffic (a poll, a catch-up, a realtime refresh, or no real input for a while) is marked; the
+  // server will not extend the idle window for it. A replay keeps the marker of the request it replays.
+  if (shouldMarkBackground()) config.headers[BACKGROUND_REQUEST_HEADER] = '1';
   return config;
 });
 
@@ -293,11 +293,12 @@ export function observeIdentityErrors(observer: IdentityErrorObserver): () => vo
   return () => identityErrorObservers.delete(observer);
 }
 
-async function resolveCookieIdentity(): Promise<CookieIdentityResult> {
+async function resolveCookieIdentity(background = false): Promise<CookieIdentityResult> {
   try {
     const { data } = await axios.get(`${api.defaults.baseURL}/auth/me`, {
       withCredentials: true,
-      headers: { 'X-Application-Target': 'manager_web' },
+      // I1: the visibility re-check, a boot retry and the re-check behind a marked request's 401 are automatic.
+      headers: { 'X-Application-Target': 'manager_web', ...backgroundHeaders(background) },
     });
     applyIdentityFromServer({ userId: data.id, sessionId: data.sessionId }, data.sessionExpiresAt);
     broadcastIdentity(data.id, data.sessionId, data.sessionExpiresAt);
@@ -312,6 +313,7 @@ async function resolveCookieIdentity(): Promise<CookieIdentityResult> {
 }
 
 export async function resolveIdentityViaCookie(): Promise<boolean> {
+  // Login / OAuth completion: the person's own sign-in, never background.
   const result = await resolveCookieIdentity();
   lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' ? 'unavailable' : 'rejected';
   return result === 'ok';
@@ -327,7 +329,7 @@ export async function resolveIdentityViaCookie(): Promise<boolean> {
  * still the one place an access token is stored and attached as a Bearer header, since a caller on
  * this path has no cookie for the ambient transport to rely on instead.
  */
-async function refreshAccessToken(): Promise<string | null> {
+async function refreshAccessToken(background = false): Promise<string | null> {
   const tokenBeforeCoordinating = getAccessToken();
 
   const run = async (): Promise<string | null> => {
@@ -340,7 +342,7 @@ async function refreshAccessToken(): Promise<string | null> {
       const { data } = await axios.post(
         `${api.defaults.baseURL}/auth/refresh`,
         undefined,
-        { withCredentials: true, headers: { 'X-Application-Target': 'manager_web' } },
+        { withCredentials: true, headers: { 'X-Application-Target': 'manager_web', ...backgroundHeaders(background) } },
       );
       const token = applyRefreshedToken(data.accessToken, data.sessionExpiresAt);
       const uid = getUserId();
@@ -365,8 +367,8 @@ async function refreshAccessToken(): Promise<string | null> {
  * fires several requests at once never races multiple identity-resolution attempts against the
  * same cookie/refresh-token.
  */
-async function establishIdentity(): Promise<boolean> {
-  const cookieResult = await resolveCookieIdentity();
+async function establishIdentity(background = false): Promise<boolean> {
+  const cookieResult = await resolveCookieIdentity(background);
   lastIdentityFailure = null;
   if (cookieResult === 'ok') return true;
   // Could not reach / could not check: nothing is known about the session — never treat it as ended.
@@ -382,7 +384,7 @@ async function establishIdentity(): Promise<boolean> {
     lastIdentityFailure = 'rejected';
     return false;
   }
-  const refreshed = (await refreshAccessToken()) !== null;
+  const refreshed = (await refreshAccessToken(background)) !== null;
   if (!refreshed && lastIdentityFailure === null) lastIdentityFailure = 'rejected';
   return refreshed;
 }
@@ -396,8 +398,9 @@ async function establishIdentity(): Promise<boolean> {
  * page that happens to fire several requests immediately on mount doesn't race multiple bootstrap
  * attempts against the same credential.
  */
-export async function bootstrapSession(): Promise<boolean> {
-  refreshInFlight ??= establishIdentity().finally(() => {
+export async function bootstrapSession(opts: { background?: boolean } = {}): Promise<boolean> {
+  // `background`: an automatic re-check (tab visible again, a boot retry), never the person's own page load.
+  refreshInFlight ??= establishIdentity(opts.background === true).finally(() => {
     refreshInFlight = null;
   });
   return refreshInFlight;
@@ -427,7 +430,8 @@ api.interceptors.response.use(
     if (error.response?.status === 401 && original && !original._retried && !isUnauthenticatedAuthRoute(original.url)) {
       original._retried = true;
       const capturedUserId: string | null = original.__identity?.userId ?? null;
-      refreshInFlight ??= establishIdentity().finally(() => {
+      // I1: the identity re-check behind an automatic request's 401 is automatic too.
+      refreshInFlight ??= establishIdentity(hasBackgroundMarker(original.headers)).finally(() => {
         refreshInFlight = null;
       });
       const resolved = await refreshInFlight;

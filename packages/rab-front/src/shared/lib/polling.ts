@@ -18,10 +18,10 @@ import { hashKey, type Query, type QueryClient, type QueryKey } from '@tanstack/
  * - `refreshQuery`: a refresh after the user's own action that waits for an in-flight poll and then runs once
  *   (queued, never dropped), coalescing duplicate requests raised by the same action.
  *
- * Interval-driven requests are marked as background traffic by the existing CF-20 mechanism (`user-activity.ts`): any
- * request sent after 60 s without real input carries `X-Crewflow-Background: 1`, so an abandoned tab's polls never
- * slide the session idle window. A poll sent while the person is actively using the tab is not marked; that is the
- * same rule every other request follows, and it can only keep alive a session somebody is really using.
+ * Owner I1: every poll tick and every catch-up refresh is marked as background traffic (`X-Crewflow-Background: 1`),
+ * whatever the input timing, so polls never slide the session idle window, even while the person is using the tab
+ * (`automatic-queries.ts` runs TanStack's interval and focus/online triggers as automatic; `user-activity.ts` decides).
+ * `refreshQuery` after the person's own action is not marked.
  */
 
 export const POLL_JITTER = 0.2;
