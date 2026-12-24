@@ -9,11 +9,23 @@ import SwiftUI
 /// Phase C1: was a 5 s FULL refresh (10–12 requests). Now only the first
 /// page of the tab on screen, every `pollInterval` ±20 %, while this screen
 /// is on screen, its shell tab is selected and the app is active
-/// (`PollScheduler`, background-flagged). The full refresh still runs on
-/// resume (VenueManagerTabs), pull-to-refresh and after the Venue
-/// Manager's own changes. A failed refresh keeps the rows on screen.
+/// (`PollScheduler`, background-flagged). While the realtime stream is
+/// connected the poll is only a safety net: every 120 s (owner M7 / audit
+/// O1; offer and request events refresh Sent Shifts themselves), back to
+/// 30 s the moment it is not (204 while `REALTIME_ENABLED=false` keeps
+/// 30 s). The full refresh still runs on resume (VenueManagerTabs),
+/// pull-to-refresh and after the Venue Manager's own changes. A failed
+/// refresh keeps the rows on screen.
 struct VMSentShiftsScreen: View {
     static let pollInterval: TimeInterval = 30
+    /// While the realtime stream is connected (same value as the Staff
+    /// reconcile and Flutter `realtimeFallbackPollInterval`).
+    static let realtimeFallbackInterval: TimeInterval = 120
+
+    /// Only a connected stream slows the poll.
+    static func interval(live: Bool) -> TimeInterval {
+        live ? realtimeFallbackInterval : pollInterval
+    }
 
     @EnvironmentObject private var store: VenueManagerStore
     @Environment(\.scenePhase) private var scenePhase
@@ -56,6 +68,8 @@ struct VMSentShiftsScreen: View {
         }
         .onChange(of: tabActive) { active in poll.setVisible(onScreen && active) }
         .onChange(of: scenePhase) { phase in poll.setForeground(phase != .background) }
+        // 120 s while the live stream is connected, 30 s the moment it is not.
+        .onReceive(store.$liveUpdates) { live in poll.setInterval(VMSentShiftsScreen.interval(live: live)) }
         .task { await startPolling() }
         .vmDestination($open) { VMSentShiftDetailView(shiftId: $0) }
         .vmDestination($showsSend, onReturn: { Task { await refreshAll() } }) { _ in

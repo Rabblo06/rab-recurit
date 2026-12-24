@@ -42,3 +42,45 @@ export function isLateArrival(scheduledStart: Date, arrivedAt: Date | string | n
 export function lateArrivalMetadata(scheduledStart: Date, arrivedAt: Date | string | null | undefined): Record<string, unknown> {
   return isLateArrival(scheduledStart, arrivedAt) ? { lateArrival: true, noShowGraceMinutes: NO_SHOW_GRACE_MINUTES } : {};
 }
+
+const SQL_ALIAS = /^[a-z][a-z0-9_]*$/;
+/** A `businessTables(manager)` name: `core.attendance` or `"ws_<hex>".attendance` style, never input. */
+const SQL_TABLE = /^("?[a-z_][a-z0-9_]*"?\.)?"?[a-z_][a-z0-9_]*"?$/;
+
+/**
+ * BUG-008: the Worker's provisional no-show flag key for one seat, as a column of a FENCED derived table (`OFFSET 0`), or
+ * NULL when the seat cannot carry a live flag. A seat carries one only while it is still what the Worker flags: `confirmed`,
+ * no Check In, no attendance row (`shift-monitor.job.ts`, no-show branch). A Check In or any attendance row resolves it.
+ * Select it INSIDE the fenced derived table and compare it with `provisionalNoShowSql` OUTSIDE: the non-leakproof
+ * `'no-show:' || id::text` then stays out of the worker_event qual, so under worker_event's RLS the probe is a leakproof
+ * `text = text` on worker_event_event_key_key (the §85.5a pattern) instead of hashing the organisation's whole ledger.
+ * `sa` is a trusted alias from source code; `attendanceTable` is `businessTables(manager).attendance`.
+ */
+export function noShowFlagKeySql(sa: string, attendanceTable: string): string {
+  if (!SQL_ALIAS.test(sa)) throw new Error('Invalid SQL alias');
+  if (!SQL_TABLE.test(attendanceTable)) throw new Error('Invalid SQL table');
+  // sql-injection-reviewed: a regex-checked alias and a regex-checked businessTables() name; no value reaches the text.
+  return `CASE WHEN ${sa}.status = 'confirmed' AND ${sa}.checked_in_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM ${attendanceTable} nsa WHERE nsa.shift_assignment_id = ${sa}.id)
+               THEN 'no-show:' || ${sa}.id::text END`;
+}
+
+/**
+ * BUG-008: THE "provisional no-show" predicate for counts and lists, on the columns of a fenced derived table `n` that
+ * exposes `status`, `attendance_reviewed_at`, `organisation_id` and `no_show_key` (`noShowFlagKeySql`). Provisional is
+ * EITHER
+ *  - a seat already `no_show` without a manager review (flagged before BUG-004, or a confirmed no-show the manager
+ *    reopened) — unchanged, or
+ *  - since BUG-004, a seat the Worker FLAGGED: its `no-show:<seat>` worker_event completed (a cancelled event is a flag the
+ *    Worker withdrew) while the seat is still unresolved (`no_show_key` not NULL).
+ * A manager-confirmed no-show is not provisional (`status = 'no_show'` with a review). The organisation equality repeats,
+ * in the query, what worker_event's RLS already enforces (layer 3 under layer 4).
+ */
+export function provisionalNoShowSql(n: string): string {
+  if (!SQL_ALIAS.test(n)) throw new Error('Invalid SQL alias');
+  // sql-injection-reviewed: a regex-checked alias; no value reaches the text.
+  return `((${n}.status = 'no_show' AND ${n}.attendance_reviewed_at IS NULL)
+            OR (${n}.no_show_key IS NOT NULL
+                AND EXISTS (SELECT 1 FROM core.worker_event we
+                             WHERE we.event_key = ${n}.no_show_key AND we.status = 'completed' AND we.organisation_id = ${n}.organisation_id)))`;
+}

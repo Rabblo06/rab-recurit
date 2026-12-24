@@ -9,7 +9,7 @@ import Popover from '../../shared/components/Popover';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { duration, ease } from '../../shared/motion';
 import './offer-groups.css';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   IconClock, IconBan, IconCheck, IconX, IconUsers, IconChevronDown, IconDots,
 } from '@tabler/icons-react';
@@ -37,6 +37,9 @@ interface VenueRequest {
   id: string; status: string; displayStatus: string; startsAt: string; endsAt: string;
   selectedCount: number | string; requiredCount: number; venueName: string; roleName: string;
 }
+
+/** One page of `GET /shifts/requests`: `total` is the whole filtered list's; `nextCursor` is null on the last page. */
+interface VenueRequestPage { data: VenueRequest[]; total: number; nextCursor: string | null }
 
 interface Offer extends OfferConfirmationFields {
   id: string;
@@ -185,15 +188,30 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
   const activeStatus = fixedStatus ?? filters.status ?? '';
 
   const venueStatus = activeStatus.startsWith('venue:') ? activeStatus.slice(6) : '';
-  const requestParams = { q: search || undefined, status: venueStatus || undefined };
-  const requests = useQuery({
-    queryKey: ['venue-offers', requestParams], refetchInterval: 10000, enabled: !fixedStatus,
-    queryFn: async () => (await api.get<{ data: VenueRequest[]; total: number }>('/shifts/requests', { params: requestParams })).data,
+  // BUG-006: the API applies the shift-date filter and pages the venue requests (keyset cursor, "Load more"). The page used
+  // to fetch only the first 50 and filter their dates here, so a request beyond the first 50 never appeared.
+  const requestParams = {
+    q: search || undefined,
+    status: venueStatus || undefined,
+    shiftDateFrom: filters.shiftDateFrom || undefined,
+    shiftDateTo: filters.shiftDateTo || undefined,
+    limit: LIST_PAGE_SIZE,
+  };
+  const requests = useInfiniteQuery({
+    // Own key under ['venue-offers'] (approve/decline/send still refresh it): an infinite query's cache entry has a
+    // different shape from the Venue Offers page's plain query and must never share its key.
+    queryKey: ['venue-offers', 'offers-page', requestParams], refetchInterval: 10000, enabled: !fixedStatus,
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam }) => (await api.get<VenueRequestPage>('/shifts/requests', { params: { ...requestParams, ...(pageParam ? { cursor: pageParam } : {}) } })).data,
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
   });
-  const venueRequests = (fixedStatus ? [] : requests.data?.data ?? []).filter(request => {
-    const day = request.startsAt.slice(0, 10);
-    return (!filters.shiftDateFrom || day >= filters.shiftDateFrom) && (!filters.shiftDateTo || day <= filters.shiftDateTo);
-  });
+  const venueRequests = useMemo(() => {
+    if (fixedStatus) return [];
+    const byId = new Map<string, VenueRequest>();
+    for (const request of requests.data?.pages.flatMap(p => p.data) ?? []) if (!byId.has(request.id)) byId.set(request.id, request);
+    return [...byId.values()];
+  }, [fixedStatus, requests.data]);
+  const venueRequestTotal = requests.data?.pages[0]?.total ?? 0;
   const requestByShift = new Map(venueRequests.map(request => [request.id, request]));
   const openRequest = (request: VenueRequest) => {
     if (['pending_manager_approval', 'declined'].includes(request.status)) document.dispatchEvent(new CustomEvent('open-shift-approval', { detail: { shiftId: request.id } }));
@@ -321,7 +339,7 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
       <div className={`table-container${isFetching ? ' table-loading' : ''}`}>
         {isLoading || (!fixedStatus && requests.isLoading) ? (
           <TableSkeleton columns={8} />
-        ) : isError || (!fixedStatus && requests.isError) ? <ListError retry={() => { void refetch(); void requests.refetch(); }} /> : (
+        ) : isError || (!fixedStatus && requests.isError && !requests.isFetchNextPageError) ? <ListError retry={() => { void refetch(); void requests.refetch(); }} /> : (
           <table className="table offers-table">
             <thead>
               <tr>
@@ -447,7 +465,15 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
           </table>
         )}
       </div>
-<RecordFooter total={total} page={page} onPage={setPage} pageSize={LIST_PAGE_SIZE} hasMore={data?.hasMore} pageRows={data?.data?.length ?? 0}><span className="muted">{!fixedStatus && `${venueRequests.length} venue requests · `}{offerGroups.length + requestOnlyRows.length} shifts in view</span></RecordFooter>
+<RecordFooter total={total} page={page} onPage={setPage} pageSize={LIST_PAGE_SIZE} hasMore={data?.hasMore} pageRows={data?.data?.length ?? 0}>
+        <span className="muted">{!fixedStatus && `${venueRequests.length} of ${venueRequestTotal} venue requests · `}{offerGroups.length + requestOnlyRows.length} shifts in view</span>
+        {!fixedStatus && requests.isFetchNextPageError && <span className="muted" role="status">Could not load more venue requests.</span>}
+        {!fixedStatus && requests.hasNextPage && (
+          <button type="button" className="btn btn-outline" onClick={() => void requests.fetchNextPage()} disabled={requests.isFetchingNextPage}>
+            {requests.isFetchingNextPage ? 'Loading…' : 'Load more venue requests'}
+          </button>
+        )}
+      </RecordFooter>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 
 import { secretFromOtpauth, totp, waitNextStep } from '../system/lib/totp';
 import { observeAuthCalls, paceAuth, paceSignedOutPageLoad, paceSignIn } from './support/live-pacing';
@@ -35,13 +35,37 @@ const SESSION_COOKIE = /^(__Host-)?crewflow_session$/;
 test.setTimeout(300_000);
 test.beforeEach(({ context }) => observeAuthCalls(context));
 
+/**
+ * BUG-018: each sign-in step (welcome, email, password) fades in (Login.tsx `stepVariants`, 200 ms, AnimatePresence
+ * mode="wait"). In Firefox, a click that landed while the email step was still fading in was lost now and then: four CI
+ * runs (51115810022, 51114173040, 51392453261 attempts 1 and 2) show Playwright reporting the Continue click done at about
+ * 25-40 % opacity, after which the page never reacted (no DOM change, no exit, the Password field never came). A Firefox
+ * diagnostic (40 fresh-context sign-ins, PR #477) saw every click that lands on a settled or later step reach the page as
+ * mousedown -> click -> submit, handled by the app; clicking 600 ms after the fill (no form-history dropdown in the way)
+ * never lost one. So act on a step the way a person does: once it is fully shown. `control` is the field or button the
+ * test is about to use; its step is the card's child that holds it. Shown = no animation left on the step and opacity 1.
+ * Waits on the real condition, never a fixed time; the assertions that follow are unchanged.
+ */
+async function stepShown(control: Locator): Promise<void> {
+  const step = control.locator('xpath=ancestor::div[parent::div[contains(concat(" ", normalize-space(@class), " "), " auth-form-card ")]]');
+  await expect
+    .poll(() => step.evaluate((el) => el.getAnimations().length === 0 && getComputedStyle(el).opacity === '1'), { timeout: 15_000 })
+    .toBe(true);
+}
+
 async function passwordStep(page: Page, email: string, password: string): Promise<void> {
   await paceSignedOutPageLoad();
   await page.goto('/login');
-  await page.getByRole('button', { name: 'Continue with email' }).click();
-  await page.getByLabel('Email').fill(email);
+  const start = page.getByRole('button', { name: 'Continue with email' });
+  await stepShown(start);
+  await start.click();
+  const emailField = page.getByLabel('Email');
+  await stepShown(emailField);
+  await emailField.fill(email);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
-  await page.getByLabel('Password', { exact: true }).fill(password);
+  const passwordField = page.getByLabel('Password', { exact: true });
+  await stepShown(passwordField);
+  await passwordField.fill(password);
   await paceSignIn();
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 }
@@ -72,6 +96,22 @@ async function signOut(page: Page): Promise<void> {
 // request only later, so 'load' and 'networkidle' above still report the OLD document, and the reload then supersedes
 // the app's own /login load; Playwright pins that abort on page.reload (CI run 50961256798, af9cece00).
 const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached to an active page|interrupted by another navigation|net::ERR_ABORTED|Execution context was destroyed|Frame load interrupted/;
+// Firefox only, BUG-013 (owner, 2026-12-22): a bare "page.reload: <unknown error>" (CI run 51035838087 attempt 1,
+// 856fc664b, single-firefox). The trace shows the reload's own GET / got its 200 headers and was then dropped before the
+// body (receive -1, 9 ms, on a new connection), with no app navigation in between; 25 ms later Firefox issued the same
+// browser-initiated GET / (Sec-Fetch-Site: none, reused connection), which loaded. Playwright passes Juggler's error
+// code through as is, so a code Juggler has no name for arrives as "<unknown error>". Other browsers never match it.
+const FIREFOX_ABANDONED_NAVIGATION = /page\.reload: <unknown error>$/m;
+
+function isAbandonedNavigation(page: Page, error: unknown): boolean {
+  const message = String(error);
+  if (ABANDONED_NAVIGATION.test(message)) return true;
+  return (
+    page.context().browser()?.browserType().name() === 'firefox' &&
+    FIREFOX_ABANDONED_NAVIGATION.test(message)
+  );
+}
+
 /** How long a retry waits for the navigation that superseded the abandoned one to finish loading. */
 const SUPERSEDING_LOAD_MS = 10_000;
 const FRESH_MARKER = '__e2eBeforeFullLoad';
@@ -93,7 +133,7 @@ async function fullLoad(page: Page): Promise<void> {
       await page.reload();
       return;
     } catch (error) {
-      if (attempt >= 3 || !ABANDONED_NAVIGATION.test(String(error))) throw error;
+      if (attempt >= 3 || !isAbandonedNavigation(page, error)) throw error;
       // The navigation that won is usually still loading (in WebKit, often our own reload): let it land before the next
       // attempt, or that attempt would abandon it in turn. Bounded: when it already loaded there is no event to wait for.
       await page.waitForEvent('load', { timeout: SUPERSEDING_LOAD_MS }).catch(() => undefined);
