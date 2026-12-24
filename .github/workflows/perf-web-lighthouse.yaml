@@ -1,0 +1,98 @@
+name: perf-web-lighthouse
+
+# W1 (web speed, measure). NOT a required gate and must never be made one: Lighthouse on shared runners is a measurement,
+# too noisy to block a merge. It records the web app's Lighthouse performance (score, LCP, TBT, CLS) on /login, /,
+# /shifts, /offers and /payroll, mobile and desktop presets, median of 5 runs, against the production shape the live e2e
+# uses: a production build served by the edge Worker code on issac.localhost, the built API (dist/main.js), a disposable
+# PostgreSQL built the owner-login way and a Redis service container (packages/rab-front/perf/lighthouse-live.sh).
+# Only the Lighthouse reports are uploaded: never the API or seed logs (EMAIL_DRIVER=LOGGER writes e-mail bodies there)
+# and never the seeded identities.
+
+on:
+  pull_request:
+    paths:
+      - 'packages/rab-front/**'
+      - 'packages/rab-ui/src/**'
+      - 'packages/rab-shared/src/**'
+      - '.github/workflows/perf-web-lighthouse.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: perf-web-lighthouse-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lighthouse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-e2e.yaml web-live (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      # Lighthouse is not a workspace dependency: one pinned release, installed outside the checkout, install scripts off.
+      LIGHTHOUSE_VERSION: 13.9.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries and the API (the stack runs dist/main.js, as deployed)
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx build rab-server
+      - run: yarn playwright install --with-deps chromium
+        working-directory: packages/rab-e2e-testing
+      - name: Install Lighthouse (pinned, outside the workspace)
+        run: npm install --prefix "${RUNNER_TEMP}/lighthouse" --no-save --ignore-scripts --no-audit --no-fund "lighthouse@${LIGHTHOUSE_VERSION}"
+      - name: Resolve issac.localhost to loopback (the single stack's web host)
+        run: echo '127.0.0.1 issac.localhost' | sudo tee -a /etc/hosts
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/lighthouse-database.env
+      - name: Bundle report (ANALYZE=true production build; first download and every chunk)
+        run: |
+          set -euo pipefail
+          (cd packages/rab-front && ANALYZE=true VITE_API_URL=/rest/v1 npx vite build --mode production > /dev/null)
+          mkdir -p test-results/perf-web
+          node packages/rab-front/perf/measure-bundle.mjs --json test-results/perf-web/bundle-report.json | tee test-results/perf-web/bundle-report.md
+          cp dist/perf/rab-front/stats.html test-results/perf-web/bundle-stats.html
+          cat test-results/perf-web/bundle-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Lighthouse on the live single stack
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/lighthouse-database.env"; set +a
+          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          eval "$test_env"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          export E2E_LIVE_WORK="${RUNNER_TEMP}/lighthouse-live"
+          export LIGHTHOUSE_CLI="${RUNNER_TEMP}/lighthouse/node_modules/lighthouse/cli/index.js"
+          export LIGHTHOUSE_OUT="${GITHUB_WORKSPACE}/test-results/perf-web/lighthouse"
+          bash packages/rab-front/perf/lighthouse-live.sh
+          cat test-results/perf-web/lighthouse/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-web-lighthouse
+          path: test-results/perf-web/
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
