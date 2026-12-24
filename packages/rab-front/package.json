@@ -11,6 +11,7 @@
     "@rab/ui": "workspace:*",
     "@tabler/icons-react": "^3.44.0",
     "@tanstack/react-query": "^5.101.0",
+    "@tanstack/react-virtual": "^3.15.4",
     "axios": "^1.21.0",
     "blobatar": "2.7.0",
     "framer-motion": "patch:framer-motion@npm%3A11.18.2#~/.yarn/patches/framer-motion-npm-11.18.2-badab02ede.patch",
