@@ -5,7 +5,11 @@ import SwiftUI
 /// every identity change), the four tabs, a silent, background-flagged full
 /// refresh on resume from the background, and the realtime stream (Phase
 /// C1b; the server answers 204 while `REALTIME_ENABLED=false`, which
-/// disables it).
+/// disables it). An event refreshes only the areas it names, each at most
+/// once every 5 s (`VenueManagerStore.applyRealtime`, audit O3 / owner M7);
+/// a reconnect after a drop runs the full refresh (what was missed is
+/// unknown). The stream's status sets Sent Shifts' poll (120 s while
+/// connected, 30 s otherwise).
 struct VenueManagerRootView: View {
     let tabs: [ShellTab]
     @EnvironmentObject private var environment: AppEnvironment
@@ -47,6 +51,7 @@ private struct VenueManagerTabs: View {
         .task { await startRealtime() }
         .onAppear { realtime.setVisible(true) }
         .onDisappear { realtime.setVisible(false) }
+        .onReceive(realtime.$status) { status in store.setRealtimeStatus(status) }
         .onChange(of: scenePhase) { phase in
             realtime.setForeground(phase != .background)
             // The full refresh reads every list: only after the app was
@@ -72,8 +77,8 @@ private struct VenueManagerTabs: View {
             identity: { await api.currentGeneration() },
             userId: store.userId.isEmpty ? nil : store.userId,
             onEvents: { types in
-                guard VMRealtimeRefresh.needsRefresh(types) else { return }
-                Task { await store.refresh(silent: true, background: true) }
+                // Only what the events name, at most once per area every 5 s; background-flagged.
+                store.applyRealtime(types)
             },
             onReconnect: {
                 Task { await store.refresh(silent: true, background: true) }

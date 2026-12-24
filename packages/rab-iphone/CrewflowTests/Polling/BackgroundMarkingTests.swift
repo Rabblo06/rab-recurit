@@ -218,6 +218,8 @@ final class BackgroundMarkingTests: XCTestCase {
         try? await store.pollSentView(background: PollTrigger.timer.isBackground)
         // Teams timer poll and resume reload.
         _ = try? await store.report(for: VMFixture.shiftId, background: true)
+        // A realtime event: only the areas it names (O3 / M7), every one of them here.
+        await store.refresh(areas: Set(VMRefreshArea.allCases))
         // Report lists re-read after a store refresh (S9 / F1).
         _ = try? await store.reportList(bucket: .current, background: true)
         _ = try? await store.reportList(bucket: .history, background: true)
