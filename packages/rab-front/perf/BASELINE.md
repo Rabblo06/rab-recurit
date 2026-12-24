@@ -332,3 +332,19 @@ own decision): three copies of the animation library (`framer-motion` 11.18 at t
 | `assets/ManagedByPlatformAdminNotice-B6kmaGwd.js` | shared |  | 0.2 | 0.2 | 0.2 |
 | `assets/SettingsHeaderActions-FzENuCA_.js` | shared |  | 0.2 | 0.2 | 0.2 |
 | `assets/AiChatPage-BYYOdMXB.js` | lazy |  | 0.1 | 0.1 | 0.1 |
+
+## W3: chunk-size limit (the build fails when a chunk is over its limit)
+
+`perf/chunk-size-limit-plugin.ts`, in every `vite build` (`apply: 'build'`, no flag can turn it off). It checks the
+minified, uncompressed bytes of every emitted JavaScript chunk and CSS file after they are written, and fails the build
+with every oversized file named. Limits, from the W2 sizes above, about 5 % headroom:
+
+| limit | applies to | measured after W2 | limit | headroom |
+| --- | --- | ---: | ---: | ---: |
+| entry | the main chunk index.html loads (Login, the shell) | 1,563,828 B (1527.2 KiB) | 1600 KiB | +4.8 % |
+| catalog | `src/shell/sidebar-icon-catalogue.ts` (lazy, on demand) | 2,072,315 B (2023.7 KiB) | 2125 KiB | +5.0 % |
+| other | every other chunk and CSS file | largest 382,713 B (QueueMetricsChart, 373.7 KiB) | 400 KiB | +7.0 % |
+
+Why about 5 %: ordinary feature work fits for several PRs, but one new heavy library in the first download does not
+(the country-flag set W2 moved out was 228 KiB, three times the entry's headroom). Raising a limit is an owner
+decision, recorded here; the fix for a failure is to load the new code lazily.

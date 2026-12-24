@@ -2,6 +2,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv, type PluginOption } from 'vite';
 
 import { bundleGraphPlugin, PERF_OUT_DIR } from './perf/bundle-graph-plugin';
+import { chunkSizeLimitPlugin } from './perf/chunk-size-limit-plugin';
 import { assertProductionApiUrl } from './production-api-url';
 
 /**
@@ -42,7 +43,10 @@ export default defineConfig(async ({ command, mode }) => {
   return {
     root: __dirname,
     cacheDir: '../../node_modules/.vite/rab-front',
-    plugins: [react(), ...analyzePlugins],
+    // W3 (web speed): every production build fails when a chunk is over its limit (perf/chunk-size-limit-plugin.ts), so
+    // ci-front's `nx run rab-front:build`, the live e2e's production build and the deploy build all refuse a bundle that
+    // grew past it. Never disabled by an environment flag.
+    plugins: [react(), chunkSizeLimitPlugin(), ...analyzePlugins],
     build: {
       outDir: '../../dist/packages/rab-front',
       emptyOutDir: true,
