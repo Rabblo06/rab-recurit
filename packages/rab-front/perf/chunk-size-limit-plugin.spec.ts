@@ -15,12 +15,12 @@ describe('W3 chunk-size limit (the build fails when a chunk is over its limit)',
     expect(limitKindOf(css('assets/index-a.css', 1))).toBe('other');
   });
 
-  it('passes the sizes measured after W2 and fails one byte over each limit', () => {
+  it('passes the sizes measured after W5 (Vite 8) and fails one byte over each limit', () => {
     const measured = [
-      chunk('assets/index-a.js', 1_563_828, { isEntry: true }),
-      chunk('assets/sidebar-icon-catalogue-a.js', 2_072_315, { facadeModuleId: '/r/src/shell/sidebar-icon-catalogue.ts' }),
-      chunk('assets/QueueMetricsChart-a.js', 382_713),
-      css('assets/index-a.css', 278_646),
+      chunk('assets/index-a.js', 1_502_079, { isEntry: true }),
+      chunk('assets/sidebar-icon-catalogue-a.js', 1_320_449, { facadeModuleId: '/r/src/shell/sidebar-icon-catalogue.ts' }),
+      chunk('assets/QueueMetricsChart-a.js', 366_030),
+      css('assets/index-a.css', 280_657),
     ];
     expect(findOversized(measured)).toEqual([]);
     const over = [
@@ -46,7 +46,7 @@ describe('W3 chunk-size limit (the build fails when a chunk is over its limit)',
   it('counts bytes, not characters (multi-byte text), and skips images, fonts and other assets', () => {
     expect(findOversized([chunk('assets/u.js', 0, { code: '\u00e9'.repeat(150 * KiB) })], { entry: 1, catalog: 1, other: 299 * KiB })).toHaveLength(1);
     expect(findOversized([{ fileName: 'images/huge.png', type: 'asset', source: new Uint8Array(5000 * KiB) }])).toEqual([]);
-    expect(findOversized([{ fileName: 'assets/big.css', type: 'asset', source: new Uint8Array(401 * KiB) }])).toHaveLength(1);
+    expect(findOversized([{ fileName: 'assets/big.css', type: 'asset', source: new Uint8Array(377 * KiB) }])).toHaveLength(1);
   });
 
   it('the plugin fails the build (this.error) with every oversized file named, and stays quiet when all fit', () => {

@@ -15312,6 +15312,16 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
 
+## 2026-12-22 — iPhone I1: every automatic request marked background; resume refresh only after real backgrounding (branch fix/iphone-i1-background-marking; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-iphone` only; no new routes, no new headers. Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19), audit S9 / F1 and O2.
+- **Threats and controls:**
+  - *An idle session kept alive by the app alone (platform admin 30 min, everyone else 7 days):* the refresh on returning from the background (Staff shell, Venue Manager shell, Teams, the clock screen with its team and check-in re-reads) and the Venue Manager report lists' re-read after a shared refresh now send `X-Crewflow-Background: 1`, like the timers, push arrivals and realtime traffic already did. Pull-to-refresh, taps and opening a screen stay unmarked. The server side is `platform-admin-idle-30min.integration.spec.ts` (Swift header set); the client side is `CrewflowTests/Polling/BackgroundMarkingTests.swift`, which runs every automatic call site against a recording server and fails on any unmarked request.
+  - *S9 / F1 — hidden report lists reading in the background:* Reports / History re-read after a store refresh only while on screen (selected tab, not covered by a pushed report, app not in the background); a refresh missed while hidden is read once when the list is shown again.
+  - *O2 — refreshes on `inactive → active`* (notification shade, Control Centre, a system alert): resume refreshes run only after a real `.background` (`ResumeGate`).
+- **Platform admin on iPhone:** there is no admin surface; a platform administrator gets the console entry screen, which loads no mobile data, so no poll or resume refresh runs for one.
+- **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. This is the owner's I1 rule; becoming visible on a tab is still treated as the person's own read.
+
 ## 2026-12-22 — Android F3: resume refresh only after real backgrounding, marked background (branch fix/android-f3-resume-coordinator; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-mobile` only; no new routes, no new headers. Audit F3 (section 8), owner I1 and M1 (OWNER-ANSWERS-AUDIT-2026-12-19), owner queue H18; matches iPhone #457 (`ResumeGate.swift`).
@@ -15465,3 +15475,40 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   2,000; selection and focus survive scrolling; ≤100 rows unchanged; fail-open without a scroller; printing draws every
   row), `PayrollRunsView.spec.tsx` (600-staff run), e2e `web/payroll-virtual-rows.spec.ts` (real-browser layout and
   scrolling, mocked API).
+
+## 2026-12-22 — Web I1: every automatic request marked background, whatever the input timing (branch fix/web-i1-background-marking; client only, no SQL, no server behaviour change)
+
+- **Surface:** `packages/rab-front` only; no new routes, no new header (`X-Crewflow-Background: 1`, as before and as on
+  iPhone #457 / Android #463). Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19, audit §16 Idle). The server-side replay
+  `platform-admin-idle-30min.integration.spec.ts` keeps the web header set; its web token refresh now carries the marker,
+  as the client's automatic refresh does (the refresh route is unguarded, so the marker changes nothing there).
+- **What changed:** before, the web marked a request only after 60 s without input (CF-20), so a poll, a tab-visible
+  catch-up or the visibility `/auth/me` re-check sent within a minute of any click slid the idle window, and the raw
+  `/auth/me` re-check was never marked. Now (`shared/lib/user-activity.ts`, `shared/lib/automatic-queries.ts`):
+  - every TanStack interval tick (the shared polling policy and the raw `refetchInterval`s: Offers, Reports, Up Next),
+    the tab-visible and back-online refetches, and every later request of such a fetch (the next page of an infinite
+    list, a retry) are marked;
+  - realtime-event and reconnect refreshes (`RealtimeProvider`), the Up Next clock's day rollover, the AI suggestion
+    expiry re-read, the AI stream reconnects, the visibility `/auth/me` re-check, a boot retry after an unreachable API,
+    and the identity re-check (`/auth/me`, `/auth/refresh`) behind a marked request's 401 are marked at the call site;
+  - the 60 s CF-20 rule stays as a safety net.
+  The person's own navigation and actions (a screen opening, a filter, a button, the refresh after their own action,
+  the page load) stay unmarked: real input closes every automatic window at once.
+- **Tests:** `automatic-requests.spec.tsx` drives every trigger through the real `api` client and real TanStack Query
+  against a recording adapter (and the person's own requests stay unmarked, even with a poll in flight);
+  `automatic-requests.sweep.spec.ts` fails the build on any new poll, interval, page listener, raw transport or
+  request-file timer that is not classified; `PlatformAdminIdle30Min.spec.tsx` keeps a platform administrator's Health
+  tab open for 30 minutes without input (with tab switches) and requires every request to be marked, then the next real
+  action unmarked.
+- **Threats and controls:**
+  - *A tab left open keeps a session alive (platform admin 30 min, everyone else their own idle limit):* closed for the
+    automatic traffic above; reading without interacting no longer extends the idle window.
+  - *Forged marker:* it can only shorten the sender's own session (unchanged, CF-20).
+- **Security trade-off (vetoable):** a person who only reads (a dashboard left on screen, no click or key) no longer
+  extends their idle window, even when the screen keeps refreshing; their next real action does. This is the owner's I1
+  rule, the same trade-off as #457 / #463. In the other direction, a request the person's own action sends after waiting
+  on the network, while an automatic refresh that started after their last input is still running, is also marked; that
+  can only shorten the window, never extend it, and their next input-driven request slides it again.
+- **Residual:** a browser back/forward navigation is not DOM input; a read it sends while an automatic refresh is in
+  flight is marked (fails toward a shorter session). Static assets (lazy route chunks) are not API requests and never
+  touch the session.
