@@ -400,8 +400,11 @@ jobs:
           # Added with the checker: the admin queue metrics follow-up, AI titles and turns, the metadata cache, the release floor's
           # entity-cache epoch bump, the e-mail queue producer and the attendance per-user throttle. Then the invitation, OAuth
           # handoff, field-permission and search suites and the L1 metadata cache, whose own setup moved off KEYS (its
-          # server-side CLIENT KILL TYPE pubsub runs as the citest user, owner decision 2026-12-22, H3 (b)).
-          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush|admin-panel-followup|ai-title|ai-turn|metadata-cache|release-floor|email-unique-across-organisations|google-oauth-handoff|member-invitation|member-role-record-field-permissions|w5-search)\.integration|cache-namespace-flush|email-queue\.service|attendance-per-user-throttle\.guard|metadata-l1-cache\.service)\.spec'
+          # server-side CLIENT KILL TYPE pubsub runs as the citest user, owner decision 2026-12-22, H3 (b)). Then C2's
+          # every-replica routing refusal suite (two cache clients on this Redis, and the runner's entity-cache epoch bump).
+          # R1 (realtime link loss): the gateway + subscriber suite and its whole-app twin, whose CLIENT KILL TYPE pubsub also
+          # runs as citest.
+          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|workspace-routing-every-replica|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush|admin-panel-followup|ai-title|ai-turn|metadata-cache|release-floor|email-unique-across-organisations|google-oauth-handoff|member-invitation|member-role-record-field-permissions|w5-search|realtime-redis-link-loss)\.integration|cache-namespace-flush|email-queue\.service|attendance-per-user-throttle\.guard|metadata-l1-cache\.service|realtime-gateway\.redis-link-loss)\.spec'
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"
           # --skip-nx-cache: the environment (REDIS_URL, the restricted user) is not part of the nx task hash.
