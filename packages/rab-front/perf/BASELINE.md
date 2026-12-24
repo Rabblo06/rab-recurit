@@ -341,10 +341,226 @@ with every oversized file named. Limits, from the W2 sizes above, about 5 % head
 
 | limit | applies to | measured after W2 | limit | headroom |
 | --- | --- | ---: | ---: | ---: |
-| entry | the main chunk index.html loads (Login, the shell) | 1,563,828 B (1527.2 KiB) | 1600 KiB | +4.8 % |
-| catalog | `src/shell/sidebar-icon-catalogue.ts` (lazy, on demand) | 2,072,315 B (2023.7 KiB) | 2125 KiB | +5.0 % |
-| other | every other chunk and CSS file | largest 382,713 B (QueueMetricsChart, 373.7 KiB) | 400 KiB | +7.0 % |
+| entry | the main chunk index.html loads (Login, the shell) | 1,563,828 B (1527.2 KiB) | 1600 KiB (W5: 1540) | +4.8 % |
+| catalog | `src/shell/sidebar-icon-catalogue.ts` (lazy, on demand) | 2,072,315 B (2023.7 KiB) | 2125 KiB (W5: 1355) | +5.0 % |
+| other | every other chunk and CSS file | largest 382,713 B (QueueMetricsChart, 373.7 KiB) | 400 KiB (W5: 376) | +7.0 % |
 
 Why about 5 %: ordinary feature work fits for several PRs, but one new heavy library in the first download does not
 (the country-flag set W2 moved out was 228 KiB, three times the entry's headroom). Raising a limit is an owner
 decision, recorded here; the fix for a failure is to load the new code lazily.
+
+## After W5 (Phase C for the web app: Vite 8, @vitejs/plugin-react-swc, Lightning CSS as the CSS minifier only)
+
+Vite 6.4.6 -> 8.4.5 (Rolldown bundler, Oxc JS minifier), `@vitejs/plugin-react` 4 -> `@vitejs/plugin-react-swc` 4.3.3
+(SWC for the React transform in dev and build), `build.cssMinify: 'lightningcss'` with `css.transformer: 'postcss'`
+kept (owner decision Q18). Lightning CSS comes with Vite 8 (a dependency of `vite`, MPL-2.0), not added directly.
+`build.target` stays Vite 6's default (`es2020, edge88, firefox78, chrome87, safari14`): Vite 8's default
+(`baseline-widely-available`: Chrome/Edge 111, Firefox 114, Safari 16.4) would drop browsers the app supports today.
+The W3 limits were tightened to the new sizes (about 5 % headroom again): entry 1540 KiB, catalogue 1355 KiB, other
+376 KiB.
+
+### Full before / after
+
+Bundle (`perf/measure-bundle.mjs`, KiB):
+
+| | W1 baseline (main) | W2 lazy pages | W3 limit | W5 Vite 8 | W1 -> W5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| first download JS raw | 1996.2 | 1527.2 | 1527.2 | 1467.9 | -26.5 % |
+| first download JS gzip | 571.2 | 460.4 | 460.4 | 446.3 | -21.9 % |
+| first download CSS raw / gzip | 292.8 / 51.5 | 272.1 / 47.9 | 272.1 / 47.9 | 274.1 / 47.5 | -6.4 % / -7.8 % |
+| **first download JS+CSS raw** | **2289.0** | **1799.3** | **1799.3** | **1742.0** | **-23.9 %** |
+| **first download JS+CSS gzip** | **622.7** | **508.4** | **508.4** | **493.8** | **-20.7 %** |
+| first download JS+CSS brotli | 463.9 | 371.3 | 371.3 | 357.6 | -22.9 % |
+| / (dashboard) cold, gzip | 622.7 | 522.6 | 522.6 | 507.7 | -18.5 % |
+| /shifts cold, gzip | 651.2 | 542.6 | 542.6 | 526.7 | -19.1 % |
+| /offers cold, gzip | 650.8 | 540.7 | 540.7 | 524.7 | -19.4 % |
+| /payroll cold, gzip | 656.3 | 546.1 | 546.1 | 530.0 | -19.2 % |
+| largest chunk (icon catalogue, lazy) raw | 2023.6 | 2023.7 | 2023.7 | 1289.5 | -36.3 % |
+| production build time, this laptop | ~31 s | ~31 s | ~24 s | ~4-13 s | |
+
+Lighthouse `/login`, local `vite preview`, median of 5 (same laptop, same method):
+
+| preset | W1 | W2 | W5 |
+| --- | --- | --- | --- |
+| mobile score / LCP / TBT / CLS | 80 / 5124 / 70 / 0.004 | 82 / 4762 / 9 / 0.004 | 83 / 4687 / 5 / 0.004 |
+| desktop score / LCP / TBT / CLS | 98 / 1124 / 43 / 0.001 | 98 / 1022 / 0 / 0.001 | 98 / 1020 / 0 / 0.001 |
+
+Lighthouse in CI (live single stack, uncompressed transfer; median of 5; W1 run 51178893121, W2 run 51182427195, W3
+run 51183138752; W3's bundle is byte-identical to W2's, so the W2/W3 difference is the runner's noise, up to about 5
+points). The W5 comparison, as medians of 3 CI runs, follows this table.
+
+| page / preset | W1 score, LCP, TBT | W2 | W3 (same bundle as W2) |
+| --- | --- | --- | --- |
+| /login mobile | 69, 12801, 18 | 70, 11425, 36 | 70, 11386, 19 |
+| /login desktop | 86, 2368, 0 | 90, 2019, 0 | 90, 2057, 0 |
+| / mobile | 81, 2557, 339 | 85, 2560, 257 | 90, 2559, 70 |
+| / desktop | 85, 2464, 0 | 88, 2161, 0 | 89, 2137, 0 |
+| /shifts mobile | 84, 2557, 115 | 84, 2555, 165 | 86, 2554, 90 |
+| /shifts desktop | 99, 566, 0 | 99, 529, 0 | 99, 525, 0 |
+| /offers mobile | 89, 2555, 105 | 89, 2558, 150 | 90, 2555, 80 |
+| /offers desktop | 99, 566, 0 | 99, 529, 0 | 99, 524, 0 |
+| /payroll mobile | 90, 2556, 86 | 89, 2557, 157 | 91, 2555, 90 |
+| /payroll desktop | 82, 3077, 0 | 85, 2594, 0 | 86, 2515, 0 |
+
+CLS is the same in every run (/shifts mobile 0.116-0.117 throughout).
+
+Final CI comparison: **median of 3 CI runs per page and preset** (each run is itself the median of 5 Lighthouse
+runs). W1 = run 51178893121 + run 51182143634 attempts 1-2 (both commits build the same bundle); W2/W3 = run
+51182427195 + run 51183138752 attempts 1-2 (W2 and W3 build byte-identical bundles); W5 = run 51186254861 attempts
+1-3. Scores; LCP and TBT in ms.
+
+| page / preset | W1 score | W2/W3 | **W5** | W1 LCP | W2/W3 | **W5** | W1 TBT | W2/W3 | **W5** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| /login mobile | 69 | 70 | **70** | 12942 | 11386 | **11143** | 32 | 36 | **38** |
+| /login desktop | 87 | 90 | **90** | 2368 | 2021 | **2032** | 0 | 0 | **0** |
+| / mobile | 81 | 85 | **84** | 2560 | 2559 | **2563** | 339 | 257 | **303** |
+| / desktop | 85 | 88 | **89** | 2473 | 2156 | **2092** | 0 | 0 | **0** |
+| /shifts mobile | 84 | 85 | **84** | 2557 | 2555 | **2557** | 115 | 131 | **171** |
+| /shifts desktop | 99 | 99 | **99** | 566 | 525 | **527** | 0 | 0 | **0** |
+| /offers mobile | 89 | 89 | **89** | 2555 | 2557 | **2556** | 105 | 143 | **154** |
+| /offers desktop | 99 | 99 | **99** | 566 | 528 | **528** | 0 | 0 | **0** |
+| /payroll mobile | 89 | 90 | **89** | 2555 | 2556 | **2556** | 109 | 136 | **173** |
+| /payroll desktop | 82 | 85 | **85** | 3077 | 2594 | **2651** | 0 | 0 | **0** |
+
+CLS is unchanged in every run (/shifts mobile 0.116 throughout; everything else 0.000-0.003).
+
+Reading it:
+- W1 -> W5 the desktop scores rise 3-4 points on /login, / and /payroll, and desktop LCP drops 300-430 ms on
+  those three. That comes from W2's smaller first download, not from Vite 8.
+- W2 -> W5 is flat within noise for score and LCP. Mobile TBT on the signed-in pages is 10-40 ms higher in the W5
+  medians (/shifts 131 -> 171, /payroll 136 -> 173). That is inside the run-to-run spread seen on one bundle (W2 vs
+  W3, same bytes: / 257 vs 70), so it is not proven to be a regression; it is recorded here, not hidden.
+- In CI /login mobile is a steady 69-70 in all nine runs (LCP ~11 s, because the live stack serves uncompressed
+  files under mobile throttling). The 80-83 /login figures are the local `vite preview` runs, a different setup.
+
+### Bundle after W5
+
+#### First download (sign-in page, before any route chunk)
+
+| part | files | raw KiB | gzip KiB | brotli KiB |
+| --- | ---: | ---: | ---: | ---: |
+| JS | 2 | 1467.9 | 446.3 | 318.7 |
+| CSS | 1 | 274.1 | 47.5 | 38.8 |
+| index.html | 1 | 1.2 | 0.6 | 0.4 |
+| **JS + CSS** | 3 | **1742.0** | **493.8** | **357.6** |
+
+#### Per route: what a cold load of the page downloads (first download + its lazy chunks)
+
+| route | lazy modules | added raw KiB | added gzip KiB | total raw KiB | total gzip KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| /login | (all in the first download) | 0.0 | 0.0 | 1742.0 | 493.8 |
+| / (dashboard) | Dashboard | 45.9 | 14.0 | 1787.9 | 507.7 |
+| /shifts | Shifts | 100.4 | 32.9 | 1842.4 | 526.7 |
+| /offers | Offers | 98.8 | 31.0 | 1840.8 | 524.7 |
+| /payroll | Payroll | 125.2 | 36.2 | 1867.2 | 530.0 |
+
+#### Every chunk (105 files, largest first)
+
+| file | kind | first download | raw KiB | gzip KiB | brotli KiB |
+| --- | --- | --- | ---: | ---: | ---: |
+| `assets/index-hR97OtSw.js` | entry | yes | 1466.9 | 445.7 | 318.2 |
+| `assets/sidebar-icon-catalogue-DutMC2kV.js` | lazy |  | 1289.5 | 239.8 | 184.3 |
+| `assets/QueueMetricsChart-KFJOQqLo.js` | lazy |  | 357.5 | 92.9 | 76.9 |
+| `assets/index-SrkNgNr4.css` | css | yes | 274.1 | 47.5 | 38.8 |
+| `assets/addressCountries-CVnlKP85.js` | lazy |  | 226.8 | 49.1 | 40.9 |
+| `assets/min-CgHGGRVS.js` | shared |  | 194.7 | 46.5 | 39.4 |
+| `assets/AiSettingsPage-BwmLIKt9.js` | lazy |  | 92.9 | 23.2 | 19.8 |
+| `assets/AdminPanelPage-CAFsGld0.js` | lazy |  | 79.8 | 19.4 | 16.7 |
+| `assets/TableToolbar-BI_G0gXV.js` | shared |  | 41.5 | 13.6 | 12.3 |
+| `assets/Payroll-Cg7QqquO.js` | lazy |  | 39.7 | 10.8 | 9.7 |
+| `assets/VenueOfferPipeline-KjOAVDRs.js` | lazy |  | 34.8 | 10.9 | 9.8 |
+| `assets/Users-qkP9Bubd.js` | lazy |  | 30.8 | 8.2 | 7.2 |
+| `assets/Calendar-B-7reEUq.js` | lazy |  | 25.9 | 7.1 | 6.3 |
+| `assets/MembersPage-BJkzxKAx.js` | lazy |  | 24.9 | 7.3 | 6.4 |
+| `assets/SecurityPage-B0uUAKVb.js` | lazy |  | 24.2 | 7.2 | 6.3 |
+| `assets/AiSettingsPage-h-1AM_YY.css` | css |  | 23.7 | 4.4 | 3.9 |
+| `assets/Dashboard-BOf4se9H.js` | lazy |  | 22.3 | 6.9 | 6.2 |
+| `assets/TableToolbar-YKOxTgo3.css` | css |  | 19.9 | 3.8 | 3.4 |
+| `assets/VenueOfferPipeline-1CaRBTun.css` | css |  | 18.3 | 3.7 | 3.2 |
+| `assets/MembersPage-BmCmxzG5.css` | css |  | 17.7 | 3.2 | 2.8 |
+| `assets/InitialManagerPage-DwzI8b5K.js` | shared |  | 17.5 | 5.5 | 4.9 |
+| `assets/Offers-8oUn8nen.js` | lazy |  | 16.2 | 5.1 | 4.6 |
+| `assets/AdminPanelPage-CKGNJdN6.css` | css |  | 14.6 | 3.0 | 2.6 |
+| `assets/Shifts-De-vfONH.js` | lazy |  | 14.6 | 5.2 | 4.6 |
+| `assets/ActivateAccount-Hq5LJLKz.js` | lazy |  | 14.5 | 5.3 | 4.8 |
+| `assets/RoleObjectSteps-CFg4zR6l.js` | lazy |  | 13.2 | 4.0 | 3.6 |
+| `assets/Dashboard-CJ1cMziV.css` | css |  | 12.8 | 2.8 | 2.5 |
+| `assets/ProfilePage-jOrs78TA.js` | lazy |  | 11.4 | 3.9 | 3.4 |
+| `assets/UpNextRoute-DnKntfVX.js` | lazy |  | 10.6 | 3.9 | 3.5 |
+| `assets/RoleEditorLayout-DmYG0q98.css` | css |  | 10.5 | 2.3 | 2.0 |
+| `assets/Payroll-vX5TBmrU.css` | css |  | 9.6 | 2.0 | 1.7 |
+| `assets/RoleEditorMain-CcTSDMrT.js` | lazy |  | 9.2 | 3.0 | 2.7 |
+| `assets/RoleEditorLayout-WJp8ZTv7.js` | shared |  | 9.2 | 3.8 | 3.3 |
+| `assets/AcceptInvitation-DNh_qpw2.js` | lazy |  | 9.1 | 3.3 | 2.9 |
+| `assets/SettingsLayout-CKYzfjyX.css` | css |  | 8.9 | 2.0 | 1.7 |
+| `assets/AccountPage-CNm8NdK_.js` | lazy |  | 8.2 | 2.8 | 2.5 |
+| `assets/CreateWorkspaceScreen-CIuIepKP.js` | lazy |  | 7.8 | 3.0 | 2.6 |
+| `assets/ListPresentation-DZHnB19r.js` | shared |  | 7.3 | 2.9 | 2.6 |
+| `assets/HelpCenter-DSWRS9RH.js` | lazy |  | 7.0 | 2.7 | 2.2 |
+| `assets/Reports-C3SlyAgv.js` | lazy |  | 6.9 | 2.7 | 2.4 |
+| `assets/AuditLog-B32854uB.js` | lazy |  | 6.3 | 2.5 | 2.2 |
+| `assets/ActivateAccount-DnyWMMnv.css` | css |  | 6.2 | 1.8 | 1.5 |
+| `assets/Calendar-C-GgWm5U.css` | css |  | 6.2 | 1.5 | 1.3 |
+| `assets/VenueOffers-BoizX_TT.js` | lazy |  | 6.1 | 2.4 | 2.1 |
+| `assets/Venues-aKb1QfcP.js` | lazy |  | 6.0 | 2.4 | 2.1 |
+| `assets/UpNextRoute-CIMY0l4V.css` | css |  | 5.5 | 1.4 | 1.2 |
+| `assets/WorkspacePreparationScreen-BBc8Lh3u.js` | lazy |  | 5.2 | 2.3 | 2.0 |
+| `assets/ExperiencePage-BcW0VMsb.js` | lazy |  | 4.8 | 1.6 | 1.3 |
+| `assets/MyWorkspaceGeneralPage-D8XOVNeJ.js` | lazy |  | 4.5 | 1.8 | 1.6 |
+| `assets/ShiftTimelinePanel-MQA5N5OI.js` | shared |  | 4.2 | 1.6 | 1.4 |
+| `assets/useQueries-Ds_94Q4v.js` | shared |  | 4.2 | 1.7 | 1.5 |
+| `assets/MyWorkspaceDomainsPage-Cd2xqzlP.js` | lazy |  | 4.1 | 1.9 | 1.6 |
+| `assets/ResetPassword-BvROGiAJ.js` | lazy |  | 3.9 | 1.7 | 1.4 |
+| `assets/IconToggleLeft-BH_QmCCN.js` | shared |  | 3.7 | 1.0 | 0.9 |
+| `assets/CreateProfileScreen-Dgt3WLCL.js` | lazy |  | 3.7 | 1.6 | 1.4 |
+| `assets/OAuthCallbackComplete-DwIKdHaC.js` | lazy |  | 3.6 | 1.5 | 1.3 |
+| `assets/Offers-BTapr2v6.css` | css |  | 3.6 | 1.0 | 0.8 |
+| `assets/PhoneInput-Rkh5BCSq.css` | css |  | 3.1 | 0.7 | 0.6 |
+| `assets/BulkActionBar-B-RTcvxQ.js` | shared |  | 3.1 | 1.3 | 1.1 |
+| `assets/SetPassword-CjQm7Jtq.js` | lazy |  | 3.1 | 1.4 | 1.2 |
+| `assets/ListPresentation-Ic958ju6.css` | css |  | 2.8 | 0.9 | 0.7 |
+| `assets/ForgotPassword-CQ7ZnAo2.js` | lazy |  | 2.8 | 1.4 | 1.1 |
+| `assets/LoginHandoffLanding-DxlgwAf6.js` | lazy |  | 2.5 | 1.2 | 1.0 |
+| `assets/WorkspaceRolesPage-BsPXy-HY.js` | lazy |  | 2.4 | 1.1 | 0.9 |
+| `assets/SettingsLayout-CpKqzUnl.js` | lazy |  | 2.3 | 1.0 | 0.9 |
+| `assets/Support-MbSM3BJk.js` | lazy |  | 2.1 | 1.0 | 0.8 |
+| `assets/ProfilePage-Bg-MgQGO.css` | css |  | 2.1 | 0.7 | 0.5 |
+| `assets/SecurityPage-BH1jNtPP.css` | css |  | 2.1 | 0.7 | 0.6 |
+| `assets/help-8a-y-71J.css` | css |  | 2.0 | 0.7 | 0.6 |
+| `assets/ConfirmEmailChange-D-pJEJCa.js` | lazy |  | 2.0 | 1.0 | 0.8 |
+| `assets/useColumnVisibility-BVXkJaGQ.js` | shared |  | 2.0 | 1.0 | 0.9 |
+| `assets/RoleEditorMain-D26N6DFp.css` | css |  | 1.9 | 0.6 | 0.5 |
+| `assets/AuthSuccess-Cu9JZ6oE.js` | shared |  | 1.9 | 1.0 | 0.9 |
+| `assets/AvatarPicker-BEkX1z4x.js` | shared |  | 1.7 | 0.9 | 0.7 |
+| `assets/SetupStageList-AQNadUne.js` | shared |  | 1.6 | 0.8 | 0.7 |
+| `assets/password-guidance-BEdRWfPs.css` | css |  | 1.5 | 0.6 | 0.5 |
+| `assets/SecurityAuthenticationPage-DT_AiQxn.js` | lazy |  | 1.3 | 0.7 | 0.6 |
+| `assets/useArchiveRestore-DLxrFqPc.js` | shared |  | 1.1 | 0.7 | 0.6 |
+| `assets/Shifts-DEYE77HB.css` | css |  | 1.1 | 0.4 | 0.3 |
+| `assets/useRecordSelection-CXqNSDC9.js` | shared |  | 1.1 | 0.5 | 0.5 |
+| `assets/reauthReturn-D2lotDSx.js` | shared |  | 1.0 | 0.6 | 0.5 |
+| `assets/WorkspaceDomainsPage-CB0P4MkR.js` | lazy |  | 1.0 | 0.6 | 0.5 |
+| `assets/rolldown-runtime-Dd404Og2.js` | shared | yes | 1.0 | 0.6 | 0.5 |
+| `assets/WorkspaceGeneralPage-BKnNxc0r.js` | lazy |  | 1.0 | 0.4 | 0.4 |
+| `assets/Reports-BCsM77CD.css` | css |  | 0.8 | 0.4 | 0.3 |
+| `assets/RecordOpenAction-DdWG_o2B.css` | css |  | 0.8 | 0.4 | 0.3 |
+| `assets/prop-types-CiifKM0P.js` | shared |  | 0.8 | 0.5 | 0.4 |
+| `assets/IconHeadset-Cqrvr5fI.js` | shared |  | 0.6 | 0.3 | 0.2 |
+| `assets/IconCircleDashed-Bja7-wg6.js` | shared |  | 0.6 | 0.3 | 0.2 |
+| `assets/IconAdjustments-2D9_g7Zl.js` | shared |  | 0.5 | 0.2 | 0.2 |
+| `assets/PhoneInput-xNtZEUaP.js` | lazy |  | 0.4 | 0.3 | 0.2 |
+| `assets/IconLayoutKanban-DgTcp4u3.js` | shared |  | 0.4 | 0.2 | 0.2 |
+| `assets/NotFound-1LjLRWur.js` | lazy |  | 0.4 | 0.3 | 0.2 |
+| `assets/IconClipboardCheck-saNioGa2.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/IconArchiveOff-DQ85Pmf9.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/RecordOpenAction-Bwzi4KMg.js` | shared |  | 0.3 | 0.3 | 0.2 |
+| `assets/IconUserExclamation-Dg_WIEy8.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/IconDeviceFloppy-Dbmf9nsW.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/IconDeviceTablet-DmA8NaNl.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/IconShieldCheck-7ewpBdAM.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/ManagedByPlatformAdminNotice-Cfjf3K85.js` | shared |  | 0.3 | 0.2 | 0.2 |
+| `assets/SettingsHeaderActions-B0328E5p.js` | shared |  | 0.2 | 0.2 | 0.1 |
+| `assets/IconArrowUpRight-Biu8KYta.js` | shared |  | 0.2 | 0.2 | 0.2 |
+| `assets/IconMinus-81akeaZJ.js` | shared |  | 0.1 | 0.1 | 0.1 |
+| `assets/AiChatPage-B7tBaTbQ.js` | lazy |  | 0.1 | 0.1 | 0.1 |
+
