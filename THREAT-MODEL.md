@@ -15322,6 +15322,15 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **Platform admin on iPhone:** there is no admin surface; a platform administrator gets the console entry screen, which loads no mobile data, so no poll or resume refresh runs for one.
 - **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. This is the owner's I1 rule; becoming visible on a tab is still treated as the person's own read.
 
+## 2026-12-22 — Android F3: resume refresh only after real backgrounding, marked background (branch fix/android-f3-resume-coordinator; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only; no new routes, no new headers. Audit F3 (section 8), owner I1 and M1 (OWNER-ANSWERS-AUDIT-2026-12-19), owner queue H18; matches iPhone #457 (`ResumeGate.swift`).
+- **Threats and controls:**
+  - *An idle session kept alive by the app alone (platform admin 30 min, everyone else 7 days):* every refresh on returning from the background now sends `X-Crewflow-Background: 1`, like the timers already did: the staff shell reconcile and the unread badge (`PollTrigger.resume`), the clock screen's offers / active attendance / history / team / Check In re-reads, the shift status control's offers reload, the Venue Manager shell's full refresh, the Teams poll's resume run and the Reports list's re-read after a shared refresh. Pull-to-refresh, taps and opening a screen or tab stay unmarked. The server side is `platform-admin-idle-30min.integration.spec.ts` (Flutter header set, unchanged); the client side is `test/resume_gate_test.dart` and the `F3 resume coordinator` group in `test/schedule_clock_screen_test.dart`, plus the resume assertions in `c1_polling_test.dart`, `venue_teams_test.dart` and `venue_manager_test.dart`.
+  - *Extra reads on `inactive → resumed`* (the location prompt during clock-in, a permission sheet, the notification shade): every resume refresh goes through `lib/core/polling/resume_gate.dart` and runs only after a real `hidden` / `paused` / `detached`. The clock screen and the shift status control used to refresh on every `resumed`.
+- **One switch:** `resumeRefreshIsBackground` in `resume_gate.dart` (H18 a). Setting it to `false` restores "resume counts as activity" everywhere at once; tab and screen switches are never marked either way (H18 b).
+- **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. Same rule and wording as iPhone #457.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15414,6 +15423,7 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   receives), and the worker's `realtime-outbox-publisher.integration.spec.ts` test 11 now asserts the new contract (a
   re-subscription after the reconnect receives, the old handler never does). Both real-Redis suites run in ci-worker's
   restricted-redis-acl job too, as the `crewflow` user; their CLIENT KILL goes through the CI-only `citest` user.
+
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 
 - **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and

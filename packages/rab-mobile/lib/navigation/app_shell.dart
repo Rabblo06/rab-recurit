@@ -37,7 +37,8 @@ class AppShellState extends State<AppShell>
     with SingleTickerProviderStateMixin {
   /// Staff reconcile (offers + active attendance): every 30 s ±20 % while the
   /// app is in the foreground, background traffic, one run at a time, 429 /
-  /// backoff, and one immediate foreground refresh on resume ([PollScheduler]).
+  /// backoff, and one immediate refresh on resume after real backgrounding,
+  /// also marked background (owner I1) ([PollScheduler]).
   /// It is this screen's only timer: the unread badge rides it at the badge's
   /// own cadence (every second run at 30 s, every run once the reconcile is
   /// at least as slow as the badge), as on iOS.

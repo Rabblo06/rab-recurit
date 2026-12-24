@@ -10,7 +10,7 @@ import '../../core/polling/poll_scheduler.dart';
 /// `NotificationBell.tsx` scope decision this session). Polls unread-count
 /// so the badge stays current while the user is on any screen: every
 /// [pollInterval] ±20 % (Phase C1), only while the app is in the foreground
-/// (one immediate refresh on resume), as background traffic
+/// (one immediate refresh on resume after real backgrounding), all as background traffic
 /// (`X-Crewflow-Background`), with 429/backoff from [PollScheduler].
 class NotificationsProvider extends ChangeNotifier {
   NotificationsProvider(this._api) {

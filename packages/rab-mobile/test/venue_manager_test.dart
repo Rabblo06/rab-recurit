@@ -41,6 +41,9 @@ class VenueFixture {
   String? firstShiftStatus;
   bool historical = false;
   final paths = <String>[];
+
+  /// `X-Crewflow-Background` of each request in [paths] (null = unmarked).
+  final marks = <String?>[];
   final posted = <String>[];
   int staffCount = 3;
   // Directory query strings, tag PATCH bodies and any call to the removed
@@ -181,6 +184,7 @@ class VenueFixture {
     httpClient: MockClient((r) async {
       final path = r.url.path.replaceFirst('/rest/v1', '');
       paths.add(path);
+      marks.add(r.headers[kBackgroundRequestHeader]);
       dynamic body;
       if (path == '/auth/login') {
         expect(
@@ -1768,6 +1772,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before);
+      final from = f.paths.length;
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.hidden,
@@ -1780,6 +1785,13 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before + 1);
+      // Owner I1: the resume refresh is automatic, so every read it causes
+      // (and every list's re-read after it) is marked background.
+      final resumed = [
+        for (var i = from; i < f.paths.length; i++) (f.paths[i], f.marks[i]),
+      ];
+      expect(resumed, isNotEmpty);
+      expect(resumed.where((r) => r.$2 != '1'), isEmpty, reason: '$resumed');
       await tester.pumpWidget(const SizedBox());
     },
   );
