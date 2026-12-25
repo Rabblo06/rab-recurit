@@ -586,7 +586,9 @@ export class AiToolRegistry implements AiToolRegistryContract {
     if (customTool) return this.executeCustom(run, checker, customTool, raw, signal);
     const def = typeof rawName === 'string' && permitted.has(rawName) ? this.byName.get(rawName) : undefined;
     const shown = def?.name ?? AI_UNAVAILABLE_TOOL_NAME;
-    const auditName = typeof rawName === 'string' && AI_TOOL_NAME_PATTERN.test(rawName) ? rawName : 'invalid_name';
+    // A `fn_*` name that is not one of THIS turn's custom tools (disabled, renamed, recalled from an earlier turn, guessed)
+    // is still a member's private function name: audit rows carry the fixed custom label, as learn_tools does.
+    const auditName = typeof rawName !== 'string' || !AI_TOOL_NAME_PATTERN.test(rawName) ? 'invalid_name' : rawName.startsWith(AI_CUSTOM_TOOL_PREFIX) ? AI_CUSTOM_TOOL_AUDIT_LABEL : rawName;
     run.emit?.toolStarted(shown);
     const finish = (outcome: AiToolCallOutcome, rows: number | null) => run.emit?.toolFinished(shown, outcome, rows);
 

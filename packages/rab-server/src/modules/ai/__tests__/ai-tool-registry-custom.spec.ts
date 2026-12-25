@@ -250,6 +250,23 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     expect(src.invoke).not.toHaveBeenCalled();
   });
 
+  it('a fn_ name not bound THIS turn never reaches an audit row: the fixed custom label, outcome not_offered', async () => {
+    const { registry, audits } = buildRegistry();
+    registry.registerCustomToolSource(source([]));
+    const run = runContext();
+    const checker = fakeChecker();
+    const binding = await registry.forTurn(run, checker);
+    for (const raw of [{ name: 'fn_secret_payroll_check', args: {} }, { name: 'fn_secret_payroll_check', args: 'x' }]) {
+      await registry.executeByName(run, checker, binding.permitted, raw);
+    }
+    run.budget.toolCalls = 99;
+    await registry.executeByName(run, checker, binding.permitted, { name: 'fn_secret_payroll_check', args: {} });
+    const denied = audits.filter((a) => a.action === 'ai.tool_denied');
+    expect(denied.map((a) => (a.metadata as { tool: string; outcome: string }).outcome)).toEqual(['not_offered', 'invalid_input', 'tool_call_limit']);
+    for (const a of denied) expect((a.metadata as { tool: string }).tool).toBe('custom_function');
+    expect(JSON.stringify(audits)).not.toContain('secret_payroll');
+  });
+
   it('a denylisted key in the result withholds the whole result (output guard), values are masked', async () => {
     const { registry } = buildRegistry();
     registry.registerCustomToolSource(source([descriptor()], { ok: true, output: { email: 'a@example.test' } }));
