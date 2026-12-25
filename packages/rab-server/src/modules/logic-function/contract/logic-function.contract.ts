@@ -54,6 +54,7 @@
  *   409 LOGIC_FUNCTION_NAME_TAKEN        you already have a live function with this name (case-insensitive)
  *   409 LOGIC_FUNCTION_VERSION_CONFLICT  `expectedVersion` is not the stored version (someone saved in between)
  *   409 LOGIC_FUNCTION_LIMIT_REACHED     at most LOGIC_FUNCTION_LIMITS.maxPerOwner live functions per owner
+ *   409 LOGIC_FUNCTION_TOOL_LIMIT        at most LOGIC_FUNCTION_LIMITS.maxToolsPerOwner of them with AI tool on (create or update)
  */
 import type { EntityManager } from 'typeorm';
 
@@ -77,6 +78,12 @@ export const LOGIC_FUNCTION_LIMITS = Object.freeze({
   guidedResultLimitMax: 25,
   /** Live (not deleted) functions per owner per workspace. */
   maxPerOwner: 50,
+  /**
+   * Of those, live functions with AI tool on (`isTool`) at once: one chat turn offers at most AI_MAX_CUSTOM_TOOLS_PER_TURN
+   * (20) custom tools, so a 21st would be saved but silently never offered. Enabling one more is a 409 instead (a spec
+   * pins the two numbers together).
+   */
+  maxToolsPerOwner: 20,
   searchMaxChars: 80,
 });
 

@@ -52,6 +52,17 @@ export class LogicFunctionVersionConflictException extends ConflictException {
   }
 }
 
+/** Turning AI tool on for one more function than the chat can offer (create or update). */
+export class LogicFunctionToolLimitException extends ConflictException {
+  constructor() {
+    super({
+      statusCode: HttpStatus.CONFLICT,
+      code: LogicFunctionErrorCode.TOOL_LIMIT,
+      message: `You can have AI tool turned on for at most ${LOGIC_FUNCTION_LIMITS.maxToolsPerOwner} functions. Turn it off for another function first.`,
+    });
+  }
+}
+
 export class LogicFunctionLimitReachedException extends ConflictException {
   constructor() {
     super({

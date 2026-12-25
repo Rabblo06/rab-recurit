@@ -171,6 +171,10 @@ function Editor({
         setError('This function changed somewhere else. Reload the page to see the latest version; your edits here are kept until you leave.');
       } else if (code === 'LOGIC_FUNCTION_LIMIT_REACHED') {
         setError(`You can keep up to ${LOGIC_FUNCTION_LIMITS.maxPerOwner} functions. Delete one first.`);
+      } else if (code === 'LOGIC_FUNCTION_TOOL_LIMIT') {
+        // The server's fixed text (it never echoes input); the mirror only if a proxy dropped the body.
+        choose('triggers');
+        setError(typeof body?.message === 'string' && body.message ? body.message : `You can have AI tool turned on for at most ${LOGIC_FUNCTION_LIMITS.maxToolsPerOwner} functions. Turn it off for another function first.`);
       } else if (code === 'TRIGGER_COMING_SOON') {
         choose('triggers');
         setError('Only the AI tool trigger is available. The other triggers are coming soon.');

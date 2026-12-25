@@ -7,6 +7,7 @@ export const LogicFunctionErrorCode = Object.freeze({
   NAME_TAKEN: 'LOGIC_FUNCTION_NAME_TAKEN',
   VERSION_CONFLICT: 'LOGIC_FUNCTION_VERSION_CONFLICT',
   LIMIT_REACHED: 'LOGIC_FUNCTION_LIMIT_REACHED',
+  TOOL_LIMIT: 'LOGIC_FUNCTION_TOOL_LIMIT',
 } as const);
 
 /** The partial unique index of LogicFunctionSchema1786724600000 (one live name per owner, organisation and workspace). */

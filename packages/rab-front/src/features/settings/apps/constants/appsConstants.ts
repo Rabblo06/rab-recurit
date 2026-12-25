@@ -17,6 +17,8 @@ export const LOGIC_FUNCTION_LIMITS = Object.freeze({
   guidedNameFilterMaxChars: 80,
   guidedResultLimitMax: 25,
   maxPerOwner: 50,
+  /** Of those, functions with AI tool on (one chat turn offers at most 20 custom tools). */
+  maxToolsPerOwner: 20,
   searchMaxChars: 80,
   /** The Test input limit (be-exec LOGIC_FUNCTION_MAX_INPUT_BYTES, UTF-8 bytes). */
   inputMaxBytes: 8_192,

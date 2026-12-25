@@ -2,7 +2,8 @@ import { QueryFailedError } from 'typeorm';
 
 import { AuditAction } from '../../../engine/core-modules/audit/audit.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
-import { LogicFunctionActor, LogicFunctionRecord } from '../contract/logic-function.contract';
+import { AI_MAX_CUSTOM_TOOLS_PER_TURN } from '../../ai/tools/ai-tool.constants';
+import { LOGIC_FUNCTION_LIMITS, LogicFunctionActor, LogicFunctionRecord } from '../contract/logic-function.contract';
 import { LogicFunctionErrorCode } from '../constants/logic-function.constants';
 import {
   LogicFunctionInvalidException,
@@ -10,6 +11,7 @@ import {
   LogicFunctionNameTakenException,
   LogicFunctionNotAvailableException,
   LogicFunctionNotFoundException,
+  LogicFunctionToolLimitException,
   LogicFunctionVersionConflictException,
 } from '../exceptions/logic-function.exceptions';
 import { LogicFunctionService } from '../services/logic-function.service';
@@ -207,6 +209,71 @@ describe('LogicFunctionService: create', () => {
     const s = setup();
     s.repository.insertTx.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('x')), { driverError: { code: '23505', constraint: 'other' } }));
     await expect(s.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE })).rejects.toBeInstanceOf(QueryFailedError);
+  });
+});
+
+describe('LogicFunctionService: at most 20 functions with AI tool on per owner (one chat turn offers 20), 50 in all', () => {
+  const tools = (n: number, over: Partial<LogicFunctionRecord> = {}) => Array.from({ length: n }, (_, i) => record({ id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, isTool: true, ...over }));
+  const toolLimit = async (p: Promise<unknown>) => {
+    const error = await p.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(LogicFunctionToolLimitException);
+    expect((error as LogicFunctionToolLimitException).getStatus()).toBe(409);
+    expect((error as LogicFunctionToolLimitException).getResponse()).toMatchObject({ code: 'LOGIC_FUNCTION_TOOL_LIMIT', message: 'You can have AI tool turned on for at most 20 functions. Turn it off for another function first.' });
+  };
+
+  it('the tool cap is the per-turn custom tool cap; the total cap stays 50', () => {
+    expect(LOGIC_FUNCTION_LIMITS.maxToolsPerOwner).toBe(AI_MAX_CUSTOM_TOOLS_PER_TURN);
+    expect(LOGIC_FUNCTION_LIMITS.maxPerOwner).toBe(50);
+  });
+
+  it('create: a 21st function with AI tool on is 409 LOGIC_FUNCTION_TOOL_LIMIT, counted in the save transaction under the owner lock, nothing written', async () => {
+    const s = setup();
+    s.repository.lockAndCountLiveTx.mockResolvedValue(30);
+    s.repository.listOwnedTx.mockResolvedValue([...tools(20), ...tools(10, { isTool: false })]);
+    await toolLimit(s.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE, isTool: true }));
+    expect(s.repository.listOwnedTx).toHaveBeenCalledWith(s.manager, ACTOR);
+    expect(s.repository.lockAndCountLiveTx.mock.invocationCallOrder[0]).toBeLessThan(s.repository.listOwnedTx.mock.invocationCallOrder[0]!);
+    writesNothing(s);
+  });
+
+  it('create: the 20th tool, or any function with AI tool off, is still saved', async () => {
+    const s = setup();
+    s.repository.listOwnedTx.mockResolvedValue(tools(19));
+    await s.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE, isTool: true });
+    s.repository.listOwnedTx.mockResolvedValue(tools(20));
+    await s.service.create(OWNER, { name: 'net-pay', mode: 'code', source: SOURCE, isTool: false });
+    expect(s.repository.insertTx).toHaveBeenCalledTimes(2);
+  });
+
+  it('update: turning AI tool on for a 21st function is 409 LOGIC_FUNCTION_TOOL_LIMIT, the owner lock taken before the row, nothing written', async () => {
+    const s = setup();
+    s.repository.listOwnedTx.mockResolvedValue(tools(20));
+    await toolLimit(s.service.update(OWNER, ID, { expectedVersion: 2, isTool: true }));
+    expect(s.repository.lockAndCountLiveTx).toHaveBeenCalledWith(s.manager, ACTOR);
+    expect(s.repository.lockAndCountLiveTx.mock.invocationCallOrder[0]).toBeLessThan(s.repository.findOwnedTx.mock.invocationCallOrder[0]!);
+    writesNothing(s);
+  });
+
+  it('update: turning it on for the 20th is saved; a function that already has it on is not counted again', async () => {
+    const s = setup();
+    s.repository.listOwnedTx.mockResolvedValue(tools(19));
+    await s.service.update(OWNER, ID, { expectedVersion: 2, isTool: true });
+    expect(s.repository.updateTx).toHaveBeenCalledTimes(1);
+    const on = setup();
+    on.repository.findOwnedTx.mockResolvedValue(record({ isTool: true }));
+    on.repository.listOwnedTx.mockResolvedValue(tools(20));
+    await on.service.update(OWNER, ID, { expectedVersion: 2, isTool: true, description: 'Changed' });
+    expect(on.repository.updateTx).toHaveBeenCalledTimes(1);
+    expect(on.repository.listOwnedTx).not.toHaveBeenCalled();
+  });
+
+  it('update: turning AI tool off never needs a slot', async () => {
+    const s = setup();
+    s.repository.findOwnedTx.mockResolvedValue(record({ isTool: true }));
+    s.repository.listOwnedTx.mockResolvedValue(tools(20));
+    await s.service.update(OWNER, ID, { expectedVersion: 2, isTool: false });
+    expect(s.repository.updateTx).toHaveBeenCalledTimes(1);
+    expect(s.repository.lockAndCountLiveTx).not.toHaveBeenCalled();
   });
 });
 

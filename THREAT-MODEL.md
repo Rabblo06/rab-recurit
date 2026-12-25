@@ -15691,6 +15691,10 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
     request (`core.ai_actor_eligible()` in the port's run and tool-list SQL, the API gates and the write policies). The
     rows are KEPT for audit;
   - concurrent creates racing past the 50-per-owner limit → serialised by a per-owner transaction advisory lock;
+  - more functions with AI tool on than one chat turn offers (20; `AI_MAX_CUSTOM_TOOLS_PER_TURN`), so a 21st would be
+    saved but never offered → turning AI tool on for a 21st function, on create or update, is a 409
+    `LOGIC_FUNCTION_TOOL_LIMIT`. It is checked in the service, inside the save's own transaction, under the same per-owner
+    advisory lock. The total stays 50 (`logic-function.service.spec.ts`, AI tool limit);
   - a stale save → 409 VERSION_CONFLICT;
   - a duplicate name → 409 NAME_TAKEN (live rows only);
   - moving a row to another owner, workspace or organisation → 42501 permission denied. This comes from the column

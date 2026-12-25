@@ -193,6 +193,17 @@ describe('New function editor', () => {
     expect(await screen.findByTestId('where')).toHaveTextContent('/settings/apps/custom/functions/0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11');
   });
 
+  it("a save refused by the AI tool limit shows the server's message on the Triggers tab", async () => {
+    const message = 'You can have AI tool turned on for at most 20 functions. Turn it off for another function first.';
+    api.post.mockRejectedValue(Object.assign(new Error('conflict'), { isAxiosError: true, response: { status: 409, data: { statusCode: 409, code: 'LOGIC_FUNCTION_TOOL_LIMIT', message } } }));
+    mount();
+    fireEvent.change(await screen.findByLabelText('Function name'), { target: { value: 'shift-gross' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(await screen.findByRole('switch', { name: 'AI tool' })).toBeInTheDocument();
+    expect(screen.queryByText('The function could not be saved. Check your connection and try again.')).toBeNull();
+  });
+
   it('shows the hidden-function state when the server says Apps functions are not available', async () => {
     api.get.mockImplementation(async (url: string) => {
       if (url === '/logic-function-lookups') return { data: LOOKUPS };

@@ -20,6 +20,7 @@ import { LOGIC_FUNCTION_NAME_UNIQUE_INDEX } from '../constants/logic-function.co
 import {
   LogicFunctionInvalidException,
   LogicFunctionLimitReachedException,
+  LogicFunctionToolLimitException,
   LogicFunctionNameTakenException,
   LogicFunctionNotFoundException,
   LogicFunctionVersionConflictException,
@@ -117,6 +118,7 @@ export class LogicFunctionService {
     const definition = validateCreate(request, this.parse);
     return this.write(ctx, async (m) => {
       if ((await this.repository.lockAndCountLiveTx(m, actor)) >= LOGIC_FUNCTION_LIMITS.maxPerOwner) throw new LogicFunctionLimitReachedException();
+      if (definition.isTool) await this.assertToolSlot(m, actor);
       const record = await this.repository.insertTx(m, actor, definition);
       await this.record(m, ctx, AuditAction.LOGIC_FUNCTION_CREATED, record.id, record.version);
       return toView(record);
@@ -130,11 +132,15 @@ export class LogicFunctionService {
       throw new LogicFunctionInvalidException([{ field: 'expectedVersion', code: 'REQUIRED', message: 'Reload the function and save again.' }]);
     }
     return this.write(ctx, async (m) => {
+      // Turning AI tool on: the owner's advisory lock FIRST (the order create takes it in), so two concurrent saves cannot
+      // both take the last tool slot. The count it returns is create's; the tool count is taken below.
+      if (patch.isTool === true) await this.repository.lockAndCountLiveTx(m, actor);
       const stored = await this.repository.findOwnedTx(m, actor, id, true);
       if (!stored) throw new LogicFunctionNotFoundException();
       if (stored.version !== expectedVersion) throw new LogicFunctionVersionConflictException();
       const { next, changed } = validateUpdate(stored, patch, this.parse);
       if (changed.length === 0) return toView(stored);
+      if (next.isTool && !stored.isTool) await this.assertToolSlot(m, actor);
       const record = await this.repository.updateTx(m, actor, id, expectedVersion, next);
       if (!record) throw new LogicFunctionVersionConflictException();
       await this.record(m, ctx, AuditAction.LOGIC_FUNCTION_UPDATED, record.id, record.version, { changed });
@@ -162,6 +168,16 @@ export class LogicFunctionService {
   }
 
   // ── internals ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * One more function with AI tool on must fit LOGIC_FUNCTION_LIMITS.maxToolsPerOwner, else 409 LOGIC_FUNCTION_TOOL_LIMIT.
+   * Called inside the save's own transaction, under the owner's advisory lock (lockAndCountLiveTx). Counted from the
+   * owner's live list (`listOwnedTx`), which is complete: it lists up to maxPerOwner rows and no owner has more.
+   */
+  private async assertToolSlot(m: EntityManager, actor: LogicFunctionActor): Promise<void> {
+    const tools = (await this.repository.listOwnedTx(m, actor)).filter((r) => r.isTool).length;
+    if (tools >= LOGIC_FUNCTION_LIMITS.maxToolsPerOwner) throw new LogicFunctionToolLimitException();
+  }
 
   /** Layer 2 for reads: the AI gates, then a READ ONLY tenant transaction with the in-transaction re-check. */
   private async read<T>(ctx: AuthContext, fn: (m: EntityManager, actor: LogicFunctionActor) => Promise<T>): Promise<T> {
