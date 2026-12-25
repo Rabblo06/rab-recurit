@@ -212,6 +212,11 @@ for (const name of FORBIDDEN) {
 // (main.js ignores them and logs one warning); the provisioner CREDENTIAL is still refused (the FORBIDDEN list above).
 r = run('retired-provisioner-switches', { ...BASE, CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_ANYTHING: 'x', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300' });
 check('3r retired provisioner switches / interval on the api service -> not refused: check ran, main started, nothing migrated', r.code === 0 && line(r.out, 'check') && line(r.out, 'main') && noMigration(r.out), r.out);
+// 3s. DENIAL (security review of PR #484, LOW): a retired-prefix name shaped like a credential is still refused, value never shown.
+for (const name of ['CREWFLOW_PROVISIONER_PASSWORD', 'CREWFLOW_PROVISIONER_DIRECT_URL', 'CREWFLOW_PROVISIONER_api_token', 'CREWFLOW_PROVISIONER_SECRET_KEY']) {
+  r = run(`retired-credential-${name}`, { ...BASE, [name]: 'S3cret-do-not-print' });
+  check(`3s ${name} on the api service -> refused (64), named, value not shown, nothing ran`, r.code === 64 && r.out.includes(name) && !r.out.includes('S3cret-do-not-print') && !line(r.out, 'check') && !line(r.out, 'main') && noMigration(r.out), r.out);
+}
 r = run('forbidden-legacy-approval', { ...BASE, CREWFLOW_MIGRATION_APPROVED: 'apply-pending-migrations' });
 check('3 CREWFLOW_MIGRATION_APPROVED=apply-pending-migrations (retired) on the api service -> refused (64), nothing ran', r.code === 64 && !line(r.out, 'check') && !line(r.out, 'main') && noMigration(r.out), r.out);
 

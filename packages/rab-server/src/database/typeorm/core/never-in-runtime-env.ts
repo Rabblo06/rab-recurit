@@ -168,13 +168,29 @@ export const RETIRED_RUNTIME_ENV_NAMES: readonly string[] = Object.freeze(['WORK
 export const RETIRED_RUNTIME_ENV_PREFIXES: readonly string[] = Object.freeze(['CREWFLOW_PROVISIONER_']);
 
 /**
+ * Security review of PR #484 (LOW): a retired-prefix name that LOOKS like a credential (…PASS…, …SECRET…, …TOKEN…, …KEY…,
+ * …URL…, …URI…, …DSN…, …CRED…, …CERT…) is still REFUSED, not ignored: the old prefix refusal kept any unused credential out
+ * of a long-running process, and the warning-only change must not let one back in. Matched on the NAME only, never the
+ * value; deliberately broad (fail closed: a switch that happens to match is refused, never a credential that is ignored).
+ * api-prestart.sh carries the same pattern (its `case` below the refusal loops); never-in-runtime-env.spec.ts checks both.
+ */
+export const RETIRED_CREDENTIAL_SHAPED_NAME = /^CREWFLOW_PROVISIONER_[A-Z0-9_]*(PASS|SECRET|TOKEN|KEY|URL|URI|DSN|CRED|CERT)/i;
+
+const RETIRED_CREDENTIAL_WHY =
+  'It is a retired workspace-provisioner variable whose name marks it as a credential (password, secret, token, key, URL, DSN or certificate). Nothing reads it, and no unused credential may sit in a long-running process. Remove it. Value not shown.';
+
+function retiredCredentialShaped(key: string): boolean {
+  return RETIRED_RUNTIME_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) && RETIRED_CREDENTIAL_SHAPED_NAME.test(key);
+}
+
+/**
  * The retired variables present (non-blank) in this environment, sorted; a name the refusal list holds is never listed here
  * (it is refused instead). Names only: a value is never read beyond "is it blank".
  */
 export function retiredRuntimeEnvNames(env: Record<string, string | undefined>): string[] {
   const refused = new Set(NEVER_IN_RUNTIME_ENV.map((e) => e.name));
   return Object.keys(env)
-    .filter((key) => !refused.has(key) && (env[key]?.trim() ?? '') !== '')
+    .filter((key) => !refused.has(key) && !retiredCredentialShaped(key) && (env[key]?.trim() ?? '') !== '')
     .filter((key) => RETIRED_RUNTIME_ENV_NAMES.includes(key) || RETIRED_RUNTIME_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)))
     .sort();
 }
@@ -216,6 +232,11 @@ export function runtimeEnvRefusal(env: Record<string, string | undefined>, proce
     if (!production && (entry.toleratedOutsideProduction ?? []).includes(value)) continue;
     return entry;
   }
+  // A retired-prefix name shaped like a credential (see RETIRED_CREDENTIAL_SHAPED_NAME) is refused in every process.
+  const credential = Object.keys(env)
+    .filter((key) => retiredCredentialShaped(key) && (env[key]?.trim() ?? '') !== '')
+    .sort()[0];
+  if (credential) return { name: credential, why: RETIRED_CREDENTIAL_WHY };
   return null;
 }
 

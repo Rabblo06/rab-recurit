@@ -15587,7 +15587,10 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   Kept:       CREWFLOW_PROVISIONER_DATABASE_URL (a database CREDENTIAL) is still REFUSED in-process and by api-prestart.sh
               (Phase B P7: no unused credential in a long-running process). Lead decision 2026-12-25 until the owner
               answers H43. The image entrypoints also still refuse any other variable holding a postgres:// URL.
-              HWS_RUNTIME_ENABLED is unchanged (still refused).
+              HWS_RUNTIME_ENABLED is unchanged (still refused). Security review of this PR (LOW): any other
+              CREWFLOW_PROVISIONER_* name shaped like a credential (…PASS…, …SECRET…, …TOKEN…, …KEY…, …URL…, …URI…,
+              …DSN…, …CRED…, …CERT…) is still REFUSED, in-process and by api-prestart.sh, matched on the name only;
+              only plain switches and timings became warn-only.
   Reversal:   Put WORKSPACE_PROVISIONER_INTERVAL_SECONDS back in NEVER_IN_RUNTIME_ENV and the CREWFLOW_PROVISIONER_ prefix
               back in the refusal list and the api-prestart.sh loops.
   ```
@@ -15598,7 +15601,9 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **SQL:** none.
 - **Tests:** `never-in-runtime-env.spec.ts` (warn, not refuse, for the interval and every `CREWFLOW_PROVISIONER_*`
   switch in production and development; one sorted line, no value; DENIAL: the credential is still refused, in-process
-  and by api-prestart.sh), `runtime-database-guard.spec.ts`, `workspace-daily-checks.loops.spec.ts` (Worker side, plus
+  and by api-prestart.sh; DENIAL: credential-shaped `CREWFLOW_PROVISIONER_*` names are refused by both enforcers),
+  `runtime-database-guard.spec.ts`, `workspace-daily-checks.loops.spec.ts` (Worker side, plus
   the credential denial), `run-prestart-shell-tests.cjs` (case 3r: the image entrypoint starts with the retired
-  switches set; the credential stays in the refused list), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
+  switches set; the credential stays in the refused list; case 3s: credential-shaped retired names are refused, value
+  never shown), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
   `worker-runtime.spec.ts`.

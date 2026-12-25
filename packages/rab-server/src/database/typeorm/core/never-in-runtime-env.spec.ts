@@ -275,6 +275,37 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     expect(prestartNames()).toContain('CREWFLOW_PROVISIONER_DATABASE_URL');
   });
 
+  it('DENIAL (security review of PR #484, LOW): a retired CREWFLOW_PROVISIONER_* name shaped like a credential is refused in the API and the Worker, by both enforcers, value never echoed and never in the warning', () => {
+    const secret = 'S3cret-do-not-print';
+    const names = ['CREWFLOW_PROVISIONER_PASSWORD', 'CREWFLOW_PROVISIONER_DIRECT_URL', 'CREWFLOW_PROVISIONER_api_token', 'CREWFLOW_PROVISIONER_SECRET_KEY', 'CREWFLOW_PROVISIONER_DSN'];
+    for (const processName of ['api', 'worker'] as const) {
+      for (const name of names) {
+        const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_ENABLED: 'true', [name]: secret };
+        const refusal = runtimeEnvRefusal(env, processName);
+        expect(refusal?.name).toBe(name);
+        expect(refusal?.why).not.toContain(secret);
+        expect(retiredRuntimeEnvNames(env)).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+        expect(retiredRuntimeEnvWarning(env, processName)).not.toContain(name);
+        let message = '';
+        try {
+          resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, [name]: secret }, dotenvValues: {} });
+        } catch (error) {
+          expect(error).toBeInstanceOf(RuntimeDbError);
+          message = (error as Error).message;
+        }
+        expect(message).toMatch(new RegExp(`^${name} is present in the ${processName} process's environment\\. .*Refusing to start\\.$`));
+        expect(message).not.toContain(secret);
+      }
+      // A blank value counts as absent; a plain switch is never mistaken for a credential.
+      expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_PASSWORD: '  ' }, processName)).toBeNull();
+      expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_INTERVAL: '60' }, processName)).toBeNull();
+    }
+    // The image enforcer carries the same name pattern (its `case`, below the refusal loops).
+    const script = fs.readFileSync(PRESTART, 'utf8');
+    expect(script).toContain("for retired in $(env | sed -n 's/^\\(CREWFLOW_PROVISIONER_[A-Za-z0-9_]*\\)=.*/\\1/p' | sort -u); do");
+    expect(script).toContain('*PASS*|*SECRET*|*TOKEN*|*KEY*|*URL*|*URI*|*DSN*|*CRED*|*CERT*)');
+  });
+
   it('L-4 follow-up: the image enforcer stays strict BY NAME (DB_TARGET included); it never sees a developer .env', () => {
     expect(prestartNames()).toContain('DB_TARGET');
     // The dev compose blanks DB_TARGET on both image services, so the strict rule never refuses a legitimate start there.
