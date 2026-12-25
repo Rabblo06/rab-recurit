@@ -1,6 +1,9 @@
 import {
   FIRST_RETRY_SPREAD_MS,
   getRealtimeStatus,
+  MAX_RETRY_AFTER_MS,
+  MIN_RETRY_AFTER_MS,
+  PLANNED_CLOSE_MIN_CONNECTED_MS,
   HIDDEN_RELEASE_MS,
   parseRetryAfter,
   readRetryAfter,
@@ -380,6 +383,7 @@ describe('startRealtimeClient', () => {
       const handle = startRealtimeClient({ onEvent, onStatusChange, visibility: null, random: () => 0.3 });
       await jest.advanceTimersByTimeAsync(0);
       readers[0].push(': connected\n\n');
+      await jest.advanceTimersByTimeAsync(20_000);
       readers[0].push(': reconnect\n\n');
       readers[0].end();
       await jest.advanceTimersByTimeAsync(0);
@@ -404,6 +408,7 @@ describe('startRealtimeClient', () => {
       await jest.advanceTimersByTimeAsync(1_100); // 502 → 3rd retry ~2 s
       await jest.advanceTimersByTimeAsync(2_100); // live stream
       expect(fetchMock).toHaveBeenCalledTimes(4);
+      await jest.advanceTimersByTimeAsync(PLANNED_CLOSE_MIN_CONNECTED_MS); // held, but short of STABLE_CONNECTION_MS
       // …then the server's planned close: the next retry is a FIRST retry (0.01 × 10 s = 0.1 s), not 4 s+.
       readers[0].push(': reconnect\n\n');
       readers[0].end();
@@ -420,6 +425,7 @@ describe('startRealtimeClient', () => {
       await jest.advanceTimersByTimeAsync(200);
       await jest.advanceTimersByTimeAsync(1_100);
       expect(fetchMock).toHaveBeenCalledTimes(3);
+      await jest.advanceTimersByTimeAsync(PLANNED_CLOSE_MIN_CONNECTED_MS);
       readers[0].push(': reconnect\n\n');
       await jest.advanceTimersByTimeAsync(0);
       // The connection is then reset instead of ending cleanly: the read after the next chunk rejects.
@@ -427,6 +433,21 @@ describe('startRealtimeClient', () => {
       readers[0].push(': keepalive\n\n'); // wakes the pending read; the following read rejects
       await jest.advanceTimersByTimeAsync(200);
       expect(fetchMock).toHaveBeenCalledTimes(4);
+      handle.stop();
+    });
+
+    it('a `: reconnect` on every stream, at once, cannot hold the backoff down (at most ~8 connects a minute, like C1b)', async () => {
+      fetchMock.mockImplementation(async () => {
+        const fake = makeFakeReader();
+        fake.push(': connected\n\n');
+        fake.push(': reconnect\n\n');
+        fake.end();
+        return { ok: true, status: 200, headers: { get: () => null }, body: { getReader: () => fake.reader } };
+      });
+      // random 0.5: 5 s first, then 1.5, 3, 6, 12, 22.5 s — the backoff grows; a reset on every `: reconnect` would give ~12.
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.5 });
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(8);
       handle.stop();
     });
 
@@ -513,6 +534,44 @@ describe('startRealtimeClient', () => {
       expect(readRetryAfter('soon')).toBeNull();
       expect(readRetryAfter('5')).toBe(5_000);
     });
+
+    it('every Retry-After is clamped to [1 s, 5 min]: `0` and a past date never retry at once, a day-long one is cut', () => {
+      const now = Date.parse('2026-12-25T10:00:00Z');
+      expect(readRetryAfter('0', now)).toBe(MIN_RETRY_AFTER_MS);
+      expect(readRetryAfter('Fri, 25 Dec 2026 09:00:00 GMT', now)).toBe(MIN_RETRY_AFTER_MS);
+      expect(readRetryAfter('86400', now)).toBe(MAX_RETRY_AFTER_MS);
+      expect(parseRetryAfter('0', now)).toBe(1_000);
+      expect(MAX_RETRY_AFTER_MS).toBe(300_000);
+    });
+
+    it('a 503 + Retry-After: 0 waits at least 1 s (no immediate retry)', async () => {
+      fetchMock.mockResolvedValueOnce(statusResponse(503, '0'));
+      streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0 });
+      await jest.advanceTimersByTimeAsync(990);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(20);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+
+    it('a tab hidden while 503s keep coming is released after 60 s (no retries while paused); visible again reconnects at once', async () => {
+      fetchMock.mockResolvedValue(statusResponse(503, '5'));
+      const vis = fakeVisibility('visible');
+      const onStatusChange = jest.fn();
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange, visibility: vis.source, random: () => 0 });
+      await jest.advanceTimersByTimeAsync(0);
+      vis.set('hidden');
+      await jest.advanceTimersByTimeAsync(HIDDEN_RELEASE_MS + 1_000);
+      expect(onStatusChange).toHaveBeenLastCalledWith('paused');
+      const calls = fetchMock.mock.calls.length;
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(calls); // the pending Retry-After timer was cleared by the release
+      vis.set('visible');
+      await jest.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(calls + 1);
+      handle.stop();
+    });
   });
 
   describe('R2 — web is cookie-authenticated: no token-expiry close to make-before-break around', () => {
@@ -554,7 +613,7 @@ describe('startRealtimeClient', () => {
       });
       const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
       await jest.advanceTimersByTimeAsync(60_000);
-      // Reset-on-any-frame reconnected ~40–60 times a minute here; bounded backoff (1,2,4,8,16,30 s) stays ≤ 8.
+      // Reset-on-any-frame reconnected ~40–60 times a minute here; bounded backoff (0–10 s first, then 2,4,8,16,30 s) stays ≤ 8.
       expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(8);
       handle.stop();
     });

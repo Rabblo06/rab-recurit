@@ -33,11 +33,15 @@ import { api } from '../api';
  *    Later retries keep the backoff above. A network error or a watchdog abort keeps the 0.5–1 s first retry (one client
  *    losing its own link is not a fleet event). A `: reconnect` is planned, not a failure: it never grows the backoff.
  *  - 503 + `Retry-After` (the R1 link-down and R3 shutting-down answers): waited the same way as a 429 (+0–20 %), and
- *    never shorter than the backoff already reached. A 503 without a readable Retry-After is an ordinary 5xx.
+ *    never shorter than the backoff already reached. A 503 without a readable Retry-After is an ordinary 5xx. Every
+ *    Retry-After (429 or 503) is clamped to [1 s, 5 min].
+ *  - A connection reset mid-stream keeps the 0.5–1 s first retry (the spec's `network` case); see the PR for the open
+ *    question of spreading that one too.
  *  - R2 (refresh before the token's `exp`, then make-before-break) does not apply here: this stream is authenticated by
- *    the `crewflow_session` cookie, never a Bearer token, and the server closes a cookie stream only when the SESSION
- *    ends (idle/absolute expiry, revocation, a security-vector change), never at an access-token `exp`. A session that
- *    ended answers the reconnect with 401 → `unauthorized`, which stops.
+ *    the `crewflow_session` cookie, never a Bearer token, and the server never closes a cookie stream at an access-token
+ *    `exp` (it closes it when the session ends — idle/absolute expiry, revocation — on a security-vector change, a Redis
+ *    link loss, a heartbeat failure or the shutdown drain). A session that ended answers the reconnect with 401 →
+ *    `unauthorized`, which stops; after a security-vector change the reconnect is re-authorised under the new vector.
  *  - watchdog: the server writes a `: keepalive` comment at least every `KEEPALIVE_MS`; no bytes at all for
  *    `WATCHDOG_MS` (2 × keepalive) means a dead stream a proxy forgot to close → abort and reconnect.
  *  - hidden tab: hidden for `HIDDEN_RELEASE_MS` → the stream is released (`paused`, freeing a server slot and a socket);
@@ -103,20 +107,35 @@ export const RETRY_AFTER_JITTER = 0.2;
 export const FIRST_RETRY_SPREAD_MS = 10_000;
 /** The SSE comment the server writes as the last bytes of a stream it ends on purpose during shutdown (R3). */
 export const PLANNED_CLOSE_COMMENT = 'reconnect';
+/**
+ * A `: reconnect` resets the backoff only on a stream that was open at least this long. A server or proxy that wrote it
+ * on every stream at once could otherwise keep a client reconnecting every 0–10 s forever with no backoff growth; such a
+ * close is treated as an ordinary server-side end instead.
+ */
+export const PLANNED_CLOSE_MIN_CONNECTED_MS = 5_000;
 const DEDUP_WINDOW_SIZE = 200;
 
-/** Retry-After as milliseconds (delta-seconds or an HTTP date), or `null` when absent or unreadable. */
+/** A Retry-After is never waited for less than this (`0` or a past date would otherwise retry at once). */
+export const MIN_RETRY_AFTER_MS = 1_000;
+/** …nor longer than this (a maintenance page's day-long Retry-After must not park live updates for a day; polling runs meanwhile). */
+export const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
+/**
+ * Retry-After as milliseconds (delta-seconds or an HTTP date), clamped to [1 s, 5 min], or `null` when absent or
+ * unreadable.
+ */
 export function readRetryAfter(value: string | null | undefined, now: number = Date.now()): number | null {
   const text = (value ?? '').trim();
-  if (/^\d+$/.test(text)) return Number(text) * 1000;
-  if (text) {
+  let ms: number | null = null;
+  if (/^\d+$/.test(text)) ms = Number(text) * 1000;
+  else if (text) {
     const at = Date.parse(text);
-    if (!Number.isNaN(at)) return Math.max(0, at - now);
+    if (!Number.isNaN(at)) ms = at - now;
   }
-  return null;
+  return ms === null ? null : Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms));
 }
 
-/** Retry-After as milliseconds: delta-seconds or an HTTP date; 30 s when absent or unreadable. */
+/** Retry-After as milliseconds: delta-seconds or an HTTP date, clamped to [1 s, 5 min]; 30 s when absent or unreadable. */
 export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number {
   return readRetryAfter(value, now) ?? DEFAULT_RETRY_AFTER_MS;
 }
@@ -125,7 +144,9 @@ export function parseRetryAfter(value: string | null | undefined, now: number = 
  * Why a stream went away, which decides the first retry's window:
  *  - `network`: the request threw, the read failed, or the watchdog aborted a silent stream — 0.5–1 s first retry;
  *  - `server`: the server ended it (a clean end of stream, any 5xx) — full jitter over 0–10 s first;
- *  - `planned`: the server's `: reconnect` comment came first — not a failure (backoff resets), then full jitter.
+ *  - `planned`: the server's `: reconnect` comment came first on a stream open ≥ 5 s — not a failure (backoff resets),
+ *    then full jitter.
+ * A non-5xx 4xx other than 401/403/429 is also handled as `network` (unchanged behaviour: 0.5–1 s, then the backoff).
  */
 type DropCause = 'network' | 'server' | 'planned';
 
@@ -268,6 +289,7 @@ export function startRealtimeClient(opts: {
     setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
     // Set once the server's `: reconnect` comment arrives; a reset right after it is still the planned close.
     let plannedClose = false;
+    let connectedAt = 0;
     try {
       const sid = getSessionId();
       const response = await fetch(`${api.defaults.baseURL}/realtime/stream`, {
@@ -316,6 +338,7 @@ export function startRealtimeClient(opts: {
         return;
       }
       setStatus('connected');
+      connectedAt = Date.now();
       armWatchdog(own);
       // Only a connection that genuinely HELD resets the backoff (see the file comment).
       stableTimer = clear(stableTimer);
@@ -345,7 +368,7 @@ export function startRealtimeClient(opts: {
           const dataLine = raw.split('\n').find((line) => line.startsWith('data:'));
           if (!dataLine) {
             // A `: keepalive` / `: connected` comment, or an empty frame. `: reconnect` marks the server's planned close.
-            if (isPlannedCloseFrame(raw)) plannedClose = true;
+            if (isPlannedCloseFrame(raw) && Date.now() - connectedAt >= PLANNED_CLOSE_MIN_CONNECTED_MS) plannedClose = true;
             continue;
           }
           let envelope: RealtimeEnvelope;
@@ -365,7 +388,8 @@ export function startRealtimeClient(opts: {
           opts.onEvent(envelope);
         }
       }
-      // The server closed the stream cleanly: planned when its `: reconnect` came first, otherwise a server-side end.
+      // The server closed the stream cleanly: planned when its `: reconnect` came first (on a stream that had held), otherwise
+      // a server-side end. Either way the first retry is spread over 0–10 s.
       afterDrop(own, plannedClose ? 'planned' : 'server');
     } catch {
       afterDrop(own, plannedClose ? 'planned' : 'network');
