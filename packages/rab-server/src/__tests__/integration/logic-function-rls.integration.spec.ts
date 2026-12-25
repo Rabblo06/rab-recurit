@@ -25,12 +25,7 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 
 const SOURCE = 'export const main = async () => ({ ok: true });';
-const TRIGGERS = JSON.stringify({
-  http: { enabled: false, method: 'POST', path: '/my-function', requireAuth: true },
-  cron: { enabled: false, expression: '0 9 * * *' },
-  database: { enabled: false, object: 'Shifts', event: 'updated' },
-  workflow: { enabled: false },
-});
+const SCHEMA = JSON.stringify({ type: 'object', properties: {}, required: [], additionalProperties: false });
 
 describeIfDb('core.logic_function RLS (integration)', () => {
   jest.setTimeout(180_000);
@@ -52,9 +47,9 @@ describeIfDb('core.logic_function RLS (integration)', () => {
     });
   const insert = (m: EntityManager, owner: { organisationId: string; workspaceId: string | null; userId: string }, over: Record<string, unknown> = {}) =>
     m.query(
-      `INSERT INTO core.logic_function (organisation_id, workspace_id, owner_user_id, name, timeout_seconds, mode, source, triggers, ai_tool_enabled)
+      `INSERT INTO core.logic_function (organisation_id, workspace_id, owner_user_id, name, timeout_seconds, mode, source, tool_input_schema, is_tool)
        VALUES ($1, $2, $3, $4, $5, 'code', $6, $7::jsonb, $8) RETURNING id`,
-      [owner.organisationId, owner.workspaceId, owner.userId, over.name ?? `fn-${randomUUID().slice(0, 8)}`, over.timeout ?? 300, over.source ?? SOURCE, TRIGGERS, over.ai ?? false],
+      [owner.organisationId, owner.workspaceId, owner.userId, over.name ?? `fn-${randomUUID().slice(0, 8)}`, over.timeout ?? 300, over.source ?? SOURCE, SCHEMA, over.ai ?? false],
     ) as Promise<Array<{ id: string }>>;
 
   beforeAll(async () => {
@@ -130,20 +125,41 @@ describeIfDb('core.logic_function RLS (integration)', () => {
     const [{ id }] = await as(a, (m) => insert(m, a, { name: 'dup-name', ai: true }));
     await expect(as(a, (m) => insert(m, a, { name: 'dup-name' }))).rejects.toThrow(/logic_function_owner_name_key/);
     await expect(as(a, (m) => m.query(`UPDATE core.logic_function SET deleted_at = now() WHERE id = $1`, [id]))).rejects.toThrow(/logic_function_deleted_not_tool_check/);
-    await as(a, (m) => m.query(`UPDATE core.logic_function SET deleted_at = now(), ai_tool_enabled = false WHERE id = $1`, [id]));
+    await as(a, (m) => m.query(`UPDATE core.logic_function SET deleted_at = now(), is_tool = false WHERE id = $1`, [id]));
     await expect(as(a, (m) => insert(m, a, { name: 'dup-name' }))).resolves.toHaveLength(1); // a deleted name is reusable
   });
 
   it('a user who LOSES AI eligibility keeps read access to their own rows but can neither insert nor update one', async () => {
     const a = await ceo('lf-rls-eligible');
-    const [{ id }] = await as(a, (m) => insert(m, a));
+    const [{ id }] = await as(a, (m) => insert(m, a, { ai: true }));
     // Deterministic: archive the CEO's manager profile (admin connection), so core.ai_actor_eligible() is false for A.
-    await admin.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1 AND organisation_id = $2`, [a.userId, a.organisationId]);
+    // archived_at and archived_by are set together (manager_profile_archived_pair_check), as every archive path does.
+    await admin.query(`UPDATE core.manager_profile SET archived_at = now(), archived_by = $1 WHERE user_id = $1 AND organisation_id = $2`, [a.userId, a.organisationId]);
     const [{ eligible }] = await as(a, (m) => m.query(`SELECT core.ai_actor_eligible() AS eligible`));
     expect(eligible).toBe(false);
     await expect(as(a, (m) => m.query(`SELECT id FROM core.logic_function WHERE id = $1`, [id]))).resolves.toHaveLength(1);
     await expect(as(a, (m) => insert(m, a))).rejects.toThrow(/row-level security/);
     await expect(as(a, (m) => m.query(`UPDATE core.logic_function SET description = 'x' WHERE id = $1`, [id]))).rejects.toThrow(/row-level security/);
+    // Owner decision 2026-12-25: the function stops running and leaves the AI tools at once (the read port), the row stays.
+    const repo = app.get(LogicFunctionRepository);
+    const actor = { organisationId: a.organisationId, workspaceId: a.workspaceId!, userId: a.userId };
+    expect(await as(a, (m) => repo.findOwned(m, actor, id))).toBeNull();
+    expect(await as(a, (m) => repo.listAiTools(m, actor))).toEqual([]);
+    expect(await admin.query(`SELECT count(*)::int AS n FROM core.logic_function WHERE id = $1`, [id])).toEqual([{ n: 1 }]);
+  });
+
+  it('kept for audit: both foreign keys are RESTRICT, and the owner-login grant-parity triggers are attached', async () => {
+    const fks = await admin.query(
+      `SELECT conname, confdeltype FROM pg_constraint WHERE conrelid = 'core.logic_function'::regclass AND contype = 'f' ORDER BY conname`,
+    );
+    expect(fks).toEqual([
+      { conname: 'logic_function_owner_fkey', confdeltype: 'r' },
+      { conname: 'logic_function_workspace_fkey', confdeltype: 'r' },
+    ]);
+    const triggers = await admin.query(
+      `SELECT tgname FROM pg_trigger WHERE tgrelid = 'core.logic_function'::regclass AND NOT tgisinternal AND tgenabled = 'O' ORDER BY tgname`,
+    );
+    expect(triggers.map((t: { tgname: string }) => t.tgname)).toEqual(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update']);
   });
 
   it('the SAME owner bound to another workspace reads zero rows and cannot update', async () => {

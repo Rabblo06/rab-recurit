@@ -12,7 +12,6 @@ import {
   LogicFunctionNotFoundException,
   LogicFunctionVersionConflictException,
 } from '../exceptions/logic-function.exceptions';
-import { DEFAULT_LOGIC_FUNCTION_TRIGGERS } from '../services/logic-function-validation';
 import { LogicFunctionService } from '../services/logic-function.service';
 
 /**
@@ -39,8 +38,8 @@ const record = (over: Partial<LogicFunctionRecord> = {}): LogicFunctionRecord =>
   mode: 'code',
   source: SOURCE,
   guided: null,
-  triggers: JSON.parse(JSON.stringify(DEFAULT_LOGIC_FUNCTION_TRIGGERS)),
-  aiTool: { enabled: false, parameters: [] },
+  isTool: false,
+  toolInputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
   createdAt: '2026-12-25T00:00:00.000Z',
   updatedAt: '2026-12-25T00:00:00.000Z',
   deletedAt: null,
@@ -50,9 +49,13 @@ const record = (over: Partial<LogicFunctionRecord> = {}): LogicFunctionRecord =>
 function setup() {
   const manager = { query: jest.fn() };
   const tenantContext = { runInTenantContext: jest.fn((_ctx: AuthContext, fn: (m: unknown) => unknown) => fn(manager)) };
+  // One mock stands for both the read and the write policy (today both apply the same gates; policies spec pins that).
   const access = {
-    assertAvailable: jest.fn(async (ctx: AuthContext) => ({ organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, userId: ctx.userId })),
-    assertStillEligibleTx: jest.fn(async () => undefined),
+    assert: jest.fn(async (ctx: AuthContext) => ({ organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, userId: ctx.userId })),
+    assertTx: jest.fn(async () => undefined),
+  };
+  const runner = {
+    parse: jest.fn(() => ({ ok: true, program: { type: 'Program', paramName: null, parameters: [], readLookup: null, statements: [], result: {}, nodeCount: 1 } })),
   };
   const repository = {
     listOwnedTx: jest.fn(async () => [record()]),
@@ -63,8 +66,8 @@ function setup() {
     softDeleteTx: jest.fn(async () => ({ version: 3 }) as { version: number } | null),
   };
   const audit = { record: jest.fn(async () => undefined) };
-  const service = new LogicFunctionService(tenantContext as never, access as never, repository as never, audit as never);
-  return { service, manager, tenantContext, access, repository, audit };
+  const service = new LogicFunctionService(tenantContext as never, access as never, access as never, repository as never, audit as never, runner as never);
+  return { service, manager, tenantContext, access, repository, audit, runner };
 }
 
 const writesNothing = (s: ReturnType<typeof setup>) => {
@@ -77,7 +80,7 @@ const writesNothing = (s: ReturnType<typeof setup>) => {
 describe('LogicFunctionService: the AI gates refuse before anything is read or written (restricted role, no workspace)', () => {
   it.each(['list', 'get', 'create', 'update', 'remove'] as const)('%s: a refused gate is the uniform 404 and touches nothing', async (op) => {
     const s = setup();
-    s.access.assertAvailable.mockRejectedValue(new LogicFunctionNotAvailableException());
+    s.access.assert.mockRejectedValue(new LogicFunctionNotAvailableException());
     const calls = {
       list: () => s.service.list(OWNER),
       get: () => s.service.get(OWNER, ID),
@@ -92,7 +95,7 @@ describe('LogicFunctionService: the AI gates refuse before anything is read or w
 
   it('a role revoked after the request started: the in-transaction re-check refuses, nothing is written', async () => {
     const s = setup();
-    s.access.assertStillEligibleTx.mockRejectedValue(new LogicFunctionNotAvailableException());
+    s.access.assertTx.mockRejectedValue(new LogicFunctionNotAvailableException());
     await expect(s.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE })).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
     await expect(s.service.get(OWNER, ID)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
     writesNothing(s);

@@ -57,9 +57,30 @@ describe('LogicFunctionSchema1786724600000 (static)', () => {
     expect(SOURCE).toContain(`CHECK (timeout_seconds BETWEEN ${LOGIC_FUNCTION_LIMITS.timeoutMinSeconds} AND ${LOGIC_FUNCTION_LIMITS.timeoutMaxSeconds})`);
     expect(SOURCE).toMatch(new RegExp(`timeout_seconds\\s+integer\\s+NOT NULL DEFAULT ${LOGIC_FUNCTION_LIMITS.timeoutDefaultSeconds}`));
     expect(SOURCE).toContain(`octet_length(source) <= ${LOGIC_FUNCTION_LIMITS.sourceMaxBytes}`);
-    expect(SOURCE.match(new RegExp(`::text\\) <= ${LOGIC_FUNCTION_LIMITS.jsonMaxBytes}`, 'g'))).toHaveLength(3);
-    expect(SOURCE).toContain(`jsonb_array_length(ai_parameters) <= ${LOGIC_FUNCTION_LIMITS.aiParametersMax}`);
-    expect(SOURCE).toContain('CHECK (deleted_at IS NULL OR NOT ai_tool_enabled)');
+    expect(SOURCE.match(new RegExp(`::text\\) <= ${LOGIC_FUNCTION_LIMITS.jsonMaxBytes}`, 'g'))).toHaveLength(2); // guided, tool_input_schema
+    expect(SOURCE).toContain("tool_input_schema->>'type' = 'object'");
+    expect(SOURCE).toContain('CHECK (deleted_at IS NULL OR NOT is_tool)');
+  });
+
+  it('only the AI tool trigger exists: no column for the "Coming soon" triggers', () => {
+    expect(SOURCE).not.toMatch(/\btriggers\s+jsonb/);
+    expect(SOURCE).not.toMatch(/ai_tool_enabled|ai_parameters/);
+    expect(SOURCE).toMatch(/is_tool\s+boolean\s+NOT NULL DEFAULT false/);
+  });
+
+  it('records are kept for audit, never deleted automatically: both foreign keys are ON DELETE RESTRICT (owner decision)', () => {
+    expect(SOURCE.match(/REFERENCES core\.(?:"user"|manager_workspace)\(id, organisation_id\) ON DELETE RESTRICT/g)).toHaveLength(2);
+    expect(SOURCE).not.toMatch(/ON DELETE CASCADE/);
+    expect(SOURCE).toContain('restrict_fks !== 2');
+  });
+
+  it('owner-login grant parity: an UPDATE allow-list of exactly the runtime UPDATE columns, and DELETE refused', () => {
+    expect(SOURCE).toContain(
+      "CREATE TRIGGER _logic_function_grant_parity_update BEFORE UPDATE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${UPDATE_COLUMNS.map((c) => `'${c}'`).join(', ')});",
+    );
+    expect(SOURCE).toContain('CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard();');
+    expect(SOURCE).toContain("to_regprocedure('core.owner_login_grant_parity_guard()') IS NOT NULL");
+    expect(SOURCE).toContain("JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update'])");
   });
 
   it('one live name per owner, organisation and workspace (partial unique index named as the service expects)', () => {

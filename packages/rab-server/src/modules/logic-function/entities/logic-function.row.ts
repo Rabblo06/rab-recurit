@@ -15,9 +15,8 @@ export interface LogicFunctionRow {
   mode: string;
   source: string;
   guided: unknown;
-  triggers: unknown;
-  ai_tool_enabled: boolean;
-  ai_parameters: unknown;
+  is_tool: boolean;
+  tool_input_schema: unknown;
   created_at: Date | string;
   updated_at: Date | string;
   deleted_at: Date | string | null;

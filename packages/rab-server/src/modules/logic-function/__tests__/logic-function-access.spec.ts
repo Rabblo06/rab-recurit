@@ -5,8 +5,15 @@ import { ArgumentMetadata, BadRequestException, ValidationPipe } from '@nestjs/c
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { GLOBAL_VALIDATION_PIPE_OPTIONS } from '../../../engine/utils/global-validation-pipe';
 import { LogicFunctionAccessGuard } from '../controllers/logic-function-access.guard';
+import { LogicFunctionController } from '../controllers/logic-function.controller';
 import { CreateLogicFunctionDto, DeleteLogicFunctionDto, ListLogicFunctionsQueryDto, UpdateLogicFunctionDto } from '../dto/logic-function.dto';
 import { LogicFunctionNotAvailableException } from '../exceptions/logic-function.exceptions';
+import {
+  LOGIC_FUNCTION_POLICY_KEY,
+  LogicFunctionReadAccessPolicy,
+  LogicFunctionRunAccessPolicy,
+  LogicFunctionWriteAccessPolicy,
+} from '../policies/logic-function-access.policies';
 import { LogicFunctionAccessService } from '../services/logic-function-access.service';
 
 const CTX: AuthContext = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a', role: '', sessionId: 'sid-a' };
@@ -61,11 +68,35 @@ describe('LogicFunctionAccessService: the existing AI gates, uniform 404 (owner-
     await expect(notEligible.service.assertStillEligibleTx(notEligible.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
   });
 
-  it('the guard (layer 1) runs the same check on request.authContext', async () => {
-    const a = access(jest.fn(async () => ({ available: false, reason: AiUnavailableReason.NOT_PERMITTED })));
-    const guard = new LogicFunctionAccessGuard(a.service);
-    const context = { switchToHttp: () => ({ getRequest: () => ({ authContext: CTX }) }) };
-    await expect(guard.canActivate(context as never)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+  const guardFor = (svc: LogicFunctionAccessService, kind: unknown) => {
+    const reflector = { getAllAndOverride: jest.fn(() => kind) };
+    const guard = new LogicFunctionAccessGuard(
+      reflector as never,
+      new LogicFunctionReadAccessPolicy(svc),
+      new LogicFunctionWriteAccessPolicy(svc),
+      new LogicFunctionRunAccessPolicy(svc),
+    );
+    const context = { getHandler: () => null, getClass: () => null, switchToHttp: () => ({ getRequest: () => ({ authContext: CTX }) }) };
+    return () => guard.canActivate(context as never);
+  };
+
+  it.each(['read', 'write', 'run'])('the guard (layer 1) applies the %s policy: the same check on request.authContext', async (kind) => {
+    const refused = access(jest.fn(async () => ({ available: false, reason: AiUnavailableReason.NOT_PERMITTED })));
+    await expect(guardFor(refused.service, kind)()).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    const ok = access(jest.fn(async () => ({ available: true })));
+    await expect(guardFor(ok.service, kind)()).resolves.toBe(true);
+  });
+
+  it.each([undefined, 'admin', ''])('a handler that declares no (or an unknown) policy %p is refused (fail closed)', async (kind) => {
+    const ok = access(jest.fn(async () => ({ available: true })));
+    await expect(guardFor(ok.service, kind)()).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    expect(ok.aiAccess.evaluate).not.toHaveBeenCalled();
+  });
+
+  it('every handler of the controller declares a policy (reads read, writes write)', () => {
+    const proto = LogicFunctionController.prototype as unknown as Record<string, unknown>;
+    const kinds = Object.fromEntries(['list', 'get', 'create', 'update', 'remove'].map((h) => [h, Reflect.getMetadata(LOGIC_FUNCTION_POLICY_KEY, proto[h] as object)]));
+    expect(kinds).toEqual({ list: 'read', get: 'read', create: 'write', update: 'write', remove: 'write' });
   });
 });
 
@@ -86,6 +117,11 @@ describe('logic function DTOs: forbidNonWhitelisted (anti-mass-assignment)', () 
   it('a delete body or list query with an extra key is a 400', async () => {
     await expect(run(DeleteLogicFunctionDto, { confirm: true, expectedVersion: 1, organisationId: 'x' })).rejects.toBeInstanceOf(BadRequestException);
     await expect(run(ListLogicFunctionsQueryDto, { search: 'a', ownerUserId: 'x' }, 'query')).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it.each(['toolInputSchema', 'aiTool'])('the AI tool schema is derived by the server: a body carrying %s is a 400', async (key) => {
+    await expect(run(CreateLogicFunctionDto, { ...valid, [key]: { parameters: [] } })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(run(UpdateLogicFunctionDto, { expectedVersion: 1, [key]: {} })).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('the declared keys pass through unchanged (values are validated by the service)', async () => {

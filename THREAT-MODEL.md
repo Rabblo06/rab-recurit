@@ -15840,3 +15840,4 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   - Threat: promising chat use that cannot happen.
   - The availability read carries no secret. The client reads only `available` and `reason`.
 - **Layout.** The Apps feature folder now follows Twenty's layout: components/, constants/, types/, utils/ and tabs/, as moves and renames only (commit cfa76fe1f). Import boundaries are unchanged, and no feature imports another.
+

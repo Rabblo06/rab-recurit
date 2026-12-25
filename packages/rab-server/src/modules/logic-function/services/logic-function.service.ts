@@ -13,7 +13,6 @@ import {
   LogicFunctionListView,
   LogicFunctionRecord,
   LogicFunctionSummaryView,
-  LogicFunctionTriggerKey,
   LogicFunctionUpdateRequest,
   LogicFunctionView,
 } from '../contract/logic-function.contract';
@@ -25,15 +24,14 @@ import {
   LogicFunctionNotFoundException,
   LogicFunctionVersionConflictException,
 } from '../exceptions/logic-function.exceptions';
-import { LogicFunctionAccessService } from './logic-function-access.service';
-import { normaliseSearch, validateCreate, validateUpdate } from './logic-function-validation';
+import { LogicFunctionReadAccessPolicy, LogicFunctionWriteAccessPolicy } from '../policies/logic-function-access.policies';
+import { LogicFunctionRunnerService } from '../runner/logic-function-runner.service';
+import { LogicFunctionParse, normaliseSearch, validateCreate, validateUpdate } from './logic-function-validation';
 import { LogicFunctionRepository } from './logic-function.repository';
 
 /** SQLSTATE of a row-level-security refusal (WITH CHECK failed): answered as the uniform 404, never as a 403 / 500. */
 const RLS_REFUSED = '42501';
 const UNIQUE_VIOLATION = '23505';
-
-const TRIGGER_ORDER: readonly LogicFunctionTriggerKey[] = ['http', 'cron', 'database', 'ai', 'workflow'];
 
 export function toView(record: LogicFunctionRecord): LogicFunctionView {
   return {
@@ -45,28 +43,21 @@ export function toView(record: LogicFunctionRecord): LogicFunctionView {
     mode: record.mode,
     source: record.source,
     guided: record.guided,
-    triggers: record.triggers,
-    aiTool: record.aiTool,
+    isTool: record.isTool,
+    toolInputSchema: record.toolInputSchema,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
 }
 
 export function toSummary(record: LogicFunctionRecord): LogicFunctionSummaryView {
-  const on: Record<LogicFunctionTriggerKey, boolean> = {
-    http: record.triggers.http.enabled,
-    cron: record.triggers.cron.enabled,
-    database: record.triggers.database.enabled,
-    ai: record.aiTool.enabled,
-    workflow: record.triggers.workflow.enabled,
-  };
   return {
     id: record.id,
     name: record.name,
     description: record.description,
     timeoutSeconds: record.timeoutSeconds,
     version: record.version,
-    triggers: TRIGGER_ORDER.filter((k) => on[k]),
+    isTool: record.isTool,
     updatedAt: record.updatedAt,
   };
 }
@@ -82,10 +73,12 @@ function isVersion(value: unknown): value is number {
  * anyone else's function.
  *
  * Five layers on every operation (CLAUDE.md):
- *   1. controller: JwtAuthGuard + @ManagerApplication + LogicFunctionAccessGuard (the AI gates, uniform 404);
- *   2. HERE, for every caller (HTTP, job, CLI, another service): the same AI gates (`access.assertAvailable`), then inside
+ *   1. controller: JwtAuthGuard + @ManagerApplication + LogicFunctionAccessGuard with the handler's read / write policy
+ *      (the AI gates, uniform 404);
+ *   2. HERE, for every caller (HTTP, job, CLI, another service): the same policy (`readPolicy` / `writePolicy`), then inside
  *      the tenant transaction `ai.use` re-read from PostgreSQL and `core.ai_actor_eligible()`; strict definition
- *      validation (timeout an integer 1..900, exact nested allow-lists); optimistic version; the per-owner limit;
+ *      validation (timeout an integer 1..900, exact nested allow-lists, no "Coming soon" trigger, the source must parse,
+ *      the AI tool input schema derived from the program); optimistic version; the per-owner limit;
  *   3. every statement names organisation, workspace AND owner from the session (LogicFunctionRepository);
  *   4. RLS (FORCE) on core.logic_function: organisation + workspace + owner = the bound context;
  *   5. INSERT / UPDATE WITH CHECK additionally `core.ai_actor_eligible()`.
@@ -96,10 +89,15 @@ function isVersion(value: unknown): value is number {
 export class LogicFunctionService {
   constructor(
     private readonly tenantContext: TenantContextService,
-    private readonly access: LogicFunctionAccessService,
+    private readonly readPolicy: LogicFunctionReadAccessPolicy,
+    private readonly writePolicy: LogicFunctionWriteAccessPolicy,
     private readonly repository: LogicFunctionRepository,
     private readonly audit: AuditService,
+    private readonly runner: LogicFunctionRunnerService,
   ) {}
+
+  /** Parse only (never evaluate), with the saved-source limit (the runner's hard limit, LOGIC_FUNCTION_LIMITS.sourceMaxBytes). */
+  private readonly parse: LogicFunctionParse = (source) => this.runner.parse(source, { maxSourceBytes: LOGIC_FUNCTION_LIMITS.sourceMaxBytes });
 
   async list(ctx: AuthContext, search?: unknown): Promise<LogicFunctionListView> {
     const term = normaliseSearch(search);
@@ -115,8 +113,8 @@ export class LogicFunctionService {
   }
 
   async create(ctx: AuthContext, request: LogicFunctionCreateRequest): Promise<LogicFunctionView> {
-    const actor = await this.access.assertAvailable(ctx);
-    const definition = validateCreate(request);
+    const actor = await this.writePolicy.assert(ctx);
+    const definition = validateCreate(request, this.parse);
     return this.write(ctx, async (m) => {
       if ((await this.repository.lockAndCountLiveTx(m, actor)) >= LOGIC_FUNCTION_LIMITS.maxPerOwner) throw new LogicFunctionLimitReachedException();
       const record = await this.repository.insertTx(m, actor, definition);
@@ -126,7 +124,7 @@ export class LogicFunctionService {
   }
 
   async update(ctx: AuthContext, id: string, request: LogicFunctionUpdateRequest): Promise<LogicFunctionView> {
-    const actor = await this.access.assertAvailable(ctx);
+    const actor = await this.writePolicy.assert(ctx);
     const { expectedVersion, ...patch } = request;
     if (!isVersion(expectedVersion)) {
       throw new LogicFunctionInvalidException([{ field: 'expectedVersion', code: 'REQUIRED', message: 'Reload the function and save again.' }]);
@@ -135,7 +133,7 @@ export class LogicFunctionService {
       const stored = await this.repository.findOwnedTx(m, actor, id, true);
       if (!stored) throw new LogicFunctionNotFoundException();
       if (stored.version !== expectedVersion) throw new LogicFunctionVersionConflictException();
-      const { next, changed } = validateUpdate(stored, patch);
+      const { next, changed } = validateUpdate(stored, patch, this.parse);
       if (changed.length === 0) return toView(stored);
       const record = await this.repository.updateTx(m, actor, id, expectedVersion, next);
       if (!record) throw new LogicFunctionVersionConflictException();
@@ -145,7 +143,7 @@ export class LogicFunctionService {
   }
 
   async remove(ctx: AuthContext, id: string, request: LogicFunctionDeleteRequest): Promise<{ deleted: true }> {
-    const actor = await this.access.assertAvailable(ctx);
+    const actor = await this.writePolicy.assert(ctx);
     if (request?.confirm !== true) {
       throw new LogicFunctionInvalidException([{ field: 'confirm', code: 'CONFIRMATION_REQUIRED', message: 'Confirm that you want to delete this function.' }]);
     }
@@ -167,11 +165,11 @@ export class LogicFunctionService {
 
   /** Layer 2 for reads: the AI gates, then a READ ONLY tenant transaction with the in-transaction re-check. */
   private async read<T>(ctx: AuthContext, fn: (m: EntityManager, actor: LogicFunctionActor) => Promise<T>): Promise<T> {
-    const actor = await this.access.assertAvailable(ctx);
+    const actor = await this.readPolicy.assert(ctx);
     return this.tenantContext.runInTenantContext(
       ctx,
       async (m) => {
-        await this.access.assertStillEligibleTx(m, ctx);
+        await this.readPolicy.assertTx(m, ctx);
         return fn(m, actor);
       },
       { readOnly: true },
@@ -182,7 +180,7 @@ export class LogicFunctionService {
   private async write<T>(ctx: AuthContext, fn: (m: EntityManager) => Promise<T>): Promise<T> {
     try {
       return await this.tenantContext.runInTenantContext(ctx, async (m) => {
-        await this.access.assertStillEligibleTx(m, ctx);
+        await this.writePolicy.assertTx(m, ctx);
         return fn(m);
       });
     } catch (error) {
