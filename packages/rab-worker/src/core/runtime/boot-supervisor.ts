@@ -98,7 +98,6 @@ const REFUSAL_NAMES = new Set([
   'DispatchConfigError',
   'TimerTriggerConfigError',
   'InviteAutoDeleteConfigError',
-  'ProvisionerConfigError',
   'ProvisioningIdentityError',
   'PdfNativeMemoryBudgetError',
   'WorkerShutdownTimeoutError',

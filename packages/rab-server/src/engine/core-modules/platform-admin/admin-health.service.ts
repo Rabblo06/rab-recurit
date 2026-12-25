@@ -12,7 +12,7 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import { AUDIT_PREAUTH_BACKLOG_LIMIT } from '../../worker-shared/audit-event.contract';
-import { PROVISIONER_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
+import { WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, SCAN_QUEUE_NAMES, resolveScanPrefix } from '../../worker-shared/queue-registry';
 import { QUEUE_PRODUCER_REDIS_OPTIONS } from '../../worker-shared/queue-producer-connection';
 import { isQueueRedisSplit } from '../../worker-shared/redis-connection-profiles';
@@ -149,7 +149,7 @@ export class AdminHealthService implements OnModuleDestroy {
       this.probe('scheduler', () =>
         schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES, queueClient: this.queueReader() }),
       ),
-      this.probe('provisioner', () => this.heartbeat('provisioner', PROVISIONER_HEARTBEAT_KEY, 'Provisioner')),
+      this.probe('provisioner', () => this.heartbeat('provisioner', WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, 'Workspace daily checks')),
       this.probe('email', () => this.email()),
       this.probe('storage', () => this.storage()),
       this.probe('auditEvents', () => this.auditEventsCard()),

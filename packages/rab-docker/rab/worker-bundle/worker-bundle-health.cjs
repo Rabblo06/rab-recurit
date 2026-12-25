@@ -1,17 +1,16 @@
 'use strict';
 /**
- * Crewflow Worker bundle — per-instance health for BOTH roles (ordinary jobs + workspace provisioner).
- * Phase A (pa-provisioner): the provisioner role is checked only when CREWFLOW_PROVISIONER_ENABLED=true in the container
- * environment (the same strict switch the launcher reads); otherwise only the jobs role is expected.
+ * Crewflow Worker — per-instance health of the ONE Worker process (the ordinary jobs role).
  *
- * O1 (one image): the Worker is ONE process (provisioning in-process), so every committed compose runs this as the
- * jobs-only check, `env CREWFLOW_PROVISIONER_ENABLED=false node /opt/crewflow-bundle/worker-bundle-health.cjs` (exit 0
- * healthy, 1 not). The provisioner role below is the retired separated-mode child's (uid 10001) and is only evaluated when
- * CREWFLOW_PROVISIONER_ENABLED=true reaches this check, which no committed deployment does.
+ * One-URL plan §1 B6 (Stream 2): the retired provisioner role is gone from this check. CREWFLOW_PROVISIONER_ENABLED is
+ * IGNORED here (any value, or none): the committed compose files still put `env CREWFLOW_PROVISIONER_ENABLED=false` on the
+ * check command, because an older pinned image's copy of this script expects a provisioner heartbeat when the flag is
+ * unset; that prefix comes off the compose files once the pinned release ships this version. Run as
+ * `node /opt/crewflow-bundle/worker-bundle-health.cjs` (exit 0 healthy, 1 not).
  *
  * Source of truth: the per-instance heartbeat file each child writes (packages/rab-worker/src/core/runtime/
  * instance-heartbeat.ts) into a directory only that child's UID can write. NOT the global Redis keys
- * (`rab:worker:heartbeat`, `rab:workspace-provisioner:heartbeat`, `rab:worker:stats`): every replica refreshes those,
+ * (`rab:worker:heartbeat`, `rab:workspace-daily-checks:heartbeat`, `rab:worker:stats`): every replica refreshes those,
  * so a dead or hung child in THIS container would be masked by a healthy replica. NOT the API's /healthz either.
  *
  * Bounded: synchronous reads of two small local files and /proc. No network, no database, no Redis connection.
@@ -40,21 +39,9 @@ const ROLES = Object.freeze({
     // Longest legitimate cycles are report batches (PDF renders, each bounded by 30 s timeouts) and the daily storage sweep.
     inFlightMaxMs: 30 * 60 * 1000,
   }),
-  provisioner: Object.freeze({
-    uid: 10001,
-    gid: 10001,
-    file: `${HEALTH_ROOT}/provisioner/heartbeat.json`,
-    // The retired separated-mode child (X5.1): one loop, every 60 s at most 120 s in Phase A, so a settled cycle fitted
-    // this 5-minute window. (Part C4: the Worker no longer provisions at all, and WORKSPACE_PROVISIONER_INTERVAL_SECONDS is
-    // refused by name.)
-    settledMaxAgeMs: 5 * 60 * 1000,
-    succeededMaxAgeMs: 5 * 60 * 1000,
-    // A batch is at most 10 workspaces, each a few seconds of DDL.
-    inFlightMaxMs: 10 * 60 * 1000,
-  }),
 });
 
-/** Both processes write their heartbeat every 15 s. */
+/** The Worker writes its heartbeat every 15 s. */
 const HEARTBEAT_MAX_AGE_MS = 45 * 1000;
 /** Redis heartbeat writes (same 15 s cadence) must have succeeded within this window. */
 const REDIS_MAX_AGE_MS = 90 * 1000;
@@ -138,46 +125,13 @@ function evaluate({ now = Date.now(), roles = ROLES, read = readHeartbeat, uidOf
   return { healthy: results.every((r) => r.healthy), roles: results };
 }
 
-/**
- * Phase A (pa-provisioner): the provisioner switch. Shared by the launcher (which refuses an invalid value) and this
- * health check (which reads the same container environment). Strict:
- *   "true"        → 'on'      explicit opt-in.
- *   "false"       → 'off'     explicit opt-out: jobs child only.
- *   unset / empty → 'legacy'  every environment configured before Phase A: the provisioner runs exactly as it did then
- *                             (its URL is required, 5 s cadence), so an existing deployment never loses provisioning.
- *   anything else → null      invalid — the caller fails closed.
- */
-function provisionerMode(env) {
-  const raw = env.CREWFLOW_PROVISIONER_ENABLED;
-  if (raw === undefined || raw === null) return 'legacy';
-  const value = String(raw).trim();
-  if (value === '') return 'legacy';
-  if (value === 'true') return 'on';
-  if (value === 'false') return 'off';
-  return null;
-}
-
-/** True when the provisioner child runs ('on' or 'legacy'), false for 'off', null when the switch is invalid. */
-function parseProvisionerEnabled(env) {
-  const mode = provisionerMode(env);
-  return mode === null ? null : mode !== 'off';
-}
-
-/** The roles this container is expected to run: both when the provisioner is enabled, jobs only otherwise; null = invalid. */
-function rolesFor(env) {
-  const enabled = parseProvisionerEnabled(env);
-  if (enabled === null) return null;
-  return enabled ? ROLES : Object.freeze({ jobs: ROLES.jobs });
+/** The roles this container runs: the jobs role only. The environment is not read (the retired provisioner switch is ignored). */
+function rolesFor() {
+  return ROLES;
 }
 
 if (require.main === module) {
-  const roles = rolesFor(process.env);
-  if (!roles) {
-    // Fail closed: the launcher refuses this value too, so a container reporting it is misconfigured.
-    console.log('configuration: UNHEALTHY - CREWFLOW_PROVISIONER_ENABLED must be "true" or "false"');
-    process.exit(1);
-  }
-  const result = evaluate({ roles });
+  const result = evaluate({ roles: rolesFor() });
   for (const r of result.roles) {
     // Timestamps and loop names only — the heartbeat never carries configuration or credentials.
     console.log(`${r.role}: ${r.healthy ? 'healthy' : `UNHEALTHY - ${r.problems.join('; ')}`}`);
@@ -187,5 +141,5 @@ if (require.main === module) {
 
 module.exports = {
   ROLES, HEALTH_ROOT, HEARTBEAT_MAX_AGE_MS, REDIS_MAX_AGE_MS, BULLMQ_CONSUMERS_MAX_AGE_MS, readHeartbeat, processUid, evaluateRole, evaluate,
-  provisionerMode, parseProvisionerEnabled, rolesFor,
+  rolesFor,
 };
