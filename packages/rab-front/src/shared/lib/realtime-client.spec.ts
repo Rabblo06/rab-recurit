@@ -383,7 +383,8 @@ describe('startRealtimeClient', () => {
       const handle = startRealtimeClient({ onEvent, onStatusChange, visibility: null, random: () => 0.3 });
       await jest.advanceTimersByTimeAsync(0);
       readers[0].push(': connected\n\n');
-      await jest.advanceTimersByTimeAsync(20_000);
+      readers[0].push(': keepalive\n\n');
+      await jest.advanceTimersByTimeAsync(PLANNED_CLOSE_MIN_CONNECTED_MS);
       readers[0].push(': reconnect\n\n');
       readers[0].end();
       await jest.advanceTimersByTimeAsync(0);

@@ -112,7 +112,7 @@ export const PLANNED_CLOSE_COMMENT = 'reconnect';
  * on every stream at once could otherwise keep a client reconnecting every 0–10 s forever with no backoff growth; such a
  * close is treated as an ordinary server-side end instead.
  */
-export const PLANNED_CLOSE_MIN_CONNECTED_MS = 5_000;
+export const PLANNED_CLOSE_MIN_CONNECTED_MS = KEEPALIVE_MS;
 const DEDUP_WINDOW_SIZE = 200;
 
 /** A Retry-After is never waited for less than this (`0` or a past date would otherwise retry at once). */
@@ -144,7 +144,7 @@ export function parseRetryAfter(value: string | null | undefined, now: number = 
  * Why a stream went away, which decides the first retry's window:
  *  - `network`: the request threw, the read failed, or the watchdog aborted a silent stream — 0.5–1 s first retry;
  *  - `server`: the server ended it (a clean end of stream, any 5xx) — full jitter over 0–10 s first;
- *  - `planned`: the server's `: reconnect` comment came first on a stream open ≥ 5 s — not a failure (backoff resets),
+ *  - `planned`: the server's `: reconnect` comment came first on a stream open ≥ one keepalive (25 s) — not a failure (backoff resets),
  *    then full jitter.
  * A non-5xx 4xx other than 401/403/429 is also handled as `network` (unchanged behaviour: 0.5–1 s, then the backoff).
  */
