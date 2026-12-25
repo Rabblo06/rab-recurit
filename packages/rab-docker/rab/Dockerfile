@@ -41,7 +41,18 @@ COPY packages/rab-utils/package.json packages/rab-utils/package.json
 RUN yarn install --immutable
 
 FROM deps AS build
-COPY . .
+# §6f: only what `nx run-many -t build -p rab-server,rab-worker,rab-shared` reads, not the whole build context, so an edit
+# to the web app, the docs or any other package never re-runs this stage. The root manifests are already here from
+# `deps`; the Nx workspace configuration and the base tsconfig every package extends come next, then the four packages the
+# build compiles: rab-shared and rab-emails (built first, through Nx's ^build edges from rab-server's and rab-worker's
+# workspace dependencies), rab-server and rab-worker. Least often changed first, so a rab-worker edit keeps the earlier
+# layers. The other workspaces are package.json only (from `deps`): Nx sees them as projects and builds none of them.
+# The `runtime-fingerprint` lines printed below prove the result: they must equal the previous build's.
+COPY nx.json tsconfig.base.json ./
+COPY packages/rab-shared packages/rab-shared
+COPY packages/rab-emails packages/rab-emails
+COPY packages/rab-server packages/rab-server
+COPY packages/rab-worker packages/rab-worker
 # rab-worker depends on rab-server/rab-shared via `workspace:*` — Nx's own
 # dependency graph builds those first automatically, no explicit ordering
 # needed here (verified: rab-worker's package.json declares the dependency,
@@ -228,7 +239,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # O1: the API and the Worker share this one tree. The Worker-only packages (the native PDF renderer's closure) are the
 # worker-modules DELTA, copied on top of the API's production tree; they are present in the API's filesystem but never
 # imported by the API process (the import-graph checks of the image gate are the guard).
-# Host umask independence: the package.json files come from the build context (`COPY . .` keeps the checkout's modes, so
+# Host umask independence: the package.json files come from the build context (a COPY keeps the checkout's modes, so
 # a checkout made with umask 0002 has them 0664) and are therefore copied with an explicit --chmod=0644. Everything else
 # copied here was already normalised in its own stage (`find ... -perm /022 -exec chmod go-w`: the dist folders in
 # `build`, node_modules in `runtime-modules` and `worker-modules`). The gate below stays unchanged and strict;
