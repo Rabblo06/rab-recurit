@@ -24,8 +24,9 @@
  *   - Phase B / B3 (replaces the Neon endpoint pin): a production process must declare CREWFLOW_DEPLOYMENT_ENVIRONMENT=production
  *     and CREWFLOW_DEPLOYMENT_ID=<uuid> from the deployment environment, and the database's protected deployment identity
  *     marker (core.deployment_identity_check(), ../../deployment-identity/deployment-identity.ts) must be bound to exactly
- *     that. PG_EXPECTED_DATABASE_NAME, when set, must equal current_database(). Outside production a deprecated
- *     DATABASE_DIRECT_URL names the session-lock connection; it is probed. All connections must agree.
+ *     that. PG_EXPECTED_DATABASE_NAME, when set, must equal current_database(). A runtime process refuses the deprecated
+ *     DATABASE_DIRECT_URL and DATABASE_URL_UNPOOLED by name (never-in-runtime-env.ts), so the lock and elevated probes below
+ *     only ever see the primary endpoint. All connections must agree.
  *   - The ordinary API and Worker processes refuse to start if DATABASE_URL_UNPOOLED is present in their environment at
  *     all — a restricted process must never be ABLE to escalate, not merely choose not to.
  *   - Production values present in the working directory's .env or any dotenv file Nx loads for a rab-server / rab-worker
