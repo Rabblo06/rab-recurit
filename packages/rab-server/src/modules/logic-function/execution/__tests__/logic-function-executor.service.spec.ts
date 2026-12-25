@@ -119,9 +119,9 @@ describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', 
 
     it('a parse error returns the runner\'s first error with its line, reads nothing and still audits the failure', async () => {
       const { service, runner, readPorts, audit } = make();
-      (runner.parse as jest.Mock).mockReturnValueOnce({ ok: false, errors: [{ code: 'UNSUPPORTED_SYNTAX', message: 'x', line: 3 }] });
+      (runner.parse as jest.Mock).mockReturnValueOnce({ ok: false, errors: [{ code: 'UNSUPPORTED_SYNTAX', message: 'x', line: 3, column: 5 }] });
       const out = await service.execute(gate, program(), { text: '{}' }, meta);
-      expect(out).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED_SYNTAX', line: 3 } });
+      expect(out).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED_SYNTAX', line: 3, column: 5 } });
       expect(readPorts.create).not.toHaveBeenCalled();
       expect((audit.record.mock.calls[0] as unknown as [unknown, { outcome: string }])[1].outcome).toBe('UNSUPPORTED_SYNTAX');
     });

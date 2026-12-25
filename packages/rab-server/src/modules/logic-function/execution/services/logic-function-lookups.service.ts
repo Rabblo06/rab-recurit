@@ -19,7 +19,7 @@ export class LogicFunctionLookupsService {
 
   async permitted(ctx: AuthContext): Promise<{ lookups: LogicFunctionLookupView[] }> {
     const gate = await this.permission.assertCanRun(runIdsOf(ctx));
-    const lookups = await this.permission.permittedLookups(gate.actor, (name) => this.registry.readLookup(name)?.permission);
+    const lookups = await this.permission.permittedLookups(gate.actor, (name) => this.registry.readLookup(name)?.permission ?? undefined);
     return { lookups };
   }
 }

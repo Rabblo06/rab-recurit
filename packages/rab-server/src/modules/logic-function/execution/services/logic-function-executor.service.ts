@@ -18,7 +18,7 @@ import { LOGIC_FUNCTION_LOOKUP_BY_NAME } from '../constants/lookup-catalogue';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
 import { LogicFunctionAuditService } from './logic-function-audit.service';
 import { LogicFunctionReadPortFactory, LogicFunctionRunActor } from './logic-function-read-port.service';
-import { LogicFunctionPermissionService, LogicFunctionRunGate, LogicFunctionRunIds } from './logic-function-permission.service';
+import { LogicFunctionPermissionService, LogicFunctionProviderState, LogicFunctionRunGate, LogicFunctionRunIds } from './logic-function-permission.service';
 import { LogicFunctionExecutionThrottleService } from './logic-function-execution-throttle.service';
 
 export type { LogicFunctionProviderState, LogicFunctionRunGate, LogicFunctionRunIds } from './logic-function-permission.service';
