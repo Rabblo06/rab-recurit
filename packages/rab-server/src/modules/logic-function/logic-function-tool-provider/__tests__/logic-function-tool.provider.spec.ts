@@ -3,6 +3,8 @@ import { HttpException } from '@nestjs/common';
 import { fakeActor } from '../../../../__tests__/support/ai/tool-fakes';
 import type { LogicFunctionRecord } from '../../contract/logic-function.contract';
 import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
+import { AI_CUSTOM_TOOL_MAX_ARGS_DEPTH } from '../../../ai/tools/ai-tool.constants';
+import { LOGIC_FUNCTION_MAX_INPUT_DEPTH } from '../../logic-function-executor/constants/execution.constants';
 import { LogicFunctionNotAvailableException } from '../../logic-function-executor/exceptions/execution.exceptions';
 import { LogicFunctionPermissionService } from '../../logic-function-permission/services/logic-function-permission.service';
 import { descriptorOf, LogicFunctionToolProvider, toolSchemaOf } from '../services/logic-function-tool.provider';
@@ -159,6 +161,10 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
       limited.runs.execute.mockRejectedValueOnce(new HttpException({ code: 'CONCURRENCY_LIMIT' }, 429));
       expect(await limited.source.invoke(actor, tool, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'tool_call_limit' });
     });
+  });
+
+  it("the registry's pre-parse depth bound on custom tool args is the run's input depth (AI cannot import this module)", () => {
+    expect(AI_CUSTOM_TOOL_MAX_ARGS_DEPTH).toBe(LOGIC_FUNCTION_MAX_INPUT_DEPTH);
   });
 
   describe('toolSchemaOf (the input schema → a strict zod object)', () => {

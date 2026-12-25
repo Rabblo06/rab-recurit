@@ -47,10 +47,12 @@ import { suggestTools } from './ai-tool-suggest';
 import {
   AI_ACCESS_FULL_RECHECK_MS,
   AI_CUSTOM_TOOL_AUDIT_LABEL,
+  AI_CUSTOM_TOOL_MAX_ARGS_DEPTH,
   AI_CUSTOM_TOOL_PREFIX,
   AI_CUSTOM_TOOL_RESULT_KEY,
   AI_MAX_CUSTOM_TOOLS_PER_TURN,
   AI_ACCESS_MAX_RECHECK_FAILURES,
+  AI_EXECUTE_MAX_ARGS_BYTES,
   AI_MAX_LEARN_CALLS_PER_TURN,
   AI_MAX_TOOL_CALLS_PER_TURN,
   AI_TOOL_DEFAULT_MAX_ROWS,
@@ -635,13 +637,25 @@ export class AiToolRegistry implements AiToolRegistryContract {
     const budget = this.budgetOf(run);
     budget.toolCalls += 1;
     if (budget.toolCalls > AI_MAX_TOOL_CALLS_PER_TURN) return refuse('tool_call_limit', 'tool_call_limit', { error: 'tool_call_limit' });
-    const outer = EXECUTE_TOOL_INPUT.safeParse(raw);
-    if (!outer.success) return refuse('invalid_input', 'invalid_input', { error: 'invalid_input', issues: safeIssues(outer.error, META_KEYS.execute_tool) });
-    const parsed = tool.input.safeParse(outer.data.args);
-    if (!parsed.success) {
-      const keys = new Set(Object.keys((tool.input as z.ZodObject).shape));
-      return refuse('invalid_input', 'invalid_input', { error: 'invalid_input', issues: safeIssues(parsed.error, keys) });
+    // The model's arguments are bounded (depth and size, iteratively) before any parser sees them, and both parses are
+    // guarded: a throw (a RangeError from a recursive schema, a schema bug) is the same fail-closed invalid_input.
+    let issues: string[] | null = null;
+    let args: Record<string, unknown> | null = null;
+    if (!withinCustomArgsBounds(raw)) issues = [];
+    else {
+      try {
+        const outer = EXECUTE_TOOL_INPUT.safeParse(raw);
+        if (!outer.success) issues = safeIssues(outer.error, META_KEYS.execute_tool);
+        else {
+          const parsed = tool.input.safeParse(outer.data.args);
+          if (parsed.success) args = parsed.data as Record<string, unknown>;
+          else issues = safeIssues(parsed.error, new Set(Object.keys((tool.input as z.ZodObject).shape)));
+        }
+      } catch {
+        issues = [];
+      }
     }
+    if (issues !== null || args === null) return refuse('invalid_input', 'invalid_input', { error: 'invalid_input', issues: issues ?? [] });
     try {
       await checker.assertStillAllowed();
     } catch (error) {
@@ -653,7 +667,7 @@ export class AiToolRegistry implements AiToolRegistryContract {
     }
     let result: AiCustomToolResult;
     try {
-      result = await this.customSource!.invoke(run.actor, { functionId: tool.functionId, version: tool.version, name: tool.name }, parsed.data as Record<string, unknown>, signal);
+      result = await this.customSource!.invoke(run.actor, { functionId: tool.functionId, version: tool.version, name: tool.name }, args, signal);
     } catch {
       result = { ok: false, code: 'tool_failed' };
     }
@@ -818,6 +832,44 @@ export function safeIssues(error: z.ZodError, knownKeys: ReadonlySet<string>): s
     if (out.size >= 5) break;
   }
   return [...out];
+}
+
+/**
+ * Apps / logic functions: a custom tool call's `args` (the only part of the call any parser walks deeply) within
+ * AI_CUSTOM_TOOL_MAX_ARGS_DEPTH levels and a size that can still fit AI_EXECUTE_MAX_ARGS_BYTES of JSON. Iterative (an
+ * explicit stack, never recursion) and stops at the first excess, so its own cost is bounded by that byte budget. The
+ * size counted is a LOWER bound of the JSON bytes (one per value, plus every string's and key's length), so the exact
+ * byte check in EXECUTE_TOOL_INPUT still decides every call this lets through. A missing or non-object `args` passes
+ * here and is refused (or defaulted) by the strict outer parse.
+ */
+export function withinCustomArgsBounds(raw: unknown): boolean {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return true;
+  const args = (raw as Record<string, unknown>).args;
+  if (args === null || typeof args !== 'object') return true;
+  const stack: Array<[unknown, number]> = [[args, 1]];
+  let size = 0;
+  while (stack.length) {
+    const [value, depth] = stack.pop()!;
+    size += 1;
+    if (typeof value === 'string') size += value.length;
+    if (size > AI_EXECUTE_MAX_ARGS_BYTES) return false;
+    if (value === null || typeof value !== 'object') continue;
+    if (depth > AI_CUSTOM_TOOL_MAX_ARGS_DEPTH) return false;
+    if (Array.isArray(value)) {
+      if (size + stack.length + value.length > AI_EXECUTE_MAX_ARGS_BYTES) return false;
+      for (let i = 0; i < value.length; i++) stack.push([value[i], depth + 1]);
+    } else {
+      const keys = Object.keys(value);
+      if (size + stack.length + keys.length > AI_EXECUTE_MAX_ARGS_BYTES) return false;
+      for (const key of keys) {
+        size += key.length;
+        if (size > AI_EXECUTE_MAX_ARGS_BYTES) return false;
+        stack.push([(value as Record<string, unknown>)[key], depth + 1]);
+      }
+    }
+    if (size + stack.length > AI_EXECUTE_MAX_ARGS_BYTES) return false;
+  }
+  return true;
 }
 
 type JsonSchemaInput = Parameters<typeof jsonSchema>[0];

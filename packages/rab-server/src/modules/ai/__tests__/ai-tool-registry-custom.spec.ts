@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AiCustomToolDescriptor, AiCustomToolResult, AiCustomToolSource } from '../contracts/tools';
 import { AiAccessRevokedError } from '../exceptions/ai.exceptions';
 import { renderToolCatalogue } from '../tools/ai-meta-tools';
+import { withinCustomArgsBounds } from '../tools/ai-tool-registry.service';
 import { buildRegistry, dataOf, fakeChecker, runContext } from '../../../__tests__/support/ai/tool-fakes';
 
 /**
@@ -141,6 +142,65 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     }
     expect(src.invoke).not.toHaveBeenCalled();
     expect(audits.filter((a) => a.action === 'ai.tool_denied').length).toBe(3);
+  });
+
+  describe('extreme argument nesting (the model output is untrusted JSON)', () => {
+    const nested = (levels: number): Record<string, unknown> => {
+      let v: Record<string, unknown> = {};
+      for (let i = 1; i < levels; i++) v = { a: v };
+      return v;
+    };
+    const jsonTool = () => descriptor({ input: z.strictObject({ data: z.record(z.string(), z.json()).optional(), list: z.array(z.json()).max(100).optional() }) });
+
+    it('an args value nested 100 000 levels deep is the normal invalid_input refusal: no throw, no source call, audited', async () => {
+      const { registry, audits } = buildRegistry();
+      const src = source([jsonTool()]);
+      registry.registerCustomToolSource(src);
+      const run = runContext();
+      const checker = fakeChecker();
+      const binding = await registry.forTurn(run, checker);
+      let list: unknown[] = [];
+      for (let i = 0; i < 100_000; i++) list = [list];
+      for (const args of [{ data: nested(100_000) }, { list }]) {
+        const out = dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args }));
+        expect(out).toEqual({ error: 'invalid_input', issues: [] });
+      }
+      expect(src.invoke).not.toHaveBeenCalled();
+      expect(audits.filter((a) => a.action === 'ai.tool_denied' && (a.metadata as { outcome?: string }).outcome === 'invalid_input').length).toBe(2);
+    });
+
+    it('the depth bound is the run\'s input bound: args nested 8 levels reach the source, 9 levels are refused', async () => {
+      const { registry } = buildRegistry();
+      const src = source([jsonTool()]);
+      registry.registerCustomToolSource(src);
+      const run = runContext();
+      const checker = fakeChecker();
+      const binding = await registry.forTurn(run, checker);
+      // args (1) → data (2) → 6 more objects = 8 levels.
+      expect(dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { data: nested(7) } }))).toEqual({ result: { gross: 112 } });
+      expect(dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { data: nested(8) } }))).toEqual({ error: 'invalid_input', issues: [] });
+      expect(src.invoke).toHaveBeenCalledTimes(1);
+    });
+
+    it('a saved schema whose parse throws is the same fail-closed invalid_input, never an exception to the SDK', async () => {
+      const { registry } = buildRegistry();
+      const src = source([descriptor({ input: z.strictObject({ hours: z.number().refine(() => { throw new RangeError('Maximum call stack size exceeded'); }) }) })]);
+      registry.registerCustomToolSource(src);
+      const run = runContext();
+      const checker = fakeChecker();
+      const binding = await registry.forTurn(run, checker);
+      const out = dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { hours: 1 } }));
+      expect(out).toEqual({ error: 'invalid_input', issues: [] });
+      expect(src.invoke).not.toHaveBeenCalled();
+    });
+
+    it('withinCustomArgsBounds: wide or long args past the byte budget stop early; ordinary args pass', () => {
+      expect(withinCustomArgsBounds({ name: 'fn_x', args: { hours: 8, note: 'ok' } })).toBe(true);
+      expect(withinCustomArgsBounds({ name: 'fn_x' })).toBe(true);
+      expect(withinCustomArgsBounds({ name: 'fn_x', args: { list: new Array(1_000_000).fill(0) } })).toBe(false);
+      expect(withinCustomArgsBounds({ name: 'fn_x', args: { note: 'x'.repeat(5_000) } })).toBe(false);
+      expect(withinCustomArgsBounds({ name: 'fn_x', args: { ['k'.repeat(5_000)]: 1 } })).toBe(false);
+    });
   });
 
   it('a function disabled / deleted / renamed / re-versioned mid-turn answers unknown_tool (the source re-checks by id)', async () => {

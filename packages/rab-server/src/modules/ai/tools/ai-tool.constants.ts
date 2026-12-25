@@ -36,6 +36,13 @@ export const AI_CUSTOM_TOOL_PREFIX = 'fn_';
 /** The fixed tool label of a custom tool in audit rows (`ai.tool_called` / `ai.tool_denied` / `learn_tools`): the function's own name is private. */
 export const AI_CUSTOM_TOOL_AUDIT_LABEL = 'custom_function';
 export const AI_MAX_CUSTOM_TOOLS_PER_TURN = 20;
+/**
+ * Deepest nesting of a custom tool call's `args` (the args object itself is level 1), checked iteratively BEFORE any parse
+ * so a hostile, extremely nested value can never reach a recursive parser or `JSON.stringify`. The same bound as a
+ * logic-function run's input (LOGIC_FUNCTION_MAX_INPUT_DEPTH, counted the same way; AI never imports that module and a
+ * spec pins the two together), so nothing the runner would accept is refused here.
+ */
+export const AI_CUSTOM_TOOL_MAX_ARGS_DEPTH = 8;
 /** The one key a custom tool's result is wrapped under before the output guard (its own keys are the function's). */
 export const AI_CUSTOM_TOOL_RESULT_KEY = 'result';
 /** The name every non-permitted inner tool is recorded and streamed under (never the model's string). */
