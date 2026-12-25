@@ -9,6 +9,7 @@ import type {
   LogicFunctionView,
   PermittedLookup,
 } from './appsTypes';
+import { GUIDED_LOOKUPS } from './appsTypes';
 
 /**
  * Settings → Apps REST client (`rest/v1`, the base the shared client adds). Identity, organisation and workspace come
@@ -51,9 +52,25 @@ export const appsApi = {
     (await api.patch<LogicFunctionView>(`/logic-functions/${enc(id)}`, { expectedVersion, ...body(draft) })).data,
   remove: async (id: string, expectedVersion: number) =>
     (await api.delete<{ deleted: true }>(`/logic-functions/${enc(id)}`, { data: { confirm: true, expectedVersion } })).data,
-  /** Runs an UNSAVED draft against the caller's own permitted read-only data. Never saves anything. */
-  testDraft: async (draft: LogicFunctionDraft, input: unknown) =>
-    (await api.post<LogicFunctionTestResult>('/logic-functions/test', { draft: body(draft), input })).data,
-  /** The read lookups this user may use right now (the AI read tools whose flag they hold). */
-  lookups: async (): Promise<PermittedLookup[]> => (await api.get<{ tools: PermittedLookup[] }>('/ai/capabilities')).data.tools ?? [],
+  /**
+   * Runs an UNSAVED draft against the caller's own permitted read-only data (be-exec `POST /logic-functions/test`). Never
+   * saves anything. Only the program and the editor's JSON text are sent (the server parses the text with its limits).
+   */
+  testDraft: async (draft: LogicFunctionDraft, input: string) =>
+    (
+      await api.post<LogicFunctionTestResult>('/logic-functions/test', {
+        mode: draft.mode,
+        ...(draft.mode === 'code' ? { source: draft.source } : { guided: draft.guided }),
+        timeoutSeconds: draft.timeoutSeconds,
+        input,
+      })
+    ).data,
+  /** Runs the SAVED version of one of the caller's own functions (be-exec `POST /logic-functions/:id/test`). */
+  testSaved: async (id: string, input: string) => (await api.post<LogicFunctionTestResult>(`/logic-functions/${enc(id)}/test`, { input })).data,
+  /**
+   * The Guided lookups this user may use right now: the AI read tools they hold (`GET /ai/capabilities`) that are also
+   * logic-function lookups. Offering one grants nothing; every run re-checks its flag.
+   */
+  lookups: async (): Promise<PermittedLookup[]> =>
+    ((await api.get<{ tools: PermittedLookup[] }>('/ai/capabilities')).data.tools ?? []).filter((t) => t.name in GUIDED_LOOKUPS),
 };

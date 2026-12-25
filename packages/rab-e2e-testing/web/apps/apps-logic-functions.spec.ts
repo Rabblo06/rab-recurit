@@ -44,7 +44,7 @@ async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: u
     if (p === '/logic-functions' && req.method() === 'GET') return send({ total: fns.length, items: fns });
     if (p === '/logic-functions' && req.method() === 'POST') return send(VIEW, 201);
     if (p === `/logic-functions/${FN_ID}`) return send(VIEW);
-    if (p === '/logic-functions/test') return send(opts.testResult ?? { ok: true, text: '{"a":"Alex"}', outputBytes: 12 });
+    if (p === '/logic-functions/test') return send(opts.testResult ?? { ok: true, value: { a: 'Alex' }, text: '{"a":"Alex"}', outputBytes: 12, durationMs: 3 });
     if (p === '/ai/capabilities') return send(LOOKUPS);
     if (p === '/ai/availability') return send({ available: true, reason: null, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgDailyTokenBudget: 200000 }, usage: { day: '2026-12-25', tokensUsedOrReserved: 0 } });
     if (p === '/ai/settings') return send({ features: FEATURES, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgRatePerMinute: 60, userTurnsPerDay: 100, orgDailyTokenBudget: 200000, orgDailyCostCeilingMicros: 5_000_000, userDailyCostCeilingMicros: 1_000_000 } });
@@ -135,13 +135,16 @@ test('an out-of-range timeout is refused before any request', async ({ page }) =
 });
 
 test('Run Function shows a runner failure with its line, as plain text', async ({ page }) => {
-  const api = await appsApi(page, { testResult: { ok: false, error: { code: 'RUNNER_SYNTAX', message: '<b>Unexpected token</b>', line: 2, column: 5 } } });
+  const api = await appsApi(page, { testResult: { ok: false, error: { code: 'PARSE_ERROR', message: '<b>Unexpected token</b>', line: 2, column: 5 }, durationMs: 1 } });
   await page.goto('/settings/apps/custom/functions/new?tab=test');
   await page.getByRole('button', { name: /Run Function/ }).click();
   const alert = page.getByRole('alert');
   await expect(alert).toHaveText('Line 2 · <b>Unexpected token</b>');
   expect(await alert.locator('b').count()).toBe(0);
   expect(api.writes.map((w) => w.path)).toEqual(['/logic-functions/test']);
+  // The be-exec draft body: the program and the editor's JSON text only, never the name, triggers or any id.
+  expect(Object.keys(api.writes[0]!.body as object).sort()).toEqual(['input', 'mode', 'source', 'timeoutSeconds']);
+  expect(typeof (api.writes[0]!.body as { input: unknown }).input).toBe('string');
   await shot(page, 'fn-new-test-failure');
 });
 

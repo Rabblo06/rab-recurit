@@ -20,8 +20,8 @@ export const LOGIC_FUNCTION_LIMITS = Object.freeze({
   guidedResultLimitMax: 25,
   maxPerOwner: 50,
   searchMaxChars: 80,
-  /** The runner's own input limit (DEFAULT_LIMITS.maxInputBytes). */
-  inputMaxBytes: 8_000,
+  /** The Test input limit (be-exec LOGIC_FUNCTION_MAX_INPUT_BYTES, UTF-8 bytes). */
+  inputMaxBytes: 8_192,
 });
 
 export const LOGIC_FUNCTION_NAME_PATTERN = /^[a-z][a-z0-9-]{1,47}$/;
@@ -166,8 +166,8 @@ export interface RunnerFailure {
 
 /** The answer of a Test run (be-exec). A runner failure is a 200 with `ok: false`; the draft is never changed. */
 export type LogicFunctionTestResult =
-  | { ok: true; text: string; outputBytes: number; providerState?: string }
-  | { ok: false; error: RunnerFailure };
+  | { ok: true; value: unknown; text: string; outputBytes: number; durationMs: number; provider?: unknown }
+  | { ok: false; error: RunnerFailure; durationMs: number; provider?: unknown };
 
 /** A read lookup the caller may use right now (the server's permitted read-tool catalogue). */
 export interface PermittedLookup {
@@ -175,6 +175,19 @@ export interface PermittedLookup {
   label: string;
   summary: string;
 }
+
+/**
+ * The lookups a logic function may read (be-exec `LOGIC_FUNCTION_LOOKUPS`): a UI mirror only, used to offer the right
+ * Guided choices. The server decides every run (the lookup's flag, its arguments, its declared fields).
+ */
+export const GUIDED_LOOKUPS: Readonly<Record<string, { label: string; nameFilter: boolean; limit: boolean }>> = {
+  find_shifts: { label: 'List shifts', nameFilter: true, limit: true },
+  list_unfilled_shifts: { label: 'Unfilled shifts', nameFilter: true, limit: true },
+  get_fill_rate: { label: 'Fill rate', nameFilter: false, limit: false },
+  get_rota_coverage_gaps: { label: 'Coverage gaps', nameFilter: true, limit: true },
+  get_venue_summary: { label: 'Venue summary', nameFilter: true, limit: false },
+  get_staff_availability: { label: 'Staff availability (counts)', nameFilter: false, limit: false },
+};
 
 /** The AI tool name the registry gives a saved function (contract `logicFunctionToolName`). */
 export function logicFunctionToolName(name: string): string {

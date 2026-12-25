@@ -14,6 +14,7 @@ import {
   LOGIC_FUNCTION_HTTP_PATH_PATTERN,
   LOGIC_FUNCTION_LIMITS,
   LOGIC_FUNCTION_NAME_PATTERN,
+  GUIDED_LOOKUPS,
   logicFunctionToolName,
   type LogicFunctionAiParameter,
   type LogicFunctionDraft,
@@ -100,7 +101,7 @@ function emptyDraft(name: string, guided: boolean, lookup: string | null): Logic
     timeoutSeconds: LOGIC_FUNCTION_LIMITS.timeoutDefaultSeconds,
     mode: guided ? 'guided' : 'code',
     source: STARTER,
-    guided: { lookup: lookup ?? '', dateFilter: null, nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
+    guided: { lookup: lookup ?? '', dateFilter: 'today', nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
     triggers: defaultTriggers(),
     aiTool: { enabled: true, parameters: [] },
   };
@@ -113,7 +114,7 @@ function fromView(v: LogicFunctionView, lookup: string | null): LogicFunctionDra
     timeoutSeconds: v.timeoutSeconds,
     mode: v.mode,
     source: v.source || STARTER,
-    guided: v.guided ?? { lookup: lookup ?? '', dateFilter: null, nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
+    guided: v.guided ?? { lookup: lookup ?? '', dateFilter: 'today', nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
     triggers: v.triggers,
     aiTool: v.aiTool,
   };
@@ -247,6 +248,7 @@ function Editor({
   };
   const updateTriggers = (patch: Partial<LogicFunctionTriggers>) => update({ triggers: { ...draft.triggers, ...patch } });
   const lookup = lookups.find((l) => l.name === draft.guided?.lookup);
+  const lookupSpec = lookup ? GUIDED_LOOKUPS[lookup.name] : undefined;
   const name = draft.name.trim();
 
   const invalidate = async () => {
@@ -344,8 +346,10 @@ function Editor({
         throw new LocalError('Enter valid JSON. You can start with a sample input.');
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new LocalError('Use a JSON object for the input.');
-      if (new TextEncoder().encode(input).length > LOGIC_FUNCTION_LIMITS.inputMaxBytes) throw new LocalError('Enter a JSON object of up to 8,000 bytes.');
-      return appsApi.testDraft({ ...effective, timeoutSeconds: Number(timeoutText) || draft.timeoutSeconds }, parsed);
+      if (new TextEncoder().encode(input).length > LOGIC_FUNCTION_LIMITS.inputMaxBytes) throw new LocalError('Enter a JSON object of up to 8 KB.');
+      // An unchanged saved function runs its saved version; anything else runs the draft on screen. Neither saves.
+      if (saved && !dirty) return appsApi.testSaved(saved.id, input);
+      return appsApi.testDraft({ ...effective, timeoutSeconds: Number(timeoutText) || draft.timeoutSeconds }, input);
     },
     meta: { silent: true },
     onMutate: () => {
@@ -362,9 +366,13 @@ function Editor({
       setError(
         code === 'LOGIC_FUNCTION_NOT_AVAILABLE'
           ? 'Testing is not available to you right now.'
-          : code === 'LOGIC_FUNCTION_TEST_RATE_LIMITED' || (e as { response?: { status?: number } }).response?.status === 429
-            ? 'Too many test runs. Wait a moment and try again.'
-            : 'The test could not run. Check the function and input, then try again.',
+          : code === 'CONCURRENCY_LIMIT'
+            ? 'Another function run is still in progress. Wait for it to finish, then try again.'
+            : (e as { response?: { status?: number } }).response?.status === 429
+              ? 'Too many test runs. Wait a moment and try again.'
+              : code === 'RATE_LIMIT_UNAVAILABLE'
+                ? 'Testing is temporarily unavailable. Try again in a moment.'
+                : 'The test could not run. Check the function and input, then try again.',
       );
     },
   });
@@ -376,6 +384,13 @@ function Editor({
 
   const enabledTriggers = TRIGGER_ROWS.filter(([k]) => (k === 'ai' ? draft.aiTool.enabled : draft.triggers[k].enabled));
   function sample(key: TriggerKey | 'manual') {
+    if (draft.mode === 'guided') {
+      // A guided run takes only `date` and `name` (strings) for this run; nothing else.
+      setInput(JSON.stringify({ date: draft.guided?.dateFilter ?? 'today' }, null, 2));
+      setError('');
+      setOutput('');
+      return;
+    }
     const data: Record<string, unknown> = Object.fromEntries(parameters.map((p) => [p.name, sampleValue(p)]));
     if (key === 'http') Object.assign(data, { method: draft.triggers.http.method, path: draft.triggers.http.path, body: {} });
     if (key === 'cron') data.scheduledAt = new Date().toISOString();
@@ -484,19 +499,27 @@ function Editor({
                   </label>
                   <label>
                     Which day?
-                    <select className="cfa-input" value={guided.dateFilter ?? ''} onChange={(e) => setGuided({ dateFilter: (e.target.value || null) as LogicFunctionGuidedDateFilter | null })}>
-                      <option value="">Any date</option>
+                    <select className="cfa-input" value={guided.dateFilter ?? 'today'} onChange={(e) => setGuided({ dateFilter: e.target.value as LogicFunctionGuidedDateFilter })}>
                       <option value="today">Today</option>
                       <option value="tomorrow">Tomorrow</option>
                     </select>
                   </label>
-                  <label>
-                    How many results?
-                    <select className="cfa-input" value={String(guided.limit)} onChange={(e) => setGuided({ limit: Number(e.target.value) })}>
-                      <option value={String(LOGIC_FUNCTION_LIMITS.guidedResultLimitMax)}>Full result (up to 25 rows)</option>
-                      <option value="5">First 5 rows</option>
-                    </select>
-                  </label>
+                  {lookupSpec?.nameFilter && (
+                    <label>
+                      Only names containing (optional)
+                      <input className="cfa-input" value={guided.nameFilter ?? ''} maxLength={LOGIC_FUNCTION_LIMITS.guidedNameFilterMaxChars} placeholder="For example Riverside" onChange={(e) => setGuided({ nameFilter: e.target.value || null })} />
+                      <small>Matches the venue or job role name.</small>
+                    </label>
+                  )}
+                  {lookupSpec?.limit !== false && (
+                    <label>
+                      How many results?
+                      <select className="cfa-input" value={String(guided.limit)} onChange={(e) => setGuided({ limit: Number(e.target.value) })}>
+                        <option value={String(LOGIC_FUNCTION_LIMITS.guidedResultLimitMax)}>Full result (up to 25 rows)</option>
+                        <option value="5">First 5 rows</option>
+                      </select>
+                    </label>
+                  )}
                   <label>
                     Function name
                     {nameInput}
@@ -508,7 +531,7 @@ function Editor({
                 <p>
                   {draft.aiTool.enabled ? `After saving, ask the assistant to use “${name || 'your function'}” in chat.` : 'Use the Test tab to run this function.'} {lookup?.summary}
                 </p>
-                <p>Save keeps the version you last selected. Saving in Guided keeps your index.ts text, but the guided lookup is what runs.</p>
+                <p>Save keeps the version you last selected: saving in Guided keeps the lookup and drops the index.ts code.</p>
               </div>
             </AppsSection>
           ) : (
@@ -520,7 +543,7 @@ function Editor({
               <details className="lf-help">
                 <summary>What can I run here?</summary>
                 <p>Use JSON fields, calculations and text templates. You can also call one read lookup available to your role. The server runs this limited subset of TypeScript; it never runs your code as JavaScript.</p>
-                <p>Choose Guided to build a lookup without code. Save keeps the version you last selected.</p>
+                <p>Choose Guided to build a lookup without code. Save keeps the version you last selected: saving in index.ts drops a guided lookup.</p>
                 <code>{`await crewflow.read("${lookup?.name ?? lookups[0]?.name ?? 'list_unfilled_shifts'}", { from: "2027-01-04", to: "2027-01-10" })`}</code>
               </details>
             </AppsSection>
