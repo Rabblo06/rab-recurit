@@ -15563,6 +15563,59 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
 
+## 2026-12-25 — Apps / New function, lane be-runner: the logic-function runner parses and interprets, it never executes code (branch feat/apps-be-runner; server only, no SQL, no DB, no new route)
+
+- **What:** `packages/rab-server/src/modules/logic-function/runner/**` is a tokenizer, a recursive-descent parser and
+  an allow-list tree-walking interpreter for the demo's expression language. The language has typed JSON inputs,
+  `const` bindings with destructuring, templates, arithmetic, comparisons, `?:`, `&&`/`||`/`??`, and at most one
+  `crewflow.read("<lookup>", arg)` call. Lane be-exec uses it through one Nest provider
+  (`LogicFunctionRunnerService`, exported by `LogicFunctionRunnerModule`). The contract is `runner/runner.contract.ts`.
+  Its only data access is the `ReadPort` that be-exec implements per run, bound to the verified actor and organisation.
+- **Actor → action → consequence considered:**
+  - A function owner (or a prompt-injected model filling tool arguments) writes source that tries to run code, such as
+    `eval`, `Function`, `import()`, `require`, `process.env`, `globalThis`, `new`, method calls, inner functions or
+    loops. → It is refused at parse time. Names it does not declare are unknown variables, and every other construct
+    is refused with a message that names it. The interpreter has no node for any of these, and a source-scan test
+    keeps eval, Function, vm, child_process, workers, fs, network and process out of the runner sources.
+  - The owner tries prototype pollution or prototype reads, such as `p.__proto__`, `p["constructor"]`, a dynamic key
+    from the input, `{"__proto__":…}` in the input JSON, `{ __proto__: x }` literals, or destructuring. → Static
+    forms are refused at parse time. A dynamic key is refused at run time with FORBIDDEN_PROPERTY. Input keys are
+    refused, and lookup-result keys are dropped. Values are null-prototype records the runner built, and only own data
+    properties are read, so accessors are refused and never invoked. Tests assert `Object.prototype` stays clean.
+  - The owner submits resource-exhaustion input: huge source, huge or deep JSON, string or structure doubling, long
+    expressions, or a lookup that never answers. → Each is bounded and gets its own code: SOURCE_TOO_LARGE (8,000 B),
+    INPUT_TOO_LARGE (8,000 B), INPUT_TOO_DEEP (16, scanned before JSON.parse), TOO_COMPLEX (220 nodes),
+    TOO_DEEP (64), STEP_LIMIT, VALUE_TOO_LARGE / OUTPUT_TOO_LARGE (32,000 B), and TIMEOUT / ABORTED (internal wall
+    time plus the caller's AbortSignal, checked on every step and raced against pending lookups; evaluation yields to
+    the event loop every 500 steps so a caller's timer fires even during pure computation). Overrides are
+    clamped to `HARD_LIMITS`, so a caller cannot loosen them.
+  - A member uses a function to read data their role does not allow. → The runner trusts no saved state: `describe`
+    and `read` are called on every run, and be-exec must re-check current permissions in both. "Unknown" and
+    "forbidden" both return READ_NOT_PERMITTED, so existence is not disclosed. Arguments must be declared parameters
+    and are type-checked. A result must be an object or a list of objects, and is projected to the lookup's declared
+    field allow-list at any depth before the
+    function sees it. A malformed spec or outcome fails closed (READ_FAILED).
+  - A read-port error or a bug leaks internals (stack, paths, connection strings) to the owner. → Any non-runner
+    error becomes INTERNAL with fixed text. A port's error message is never used. Runner messages are additionally
+    masked (paths, credential URLs, JWT, bearer and long tokens) and capped at 300 characters. `auditSummary` carries
+    counters and the error code only, never input, output, messages or lookup data.
+  - The owner silently mixes money and plain numbers, or forces rounding. → Lookup fields declared as pence become
+    integer-pence money values (`@rab/shared` money.ts). Only money ± money, money × whole number and money-to-money
+    comparisons are allowed. Division, remainder and fractional factors are refused (MONEY_ERROR), because they need a
+    rounding rule. **Flagged assumption:** no rounding rule is invented here.
+- **Not in this lane:** authentication, permission checks, rate per actor and concurrency per organisation, audit rows
+  (be-exec), storage and ownership (be-core), and escaping on render (front end).
+- **Residual:** the runner trusts be-exec to pass plain objects. A server-side `Proxy` would run its traps during the
+  copy, but user JSON from the request body is always plain. The demo's limited language means an owner cannot write
+  loops, which is deliberate.
+- **SQL:** none.
+- **Tests:** `runner/__tests__/runner-parse.spec.ts` (accepted forms, each unsupported construct named, signature,
+  names, crewflow.read rules, forbidden properties, every parse limit), `runner-evaluate.spec.ts` (acceptance
+  `{"hours":8,"rate":14}` → 112, demo parity, semantics, read-port arguments, projection, refusals and malformed
+  ports, money, prototype pollution, input, value, output and step limits, wall time, caller timeout, abort while
+  pending, abort mid-run, pre-aborted), `runner-security.spec.ts` (source scan and import allow-list, seeded property
+  tests, redaction, the single Nest provider).
+
 ## 2026-12-25 — Settings → Apps and New function: private logic-function storage, CRUD and the Apps inventory (owner prompt docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md; branch feat/apps-be-core; SQL pending owner review in plan-docs/apps-fn-SQL-DRAFT.md)
 
 - **What:** the new tenant table `core.logic_function` (migration LogicFunctionSchema1786724600000), with
