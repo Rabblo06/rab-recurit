@@ -1,12 +1,12 @@
 import { LogicFunctionActor } from '../contract/logic-function.contract';
 import { LogicFunctionRow } from '../entities/logic-function.row';
 import { LogicFunctionContextMismatchError, LogicFunctionRepository } from '../services/logic-function.repository';
-import { DEFAULT_LOGIC_FUNCTION_TRIGGERS } from '../services/logic-function-validation';
 
 /**
  * Layer 3: every statement names organisation, workspace AND owner from the actor (never from a request), excludes
  * deleted rows and binds every value as a parameter. The port methods (be-exec) refuse a manager bound to anyone else.
  */
+const SCHEMA = { type: 'object' as const, properties: { hours: { type: 'number' as const, description: 'Input for hours.' } }, required: ['hours'], additionalProperties: false as const };
 const ACTOR: LogicFunctionActor = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a' };
 const ID = '44444444-4444-4444-8444-444444444444';
 
@@ -22,9 +22,8 @@ const row = (over: Partial<LogicFunctionRow> = {}): LogicFunctionRow => ({
   mode: 'code',
   source: 'return 1;',
   guided: null,
-  triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS,
-  ai_tool_enabled: true,
-  ai_parameters: '[]',
+  is_tool: true,
+  tool_input_schema: JSON.stringify(SCHEMA),
   created_at: new Date('2026-12-25T00:00:00Z'),
   updated_at: '2026-12-25T01:00:00Z',
   deleted_at: null,
@@ -49,7 +48,7 @@ describe('LogicFunctionRepository', () => {
     expect(sql).toMatch(/organisation_id = \$2 AND workspace_id = \$3 AND owner_user_id = \$4 AND deleted_at IS NULL/);
     expect(sql).not.toMatch(/FOR UPDATE/);
     expect(params).toEqual([ID, 'org-a', 'ws-a', 'user-a']);
-    expect(record).toMatchObject({ version: 2, timeoutSeconds: 300, aiTool: { enabled: true, parameters: [] }, createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T01:00:00.000Z' });
+    expect(record).toMatchObject({ version: 2, timeoutSeconds: 300, isTool: true, toolInputSchema: SCHEMA, createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T01:00:00.000Z' });
     await repo.findOwnedTx(m as never, ACTOR, ID, true);
     expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/FOR UPDATE/);
   });
@@ -72,19 +71,21 @@ describe('LogicFunctionRepository', () => {
       mode: 'code',
       source: 'return 1;',
       guided: null,
-      triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS,
-      aiTool: { enabled: false, parameters: [] },
+      isTool: true,
+      toolInputSchema: SCHEMA,
     });
     const [sql, params] = m.query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).not.toMatch(/\bversion\b.*VALUES/s);
     expect(params.slice(0, 3)).toEqual(['org-a', 'ws-a', 'user-a']);
     expect(params[8]).toBeNull();
-    expect(JSON.parse(params[9] as string)).toEqual(DEFAULT_LOGIC_FUNCTION_TRIGGERS);
+    expect(params[9]).toBe(true);
+    expect(JSON.parse(params[10] as string)).toEqual(SCHEMA);
+    expect(sql).not.toMatch(/triggers/);
   });
 
   it('update and soft delete: owner-scoped, at the expected version, live rows only; bump the version', async () => {
     const m = { query: jest.fn(async () => []) };
-    const def = { name: 'a1', description: '', timeoutSeconds: 1, mode: 'code' as const, source: 'x', guided: null, triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS, aiTool: { enabled: false, parameters: [] } };
+    const def = { name: 'a1', description: '', timeoutSeconds: 1, mode: 'code' as const, source: 'x', guided: null, isTool: false, toolInputSchema: SCHEMA };
     expect(await repo.updateTx(m as never, ACTOR, ID, 2, def)).toBeNull();
     expect(await repo.softDeleteTx(m as never, ACTOR, ID, 2)).toBeNull();
     for (const call of m.query.mock.calls as unknown as Array<[string, unknown[]]>) {
@@ -92,7 +93,7 @@ describe('LogicFunctionRepository', () => {
       expect(call[0]).toMatch(/version = version \+ 1/);
       expect(call[1].slice(0, 5)).toEqual([ID, 'org-a', 'ws-a', 'user-a', 2]);
     }
-    expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/deleted_at = now\(\), ai_tool_enabled = false/);
+    expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/deleted_at = now\(\), is_tool = false/);
   });
 
   it('port (be-exec): refuses a manager bound to another user, workspace or organisation, or to nothing', async () => {
@@ -103,12 +104,23 @@ describe('LogicFunctionRepository', () => {
     }
   });
 
-  it('port (be-exec): listAiTools returns only the owner’s live AI-enabled functions', async () => {
+  it('port (be-exec): listAiTools returns only the owner’s live AI-tool functions, and only while the owner is still eligible', async () => {
     const m = { query: jest.fn().mockResolvedValueOnce(bound()).mockResolvedValueOnce([row()]) };
     const list = await repo.listAiTools(m as never, ACTOR);
     expect(list).toHaveLength(1);
     const [sql, params] = m.query.mock.calls[1] as unknown as [string, unknown[]];
-    expect(sql).toMatch(/owner_user_id = \$3 AND deleted_at IS NULL AND ai_tool_enabled/);
+    expect(sql).toMatch(/owner_user_id = \$3 AND deleted_at IS NULL AND is_tool\s+AND core\.ai_actor_eligible\(\)/);
     expect(params).toEqual(['org-a', 'ws-a', 'user-a', 50]);
+  });
+
+  it('port (be-exec): findOwned is owner-scoped AND requires the owner’s current AI eligibility (a removed owner’s function stops running)', async () => {
+    const m = { query: jest.fn().mockResolvedValueOnce(bound()).mockResolvedValueOnce([]) };
+    expect(await repo.findOwned(m as never, ACTOR, ID)).toBeNull();
+    const [sql, params] = m.query.mock.calls[1] as unknown as [string, unknown[]];
+    expect(sql).toMatch(/owner_user_id = \$4 AND deleted_at IS NULL\s+AND core\.ai_actor_eligible\(\)/);
+    expect(params).toEqual([ID, 'org-a', 'ws-a', 'user-a']);
+    const bad = { query: jest.fn().mockResolvedValueOnce(bound()) };
+    expect(await repo.findOwned(bad as never, ACTOR, 'not-a-uuid')).toBeNull();
+    expect(bad.query).toHaveBeenCalledTimes(1);
   });
 });

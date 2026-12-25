@@ -3,22 +3,29 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 import { withCrewflowCoreCreate } from '../core-schema-create-scope';
 
 /**
- * Settings → Apps → Custom → Logic functions (owner prompt 2026-12-25, docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md).
- * DRAFT: owner SQL review first (plan-docs/apps-fn-SQL-DRAFT.md). Not production-approved (N1).
+ * Settings → Apps → Custom → Logic functions (owner prompt 2026-12-25, docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md;
+ * owner decisions 2026-12-25 12:50, docs/OWNER-QUEUE.md). DRAFT: owner SQL review first (plan-docs/apps-fn-SQL-DRAFT.md).
  *
  * `core.logic_function` (tenant-scoped, ENABLE + FORCE RLS in THIS migration, owner `crewflow`): a user's PRIVATE logic
- * functions — one row per function, owned by exactly one user in one workspace of one organisation.
- *   - `source` is the limited expression-language program the editor shows as index.ts (≤ 16,384 UTF-8 bytes). The
- *     database never interprets it; the API's parser / allow-list interpreter (modules/logic-function/runner) does, and
- *     nothing ever evaluates it as JavaScript.
- *   - `guided` (guided mode: one permitted lookup), `triggers` (HTTP / Cron / Database event / Workflow action SETTINGS) and
- *     `ai_parameters` are bounded JSON (≤ 8,192 bytes each), validated by the API on every save. Trigger settings are INERT:
- *     no route, schedule, listener or job reads this table. `ai_tool_enabled` exposes the function to its OWNER's AI chat;
- *     the AI tool registry re-checks the AI gates and the lookup's permission at every invocation.
+ * functions — one row per function, owned by exactly one user in one workspace of one organisation. Field names follow
+ * Twenty's logic-function entity where one exists (name, description, timeout_seconds, is_tool, tool_input_schema).
+ *   - `source` is the limited expression-language program the editor shows as index.ts (≤ 16,000 UTF-8 bytes, the runner's
+ *     hard limit). The database never interprets it; the API parses it on save and the runner's allow-list interpreter
+ *     reads it on every run; nothing ever evaluates it as JavaScript.
+ *   - `guided` (guided mode: one permitted lookup) is bounded JSON (≤ 8,192 bytes), validated by the API on every save.
+ *   - `is_tool` is the AI tool trigger, the ONLY trigger: it exposes the function to its OWNER's AI chat; the AI tool
+ *     registry re-checks the AI gates and the lookup's permission at every invocation. HTTP, Cron, Database event and
+ *     Workflow action are "Coming soon": there is no column for them and the API refuses their settings (400).
+ *   - `tool_input_schema` is the AI tool's input as JSON Schema, DERIVED by the API from the parsed program on every save
+ *     (never client-supplied), ≤ 8,192 bytes.
  *   - `version` starts at 1 and the API bumps it on every update (optimistic concurrency: a stale save is a 409).
  *   - delete is SOFT (`deleted_at`, set by the owner's confirmed delete, which also turns the AI tool off — CHECK). A
- *     deleted row is invisible to every API read. No retention period is decided yet (owner question, flagged in the SQL
- *     draft): the row goes only with its user or workspace (ON DELETE CASCADE).
+ *     deleted row is invisible to every API read.
+ *   - RETENTION (owner decision 2026-12-25): soft-deleted rows and the rows of a removed owner are KEPT for audit and never
+ *     deleted automatically — no purge job, and the foreign keys are ON DELETE RESTRICT (a hard delete of the owner or of
+ *     the workspace is refused while a function row exists; UserDeletionService already falls back to a soft delete on
+ *     23503). A removed owner's functions stop running at once because every read path requires the owner's CURRENT AI
+ *     eligibility (API gates + `core.ai_actor_eligible()` in the read port's SQL and in the write policies).
  *   - name: the AI skill slug rule `^[a-z][a-z0-9-]{1,47}$`; unique per (owner, organisation, workspace) among LIVE rows
  *     (partial unique index), so a deleted function's name can be reused.
  *
@@ -31,33 +38,35 @@ import { withCrewflowCoreCreate } from '../core-schema-create-scope';
  *       INSERT  the same AND core.ai_actor_eligible() (CEO or CURRENT Initial Manager, the predicate on every AI insert);
  *       UPDATE  USING the same owner predicate; WITH CHECK the owner predicate AND core.ai_actor_eligible() (no row can be
  *               moved to another owner, workspace or organisation, and a user who lost AI eligibility cannot change one);
- *       DELETE  no policy and no grant (soft delete is an UPDATE; hard deletes happen only through the cascades, which run
- *               as the table owner).
+ *       DELETE  no policy and no grant (soft delete is an UPDATE).
  *
- * Grants to `crewflow_app` (least privilege): SELECT; INSERT on the twelve writable columns (never id, version,
+ * Grants to `crewflow_app` (least privilege): SELECT; INSERT on the eleven writable columns (never id, version,
  * created_at, updated_at, deleted_at); UPDATE on the content columns, version, updated_at and deleted_at (never id,
  * organisation_id, workspace_id, owner_user_id or created_at). No DELETE, TRUNCATE, REFERENCES or TRIGGER.
- * A post-condition refuses to record the migration on drift.
  *
- * SECURITY TRADE-OFF (recorded in the SQL draft): no owner-login grant-parity trigger. Under the owner login the runtime
- * holds crewflow's table privileges, so it could hard-DELETE or rewrite id / created_at of the CALLER'S OWN rows; FORCE
- * RLS still binds it to organisation + workspace + owner on every path, so no other user's row is reachable.
+ * Owner-login grant parity (the stricter control, lead 2026-12-25; pattern of ReportExport1786723410000, the newest
+ * tenant table that carries it): `_logic_function_grant_parity_update` (allow-list = the UPDATE columns above) and
+ * `_logic_function_grant_parity_delete`, both core.owner_login_grant_parity_guard(), so the owner login can do exactly
+ * what crewflow_app can on this table. No INSERT guard: crewflow_app holds column-level INSERT (the guard covers INSERT only
+ * where the runtime had none; column-level INSERT parity is the recorded residual of OwnerLoginGrantParityGuards1786721420000).
+ * A post-condition refuses to record the migration on drift.
  */
 const ORG = 'organisation_id = core.current_org()';
 const OWNER = `${ORG} AND workspace_id = core.current_workspace() AND owner_user_id = core.current_uid()`;
 const INSERT_COLUMNS = [
-  'organisation_id', 'workspace_id', 'owner_user_id', 'name', 'description', 'timeout_seconds', 'mode', 'source', 'guided', 'triggers',
-  'ai_tool_enabled', 'ai_parameters',
+  'organisation_id', 'workspace_id', 'owner_user_id', 'name', 'description', 'timeout_seconds', 'mode', 'source', 'guided', 'is_tool',
+  'tool_input_schema',
 ];
 const UPDATE_COLUMNS = [
-  'version', 'name', 'description', 'timeout_seconds', 'mode', 'source', 'guided', 'triggers', 'ai_tool_enabled', 'ai_parameters',
-  'updated_at', 'deleted_at',
+  'version', 'name', 'description', 'timeout_seconds', 'mode', 'source', 'guided', 'is_tool', 'tool_input_schema', 'updated_at', 'deleted_at',
 ];
 
 export class LogicFunctionSchema1786724600000 implements MigrationInterface {
   name = 'LogicFunctionSchema1786724600000';
 
   async up(runner: QueryRunner): Promise<void> {
+    const [g] = (await runner.query(`SELECT pg_catalog.to_regprocedure('core.owner_login_grant_parity_guard()') IS NOT NULL AS guard`)) as Array<{ guard: boolean }>;
+    if (!g?.guard) throw new Error(`${this.name}: core.owner_login_grant_parity_guard() does not exist (OwnerLoginGrantParityGuards1786721420000 first); refusing.`);
     await runner.query(`
       CREATE TABLE core.logic_function (
         id               uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -71,31 +80,32 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
         mode             text        NOT NULL,
         source           text        NOT NULL DEFAULT '',
         guided           jsonb,
-        triggers         jsonb       NOT NULL DEFAULT '{}'::jsonb,
-        ai_tool_enabled  boolean     NOT NULL DEFAULT false,
-        ai_parameters    jsonb       NOT NULL DEFAULT '[]'::jsonb,
+        is_tool          boolean     NOT NULL DEFAULT false,
+        tool_input_schema jsonb      NOT NULL DEFAULT '{"type": "object", "required": [], "properties": {}, "additionalProperties": false}'::jsonb,
         created_at       timestamptz NOT NULL DEFAULT now(),
         updated_at       timestamptz NOT NULL DEFAULT now(),
         deleted_at       timestamptz,
         CONSTRAINT logic_function_owner_fkey FOREIGN KEY (owner_user_id, organisation_id)
-          REFERENCES core."user"(id, organisation_id) ON DELETE CASCADE,
+          REFERENCES core."user"(id, organisation_id) ON DELETE RESTRICT,
         CONSTRAINT logic_function_workspace_fkey FOREIGN KEY (workspace_id, organisation_id)
-          REFERENCES core.manager_workspace(id, organisation_id) ON DELETE CASCADE,
+          REFERENCES core.manager_workspace(id, organisation_id) ON DELETE RESTRICT,
         CONSTRAINT logic_function_version_check CHECK (version >= 1),
         CONSTRAINT logic_function_name_check CHECK (name ~ '^[a-z][a-z0-9-]{1,47}$'),
         CONSTRAINT logic_function_description_check CHECK (length(description) <= 300),
         CONSTRAINT logic_function_timeout_check CHECK (timeout_seconds BETWEEN 1 AND 900),
         CONSTRAINT logic_function_mode_check CHECK (mode IN ('code', 'guided')),
-        CONSTRAINT logic_function_source_check CHECK (octet_length(source) <= 16384 AND (mode = 'guided' OR length(source) > 0)),
+        CONSTRAINT logic_function_source_check CHECK (octet_length(source) <= 16000 AND (mode = 'guided' OR length(source) > 0)),
         CONSTRAINT logic_function_guided_check CHECK (
           (mode = 'guided') = (guided IS NOT NULL)
           AND (guided IS NULL OR (jsonb_typeof(guided) = 'object' AND octet_length(guided::text) <= 8192))
         ),
-        CONSTRAINT logic_function_triggers_check CHECK (jsonb_typeof(triggers) = 'object' AND octet_length(triggers::text) <= 8192),
-        CONSTRAINT logic_function_ai_parameters_check CHECK (
-          jsonb_typeof(ai_parameters) = 'array' AND jsonb_array_length(ai_parameters) <= 10 AND octet_length(ai_parameters::text) <= 8192
+        CONSTRAINT logic_function_tool_input_schema_check CHECK (
+          jsonb_typeof(tool_input_schema) = 'object' AND octet_length(tool_input_schema::text) <= 8192
+          AND tool_input_schema->>'type' = 'object'
+          AND jsonb_typeof(tool_input_schema->'properties') = 'object'
+          AND jsonb_typeof(tool_input_schema->'required') = 'array'
         ),
-        CONSTRAINT logic_function_deleted_not_tool_check CHECK (deleted_at IS NULL OR NOT ai_tool_enabled)
+        CONSTRAINT logic_function_deleted_not_tool_check CHECK (deleted_at IS NULL OR NOT is_tool)
       );
     `);
     // index-migration-reviewed: core.logic_function is created by the statement above in this up(): a new, empty table
@@ -109,6 +119,12 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
     // Owner: crewflow, like every ordinary FORCE-RLS tenant table; the scoped CREATE window (core-schema-create-scope.ts) is
     // needed because crewflow holds no CREATE on core outside it.
     await withCrewflowCoreCreate(runner, () => runner.query(`ALTER TABLE core.logic_function OWNER TO crewflow;`));
+    // Owner-login grant parity (ReportExport1786723410000's pattern): UPDATE allow-list = the runtime's UPDATE columns; DELETE
+    // refused (the runtime has no DELETE). The leading underscore keeps the UPDATE guard first among BEFORE UPDATE triggers.
+    await runner.query(
+      `CREATE TRIGGER _logic_function_grant_parity_update BEFORE UPDATE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${UPDATE_COLUMNS.map((c) => `'${c}'`).join(', ')});`,
+    );
+    await runner.query(`CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard();`);
     await runner.query(`ALTER TABLE core.logic_function ENABLE ROW LEVEL SECURITY;`);
     await runner.query(`ALTER TABLE core.logic_function FORCE ROW LEVEL SECURITY;`);
     await runner.query(`REVOKE ALL ON core.logic_function FROM PUBLIC;`);
@@ -127,7 +143,10 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
     await this.verify(runner);
   }
 
-  /** Refuse to record the migration on drift: FORCE, owner, policies, CHECKs, grants, no BYPASSRLS on the runtime role. */
+  /**
+   * Refuse to record the migration on drift: FORCE, owner, policies, CHECKs, the two grant-parity triggers (and no other),
+   * the RESTRICT foreign keys, grants, no BYPASSRLS on the runtime role.
+   */
   private async verify(runner: QueryRunner): Promise<void> {
     const [check] = (await runner.query(
       `SELECT
@@ -137,6 +156,11 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
          (SELECT count(*) FROM pg_policies WHERE schemaname = 'core' AND tablename = 'logic_function')::int AS policies,
          (SELECT count(*) FROM pg_policies WHERE schemaname = 'core' AND tablename = 'logic_function' AND cmd = 'DELETE')::int AS delete_policies,
          (SELECT count(*) FROM pg_constraint WHERE conrelid = 'core.logic_function'::regclass AND contype = 'c')::int AS checks,
+         (SELECT array_agg(t.tgname::text ORDER BY t.tgname) FROM pg_trigger t
+           WHERE t.tgrelid = 'core.logic_function'::regclass AND NOT t.tgisinternal AND t.tgenabled = 'O'
+             AND t.tgfoid = 'core.owner_login_grant_parity_guard()'::regprocedure) AS parity_triggers,
+         (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = 'core.logic_function'::regclass AND NOT t.tgisinternal)::int AS triggers,
+         (SELECT count(*) FROM pg_constraint WHERE conrelid = 'core.logic_function'::regclass AND contype = 'f' AND confdeltype = 'r')::int AS restrict_fks,
          has_table_privilege('crewflow_app', 'core.logic_function', 'SELECT') AS app_select,
          has_table_privilege('crewflow_app', 'core.logic_function', 'INSERT') AS app_table_insert,
          has_table_privilege('crewflow_app', 'core.logic_function', 'UPDATE') AS app_table_update,
@@ -155,9 +179,11 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
          has_column_privilege('crewflow_app', 'core.logic_function', 'owner_user_id', 'UPDATE') AS app_update_owner,
          has_column_privilege('crewflow_app', 'core.logic_function', 'created_at', 'UPDATE') AS app_update_created_at,
          (SELECT rolbypassrls FROM pg_roles WHERE rolname = 'crewflow_app') AS app_bypass`,
-    )) as Array<Record<string, number | boolean>>;
+    )) as Array<Record<string, number | boolean | string[] | null>>;
     if (
-      check.forced !== true || check.policies !== 3 || check.delete_policies !== 0 || check.checks !== 10 || check.app_select !== true ||
+      check.forced !== true || check.policies !== 3 || check.delete_policies !== 0 || check.checks !== 9 || check.app_select !== true ||
+      JSON.stringify(check.parity_triggers) !== JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update']) ||
+      check.triggers !== 2 || check.restrict_fks !== 2 ||
       check.app_table_insert || check.app_table_update || check.app_delete || check.app_truncate || check.app_references || check.app_trigger ||
       check.app_insert_source !== true || check.app_insert_id || check.app_insert_version || check.app_insert_deleted_at ||
       check.app_update_source !== true || check.app_update_id || check.app_update_org || check.app_update_workspace || check.app_update_owner ||
@@ -168,7 +194,7 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
   }
 
   async down(runner: QueryRunner): Promise<void> {
-    // Drops the table with its indexes, policies and grants. (No row-count guard: under FORCE RLS a migration identity sees
+    // Drops the table with its indexes, policies, triggers and grants. (No row-count guard: under FORCE RLS a migration identity sees
     // zero rows, so such a guard would pass vacuously — check-migration-tenant-context "unscoped-count".)
     await runner.query(`DROP TABLE IF EXISTS core.logic_function;`);
   }
