@@ -32,7 +32,7 @@ export function AppsShell({
   const { pathname } = useLocation();
   const slots = usePageSlots();
   const crumbs = (
-    <nav className="settings-reference-crumb" aria-label="Breadcrumb">
+    <nav className="settings-reference-crumb cfa-crumbs" aria-label="Breadcrumb">
       {[['/settings/my-workspace', 'Workspace'] as [string, string], ...links].map(([to, name]) => (
         <span key={to}>
           <Link to={to}>{name}</Link>

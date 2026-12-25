@@ -218,3 +218,7 @@
 @media (prefers-reduced-motion: reduce) {
   .cf-apps *, .cfa-tabs button::after { animation: none !important; transition: none !important; }
 }
+/* The Apps breadcrumb sits in the shell's top bar (outside .cf-apps): plain text links as in the demo, never underlined. */
+.cfa-crumbs a { color: inherit; text-decoration: none; }
+.cfa-crumbs a:hover { color: var(--font-primary); }
+.cfa-crumbs a:focus-visible { outline: 2px solid var(--font-primary); outline-offset: 2px; border-radius: 2px; }
