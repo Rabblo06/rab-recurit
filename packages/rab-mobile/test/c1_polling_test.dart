@@ -10,13 +10,18 @@ import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/offer.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
+import 'package:rab_staff/core/widgets/crew_spinner.dart';
+import 'package:rab_staff/features/calendar/calendar_screen.dart';
+import 'package:rab_staff/features/history/history_screen.dart';
 import 'package:rab_staff/features/home/attendance_provider.dart';
 import 'package:rab_staff/features/notifications/notifications_provider.dart';
 import 'package:rab_staff/features/offers/offers_provider.dart';
 import 'package:rab_staff/features/offers/schedule_offer_detail_screen.dart';
+import 'package:rab_staff/features/profile/profile_screen.dart';
 import 'package:rab_staff/features/venue_manager/sent_shift.dart';
 import 'package:rab_staff/features/venue_manager/sent_shifts_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
+import 'package:rab_staff/navigation/moving_tab_bar.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/biometric_test_support.dart';
@@ -42,6 +47,11 @@ class _Server {
   final Map<String, Completer<void>> gates = {};
   final Set<String> failing = {};
   final Set<String> rateLimited = {};
+
+  /// Paths answered 401 (add `/auth/refresh` too for an expired session) or
+  /// 403 (a revoked permission).
+  final Set<String> unauthorized = {};
+  final Set<String> forbidden = {};
   int sentCount = 3;
   bool sendable = false;
 
@@ -118,6 +128,12 @@ class _Server {
       if (gate != null) await gate.future;
       if (failing.contains(path)) {
         return http.Response('{"message":"Unavailable"}', 503);
+      }
+      if (unauthorized.contains(path)) {
+        return http.Response('{"message":"Unauthorized"}', 401);
+      }
+      if (forbidden.contains(path)) {
+        return http.Response('{"message":"Forbidden"}', 403);
       }
       if (rateLimited.contains(path)) {
         return http.Response(
@@ -796,6 +812,203 @@ void main() {
       await tester.pump(const Duration(seconds: 42));
       expect(server.since(after), isNotEmpty);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    // Audit F1 (owner M1): hidden tabs are built only when first opened.
+    group('F1 lazy tabs', () {
+      bool tabRead(_Request r) =>
+          r.path == '/attendance/me/history' || r.path == '/profile';
+
+      Future<void> openTab(WidgetTester tester, String label) async {
+        await tester.tap(
+          find.descendant(
+            of: find.byType(MovingTabBar),
+            matching: find.byTooltip(label),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets(
+        'sign-in builds Home only: no history walk, no profile read',
+        (tester) async {
+          final server = _Server()
+            ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+          await tester.pumpWidget(staffShell(server));
+          await tester.pumpAndSettle();
+          expect(server.log.where(tabRead), isEmpty);
+          expect(find.byType(HistoryScreen, skipOffstage: false), findsNothing);
+          expect(find.byType(ProfileScreen, skipOffstage: false), findsNothing);
+          expect(
+            find.byType(CalendarScreen, skipOffstage: false),
+            findsNothing,
+          );
+          // The reconcile and the badge keep running for hidden tabs as before.
+          expect(server.log.map((r) => r.path), contains('/offers/mine'));
+          expect(
+            server.log.map((r) => r.path),
+            contains('/attendance/me/active'),
+          );
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
+      testWidgets('the first open of a tab reads once, unmarked (the '
+          "person's action); switching back neither rebuilds nor re-reads", (
+        tester,
+      ) async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+        await tester.pumpWidget(staffShell(server));
+        await tester.pumpAndSettle();
+
+        var from = server.log.length;
+        await openTab(tester, 'History');
+        final history = server.since(from).where(tabRead).toList();
+        expect(history.map((r) => r.path), ['/attendance/me/history']);
+        expect(history.single.background, isNull);
+        final historyState = tester.state(find.byType(HistoryScreen));
+
+        from = server.log.length;
+        await openTab(tester, 'Profile');
+        final profile = server.since(from).where(tabRead).toList();
+        expect(profile.map((r) => r.path), ['/profile']);
+        expect(profile.single.background, isNull);
+
+        from = server.log.length;
+        await openTab(tester, 'History');
+        await openTab(tester, 'Home');
+        await openTab(tester, 'Profile');
+        expect(server.since(from).where(tabRead), isEmpty);
+        await openTab(tester, 'History');
+        expect(
+          tester.state(find.byType(HistoryScreen)),
+          same(historyState),
+          reason: 'an opened tab stays alive',
+        );
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('the first frame of a lazily opened History shows loading, '
+          'never "no shifts yet"', (tester) async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+        server.gates['/attendance/me/history'] = Completer<void>();
+        await tester.pumpWidget(staffShell(server));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(MovingTabBar),
+            matching: find.byTooltip('History'),
+          ),
+        );
+        for (var frame = 0; frame < 3; frame++) {
+          await tester.pump();
+          expect(find.text('No approved shifts yet'), findsNothing);
+          expect(
+            find.descendant(
+              of: find.byType(HistoryScreen),
+              matching: find.byType(CrewSpinner),
+            ),
+            findsOneWidget,
+          );
+        }
+        server.gates.remove('/attendance/me/history')!.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(HistoryScreen),
+            matching: find.byType(CrewSpinner),
+          ),
+          findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('automatic reads stay background after a lazy open; the '
+          'opened tab adds no automatic read of its own', (tester) async {
+        final server = _Server();
+        await tester.pumpWidget(staffShell(server));
+        await tester.pumpAndSettle();
+        await openTab(tester, 'History');
+        await openTab(tester, 'Profile');
+        lifecycle(tester, background);
+        final from = server.log.length;
+        await tester.pump(const Duration(minutes: 10));
+        lifecycle(tester, foreground);
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 37));
+        final automatic = server.since(from);
+        expect(automatic, isNotEmpty);
+        expect(automatic.every((r) => r.background == '1'), isTrue);
+        expect(automatic.where(tabRead), isEmpty);
+
+        // Pull-to-refresh on the opened History tab stays unmarked.
+        await openTab(tester, 'History');
+        final pulled = server.log.length;
+        // `show()` completes only after the refresh, which needs frames.
+        unawaited(
+          tester
+              .state<RefreshIndicatorState>(
+                find.descendant(
+                  of: find.byType(HistoryScreen),
+                  matching: find.byType(RefreshIndicator),
+                ),
+              )
+              .show(),
+        );
+        await tester.pumpAndSettle();
+        final pull = server
+            .since(pulled)
+            .where((r) => r.path == '/attendance/me/history')
+            .toList();
+        expect(pull, hasLength(1));
+        expect(pull.single.background, isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('a 401 on a lazily opened tab ends the session exactly as '
+          'at sign-in', (tester) async {
+        final server = _Server();
+        final auth = AuthProvider(apiClient: server.api);
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(staffShell(server, auth: auth));
+        await tester.pumpAndSettle();
+        expect(auth.user, isNotNull);
+        server.unauthorized.addAll(['/attendance/me/history', '/auth/refresh']);
+        await openTab(tester, 'History');
+        expect(
+          server.log.map((r) => r.path),
+          containsAllInOrder(['/attendance/me/history', '/auth/refresh']),
+        );
+        expect(auth.user, isNull);
+        expect(auth.phase, AuthPhase.unauthenticated);
+        await tester.pumpWidget(const SizedBox());
+        auth.dispose();
+      });
+
+      testWidgets('a 403 on a lazily opened tab shows the same error and keeps '
+          'the session', (tester) async {
+        final server = _Server();
+        final auth = AuthProvider(apiClient: server.api);
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(staffShell(server, auth: auth));
+        await tester.pumpAndSettle();
+        server.forbidden.add('/attendance/me/history');
+        await openTab(tester, 'History');
+        final attendance = tester
+            .element(find.byType(HistoryScreen))
+            .read<AttendanceProvider>();
+        expect(
+          attendance.historyLoadError,
+          'Could not check completed shifts. Please try again.',
+        );
+        expect(auth.user, isNotNull);
+        expect(server.log.map((r) => r.path), isNot(contains('/auth/refresh')));
+        await tester.pumpWidget(const SizedBox());
+        auth.dispose();
+      });
     });
 
     testWidgets(
