@@ -23,6 +23,11 @@ import { LogicFunctionAccessService } from '../services/logic-function-access.se
  */
 export type LogicFunctionPolicyKind = 'read' | 'write' | 'run';
 
+/**
+ * Each @Injectable() subclass declares its OWN constructor: Nest reads the constructor's `design:paramtypes`, which TypeScript
+ * emits only for a decorated class's own constructor. Without it Nest injects nothing and every policy throws (a 500,
+ * fail-closed but dead). Regression: logic-function-app-wiring.integration.spec.ts boots the real AppModule.
+ */
 abstract class LogicFunctionAccessPolicy {
   abstract readonly kind: LogicFunctionPolicyKind;
 
@@ -42,17 +47,29 @@ abstract class LogicFunctionAccessPolicy {
 @Injectable()
 export class LogicFunctionReadAccessPolicy extends LogicFunctionAccessPolicy {
   readonly kind = 'read' as const;
+
+  constructor(access: LogicFunctionAccessService) {
+    super(access);
+  }
 }
 
 @Injectable()
 export class LogicFunctionWriteAccessPolicy extends LogicFunctionAccessPolicy {
   readonly kind = 'write' as const;
+
+  constructor(access: LogicFunctionAccessService) {
+    super(access);
+  }
 }
 
 /** be-exec applies this before every test and invocation, then re-checks the lookup's own permission per run. */
 @Injectable()
 export class LogicFunctionRunAccessPolicy extends LogicFunctionAccessPolicy {
   readonly kind = 'run' as const;
+
+  constructor(access: LogicFunctionAccessService) {
+    super(access);
+  }
 }
 
 export const LOGIC_FUNCTION_POLICY_KEY = 'logicFunctionAccessPolicy';
