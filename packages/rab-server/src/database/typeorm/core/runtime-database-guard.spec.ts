@@ -3,6 +3,8 @@ import { assertRuntimeDatabaseIdentity, RuntimeDbError, resolveRuntimeDatabase }
 import { applyOneUrlEnv, resetOneUrlStateForTests } from '../../owner-login/one-url';
 
 // Fake credentials only. Every refusal asserts this never appears in the message.
+// One-URL tests: a made-up APP_SECRET that passes the weak-secret rule (16 different characters), built from parts.
+const ONE_URL_TEST_APP_SECRET = '0123456789abcdef'.repeat(4);
 const SECRET = 'S3cret-PW-do-not-print-0123456789-abcdefgh';
 const PROD_POOLED = `postgres://rab_app:${SECRET}@ep-round-rain-aess0njf-pooler.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
 const PROD_DIRECT = `postgres://rab_owner:${SECRET}@ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
@@ -80,7 +82,7 @@ describe('runtime database identity guard (API and worker boot)', () => {
 
   it('4b. DENIAL one-URL plan §2: after the swap, the admin URL the process was started with in a .env file is still refused', () => {
     const admin = `postgres://neondb_owner:${SECRET}@ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
-    const env = PROD_ENV({ PG_DATABASE_URL: admin, APP_SECRET: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' });
+    const env = PROD_ENV({ PG_DATABASE_URL: admin, APP_SECRET: ONE_URL_TEST_APP_SECRET });
     try {
       expect(applyOneUrlEnv(env).mode).toBe('one-url');
       expect(env.PG_DATABASE_URL).not.toBe(admin);

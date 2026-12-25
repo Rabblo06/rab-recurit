@@ -54,3 +54,8 @@ ecca38cfd0e21cbcbc239963368db49f26fc54f1:packages/rab-server/src/engine/core-mod
 # pasted without its PEM armour. Not a credential (no key behind it). The line is now built from parts under a neutral
 # name; this entry covers the commit that introduced the literal. Reviewed 2026-11-17.
 e07f065b3e932dff42c9f5110672f5adf21d2f55:packages/rab-server/src/database/postgres/__tests__/pg-ca-pem-parity.spec.ts:generic-api-key:21
+# One-URL plan PR 3 (#493): a made-up 64-hex APP_SECRET in three test calls (the SHA-256 of "test"), not a credential.
+# The literal is now built from parts under a neutral name; these entries cover the commit that introduced it. Reviewed 2026-12-25.
+fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/owner-login/runtime-login.spec.ts:generic-api-key:272
+fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/owner-login/runtime-login.spec.ts:generic-api-key:285
+fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/typeorm/core/runtime-database-guard.spec.ts:generic-api-key:83
