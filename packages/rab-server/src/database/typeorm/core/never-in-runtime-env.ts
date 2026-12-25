@@ -1,6 +1,6 @@
 /**
  * Security review L-4: the ONE list of environment variables that must never be present (non-empty) in a long-running
- * runtime process — the API, the ordinary Worker jobs process and the workspace provisioner child. Each is migration,
+ * runtime process — the API and the Worker. (The workspace provisioner process role was retired, one-URL plan Stream 2.) Each is migration,
  * bootstrap or command authority that belongs to a short-lived step (rab-migrate / deploy-prepare, a CLI command), or a
  * retired separated-mode name (the removed rab-ops container) that is never valid. A credential sitting unused in a
  * long-lived process's environment is still readable (/proc/<pid>/environ, crash dumps, error reporters), which Phase B P7
@@ -16,8 +16,7 @@
  *
  * Values are never read, with ONE value-aware exception (L-4 follow-up, coordinator decision 2026-10-30): DB_TARGET.
  * Local `yarn start` runs the API under Nx, which injects packages/rab-server/.env (where .env.example ships
- * `DB_TARGET=local`, which the CLI and migrations need), and the local provisioner loads packages/rab-worker/.env.provisioner,
- * which carries it too. So the IN-PROCESS guard (runtimeEnvRefusal) tolerates DB_TARGET=local or DB_TARGET=test in a
+ * `DB_TARGET=local`, which the CLI and migrations need). So the IN-PROCESS guard (runtimeEnvRefusal) tolerates DB_TARGET=local or DB_TARGET=test in a
  * NON-production runtime only — ignored, never read for target selection (deployment-identity.ts honours DB_TARGET for
  * commands only). Any other DB_TARGET value (production, staging, a typo), and ANY DB_TARGET in a production runtime
  * (NODE_ENV=production or RAB_RUNTIME_ENV=production), is still refused. ALLOW_PRODUCTION_DB_COMMANDS stays refused by
@@ -29,7 +28,7 @@
  * nothing legitimate is refused there and the stricter rule costs nothing. The drift test compares NAMES, which is
  * unchanged.
  */
-export type RuntimeProcessName = 'api' | 'worker' | 'provisioner';
+export type RuntimeProcessName = 'api' | 'worker';
 
 export interface NeverInRuntimeEnvEntry {
   name: string;
@@ -55,13 +54,11 @@ const ONE_URL =
 const ROLE_PASSWORD = 'Role passwords never belong in application configuration: the runtime connects only as the PG_DATABASE_URL owner login. Remove it.';
 const RETIRED_HWS_SWITCH =
   'It is the retired HWS runtime switch (Part C4, owner decision 2026-12-11): one schema per workspace is the only mode, there is no off path, and no value is accepted, not even "true". Remove it.';
-/** Names added by the owner-login architecture: enforced by api-prestart.sh and the in-process guards. */
-const OWNER_LOGIN = { allowedIn: ['provisioner'] as const };
 
 export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.freeze([
-  // The historical privileged name: the provisioner's deprecated non-production DDL connection only (the factory refuses it
-  // everywhere in production).
-  { name: 'DATABASE_URL_UNPOOLED', why: 'Remove it: only the provisioner process may hold it (deprecated, non-production only).', allowedIn: ['provisioner'] },
+  // The historical privileged name (the retired provisioner's deprecated non-production DDL connection; the factory refuses
+  // it everywhere in production). No runtime process may hold it.
+  { name: 'DATABASE_URL_UNPOOLED', why: 'Remove it: it is the deprecated elevated database URL, which no runtime process may hold (non-production commands only).' },
   // The retired separated-mode provisioner credential (O1: no launcher holds it any more; provisioning runs in-process).
   {
     name: 'CREWFLOW_PROVISIONER_DATABASE_URL',
@@ -97,38 +94,34 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   { name: 'CREWFLOW_OPS_CHANGE_REF', why: RETIRED_OPS },
   // Part C4 (HWS-AUDIT.md §5.4): the HWS runtime switch is gone. A process that still carries it was configured for a mode
   // that no longer exists (the off path served the core copies), so it refuses to start instead of silently ignoring it, in
-  // the API, the Worker and the provisioner role alike.
+  // the API and the Worker.
   { name: 'HWS_RUNTIME_ENABLED', why: RETIRED_HWS_SWITCH },
   // Owner-login architecture (PERMANENT-OWNER-LOGIN-ADDENDUM): one PG_DATABASE_URL. Legacy and second database URLs and role
   // passwords are refused in the API and Worker. (The removed CREWFLOW_DB_MODE is refused by runtime-db-config.ts, which the
-  // runtime guard also runs, with its own actionable message.) `allowedIn: ['provisioner']` leaves the
-  // provisioner process role exactly as it was (the separate process was removed in X5.1; the role stays until the legacy
-  // names are refused everywhere, X3.5-S8).
-  { name: 'DATABASE_URL', why: `It is the retired name of PG_DATABASE_URL. Rename it to PG_DATABASE_URL (the one owner-login URL).`, ...OWNER_LOGIN },
-  { name: 'DATABASE_DIRECT_URL', why: ONE_URL, ...OWNER_LOGIN },
-  { name: 'PG_DATABASE_REPLICA_URL', why: ONE_URL, ...OWNER_LOGIN },
-  { name: 'PG_WORKER_DATABASE_URL', why: ONE_URL, ...OWNER_LOGIN },
-  { name: 'CREWFLOW_WORKER_BOOTSTRAP_PASSWORD', why: ROLE_PASSWORD, ...OWNER_LOGIN },
-  { name: 'CREWFLOW_OWNER_PASSWORD', why: ROLE_PASSWORD, ...OWNER_LOGIN },
+  // runtime guard also runs, with its own actionable message.)
+  { name: 'DATABASE_URL', why: `It is the retired name of PG_DATABASE_URL. Rename it to PG_DATABASE_URL (the one owner-login URL).` },
+  { name: 'DATABASE_DIRECT_URL', why: ONE_URL },
+  { name: 'PG_DATABASE_REPLICA_URL', why: ONE_URL },
+  { name: 'PG_WORKER_DATABASE_URL', why: ONE_URL },
+  { name: 'CREWFLOW_WORKER_BOOTSTRAP_PASSWORD', why: ROLE_PASSWORD },
+  { name: 'CREWFLOW_OWNER_PASSWORD', why: ROLE_PASSWORD },
   // The provider step's / test harness's name for the owner password (twenty-test-env.cjs): never in a runtime process.
-  { name: 'CREWFLOW_OWNER_BOOTSTRAP_PASSWORD', why: ROLE_PASSWORD, ...OWNER_LOGIN },
+  { name: 'CREWFLOW_OWNER_BOOTSTRAP_PASSWORD', why: ROLE_PASSWORD },
   // DB-SETUP (plan §2.2, "database setup like Twenty"): the bundled database's admin password. Only docker compose reads it,
   // to build the bundled admin URL (and the `db` service's POSTGRES_PASSWORD); api-prestart.sh and worker-start.sh unset it
-  // before any runtime process starts. Refused in the API and the Worker (the provisioner is left as it was).
+  // before any runtime process starts. Refused in the API and the Worker.
   {
     name: 'PG_DATABASE_PASSWORD',
     why: 'It is the bundled database admin password: only docker compose reads it, to build the admin URL; a runtime process connects only as crewflow_owner. Remove it.',
-    ...OWNER_LOGIN,
   },
   // Owner decision 2026-11-18 (Twenty's way): the bundled crewflow_owner password. Only docker compose reads it, to build
   // PG_DATABASE_URL for the bundled db (mode a); it never reaches a container as a variable of its own.
   {
     name: 'PG_DATABASE_APP_PASSWORD',
     why: 'It is the bundled crewflow_owner password: only docker compose reads it, to build PG_DATABASE_URL. A runtime process reads only PG_DATABASE_URL. Remove it.',
-    ...OWNER_LOGIN,
   },
   // PG_ADMIN_URL (owner decision 2026-11-17, Twenty's Helm model): the database ADMIN URL, read ONLY by the one-shot db-setup
-  // service's bootstrap child (owner-credential.ts selectDbSetupInput). Never in the API, the Worker or the provisioner, not
+  // service's bootstrap child (owner-credential.ts selectDbSetupInput). Never in the API or the Worker, not
   // even unused (an admin credential in a long-running process's environment is readable: /proc/<pid>/environ, crash
   // dumps, error reporters). The compose gates keep it off rab-api / rab-worker; this is the process-level refusal.
   {

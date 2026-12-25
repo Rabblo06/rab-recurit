@@ -15729,3 +15729,28 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   ahead it is at most one per half token lifetime. Whether to refresh is decided by comparing two server-issued `exp`
   values (the stored token's and the stream's), never the device clock.
 - **SQL:** none.
+
+## 2026-12-25 — One-URL plan, Stream 2 PR 2b: the 'provisioner' process role and its exemptions are retired; workspace-provisioning-health is renamed workspace-setup-health (branch s2/provisioner-role, stacked on s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the runtime guards no longer know a `provisioner` process (the separate process was removed in X5.1;
+  nothing passed the role since). Removed with it: the `allowedIn: ['provisioner']` exemption in
+  `never-in-runtime-env.ts` (`DATABASE_URL_UNPOOLED`, the legacy / second database URLs and the role passwords), the
+  skipped runtime-login rule and retired-settings warning in `runtime-database-guard.ts`, the elevated-endpoint default and
+  the workspace scan in `database-boot-gates.ts`, the strict `provisioner` schema-compatibility policy, and the role in
+  `pg-config.ts`. The type (`RuntimeProcessName = 'api' | 'worker'`, `BootProcess`, `CompatibilityProcess`,
+  `PgProcessRole`) now rejects the name at compile time, which replaces the structural caller scan
+  (`provisioner-process-role-callers.spec.ts`, deleted). The daily read-only stuck-workspace scan is renamed
+  `workspace-setup-health` (scheduler id `crewflow:crewflow-scan-maintenance:workspace-setup-health`); the SQL function
+  `core.worker_workspace_provisioning_health()` and the Redis stat fields keep their names.
+- **Direction:** stricter only. Every runtime process now refuses the full list; no runtime process can resolve the
+  elevated (`DATABASE_URL_UNPOOLED`) or a second (`DATABASE_DIRECT_URL`) endpoint.
+- **Actor → action → consequence considered:** a caller (job, script, future code) that forces the old role name past the
+  type → it gets the owner-login rule and the full refusal list like any process (DENIAL test in
+  `runtime-login.spec.ts`). A deployment that still has the old scheduler → the first Worker boot removes the stale
+  Crewflow scheduler id; a job of the old name already waiting runs into no handler and is refused (`UnrecoverableError`,
+  fail closed, not run).
+- **SQL:** none.
+- **Tests:** DENIAL rewrites in `runtime-database-guard.spec.ts` (cases 8, 8e/9, 17-22: every legacy URL shape refused by
+  name in the API and the Worker), `never-in-runtime-env.spec.ts` (every process refuses the same full list),
+  `runtime-login.spec.ts`, the boot-gate rule specs, `schema-compatibility.spec.ts` (the strict cases now use
+  `migrate-apply`), `pg-config.spec.ts`, `dispatch-notify-session.spec.ts`, `ops-run.spec.ts`, the worker scheduler specs.
