@@ -188,6 +188,35 @@ describe('db:doctor (one-URL plan §2.7)', () => {
     expect(prod.result.checks.find((c) => c.name === 'tls')).toMatchObject({ status: 'ok', detail: expect.stringMatching(/verified by this app/) });
   });
 
+  it('DENIAL (security review LOW-1): a role name outside the reviewed layout in a gate refusal never reaches a line', async () => {
+    const gates = async () => Promise.reject(new DatabaseBootGateError('role', 'posture: "doadmin" can act as crewflow_owner; "crewflow_app" is fine; "pg_read_all_data" is predefined'));
+    const { text } = await doctor(gates);
+    expect(text).not.toContain('doadmin');
+    expect(text).toContain('"<name not shown>" can act as crewflow_owner');
+    expect(text).toContain('"crewflow_app"');
+    expect(text).toContain('"pg_read_all_data"');
+  });
+
+  it('DENIAL (security review LOW-2): an operator run in a production environment without DB_TARGET=production is refused before connecting', async () => {
+    for (const env of [{ NODE_ENV: 'production' }, { NODE_ENV: 'test', RAB_RUNTIME_ENV: 'production' }]) {
+      const cli = gatesReturning(report({ processName: 'cli' }));
+      const result = await runDbDoctor({ processName: 'cli', env, gates: cli.gates, ownPoolMax: 10, log: () => undefined });
+      expect(result.ok).toBe(false);
+      expect(result.checks).toEqual([expect.objectContaining({ name: 'database', status: 'fail', detail: expect.stringMatching(/DB_TARGET=production/) })]);
+      expect(cli.calls).toHaveLength(0);
+    }
+    const prod = gatesReturning(report({ processName: 'cli' }));
+    const ok = await runDbDoctor({ processName: 'cli', env: { ...DECLARED, NODE_ENV: 'production', DB_TARGET: 'production' }, gates: prod.gates, ownPoolMax: 10, log: () => undefined });
+    expect(prod.calls).toHaveLength(1);
+    expect(ok.ok).toBe(true);
+  });
+
+  it('DENIAL (security review LOW-3): a capacity row without numbers is a budget FAIL, never a pass', async () => {
+    const { result } = await doctor(gatesReturning(report(), {}).gates);
+    expect(result.ok).toBe(false);
+    expect(result.checks.find((c) => c.name === 'connection-budget')).toMatchObject({ status: 'fail', detail: expect.stringMatching(/could not be read as numbers/) });
+  });
+
   it('redactLine and checksFromRefusal are pure helpers', () => {
     expect(redactLine('a postgresql://x:y@h:1/d b')).toBe('a <url> b');
     expect(checksFromRefusal(new ConnectionBudgetError('x'))[0]).toMatchObject({ name: 'database', detail: 'the checks could not run: ConnectionBudgetError.' });

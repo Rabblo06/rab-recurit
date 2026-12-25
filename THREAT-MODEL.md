@@ -15699,8 +15699,12 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - The createrole check is stricter than boot gate 1: an admin-marked CREATEROLE is a FAIL, not a warning.
   - A boot-gate refusal fails its own check and the doctor skips the rest. A missing login-attributes record fails
     no-bypass and createrole. A capacity read that fails is a FAIL, never a pass.
-  - Lines carry no URL or password: gate refusals are written that way, any other error is named by its class and
-    SQLSTATE only, and every line is redacted.
+  - Lines carry no URL or password, and no role name outside the reviewed layout: every line is redacted, and a quoted
+    name that is not a Crewflow or pg_ role is masked (security review LOW-1). Any other error is named by its class and
+    SQLSTATE only.
+  - An operator run in a production environment without DB_TARGET=production is refused before it connects (LOW-2).
+    Login attributes read as held unless the query says false, and capacity values that are not numbers fail the
+    budget check (LOW-3).
   - Operators can also run `typeorm/scripts/db-doctor.js` (exit 1 on any FAIL). It loads `one-url-env.ts` first, so it
     never connects as the admin login.
   - **SQL:** none new. It reuses `BOOT_FACTS_SQL`, the gates' SELECTs and `SERVER_CAPACITY_SQL`.

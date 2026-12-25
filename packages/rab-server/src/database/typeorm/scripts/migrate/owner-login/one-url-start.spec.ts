@@ -111,5 +111,7 @@ describe('twenty-migrate.ts wiring (static)', () => {
     // Plan §2.7: db:doctor after harden, with the admin URL already dropped.
     expect(at('runOneUrlHarden(')).toBeLessThan(at('runOneUrlDoctor('));
     expect(source.lastIndexOf('adminUrl = undefined', at('runOneUrlDoctor('))).toBeGreaterThan(at('runOneUrlHarden('));
+    expect(at('if (!doctor.ok)')).toBeGreaterThan(at('runOneUrlDoctor('));
+    expect(at('return doctor.exitCode;')).toBeGreaterThan(at('if (!doctor.ok)'));
   });
 });

@@ -772,7 +772,13 @@ export async function evaluateBootGates(input: EvaluateBootGatesInput): Promise<
     identity: identity.summary,
     tls: facts.ssl,
     forceRlsTables: FORCE_RLS_SPOT_CHECK_TABLES.length,
-    loginAttributes: { superuser: facts.super, bypassRls: facts.bypassrls, createRole: facts.loginCreateRole, createRoleMarked: facts.loginCreateRolePending },
+    // Fail closed for db:doctor (security review LOW-3): anything but an explicit false from the query reads as held.
+    loginAttributes: {
+      superuser: factsRow?.super !== false,
+      bypassRls: factsRow?.bypassrls !== false,
+      createRole: factsRow?.login_createrole !== false,
+      createRoleMarked: factsRow?.login_createrole_pending === true,
+    },
     warnings: [...createRoleWarnings, ...tlsWarnings, ...identity.warnings, ...compatibilityWarnings, ...grantWarnings],
   };
 }

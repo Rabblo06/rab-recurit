@@ -17,12 +17,19 @@
  *
  * Everything runs on ONE short-lived session of the boot gates (runDatabaseBootGates, the process's own connection and
  * URL policy), and uses only their existing SELECTs plus connection-budget.ts SERVER_CAPACITY_SQL: no new SQL. No line
- * ever carries a URL, a user name other than the code constant crewflow_owner, or a password: gate refusals are written
- * that way, any other error is reported by its class name and SQLSTATE only, and every detail goes through redactLine.
+ * ever carries a URL or a password, and no role name outside the reviewed layout (an admin login the operator typed, a
+ * foreign member): every line goes through redactLine, which replaces connection strings and masks every double-quoted
+ * name that is not a reviewed Crewflow or predefined pg_ role (security review LOW-1); any error that is not a reviewed
+ * refusal is reported by its class name and SQLSTATE only.
+ *
+ * An operator run (processName 'cli') selects production with DB_TARGET=production, as every CLI command does. A CLI run
+ * whose environment says production (NODE_ENV / RAB_RUNTIME_ENV) without DB_TARGET=production is refused before it
+ * connects, so it can never report healthy with the production-only checks skipped (security review LOW-2).
  */
 import { assertConnectionBudget, ConnectionBudgetError, type ConnectionBudgetReport } from '../runtime/connection-budget';
 import { isPgProductionEnvironment, resolvePgEnvironmentCached } from '../postgres';
-import { type BootGateReport, type BootProcess, DatabaseBootGateError, isProductionProcess, OWNER_LOGIN, type RetryOptions } from './database-boot-gate-rules';
+import { type BootGateReport, type BootProcess, DatabaseBootGateError, isProductionProcess, OWNER_LOGIN, OWNER_ROLES, type RetryOptions } from './database-boot-gate-rules';
+import { LAYOUT_SCHEMA_ROLES, NOLOGIN_SCHEMA_ROLES } from './owner-login-posture';
 import { runDatabaseBootGates, type RunBootGatesOptions } from './database-boot-gates';
 
 export type DbDoctorCheckName = 'roles' | 'no-bypass' | 'createrole' | 'force-rls' | 'tls' | 'connection-budget';
@@ -67,9 +74,20 @@ export interface RunDbDoctorOptions {
 
 const URL_PATTERN = /postgres(ql)?:\/\/\S+/gi;
 
-/** Belt and braces: a detail never carries a connection string, whatever produced it. */
+/** The role names a line may show: the reviewed Crewflow layout. Predefined pg_ roles are allowed by prefix. */
+const SHOWN_ROLE_NAMES = new Set<string>([OWNER_LOGIN, ...LAYOUT_SCHEMA_ROLES, ...NOLOGIN_SCHEMA_ROLES, ...OWNER_ROLES]);
+const QUOTED_NAME = /"([^"\n]{1,128})"/g;
+
+/**
+ * Belt and braces: a detail never carries a connection string, and a double-quoted name (how the gates quote catalog role
+ * names) is shown only when it is a reviewed Crewflow role or a predefined pg_ role; any other one is masked.
+ */
 export function redactLine(text: string): string {
-  return text.replace(URL_PATTERN, '<url>').replace(/\s+/g, ' ').trim();
+  return text
+    .replace(URL_PATTERN, '<url>')
+    .replace(QUOTED_NAME, (whole, name: string) => (SHOWN_ROLE_NAMES.has(name) || /^pg_[a-z_]+$/.test(name) ? whole : '"<name not shown>"'))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** An error that is not a reviewed refusal is named by its class and SQLSTATE only (its message may quote the server). */
@@ -130,6 +148,9 @@ export function checksFromReport(
   if ('error' in budget) {
     const detail = budget.error instanceof ConnectionBudgetError ? budget.error.message : `the connection limits could not be checked: ${describeUnexpected(budget.error)}.`;
     checks.push({ name: 'connection-budget', status: 'fail', detail });
+  } else if (budget.report.checked && !(Number.isFinite(budget.report.usable) && Number.isFinite(budget.report.plan?.total))) {
+    // Fail closed (security review LOW-3): a capacity row with a missing or non-numeric value compares as NaN, never a pass.
+    checks.push({ name: 'connection-budget', status: 'fail', detail: 'the database connection limits could not be read as numbers.' });
   } else if (!budget.report.checked) {
     checks.push({
       name: 'connection-budget',
@@ -176,6 +197,21 @@ export async function runDbDoctor(options: RunDbDoctorOptions): Promise<DbDoctor
   const log = options.log ?? ((line: string) => console.log(line)); // eslint-disable-line no-console
   const gates = options.gates ?? runDatabaseBootGates;
   const budgetRole = options.processName === 'worker' ? 'worker' : 'api';
+  if (options.processName === 'cli' && (env.NODE_ENV === 'production' || env.RAB_RUNTIME_ENV?.trim() === 'production') && !isProductionProcess('cli', env)) {
+    const refused: DbDoctorResult = {
+      ok: false,
+      checks: [
+        {
+          name: 'database',
+          status: 'fail',
+          detail: 'this environment says production (NODE_ENV or RAB_RUNTIME_ENV) but DB_TARGET is not production, so the production checks would be skipped. Run it again with DB_TARGET=production. Nothing was checked.',
+        },
+      ],
+    };
+    for (const check of refused.checks) log(formatDbDoctorLine(check));
+    log(summaryLine(refused));
+    return refused;
+  }
   let budget: { report: ConnectionBudgetReport } | { error: unknown } = { error: new ConnectionBudgetError('the connection budget was not read.') };
   let checks: DbDoctorCheck[];
   try {

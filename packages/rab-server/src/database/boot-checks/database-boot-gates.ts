@@ -102,7 +102,8 @@ export interface RunBootGatesOptions {
   log?: (line: string) => void;
   /**
    * One-URL plan §2.7 (db:doctor): runs on the gate's own session after every gate passed, before it is released (so a
-   * caller's read-only checks need no second connection). An error it throws fails the run like a gate refusal.
+   * caller's read-only checks need no second connection). An error it throws fails the run; a "database unreachable"
+   * error retries the WHOLE run (every gate again), like any other step of the run.
    */
   afterGates?: (query: (sql: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>>) => Promise<void>;
 }
