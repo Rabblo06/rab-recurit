@@ -162,6 +162,9 @@ jobs:
               - 'packages/rab-shared/**'
               - 'packages/rab-ui/**'
               - 'packages/rab-emails/**'
+              # §6f: the build stage copies these two root files by name.
+              - 'nx.json'
+              - 'tsconfig.base.json'
             # The e2e package itself, the fixtures its AI visual suites load, and the CI wiring that runs it: a change
             # to any of these must run ci-e2e even when no application package changed.
             e2e:
