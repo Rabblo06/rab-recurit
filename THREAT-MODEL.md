@@ -15691,3 +15691,23 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - `owner-credential.spec.ts`: the HKDF label registry.
   - `run-prestart-shell-tests.cjs` section 16: each shell refusal keeps a DENIAL case; one-URL accepted on the API,
     Worker and CLI one-off; other one-offs refused; the check block is identical in both scripts.
+- **Addition: db:doctor (plan §2.7).** After harden, the migrate child drops the admin URL and runs db:doctor
+  (`boot-checks/db-doctor.ts`) as crewflow_owner for the API it starts. The doctor reuses the boot gates on one session
+  (new `afterGates` hook) plus the connection budget. It prints one OK/WARN/FAIL/SKIP line per check: roles, no-bypass,
+  createrole, force-rls, tls and connection-budget. Any FAIL, or the doctor failing to run, gives exit 68 and the API
+  never serves (fail closed).
+  - The createrole check is stricter than boot gate 1: an admin-marked CREATEROLE is a FAIL, not a warning.
+  - A boot-gate refusal fails its own check and the doctor skips the rest. A missing login-attributes record fails
+    no-bypass and createrole. A capacity read that fails is a FAIL, never a pass.
+  - Lines carry no URL or password: gate refusals are written that way, any other error is named by its class and
+    SQLSTATE only, and every line is redacted.
+  - Operators can also run `typeorm/scripts/db-doctor.js` (exit 1 on any FAIL). It loads `one-url-env.ts` first, so it
+    never connects as the admin login.
+  - **SQL:** none new. It reuses `BOOT_FACTS_SQL`, the gates' SELECTs and `SERVER_CAPACITY_SQL`.
+  - **Tests:**
+    - `db-doctor.spec.ts`: a DENIAL case for every FAIL path (CREATEROLE marked and unmarked, SUPERUSER/BYPASSRLS,
+      missing attributes, each gate refusal, an unexpected error carrying a URL and password, budget exceeded, a capacity
+      read failure, the after-gates step never run, an oversized pool) and the WARN paths.
+    - `one-url-start.spec.ts`: the doctor gives exit 68, and runs after harden with the admin URL already dropped.
+    - `database-boot-gates.integration.spec.ts`: the hook runs on the same crewflow_owner session; the doctor on a
+      real database; a superuser login fails the roles check.

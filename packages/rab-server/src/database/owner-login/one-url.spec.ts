@@ -226,6 +226,7 @@ describe('every runtime entrypoint loads one-url-env.ts before anything reads PG
     ['the API (main.ts)', path.join(SRC, 'main.ts')],
     ['the owner CLI one-off (command/main.ts)', path.join(SRC, 'command', 'main.ts')],
     ['the read-only pending-migration check', path.join(SRC, 'database', 'typeorm', 'scripts', 'check-pending-migrations.ts')],
+    ['the operator db:doctor', path.join(SRC, 'database', 'typeorm', 'scripts', 'db-doctor.ts')],
     ['the Worker (rab-worker main.ts)', path.join(WORKER_SRC, 'main.ts')],
     ['the scheduler registration (register-schedulers.ts)', path.join(WORKER_SRC, 'register-schedulers.ts')],
   ];

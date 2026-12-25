@@ -7,7 +7,7 @@ import * as path from 'node:path';
 
 import type { OwnerBootstrapResult } from '../../owner-login/owner-bootstrap';
 import { STARTUP_EXIT_CODES } from '../../../../owner-login/runtime-db-config';
-import { ONE_URL_HARDEN_TIMEOUT_SECONDS, ONE_URL_START_MESSAGES, runOneUrlBootstrap, runOneUrlHarden } from './one-url-start';
+import { ONE_URL_HARDEN_TIMEOUT_SECONDS, ONE_URL_START_MESSAGES, runOneUrlBootstrap, runOneUrlDoctor, runOneUrlHarden } from './one-url-start';
 
 const ADMIN = 'postgresql://doadmin:ADMINSENTINEL1@db-direct.example:25060/crewflow?sslmode=verify-full';
 const OWNER = 'postgresql://crewflow_owner:derived0123456789abcdefghijklmnopqrstu@db-direct.example:25060/crewflow?sslmode=verify-full';
@@ -72,6 +72,33 @@ describe('runOneUrlHarden', () => {
   });
 });
 
+describe('runOneUrlDoctor (plan §2.7)', () => {
+  it('runs db:doctor for the API with the crewflow_owner environment only (never the admin URL); healthy -> ok', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const step = await runOneUrlDoctor(ENV, {
+      doctor: async (options) => {
+        seen.push(options as unknown as Record<string, unknown>);
+        return { ok: true, checks: [] };
+      },
+      log: () => undefined,
+    });
+    expect(step.ok).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].processName).toBe('api');
+    expect(JSON.stringify((seen[0] as { env: unknown }).env)).not.toContain('ADMINSENTINEL1');
+  });
+
+  it('DENIAL: a FAIL, or the doctor itself throwing, is exit 68 (never 70, never served)', async () => {
+    const lines: string[] = [];
+    const failed = await runOneUrlDoctor(ENV, { doctor: async () => ({ ok: false, checks: [] }), log: (l) => lines.push(l) });
+    expect(failed).toEqual({ ok: false, exitCode: STARTUP_EXIT_CODES.postCheck, reason: 'one-URL db:doctor failed' });
+    expect(lines).toContain(ONE_URL_START_MESSAGES.doctorFailed);
+    const threw = await runOneUrlDoctor(ENV, { doctor: async () => Promise.reject(new TypeError('postgresql://doadmin:ADMINSENTINEL1@h/db')), log: (l) => lines.push(l) });
+    expect(threw).toMatchObject({ ok: false, exitCode: 68 });
+    expect(lines.join('\n')).not.toContain('ADMINSENTINEL1');
+  });
+});
+
 describe('twenty-migrate.ts wiring (static)', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'twenty', 'twenty-migrate.ts'), 'utf8');
   it('swaps the URL first, then bootstrap, then the migrations, then harden, in that order', () => {
@@ -81,5 +108,8 @@ describe('twenty-migrate.ts wiring (static)', () => {
     expect(at('readRuntimeDbConfig(process.env)')).toBeLessThan(at('runOneUrlBootstrap('));
     expect(at('runOneUrlBootstrap(')).toBeLessThan(at('runMigrateOnStart('));
     expect(at('runMigrateOnStart(')).toBeLessThan(at('runOneUrlHarden('));
+    // Plan §2.7: db:doctor after harden, with the admin URL already dropped.
+    expect(at('runOneUrlHarden(')).toBeLessThan(at('runOneUrlDoctor('));
+    expect(source.lastIndexOf('adminUrl = undefined', at('runOneUrlDoctor('))).toBeGreaterThan(at('runOneUrlHarden('));
   });
 });

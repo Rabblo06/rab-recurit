@@ -9,12 +9,13 @@
  * One-URL plan §2.2 (Stream 2 PR 3): when PG_DATABASE_URL is your database's admin login (one-url.ts), this child first
  * swaps PG_DATABASE_URL for the derived crewflow_owner URL (so the migrations and every check run as crewflow_owner only),
  * then sets up crewflow_owner with the admin login, runs the migrations, and removes CREATEROLE in the same start
- * (one-url-start.ts). It is the ONLY process that ever connects with the admin login.
+ * (one-url-start.ts). It is the ONLY process that ever connects with the admin login. Then db:doctor (boot-checks/db-doctor.ts,
+ * plan §2.7) checks the result as crewflow_owner and prints one plain-English line per check; any FAIL stops the start (68).
  */
 import { checkRuntimeLogin, readRuntimeDbConfig, RuntimeDbConfigError, STARTUP_EXIT_CODES } from '../../../../owner-login/runtime-db-config';
 import { installSigtermSelfCancel, migrateChildConfigRefusal, RESULT_LINE_PREFIX, runMigrateOnStart } from '../owner-login/migrate-on-start';
 import { applyOneUrlEnv, ONE_URL_ACTIVE_LINE, OneUrlConfigError } from '../../../../owner-login/one-url';
-import { runOneUrlBootstrap, runOneUrlHarden } from '../owner-login/one-url-start';
+import { runOneUrlBootstrap, runOneUrlDoctor, runOneUrlHarden } from '../owner-login/one-url-start';
 
 /** The result line of a run that stopped before the migrations (no secret in it). */
 function stoppedLine(exitCode: number, reason: string): string {
@@ -81,6 +82,13 @@ async function main(): Promise<number> {
     if (!hardened.ok) {
       console.log(`${RESULT_LINE_PREFIX} ${JSON.stringify({ ...result, outcome: 'postCheck', serve: false, reason: hardened.reason, exitCode: hardened.exitCode })}`); // eslint-disable-line no-console
       return hardened.exitCode;
+    }
+    // One-URL plan §2.7: db:doctor after the bootstrap, as crewflow_owner (the admin URL is not used). Any FAIL: 68, never served.
+    adminUrl = undefined;
+    const doctor = await runOneUrlDoctor(process.env, { log });
+    if (!doctor.ok) {
+      console.log(`${RESULT_LINE_PREFIX} ${JSON.stringify({ ...result, outcome: 'postCheck', serve: false, reason: doctor.reason, exitCode: doctor.exitCode })}`); // eslint-disable-line no-console
+      return doctor.exitCode;
     }
   }
   adminUrl = undefined;

@@ -17,6 +17,7 @@
  */
 import { OWNER_BOOTSTRAP_EXIT, type OwnerBootstrapResult, runOwnerBootstrap, runOwnerHarden } from '../../owner-login/owner-bootstrap';
 import { STARTUP_EXIT_CODES } from '../../../../owner-login/runtime-db-config';
+import { type DbDoctorResult, runDbDoctor } from '../../../../boot-checks/db-doctor';
 
 /** db-harden's poll window, here only a safety bound: after a successful migrate the schema is complete at once. */
 export const ONE_URL_HARDEN_TIMEOUT_SECONDS = '60';
@@ -30,6 +31,7 @@ export const ONE_URL_START_MESSAGES = Object.freeze({
   bootstrapFailed: 'one-URL bootstrap failed: crewflow_owner was not set up (see the line above). The API does not start; the next start retries.',
   hardenFailed: 'one-URL harden failed: crewflow_owner may still hold CREATEROLE (see the line above). The API does not start; the next start retries.',
   hardened: (createRole: string) => `one-URL harden: crewflow_owner holds no CREATEROLE (step: ${createRole}).`,
+  doctorFailed: 'one-URL db:doctor found a problem (the FAIL lines above). The API does not start; fix it and start again.',
 });
 
 export interface OneUrlStepDeps {
@@ -74,4 +76,24 @@ export async function runOneUrlHarden(env: Record<string, string | undefined>, a
   }
   deps.log(ONE_URL_START_MESSAGES.hardenFailed);
   return { ok: false, exitCode: STARTUP_EXIT_CODES.postCheck, reason: 'one-URL harden failed: crewflow_owner may still hold CREATEROLE' };
+}
+
+/**
+ * Step 4 (plan §2.7): db:doctor as crewflow_owner, for the API this child starts (never with the admin URL: it reads only
+ * `env`, which carries the derived crewflow_owner URL). Any FAIL, or the doctor itself failing, is exit 68: never served.
+ */
+export async function runOneUrlDoctor(
+  env: Record<string, string | undefined>,
+  deps: { doctor?: typeof runDbDoctor; log: (line: string) => void },
+): Promise<{ ok: true; result: DbDoctorResult } | { ok: false; exitCode: number; reason: string }> {
+  const doctor = deps.doctor ?? runDbDoctor;
+  let result: DbDoctorResult | null = null;
+  try {
+    result = await doctor({ processName: 'api', env, log: deps.log });
+  } catch (error) {
+    deps.log(`db:doctor could not run (${error instanceof Error ? error.name : 'unknown error'}).`);
+  }
+  if (result?.ok === true) return { ok: true, result };
+  deps.log(ONE_URL_START_MESSAGES.doctorFailed);
+  return { ok: false, exitCode: STARTUP_EXIT_CODES.postCheck, reason: 'one-URL db:doctor failed' };
 }
