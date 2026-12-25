@@ -10,6 +10,7 @@ import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/offer.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
+import 'package:rab_staff/core/widgets/crew_spinner.dart';
 import 'package:rab_staff/features/calendar/calendar_screen.dart';
 import 'package:rab_staff/features/history/history_screen.dart';
 import 'package:rab_staff/features/home/attendance_provider.dart';
@@ -888,6 +889,42 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
 
+      testWidgets('the first frame of a lazily opened History shows loading, '
+          'never "no shifts yet"', (tester) async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+        server.gates['/attendance/me/history'] = Completer<void>();
+        await tester.pumpWidget(staffShell(server));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(MovingTabBar),
+            matching: find.byTooltip('History'),
+          ),
+        );
+        for (var frame = 0; frame < 3; frame++) {
+          await tester.pump();
+          expect(find.text('No approved shifts yet'), findsNothing);
+          expect(
+            find.descendant(
+              of: find.byType(HistoryScreen),
+              matching: find.byType(CrewSpinner),
+            ),
+            findsOneWidget,
+          );
+        }
+        server.gates.remove('/attendance/me/history')!.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(HistoryScreen),
+            matching: find.byType(CrewSpinner),
+          ),
+          findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox());
+      });
+
       testWidgets('automatic reads stay background after a lazy open; the '
           'opened tab adds no automatic read of its own', (tester) async {
         final server = _Server();
@@ -910,10 +947,16 @@ void main() {
         // Pull-to-refresh on the opened History tab stays unmarked.
         await openTab(tester, 'History');
         final pulled = server.log.length;
-        await tester.fling(
-          find.byType(Scrollable).first,
-          const Offset(0, 400),
-          1000,
+        // `show()` completes only after the refresh, which needs frames.
+        unawaited(
+          tester
+              .state<RefreshIndicatorState>(
+                find.descendant(
+                  of: find.byType(HistoryScreen),
+                  matching: find.byType(RefreshIndicator),
+                ),
+              )
+              .show(),
         );
         await tester.pumpAndSettle();
         final pull = server

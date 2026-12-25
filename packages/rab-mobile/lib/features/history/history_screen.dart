@@ -25,11 +25,18 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   HistoryFilter _filter = HistoryFilter.all;
   HistoryPeriod _period = HistoryPeriod.all();
+
+  /// Audit F1: the tab is built on its first open, so the history read starts
+  /// after the first frame. Until it starts, an empty list is "loading", not
+  /// "no shifts yet".
+  bool _firstReadPending = true;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<AttendanceProvider>().loadHistory();
+      if (!mounted) return;
+      _firstReadPending = false;
+      context.read<AttendanceProvider>().loadHistory();
     });
   }
 
@@ -75,7 +82,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
       HistoryFilter.needsAttention => '$n',
       HistoryFilter.completed => _hours(n),
     };
-    final loading = attendance.isLoadingHistory && attendance.history.isEmpty;
+    final loading =
+        (attendance.isLoadingHistory || _firstReadPending) &&
+        attendance.history.isEmpty;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final reduced = ShiftMotion.reduced(context);
     final months = visible
