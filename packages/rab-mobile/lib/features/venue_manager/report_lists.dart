@@ -111,11 +111,13 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page = 1;
       });
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(e, fallback: 'Could not load reports.'),
-        );
-      }
+      if (!mounted) return;
+      // BUG-022: a revoked permission clears every Venue Manager list (and
+      // so this one), never only this list's own error line.
+      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      setState(
+        () => _error = userMessageFor(e, fallback: 'Could not load reports.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -138,14 +140,15 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page++;
       });
     } catch (e) {
+      if (!mounted) return;
+      // BUG-022: a 403 is not a "load more" failure: every list goes.
+      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
       // The loaded rows stay usable; only "load more" failed.
-      if (mounted) {
-        ScheduleToast.showError(
-          context,
-          e,
-          fallback: 'Could not load more reports.',
-        );
-      }
+      ScheduleToast.showError(
+        context,
+        e,
+        fallback: 'Could not load more reports.',
+      );
     } finally {
       if (mounted) setState(() => _loadingMore = false);
     }
@@ -366,7 +369,12 @@ class _HistoryContentState extends State<_HistoryContent> {
         _loading = false;
       });
     } catch (e) {
-      if (!mounted || generation != _generation) return;
+      if (!mounted) return;
+      // BUG-022: a revoked permission clears every Venue Manager list, even
+      // when a newer reload overtook this one (fail closed) and even with
+      // rows on screen (they are never kept after a 403).
+      if (provider.permissionLost(e)) return;
+      if (generation != _generation) return;
       final message = userMessageFor(
         e,
         fallback: 'Could not load all history. Please retry.',

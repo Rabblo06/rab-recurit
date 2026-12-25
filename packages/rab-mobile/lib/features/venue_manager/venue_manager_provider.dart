@@ -162,6 +162,10 @@ class VenueManagerProvider extends ChangeNotifier {
     }
   }
 
+  /// Whether [view]'s rows would be reused without a request (tests only).
+  @visibleForTesting
+  bool sentReuseFresh(String view) => _recentSent[view]?.isFresh ?? false;
+
   final String userId;
   bool loading = true;
   String? error;
@@ -225,7 +229,11 @@ class VenueManagerProvider extends ChangeNotifier {
       sentViewErrors.remove(view);
       recent.loaded(ticket);
     } catch (e) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed) return;
+      // BUG-022: a 403 on a tab's first load clears every list, not only
+      // this tab's error line, even when a newer read overtook this one.
+      if (permissionLost(e)) return;
+      if (generation != _generation) return;
       recent.invalidate();
       sentViewErrors[view] = _message(e);
     }
@@ -334,11 +342,27 @@ class VenueManagerProvider extends ChangeNotifier {
   bool refreshFailed = false;
 
   void _backgroundFailure(Object e) {
-    if (e is ApiException && e.statusCode == 403) {
-      _clear(_message(e));
-    } else {
-      refreshFailed = true;
+    if (!permissionLost(e)) refreshFailed = true;
+  }
+
+  /// BUG-022: a 403 from any Venue Manager read (a full refresh, the Sent
+  /// Shifts poll, a tab's own first load, the Reports and History lists)
+  /// means the permission or scope changed. Every list goes, the 10 s Sent
+  /// Shifts reuse included (see [_clear]), and the screens show the
+  /// permission-denied state ([error]); nothing read before the refusal is
+  /// shown or reused after it. Reads still in flight are dropped (new
+  /// generation), so none of them can put rows back. Returns whether [error]
+  /// was a 403; anything else is left to the caller.
+  bool permissionLost(Object error) {
+    if (_disposed || error is! ApiException || error.statusCode != 403) {
+      return false;
     }
+    _generation++;
+    _clear(_message(error));
+    // The dropped reads never reach their own `loading = false`.
+    loading = false;
+    notifyListeners();
+    return true;
   }
 
   void _clear(String message) {

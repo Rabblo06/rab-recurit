@@ -15696,3 +15696,16 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
 - **Security trade-off (vetoable):** for up to 10 s after a read, a screen opened again can show data that changed on the
   server through someone else's action when no realtime event reached the phone (realtime is off in production today).
   This is the owner's M2 decision; the person's own actions are never affected.
+
+## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only: `lib/features/venue_manager/venue_manager_provider.dart` and `report_lists.dart`. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
+- **Gap (found in the #485 review, from before #485):** a 403 on a Sent Shifts tab's own first load (`selectSentView`) set only that tab's error line. The shifts, offers, the other Sent Shifts tabs, the counts and the report totals all stayed until the next full read. The Reports and History lists (`ReportBucketList`, `_HistoryContent`) did the same with their own 403s, and History even kept its rows with a toast. The full refresh and the Sent Shifts poll already cleared everything on a 403.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager whose venue scope or `schedule.view` / `report.view` was removed by an admin, while the app is open:* the first refused read on any tab now clears every list (`VenueManagerProvider.permissionLost` → the existing `_clear()`). Every Venue Manager screen then shows the existing permission-denied state (`VmData` → `VmError`). Before the fix, other venues' shifts, staff names and report rows could stay visible until a resume or pull-to-refresh.
+  - *A read already in flight when the refusal lands (a pull-to-refresh, the poll, another tab's first load, a History reload):* `permissionLost` starts a new generation, so none of them can put rows back, and it ends `loading` itself, so no screen is left on a spinner. It is fail closed: it clears even when a newer read overtook the refused one.
+  - *The 10 s Sent Shifts reuse from #485 (owner M2):* `_clear()` invalidates it, so no list read before the refusal is answered from memory after it. Re-opening a tab after Retry sends a real request.
+  - *An outage (5xx, timeout) instead of a refusal:* unchanged. The lists stay with the non-blocking notice, and a tab's first load shows only its own error.
+- **Not changed:** 401 handling (session end), the server's guards and scoping, the full refresh's first-load error path, every other screen.
+- **SQL:** none.
+- **Tests:** `test/bug022_vm_403_clears_test.dart`, 10 tests. Before the fix, 6 fail: the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, and the History first load, History with rows and Reports first load. 3 are guards that pass both before and after: two 503s keep the other lists, and the poll 403 still clears. The last one, the reuse-window test, needs the new test hook, so it only exists after the fix.
