@@ -25,6 +25,7 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 
 const SOURCE = 'export const main = async () => ({ ok: true });';
+const pgCode = (e: unknown) => (e as { driverError?: { code?: string }; code?: string })?.driverError?.code ?? (e as { code?: string })?.code;
 const SCHEMA = JSON.stringify({ type: 'object', properties: {}, required: [], additionalProperties: false });
 
 describeIfDb('core.logic_function RLS (integration)', () => {
@@ -115,8 +116,17 @@ describeIfDb('core.logic_function RLS (integration)', () => {
   it('a row can never be moved to another owner, workspace or organisation (WITH CHECK), and there is no DELETE privilege', async () => {
     const a = await ceo('lf-rls-move');
     const [{ id }] = await as(a, (m) => insert(m, a));
+    // Both runtime topologies refuse with 42501: crewflow_app by the column grant, the owner login by the BEFORE UPDATE
+    // grant-parity trigger (it fires before the RLS WITH CHECK).
     await expect(as(a, (m) => m.query(`UPDATE core.logic_function SET owner_user_id = $2 WHERE id = $1`, [id, randomUUID()]))).rejects.toThrow(/permission denied/);
-    await expect(as(a, (m) => m.query(`DELETE FROM core.logic_function WHERE id = $1`, [id]))).rejects.toThrow(/permission denied/);
+    // DELETE and TRUNCATE: 42501 in both topologies, crewflow_app by the missing privilege, the owner login by the
+    // per-STATEMENT parity triggers (so even a DELETE that RLS leaves with no row, and a TRUNCATE, which RLS never filters).
+    for (const sql of [`DELETE FROM core.logic_function WHERE id = $1`, `DELETE FROM core.logic_function WHERE false`]) {
+      const params = sql.includes('$1') ? [id] : [];
+      expect({ sql, code: pgCode(await as(a, (m) => m.query(sql, params)).catch((e: unknown) => e)) }).toEqual({ sql, code: '42501' });
+    }
+    expect(pgCode(await as(a, (m) => m.query(`TRUNCATE core.logic_function`)).catch((e: unknown) => e))).toBe('42501');
+    expect(await admin.query(`SELECT count(*)::int AS n FROM core.logic_function WHERE id = $1`, [id])).toEqual([{ n: 1 }]);
   });
 
   it('the CHECKs: timeout 1..900, deleted functions are never AI tools, one live name per owner', async () => {
@@ -159,7 +169,7 @@ describeIfDb('core.logic_function RLS (integration)', () => {
     const triggers = await admin.query(
       `SELECT tgname FROM pg_trigger WHERE tgrelid = 'core.logic_function'::regclass AND NOT tgisinternal AND tgenabled = 'O' ORDER BY tgname`,
     );
-    expect(triggers.map((t: { tgname: string }) => t.tgname)).toEqual(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update']);
+    expect(triggers.map((t: { tgname: string }) => t.tgname)).toEqual(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_truncate', '_logic_function_grant_parity_update']);
   });
 
   it('the SAME owner bound to another workspace reads zero rows and cannot update', async () => {

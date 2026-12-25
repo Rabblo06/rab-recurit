@@ -78,9 +78,13 @@ describe('LogicFunctionSchema1786724600000 (static)', () => {
     expect(SOURCE).toContain(
       "CREATE TRIGGER _logic_function_grant_parity_update BEFORE UPDATE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${UPDATE_COLUMNS.map((c) => `'${c}'`).join(', ')});",
     );
-    expect(SOURCE).toContain('CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard();');
+    // DELETE and TRUNCATE are refused per STATEMENT (even when RLS leaves no row; TRUNCATE is never filtered by RLS).
+    expect(SOURCE).toContain('CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard();');
+    expect(SOURCE).toContain('CREATE TRIGGER _logic_function_grant_parity_truncate BEFORE TRUNCATE ON core.logic_function FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard();');
+    expect(SOURCE).not.toMatch(/BEFORE (?:DELETE|TRUNCATE) ON core\.logic_function FOR EACH ROW/);
     expect(SOURCE).toContain("to_regprocedure('core.owner_login_grant_parity_guard()') IS NOT NULL");
-    expect(SOURCE).toContain("JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update'])");
+    expect(SOURCE).toContain("JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_truncate', '_logic_function_grant_parity_update'])");
+    expect(SOURCE).toContain('check.triggers !== 3');
   });
 
   it('one live name per owner, organisation and workspace (partial unique index named as the service expects)', () => {

@@ -44,10 +44,11 @@ import { withCrewflowCoreCreate } from '../core-schema-create-scope';
  * created_at, updated_at, deleted_at); UPDATE on the content columns, version, updated_at and deleted_at (never id,
  * organisation_id, workspace_id, owner_user_id or created_at). No DELETE, TRUNCATE, REFERENCES or TRIGGER.
  *
- * Owner-login grant parity (the stricter control, lead 2026-12-25; pattern of ReportExport1786723410000, the newest
- * tenant table that carries it): `_logic_function_grant_parity_update` (allow-list = the UPDATE columns above) and
- * `_logic_function_grant_parity_delete`, both core.owner_login_grant_parity_guard(), so the owner login can do exactly
- * what crewflow_app can on this table. No INSERT guard: crewflow_app holds column-level INSERT (the guard covers INSERT only
+ * Owner-login grant parity (the stricter control, lead 2026-12-25; trigger names of ReportExport1786723410000, trigger
+ * levels of the canonical generator grant-parity-guard-sql.ts): `_logic_function_grant_parity_update` (FOR EACH ROW,
+ * allow-list = the UPDATE columns above), `_logic_function_grant_parity_delete` and `_logic_function_grant_parity_truncate`
+ * (FOR EACH STATEMENT: refused even when RLS leaves no row, and TRUNCATE, which RLS never filters), all
+ * core.owner_login_grant_parity_guard(), so the owner login can do exactly what crewflow_app can on this table. No INSERT guard: crewflow_app holds column-level INSERT (the guard covers INSERT only
  * where the runtime had none; column-level INSERT parity is the recorded residual of OwnerLoginGrantParityGuards1786721420000).
  * A post-condition refuses to record the migration on drift.
  */
@@ -119,12 +120,14 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
     // Owner: crewflow, like every ordinary FORCE-RLS tenant table; the scoped CREATE window (core-schema-create-scope.ts) is
     // needed because crewflow holds no CREATE on core outside it.
     await withCrewflowCoreCreate(runner, () => runner.query(`ALTER TABLE core.logic_function OWNER TO crewflow;`));
-    // Owner-login grant parity (ReportExport1786723410000's pattern): UPDATE allow-list = the runtime's UPDATE columns; DELETE
-    // refused (the runtime has no DELETE). The leading underscore keeps the UPDATE guard first among BEFORE UPDATE triggers.
+    // Owner-login grant parity: UPDATE allow-list = the runtime's UPDATE columns (per row: it compares OLD/NEW); DELETE and
+    // TRUNCATE refused per STATEMENT (the runtime has neither), as grant-parity-guard-sql.ts generates them. The leading
+    // underscore keeps the UPDATE guard first among BEFORE UPDATE triggers.
     await runner.query(
       `CREATE TRIGGER _logic_function_grant_parity_update BEFORE UPDATE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${UPDATE_COLUMNS.map((c) => `'${c}'`).join(', ')});`,
     );
-    await runner.query(`CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard();`);
+    await runner.query(`CREATE TRIGGER _logic_function_grant_parity_delete BEFORE DELETE ON core.logic_function FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard();`);
+    await runner.query(`CREATE TRIGGER _logic_function_grant_parity_truncate BEFORE TRUNCATE ON core.logic_function FOR EACH STATEMENT EXECUTE FUNCTION core.owner_login_grant_parity_guard();`);
     await runner.query(`ALTER TABLE core.logic_function ENABLE ROW LEVEL SECURITY;`);
     await runner.query(`ALTER TABLE core.logic_function FORCE ROW LEVEL SECURITY;`);
     await runner.query(`REVOKE ALL ON core.logic_function FROM PUBLIC;`);
@@ -144,7 +147,7 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
   }
 
   /**
-   * Refuse to record the migration on drift: FORCE, owner, policies, CHECKs, the two grant-parity triggers (and no other),
+   * Refuse to record the migration on drift: FORCE, owner, policies, CHECKs, the three grant-parity triggers (and no other),
    * the RESTRICT foreign keys, grants, no BYPASSRLS on the runtime role.
    */
   private async verify(runner: QueryRunner): Promise<void> {
@@ -182,8 +185,8 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
     )) as Array<Record<string, number | boolean | string[] | null>>;
     if (
       check.forced !== true || check.policies !== 3 || check.delete_policies !== 0 || check.checks !== 9 || check.app_select !== true ||
-      JSON.stringify(check.parity_triggers) !== JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_update']) ||
-      check.triggers !== 2 || check.restrict_fks !== 2 ||
+      JSON.stringify(check.parity_triggers) !== JSON.stringify(['_logic_function_grant_parity_delete', '_logic_function_grant_parity_truncate', '_logic_function_grant_parity_update']) ||
+      check.triggers !== 3 || check.restrict_fks !== 2 ||
       check.app_table_insert || check.app_table_update || check.app_delete || check.app_truncate || check.app_references || check.app_trigger ||
       check.app_insert_source !== true || check.app_insert_id || check.app_insert_version || check.app_insert_deleted_at ||
       check.app_update_source !== true || check.app_update_id || check.app_update_org || check.app_update_workspace || check.app_update_owner ||

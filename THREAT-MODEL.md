@@ -15662,9 +15662,12 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
 - **What:** the new tenant table `core.logic_function` (migration LogicFunctionSchema1786724600000), with
   `GET/POST /rest/v1/logic-functions` and `GET/PATCH/DELETE /rest/v1/logic-functions/:id` (owner-only CRUD,
   optimistic version, confirmed soft delete). It also adds `GET /rest/v1/apps`, `/apps/standard` and `/apps/custom`
-  (counts and lists of the caller's resources). Storage only: nothing here executes a function. Trigger settings are
-  stored INERT: no route, schedule, listener or job reads them. `source` is never evaluated as JavaScript (be-runner
-  owns the expression interpreter).
+  (counts and lists of the caller's resources). Storage only: nothing here executes a function. Only the AI tool trigger
+  exists (`is_tool`; owner decision 2026-12-25 12:50). HTTP, Cron, Database event and Workflow action are "Coming soon":
+  any `triggers` setting is refused with a 400 and nothing is stored. The AI tool's `tool_input_schema` is DERIVED on
+  the server from the parsed program on every save, and a client-sent `toolInputSchema` or `aiTool` is a 400. `source`
+  is never evaluated as JavaScript (be-runner owns the expression interpreter). Read, write and run access are separate
+  policy classes behind one uniform-404 guard. An unknown or missing policy fails closed.
 - **Actor → action → consequence covered:**
   - another member of the same workspace (even a CEO) lists, reads, counts, searches, updates or deletes someone's
     function → 404 / zero rows / zero count. RLS on organisation + workspace + owner, the same predicate in every WHERE,
@@ -15680,13 +15683,23 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
     `createdAt` → 400 (`forbidNonWhitelisted`). Fields are mapped explicitly and never spread;
   - a timeout of 0, 901, 1.5, null or a string → 400 `LOGIC_FUNCTION_TIMEOUT_INVALID`, also on a direct service call;
     the DB CHECK enforces 1..900 too;
-  - an oversized or malformed source, guided spec, triggers or AI parameters, a control character in the source, or an
-    unknown nested key → 400. The DB CHECKs bound each to 16 KiB / 8 KiB / 10 parameters;
+  - an oversized or malformed source or guided spec, a source that does not parse (with line and column), more than 10
+    or badly named tool parameters, a control character or lone surrogate, or an unknown nested key → 400. The DB
+    CHECKs bound the source to 16,000 bytes and the guided spec and tool input schema to 8 KiB, and check the schema's
+    shape;
+  - a removed owner, or one who lost AI eligibility → their functions stop running and leave the AI tools on the next
+    request (`core.ai_actor_eligible()` in the port's run and tool-list SQL, the API gates and the write policies). The
+    rows are KEPT for audit;
   - concurrent creates racing past the 50-per-owner limit → serialised by a per-owner transaction advisory lock;
   - a stale save → 409 VERSION_CONFLICT;
   - a duplicate name → 409 NAME_TAKEN (live rows only);
-  - moving a row to another owner, workspace or organisation → impossible (no UPDATE grant on those columns; WITH CHECK).
-    No DELETE grant or policy for the runtime;
+  - moving a row to another owner, workspace or organisation → 42501 permission denied. This comes from the column
+    grant on crewflow_app, and from the BEFORE UPDATE grant-parity trigger under the owner login. The RLS WITH CHECK
+    backs both up. There is no DELETE grant or policy for the runtime. Under the owner login (which inherits crewflow's
+    DELETE and TRUNCATE), the per-STATEMENT BEFORE DELETE and BEFORE TRUNCATE parity triggers refuse both with 42501,
+    even when RLS leaves no row. Without them, TRUNCATE would wipe every tenant's rows, because RLS never filters it;
+  - a hard delete of the owner user or of the workspace → refused while a function row exists (FKs ON DELETE RESTRICT;
+    retention: never delete automatically);
   - the Apps inventory never counts another user's private functions. Permission flags and roles need `ROLE_VIEW` in
     the same transaction, otherwise `not_permitted`. AI skill and tool counts go through the existing AI gates.
     Views, view fields, page layouts and page-layout tabs are reported as `not_in_crewflow`; no count is invented.
@@ -15694,23 +15707,39 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   holds the actor, workspace, function id, version, outcome (and the changed field names on update), and never the
   source, name, description, inputs or outputs. The five actions are classified NOT_SHIPPED; the frozen outbox list
   is unchanged.
-- **OWNER-PENDING ASSUMPTION (permissions):** a function is private to its owner. Create, edit, test and run need
-  the existing AI gates, and there is no new permission flag.
-- **Owner questions:** retention of soft-deleted rows (today they go only with the user or workspace cascade); the
-  50-per-owner limit and the write throttle (20 per minute) are resource bounds, not product rules.
-- **SECURITY TRADE-OFF:** no owner-login grant-parity trigger on the new table. Under the owner login the runtime
-  could hard-delete or rewrite id / created_at of the CALLER'S OWN rows only; FORCE RLS still binds organisation +
-  workspace + owner. Recorded in the SQL draft for veto.
-- **SQL:** one new migration (table, 10 CHECKs, 3 indexes, owner crewflow, ENABLE + FORCE RLS, 3 policies,
-  column-level grants, post-condition). No existing object changed. Pending the owner's review.
+- **Owner decisions (2026-12-25 12:50, docs/OWNER-QUEUE.md):**
+  - permissions as built: private to the owner, the existing Workspace AI access, and no new flag;
+  - retention: soft-deleted rows and a removed owner's rows are kept for audit, with no purge job;
+  - limits: 50 per owner and 20 writes per minute.
+- **Residual (recorded, not a trade-off):** dead rows don't count toward the 50-per-owner limit, so one owner can grow
+  them (at most about 33 KB each) at the write throttle's pace.
+- **Security trade-offs:** none. The earlier "no grant-parity trigger" trade-off is withdrawn: the migration attaches
+  `_logic_function_grant_parity_update` (per row, with an allow-list), plus `_delete` and `_truncate` (per statement,
+  at the levels the canonical `grant-parity-guard-sql.ts` generates).
+- **SQL:** one new migration:
+  - a precondition that refuses to run without the parity guard;
+  - the table, with 9 CHECKs and RESTRICT FKs;
+  - 3 indexes;
+  - owner crewflow;
+  - the 3 parity triggers;
+  - ENABLE + FORCE RLS and 3 policies;
+  - column-level grants;
+  - a post-condition.
+
+  No existing object changed. Revision 2 is pending the owner's review.
 - **Tests:**
   - `logic-function.service.spec.ts`, `logic-function-access.spec.ts`, `logic-function-validation.spec.ts`,
     `logic-function.repository.spec.ts`, `logic-function-migration.spec.ts` and `apps-inventory.service.spec.ts`
     (unit, mocks): the denials above;
-  - `logic-function-rls.integration.spec.ts` (real PostgreSQL; written, not yet run, because no test database was
-    approved): zero rows without context, for another member, for the same owner bound to another workspace and for
-    another organisation; no owner move; no DELETE; the CHECKs; a user who loses eligibility can still read their own
-    rows but can neither insert nor update.
+  - `logic-function-rls.integration.spec.ts` (real PostgreSQL, owner-login cluster), which checks:
+    - zero rows without context, for another member, for the same owner bound to another workspace and for another
+      organisation;
+    - no owner move (permission denied);
+    - no DELETE;
+    - the CHECKs;
+    - the RESTRICT FKs and the parity trigger pair;
+    - a user who loses eligibility keeps the row and can read it at table level, but cannot insert or update, and the
+      port's findOwned and listAiTools return nothing.
 - **Review (security-reviewer, 2026-12-25):** 0 Critical / High / Medium. Low items fixed:
   - validation problems are capped at 20, and unknown nested keys give one problem on the parent without echoing the
     key;
@@ -15718,7 +15747,7 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - only a 42501 on `logic_function` maps to the 404;
   - the changed-field diff is key-order independent.
 
-  Open (owner): retention of soft-deleted rows.
+  The retention question it raised is now decided by the owner (keep records).
 
 ## 2026-12-25 — Apps / New function, lane be-runner: the logic-function runner parses and interprets, it never executes code (branch feat/apps-be-runner; server only, no SQL, no DB, no new route)
 
