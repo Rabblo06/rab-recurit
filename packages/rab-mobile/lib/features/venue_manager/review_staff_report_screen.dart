@@ -497,7 +497,15 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
                         key: const Key('save-performance-review'),
                         label: 'Save review',
                         busy: _saving,
-                        onPressed: locked || _busy ? null : _saveReview,
+                        // Saving a review needs review.create (server).
+                        onPressed:
+                            locked ||
+                                _busy ||
+                                !context
+                                    .read<VenueManagerProvider>()
+                                    .allows('review.create')
+                            ? null
+                            : _saveReview,
                       ),
                     ),
                   ],
@@ -867,9 +875,10 @@ class _ReviewTabState extends State<_ReviewTab> {
   bool _loading = true, _editable = false;
   String? _error, _savedBy;
 
-  /// The review read is guarded by `review.create` on the server: without it
-  /// the tab is not offered and nothing is read (a 403 there would otherwise
-  /// count as a lost permission and close the whole screen on every open).
+  /// The review read and save are guarded by `review.create` on the server:
+  /// without it the tab says so, Save is disabled and nothing is read (a 403
+  /// there would otherwise count as a lost permission and close the whole
+  /// screen on every open).
   late final bool _permitted = context.read<VenueManagerProvider>().allows(
     'review.create',
   );

@@ -16,6 +16,7 @@ import 'package:rab_staff/features/venue_manager/shift_report_screen.dart';
 import 'package:rab_staff/features/venue_manager/shift_staff_screens.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
+import 'package:rab_staff/features/venue_manager/report_ui.dart';
 import 'package:rab_staff/features/venue_manager/sent_shift.dart';
 import 'package:rab_staff/features/venue_manager/sent_shifts_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
@@ -693,6 +694,15 @@ void main() {
       expect(
         find.byKey(const Key('staff-review-not-permitted')),
         findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<ReportButton>(
+              find.byKey(const Key('save-performance-review')),
+            )
+            .onPressed,
+        isNull,
+        reason: 'no dead Save button without review.create',
       );
       expect(p.error, isNull);
       expect(p.events, isNotEmpty);
