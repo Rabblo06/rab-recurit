@@ -269,7 +269,7 @@ function Editor({
       return 'settings';
     }
     if (!Number.isInteger(t) || t < LOGIC_FUNCTION_LIMITS.timeoutMinSeconds || t > LOGIC_FUNCTION_LIMITS.timeoutMaxSeconds) {
-      setError('Set the timeout to a whole number of seconds between 1 and 900.');
+      setError('Set the timeout to a whole number between 1 and 900 seconds.');
       return 'settings';
     }
     if (draft.triggers.http.enabled && !LOGIC_FUNCTION_HTTP_PATH_PATTERN.test(draft.triggers.http.path)) {
