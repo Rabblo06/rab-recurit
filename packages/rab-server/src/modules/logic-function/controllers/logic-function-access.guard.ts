@@ -9,7 +9,7 @@ import {
   LogicFunctionReadAccessPolicy,
   LogicFunctionRunAccessPolicy,
   LogicFunctionWriteAccessPolicy,
-} from '../policies/logic-function-access.policies';
+} from '../logic-function-permission/policies/logic-function-access.policies';
 
 /**
  * Layer 1 of every `/rest/v1/logic-functions…` route, declarative: `@UseGuards(JwtAuthGuard, LogicFunctionAccessGuard)` on

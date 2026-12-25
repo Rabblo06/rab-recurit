@@ -1,9 +1,9 @@
 import { Injectable, SetMetadata } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
-import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
-import { LogicFunctionActor } from '../contract/logic-function.contract';
-import { LogicFunctionAccessService } from '../services/logic-function-access.service';
+import { AuthContext } from '../../../../engine/core-modules/tenant/auth-context.interface';
+import { LogicFunctionActor } from '../../contract/logic-function.contract';
+import { LogicFunctionAccessService } from '../../services/logic-function-access.service';
 
 /**
  * The three access policies of logic functions. Twenty's resolver declares a READ, a WRITE and a run ("workflows") access

@@ -13,7 +13,7 @@ import {
   LogicFunctionReadAccessPolicy,
   LogicFunctionRunAccessPolicy,
   LogicFunctionWriteAccessPolicy,
-} from '../policies/logic-function-access.policies';
+} from '../logic-function-permission/policies/logic-function-access.policies';
 import { LogicFunctionAccessService } from '../services/logic-function-access.service';
 
 const CTX: AuthContext = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a', role: '', sessionId: 'sid-a' };

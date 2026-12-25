@@ -7,7 +7,7 @@ import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.in
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { LOGIC_FUNCTION_WRITE_THROTTLE } from '../constants/logic-function.constants';
 import { CreateLogicFunctionDto, DeleteLogicFunctionDto, ListLogicFunctionsQueryDto, UpdateLogicFunctionDto } from '../dto/logic-function.dto';
-import { LogicFunctionPolicy } from '../policies/logic-function-access.policies';
+import { LogicFunctionPolicy } from '../logic-function-permission/policies/logic-function-access.policies';
 import { LogicFunctionService } from '../services/logic-function.service';
 import { LogicFunctionAccessGuard } from './logic-function-access.guard';
 

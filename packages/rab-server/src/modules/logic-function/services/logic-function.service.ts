@@ -24,7 +24,7 @@ import {
   LogicFunctionNotFoundException,
   LogicFunctionVersionConflictException,
 } from '../exceptions/logic-function.exceptions';
-import { LogicFunctionReadAccessPolicy, LogicFunctionWriteAccessPolicy } from '../policies/logic-function-access.policies';
+import { LogicFunctionReadAccessPolicy, LogicFunctionWriteAccessPolicy } from '../logic-function-permission/policies/logic-function-access.policies';
 import { LogicFunctionRunnerService } from '../runner/logic-function-runner.service';
 import { LogicFunctionParse, normaliseSearch, validateCreate, validateUpdate } from './logic-function-validation';
 import { LogicFunctionRepository } from './logic-function.repository';

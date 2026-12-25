@@ -15,7 +15,7 @@ import {
   LogicFunctionReadAccessPolicy,
   LogicFunctionRunAccessPolicy,
   LogicFunctionWriteAccessPolicy,
-} from './policies/logic-function-access.policies';
+} from './logic-function-permission/policies/logic-function-access.policies';
 
 /**
  * Settings → Apps and its Custom → Logic functions (owner prompt 2026-12-25). be-core: storage, CRUD, versioning, owner
