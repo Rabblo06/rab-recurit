@@ -134,11 +134,23 @@ describeIfDb('core.logic_function RLS (integration)', () => {
     await expect(as(a, (m) => insert(m, a, { name: 'dup-name' }))).resolves.toHaveLength(1); // a deleted name is reusable
   });
 
-  it('a user who is not AI-eligible (not CEO / current Initial Manager) cannot write a function, even their own', async () => {
+  it('a user who LOSES AI eligibility keeps read access to their own rows but can neither insert nor update one', async () => {
     const a = await ceo('lf-rls-eligible');
-    const b = await factory.createInternalManager({ id: a.organisationId } as never, { permissions: 'production' });
-    const [{ eligible }] = await as(b, (m) => m.query(`SELECT core.ai_actor_eligible() AS eligible`));
-    if (eligible) return; // the fixture made B the Initial Manager: nothing to prove here
-    await expect(as(b, (m) => insert(m, b))).rejects.toThrow(/row-level security/);
+    const [{ id }] = await as(a, (m) => insert(m, a));
+    // Deterministic: archive the CEO's manager profile (admin connection), so core.ai_actor_eligible() is false for A.
+    await admin.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1 AND organisation_id = $2`, [a.userId, a.organisationId]);
+    const [{ eligible }] = await as(a, (m) => m.query(`SELECT core.ai_actor_eligible() AS eligible`));
+    expect(eligible).toBe(false);
+    await expect(as(a, (m) => m.query(`SELECT id FROM core.logic_function WHERE id = $1`, [id]))).resolves.toHaveLength(1);
+    await expect(as(a, (m) => insert(m, a))).rejects.toThrow(/row-level security/);
+    await expect(as(a, (m) => m.query(`UPDATE core.logic_function SET description = 'x' WHERE id = $1`, [id]))).rejects.toThrow(/row-level security/);
+  });
+
+  it('the SAME owner bound to another workspace reads zero rows and cannot update', async () => {
+    const a = await ceo('lf-rls-workspace');
+    const [{ id }] = await as(a, (m) => insert(m, a));
+    const elsewhere = { ...a, workspaceId: randomUUID() };
+    await expect(as(elsewhere, (m) => m.query(`SELECT id FROM core.logic_function`))).resolves.toHaveLength(0);
+    expect(await as(elsewhere, (m) => m.query(`UPDATE core.logic_function SET description = 'x' WHERE id = $1 RETURNING id`, [id]))).toEqual([[], 0]);
   });
 });

@@ -117,7 +117,7 @@ describe('logic function validation: mode decides which program is saved', () =>
 
   it('guided spec is an exact allow-list with bounded values', () => {
     expect(problemsOf(() => validateCreate({ name: 'x1', mode: 'guided', guided: { ...guided, sql: 'DROP TABLE' } as never })).problems[0]).toMatchObject({
-      field: 'guided.sql',
+      field: 'guided',
       code: 'UNKNOWN_FIELD',
     });
     expect(problemsOf(() => validateCreate({ name: 'x1', mode: 'guided', guided: { ...guided, limit: 26 } })).problems[0]!.field).toBe('guided.limit');
@@ -161,11 +161,28 @@ describe('logic function validation: triggers are inert settings with exact shap
   it('an unknown key anywhere is a problem, never dropped (organisationId, a callback URL, __proto__)', () => {
     const t = triggers();
     t.http.callbackUrl = 'https://evil.example';
-    expect(problemsOf(() => validateCreate(base({ triggers: t }))).problems[0]).toMatchObject({ field: 'triggers.http.callbackUrl', code: 'UNKNOWN_FIELD' });
+    expect(problemsOf(() => validateCreate(base({ triggers: t }))).problems[0]).toMatchObject({ field: 'triggers.http', code: 'UNKNOWN_FIELD' });
     const t2 = { ...triggers(), organisationId: 'x' };
-    expect(problemsOf(() => validateCreate(base({ triggers: t2 }))).problems[0]!.field).toBe('triggers.organisationId');
+    expect(problemsOf(() => validateCreate(base({ triggers: t2 }))).problems[0]!.field).toBe('triggers');
     const polluted = JSON.parse('{"http":{"enabled":false,"method":"POST","path":"/a","requireAuth":true,"__proto__":{"admin":true}},"cron":{"enabled":false,"expression":"0 9 * * *"},"database":{"enabled":false,"object":"Shifts","event":"updated"},"workflow":{"enabled":false}}');
-    expect(problemsOf(() => validateCreate(base({ triggers: polluted }))).problems[0]!.field).toBe('triggers.http.__proto__');
+    expect(problemsOf(() => validateCreate(base({ triggers: polluted }))).problems[0]!.field).toBe('triggers.http');
+  });
+
+  it('never echoes the caller\'s key names and never grows with the input (one problem per object, at most 20 in all)', () => {
+    const t = triggers() as unknown as Record<string, Record<string, unknown>>;
+    for (let i = 0; i < 5000; i += 1) t.http![`k${i}`] = i;
+    const body = problemsOf(() => validateCreate(base({ triggers: t as never })));
+    expect(body.problems).toEqual([{ field: 'triggers.http', code: 'UNKNOWN_FIELD', message: expect.any(String) }]);
+    expect(JSON.stringify(body)).not.toContain('k4999');
+    const many = { name: 'x1', mode: 'guided', guided: { lookup: 'DROP;', dateFilter: 'x', nameFilter: 1, limit: 0 }, timeoutSeconds: 0, description: 1,
+      triggers: { http: 1, cron: 1, database: 1, workflow: 1 }, aiTool: { enabled: 1, parameters: Array.from({ length: 30 }, () => ({})) } };
+    expect(problemsOf(() => validateCreate(many as never)).problems.length).toBeLessThanOrEqual(20);
+  });
+
+  it('refuses an unpaired UTF-16 surrogate in text and in code (PostgreSQL jsonb would reject it as a 500)', () => {
+    expect(problemsOf(() => validateCreate(base({ description: 'bad \ud800 text' }))).problems[0]).toMatchObject({ field: 'description', code: 'INVALID_CHARACTERS' });
+    expect(problemsOf(() => validateCreate({ name: 'x1', mode: 'code', source: 'return 1; // \udc00' })).problems[0]).toMatchObject({ field: 'source', code: 'INVALID_CHARACTERS' });
+    expect(validateCreate(base({ description: 'emoji \ud83d\ude00 ok' })).description).toBe('emoji \ud83d\ude00 ok');
   });
 
   it('a missing trigger section or an unknown method is refused', () => {
@@ -205,6 +222,13 @@ describe('logic function validation: update diff and search', () => {
 
   it('an update that changes nothing reports no change', () => {
     expect(validateUpdate(stored(), { name: 'new-tool' }).changed).toEqual([]);
+  });
+
+  it('re-sending the stored triggers in another key order (jsonb reorders keys) is not a change', () => {
+    const s = stored();
+    const reordered = JSON.parse(JSON.stringify({ workflow: s.triggers.workflow, database: s.triggers.database, cron: s.triggers.cron,
+      http: { requireAuth: s.triggers.http.requireAuth, path: s.triggers.http.path, method: s.triggers.http.method, enabled: s.triggers.http.enabled } }));
+    expect(validateUpdate(s, { triggers: reordered }).changed).toEqual([]);
   });
 
   it('search is optional, bounded and lower-cased', () => {

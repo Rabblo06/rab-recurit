@@ -190,8 +190,14 @@ describe('LogicFunctionService: create', () => {
     dup.repository.insertTx.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('dup')), { driverError: { code: '23505', constraint: 'logic_function_owner_name_key' } }));
     await expect(dup.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE })).rejects.toBeInstanceOf(LogicFunctionNameTakenException);
     const rls = setup();
-    rls.repository.insertTx.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('rls')), { driverError: { code: '42501' } }));
+    rls.repository.insertTx.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('new row violates row-level security policy for table "logic_function"')), { driverError: { code: '42501' } }));
     await expect(rls.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE })).rejects.toBeInstanceOf(LogicFunctionNotFoundException);
+  });
+
+  it('a 42501 on ANOTHER table (e.g. the audit insert) is not disguised as Not found', async () => {
+    const s = setup();
+    s.repository.insertTx.mockRejectedValue(Object.assign(new QueryFailedError('INSERT', [], new Error('new row violates row-level security policy for table "audit_log"')), { driverError: { code: '42501' } }));
+    await expect(s.service.create(OWNER, { name: 'gross-pay', mode: 'code', source: SOURCE })).rejects.toBeInstanceOf(QueryFailedError);
   });
 
   it('an unrelated database error is not disguised', async () => {

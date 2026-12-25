@@ -15614,5 +15614,14 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     `logic-function.repository.spec.ts`, `logic-function-migration.spec.ts` and `apps-inventory.service.spec.ts`
     (unit, mocks): the denials above;
   - `logic-function-rls.integration.spec.ts` (real PostgreSQL; written, not yet run, because no test database was
-    approved): zero rows without context, for another member and for another organisation; no owner move; no DELETE;
-    the CHECKs; a non-eligible user cannot write.
+    approved): zero rows without context, for another member, for the same owner bound to another workspace and for
+    another organisation; no owner move; no DELETE; the CHECKs; a user who loses eligibility can still read their own
+    rows but can neither insert nor update.
+- **Review (security-reviewer, 2026-12-25):** 0 Critical / High / Medium. Low items fixed:
+  - validation problems are capped at 20, and unknown nested keys give one problem on the parent without echoing the
+    key;
+  - unpaired surrogates are refused (they would be a jsonb 500);
+  - only a 42501 on `logic_function` maps to the 404;
+  - the changed-field diff is key-order independent.
+
+  Open (owner): retention of soft-deleted rows.

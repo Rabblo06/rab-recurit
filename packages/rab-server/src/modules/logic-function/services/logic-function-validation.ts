@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'util';
+
 import {
   LOGIC_FUNCTION_AI_PARAMETER_NAME_PATTERN,
   LOGIC_FUNCTION_AI_PARAMETER_TYPES,
@@ -57,6 +59,8 @@ export const DEFAULT_LOGIC_FUNCTION_AI_TOOL: Readonly<LogicFunctionAiTool> = Obj
 const CONTROL = /[\u0000-\u001f\u007f\u2028\u2029]/;
 // eslint-disable-next-line no-control-regex
 const SOURCE_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+/** An unpaired UTF-16 surrogate: not valid Unicode, refused by PostgreSQL jsonb and silently replaced in text. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const LOOKUP = /^[a-z][a-z0-9_]{2,63}$/;
 const DATABASE_OBJECT = /^[A-Za-z][A-Za-z ]{0,39}$/;
 
@@ -65,19 +69,23 @@ const jsonBytes = (value: unknown) => utf8Bytes(JSON.stringify(value));
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 
+/** A response never grows with the input: at most this many problems are reported (the rest are dropped). */
+export const LOGIC_FUNCTION_MAX_PROBLEMS = 20;
+
 class Problems {
   readonly list: LogicFunctionProblem[] = [];
   add(field: string, code: string, message: string): void {
-    this.list.push({ field, code, message });
+    if (this.list.length < LOGIC_FUNCTION_MAX_PROBLEMS) this.list.push({ field, code, message });
   }
-  /** Exact key allow-list for a nested object; adds one problem per unknown or missing key. */
+  /**
+   * Exact key allow-list for a nested object. Unknown keys give ONE problem on the parent, without echoing the caller's
+   * key names (a body with thousands of keys must not amplify the response); each missing key is named (ours, bounded).
+   */
   keys(field: string, value: Record<string, unknown>, allowed: readonly string[]): boolean {
     let ok = true;
-    for (const key of Object.keys(value)) {
-      if (!allowed.includes(key)) {
-        this.add(`${field}.${key}`, 'UNKNOWN_FIELD', 'This field is not supported.');
-        ok = false;
-      }
+    if (Object.keys(value).some((key) => !allowed.includes(key))) {
+      this.add(field, 'UNKNOWN_FIELD', `Only these fields are supported: ${allowed.join(', ')}.`);
+      ok = false;
     }
     for (const key of allowed) {
       if (!(key in value)) {
@@ -106,7 +114,7 @@ class Problems {
       this.add(field, 'TOO_LONG', `Use at most ${max} characters.`);
       return false;
     }
-    if (CONTROL.test(value)) {
+    if (CONTROL.test(value) || LONE_SURROGATE.test(value)) {
       this.add(field, 'INVALID_CHARACTERS', 'Remove line breaks and control characters.');
       return false;
     }
@@ -145,7 +153,7 @@ function checkSource(p: Problems, value: unknown): string | undefined {
     p.add('source', 'TOO_LARGE', `Keep the code under ${LOGIC_FUNCTION_LIMITS.sourceMaxBytes} bytes.`);
     return undefined;
   }
-  if (SOURCE_FORBIDDEN.test(value)) {
+  if (SOURCE_FORBIDDEN.test(value) || LONE_SURROGATE.test(value)) {
     p.add('source', 'INVALID_CHARACTERS', 'Remove control characters from the code.');
     return undefined;
   }
@@ -364,7 +372,7 @@ export function validateUpdate(stored: LogicFunctionRecord, input: Omit<LogicFun
     triggers: triggers!,
     aiTool: aiTool!,
   };
-  const changed = (Object.keys(next) as Array<keyof LogicFunctionDefinition>).filter((k) => JSON.stringify(next[k]) !== JSON.stringify(stored[k]));
+  const changed = (Object.keys(next) as Array<keyof LogicFunctionDefinition>).filter((k) => !isDeepStrictEqual(next[k], stored[k])); // key-order independent (jsonb reorders keys)
   return { next, changed };
 }
 

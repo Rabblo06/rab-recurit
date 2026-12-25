@@ -189,7 +189,9 @@ export class LogicFunctionService {
       if (error instanceof QueryFailedError) {
         const pg = error.driverError as { code?: string; constraint?: string } | undefined;
         if (pg?.code === UNIQUE_VIOLATION && pg.constraint === LOGIC_FUNCTION_NAME_UNIQUE_INDEX) throw new LogicFunctionNameTakenException();
-        if (pg?.code === RLS_REFUSED) throw new LogicFunctionNotFoundException();
+        // Only a refusal ON THIS TABLE (RLS or column grant) is the uniform 404; any other 42501 (e.g. the audit insert) is a
+        // server fault and surfaces as one (500, logged by the global filter) instead of hiding behind "Not found".
+        if (pg?.code === RLS_REFUSED && /\blogic_function\b/.test(error.message)) throw new LogicFunctionNotFoundException();
       }
       throw error;
     }
