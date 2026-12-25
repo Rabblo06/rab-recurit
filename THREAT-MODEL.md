@@ -15562,3 +15562,29 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
+
+## 2026-12-25 — Realtime R2 + R3 client follow-up, iPhone: refresh ahead of `exp`, make-before-break, spread first retry (REFERENCES.md topic 2 (a)2–3; branch feat/realtime-r2-iphone; client only, no SQL, no server change)
+- **What changed (iPhone `RealtimeClient` / `APIClient` only):** at a jittered 60–120 s before the stream's access
+  token `exp`, the client refreshes the token through the EXISTING single-flight refresh (`SessionGate`: same
+  `/auth/refresh`, same rotation, never a second rotation of one refresh token), opens a second stream with the new
+  token, and closes the first once the second has sent its first line. After a clean server end, a `: reconnect` or a
+  5xx, the first retry is full jitter over 0–10 s; a 503 `Retry-After` is honoured (+0–20 %, clamped 1 s … 5 min); the
+  reconnect reconcile waits 0–2 s.
+- **How long an authenticated stream stays open:** unchanged per stream. The server still verifies each stream's own
+  Bearer token at connect and closes it within one 30 s heartbeat of THAT token's `exp`; revocation, idle/absolute
+  expiry and security-vector changes still close it within one heartbeat. The only new window is the overlap: for at
+  most one keepalive interval (25 s) two streams of the same client are open, both fully authenticated and both
+  re-checked. The new stream lives under the new token's `exp`, exactly as a reconnect after `exp` did before.
+- **Abuse cases considered:**
+  - refresh rejected (revoked / expired session) → the session ends through the usual expiry path (tokens wiped) and
+    the client stops: signed out stays signed out (test `testRejectedRefreshAheadEndsSignedOut`, `APIClient`
+    `testRejectedRefreshAheadEndsTheSession`);
+  - the per-user cap: never more than two of this client's streams at once (cap 3); a 429 on the second stream leaves
+    the first as it is, with no retry loop;
+  - a device clock far off: the token `exp` is read unverified for scheduling only (never an authorisation input); no
+    handover sooner than 30 s after a stream opened, at most one refresh-ahead per half token lifetime, so a wrong
+    clock cannot make a refresh loop; the server's close at `exp` and the ordinary reconnect cover everything else;
+  - a server or proxy writing `: reconnect` on every stream: it resets the backoff only on a stream up ≥ 5 s.
+- **Idle window:** the refresh-ahead is the same `/auth/refresh` request the 401-after-`exp` reconnect already sent
+  every ~15 minutes while a stream is open, so the number and kind of refreshes is unchanged.
+- **SQL:** none.

@@ -481,14 +481,17 @@ final class RealtimeClient: ObservableObject {
     private func scheduleHandover(from stream: LiveStream) -> Task<Void, Never>? {
         guard let expiry = stream.response.tokenExpiry else { return nil }
         let lifetime = expiry.lifetime > 0 ? expiry.lifetime : configuration.defaultTokenLifetime
-        // At most one refresh-ahead per half token lifetime, whatever the
-        // device clock says (a clock running ahead must never turn this into
-        // a refresh loop).
-        if let last = lastHandoverAttempt, now() - last < lifetime / 2 { return nil }
         let lead = configuration.handoverLeadMin + random() * (configuration.handoverLeadMax - configuration.handoverLeadMin)
         let remaining = min(expiry.expiresAt.timeIntervalSince(wallNow()), lifetime)
-        let delay = remaining - lead
+        var delay = remaining - lead
         guard delay >= configuration.minimumHandoverDelay else { return nil }
+        // At most one refresh-ahead per half token lifetime, whatever the
+        // device clock says (a clock running behind or ahead must never turn
+        // this into a refresh loop). Later than that is fine: the server
+        // then closes the stream at `exp` and the ordinary reconnect follows.
+        if let last = lastHandoverAttempt {
+            delay = max(delay, last + lifetime / 2 - now())
+        }
         let sleeper = self.sleeper
         return Task { @MainActor [weak self] in
             do {

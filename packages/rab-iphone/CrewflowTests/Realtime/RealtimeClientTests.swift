@@ -22,6 +22,9 @@ final class RealtimeClientTests: XCTestCase {
         reconciles = 0
     }
 
+    /// The wall clock R2 reads token expiries against (fixed; the virtual clock drives time).
+    private static let wall = Date(timeIntervalSince1970: 1_800_000_000)
+
     private func makeRealtime(_ transport: FakeRealtimeTransport, random: Double = 0.5) -> RealtimeClient {
         var configuration = RealtimeClient.Configuration()
         configuration.coalesce = 0
@@ -31,8 +34,27 @@ final class RealtimeClientTests: XCTestCase {
             configuration: configuration,
             sleeper: clock.sleeper,
             now: { clock.now },
-            random: { random }
+            random: { random },
+            wallNow: { Self.wall.addingTimeInterval(clock.now) }
         )
+    }
+
+    /// A 15-minute access token issued at the start of the virtual clock.
+    private static func expiry(remaining: TimeInterval = 900, lifetime: TimeInterval = 900) -> AccessTokenExpiry {
+        AccessTokenExpiry(expiresAt: wall.addingTimeInterval(remaining), lifetime: lifetime)
+    }
+
+    /// Keeps `stream` alive with keepalives while the virtual clock moves `seconds` forward.
+    private func advanceKeepingAlive(_ stream: FakeEventStream, _ seconds: TimeInterval) async {
+        var left = seconds
+        while left > 0 {
+            let step = min(20, left)
+            stream.keepalive()
+            await settle()
+            clock.advance(step)
+            await settle()
+            left -= step
+        }
     }
 
     private func start(_ client: RealtimeClient, identity: GenerationBox? = nil, userId: String? = RealtimeFixtures.userId) async {
@@ -184,7 +206,7 @@ final class RealtimeClientTests: XCTestCase {
         long.finish()
         await waitUntil { client.status == .waiting && transport.opens == 2 }
         XCTAssertEqual(client.attempt, 1, "75 s up: the backoff started over")
-        XCTAssertEqual(client.lastDelay, 0.75)
+        XCTAssertEqual(client.lastDelay, 5, "a first retry after the server ended the stream: 0.5 × 10 s (R3)")
     }
 
     // MARK: Lifecycle
@@ -221,8 +243,300 @@ final class RealtimeClientTests: XCTestCase {
         await waitUntil { client.status == .waiting && self.clock.pending == 1 }
         clock.advance(client.lastDelay ?? 0)
         await waitUntil { transport.opens == 2 && client.status == .connected }
+        // R3: the reconcile waits 0–2 s of jitter (random 0.5 → 1 s).
+        await waitUntil { self.clock.pending == 2 }
+        XCTAssertEqual(reconciles, 0)
+        clock.advance(1.01)
+        await waitUntil { self.reconciles == 1 }
         XCTAssertEqual(reconciles, 1, "events missed while down are reconciled from the API")
     }
+
+    // MARK: R3 client follow-up: spread the first retry, honour 503 Retry-After
+
+    func testFirstRetryAfterAServerEndIsFullJitterOverTenSeconds() async {
+        for (random, expected) in [(0.0, 0.0), (0.3, 3.0), (0.999, 9.99)] {
+            let stream = FakeEventStream()
+            let transport = FakeRealtimeTransport([.stream(stream)])
+            let client = makeRealtime(transport, random: random)
+            await start(client)
+            await waitUntil { client.status == .connected }
+            stream.finish() // a clean end of stream
+            await waitUntil { client.status == .waiting }
+            XCTAssertEqual(client.lastDelay ?? -1, expected, accuracy: 1e-9)
+            XCTAssertLessThan(client.lastDelay ?? 99, 10, "the window is [0, 10 s)")
+            client.stop()
+        }
+    }
+
+    func testA5xxFirstRetryIsFullJitterThenTheBackoffGrows() async {
+        let transport = FakeRealtimeTransport([.status(502), .status(500)])
+        let client = makeRealtime(transport, random: 0.3)
+        await start(client)
+        await waitUntil { client.status == .waiting && transport.opens == 1 && self.clock.pending == 1 }
+        XCTAssertEqual(client.lastDelay ?? -1, 3, accuracy: 1e-9, "0.3 × 10 s, not 0.5–1 s")
+        clock.advance(3)
+        await waitUntil { client.status == .waiting && transport.opens == 2 && self.clock.pending == 1 }
+        XCTAssertEqual(client.lastDelay ?? -1, 2 * 0.65, accuracy: 1e-9, "the second retry keeps the existing 1–2 s step")
+    }
+
+    func testANetworkFailureKeepsTheShortFirstRetry() async {
+        let transport = FakeRealtimeTransport([.failure(.offline)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .waiting }
+        XCTAssertEqual(client.lastDelay, 0.75)
+    }
+
+    func testA503HonoursRetryAfterPlusUpToTwentyPercent() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.status(503, retryAfter: "5"), .stream(stream)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .waiting && self.clock.pending == 1 }
+        XCTAssertEqual(client.lastDelay ?? -1, 5.5, accuracy: 1e-9, "5 s + 0.5 × 20 %")
+        clock.advance(5.4)
+        await settle()
+        XCTAssertEqual(transport.opens, 1, "not before Retry-After")
+        clock.advance(0.2)
+        await waitUntil { client.status == .connected && transport.opens == 2 }
+    }
+
+    func testThe503WaitStaysWithinRetryAfterAndTwentyPercentMore() async {
+        for (random, expected) in [(0.0, 5.0), (0.999, 5.999)] {
+            let transport = FakeRealtimeTransport([.status(503, retryAfter: "5")])
+            let client = makeRealtime(transport, random: random)
+            await start(client)
+            await waitUntil { client.status == .waiting }
+            XCTAssertEqual(client.lastDelay ?? -1, expected, accuracy: 1e-9)
+            client.stop()
+        }
+    }
+
+    func testRetryAfterIsClampedToOneSecondAndFiveMinutes() async {
+        for (header, expected) in [("0", 1.0), ("86400", 300.0)] {
+            let transport = FakeRealtimeTransport([.status(503, retryAfter: header)])
+            let client = makeRealtime(transport, random: 0)
+            await start(client)
+            await waitUntil { client.status == .waiting }
+            XCTAssertEqual(client.lastDelay, expected, "Retry-After \(header)")
+            client.stop()
+        }
+    }
+
+    func testA503WithoutRetryAfterIsAnOrdinary5xx() async {
+        let transport = FakeRealtimeTransport([.status(503)])
+        let client = makeRealtime(transport, random: 0.2)
+        await start(client)
+        await waitUntil { client.status == .waiting }
+        XCTAssertEqual(client.lastDelay ?? -1, 2, accuracy: 1e-9, "0.2 × 10 s full jitter")
+    }
+
+    func testRepeated503sNeverWaitLessThanTheBackoffReached() async {
+        let transport = FakeRealtimeTransport(Array(repeating: .status(503, retryAfter: "5"), count: 8))
+        let client = makeRealtime(transport, random: 0.999)
+        await start(client)
+        var delays: [TimeInterval] = []
+        for attempt in 1...7 {
+            await waitUntil { client.status == .waiting && transport.opens == attempt && self.clock.pending == 1 }
+            delays.append(client.lastDelay ?? 0)
+            clock.advance(client.lastDelay ?? 0)
+        }
+        XCTAssertGreaterThan(delays.last ?? 0, 29, "a long outage still reaches the 30 s cap, not 5–6 s forever")
+        XCTAssertTrue(delays.allSatisfy { $0 >= 5 }, "never shorter than Retry-After")
+    }
+
+    func testReconnectCommentIsAPlannedCloseNotAnError() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.failure(.offline), .failure(.offline), .stream(stream)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .waiting && transport.opens == 1 && self.clock.pending == 1 }
+        clock.advance(0.75)
+        await waitUntil { client.status == .waiting && transport.opens == 2 && self.clock.pending == 1 }
+        clock.advance(1.5)
+        await waitUntil { client.status == .connected && transport.opens == 3 }
+        stream.send(": connected")
+        stream.send("")
+        await advanceKeepingAlive(stream, 10)
+        stream.send(": reconnect")
+        stream.send("")
+        stream.finish()
+        await waitUntil { client.status == .waiting }
+        XCTAssertEqual(events.items, [], "a comment is never an event")
+        XCTAssertNotEqual(client.status, .stopped, "never treated as an ended session")
+        XCTAssertEqual(client.attempt, 1, "a planned close does not grow the backoff")
+        XCTAssertEqual(client.lastDelay ?? -1, 5, accuracy: 1e-9, "a first retry over 0–10 s, not the grown 2–4 s step")
+    }
+
+    func testReconnectCommentOnAStreamThatDidNotHoldStillBacksOff() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.failure(.offline), .stream(stream)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .waiting && self.clock.pending == 1 }
+        clock.advance(0.75)
+        await waitUntil { client.status == .connected && transport.opens == 2 }
+        stream.send(": reconnect")
+        stream.send("")
+        stream.finish()
+        await waitUntil { client.status == .waiting }
+        XCTAssertEqual(client.attempt, 2, "a `: reconnect` at once on every stream cannot hold the backoff down")
+    }
+
+    func testReconcileAfterAReconnectIsJittered() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first), .stream(second)])
+        let client = makeRealtime(transport, random: 0.75)
+        await start(client)
+        await waitUntil { client.status == .connected }
+        first.finish()
+        await waitUntil { client.status == .waiting && self.clock.pending == 1 }
+        clock.advance(client.lastDelay ?? 0)
+        await waitUntil { transport.opens == 2 && client.status == .connected && self.clock.pending == 2 }
+        clock.advance(1.4) // 0.75 × 2 s = 1.5 s
+        await settle()
+        XCTAssertEqual(reconciles, 0, "not before the jitter")
+        clock.advance(0.2)
+        await waitUntil { self.reconciles == 1 }
+    }
+
+    // MARK: R2 make-before-break
+
+    func testHandoverRefreshesThenOpensTheNewStreamBeforeClosingTheOld() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .stream(second, expiry: Self.expiry(remaining: 1800))])
+        let client = makeRealtime(transport, random: 0.5) // lead 90 s → the handover at 810 s
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        XCTAssertTrue(clock.requested.contains(810), "60–120 s before exp (random 0.5 → 90 s)")
+
+        await advanceKeepingAlive(first, 800)
+        XCTAssertEqual(transport.refreshes, 0, "nothing before the jittered moment")
+        await advanceKeepingAlive(first, 10)
+        await waitUntil { transport.opens == 2 && client.openStreams == 2 }
+        XCTAssertEqual(transport.refreshes, 1, "the existing single-flight refresh, once, before the new stream")
+        XCTAssertFalse(first.isTerminated, "make before break: the old stream stays until the new one is live")
+
+        second.send(": connected")
+        second.send("")
+        await waitUntil { first.isTerminated && client.openStreams == 1 }
+        XCTAssertEqual(client.handovers, 1)
+        XCTAssertEqual(client.maxOpenStreams, 2, "never more than two of this client's streams (the per-user cap is 3)")
+        XCTAssertEqual(client.status, .connected)
+        XCTAssertEqual(reconciles, 0, "no gap: the old stream was live until the new one was")
+        // The new stream arms its own next handover (remaining capped at the 900 s lifetime, minus the 90 s lead).
+        await waitUntil { self.clock.requested.filter { $0 == 810 }.count == 2 }
+
+        // Events now come from the new stream.
+        second.event(RealtimeFixtures.envelope(type: "offer.sent"), id: "h1", type: "offer.sent")
+        await waitUntil { self.events.items == ["offer.sent"] }
+    }
+
+    func testHandoverRefusedByTheCapKeepsTheCurrentStream() async {
+        let first = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .status(429, retryAfter: "30")])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 820)
+        await waitUntil { transport.opens == 2 }
+        await settle()
+        XCTAssertFalse(first.isTerminated, "a refused second stream leaves the first as it is")
+        XCTAssertEqual(client.openStreams, 1)
+        XCTAssertEqual(client.status, .connected)
+        await advanceKeepingAlive(first, 60)
+        XCTAssertEqual(transport.opens, 2, "no handover retry loop")
+    }
+
+    func testRejectedRefreshAheadEndsSignedOut() async {
+        let first = FakeEventStream()
+        let transport = FakeRealtimeTransport(
+            [.stream(first, expiry: Self.expiry())],
+            refreshResults: [.unauthorized(message: APIMessages.sessionExpired)]
+        )
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 820)
+        await waitUntil { client.status == .stopped }
+        XCTAssertEqual(transport.opens, 1, "no new stream for an ended session")
+        await waitUntil { first.isTerminated }
+        clock.advance(3600)
+        await settle()
+        XCTAssertEqual(transport.opens, 1, "signed out stays signed out")
+    }
+
+    func testRefreshAheadFailingOnTheNetworkKeepsTheStream() async {
+        let first = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry())], refreshResults: [.offline])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 820)
+        await waitUntil { transport.refreshes == 1 }
+        await settle()
+        XCTAssertEqual(transport.opens, 1)
+        XCTAssertFalse(first.isTerminated, "the server still closes it at exp; the ordinary reconnect follows")
+        XCTAssertEqual(client.status, .connected)
+    }
+
+    func testANewStreamThatNeverSpeaksIsGivenUpAndTheOldOneKept() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .stream(second)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 810)
+        await waitUntil { transport.opens == 2 }
+        await advanceKeepingAlive(first, 30) // one keepalive interval with no first line
+        await waitUntil { second.isTerminated }
+        XCTAssertFalse(first.isTerminated)
+        XCTAssertEqual(client.openStreams, 1)
+        XCTAssertEqual(client.handovers, 0)
+    }
+
+    func testNoHandoverWhenTheTokenIsAlreadyTooCloseToExpiry() async {
+        let first = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry(remaining: 100))])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 1 }
+        await advanceKeepingAlive(first, 200)
+        XCTAssertEqual(transport.refreshes, 0, "the server's close at exp and the ordinary reconnect take over")
+    }
+
+    func testAClockFarAheadNeverTriggersAnEarlyRefresh() async {
+        // A device clock 14 min ahead: every token looks almost expired, so no handover is armed at all.
+        let streams = (0..<4).map { _ in FakeEventStream() }
+        let transport = FakeRealtimeTransport(streams.map { .stream($0, expiry: Self.expiry(remaining: 60)) })
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected }
+        await advanceKeepingAlive(streams[0], 300)
+        XCTAssertEqual(transport.refreshes, 0)
+    }
+
+    func testAQuietOldStreamAtHandoverReconciles() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .stream(second)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 785) // the last keepalive at 780 s
+        clock.advance(25) // the handover at 810 s finds the old stream silent for 30 s (> one keepalive); the watchdog is due at 830 s
+        await waitUntil { transport.opens == 2 }
+        second.send(": connected")
+        second.send("")
+        await waitUntil { first.isTerminated && client.handovers == 1 }
+        clock.advance(2)
+        await waitUntil { self.reconciles == 1 }
+    }
+
+    // MARK: Identity
 
     func testIdentityChangeStopsAndDropsEvents() async {
         let first = FakeEventStream()
@@ -401,5 +715,72 @@ final class RealtimeClientTests: XCTestCase {
         }
         XCTAssertNil(tokens.accessToken(), "the usual expiry path wiped the session")
     }
-}
 
+    // MARK: R2 refresh ahead and token expiry
+
+    private static func jwt(exp: TimeInterval, iat: TimeInterval?) -> String {
+        func b64(_ text: String) -> String {
+            Data(text.utf8).base64EncodedString()
+                .replacingOccurrences(of: "=", with: "")
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+        }
+        let payload = iat.map { #"{"sub":"u","exp":\#(Int(exp)),"iat":\#(Int($0))}"# } ?? #"{"sub":"u","exp":\#(Int(exp))}"#
+        return b64(#"{"alg":"HS256","typ":"JWT"}"#) + "." + b64(payload) + ".sig"
+    }
+
+    func testAccessTokenExpiryReadsExpAndLifetime() {
+        let expiry = AccessTokenExpiry.read(Self.jwt(exp: 2_000_000_900, iat: 2_000_000_000))
+        XCTAssertEqual(expiry?.expiresAt, Date(timeIntervalSince1970: 2_000_000_900))
+        XCTAssertEqual(expiry?.lifetime, 900)
+        XCTAssertEqual(AccessTokenExpiry.read(Self.jwt(exp: 2_000_000_900, iat: nil))?.lifetime, 0)
+        XCTAssertNil(AccessTokenExpiry.read("ACCESS"))
+        XCTAssertNil(AccessTokenExpiry.read("a.b.c"))
+        XCTAssertNil(AccessTokenExpiry.read(nil))
+    }
+
+    func testStreamCarriesTheExpiryOfTheTokenItWasOpenedWith() async throws {
+        let (client, tokens) = makeClient()
+        let token = Self.jwt(exp: 2_000_000_900, iat: 2_000_000_000)
+        try tokens.store(accessToken: token, refreshToken: "R")
+        URLProtocolStub.server.setHandler { _ in
+            StubResponse(status: 200, headers: ["Content-Type": "text/event-stream"], body: Data(": connected\n\n".utf8))
+        }
+        let opened = try await client.openEventStream("/realtime/stream")
+        XCTAssertEqual(opened.tokenExpiry?.expiresAt, Date(timeIntervalSince1970: 2_000_000_900))
+        opened.close()
+    }
+
+    func testRefreshAheadUsesTheOneSharedRefresh() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "OLD", refreshToken: "R")
+        URLProtocolStub.server.setHandler { request in
+            if (request.url?.path ?? "").hasSuffix("/auth/refresh") { return .fixture("auth_refresh") }
+            return .empty(204)
+        }
+        try await client.refreshAccessTokenAhead()
+        XCTAssertEqual(URLProtocolStub.server.requests(to: "/auth/refresh").count, 1, "the existing refresh, through SessionGate's single flight")
+        XCTAssertEqual(tokens.accessToken(), "access-token-2")
+    }
+
+    func testRefreshAheadSkipsWhenTheStoredTokenIsAlreadyFresh() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: Self.jwt(exp: Date().timeIntervalSince1970 + 3600, iat: Date().timeIntervalSince1970), refreshToken: "R")
+        URLProtocolStub.server.setHandler { _ in .empty(204) }
+        try await client.refreshAccessTokenAhead()
+        XCTAssertEqual(URLProtocolStub.server.requests(to: "/auth/refresh").count, 0)
+    }
+
+    func testRejectedRefreshAheadEndsTheSession() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "OLD", refreshToken: "R")
+        URLProtocolStub.server.setHandler { _ in .json(401, #"{"statusCode":401,"message":"Unauthorized"}"#) }
+        do {
+            try await client.refreshAccessTokenAhead()
+            XCTFail("expected the session to end")
+        } catch {
+            XCTAssertEqual((error as? APIError)?.endsSession, true)
+        }
+        XCTAssertNil(tokens.accessToken(), "the usual expiry path wiped the session")
+    }
+}
