@@ -97,7 +97,13 @@ class AppShellState extends State<AppShell>
     Object? badgeFailure;
     await Future.wait([
       offers.load(silent: true, background: background, joinInFlight: true),
-      attendance.refreshActive(silent: true, background: background),
+      attendance.refreshActive(
+        silent: true,
+        background: background,
+        // F4: an automatic run shares a read already in flight; a visible or
+        // manual run (the person's) sends its own, unmarked.
+        joinInFlight: background,
+      ),
       if (badge != null)
         badge
             .pollUnreadCount(background: background)

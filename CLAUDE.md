@@ -378,6 +378,25 @@ yarn test    # nx run-many test
   so a skipped suite counts as a pass only when its files did not change.
   A green push run on main tests only the last push's diff. A batch of
   merges is proven by the batch PR's run, not by the final main run.
+- **`ci-e2e gate` on a PR proves the live e2e in Chrome only** (owner
+  decision 2026-12-24, plan §6g; THREAT-MODEL.md 2026-12-25 entry). Firefox
+  and Safari (WebKit) run on every push to `main`, nightly
+  (`ci-e2e-cross-browser.yaml`), before every release (`publish-image.yaml`
+  refuses a commit without a green three-browser run) and on PRs labelled
+  `e2e-all-browsers` — use that label for sign-in, cookies, the edge Worker,
+  file downloads, PDFs or the realtime client. This is the only loosened
+  check; nothing else is skipped or narrowed.
+
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Chrome-only live e2e on PRs.
+  Risk:       a Firefox- or Safari-only break can reach main and is caught
+              within one push or one night.
+  Mitigation: three browsers on main, nightly and before release, plus the
+              e2e-all-browsers label.
+  Reversal:   restore the three-browser install and projects on PRs
+              (ci-e2e.yaml: `browsers: all` for every event).
+  ```
 
 ## Conventions
 
