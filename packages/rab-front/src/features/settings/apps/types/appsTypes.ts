@@ -2,31 +2,10 @@
  * Settings → Apps: the client view of the server contract.
  *
  * Mirrors `packages/rab-server/src/modules/logic-function/contract/logic-function.contract.ts` (be-core) and
- * `runner/runner.contract.ts` (be-runner). These are types and display limits only. Every rule is enforced again on the
+ * `runner/runner.contract.ts` (be-runner). These are types only (the display limits are in constants/appsConstants.ts). Every rule is enforced again on the
  * server, which is the authority. A contract change on the server is announced to this lane and copied here in the
  * same pull request.
  */
-
-export const LOGIC_FUNCTION_LIMITS = Object.freeze({
-  nameMaxChars: 48,
-  descriptionMaxChars: 300,
-  sourceMaxBytes: 16_384,
-  timeoutMinSeconds: 1,
-  timeoutMaxSeconds: 900,
-  timeoutDefaultSeconds: 300,
-  httpPathMaxChars: 180,
-  cronExpressionMaxChars: 100,
-  guidedNameFilterMaxChars: 80,
-  guidedResultLimitMax: 25,
-  maxPerOwner: 50,
-  searchMaxChars: 80,
-  /** The Test input limit (be-exec LOGIC_FUNCTION_MAX_INPUT_BYTES, UTF-8 bytes). */
-  inputMaxBytes: 8_192,
-});
-
-export const LOGIC_FUNCTION_NAME_PATTERN = /^[a-z][a-z0-9-]{1,47}$/;
-export const LOGIC_FUNCTION_HTTP_PATH_PATTERN = /^\/[\w-]+(?:\/[\w-]+)*$/;
-export const LOGIC_FUNCTION_CRON_PATTERN = /^[\d*,/-]+(?:\s+[\d*,/-]+){4}$/;
 
 export type LogicFunctionMode = 'code' | 'guided';
 export type LogicFunctionHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -34,9 +13,8 @@ export type LogicFunctionDatabaseEvent = 'created' | 'updated' | 'deleted';
 export type LogicFunctionAiParameterType = 'string' | 'number' | 'integer' | 'boolean' | 'date';
 export type LogicFunctionGuidedDateFilter = 'today' | 'tomorrow';
 export type LogicFunctionTriggerKey = 'http' | 'cron' | 'database' | 'ai' | 'workflow';
-
-export const HTTP_METHODS: readonly LogicFunctionHttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
-export const DATABASE_EVENTS: readonly LogicFunctionDatabaseEvent[] = ['created', 'updated', 'deleted'];
+/** The four tabs of the function editor (tabs/: one file per tab). */
+export type LogicFunctionEditorTab = 'editor' | 'settings' | 'test' | 'triggers';
 
 export interface LogicFunctionGuidedSpec {
   lookup: string;
@@ -174,22 +152,4 @@ export interface PermittedLookup {
   name: string;
   label: string;
   summary: string;
-}
-
-/**
- * The lookups a logic function may read (be-exec `LOGIC_FUNCTION_LOOKUPS`): a UI mirror only, used to offer the right
- * Guided choices. The server decides every run (the lookup's flag, its arguments, its declared fields).
- */
-export const GUIDED_LOOKUPS: Readonly<Record<string, { label: string; nameFilter: boolean; limit: boolean }>> = {
-  find_shifts: { label: 'List shifts', nameFilter: true, limit: true },
-  list_unfilled_shifts: { label: 'Unfilled shifts', nameFilter: true, limit: true },
-  get_fill_rate: { label: 'Fill rate', nameFilter: false, limit: false },
-  get_rota_coverage_gaps: { label: 'Coverage gaps', nameFilter: true, limit: true },
-  get_venue_summary: { label: 'Venue summary', nameFilter: true, limit: false },
-  get_staff_availability: { label: 'Staff availability (counts)', nameFilter: false, limit: false },
-};
-
-/** The AI tool name the registry gives a saved function (contract `logicFunctionToolName`). */
-export function logicFunctionToolName(name: string): string {
-  return `fn_${name.replace(/-/g, '_')}`;
 }

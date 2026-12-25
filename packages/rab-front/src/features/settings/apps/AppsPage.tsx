@@ -20,9 +20,10 @@ import {
 } from '@tabler/icons-react';
 
 import { getApiErrorCode } from '../../../shared/lib/apiError';
-import { APPS_ROOT, AppsSearch, AppsSection, AppsShell, AppsTable, FunctionUnavailable, matches, type AppsRow } from './AppsChrome';
+import { AppsSearch, AppsSection, AppsShell, AppsTable, FunctionUnavailable, matches, type AppsRow } from './components/AppsChrome';
+import { APPS_ROOT } from './constants/appsConstants';
 import { appsApi, appsKeys } from './appsApi';
-import type { AppsStandardResource, AppsStandardResourceKey, LogicFunctionSummaryView, LogicFunctionTriggerKey } from './appsTypes';
+import type { AppsStandardResource, AppsStandardResourceKey, LogicFunctionSummaryView, LogicFunctionTriggerKey } from './types/appsTypes';
 import LogicFunctionEditor from './LogicFunctionEditor';
 import './apps.css';
 

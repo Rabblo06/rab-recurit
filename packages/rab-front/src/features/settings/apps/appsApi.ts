@@ -8,8 +8,8 @@ import type {
   LogicFunctionTestResult,
   LogicFunctionView,
   PermittedLookup,
-} from './appsTypes';
-import { GUIDED_LOOKUPS } from './appsTypes';
+} from './types/appsTypes';
+import { GUIDED_LOOKUPS } from './constants/appsConstants';
 
 /**
  * Settings → Apps REST client (`rest/v1`, the base the shared client adds). Identity, organisation and workspace come

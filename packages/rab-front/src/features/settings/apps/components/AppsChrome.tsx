@@ -2,9 +2,9 @@ import { Fragment, useId, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { IconChevronRight, IconCode, IconSearch, IconX, type Icon as TablerIcon } from '@tabler/icons-react';
 
-import { PageSlot, usePageSlots } from '../../../shared/page-slots';
+import { PageSlot, usePageSlots } from '../../../../shared/page-slots';
+import { APPS_ROOT } from '../constants/appsConstants';
 
-export const APPS_ROOT = '/settings/apps';
 
 /** Case-insensitive "contains"; the server already limited the rows to what this user may see. */
 export const matches = (text: string, query: string) => text.toLowerCase().includes(query.trim().toLowerCase());

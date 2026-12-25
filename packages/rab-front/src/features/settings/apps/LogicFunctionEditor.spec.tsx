@@ -2,7 +2,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-import LogicFunctionEditor, { declaredParameters, nextName } from './LogicFunctionEditor';
+import LogicFunctionEditor from './LogicFunctionEditor';
+import { declaredParameters, nextName } from './utils/logicFunctionDraft';
 
 jest.mock('../../../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn() } }));
 // eslint-disable-next-line @typescript-eslint/no-require-imports
