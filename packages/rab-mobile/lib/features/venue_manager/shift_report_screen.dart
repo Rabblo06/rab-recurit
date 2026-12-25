@@ -181,14 +181,16 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
       );
       if (mounted) setState(() => _report = r);
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(
-            e,
-            fallback: 'Could not load this report.',
-          ),
-        );
+      if (!mounted) return;
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (context.read<VenueManagerProvider>().permissionLost(e)) {
+        setState(() => _report = null);
+        return;
       }
+      setState(
+        () =>
+            _error = userMessageFor(e, fallback: 'Could not load this report.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }

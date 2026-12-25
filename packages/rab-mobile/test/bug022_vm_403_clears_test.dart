@@ -8,6 +8,9 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:rab_staff/core/api/api_client.dart';
+import 'package:rab_staff/core/auth/auth_provider.dart';
+import 'package:rab_staff/features/notifications/notifications_provider.dart';
+import 'package:rab_staff/features/venue_manager/shift_report_screen.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
 import 'package:rab_staff/features/venue_manager/sent_shifts_screen.dart';
@@ -94,6 +97,11 @@ class _Server {
       final q = r.url.queryParameters;
       Object body;
       switch (path) {
+        case '/auth/me':
+          body = {
+            ...fakeUserJson(),
+            'roles': ['venue_manager'],
+          };
         case '/auth/capabilities':
           body = {
             'schedule.view': true,
@@ -227,6 +235,14 @@ void main() {
     return (p, server);
   }
 
+  /// Lets the fake server's answers run until [done] holds.
+  Future<void> until(bool Function() done) async {
+    for (var i = 0; i < 50 && !done(); i++) {
+      await pumpEventQueue();
+    }
+    expect(done(), isTrue);
+  }
+
   void expectEverythingCleared(VenueManagerProvider p) {
     expect(p.error, isNotNull, reason: 'the permission-denied state shows');
     expect(p.loading, isFalse);
@@ -317,6 +333,34 @@ void main() {
       await refresh;
       expectEverythingCleared(p);
     });
+
+    test('a refresh dropped at its report-count stage never erases the '
+        'permission-denied state (review Medium 1)', () async {
+      final (p, server) = await loaded();
+      const counts = 'bucket=current&page=1&limit=1';
+      final gate = server.gates[counts] = Completer<void>();
+      final from = server.log.length;
+      final refresh = p.refresh(silent: true);
+      await until(() => server.log.skip(from).any((r) => r.contains(counts)));
+      server.forbidden.add('view=pending');
+      await p.selectSentView('pending');
+      expectEverythingCleared(p);
+      // The held count read then fails as an outage would.
+      server.failing.add('/attendance/report/shifts');
+      gate.complete();
+      await refresh;
+      expectEverythingCleared(p);
+    });
+
+    test(
+      'a 403 on the refresh\'s own report-count read clears every list',
+      () async {
+        final (p, server) = await loaded();
+        server.forbidden.add('bucket=current&page=1&limit=1');
+        await p.refresh(silent: true);
+        expectEverythingCleared(p);
+      },
+    );
 
     test('a 403 on the first-page poll still clears every list', () async {
       final (p, server) = await loaded();
@@ -430,6 +474,98 @@ void main() {
       expect(p.error, isNull);
       expect(p.events, isNotEmpty);
       expect(p.sentShifts, isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('Screens opened over a tab (review Medium 2)', () {
+    Future<(VenueManagerProvider, _Server)> shell(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(393, 852);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      // A signed-in Venue Manager (Home reads the user).
+      secureStore
+        ..['rab.accessToken'] = 'test'
+        ..['rab.refreshToken'] = 'test';
+      final server = _Server();
+      final auth = AuthProvider(
+        apiClient: server.api,
+        biometricAuthenticator: FakeBiometricAuthenticator(),
+      );
+      addTearDown(auth.dispose);
+      for (var i = 0; i < 20 && auth.user == null; i++) {
+        await tester.pumpAndSettle();
+      }
+      final p = VenueManagerProvider(server.api, 'user-1');
+      addTearDown(p.dispose);
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: auth),
+            ChangeNotifierProvider<VenueManagerProvider>.value(value: p),
+            ChangeNotifierProvider(
+              create: (_) => NotificationsProvider(server.api),
+            ),
+          ],
+          child: MaterialApp(
+            theme: buildLightTheme(),
+            home: const VenueManagerShell(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(auth.user, isNotNull);
+      expect(p.updatedAt, isNotNull);
+      return (p, server);
+    }
+
+    void openReport(WidgetTester tester) =>
+        Navigator.of(tester.element(find.byType(VenueManagerHome))).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const ShiftReportScreen(shiftId: 'shift-1'),
+          ),
+        );
+
+    testWidgets('a 403 on a report opened from Home closes it; Home shows '
+        'the permission-denied state', (tester) async {
+      final (p, server) = await shell(tester);
+      server.forbidden.add('/attendance/report/shift/');
+      openReport(tester);
+      await tester.pumpAndSettle();
+      expect(find.byType(ShiftReportScreen), findsNothing);
+      expect(find.byType(VmError), findsOneWidget);
+      expectEverythingCleared(p);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a 403 elsewhere closes a report already open with its rows', (
+      tester,
+    ) async {
+      final (p, server) = await shell(tester);
+      openReport(tester);
+      await tester.pumpAndSettle();
+      expect(find.byType(ShiftReportScreen), findsOneWidget);
+      expect(find.text('Team member'), findsWidgets);
+      server.forbidden.add('/shifts/sent');
+      await tester.runAsync(() => p.pollSentView().catchError((Object _) {}));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShiftReportScreen), findsNothing);
+      expect(find.text('Team member'), findsNothing);
+      expect(find.byType(VmError), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('an outage on that report keeps it open with its own error', (
+      tester,
+    ) async {
+      final (p, server) = await shell(tester);
+      server.failing.add('/attendance/report/shift/');
+      openReport(tester);
+      await tester.pumpAndSettle();
+      expect(find.byType(ShiftReportScreen), findsOneWidget);
+      expect(p.error, isNull);
+      expect(p.events, isNotEmpty);
       await tester.pumpWidget(const SizedBox());
     });
   });

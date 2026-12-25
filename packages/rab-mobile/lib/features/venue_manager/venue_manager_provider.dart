@@ -274,7 +274,10 @@ class VenueManagerProvider extends ChangeNotifier {
             as Map,
       );
     } catch (e) {
-      if (_disposed || generation != _generation) rethrow;
+      // BUG-022: a 403 clears every list even when a refresh overtook it.
+      if (_disposed || permissionLost(e) || generation != _generation) {
+        rethrow;
+      }
       recent.invalidate();
       _backgroundFailure(e);
       notifyListeners();
@@ -341,6 +344,11 @@ class VenueManagerProvider extends ChangeNotifier {
   /// list — sensitive records are never kept after the scope changed.
   bool refreshFailed = false;
 
+  /// How many times [permissionLost] cleared the lists: the shell closes
+  /// every screen opened over a tab when it changes, so no screen keeps its
+  /// own copy of what was read before the refusal.
+  int permissionLosses = 0;
+
   void _backgroundFailure(Object e) {
     if (!permissionLost(e)) refreshFailed = true;
   }
@@ -357,6 +365,7 @@ class VenueManagerProvider extends ChangeNotifier {
     if (_disposed || error is! ApiException || error.statusCode != 403) {
       return false;
     }
+    permissionLosses++;
     _generation++;
     _clear(_message(error));
     // The dropped reads never reach their own `loading = false`.
@@ -558,7 +567,9 @@ class VenueManagerProvider extends ChangeNotifier {
     if (_disposed) return;
     final generation = ++_generation;
     if (!silent) loading = true;
-    if (updatedAt == null) error = null;
+    // A silent (resume, realtime) refresh after a refusal keeps the
+    // permission-denied page until its own answer, never an empty screen.
+    if (updatedAt == null && !silent) error = null;
     directoryError = null;
     notifyListeners();
     try {
@@ -644,6 +655,11 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           userCount = response['total'] as int;
         } catch (e) {
+          // BUG-022: a refusal (or this refresh being dropped meanwhile)
+          // ends it here; it never goes on to clear [error].
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           directoryError = _message(e);
         }
       }
@@ -656,11 +672,15 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           currentReportCount = counts[0].total;
           historyReportCount = counts[1].total;
-        } catch (_) {
+        } catch (e) {
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           currentReportCount = null;
           historyReportCount = null;
         }
       }
+      if (_disposed || generation != _generation) return;
       error = null;
       refreshFailed = false;
       updatedAt = DateTime.now();

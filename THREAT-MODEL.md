@@ -15697,15 +15697,29 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   server through someone else's action when no realtime event reached the phone (realtime is off in production today).
   This is the owner's M2 decision; the person's own actions are never affected.
 
-## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
+## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list and closes every screen opened over a tab on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
 
-- **Surface:** `packages/rab-mobile` only: `lib/features/venue_manager/venue_manager_provider.dart` and `report_lists.dart`. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
-- **Gap (found in the #485 review, from before #485):** a 403 on a Sent Shifts tab's own first load (`selectSentView`) set only that tab's error line. The shifts, offers, the other Sent Shifts tabs, the counts and the report totals all stayed until the next full read. The Reports and History lists (`ReportBucketList`, `_HistoryContent`) did the same with their own 403s, and History even kept its rows with a toast. The full refresh and the Sent Shifts poll already cleared everything on a 403.
+- **Surface:** `packages/rab-mobile/lib/features/venue_manager/` only: the provider, the shell, the Reports/History lists and the read paths of the screens opened over a tab. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
+- **Gap (found in the #485 review, from before #485):** a 403 on a Sent Shifts tab's own first load (`selectSentView`) set only that tab's error line. The shifts, offers, the other Sent Shifts tabs, the counts and the report totals all stayed until the next full read. The Reports and History lists did the same with their own 403s, and History even kept its rows with a toast. Screens opened over a tab kept their own copy of what they had read. The full refresh and the Sent Shifts poll already cleared the provider's lists on a 403.
 - **Actor → action → consequence considered:**
-  - *A Venue Manager whose venue scope or `schedule.view` / `report.view` was removed by an admin, while the app is open:* the first refused read on any tab now clears every list (`VenueManagerProvider.permissionLost` → the existing `_clear()`). Every Venue Manager screen then shows the existing permission-denied state (`VmData` → `VmError`). Before the fix, other venues' shifts, staff names and report rows could stay visible until a resume or pull-to-refresh.
-  - *A read already in flight when the refusal lands (a pull-to-refresh, the poll, another tab's first load, a History reload):* `permissionLost` starts a new generation, so none of them can put rows back, and it ends `loading` itself, so no screen is left on a spinner. It is fail closed: it clears even when a newer read overtook the refused one.
+  - *A Venue Manager whose venue scope or `schedule.view` / `report.view` was removed by an admin, while the app is open:* any read the server refuses with 403 now goes through one place, `VenueManagerProvider.permissionLost` → the existing `_clear()`. That covers:
+    - the full refresh, including its directory and report-count reads;
+    - the poll;
+    - a tab's first load;
+    - the Reports/History lists;
+    - the shift report, the sent-shift detail and roster, the event detail, the PDF, the QR, the review and the teams screen.
+    
+    Every list is cleared. `VenueManagerShell` then closes every screen opened over a tab, so each tab's own page shows the existing permission-denied state (`VmError`). Before the fix, other venues' shifts, staff names and report rows could stay visible until a resume or pull-to-refresh.
+  - *Reads already in flight when the refusal lands (a refresh at any stage, the poll, another tab, a History reload):* `permissionLost` starts a new generation, so none of them can put rows back or clear the denial. It ends `loading` itself, so no screen is left on a spinner. It is fail closed: it clears even when a newer read overtook the refused one, or when the screen was already left.
+  - *A silent (resume, realtime) refresh after the refusal:* it keeps the denial page until its own answer, never an empty "nothing here" screen.
   - *The 10 s Sent Shifts reuse from #485 (owner M2):* `_clear()` invalidates it, so no list read before the refusal is answered from memory after it. Re-opening a tab after Retry sends a real request.
-  - *An outage (5xx, timeout) instead of a refusal:* unchanged. The lists stay with the non-blocking notice, and a tab's first load shows only its own error.
-- **Not changed:** 401 handling (session end), the server's guards and scoping, the full refresh's first-load error path, every other screen.
+  - *A 403 on an action (sending, correcting, reviewing):* unchanged. It can mean "lacks this one permission" and still shows its own message; only reads trigger the clear.
+  - *An outage (5xx, timeout):* unchanged. Lists and open screens stay, with their notices.
+- **Not changed:** 401 handling (session end); the staff directory and staff profile screens, which already show their own denial and drop their rows on 403; the server's guards and scoping; the full refresh's first-load error page.
+- **Known limit:** when a refresh's parallel reads fail with different errors, `Future.wait` reports the first one only, so a 500 that arrives before a 403 is handled as an outage until the next read. This predates the change.
 - **SQL:** none.
-- **Tests:** `test/bug022_vm_403_clears_test.dart`, 10 tests. Before the fix, 6 fail: the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, and the History first load, History with rows and Reports first load. 3 are guards that pass both before and after: two 503s keep the other lists, and the poll 403 still clears. The last one, the reuse-window test, needs the new test hook, so it only exists after the fix.
+- **Tests:** `test/bug022_vm_403_clears_test.dart`, 15 tests.
+  - Against the code before the fix: the original 6 fail (the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, History first load, History with rows, Reports first load).
+  - Against the first commit, the 4 added after review fail: a refresh dropped at its report-count stage; a 403 on that read; a report opened from Home that gets a 403; an open report closed by a 403 elsewhere.
+  - Guards that pass before and after: two 503s keep the other lists, the poll 403 still clears, and an outage on an open report keeps it open.
+  - The reuse-window test needs the new test hook.

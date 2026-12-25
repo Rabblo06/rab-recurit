@@ -96,8 +96,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
       _loading = true;
       _error = null;
     });
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReports(
+      final r = await provider.loadReports(
         widget.bucket,
         limit: _pageSize,
         background: background,
@@ -111,10 +112,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page = 1;
       });
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a revoked permission clears every Venue Manager list (and
       // so this one), never only this list's own error line.
-      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      if (provider.permissionLost(e) || !mounted) return;
       setState(
         () => _error = userMessageFor(e, fallback: 'Could not load reports.'),
       );
@@ -126,8 +126,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
   Future<void> _more() async {
     if (_loadingMore || _rows.length >= _total) return;
     setState(() => _loadingMore = true);
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReports(
+      final r = await provider.loadReports(
         widget.bucket,
         page: _page + 1,
         limit: _pageSize,
@@ -140,9 +141,8 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page++;
       });
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a 403 is not a "load more" failure: every list goes.
-      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      if (provider.permissionLost(e) || !mounted) return;
       // The loaded rows stay usable; only "load more" failed.
       ScheduleToast.showError(
         context,
@@ -369,12 +369,11 @@ class _HistoryContentState extends State<_HistoryContent> {
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a revoked permission clears every Venue Manager list, even
-      // when a newer reload overtook this one (fail closed) and even with
-      // rows on screen (they are never kept after a 403).
+      // when a newer reload overtook this one or the screen was left (fail
+      // closed) and even with rows on screen (never kept after a 403).
       if (provider.permissionLost(e)) return;
-      if (generation != _generation) return;
+      if (!mounted || generation != _generation) return;
       final message = userMessageFor(
         e,
         fallback: 'Could not load all history. Please retry.',

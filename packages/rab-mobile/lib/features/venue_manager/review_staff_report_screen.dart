@@ -89,13 +89,14 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
         _confirmation = _savedMessage(saved, _row);
       });
       _attendance.currentState?.reset();
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => _confirmation =
-              'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
-        );
-      }
+    } catch (e) {
+      if (!mounted) return;
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      setState(
+        () => _confirmation =
+            'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
+      );
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -885,14 +886,13 @@ class _ReviewTabState extends State<_ReviewTab> {
         }
       });
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(
-            e,
-            fallback: 'Could not load the review.',
-          ),
-        );
-      }
+      if (!mounted) return;
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      setState(
+        () =>
+            _error = userMessageFor(e, fallback: 'Could not load the review.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }

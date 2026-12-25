@@ -219,12 +219,34 @@ class _VenueManagerShellState extends State<VenueManagerShell>
     }),
   );
   final _navigators = List.generate(4, (_) => GlobalKey<NavigatorState>());
+  late final VenueManagerProvider _provider;
+  late int _permissionLosses;
+
   @override
   void initState() {
     super.initState();
+    _provider = context.read<VenueManagerProvider>();
+    _permissionLosses = _provider.permissionLosses;
+    _provider.addListener(_closeScreensOnPermissionLoss);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) context.read<VenueManagerProvider>().refresh();
+    });
+  }
+
+  /// BUG-022: after a 403 every list is cleared and each tab's own page
+  /// shows the permission-denied state. Screens opened over a tab (a shift,
+  /// a report, a PDF, a QR, a review) hold their own copy of what they read,
+  /// so they are closed too: nothing read before the refusal stays on screen.
+  void _closeScreensOnPermissionLoss() {
+    if (_provider.permissionLosses == _permissionLosses) return;
+    _permissionLosses = _provider.permissionLosses;
+    // After the frame the notify scheduled: never while a navigator is busy.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      for (final navigator in _navigators) {
+        navigator.currentState?.popUntil((route) => route.isFirst);
+      }
     });
   }
 
@@ -246,6 +268,7 @@ class _VenueManagerShellState extends State<VenueManagerShell>
 
   @override
   void dispose() {
+    _provider.removeListener(_closeScreensOnPermissionLoss);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1219,6 +1242,8 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
         );
       }
     } catch (e) {
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (p.permissionLost(e)) return;
       if (mounted && stamp == _generation) {
         setState(
           () => error = userMessageFor(e, fallback: 'Unable to load event.'),
@@ -1226,6 +1251,7 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
       }
     }
     final (next, failure) = await rosterFuture;
+    if (failure != null && p.permissionLost(failure)) return;
     if (mounted && stamp == _generation) {
       setState(() {
         roster = next;

@@ -181,6 +181,11 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
       // A silent refresh never replaces good rows with an error — except a
       // permanent refusal (401/403/404/410), which drops them: the screen never
       // keeps showing a report the server has just refused.
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (mounted && context.read<VenueManagerProvider>().permissionLost(e)) {
+        _report = null;
+        return e;
+      }
       final refused =
           e is ApiException &&
           const {401, 403, 404, 410}.contains(e.statusCode);
