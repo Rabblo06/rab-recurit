@@ -1,0 +1,196 @@
+/**
+ * One URL, like Twenty (one-URL plan §2, Stream 2 PR 3). The deployment sets ONE database setting, PG_DATABASE_URL, an
+ * owner-level URL: your provider's admin login (DigitalOcean `doadmin`, Neon `neondb_owner`, the bundled superuser). Twenty
+ * hands that URL to its server and its worker alike (twenty-docker entrypoint.sh runs setup-db, then the migrations, then the
+ * server). Crewflow keeps its stricter runtime posture on top of that. Every process derives the crewflow_owner URL from the
+ * admin URL and connects ONLY as crewflow_owner (NOSUPERUSER, NOBYPASSRLS, SET LOCAL ROLE on each request, FORCE RLS). Only
+ * the migrate child (twenty-migrate.ts) ever opens a connection with the admin login itself: it creates or repairs
+ * crewflow_owner, then closes that connection before the API serves.
+ *
+ *   - The crewflow_owner password is DERIVED. It is never stored and never a setting (plan §2.3): HKDF-SHA256 over APP_SECRET
+ *     with its own label (ONE_URL_PASSWORD_INFO), 32 bytes, encoded as base64url. That gives 43 characters of A-Z a-z 0-9 _ -,
+ *     which passes the strength floor and OWNER_APP_PASSWORD_PATTERN. The password is never logged, printed or put in an
+ *     error.
+ *   - One-URL mode applies only when PG_DATABASE_URL's login is NOT crewflow_owner and NOT one of Crewflow's schema roles.
+ *     A crewflow_owner URL is today's model and passes through untouched. A schema-role login (crewflow_app, ...) is never
+ *     treated as an admin login; the existing refusals decide it.
+ *   - TODO-OWNER H41: in one-URL mode a transaction-pooler-shaped URL is refused in EVERY environment, because the bootstrap
+ *     needs one real session. The host name is never rewritten. The bootstrap's capability probe (pg-session-probe) still
+ *     runs.
+ *   - TODO-OWNER H42: an existing crewflow_owner whose password is not the derived one is NOT changed automatically. The
+ *     bootstrap's existing refusal (owner decision 2026-11-20) stays until the owner answers H42.
+ *
+ * Every error here is a OneUrlConfigError with fixed, value-free text: never a URL, login, host, password or secret. The
+ * module is PURE except applyOneUrlEnv. That function replaces env.PG_DATABASE_URL in place and keeps only a SHA-256 digest
+ * of the original value. The admin URL itself goes back only to the caller that asks for it (the migrate child); it is
+ * kept nowhere else.
+ */
+import { createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
+
+import { LAYOUT_SCHEMA_ROLES } from '../boot-checks/owner-login-posture';
+import { parsePgUrl, PgConfigError, type PgTarget } from '../postgres/pg-url-policy';
+import { isStrongOwnerPassword, OWNER_LOGIN, sameDatabase } from './owner-credential';
+
+/** The HKDF label of the crewflow_owner password. Changing it changes every derived password: never edit it; add a v2. */
+export const ONE_URL_PASSWORD_INFO = 'crewflow:database:crewflow_owner-password:v1';
+/** Derived key length (bytes). */
+export const ONE_URL_PASSWORD_BYTES = 32;
+/** APP_SECRET's floor (env.validation.ts: @MinLength(32)). Checked here too, before anything connects. */
+export const ONE_URL_APP_SECRET_MIN_LENGTH = 32;
+
+/** Logins that are never an admin login: crewflow_owner (today's model) and Crewflow's own schema roles. */
+export const ONE_URL_RESERVED_LOGINS: readonly string[] = Object.freeze([OWNER_LOGIN, ...LAYOUT_SCHEMA_ROLES]);
+
+/**
+ * Settings of the retired db-setup / db-harden services. They are ambiguous in one-URL mode, so they are refused.
+ * CREWFLOW_ROTATE_APP_PASSWORD (db-setup's one-deploy password change) is on the list as the TODO-OWNER H42 stub: until the
+ * owner answers H42, one-URL mode never changes an existing crewflow_owner password, not even on request.
+ */
+export const ONE_URL_CONFLICTING_SETTINGS: readonly string[] = Object.freeze(['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_SESSION_URL', 'CREWFLOW_ROTATE_APP_PASSWORD']);
+
+const URL_LABEL = 'PG_DATABASE_URL';
+
+export class OneUrlConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OneUrlConfigError';
+  }
+}
+
+export const ONE_URL_MESSAGES = Object.freeze({
+  appSecretMissing: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than ${ONE_URL_APP_SECRET_MIN_LENGTH} characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing before connecting.`,
+  transactionPooler: `${URL_LABEL} logs in as your database's admin login (one-URL mode) but names a transaction pooler. Setting up the database needs one real session: use your provider's DIRECT host and port (Neon: the host without -pooler; DigitalOcean: the direct port, not the connection pool). TODO-OWNER H41. Host not shown. Refusing before connecting.`,
+  sessionRoleOption: `${URL_LABEL} sets a session role in its options (-c role=...). In one-URL mode the URL is your admin login as it is: remove the role option. Refusing before connecting.`,
+  conflictingSetting: (name: string) =>
+    `${name} is set, but ${URL_LABEL} already logs in as your database's admin login (one-URL mode). ${name} belonged to the retired db-setup service: remove it.${name === 'CREWFLOW_ROTATE_APP_PASSWORD' ? ' One-URL mode never changes an existing crewflow_owner password (TODO-OWNER H42).' : ''} Value not shown. Refusing before connecting.`,
+  lookAlikeLogin: `${URL_LABEL} logs in with a look-alike of a Crewflow role name (the same name in other letter case). Use your provider's admin login, or crewflow_owner itself. Login not shown. Refusing before connecting.`,
+  deriveFailed: 'The crewflow_owner password could not be derived from APP_SECRET (fail closed). Values not shown. Refusing before connecting.',
+  rebuildFailed: `${URL_LABEL} could not be turned into the crewflow_owner URL (same host, port, database and options). Use a plain postgresql://user:password@host:port/database?sslmode=verify-full URL. Value not shown. Refusing before connecting.`,
+});
+
+const present = (env: Record<string, string | undefined>, name: string): string | undefined => {
+  const value = env[name];
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+};
+
+/**
+ * The crewflow_owner password for an APP_SECRET. It is deterministic (same secret, same password, so nothing is stored) and
+ * 43 characters of base64url. Throws OneUrlConfigError (fixed text) for an empty or short secret. In the astronomically
+ * unlikely case that the 32 bytes fail the strength floor (fewer than 10 distinct characters), the next counter label is
+ * used. A weak value is never returned.
+ */
+export function deriveOwnerPassword(appSecret: string | undefined | null): string {
+  if (typeof appSecret !== 'string' || appSecret.trim().length < ONE_URL_APP_SECRET_MIN_LENGTH) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretMissing);
+  for (let counter = 0; counter < 8; counter += 1) {
+    const suffix = counter === 0 ? '' : `:${counter}`;
+    const bytes = Buffer.from(hkdfSync('sha256', Buffer.from(appSecret, 'utf8'), Buffer.alloc(0), `${ONE_URL_PASSWORD_INFO}${suffix}`, ONE_URL_PASSWORD_BYTES));
+    const password = bytes.toString('base64url');
+    if (isStrongOwnerPassword(password)) return password;
+  }
+  throw new OneUrlConfigError(ONE_URL_MESSAGES.deriveFailed);
+}
+
+export type OneUrlPlan =
+  /** PG_DATABASE_URL is absent or unparseable, or its login is crewflow_owner or a schema role: nothing changes. */
+  | { readonly mode: 'pass-through' }
+  | {
+      readonly mode: 'one-url';
+      /** The derived crewflow_owner URL (same host, port, database, query). SECRET; non-enumerable. */
+      readonly ownerUrl: string;
+      /** The admin URL as given (trimmed). SECRET; non-enumerable. */
+      readonly adminUrl: string;
+    };
+
+function hide<T extends object>(target: T, key: string, value: string): void {
+  Object.defineProperty(target, key, { value, enumerable: false, writable: false, configurable: false });
+}
+
+function parseOrNull(raw: string): PgTarget | null {
+  try {
+    return parsePgUrl(raw, URL_LABEL);
+  } catch (error) {
+    if (error instanceof PgConfigError) return null;
+    throw error;
+  }
+}
+
+/** Pure: works out the mode and, in one-URL mode, both URLs. Never connects, never logs. Throws OneUrlConfigError (fixed text). */
+export function planOneUrl(env: Record<string, string | undefined>): OneUrlPlan {
+  const raw = present(env, URL_LABEL);
+  if (raw === undefined) return { mode: 'pass-through' };
+  // An unparseable URL: the login cannot be judged here. The URL policy refuses it later with its own value-free message.
+  const admin = parseOrNull(raw);
+  if (admin === null) return { mode: 'pass-through' };
+  // A schema role is never an admin login, in any letter case (a look-alike such as Crewflow_App is not taken as one either).
+  if (ONE_URL_RESERVED_LOGINS.includes(admin.user)) return { mode: 'pass-through' };
+  if (ONE_URL_RESERVED_LOGINS.includes(admin.user.toLowerCase())) throw new OneUrlConfigError(ONE_URL_MESSAGES.lookAlikeLogin);
+
+  for (const name of ONE_URL_CONFLICTING_SETTINGS) if (present(env, name) !== undefined) throw new OneUrlConfigError(ONE_URL_MESSAGES.conflictingSetting(name));
+  if (admin.transactionPooler !== null) throw new OneUrlConfigError(ONE_URL_MESSAGES.transactionPooler);
+  if (admin.sessionRoleOption) throw new OneUrlConfigError(ONE_URL_MESSAGES.sessionRoleOption);
+  const password = deriveOwnerPassword(env.APP_SECRET);
+
+  let ownerUrl: string;
+  try {
+    const url = new URL(raw);
+    url.username = OWNER_LOGIN;
+    url.password = password;
+    ownerUrl = url.toString();
+  } catch {
+    throw new OneUrlConfigError(ONE_URL_MESSAGES.rebuildFailed);
+  }
+  // Fail closed: the rebuilt URL must parse to exactly crewflow_owner, the derived password and the SAME database.
+  const owner = parseOrNull(ownerUrl);
+  if (owner === null || owner.user !== OWNER_LOGIN || owner.password !== password || !sameDatabase(admin, owner) || owner.transactionPooler !== null) {
+    throw new OneUrlConfigError(ONE_URL_MESSAGES.rebuildFailed);
+  }
+  const plan = { mode: 'one-url' as const } as Extract<OneUrlPlan, { mode: 'one-url' }>;
+  hide(plan, 'ownerUrl', ownerUrl);
+  hide(plan, 'adminUrl', raw);
+  return plan;
+}
+
+const digest = (value: string): Buffer => createHash('sha256').update(value.trim(), 'utf8').digest();
+
+/** SHA-256 of the admin URL this process was given (one-URL mode), for the production .env-file check. Never the URL. */
+let sourceDigest: Buffer | null = null;
+
+/**
+ * True when `value` is the admin URL this process was started with (one-URL mode). It compares digests in constant time;
+ * the URL itself is never kept. runtime-database-guard.ts uses it so that "production values in a .env file" stays refused
+ * after PG_DATABASE_URL has been replaced.
+ */
+export function isOneUrlSourceValue(value: string | undefined | null): boolean {
+  if (sourceDigest === null || typeof value !== 'string' || value.trim() === '') return false;
+  return timingSafeEqual(digest(value), sourceDigest);
+}
+
+export interface AppliedOneUrl {
+  readonly mode: OneUrlPlan['mode'];
+  /** Set only in one-URL mode, and only when the caller asked for it (the migrate child). SECRET; non-enumerable. */
+  readonly adminUrl?: string;
+}
+
+/**
+ * Applies the plan to `env` IN PLACE. In one-URL mode PG_DATABASE_URL becomes the derived crewflow_owner URL, so every
+ * reader downstream (the URL policy, the runtime guards, the boot gates, TypeORM, child processes) sees only crewflow_owner.
+ * Only the migrate child sets `keepAdminUrl`, which returns the admin URL to it; nothing else ever gets that URL back.
+ */
+export function applyOneUrlEnv(env: Record<string, string | undefined>, options: { keepAdminUrl?: boolean } = {}): AppliedOneUrl {
+  const plan = planOneUrl(env);
+  if (plan.mode !== 'one-url') return { mode: plan.mode };
+  sourceDigest = digest(plan.adminUrl);
+  env[URL_LABEL] = plan.ownerUrl;
+  const applied = { mode: 'one-url' as const } as AppliedOneUrl;
+  if (options.keepAdminUrl === true) hide(applied, 'adminUrl', plan.adminUrl);
+  return applied;
+}
+
+/** The one value-free line a process prints when one-URL mode is active. */
+export const ONE_URL_ACTIVE_LINE =
+  'one-URL mode: PG_DATABASE_URL is your database admin login; this process connects only as crewflow_owner, with the password derived from APP_SECRET (values not shown).';
+
+/** Test seam only: forgets the recorded digest. */
+export function resetOneUrlStateForTests(): void {
+  sourceDigest = null;
+}

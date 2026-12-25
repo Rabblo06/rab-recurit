@@ -15632,3 +15632,58 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   name in the API and the Worker), `never-in-runtime-env.spec.ts` (every process refuses the same full list),
   `runtime-login.spec.ts`, the boot-gate rule specs, `schema-compatibility.spec.ts` (the strict cases now use
   `migrate-apply`), `pg-config.spec.ts`, `dispatch-notify-session.spec.ts`, `ops-run.spec.ts`, the worker scheduler specs.
+
+## 2026-12-25 — One-URL plan §2 and §5, Stream 2 PR 3: one database URL, like Twenty; crewflow_owner set up on API start with a derived password (branch s2/one-url-bootstrap, stacked on s2/provisioner-role; owner review: roles, credentials, H41, H42)
+
+- **What changed:** `PG_DATABASE_URL` may now be your provider's admin URL (one-URL mode,
+  `database/owner-login/one-url.ts`). This applies only when its login is not crewflow_owner and not a Crewflow schema
+  role, compared in any letter case. Every runtime entrypoint (API, Worker, scheduler registration, pending-migration
+  check, owner CLI) loads `one-url-env.ts` right after dotenv. That module replaces `process.env.PG_DATABASE_URL` with the
+  crewflow_owner URL: same host, port, database and options, and the password
+  `HKDF-SHA256(APP_SECRET, info 'crewflow:database:crewflow_owner-password:v1')`, never stored. The migrate child
+  (`twenty-migrate.ts`) is the only process that connects with the admin login. In one start it creates or repairs
+  crewflow_owner with the existing reviewed bootstrap statements (`owner-bootstrap.ts`, `manualSteps: false`), runs the
+  migrations as crewflow_owner, and removes CREATEROLE with the existing harden statements. A crewflow_owner URL still
+  behaves exactly as before.
+- **SECURITY TRADE-OFF (plan §5):**
+  ```
+  Control weakened: the admin (owner-level) database URL now sits in the API and Worker environment. Before, only the
+    one-shot db-setup / db-harden services held it, and api-prestart.sh / worker-start.sh refused any login other than
+    crewflow_owner (old -> new: "refuse a non-owner login" -> "accept it only as one-URL mode's admin login").
+  Why acceptable: the same as Twenty, which hands its server and worker one owner-level URL. Normal traffic still runs only
+    as crewflow_owner (NOSUPERUSER, NOBYPASSRLS), with SET LOCAL ROLE on each request and FORCE RLS: every node process swaps
+    the URL before anything reads it, so no request, job or CLI path ever connects as the admin login. The admin
+    connection is opened only by the migrate child, for the bootstrap and harden steps, and closed before main.js starts.
+    The boot gates still refuse a superuser / BYPASSRLS / unmarked-CREATEROLE runtime login. CREATEROLE is removed in the
+    same start; a harden failure is exit 68 and the API never serves.
+  Residual risk: someone who can read the API or Worker environment (/proc/<pid>/environ, the platform's settings) gets
+    the admin URL, and APP_SECRET now also opens the crewflow_owner login. Mitigations: platform secrets, masked logs
+    (no value is ever printed; each process keeps only a SHA-256 digest of the admin URL), rotating the provider password.
+  Stricter here than before or than Twenty: any other one-off command is refused in one-URL mode (only the owner CLI,
+    which swaps first, may run). A schema-role login, a percent-escaped or case-variant role name, a missing or short
+    APP_SECRET, a transaction pooler (TODO-OWNER H41) and the retired db-setup settings (PG_ADMIN_URL,
+    PG_ADMIN_DIRECT_URL, PG_DATABASE_SESSION_URL, CREWFLOW_ROTATE_APP_PASSWORD) are refused before connecting.
+  ```
+- **Stubs awaiting the owner:** H41: a pooler-shaped URL is refused, never rewritten. H42: an existing crewflow_owner whose
+  password does not match the derived one is never changed (exit 64, "TODO-OWNER H42"). Until H42 is answered, rotating
+  APP_SECRET on an installed database stops the API from starting until the old secret is restored.
+- **Actor → action → consequence considered:**
+  - An operator pastes the admin URL: one-URL mode, and every process runs as crewflow_owner.
+  - An operator pastes a crewflow_app or Crewflow_App URL: refused (64) before node runs.
+  - A one-off `node other.js` in one-URL mode: refused (64), so it never holds the admin login unswapped.
+  - A `.env` file that holds the admin URL in production: still refused after the swap (digest comparison).
+  - The server refuses to store a password: refused (64). No SQL is printed for the operator to run (§2.6).
+- **SQL:** no new statement and no migration. The new caller runs the existing statement sets verbatim:
+  `plan-docs/s2-SQL-DRAFT-1.md`, for the owner's review.
+- **Tests:**
+  - `one-url.spec.ts`: the golden derivation vector, rotation, the DENIAL cases (APP_SECRET, H41 pooler in every
+    environment, retired settings with the H42 stub, look-alike logins), the swap and digest, value-free messages, and
+    every entrypoint loading `one-url-env.ts` first. The CLI's URL policy then resolves only crewflow_owner.
+  - `one-url-start.spec.ts`: exit codes 64, 67 and 68, never 70; harden accepts only a CREATEROLE-free end state; the
+    step order.
+  - `owner-bootstrap.spec.ts`: DENIAL with `manualSteps: false`.
+  - `runtime-database-guard.spec.ts` 4b: the `.env` digest.
+  - `runtime-login.spec.ts`: the migrate child refuses without APP_SECRET, for a schema role and for H41.
+  - `owner-credential.spec.ts`: the HKDF label registry.
+  - `run-prestart-shell-tests.cjs` section 16: each shell refusal keeps a DENIAL case; one-URL accepted on the API,
+    Worker and CLI one-off; other one-offs refused; the check block is identical in both scripts.

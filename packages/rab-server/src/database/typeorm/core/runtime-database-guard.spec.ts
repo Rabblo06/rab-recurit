@@ -1,5 +1,6 @@
 import { ALLOW_PRODUCTION_DB_COMMANDS } from './database-target';
 import { assertRuntimeDatabaseIdentity, RuntimeDbError, resolveRuntimeDatabase } from './runtime-database-guard';
+import { applyOneUrlEnv, resetOneUrlStateForTests } from '../../owner-login/one-url';
 
 // Fake credentials only. Every refusal asserts this never appears in the message.
 const SECRET = 'S3cret-PW-do-not-print-0123456789-abcdefgh';
@@ -75,6 +76,22 @@ describe('runtime database identity guard (API and worker boot)', () => {
     expectRefused('api', PROD_ENV(), /present in a \.env file/, { DATABASE_URL: PROD_APP });
     // A different value in .env is not production authority.
     expect(resolve('api', PROD_ENV(), { PG_DATABASE_URL: LOCAL }).classification).toBe('PRODUCTION');
+  });
+
+  it('4b. DENIAL one-URL plan §2: after the swap, the admin URL the process was started with in a .env file is still refused', () => {
+    const admin = `postgres://neondb_owner:${SECRET}@ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
+    const env = PROD_ENV({ PG_DATABASE_URL: admin, APP_SECRET: 'a'.repeat(48) });
+    try {
+      expect(applyOneUrlEnv(env).mode).toBe('one-url');
+      expect(env.PG_DATABASE_URL).not.toBe(admin);
+      for (const name of ['PG_DATABASE_URL', 'DATABASE_URL', 'DATABASE_DIRECT_URL', 'DATABASE_URL_UNPOOLED']) {
+        expectRefused('api', env, /present in a \.env file/, { [name]: admin });
+        expectRefused('worker', env, /present in a \.env file/, { [name]: admin });
+      }
+      expect(resolve('api', env, { PG_DATABASE_URL: LOCAL }).classification).toBe('PRODUCTION');
+    } finally {
+      resetOneUrlStateForTests();
+    }
   });
 
   it('4b. Phase B: production refuses the legacy names and libpq variables, and requires PG_DATABASE_URL', () => {

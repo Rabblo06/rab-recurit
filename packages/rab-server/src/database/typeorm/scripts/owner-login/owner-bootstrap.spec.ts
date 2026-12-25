@@ -1910,6 +1910,15 @@ ${doTail}`,
     neverPlainText(sent);
   });
 
+  it('DENIAL one-URL plan §2.6: with manualSteps false the passwordless last resort is a refusal (64) before it writes anything; no SQL is printed', async () => {
+    const { io, texts, lines } = fakeIo([base, base, base, base, base, existing], [{ ok: false, code: '28P01' }], { failOn: OWNER_BOOTSTRAP_COMMIT, failCode: 'XX000', failTimes: 2 });
+    io.manualSteps = false;
+    await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.noManualStep('XX000'));
+    expect(texts()).not.toContain(OWNER_BOOTSTRAP_Q4C_DO_NO_PASSWORD);
+    expect(lines).not.toContain(OWNER_SQL_BEGIN_MARKER);
+    expect(lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.setPasswordStep);
+  });
+
   it('a verifier refused in the role step (28P01, a password hook) takes the same path', async () => {
     const { io, lines } = fakeIo([base, base, base, base, base, existing], [{ ok: true }], { failOn: OWNER_BOOTSTRAP_Q4C_DO, failCode: '28P01', failHint: 'crewflow-stage=role', failTimes: 2 });
     expect(await bootstrapOwnerWithIo(io)).toMatchObject({ outcome: 'awaiting-password', exitCode: 64, created: true });
