@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import sharp from 'sharp';
 
 import { jpegHasGpsIfd, jpegWithGpsAndCamera, solidImage, TEST_CAMERA_MAKE } from '../../../__tests__/fixtures/image-fixtures';
@@ -8,6 +8,7 @@ import type { StorageDriverInterface, StorageObjectHead } from './drivers/interf
 import type { StoredFile } from './entities/stored-file.entity';
 import { FileService } from './file.service';
 import { FILE_KIND_RULES, FileKind, FileStatus } from './file-kinds';
+import * as reencodeModule from './image-reencode';
 import { AVATAR_MAX_BYTES, LOGO_MAX_BYTES, VENUE_PHOTO_MAX_BYTES } from './upload-limits';
 
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -69,6 +70,10 @@ function memoryManager(rows: Map<string, StoredFile>) {
       const row = rows.get(where.id);
       if (!row) throw new Error('not found');
       return { ...row } as StoredFile;
+    },
+    findOneBy: async (_entity: unknown, where: { id: string }) => {
+      const row = rows.get(where.id);
+      return row ? ({ ...row } as StoredFile) : null;
     },
     findOne: async (_entity: unknown, options: { where: { id: string }; lock?: { mode: string } }) => {
       expect(options.lock).toEqual({ mode: 'pessimistic_write' });
@@ -276,5 +281,111 @@ describe('§6e completeUpload (direct-to-S3): re-encode, promote to a NEW key, d
     driver.objects.delete(pending.objectKey);
     await expect(files.completeUpload(memoryManager(rows) as never, pending)).rejects.toThrow('The file has not been uploaded yet.');
     expect(rows.get(pending.id)!.status).toBe(FileStatus.PENDING);
+  });
+});
+
+describe('§6e the slow part runs outside the database transaction', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  const params = (buffer: unknown, kind: (typeof FileKind)[keyof typeof FileKind] = FileKind.PROFILE_IMAGE) =>
+    ({ kind, organisationId: ORG, workspaceId: WS, resourceType: 'user', resourceId: USER, buffer }) as never;
+
+  it('prepareImageUpload re-encodes once; store/putObject then stores exactly that copy without decoding again', async () => {
+    const { driver, files } = setup();
+    const upload = await jpegWithGpsAndCamera();
+    const prepared = await files.prepareImageUpload(FileKind.PROFILE_IMAGE, upload);
+    expect(prepared.buffer.equals(upload)).toBe(false);
+    expect(jpegHasGpsIfd(prepared.buffer)).toBe(false);
+    const spy = jest.spyOn(reencodeModule, 'reencodeImage');
+    const stored = await files.putObject(params(prepared));
+    expect(spy).not.toHaveBeenCalled();
+    expect(driver.objects.get(stored.objectKey)!.equals(prepared.buffer)).toBe(true);
+    expect([stored.sizeBytes, stored.sha256, stored.mimeType]).toEqual([prepared.buffer.length, sha(prepared.buffer), 'image/jpeg']);
+  });
+
+  it('a prepared upload cannot be forged or reused for another kind (500, nothing stored)', async () => {
+    const { driver, files } = setup();
+    const raw = await solidImage('png');
+    const forged = { kind: FileKind.PROFILE_IMAGE, ext: 'png', mimeType: 'image/png', buffer: raw };
+    await expect(files.putObject(params(forged))).rejects.toThrow('not prepared by FileService');
+    const prepared = await files.prepareImageUpload(FileKind.PROFILE_IMAGE, raw);
+    await expect(files.putObject(params(prepared, FileKind.ORGANISATION_LOGO))).rejects.toThrow('not prepared by FileService');
+    expect(driver.objects.size).toBe(0);
+  });
+
+  it('a refused image is refused by prepareImageUpload, before any transaction exists; nothing is stored', async () => {
+    const { driver, files } = setup();
+    await expect(files.prepareImageUpload(FileKind.PROFILE_IMAGE, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'))).rejects.toBeInstanceOf(BadRequestException);
+    expect(driver.objects.size).toBe(0);
+  });
+
+  it('a re-encoded copy more than twice the kind cap is refused, and nothing is stored', async () => {
+    const { driver, files } = setup();
+    const raw = await solidImage('png');
+    jest.spyOn(reencodeModule, 'reencodeImage').mockResolvedValueOnce({ buffer: Buffer.alloc(FILE_KIND_RULES[FileKind.PROFILE_IMAGE].maxBytes * 2 + 1), mimeType: 'image/png', width: 1, height: 1 });
+    await expect(files.putObject(params(raw))).rejects.toThrow(/too large once processed/);
+    expect(driver.objects.size).toBe(0);
+  });
+
+  it('prepareCompletion needs no EntityManager; the raw object is deleted only by finishCompletion, after the commit', async () => {
+    const { driver, files } = setup();
+    const rows = new Map<string, StoredFile>();
+    const pending = pendingUpload(driver, rows, await jpegWithGpsAndCamera());
+    const plan = await files.prepareCompletion(pending); // signature has no manager: no connection, no row lock
+    if (plan.action !== 'flip' || !plan.freshKey) throw new Error('expected a flip to a fresh key');
+    expect(driver.objects.has(plan.freshKey)).toBe(true);
+    expect(rows.get(pending.id)!.status).toBe(FileStatus.PENDING); // nothing in the DB yet
+
+    const committed = await files.commitCompletion(memoryManager(rows) as never, pending, plan);
+    expect('file' in committed && committed.won).toBe(true);
+    expect(driver.objects.has(pending.objectKey)).toBe(true); // still there: the transaction has not committed yet
+    await files.finishCompletion(pending, plan);
+    expect(driver.objects.has(pending.objectKey)).toBe(false);
+    expect([...driver.objects.keys()]).toEqual([plan.freshKey]);
+  });
+
+  it('a rolled-back commit: abandonCompletion deletes the fresh copy, and keeps the raw upload for a retry', async () => {
+    const { driver, files } = setup();
+    const rows = new Map<string, StoredFile>();
+    const pending = pendingUpload(driver, rows, await solidImage('png'), 'image/png');
+    const plan = await files.prepareCompletion(pending);
+    if (plan.action !== 'flip' || !plan.freshKey) throw new Error('expected a flip');
+    await files.abandonCompletion(memoryManager(rows) as never, pending, plan); // the row was never flipped
+    expect(driver.objects.has(plan.freshKey)).toBe(false);
+    expect(driver.objects.has(pending.objectKey)).toBe(true);
+    expect(rows.get(pending.id)!.status).toBe(FileStatus.PENDING);
+  });
+
+  it('abandonCompletion never deletes a fresh copy the row already references (commit outcome unknown but it did commit)', async () => {
+    const { driver, files } = setup();
+    const rows = new Map<string, StoredFile>();
+    const pending = pendingUpload(driver, rows, await solidImage('png'), 'image/png');
+    const plan = await files.prepareCompletion(pending);
+    if (plan.action !== 'flip' || !plan.freshKey) throw new Error('expected a flip');
+    await files.commitCompletion(memoryManager(rows) as never, pending, plan);
+    await files.abandonCompletion(memoryManager(rows) as never, pending, plan);
+    expect(driver.objects.has(plan.freshKey)).toBe(true);
+  });
+
+  it('only the call that flips the row is the winner: a duplicate completion reflects it with won = false', async () => {
+    const { driver, files } = setup();
+    const rows = new Map<string, StoredFile>();
+    const pending = pendingUpload(driver, rows, await solidImage('jpeg'));
+    const first = await files.completeUpload(memoryManager(rows) as never, pending);
+    const second = await files.completeUpload(memoryManager(rows) as never, pending);
+    expect('file' in first && first.won).toBe(true);
+    expect('file' in second && second.won).toBe(false);
+  });
+
+  it('a busy re-encode queue (503) leaves the row PENDING with its raw object, writes nothing, and is retryable', async () => {
+    const { driver, files } = setup();
+    const rows = new Map<string, StoredFile>();
+    const pending = pendingUpload(driver, rows, await solidImage('png'), 'image/png');
+    jest.spyOn(reencodeModule, 'reencodeImage').mockRejectedValueOnce(new ServiceUnavailableException());
+    await expect(files.prepareCompletion(pending)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(rows.get(pending.id)!.status).toBe(FileStatus.PENDING);
+    expect([...driver.objects.keys()]).toEqual([pending.objectKey]);
+    const retry = await files.completeUpload(memoryManager(rows) as never, pending);
+    expect('file' in retry && retry.won).toBe(true);
   });
 });

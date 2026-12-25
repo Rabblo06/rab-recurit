@@ -101,6 +101,8 @@ export class OrganisationSettingsAdminService {
   }
 
   async uploadLogo(actor: PlatformAdminActor, organisationId: string, buffer: Buffer): Promise<OrganisationSettingsView> {
+    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.ORGANISATION_LOGO, buffer);
     const view = await this.inTarget(actor, organisationId, true, async (manager, org, ctx) => {
       const file = await this.fileService.store(manager, {
         kind: FileKind.ORGANISATION_LOGO,
@@ -108,7 +110,7 @@ export class OrganisationSettingsAdminService {
         workspaceId: null, // organisation-level file
         resourceType: 'organisation',
         resourceId: organisationId,
-        buffer,
+        buffer: prepared,
         createdBy: actor.userId,
       });
       await manager.update(Organisation, organisationId, { logoFileId: file.id });

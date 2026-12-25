@@ -309,6 +309,8 @@ export class VenueService {
    */
   async uploadPhoto(ctx: AuthContext, id: string, buffer: Buffer): Promise<{ photoFileId: string }> {
     this.resourceScope.assertHasWorkspace(ctx);
+    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.VENUE_PHOTO, buffer);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertCanEditVenueTx(manager, ctx);
       const venue = await manager.findOne(Venue, { where: { id } });
@@ -321,7 +323,7 @@ export class VenueService {
         workspaceId: ctx.workspaceId!,
         resourceType: 'venue',
         resourceId: venue.id,
-        buffer,
+        buffer: prepared,
         createdBy: ctx.userId,
       });
       await manager.update(Venue, venue.id, { photoFileId: file.id });

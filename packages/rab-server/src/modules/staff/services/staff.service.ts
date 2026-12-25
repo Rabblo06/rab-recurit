@@ -1453,6 +1453,8 @@ export class StaffService {
    */
   async uploadAvatar(ctx: AuthContext, id: string, buffer: Buffer): Promise<{ avatarKey: string }> {
     let avatarChangedFor: string | null = null;
+    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's staff.edit, before the profile is read or any file is stored.
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.STAFF_EDIT, 'Editing staff is not permitted.');
@@ -1468,7 +1470,7 @@ export class StaffService {
         workspaceId: ctx.workspaceId ?? null,
         resourceType: 'user',
         resourceId: profile.userId,
-        buffer,
+        buffer: prepared,
         createdBy: ctx.userId,
       });
       await manager.update(User, profile.userId, { avatarFileId: file.id });

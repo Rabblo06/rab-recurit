@@ -83,24 +83,69 @@ export function jpegHasGpsIfd(jpeg: Buffer): boolean {
  * Reading its header works; decoding it cannot. So a refusal that names the size proves the size was checked before any
  * decoding was attempted (a decompression-bomb check that runs only after decoding would fail differently, or too late).
  */
-export function craftedPngHeader(width: number, height: number): Buffer {
-  const chunk = (type: string, data: Buffer) => {
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(data.length);
-    const typeAndData = Buffer.concat([Buffer.from(type, 'ascii'), data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(typeAndData) >>> 0);
-    return Buffer.concat([length, typeAndData, crc]);
-  };
+export function craftedPngHeader(width: number, height: number, options: { bitDepth?: 8 | 16; colourType?: 2 | 6 } = {}): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // truecolour
+  ihdr[8] = options.bitDepth ?? 8; // bit depth
+  ihdr[9] = options.colourType ?? 2; // 2 = truecolour (RGB), 6 = truecolour with alpha (RGBA)
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk('IHDR', ihdr),
-    chunk('IDAT', Buffer.from('not-zlib-compressed-pixel-data')),
-    chunk('IEND', Buffer.alloc(0)),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', Buffer.from('not-zlib-compressed-pixel-data')),
+    pngChunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const typeAndData = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData) >>> 0);
+  return Buffer.concat([length, typeAndData, crc]);
+}
+
+/** A string planted in every metadata carrier below; a re-encoded copy must not contain it anywhere. */
+export const METADATA_MARKER = 'CrewflowHiddenMetadata';
+const XMP = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>${METADATA_MARKER}</dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>`;
+
+/** A real PNG carrying tEXt, iTXt (XMP) and eXIf (a valid empty TIFF IFD followed by the marker) chunks, each holding METADATA_MARKER, inserted after IHDR. */
+export async function pngWithTextChunks(): Promise<Buffer> {
+  const png = await solidImage('png');
+  const afterIhdr = 8 + 25; // signature + IHDR chunk (length + type + 13 data bytes + CRC)
+  const exif = Buffer.concat([Buffer.from('MM\0*\0\0\0\x08\0\0\0\0\0\0', 'binary'), Buffer.from(METADATA_MARKER)]);
+  return Buffer.concat([
+    png.subarray(0, afterIhdr),
+    pngChunk('tEXt', Buffer.from(`Comment\0${METADATA_MARKER}`, 'latin1')),
+    pngChunk('iTXt', Buffer.concat([Buffer.from('XML:com.adobe.xmp\0\0\0\0\0', 'latin1'), Buffer.from(XMP, 'utf8')])),
+    pngChunk('eXIf', exif),
+    png.subarray(afterIhdr),
+  ]);
+}
+
+/** A real JPEG carrying a COM comment, an XMP APP1 and an IPTC APP13 segment, each holding METADATA_MARKER. */
+export async function jpegWithCommentXmpAndIptc(): Promise<Buffer> {
+  const jpeg = await solidImage('jpeg');
+  const segment = (marker: number, payload: Buffer) => {
+    const header = Buffer.from([0xff, marker, 0, 0]);
+    header.writeUInt16BE(payload.length + 2, 2);
+    return Buffer.concat([header, payload]);
+  };
+  return Buffer.concat([
+    jpeg.subarray(0, 2), // SOI
+    segment(0xfe, Buffer.from(METADATA_MARKER)),
+    segment(0xe1, Buffer.concat([Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1'), Buffer.from(XMP, 'utf8')])),
+    segment(0xed, Buffer.concat([Buffer.from('Photoshop 3.0\0', 'latin1'), Buffer.from(`8BIM\x04\x04\0\0${METADATA_MARKER}`, 'latin1')])),
+    jpeg.subarray(2),
+  ]);
+}
+
+/** A real WebP carrying EXIF (camera make) and XMP chunks, each holding METADATA_MARKER. */
+export async function webpWithExifAndXmp(): Promise<Buffer> {
+  return sharp({ create: { width: 16, height: 12, channels: 3, background: { r: 10, g: 200, b: 10 } } })
+    .webp()
+    .withExif({ IFD0: { Make: METADATA_MARKER } })
+    .withXmp(XMP)
+    .toBuffer();
 }

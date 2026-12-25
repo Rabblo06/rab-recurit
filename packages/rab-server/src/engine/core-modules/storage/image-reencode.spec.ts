@@ -1,15 +1,19 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import sharp from 'sharp';
 
 import {
   craftedPngHeader,
   jpegHasGpsIfd,
+  jpegWithCommentXmpAndIptc,
   jpegWithGpsAndCamera,
+  METADATA_MARKER,
+  pngWithTextChunks,
   solidImage,
   TEST_CAMERA_MAKE,
   TEST_CAMERA_MODEL,
+  webpWithExifAndXmp,
 } from '../../../__tests__/fixtures/image-fixtures';
-import { IMAGE_MAX_PIXELS, IMAGE_MAX_SIDE_PX, reencodeImage } from './image-reencode';
+import { IMAGE_MAX_DECODED_BYTES, IMAGE_MAX_PIXELS, IMAGE_MAX_SIDE_PX, REENCODE_QUEUE_LIMITS, ReencodeQueue, reencodeImage } from './image-reencode';
 
 const TOO_LARGE = /too large/;
 const UNREADABLE = /could not be read/;
@@ -120,10 +124,118 @@ describe('§6e image re-encode (image-reencode.ts)', () => {
     expect(await refusal(reencodeImage(craftedPngHeader(16, 16), 'image/png'))).toMatch(UNREADABLE);
   });
 
-  it('parallel re-encodes all complete (the in-process concurrency cap queues, never drops)', async () => {
+  it('every metadata carrier is dropped: PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC, WebP EXIF/XMP', async () => {
+    const marker = Buffer.from(METADATA_MARKER);
+    for (const [input, mime] of [
+      [await pngWithTextChunks(), 'image/png'],
+      [await jpegWithCommentXmpAndIptc(), 'image/jpeg'],
+      [await webpWithExifAndXmp(), 'image/webp'],
+    ] as const) {
+      expect(input.includes(marker)).toBe(true); // the fixture really carries it
+      const out = await reencodeImage(input, mime);
+      expect(out.buffer.includes(marker)).toBe(false);
+      const meta = await sharp(out.buffer).metadata();
+      expect(meta.exif).toBeUndefined();
+      expect(meta.xmp).toBeUndefined();
+      expect(meta.iptc).toBeUndefined();
+      expect(meta.comments ?? []).toEqual([]);
+    }
+  });
+
+  it(`refuses, from the header, an image whose decoded pixels would exceed ${IMAGE_MAX_DECODED_BYTES / 1e6} MB (16-bit RGBA)`, async () => {
+    // 7000 x 5000 = 35 MP is inside the pixel cap, but 16-bit RGBA needs 280 MB decoded. The pixel data is not valid, so
+    // the answer proves the memory check ran before any decode.
+    expect(await refusal(reencodeImage(craftedPngHeader(7000, 5000, { bitDepth: 16, colourType: 6 }), 'image/png'))).toMatch(/too large to process/);
+    // Control: the same size at 8-bit RGB (105 MB) passes the header checks and fails only at decode.
+    expect(await refusal(reencodeImage(craftedPngHeader(7000, 5000), 'image/png'))).toMatch(UNREADABLE);
+  });
+
+  it('parallel re-encodes up to the queue capacity (2 running + 4 waiting) all complete', async () => {
     const inputs = await Promise.all(Array.from({ length: 6 }, () => solidImage('webp', 32, 32)));
     const outs = await Promise.all(inputs.map((input) => reencodeImage(input, 'image/webp')));
     expect(outs).toHaveLength(6);
     for (const out of outs) expect(out.buffer.length).toBeGreaterThan(0);
+  });
+});
+
+describe('§6e re-encode queue (ReencodeQueue)', () => {
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+  const tick = () => new Promise((r) => setImmediate(r));
+  const limits = { maxRunning: 2, maxWaiting: 2, waitTimeoutMs: 60_000, memoryBudgetBytes: 100 };
+
+  it('the process-wide limits are the reviewed ones', () => {
+    expect(REENCODE_QUEUE_LIMITS).toEqual({ maxRunning: 2, maxWaiting: 4, waitTimeoutMs: 10_000, memoryBudgetBytes: 400_000_000 });
+  });
+
+  it('runs at most maxRunning at once, admits waiters in arrival order, and refuses one more waiter with 503', async () => {
+    const queue = new ReencodeQueue(limits);
+    const gates = [deferred(), deferred(), deferred(), deferred()];
+    const started: number[] = [];
+    const jobs = gates.map((gate, i) => queue.run(1, async () => {
+      started.push(i);
+      await gate.promise;
+      return i;
+    }));
+    await tick();
+    expect(started).toEqual([0, 1]);
+    expect(queue.stats).toEqual({ running: 2, waiting: 2, usedBytes: 2 });
+    // The queue is full: the next one is refused at once, and it never runs.
+    const refused = queue.run(1, async () => started.push(99));
+    await expect(refused).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(refused).rejects.toMatchObject({ status: 503 });
+    gates[1]!.resolve();
+    await jobs[1];
+    await tick();
+    expect(started).toEqual([0, 1, 2]);
+    gates[0]!.resolve();
+    gates[2]!.resolve();
+    gates[3]!.resolve();
+    expect(await Promise.all(jobs)).toEqual([0, 1, 2, 3]);
+    expect(started).not.toContain(99);
+    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0 });
+  });
+
+  it('a waiter that waits longer than waitTimeoutMs is refused with 503 and never runs', async () => {
+    const queue = new ReencodeQueue({ ...limits, maxRunning: 1, waitTimeoutMs: 20 });
+    const gate = deferred();
+    const first = queue.run(1, () => gate.promise);
+    let ran = false;
+    await expect(queue.run(1, async () => (ran = true))).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(ran).toBe(false);
+    expect(queue.stats.waiting).toBe(0);
+    gate.resolve();
+    await first;
+  });
+
+  it('the memory budget serialises big images even when a slot is free; a lone image over the budget still runs', async () => {
+    const queue = new ReencodeQueue(limits);
+    const gate = deferred();
+    const started: string[] = [];
+    const big1 = queue.run(70, async () => {
+      started.push('big1');
+      await gate.promise;
+    });
+    const big2 = queue.run(70, async () => {
+      started.push('big2');
+    });
+    await tick();
+    expect(started).toEqual(['big1']); // 70 + 70 > 100: waits although only one of two slots is used
+    gate.resolve();
+    await Promise.all([big1, big2]);
+    expect(started).toEqual(['big1', 'big2']);
+    await queue.run(1_000, async () => started.push('huge')); // clamped to the budget, runs alone
+    expect(started).toContain('huge');
+  });
+
+  it('a failing job releases its slot and memory', async () => {
+    const queue = new ReencodeQueue(limits);
+    await expect(queue.run(50, async () => {
+      throw new Error('boom');
+    })).rejects.toThrow('boom');
+    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0 });
   });
 });

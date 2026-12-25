@@ -4,6 +4,8 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import sharp from 'sharp';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
@@ -23,6 +25,7 @@ import { S3_TEST } from './helpers/s3-env';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { jpegHasGpsIfd, jpegWithGpsAndCamera, noisePng, pngWithMetadata, TEST_CAMERA_MAKE } from '../fixtures/image-fixtures';
+import * as reencodeModule from '../../engine/core-modules/storage/image-reencode';
 
 /**
  * FILE STORAGE — attack tests through the real API, real PostgreSQL RLS and a
@@ -39,6 +42,7 @@ const describeIf = S3_TEST.enabled ? describe : describe.skip;
 // magic bytes alone are no longer enough, and the stored copy provably differs from the upload). Built in beforeAll.
 let PNG: Buffer;
 const sha256Of = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const AVATAR_LIMIT = 5 * 1024 * 1024;
 const PDF = Buffer.from('%PDF-1.4\n% generated report evidence\n%%EOF\n');
 
 describeIf('file storage — security, authorization and integrity (API + RLS + S3)', () => {
@@ -605,6 +609,86 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
   });
 
   // ------------------------------------------------------------------------------------------------
+  describe('§6e the image re-encode holds no DB connection or row lock (security review HIGH-1)', () => {
+    // Every transaction in the app goes through DataSource.transaction (TenantContextService). Wrapping it marks the async
+    // chain inside a transaction; the re-encode records whether it ran inside one. Background work in the app cannot make
+    // this flaky: AsyncLocalStorage follows only the request's own async chain.
+    const inTransaction = new AsyncLocalStorage<true>();
+    let reencodes: boolean[];
+    let transactions: number;
+    const avatar = (t: string, path: string, buffer: Buffer) =>
+      http().post(`/rest/v1${path}`).set('Authorization', `Bearer ${t}`).attach('file', buffer, { filename: 'photo.png', contentType: 'image/png' });
+
+    beforeEach(() => {
+      reencodes = [];
+      transactions = 0;
+      const realTransaction = dataSource.transaction.bind(dataSource) as (...args: unknown[]) => Promise<unknown>;
+      jest.spyOn(dataSource, 'transaction').mockImplementation(((...args: unknown[]) => {
+        transactions += 1;
+        const work = args[args.length - 1] as (manager: unknown) => Promise<unknown>;
+        return realTransaction(...args.slice(0, -1), (manager: unknown) => inTransaction.run(true, () => work(manager)));
+      }) as never);
+      const realReencode = reencodeModule.reencodeImage;
+      jest.spyOn(reencodeModule, 'reencodeImage').mockImplementation(async (input, mimeType) => {
+        reencodes.push(inTransaction.getStore() === true);
+        return realReencode(input, mimeType);
+      });
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    const expectReencodedOutsideTransactions = () => {
+      expect(transactions).toBeGreaterThan(0); // the wrapper is on the path the services really use
+      expect(reencodes.length).toBeGreaterThan(0);
+      expect(reencodes.every((inside) => inside === false)).toBe(true);
+    };
+
+    it('own avatar (multipart): re-encoded before the transaction opens', async () => {
+      expect((await avatar(token.staffA!, '/profile/avatar', PNG)).status).toBe(201);
+      expectReencodedOutsideTransactions();
+    });
+
+    it('a manager setting a staff avatar (the path that also takes the user row lock): re-encoded before the transaction', async () => {
+      expect((await avatar(token.imA!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(201);
+      expectReencodedOutsideTransactions();
+    });
+
+    it('direct upload completion: re-encoded between two short transactions, never inside one', async () => {
+      const res = await post(token.vmA1!, '/files/upload-intent', { kind: 'PROFILE_IMAGE', filename: 'direct.png', sizeBytes: PNG.length, contentType: 'image/png' });
+      expect(res.status).toBe(201);
+      expect((await fetch(res.body.uploadUrl, { method: 'PUT', body: PNG, headers: res.body.headers })).status).toBe(200);
+      transactions = 0;
+      reencodes = [];
+      const done = await post(token.vmA1!, `/files/${res.body.fileId}/complete`);
+      expect(done.status).toBe(201);
+      expectReencodedOutsideTransactions();
+    });
+
+    it('a flood beyond the re-encode queue gets 503 at once, stores nothing for it, and a concurrent login is not stalled', async () => {
+      jest.restoreAllMocks(); // the real pipeline, unobserved
+      // 7999 x 5000 (40 MP) solid PNG: tiny on the wire, about 120 MB decoded (360 MB weighted), so one runs at a time
+      // within the memory budget, four wait and the rest are refused at once.
+      const heavy = await sharp({ create: { width: 7999, height: 5000, channels: 3, background: { r: 30, g: 90, b: 160 } } }).png().toBuffer();
+      expect(heavy.length).toBeLessThan(AVATAR_LIMIT);
+      const countRows = async () =>
+        Number((await ownerSql<Array<{ n: string }>>(`SELECT count(*) AS n FROM core.stored_file WHERE created_by = $1 AND kind = 'PROFILE_IMAGE'`, [staffA.userId]))[0]!.n);
+      const before = await countRows();
+
+      const flood = Promise.all(Array.from({ length: 12 }, () => avatar(token.staffA!, '/profile/avatar', heavy).then((res) => res.status)));
+      await new Promise((resolve) => setTimeout(resolve, 500)); // let the queue fill
+      const started = Date.now();
+      const login = await factory.loginRaw(staffA);
+      const loginMs = Date.now() - started;
+      const statuses = await flood;
+
+      expect(login.status).toBe(200);
+      expect(loginMs).toBeLessThan(5_000);
+      expect(statuses.every((status) => status === 201 || status === 503)).toBe(true);
+      expect(statuses.filter((status) => status === 503).length).toBeGreaterThanOrEqual(1);
+      // A refused upload stored nothing: exactly one new row per accepted upload.
+      expect((await countRows()) - before).toBe(statuses.filter((status) => status === 201).length);
+    }, 180_000);
+  });
+
   describe('integrity and failure of the stored evidence', () => {
     async function freshReportFile(pdf = PDF): Promise<{ id: string; key: string }> {
       return tenantContext.runInTenantContext(ctxOf(imA, orgA), async (m) => {

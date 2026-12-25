@@ -403,6 +403,8 @@ export class VenueManagerService {
   async uploadAvatar(ctx: AuthContext, id: string, buffer: Buffer): Promise<{ avatarKey: string }> {
     await this.assertOwnWorkspaceVenueManager(ctx, id);
     let avatarChangedFor: string | null = null;
+    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       const profile = await manager.findOne(ManagerProfile, { where: { id, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Venue Manager not found.');
@@ -414,7 +416,7 @@ export class VenueManagerService {
         workspaceId: ctx.workspaceId ?? null,
         resourceType: 'user',
         resourceId: profile.userId,
-        buffer,
+        buffer: prepared,
         createdBy: ctx.userId,
       });
       await manager.update(User, profile.userId, { avatarFileId: file.id });

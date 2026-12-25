@@ -214,6 +214,8 @@ export class ManagerWorkspaceService {
   }
 
   async uploadLogo(ctx: AuthContext, buffer: Buffer): Promise<ManagerWorkspaceResponse> {
+    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.WORKSPACE_LOGO, buffer);
     const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const workspace = await this.ownWorkspace(manager, ctx);
       // Defensive invariant, not a client-reachable authorization branch: `stored_file`'s
@@ -231,7 +233,7 @@ export class ManagerWorkspaceService {
         workspaceId: workspace.id,
         resourceType: 'manager_workspace',
         resourceId: workspace.id,
-        buffer,
+        buffer: prepared,
         createdBy: ctx.userId,
       });
       await manager.update(ManagerWorkspace, workspace.id, { logoFileId: file.id });
