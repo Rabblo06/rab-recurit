@@ -10,6 +10,12 @@ import { AppsInventoryService } from './services/apps-inventory.service';
 import { LogicFunctionAccessService } from './services/logic-function-access.service';
 import { LogicFunctionRepository } from './services/logic-function.repository';
 import { LogicFunctionService } from './services/logic-function.service';
+import { LogicFunctionRunnerModule } from './runner/logic-function-runner.module';
+import {
+  LogicFunctionReadAccessPolicy,
+  LogicFunctionRunAccessPolicy,
+  LogicFunctionWriteAccessPolicy,
+} from './policies/logic-function-access.policies';
 
 /**
  * Settings → Apps and its Custom → Logic functions (owner prompt 2026-12-25). be-core: storage, CRUD, versioning, owner
@@ -18,16 +24,19 @@ import { LogicFunctionService } from './services/logic-function.service';
  * LOGIC_FUNCTION_REPOSITORY / LogicFunctionAccessService exported here.
  */
 @Module({
-  imports: [AuthModule, AiCoreModule],
+  imports: [AuthModule, AiCoreModule, LogicFunctionRunnerModule],
   controllers: [LogicFunctionController, AppsInventoryController],
   providers: [
     LogicFunctionRepository,
     { provide: LOGIC_FUNCTION_REPOSITORY, useExisting: LogicFunctionRepository },
     LogicFunctionAccessService,
+    LogicFunctionReadAccessPolicy,
+    LogicFunctionWriteAccessPolicy,
+    LogicFunctionRunAccessPolicy,
     LogicFunctionAccessGuard,
     LogicFunctionService,
     AppsInventoryService,
   ],
-  exports: [LOGIC_FUNCTION_REPOSITORY, LogicFunctionAccessService, LogicFunctionService],
+  exports: [LOGIC_FUNCTION_REPOSITORY, LogicFunctionAccessService, LogicFunctionRunAccessPolicy, LogicFunctionService],
 })
 export class LogicFunctionModule {}

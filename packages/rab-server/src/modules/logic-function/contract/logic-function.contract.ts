@@ -11,11 +11,20 @@
  * A body field the DTO does not declare (`organisationId`, `ownerUserId`, `version`, `id`, `status`, ...) is a 400
  * (`forbidNonWhitelisted`).
  *
- * OWNER-PENDING ASSUMPTION (flagged, not decided): a logic function is PRIVATE to its owner, and create / edit / test /
- * run need the existing AI gates (`ai.use`, a workspace, CEO or current Initial Manager eligibility, the platform AI
- * switch, the organisation AI switch). No new permission flag is introduced. Every refusal of those gates is the SAME
- * uniform `404 LOGIC_FUNCTION_NOT_AVAILABLE` (the AI module's rule: which gate refused is never disclosed). Another member's
+ * OWNER DECISION 2026-12-25 12:50 (docs/OWNER-QUEUE.md): a logic function is PRIVATE to its owner; create / edit / test /
+ * run use the existing Workspace AI access (`ai.use`, a workspace, CEO or current Initial Manager eligibility, the platform
+ * and organisation AI switches); every run re-checks the permission behind the one Crewflow lookup it uses (be-exec); no
+ * new permission flag. When the owner is removed or loses that access their functions stop running and leave the AI tools
+ * immediately (the read port re-checks `core.ai_actor_eligible()` in SQL); the records are KEPT for audit and never
+ * deleted automatically. The read / write / run access policies are separate classes (policies/), as Twenty's resolver
+ * separates its policies; today all three apply the same gates. Every refusal is the SAME uniform
+ * `404 LOGIC_FUNCTION_NOT_AVAILABLE` (the AI module's rule: which gate refused is never disclosed). Another member's
  * function, another workspace's function, a deleted function and a malformed id are all `404 LOGIC_FUNCTION_NOT_FOUND`.
+ *
+ * Triggers: only the AI tool trigger exists (`isTool`). HTTP, Cron, Database event and Workflow action are "Coming soon":
+ * a request carrying `triggers` (any value) is a 400 `TRIGGER_COMING_SOON` and nothing about them is stored.
+ * The AI tool's input schema (`toolInputSchema`) is DERIVED by the server from the parsed program (the runner's
+ * `program.parameters`) on every save; the client never sends it.
  *
  *  ┌────────┬──────────────────────────────────────────────┬──────────────────────────────────────┬───────────────────────┐
  *  │ Method │ Path                                         │ Body                                 │ Answer                │
@@ -50,18 +59,16 @@ export const LOGIC_FUNCTION_LIMITS = Object.freeze({
   /** Slug, like AI skills: lower-case letter first, then letters, digits and '-'. 2..48 characters. */
   nameMaxChars: 48,
   descriptionMaxChars: 300,
-  /** UTF-8 bytes of `source`. The runner (be-runner) may refuse smaller programs by its own limits; never larger. */
-  sourceMaxBytes: 16_384,
+  /** UTF-8 bytes of `source`: the runner's hard limit (HARD_LIMITS.maxSourceBytes); saves parse with this limit. */
+  sourceMaxBytes: 16_000,
   timeoutMinSeconds: 1,
   timeoutMaxSeconds: 900,
   timeoutDefaultSeconds: 300,
-  /** Serialised JSON bytes (UTF-8) of `guided`, `triggers` and `aiTool.parameters`, each. */
+  /** Serialised JSON bytes (UTF-8) of `guided` and of `toolInputSchema`, each. */
   jsonMaxBytes: 8_192,
-  aiParametersMax: 10,
-  aiParameterNameMaxChars: 40,
-  aiParameterDescriptionMaxChars: 200,
-  httpPathMaxChars: 180,
-  cronExpressionMaxChars: 100,
+  /** An AI tool takes at most this many input parameters (derived from the program; checked when `isTool`). */
+  toolParametersMax: 10,
+  toolParameterNameMaxChars: 40,
   guidedNameFilterMaxChars: 80,
   guidedResultLimitMax: 25,
   /** Live (not deleted) functions per owner per workspace. */
@@ -70,12 +77,12 @@ export const LOGIC_FUNCTION_LIMITS = Object.freeze({
 });
 
 export const LOGIC_FUNCTION_NAME_PATTERN = /^[a-z][a-z0-9-]{1,47}$/;
-/** AI parameter names: identifier style (they become keys of the tool's JSON input). */
-export const LOGIC_FUNCTION_AI_PARAMETER_NAME_PATTERN = /^[a-z][a-zA-Z0-9_]{0,39}$/;
-/** HTTP trigger path, as the demo validates it: `/segment(/segment)*`, segments of [A-Za-z0-9_-]. */
-export const LOGIC_FUNCTION_HTTP_PATH_PATTERN = /^\/[\w-]+(?:\/[\w-]+)*$/;
-/** Five-field cron, as the demo validates it (syntax only; nothing is ever scheduled). */
-export const LOGIC_FUNCTION_CRON_PATTERN = /^[\d*,/-]+(?:\s+[\d*,/-]+){4}$/;
+/** AI tool parameter names (keys of the tool's JSON input), checked on the DERIVED parameters when `isTool` is on. */
+export const LOGIC_FUNCTION_TOOL_PARAMETER_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+
+/** Trigger kinds shown greyed out as "Coming soon": none can be switched on and nothing about them is stored. */
+export const LOGIC_FUNCTION_COMING_SOON_TRIGGERS = ['http', 'cron', 'database', 'workflow'] as const;
+export type LogicFunctionComingSoonTrigger = (typeof LOGIC_FUNCTION_COMING_SOON_TRIGGERS)[number];
 
 /**
  * The AI tool name be-exec registers for a saved function: `fn_` + the name with '-' → '_'. Always matches the registry's
@@ -90,14 +97,9 @@ export function logicFunctionToolName(name: string): string {
 export const LOGIC_FUNCTION_MODES = ['code', 'guided'] as const;
 export type LogicFunctionMode = (typeof LOGIC_FUNCTION_MODES)[number];
 
-export const LOGIC_FUNCTION_HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
-export type LogicFunctionHttpMethod = (typeof LOGIC_FUNCTION_HTTP_METHODS)[number];
-
-export const LOGIC_FUNCTION_DATABASE_EVENTS = ['created', 'updated', 'deleted'] as const;
-export type LogicFunctionDatabaseEvent = (typeof LOGIC_FUNCTION_DATABASE_EVENTS)[number];
-
-export const LOGIC_FUNCTION_AI_PARAMETER_TYPES = ['string', 'number', 'integer', 'boolean', 'date'] as const;
-export type LogicFunctionAiParameterType = (typeof LOGIC_FUNCTION_AI_PARAMETER_TYPES)[number];
+/** The runner's ParameterType (runner/ast.ts), which is also a JSON Schema type name. */
+export const LOGIC_FUNCTION_TOOL_PARAMETER_TYPES = ['string', 'number', 'boolean', 'object', 'array'] as const;
+export type LogicFunctionToolParameterType = (typeof LOGIC_FUNCTION_TOOL_PARAMETER_TYPES)[number];
 
 export const LOGIC_FUNCTION_GUIDED_DATE_FILTERS = ['today', 'tomorrow'] as const;
 export type LogicFunctionGuidedDateFilter = (typeof LOGIC_FUNCTION_GUIDED_DATE_FILTERS)[number];
@@ -116,28 +118,25 @@ export interface LogicFunctionGuidedSpec {
 }
 
 /**
- * Trigger SETTINGS. They are INERT: nothing here creates a public route, a schedule, a database listener or a workflow
- * step. They are stored so the editor can show them and the Test tab can run a manual sample. The AI tool switch is not a
- * trigger setting: it is `aiTool.enabled`, the only way a saved function runs outside the editor (owner only).
+ * The AI tool's input, as JSON Schema (the shape Twenty's tool trigger settings and the model providers use). DERIVED by
+ * the server from the parsed program's declared parameters (`main = async (params: { hours: number; note?: string })`):
+ * `properties` in declaration order, `required` = the non-optional ones. Guided mode has no parameters (empty schema).
+ * Stored for every function (so the editor shows it), used only while `isTool` is on; be-exec re-parses the source on
+ * every invocation and never trusts the stored schema for validation.
  */
-export interface LogicFunctionTriggers {
-  http: { enabled: boolean; method: LogicFunctionHttpMethod; path: string; requireAuth: boolean };
-  cron: { enabled: boolean; expression: string };
-  database: { enabled: boolean; object: string; event: LogicFunctionDatabaseEvent };
-  workflow: { enabled: boolean };
+export interface LogicFunctionToolInputSchema {
+  type: 'object';
+  properties: Record<string, { type: LogicFunctionToolParameterType; description: string }>;
+  required: string[];
+  additionalProperties: false;
 }
 
-export interface LogicFunctionAiParameter {
-  name: string;
-  type: LogicFunctionAiParameterType;
-  required: boolean;
-  description: string;
-}
-
-export interface LogicFunctionAiTool {
-  enabled: boolean;
-  parameters: LogicFunctionAiParameter[];
-}
+export const EMPTY_LOGIC_FUNCTION_TOOL_INPUT_SCHEMA: Readonly<LogicFunctionToolInputSchema> = Object.freeze({
+  type: 'object' as const,
+  properties: Object.freeze({}) as Record<string, never>,
+  required: Object.freeze([]) as unknown as string[],
+  additionalProperties: false as const,
+});
 
 /** One row of `core.logic_function` as the services see it (camelCase). Timestamps are ISO-8601 strings. */
 export interface LogicFunctionRecord {
@@ -156,8 +155,10 @@ export interface LogicFunctionRecord {
   source: string;
   /** Required in guided mode, null in code mode. */
   guided: LogicFunctionGuidedSpec | null;
-  triggers: LogicFunctionTriggers;
-  aiTool: LogicFunctionAiTool;
+  /** The AI tool trigger (Twenty: `isTool`): exposes the function to its OWNER's AI chat. The only live trigger. */
+  isTool: boolean;
+  /** Derived on save from the program (see LogicFunctionToolInputSchema). */
+  toolInputSchema: LogicFunctionToolInputSchema;
   createdAt: string;
   updatedAt: string;
   /** Never set on a record a caller can see (deleted functions are invisible). */
@@ -173,8 +174,10 @@ export interface LogicFunctionCreateRequest {
   mode: LogicFunctionMode;
   source?: string;
   guided?: LogicFunctionGuidedSpec | null;
-  triggers?: LogicFunctionTriggers;
-  aiTool?: LogicFunctionAiTool;
+  /** Default false. */
+  isTool?: boolean;
+  /** "Coming soon": present at all (any value) → 400 TRIGGER_COMING_SOON. Declared only so the answer is specific. */
+  triggers?: unknown;
 }
 
 /** A partial update. `expectedVersion` is required: a stale save is a 409, never a silent overwrite. */
@@ -186,8 +189,9 @@ export interface LogicFunctionUpdateRequest {
   mode?: LogicFunctionMode;
   source?: string;
   guided?: LogicFunctionGuidedSpec | null;
-  triggers?: LogicFunctionTriggers;
-  aiTool?: LogicFunctionAiTool;
+  isTool?: boolean;
+  /** "Coming soon": present at all → 400 TRIGGER_COMING_SOON. */
+  triggers?: unknown;
 }
 
 /** Confirmed delete: the client must send `confirm: true` and the version it showed the user. */
@@ -208,12 +212,10 @@ export interface LogicFunctionSummaryView {
   description: string;
   timeoutSeconds: number;
   version: number;
-  /** Enabled trigger keys in display order: 'http' | 'cron' | 'database' | 'ai' | 'workflow'. */
-  triggers: LogicFunctionTriggerKey[];
+  /** The AI tool trigger is on (the table's Trigger column). */
+  isTool: boolean;
   updatedAt: string;
 }
-
-export type LogicFunctionTriggerKey = 'http' | 'cron' | 'database' | 'ai' | 'workflow';
 
 export interface LogicFunctionListView {
   /** The caller's own live functions only. `total` counts exactly these, never anyone else's. */
@@ -225,6 +227,9 @@ export interface LogicFunctionProblem {
   field: string;
   code: string;
   message: string;
+  /** 1-based position in `source`, for a parse problem the runner located. */
+  line?: number;
+  column?: number;
 }
 
 // ── Apps inventory ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -301,9 +306,16 @@ export interface LogicFunctionActor {
  * (layer 3). Nothing here checks the AI gates or permissions: be-exec re-checks those at every test and invocation.
  */
 export interface LogicFunctionRepositoryPort {
-  /** The actor's own live function, or null (→ the caller answers 404). Malformed ids answer null, never throw. */
+  /**
+   * The actor's own live function, or null (→ the caller answers 404). Malformed ids answer null, never throw. Also null
+   * when the actor is no longer AI-eligible (`core.ai_actor_eligible()` in the query): a removed owner's functions stop
+   * running at once.
+   */
   findOwned(manager: EntityManager, actor: LogicFunctionActor, id: string): Promise<LogicFunctionRecord | null>;
-  /** The actor's own live functions with `aiTool.enabled = true`, ordered by name, at most LOGIC_FUNCTION_LIMITS.maxPerOwner. */
+  /**
+   * The actor's own live functions with `isTool = true`, ordered by name, at most LOGIC_FUNCTION_LIMITS.maxPerOwner; empty
+   * when the actor is no longer AI-eligible (the functions leave the AI tools at once).
+   */
   listAiTools(manager: EntityManager, actor: LogicFunctionActor): Promise<LogicFunctionRecord[]>;
 }
 
