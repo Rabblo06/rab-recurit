@@ -15526,13 +15526,20 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   planned close writes the SSE comment `: reconnect` and then completes the stream through the normal teardown
   (unsubscribe, timers cleared, registry entry removed). Then `closeAllConnections()` ends whatever is left, as before.
 - **Actor → action → consequence considered:**
-  - a client whose session is revoked, idles out or whose mobile JWT expires while its stream waits for its batch → the
-    stream is not given extra life: its heartbeat (session liveness, security vector, JWT `exp`) keeps running until
-    the batch comes, and the whole drain is bounded by the 15 s drain deadline, after which the socket is cut. The
-    longest a stream can now stay open after the signal is the same 15 s bound as before.
-  - a client (or attacker) opening a new stream on a draining instance (a kept-alive connection reaching it during the
-    drain) → refused with 503 `REALTIME_SHUTTING_DOWN` + `Retry-After: 5` before any stream opens, re-checked at
-    subscribe time; nothing is registered or subscribed. A brand-new connection meets the closed listener as before.
+  - a client whose session is revoked, idles out or whose mobile JWT expires while its stream waits for its batch → in
+    the common case (nothing else in flight) a stream now lives up to about 4.5 s after the signal instead of ending at
+    once, and never past the same 15 s drain deadline as before (then the socket is cut). That is still far inside the
+    normal revalidation window (the heartbeat, 30 s by default), which keeps running meanwhile (session liveness,
+    security vector, JWT `exp`), and the database stays up until `app.close()`. Not a weakening; recorded so it can be
+    vetoed.
+  - a stream ended on purpose cannot ask for `Connection: close` (its headers are long sent), so its kept-alive socket
+    would carry the client's reconnect back to the draining instance (review of #480, F1). The in-flight tracker ends
+    the socket of every event stream that finishes during the drain, after the final `: reconnect` and the chunked
+    terminator, so the reconnect needs a new connection and meets the closed listener.
+  - a client (or attacker) opening a new stream on a draining instance (a request on some other kept-alive connection
+    during the drain) → refused with 503 `REALTIME_SHUTTING_DOWN` + `Retry-After: 5` before any stream opens (after the
+    guard: an unauthenticated caller still gets 401), re-checked at subscribe time; nothing is registered or
+    subscribed. A brand-new connection meets the closed listener as before.
   - a fault in the batch closer → fail closed: every remaining stream is closed at once and the error is logged
     (message only); the HTTP shutdown stops waiting for it and `closeAllConnections()` runs as before. A closer that
     hangs is bounded by the drain deadline.
@@ -15545,12 +15552,13 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   Streams of an AI answer are still ended by `closeAllConnections()` (they resume from `Last-Event-ID`).
 - **SQL:** none.
 - **Tests:** `staggered-stream-close.spec.ts` (fake clock: batch sizes and times, oldest first, early stop, budget
-  shrink, a stream that ended on its own is skipped, three fail-closed cases), `http-first-shutdown.spec.ts` (+7: real
-  SSE responses end staggered with `: reconnect`; the drain waits for the closer; a closer that rejects or throws ends
+  shrink, a stream that ended on its own is skipped, three fail-closed cases), `http-first-shutdown.spec.ts` (+8: real
+  SSE responses end staggered with `: reconnect`; a kept-alive socket closes with its planned close and the reconnect
+  is refused at the listener; the drain waits for the closer; a closer that rejects or throws ends
   everything at once and the shutdown completes; a hung closer is bounded by the deadline; the closer starts
   synchronously with the margin), `realtime-gateway.controller.spec.ts` (+7: 503 before and at subscribe during the
   drain, the planned close, 25 streams over 4 s, JWT expiry still closes a waiting stream, no double close, R1 during
   the drain), `realtime-gateway.shutdown-drain.spec.ts` (Nest's real SSE pipeline, no DB: the comment reaches the
-  socket before the response ends, a clean end of stream, about 500 ms apart), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
+  socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).

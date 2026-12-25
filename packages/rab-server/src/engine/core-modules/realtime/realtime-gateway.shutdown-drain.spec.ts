@@ -32,6 +32,7 @@ interface ClientStream {
   statusCode: () => number | undefined;
   endedAt: () => number | undefined;
   error: () => string | undefined;
+  socketClosedAt: () => number | undefined;
 }
 
 function connect(port: number, userId: string): ClientStream {
@@ -39,20 +40,24 @@ function connect(port: number, userId: string): ClientStream {
   let statusCode: number | undefined;
   let endedAt: number | undefined;
   let error: string | undefined;
+  let socketClosedAt: number | undefined;
+  // A keep-alive agent, as a browser or proxy pool would hold: the planned close must still close the socket.
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   http
-    .request({ host: '127.0.0.1', port, path: '/rest/v1/realtime/stream', headers: { 'x-test-user': userId }, agent: false }, (res) => {
+    .request({ host: '127.0.0.1', port, path: '/rest/v1/realtime/stream', headers: { 'x-test-user': userId }, agent }, (res) => {
       statusCode = res.statusCode;
       res.setEncoding('utf8');
       res.on('data', (chunk: string) => (raw += chunk));
       res.on('end', () => (endedAt ??= Date.now()));
       res.on('close', () => (endedAt ??= Date.now()));
     })
+    .on('socket', (socket) => socket.once('close', () => (socketClosedAt ??= Date.now())))
     .on('error', (e: NodeJS.ErrnoException) => {
       error ??= e.code ?? 'error';
       endedAt ??= Date.now();
     })
     .end();
-  return { raw: () => raw, statusCode: () => statusCode, endedAt: () => endedAt, error: () => error };
+  return { raw: () => raw, statusCode: () => statusCode, endedAt: () => endedAt, error: () => error, socketClosedAt: () => socketClosedAt };
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs: number, what: string): Promise<void> {
@@ -144,6 +149,10 @@ describe('RealtimeGatewayController through Nest SSE — R3 shutdown drain', () 
     expect(ends[1]! - ends[0]!).toBeGreaterThanOrEqual(STREAM_CLOSE_INTERVAL_MS - 100);
     expect(ends[2]! - ends[1]!).toBeGreaterThanOrEqual(STREAM_CLOSE_INTERVAL_MS - 100);
     expect(ends[2]!).toBeLessThan(3 * STREAM_CLOSE_INTERVAL_MS + 1_000);
+    // Each kept-alive socket closed with its own planned close (well before the next batch), so no reconnect can ride
+    // it back to this draining instance.
+    await waitFor(() => clients.every((c) => c.socketClosedAt() !== undefined), 5_000, 'every socket to close');
+    for (const client of clients) expect(client.socketClosedAt()! - client.endedAt()!).toBeLessThan(STREAM_CLOSE_INTERVAL_MS / 2);
     expect(registry.size).toBe(0);
     expect(unsubscribed).toHaveLength(3); // the normal teardown ran for each
     expect(reraise).toHaveBeenCalledWith('SIGTERM');

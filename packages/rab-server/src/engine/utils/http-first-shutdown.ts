@@ -107,6 +107,15 @@ export function trackInFlightResponses(server: Server): InFlightResponses {
     inFlight.add(response);
     observeWriteHead(response);
     response.once('close', () => inFlight.delete(response));
+    // R3 (review of #480): a stream ended on purpose during the drain (the staggered close) already sent its headers, so
+    // it cannot ask for `Connection: close`; its kept-alive socket would carry the client's reconnect back to this
+    // draining instance (a 503 instead of the closed listener). End that socket once the response is finished: the final
+    // `: reconnect` and the chunked terminator are already queued ahead of the FIN. Captured now: Node detaches
+    // `response.socket` on 'finish' before this listener runs.
+    const socket = response.socket;
+    response.once('finish', () => {
+      if (closing && isEventStream(response)) socket?.end();
+    });
     // A request that still arrives on a kept-alive connection during the drain is served (Redis is still up) and its
     // response closes that connection, so the client's next request opens a new one and meets the closed listener.
     if (closing) askToClose(response);

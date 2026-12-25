@@ -428,6 +428,44 @@ describe('HTTP-first API shutdown: staggered stream close (R3)', () => {
     expect(lines.join('\n')).toMatch(/realtime streams: closed in staggered batches/);
   });
 
+  it('a stream ended by the staggered close also closes its kept-alive socket: the reconnect meets the closed listener, not this instance', async () => {
+    const { Agent } = await import('node:http');
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const { h, closers, open } = await streamHarness();
+    // Installed before the streams open, as main.ts does (before listen): the tracker must see their requests.
+    const { shutdown } = installHttpFirstShutdown(h.app, {
+      listen: false,
+      reraise: noReraise,
+      log: () => undefined,
+      drainMs: 3_000,
+      closeStreams: (budgetMs) => closeStreamsInStaggeredBatches(() => [...closers.values()], { budgetMs, batches: 2, intervalMs: 300 }),
+    });
+    try {
+      let socketClosedAt: number | undefined;
+      let text = '';
+      httpRequest({ host: '127.0.0.1', port: h.port, path: '/rest/v1/realtime/stream', agent }, (res) => {
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (text += chunk));
+      })
+        .on('socket', (socket) => socket.once('close', () => (socketClosedAt ??= Date.now())))
+        .on('error', () => undefined)
+        .end();
+      await waitFor(() => closers.size === 1);
+      await open(1); // a second, newer stream keeps the drain (and closeAllConnections) 300 ms away
+      await waitFor(() => closers.size === 2);
+      const t0 = Date.now();
+      const done = shutdown('SIGTERM');
+      await waitFor(() => socketClosedAt !== undefined, 1_000);
+      expect(text).toContain(': reconnect');
+      expect(socketClosedAt! - t0).toBeLessThan(250); // by the planned close itself, not by closeAllConnections at ~300 ms
+      // The client's reconnect on the same agent needs a new connection, and the listener is closed.
+      await expect(get(h.port, '/rest/v1/realtime/stream', agent)).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      await done;
+    } finally {
+      agent.destroy();
+    }
+  });
+
   it('waits for the staggered close even when no other request is in flight (it used to close everything at once)', async () => {
     const { h, closers, open } = await streamHarness();
     await open(2);
