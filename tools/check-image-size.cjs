@@ -15,8 +15,10 @@
  *       FAIL when either size is above baseline * (1 + BUDGET_PERCENT/100), or when tools/image-size.baseline.json has no
  *       entry for the platform (fail closed). A size far below the baseline only prints a hint (lowering the baseline is
  *       always allowed; it is not required);
- *   node tools/check-image-size.cjs base --base origin/main [--summary <md file>]
- *       the baseline ratchet in a pull request (rules below).
+ *   node tools/check-image-size.cjs base --base <origin/main | 40-hex commit> [--summary <md file>]
+ *       the baseline ratchet (rules below). CI passes a commit id: in a pull request the merge commit's first parent (the
+ *       base branch tip it was merged onto), on a push to main the push's `before` commit. A commit id is the comparison
+ *       point itself; a branch ref is compared from its merge-base with HEAD.
  *
  * Approval rule (the same as the import-boundary baseline, tools/check-import-boundaries.cjs):
  *   - a baseline value may always go DOWN;
@@ -29,7 +31,10 @@
  *   - an approval whose `from` no longer equals the base value is STALE and fails while the head still lists it;
  *   - a platform's baseline may not be removed (the `check` step would then fail closed on that platform anyway);
  *   - when the base branch has no baseline file at all, this is the PR that introduces the budget: nothing to compare, and
- *     its first values are approved by the owner's approval of that (gate-changing) PR.
+ *     its first values are approved by the owner's approval of that (gate-changing) PR. Once the base has this checker,
+ *     a missing baseline fails closed;
+ *   - the control (this file, its tests, image-security-gate.yaml) may not change in the same PR as its data (the
+ *     baseline or the approvals), and BUDGET_PERCENT may not differ from the base's (security review B1).
  * BUDGET_PERCENT lives here, not in the baseline file, so a PR cannot widen the budget by editing data.
  *
  * Node built-ins only (it runs before any `yarn install`).
@@ -45,6 +50,9 @@ const BASELINE_REL = 'tools/image-size.baseline.json';
 const APPROVALS_REL = 'tools/image-size.approved.json';
 const RATCHET_BASELINE = /^tools\/[^/]+\.baseline\.json$/;
 const BUDGET_PERCENT = 10;
+const TOOL_REL = 'tools/check-image-size.cjs';
+/** The files that implement the control; they may not change in the same PR as its data. */
+const CONTROL_FILES = Object.freeze([TOOL_REL, 'tools/check-image-size.test.cjs', '.github/workflows/image-security-gate.yaml']);
 const METRICS = Object.freeze(['compressed_bytes', 'uncompressed_bytes']);
 const PLATFORM_RE = /^linux\/(amd64|arm64)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -203,14 +211,30 @@ const key = (e) => JSON.stringify([e.platform, e.metric, e.from, e.to, e.owner, 
 
 /**
  * The `base` verdict (pure, for the tests). baseBaseline null = the base branch has no baseline file; baseApprovals null =
- * no approvals file there. changedFiles = paths changed since the merge-base. Returns { fails, notes }.
+ * no approvals file there. changedFiles = paths changed since the comparison point. baseHasTool = the base already has
+ * this checker; baseBudget = its BUDGET_PERCENT (null when it has none). Returns { fails, notes }.
  */
-function checkBase({ baseBaseline, headBaseline, baseApprovals, headApprovals, changedFiles }) {
+function checkBase({ baseBaseline, headBaseline, baseApprovals, headApprovals, changedFiles, baseHasTool = false, baseBudget = null }) {
   const fails = [];
   const notes = [];
   if (!baseBaseline) {
-    notes.push(`the base branch has no ${BASELINE_REL}: this PR introduces the budget, and the owner approves its first values`);
+    if (baseHasTool) {
+      fails.push(`the base already has ${TOOL_REL} but no ${BASELINE_REL}: fail closed`);
+    } else {
+      notes.push(`the base branch has no ${BASELINE_REL}: this PR introduces the budget, and the owner approves its first values`);
+    }
     return { fails, notes };
+  }
+  // Security review B1: the control may not be weakened in the same change that uses it. The checker or its workflow may
+  // not change together with the size data, and the budget constant may not change at all without an explicit code edit
+  // that this rule then refuses next to a data change.
+  const dataChanged = changedFiles.some((f) => f === BASELINE_REL || f === APPROVALS_REL);
+  const controlChanged = changedFiles.filter((f) => CONTROL_FILES.includes(f));
+  if (dataChanged && controlChanged.length) {
+    fails.push(`${controlChanged.join(', ')} change together with ${BASELINE_REL} / ${APPROVALS_REL}: change the check and its data in separate PRs`);
+  }
+  if (baseBudget !== null && baseBudget !== BUDGET_PERCENT) {
+    fails.push(`BUDGET_PERCENT changes ${baseBudget} -> ${BUDGET_PERCENT}: the budget is the owner's decision (gate change)`);
   }
   const baseList = baseApprovals ? baseApprovals.approvals : [];
   const headList = headApprovals ? headApprovals.approvals : [];
@@ -327,9 +351,14 @@ async function main(argv) {
     const ba = showAtRef(ref, APPROVALS_REL);
     const baseBaseline = bb === null ? null : validateBaseline(JSON.parse(bb), `${ref}:${BASELINE_REL}`);
     const baseApprovals = ba === null ? null : validateApprovals(JSON.parse(ba), `${ref}:${APPROVALS_REL}`);
-    const mergeBase = git(['merge-base', ref, 'HEAD']).trim();
-    const changedFiles = git(['diff', '--name-only', `${mergeBase}..HEAD`]).split('\n').filter(Boolean);
-    const verdict = checkBase({ baseBaseline, headBaseline, baseApprovals, headApprovals, changedFiles });
+    // A full commit id is the comparison point itself (CI: the PR merge commit's first parent, or the push's `before`),
+    // which needs no history beyond that commit; a branch ref is compared from its merge-base with HEAD.
+    const from = /^[0-9a-f]{40}$/.test(ref) ? ref : git(['merge-base', ref, 'HEAD']).trim();
+    const changedFiles = git(['diff', '--name-only', from, 'HEAD']).split('\n').filter(Boolean);
+    const baseTool = showAtRef(ref, TOOL_REL);
+    const budget = baseTool === null ? null : /^const BUDGET_PERCENT = (\d+);$/m.exec(baseTool);
+    const baseBudget = baseTool === null ? null : budget ? Number(budget[1]) : -1;
+    const verdict = checkBase({ baseBaseline, headBaseline, baseApprovals, headApprovals, changedFiles, baseHasTool: baseTool !== null, baseBudget });
     return report('Image size baseline ratchet', verdict, opts.summary);
   }
   throw new SizeError('usage: check-image-size.cjs measure|check --layout <dir> --platform linux/<arch> | base --base <ref>');

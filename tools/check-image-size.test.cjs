@@ -193,3 +193,47 @@ test('the committed baseline and approvals files are valid', () => {
   s.validateBaseline(JSON.parse(fs.readFileSync(path.join(root, 'tools/image-size.baseline.json'), 'utf8')), 'baseline');
   s.validateApprovals(JSON.parse(fs.readFileSync(path.join(root, 'tools/image-size.approved.json'), 'utf8')), 'approvals');
 });
+
+test('base (review B1): the checker or its workflow may not change together with the size data; the budget is fixed', () => {
+  for (const f of ['tools/check-image-size.cjs', 'tools/check-image-size.test.cjs', '.github/workflows/image-security-gate.yaml']) {
+    const r = base({ baseBaseline: baseline(), headBaseline: baseline(90000), changedFiles: [f, 'tools/image-size.baseline.json'] });
+    assert.ok(r.fails.some((x) => /separate PRs/.test(x)), f);
+  }
+  assert.deepEqual(base({ baseBaseline: baseline(), headBaseline: baseline(), changedFiles: ['tools/check-image-size.cjs'], baseBudget: 10 }).fails, []);
+  assert.match(base({ baseBaseline: baseline(), headBaseline: baseline(), changedFiles: ['tools/check-image-size.cjs'], baseBudget: 50 }).fails[0], /BUDGET_PERCENT changes 50 -> 10/);
+  assert.equal(base({ baseBaseline: baseline(), headBaseline: baseline(), baseBudget: -1 }).fails.length, 1);
+});
+
+test('base (review B4): once the base has the checker, a base without a baseline fails closed', () => {
+  assert.match(base({ baseBaseline: null, headBaseline: baseline(), baseHasTool: true }).fails[0], /fail closed/);
+});
+
+test('CLI base: compares against a commit id (no merge-base needed) and reads the base budget from that commit', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'image-size-git-'));
+  const g = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  g('init', '-q');
+  g('config', 'user.email', 't@example.invalid');
+  g('config', 'user.name', 't');
+  fs.mkdirSync(path.join(repo, 'tools'));
+  for (const f of ['check-image-size.cjs', 'image-size.approved.json']) fs.copyFileSync(path.join(__dirname, f), path.join(repo, 'tools', f));
+  const write = (c) => fs.writeFileSync(path.join(repo, 'tools/image-size.baseline.json'), JSON.stringify(baseline(c)));
+  write(100000);
+  g('add', '-A');
+  g('commit', '-qm', 'base');
+  const sha = g('rev-parse', 'HEAD');
+  const run = () => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, [path.join(repo, 'tools/check-image-size.cjs'), 'base', '--base', sha], { encoding: 'utf8', stdio: 'pipe' }) };
+    } catch (e) {
+      return { code: e.status, out: String(e.stdout) };
+    }
+  };
+  write(90000);
+  g('commit', '-qam', 'lower');
+  assert.equal(run().code, 0);
+  write(130000);
+  g('commit', '-qam', 'grow');
+  const r = run();
+  assert.equal(r.code, 1);
+  assert.match(r.out, /grows 100000 -> 130000/);
+});
