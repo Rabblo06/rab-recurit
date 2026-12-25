@@ -16,8 +16,14 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
  *   2. Wait, at most `drainMs`, until every response still in flight has finished. Server-sent-event streams
  *      (`text/event-stream`) are not waited for: the realtime gateway's stream never ends on its own, and an AI answer
  *      stream may outlast the drain; its client resumes from `Last-Event-ID` on another replica.
- *   3. `server.closeAllConnections()`: ends the streams (their clients reconnect elsewhere) and any request still running
- *      at the deadline.
+ *      R3: at the same time, from the first instant, the realtime streams end in staggered batches (`closeStreams`, the
+ *      gateway registry's `drainStreams`: ⌈N/10⌉ streams every 500 ms, about 4.5 s in all, inside this same `drainMs`;
+ *      `staggered-stream-close.ts` explains the numbers), so the clients do not all reconnect in the same half second.
+ *      The drain ends when the non-stream responses have finished AND the staggered close is done, or at `drainMs`.
+ *      Fail closed: if the staggered close throws it closes every remaining stream at once, and the drain stops
+ *      waiting for it; with no `closeStreams` the streams are left to step 3, as before.
+ *   3. `server.closeAllConnections()`: ends whatever is still open (an AI answer stream, a realtime stream the drain
+ *      did not reach, any request still running at the deadline); their clients reconnect elsewhere.
  *   4. `app.close()`: Nest's own hooks, Redis/queue clients included, now that no request can reach them. Its HTTP close
  *      finds the server already closed and resolves at once.
  *   5. The signal is re-raised with no handler installed, exactly as Nest's shutdown hooks do, so the exit status is the
@@ -41,6 +47,12 @@ export const API_STOP_GRACE_PERIOD_MS = 40_000;
 export const HTTP_SHUTDOWN_HARD_EXIT_MS = 35_000;
 
 const POLL_MS = 25;
+
+/**
+ * R3: the staggered stream close gets the drain minus this margin as its budget, so its last batch (and the clients'
+ * `: reconnect` comment) is written before the drain's deadline rather than racing `closeAllConnections()`.
+ */
+export const STREAM_CLOSE_DEADLINE_MARGIN_MS = 1_000;
 const SHUTDOWN_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT'];
 
 /** The responses an `http.Server` is still writing. Install before the server accepts its first request. */
@@ -117,21 +129,54 @@ export interface HttpStopResult {
   drained: boolean;
   /** Responses still open when the connections were closed (streams plus any request past the deadline). */
   closedOpen: number;
+  /** R3: how the staggered stream close went: not asked for, finished, still running at the deadline, or failed. */
+  streams: 'none' | 'staggered' | 'deadline' | 'failed';
 }
 
+/**
+ * R3: ends the open streams in staggered batches within `budgetMs`, and resolves when it is done. It must start its
+ * work synchronously (the gateway refuses new streams from that moment). A rejection means it fell back to closing
+ * every stream at once.
+ */
+export type ShutdownStreamCloser = (budgetMs: number) => Promise<unknown>;
+
 /** Steps 1–3 above. Never throws: a server that is already closed just has nothing left to drain. */
-export async function stopHttpListener(server: Server, inFlight: InFlightResponses, drainMs: number): Promise<HttpStopResult> {
+export async function stopHttpListener(server: Server, inFlight: InFlightResponses, drainMs: number, closeStreams?: ShutdownStreamCloser): Promise<HttpStopResult> {
   inFlight.beginClosing();
   server.close();
   const deadline = Date.now() + drainMs;
+  // An object, not a `let`: the closer's callbacks update it, and TypeScript must not narrow it at the loop.
+  const staggered: { outcome: HttpStopResult['streams']; error?: unknown } = { outcome: closeStreams ? 'deadline' : 'none' };
+  if (closeStreams) {
+    let closing: Promise<unknown>;
+    try {
+      closing = closeStreams(Math.max(0, drainMs - STREAM_CLOSE_DEADLINE_MARGIN_MS));
+    } catch (error) {
+      closing = Promise.reject(error);
+    }
+    Promise.resolve(closing).then(
+      () => {
+        if (staggered.outcome === 'deadline') staggered.outcome = 'staggered';
+      },
+      (error: unknown) => {
+        if (staggered.outcome === 'deadline') staggered.outcome = 'failed';
+        staggered.error = error;
+      },
+    );
+  }
   let drained = inFlight.pending().every(isEventStream);
-  while (!drained && Date.now() < deadline) {
+  while ((!drained || staggered.outcome === 'deadline') && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
     drained = inFlight.pending().every(isEventStream);
   }
   const closedOpen = inFlight.pending().length;
+  const streams = staggered.outcome;
   server.closeAllConnections();
-  return { drained, closedOpen };
+  if (streams === 'failed') {
+    // eslint-disable-next-line no-console
+    console.error('rab-server: staggered stream close failed, closed every stream at once:', staggered.error instanceof Error ? staggered.error.message : 'unknown error');
+  }
+  return { drained, closedOpen, streams };
 }
 
 export interface ShutdownApp {
@@ -150,6 +195,8 @@ export interface HttpFirstShutdownOptions {
   reraise?: (signal: NodeJS.Signals) => void;
   /** False in tests that call `shutdown()` directly instead of sending a signal. */
   listen?: boolean;
+  /** R3: ends the realtime streams in staggered batches during the drain (main.ts: the gateway registry's `drainStreams`). */
+  closeStreams?: ShutdownStreamCloser;
 }
 
 export interface HttpFirstShutdown {
@@ -192,11 +239,12 @@ export function installHttpFirstShutdown(app: ShutdownApp, options: HttpFirstShu
       backstop.unref();
       try {
         log(`rab-server received ${signal}: HTTP listener closed, draining in-flight requests (up to ${drainMs} ms)`);
-        const { drained, closedOpen } = await stopHttpListener(server, inFlight, drainMs);
+        const { drained, closedOpen, streams } = await stopHttpListener(server, inFlight, drainMs, options.closeStreams);
+        const streamNote = streams === 'none' ? '' : `; realtime streams: ${streams === 'staggered' ? 'closed in staggered batches' : streams === 'failed' ? 'closed at once (staggered close failed)' : `staggered close still running after ${drainMs} ms`}`;
         log(
           drained
-            ? `rab-server: in-flight requests finished${closedOpen ? `; closed ${closedOpen} open stream(s)` : ''}; closing Redis, queue and database clients`
-            : `rab-server: ${closedOpen} request(s) still open after ${drainMs} ms, closed; closing Redis, queue and database clients`,
+            ? `rab-server: in-flight requests finished${streamNote}${closedOpen ? `; closed ${closedOpen} open stream(s)` : ''}; closing Redis, queue and database clients`
+            : `rab-server: ${closedOpen} request(s) still open after ${drainMs} ms, closed${streamNote}; closing Redis, queue and database clients`,
         );
         await app.close();
         clearTimeout(backstop);

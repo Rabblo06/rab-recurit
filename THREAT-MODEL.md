@@ -15512,3 +15512,45 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **Residual:** a browser back/forward navigation is not DOM input; a read it sends while an automatic refresh is in
   flight is marked (fails toward a shorter session). Static assets (lazy route chunks) are not API requests and never
   touch the session.
+
+## 2026-12-25 — Realtime R3: on shutdown the SSE streams end in staggered batches, with a final `: reconnect` (REFERENCES.md topic 2 (a)1, owner-approved Phase B; branch fix/realtime-r3-staggered-close; server only, no SQL)
+
+- **Why it is here:** it changes how long an authenticated live stream stays open during a shutdown, and adds one refusal
+  path to the gateway. Authentication, authorisation and expiry enforcement are unchanged.
+- **Before:** the HTTP-first shutdown (XR-09) ended every SSE stream on the instance in one instant
+  (`closeAllConnections()`), so every client reconnected inside its 0.5–1 s first-retry window and each ran a reconcile
+  re-fetch: a reconnect storm on every deploy (availability, not disclosure).
+- **Control:** on SIGTERM/SIGINT the registry is marked draining (synchronously, as the listener closes) and its open
+  streams end in ten batches of ⌈N/10⌉, one every 500 ms (about 4.5 s), inside the existing 15 s drain, the 35 s
+  backstop and the 40 s grace (`staggered-stream-close.ts`, `RealtimeConnectionRegistryService.drainStreams`). Each
+  planned close writes the SSE comment `: reconnect` and then completes the stream through the normal teardown
+  (unsubscribe, timers cleared, registry entry removed). Then `closeAllConnections()` ends whatever is left, as before.
+- **Actor → action → consequence considered:**
+  - a client whose session is revoked, idles out or whose mobile JWT expires while its stream waits for its batch → the
+    stream is not given extra life: its heartbeat (session liveness, security vector, JWT `exp`) keeps running until
+    the batch comes, and the whole drain is bounded by the 15 s drain deadline, after which the socket is cut. The
+    longest a stream can now stay open after the signal is the same 15 s bound as before.
+  - a client (or attacker) opening a new stream on a draining instance (a kept-alive connection reaching it during the
+    drain) → refused with 503 `REALTIME_SHUTTING_DOWN` + `Retry-After: 5` before any stream opens, re-checked at
+    subscribe time; nothing is registered or subscribed. A brand-new connection meets the closed listener as before.
+  - a fault in the batch closer → fail closed: every remaining stream is closed at once and the error is logged
+    (message only); the HTTP shutdown stops waiting for it and `closeAllConnections()` runs as before. A closer that
+    hangs is bounded by the drain deadline.
+- **Not changed:** the guard, caps, per-stream re-checks, R1 link-loss handling (a loss during the drain still closes
+  every stream at once), the envelope scope check, and every client. The `: reconnect` comment is ignored by all three
+  clients' SSE parsers today (comment lines), so they treat it like any other end of stream.
+- **Residual:** the clients still retry 0.5–1 s after the end of a stream, so each batch's clients come back together
+  (a tenth of the fleet per 500 ms instead of all of it). Client-side full jitter on the first retry, honouring
+  `Retry-After` on 503 and using `: reconnect` as a planned-close signal is the follow-up client PR (REFERENCES.md (a)2).
+  Streams of an AI answer are still ended by `closeAllConnections()` (they resume from `Last-Event-ID`).
+- **SQL:** none.
+- **Tests:** `staggered-stream-close.spec.ts` (fake clock: batch sizes and times, oldest first, early stop, budget
+  shrink, a stream that ended on its own is skipped, three fail-closed cases), `http-first-shutdown.spec.ts` (+7: real
+  SSE responses end staggered with `: reconnect`; the drain waits for the closer; a closer that rejects or throws ends
+  everything at once and the shutdown completes; a hung closer is bounded by the deadline; the closer starts
+  synchronously with the margin), `realtime-gateway.controller.spec.ts` (+7: 503 before and at subscribe during the
+  drain, the planned close, 25 streams over 4 s, JWT expiry still closes a waiting stream, no double close, R1 during
+  the drain), `realtime-gateway.shutdown-drain.spec.ts` (Nest's real SSE pipeline, no DB: the comment reaches the
+  socket before the response ends, a clean end of stream, about 500 ms apart), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
+  four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
+  the signal is re-raised).
