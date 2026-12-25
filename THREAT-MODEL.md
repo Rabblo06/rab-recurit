@@ -15727,6 +15727,9 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
     completion route keeps its existing 30/min. The per-user queue cap, not the throttle, is what bounds concurrent
     decodes;
   - LOW: a re-encoded copy was never re-capped. Fixed: refused (400) above twice the kind's limit;
+  - Re-review LOW (pre-existing, widened by the re-encode): the Venue Manager avatar write transaction did not re-check
+    `venue_manager.create`. Fixed: it now does (`assertPermissionTx`), so a flag revoked mid-upload gets 403 and the
+    avatar is unchanged (`file-storage-security`, revoke during the re-encode);
   - INFO: metadata test coverage was extended to PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC and WebP EXIF/XMP;
   - INFO: supply chain. sharp 0.35.6 is pinned and has no install script. `@img/sharp-libvips-*` 1.3.5 is
     LGPL-3.0-or-later (an unmodified, dynamically loaded library), so the licence allow-list needs an owner decision

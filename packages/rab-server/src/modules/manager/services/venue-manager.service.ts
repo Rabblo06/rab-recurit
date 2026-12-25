@@ -406,6 +406,8 @@ export class VenueManagerService {
     // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
     const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer, ctx.userId);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      // SF-2 layer 2, re-checked in the write transaction: the flag may have been revoked while the image was re-encoded.
+      await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.VENUE_MANAGER_CREATE, 'Managing Venue Managers is not permitted.');
       const profile = await manager.findOne(ManagerProfile, { where: { id, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Venue Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Venue Manager not found.');

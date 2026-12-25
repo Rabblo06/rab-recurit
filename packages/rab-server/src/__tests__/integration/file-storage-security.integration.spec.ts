@@ -5,6 +5,7 @@ import { Test } from '@nestjs/testing';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { PermissionFlag } from '@rab/shared';
 
 import sharp from 'sharp';
 import request from 'supertest';
@@ -616,6 +617,7 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     const inTransaction = new AsyncLocalStorage<true>();
     let reencodes: boolean[];
     let owners: Array<string | undefined>;
+    let duringReencode: (() => Promise<void>) | null;
     let transactions: number;
     const avatar = (t: string, path: string, buffer: Buffer) =>
       http().post(`/rest/v1${path}`).set('Authorization', `Bearer ${t}`).attach('file', buffer, { filename: 'photo.png', contentType: 'image/png' });
@@ -623,6 +625,7 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     beforeEach(() => {
       reencodes = [];
       owners = [];
+      duringReencode = null;
       transactions = 0;
       const realTransaction = dataSource.transaction.bind(dataSource) as (...args: unknown[]) => Promise<unknown>;
       jest.spyOn(dataSource, 'transaction').mockImplementation(((...args: unknown[]) => {
@@ -634,6 +637,9 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       jest.spyOn(reencodeModule, 'reencodeImage').mockImplementation(async (input, mimeType, options) => {
         reencodes.push(inTransaction.getStore() === true);
         owners.push(options?.ownerKey);
+        const hook = duringReencode;
+        duringReencode = null;
+        if (hook) await hook(); // runs between the service's pre-check and its write transaction
         return realReencode(input, mimeType, options);
       });
     });
@@ -666,6 +672,31 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     it('a manager of another workspace uploading to this staff member gets 404, and nothing is decoded (checks come first)', async () => {
       expect((await avatar(token.imA2!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(404);
       expect(reencodes).toEqual([]);
+    });
+
+    it('a Venue Manager avatar: VENUE_MANAGER_CREATE revoked while the image is re-encoded → 403, the avatar is unchanged', async () => {
+      const avatarOf = async () =>
+        ((await adminDataSource.query(`SELECT avatar_file_id FROM core."user" WHERE id = $1`, [vmA1.userId])) as Array<{ avatar_file_id: string | null }>)[0]!
+          .avatar_file_id;
+      const before = await avatarOf();
+      duringReencode = async () => {
+        await adminDataSource.query(
+          `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect)
+           SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = $3`,
+          [imA.userId, orgA.id, PermissionFlag.VENUE_MANAGER_CREATE],
+        );
+      };
+      try {
+        const res = await avatar(token.imA!, `/venue-managers/${vmA1.profileId}/avatar`, PNG);
+        expect(reencodes).toHaveLength(1); // the pre-check passed and the hook ran: the revoke happened mid-upload
+        expect(res.status).toBe(403); // the write transaction re-checks the flag
+        expect(await avatarOf()).toBe(before);
+      } finally {
+        await adminDataSource.query(
+          `DELETE FROM core.user_permission_override WHERE user_id = $1 AND permission_id = (SELECT id FROM core.permission WHERE key = $2)`,
+          [imA.userId, PermissionFlag.VENUE_MANAGER_CREATE],
+        );
+      }
     });
 
     it('a manager of another workspace uploading a photo for this workspace\'s venue gets 404, and nothing is decoded', async () => {
