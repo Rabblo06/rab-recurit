@@ -15562,3 +15562,42 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
+
+## 2026-12-25 — Settings → Apps and personal logic functions ("New function"); branch feat/apps-logic-functions; SQL with the lead for review (be-core); permission rule OWNER-PENDING
+
+- **Surface (this entry is being completed as the backend lanes merge in):**
+  - Web: `features/settings/apps/**` (Apps pages, the logic-function editor). The settings sidebar gets one Apps link.
+    Workspace AI → Tools gets a "New Tool" link to `/settings/apps/custom/functions/new?from=ai`.
+  - REST (be-core): `GET/POST /rest/v1/logic-functions`, `GET/PATCH/DELETE /rest/v1/logic-functions/:id`,
+    `GET /rest/v1/apps{,/standard,/custom}`.
+  - REST (be-exec): the draft and saved test runs.
+  - Interpreter (be-runner): a small expression language. It never uses eval, Function, vm, child_process, fs,
+    network or env.
+- **Permission rule (OWNER-PENDING, built to it meanwhile):**
+  - a function is private to its owner; nobody else lists, opens, edits, tests or runs it, and another person's id
+    answers 404;
+  - the AI gates 1–6 apply to its use as an AI tool;
+  - every run re-checks the permission flag of the read lookup it uses, server-side, at run time, never at save time;
+  - no new permission flag.
+- **Client controls (none of them is a security control; the server repeats each one):**
+  - Nothing is created on load. A draft is saved only on Save, and the create/update body maps the declared fields
+    explicitly. It never carries `organisationId`, an owner or a status. Mocked e2e asserts the exact key set.
+  - Update and delete send `expectedVersion`. Delete also sends `confirm: true`.
+  - Guided lookups are offered only from the person's current permitted read tools (`GET /ai/capabilities`). Being
+    offered one is not a grant.
+  - Runner failures and output render as plain text only. An e2e test sends `<b>` in a failure message and asserts that
+    no element is created.
+  - Demo-only query parameters (`role`, `viewAs`) are never forwarded to the API (e2e asserts it). They confer nothing
+    in the real app.
+  - A malformed function id (not a UUID, or extra path segments) shows the same "does not exist, or it is not one of
+    yours" page without a request. A server 404 shows the same page, so the two cases look the same.
+- **Tests so far:**
+  - `LogicFunctionEditor.spec.tsx`: no create on load, Cancel with and without edits, name / duplicate / timeout
+    refused before any request, only the declared fields sent, the not-available state.
+  - `AppsPage.spec.tsx`: Installed, the functions list, hidden functions, malformed paths.
+  - `AiSettingsU4.spec.tsx` (+2): New Tool only when a read tool is held.
+  - `rab-e2e-testing/web/apps/apps-logic-functions.spec.ts` (mocked API): the sidebar order, New function never
+    underlined in any state, exact body keys, Cancel, timeout, plain-text runner failure, no demo parameters sent,
+    New Tool → Guided.
+  - The server abuse cases (another owner's id → 404; a revoked flag → the run is refused; no tenant context → zero
+    rows; mass-assignment → 400) are added with the backend merges.
