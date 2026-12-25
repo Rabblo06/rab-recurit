@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react';
+import { Fragment, useId, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { IconChevronRight, IconCode, IconSearch, IconX, type Icon as TablerIcon } from '@tabler/icons-react';
 
@@ -34,10 +34,10 @@ export function AppsShell({
   const crumbs = (
     <nav className="settings-reference-crumb cfa-crumbs" aria-label="Breadcrumb">
       {[['/settings/my-workspace', 'Workspace'] as [string, string], ...links].map(([to, name]) => (
-        <span key={to}>
+        <Fragment key={to}>
           <Link to={to}>{name}</Link>
-          <span aria-hidden="true"> / </span>
-        </span>
+          <span aria-hidden="true">/</span>
+        </Fragment>
       ))}
       <span aria-current="page">{title}</span>
     </nav>
