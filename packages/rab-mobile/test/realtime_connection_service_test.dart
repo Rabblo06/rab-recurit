@@ -658,7 +658,78 @@ void main() {
       expect(s.service.status, RealtimeConnectionStatus.reconnecting);
       expect(s.service.attempt, 1, reason: 'the backoff started over');
       expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 600)); // past the coalesce
       expect(server.reads, isEmpty, reason: 'a comment is never an event');
+    });
+
+    _rt('a reset right after `: reconnect` is still the planned close', (
+      tester,
+    ) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5)); // live, attempt 1
+      await tester.pump(const Duration(seconds: 20));
+      server.push(': keepalive\n\n');
+      await tester.pump(const Duration(seconds: 10));
+      server.push(': reconnect\n\n');
+      await tester.pump();
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5), reason: '0–10 s');
+    });
+
+    _rt('a silent stream after `: reconnect` (its end lost) is still the '
+        'planned close when the watchdog drops it', (tester) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 20));
+      server.push(': keepalive\n\n');
+      await tester.pump(const Duration(seconds: 10));
+      server.push(': reconnect\n\n');
+      await tester.pump(const Duration(seconds: 51)); // the watchdog
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+    });
+
+    _rt('the watchdog is a network drop: 0.5–1 s first retry', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 51));
+      expect(s.service.lastDelay, const Duration(milliseconds: 750));
+    });
+
+    _rt('a drop inside the reconcile window: no reconcile then, one on the '
+        'next connect', (tester) async {
+      final server = _Server();
+      await start(tester, server, random: .75);
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7500));
+      await tester.pump();
+      expect(server.streams, 2);
+      await tester.pump(const Duration(milliseconds: 500)); // inside 1.5 s
+      await server.drop();
+      await tester.pump(const Duration(seconds: 2));
+      expect(server.readsOf('/offers/mine'), 0, reason: 'dropped before it ran');
+      await tester.pump(const Duration(seconds: 8)); // reconnected (2nd retry)
+      await tester.pump(const Duration(seconds: 2));
+      expect(server.readsOf('/offers/mine'), 1);
+    });
+
+    _rt('background inside the reconcile window: no reads afterwards', (
+      tester,
+    ) async {
+      final server = _Server();
+      await start(tester, server, random: .75);
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7500));
+      await tester.pump();
+      lifecycle(tester, toBackground);
+      await tester.pump(const Duration(seconds: 5));
+      expect(server.readsOf('/offers/mine'), 0);
     });
 
     _rt('a `: reconnect` on a stream that did not hold one keepalive still '

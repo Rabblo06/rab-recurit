@@ -137,8 +137,9 @@ Set<RealtimeRefresh> realtimeRefreshesFor(
 ///   over 0–10 s instead of 0.5–1 s, so phones a deploy dropped together do
 ///   not return together. A network error or a watchdog drop keeps the
 ///   0.5–1 s first retry. A `: reconnect` on a stream up ≥ one keepalive is a
-///   planned close, not a failure: the backoff starts over. The reconnect
-///   reconcile waits 0–2 s of jitter.
+///   planned close, not a failure: the backoff starts over, also when the
+///   connection then resets or goes silent instead of ending cleanly. The
+///   reconnect reconcile waits 0–2 s of jitter.
 /// - Watchdog: no byte for 2 × keepalive (50 s) → dropped and reconnected.
 /// - Foreground only (closed on paused/detached, reopened on resume; the
 ///   shells run their own resume reconcile). After a reconnect that followed a
@@ -269,6 +270,7 @@ class RealtimeConnectionService extends ChangeNotifier
       _drain(response);
       return;
     }
+    final retryAfter = parseRetryAfter(response.headers['retry-after']);
     switch (response.statusCode) {
       case 200
           when (response.headers['content-type'] ?? '').contains(
@@ -285,18 +287,14 @@ class RealtimeConnectionService extends ChangeNotifier
         await _refreshOnceThenRetry();
       case 429:
         _drain(response);
-        final parsed =
-            parseRetryAfter(response.headers['retry-after']) ??
-            _timings.defaultRetryAfter;
+        final parsed = retryAfter ?? _timings.defaultRetryAfter;
         final wait = _clampRetryAfter(parsed);
         _retry(wait + _scale(wait, _random.nextDouble() * 0.2));
-      case 503 when parseRetryAfter(response.headers['retry-after']) != null:
+      case 503 when retryAfter != null:
         // R1/R3: the server said how long to wait. Never shorter than the
         // backoff already reached, so a long outage still backs off to 30 s.
         _drain(response);
-        final wait = _clampRetryAfter(
-          parseRetryAfter(response.headers['retry-after'])!,
-        );
+        final wait = _clampRetryAfter(retryAfter);
         _attempt++;
         final floor = _attempt > 1 ? _backoffStep() : Duration.zero;
         final jittered = wait + _scale(wait, _random.nextDouble() * 0.2);
@@ -377,7 +375,8 @@ class RealtimeConnectionService extends ChangeNotifier
     _watchdog?.cancel();
     _watchdog = Timer(_timings.watchdog, () {
       unawaited(_subscription?.cancel());
-      _dropped(_DropCause.network);
+      // A silent stream after `: reconnect` (its FIN lost) is still the planned close.
+      _dropped(_plannedClose ? _DropCause.planned : _DropCause.network);
     });
   }
 
