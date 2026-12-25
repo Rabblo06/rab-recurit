@@ -20,6 +20,36 @@ export interface LogicFunctionRunActor {
   timezone: string;
 }
 
+/**
+ * The database reads one run has started and that have not settled yet. The port stops WAITING at the run's signal
+ * (timeout / cancel), but a statement already sent keeps running until it finishes or hits the assistant read's 5 s
+ * statement_timeout; the executor keeps the run's concurrency lease until `settled()` so an aborted run cannot free its
+ * slot while its query still holds a connection.
+ */
+export class LogicFunctionInflightReads {
+  private readonly pending = new Set<Promise<void>>();
+
+  /** Registers `promise` (returned unchanged); it counts as in flight until it resolves OR rejects. */
+  track<T>(promise: Promise<T>): Promise<T> {
+    const done: Promise<void> = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pending.add(done);
+    void done.then(() => this.pending.delete(done));
+    return promise;
+  }
+
+  get size(): number {
+    return this.pending.size;
+  }
+
+  /** Resolves once every tracked read has settled (never rejects). */
+  async settled(): Promise<void> {
+    while (this.pending.size) await Promise.all([...this.pending]);
+  }
+}
+
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const ARG_KEYS = new Set(['date', 'from', 'to', 'name', 'limit']);
 
@@ -47,30 +77,33 @@ export class LogicFunctionReadPortFactory {
     private readonly permission: LogicFunctionPermissionService,
   ) {}
 
-  /** A port for one run. `onlyLookup`: the program's statically named lookup (null: the program reads nothing). */
-  create(actor: LogicFunctionRunActor, onlyLookup: string | null): ReadPort {
+  /**
+   * A port for one run. `onlyLookup`: the program's statically named lookup (null: the program reads nothing).
+   * `inflight`: where the run's database reads are tracked until they settle (the executor holds its lease until then).
+   */
+  create(actor: LogicFunctionRunActor, onlyLookup: string | null, inflight: LogicFunctionInflightReads = new LogicFunctionInflightReads()): ReadPort {
     return {
       describe: async (name, signal) => {
-        const resolved = await this.resolve(actor, onlyLookup, name, signal);
+        const resolved = await this.resolve(actor, onlyLookup, name, signal, inflight);
         return resolved ? toReadSpec(resolved.spec) : null;
       },
-      read: (name, args, signal) => this.read(actor, onlyLookup, name, args, signal),
+      read: (name, args, signal) => this.read(actor, onlyLookup, name, args, signal, inflight),
     };
   }
 
   /** Steps 1–3: the lookup spec and its backing tool when the actor may use it RIGHT NOW, else null. */
-  private async resolve(actor: LogicFunctionRunActor, onlyLookup: string | null, name: string, signal: AbortSignal) {
+  private async resolve(actor: LogicFunctionRunActor, onlyLookup: string | null, name: string, signal: AbortSignal, inflight: LogicFunctionInflightReads) {
     if (signal.aborted || typeof name !== 'string' || (onlyLookup !== null && name !== onlyLookup) || onlyLookup === null) return null;
     const spec = LOGIC_FUNCTION_LOOKUP_BY_NAME.get(name);
     const tool = spec ? this.registry.readLookup(spec.name) : undefined;
     if (!spec || !tool?.permission) return null;
     // The flag behind this lookup, re-read now (LogicFunctionPermissionService: own READ ONLY transaction, error refuses).
-    const held = await this.permission.isLookupPermitted(actor, tool.permission as PermissionFlagType);
+    const held = await inflight.track(this.permission.isLookupPermitted(actor, tool.permission as PermissionFlagType));
     return held && !signal.aborted ? { spec, tool } : null;
   }
 
-  private async read(actor: LogicFunctionRunActor, onlyLookup: string | null, name: string, args: ReadArgs, signal: AbortSignal): Promise<ReadOutcome> {
-    const resolved = await this.resolve(actor, onlyLookup, name, signal);
+  private async read(actor: LogicFunctionRunActor, onlyLookup: string | null, name: string, args: ReadArgs, signal: AbortSignal, inflight: LogicFunctionInflightReads): Promise<ReadOutcome> {
+    const resolved = await this.resolve(actor, onlyLookup, name, signal, inflight);
     if (!resolved) return { ok: false, reason: signal.aborted ? 'failed' : 'not_permitted' };
     const { spec, tool } = resolved;
     const built = buildToolInput(spec, args, actor.timezone, tool.limits.maxDays ?? LOGIC_FUNCTION_LOOKUP_MAX_DAYS);
@@ -79,7 +112,8 @@ export class LogicFunctionReadPortFactory {
     if (!parsed.success) return { ok: false, reason: 'invalid_argument' };
     let raw: Record<string, unknown>;
     try {
-      raw = await abortable(tool.run(runnerActor(actor), parsed.data), signal);
+      // Tracked BEFORE the wait can stop at the signal: the read may outlive this call (see LogicFunctionInflightReads).
+      raw = await abortable(inflight.track(tool.run(runnerActor(actor), parsed.data)), signal);
     } catch (error) {
       if (error instanceof ForbiddenException || error instanceof NotFoundException) return { ok: false, reason: 'not_permitted' };
       // Fixed text only: the domain error could carry record data.
@@ -186,7 +220,10 @@ function runnerActor(actor: LogicFunctionRunActor): AiActor {
   return { ...actor, permissions: new Set(), model: undefined as unknown as AiActor['model'], realProviderPermitted: false };
 }
 
-/** Stops waiting at the signal (the statement itself is bounded by the assistant read's 5 s statement_timeout). */
+/**
+ * Stops WAITING at the signal; it does not cancel the read (the statement itself is bounded by the assistant read's 5 s
+ * statement_timeout). The read stays tracked in the run's LogicFunctionInflightReads until it settles.
+ */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(new Error('aborted'));
   return new Promise<T>((resolve, reject) => {

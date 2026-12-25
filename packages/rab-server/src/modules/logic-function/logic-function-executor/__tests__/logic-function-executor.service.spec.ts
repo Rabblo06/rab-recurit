@@ -1,10 +1,12 @@
 import { HttpException } from '@nestjs/common';
 
+import { buildRegistry } from '../../../../__tests__/support/ai/tool-fakes';
 import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
 import type { Program, ReadPort, RunResult } from '../../runner/runner.contract';
 import { LOGIC_FUNCTION_SERVER_MAX_WALL_MS } from '../constants/execution.constants';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
 import { effectiveWallMs, LogicFunctionExecutorService, LogicFunctionProgram, timeoutFailure } from '../services/logic-function-executor.service';
+import { LogicFunctionReadPortFactory } from '../services/logic-function-read-port.service';
 import { LogicFunctionPermissionService } from '../../logic-function-permission/services/logic-function-permission.service';
 import type { LogicFunctionRunner } from '../../logic-function-drivers/interfaces/logic-function-runner.port';
 import { DisabledLogicFunctionDriver } from '../../logic-function-drivers/disabled.driver';
@@ -103,7 +105,7 @@ describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', 
       const out = await service.execute(gate, program(), { text: '{"hours":8,"rate":14}' }, { action: 'tested', trigger: 'test', functionId: 'f', version: 2 });
       expect(out).toMatchObject({ ok: true, value: { gross: 112 }, provider: 'available' });
       expect(runner.parseInput).toHaveBeenCalledWith('{"hours":8,"rate":14}', expect.objectContaining({ wallTimeMs: 300_000 > LOGIC_FUNCTION_SERVER_MAX_WALL_MS ? LOGIC_FUNCTION_SERVER_MAX_WALL_MS : 300_000 }));
-      expect(readPorts.create).toHaveBeenCalledWith(gate.actor, null);
+      expect(readPorts.create).toHaveBeenCalledWith(gate.actor, null, expect.anything());
       expect(release).toHaveBeenCalledTimes(1);
       const entry = (audit.record.mock.calls[0] as unknown as [unknown, Record<string, unknown>])[1];
       expect(entry).toMatchObject({ action: 'tested', trigger: 'test', functionId: 'f', version: 2, outcome: 'ok' });
@@ -114,7 +116,7 @@ describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', 
       const { service, runner, readPorts } = make();
       (runner.parse as jest.Mock).mockReturnValueOnce({ ok: true, program: { ...PROGRAM, readLookup: 'find_shifts' } });
       await service.execute(gate, program(), { text: '{}' }, meta);
-      expect(readPorts.create).toHaveBeenCalledWith(gate.actor, 'find_shifts');
+      expect(readPorts.create).toHaveBeenCalledWith(gate.actor, 'find_shifts', expect.anything());
     });
 
     it('a parse error returns the runner\'s first error with its line, reads nothing and still audits the failure', async () => {
@@ -150,6 +152,53 @@ describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', 
       expect(out.durationMs).toBeGreaterThanOrEqual(900);
       expect(release).toHaveBeenCalled();
       expect((audit.record.mock.calls[0] as unknown as [unknown, { outcome: string }])[1].outcome).toBe('TIMEOUT');
+    }, 5_000);
+
+    it('timeout during a lookup: the caller gets TIMEOUT at once, but the lease is held until the DB read itself settles', async () => {
+      // The REAL read port over the fake registry: the backing domain read never answers until the test says so (a
+      // statement still running on PostgreSQL after the run's wall time).
+      const built = buildRegistry();
+      const tenant = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => Promise<unknown>) => fn({})) };
+      const flags = { userHasPermissionTx: jest.fn(async () => true) };
+      const readPorts = new LogicFunctionReadPortFactory(built.registry, new LogicFunctionPermissionService({} as never, tenant as never, flags as never));
+      let settle!: (rows: unknown) => void;
+      let started = false;
+      built.svc.schedulingAssistant.assistantFindShifts = (() => {
+        started = true;
+        return new Promise((resolve) => (settle = resolve));
+      }) as never;
+      const release = jest.fn(async () => undefined);
+      const audit = { record: jest.fn(async () => true) };
+      const drivers = { driver: () => new ExpressionLogicFunctionDriver({ parse: jest.fn(), parseInput: (text: string) => ({ ok: true as const, value: JSON.parse(text) as unknown }), evaluate: jest.fn() }) };
+      const service = new LogicFunctionExecutorService({} as never, { admit: async () => ({ release }) } as never, readPorts, audit as never, drivers as never);
+      const guided = { lookup: 'find_shifts', dateFilter: 'today' as const, nameFilter: null, limit: 5 };
+      const out = await service.execute(gate, program({ mode: 'guided', source: '', guided, timeoutSeconds: 1 }), { text: '{}' }, meta);
+      expect(started).toBe(true);
+      expect(out).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } });
+      // The answer is back; the read is still running: the slot is NOT free yet.
+      await new Promise((r) => setImmediate(r));
+      expect(release).not.toHaveBeenCalled();
+      settle({ shifts: [], listed: 0 });
+      await new Promise((r) => setImmediate(r));
+      expect(release).toHaveBeenCalledTimes(1);
+    }, 5_000);
+
+    it('timeout during a lookup whose read then FAILS: the lease is still freed once the read settles', async () => {
+      const built = buildRegistry();
+      const tenant = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => Promise<unknown>) => fn({})) };
+      const flags = { userHasPermissionTx: jest.fn(async () => true) };
+      const readPorts = new LogicFunctionReadPortFactory(built.registry, new LogicFunctionPermissionService({} as never, tenant as never, flags as never));
+      let fail!: (e: unknown) => void;
+      built.svc.schedulingAssistant.assistantFindShifts = (() => new Promise((_resolve, reject) => (fail = reject))) as never;
+      const release = jest.fn(async () => undefined);
+      const drivers = { driver: () => new ExpressionLogicFunctionDriver({ parse: jest.fn(), parseInput: (text: string) => ({ ok: true as const, value: JSON.parse(text) as unknown }), evaluate: jest.fn() }) };
+      const service = new LogicFunctionExecutorService({} as never, { admit: async () => ({ release }) } as never, readPorts, { record: async () => true } as never, drivers as never);
+      const guided = { lookup: 'find_shifts', dateFilter: 'today' as const, nameFilter: null, limit: 5 };
+      expect(await service.execute(gate, program({ mode: 'guided', source: '', guided, timeoutSeconds: 1 }), { text: '{}' }, meta)).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } });
+      expect(release).not.toHaveBeenCalled();
+      fail(new Error('canceling statement due to statement timeout'));
+      await new Promise((r) => setImmediate(r));
+      expect(release).toHaveBeenCalledTimes(1);
     }, 5_000);
 
     it('a client cancel (external signal) aborts the run as ABORTED', async () => {

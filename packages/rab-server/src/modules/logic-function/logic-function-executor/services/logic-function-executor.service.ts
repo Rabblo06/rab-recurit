@@ -17,7 +17,7 @@ import {
 import { LOGIC_FUNCTION_LOOKUP_BY_NAME } from '../../logic-function-permission/constants/lookup-catalogue';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
 import { LogicFunctionAuditService } from './logic-function-audit.service';
-import { LogicFunctionReadPortFactory, LogicFunctionRunActor } from './logic-function-read-port.service';
+import { LogicFunctionInflightReads, LogicFunctionReadPortFactory, LogicFunctionRunActor } from './logic-function-read-port.service';
 import { LogicFunctionPermissionService, LogicFunctionProviderState, LogicFunctionRunGate, LogicFunctionRunIds } from '../../logic-function-permission/services/logic-function-permission.service';
 import { LogicFunctionExecutionThrottleService } from '../../logic-function-execution-throttle/services/logic-function-execution-throttle.service';
 
@@ -92,15 +92,20 @@ export class LogicFunctionExecutorService {
     if (external?.aborted) controller.abort();
     else external?.addEventListener('abort', onExternal, { once: true });
     const started = Date.now();
+    const inflight = new LogicFunctionInflightReads();
     let outcome: Outcome;
     try {
-      outcome = await this.evaluate(driver, gate.actor, program, input, runLimits(wallMs), controller.signal);
+      outcome = await this.evaluate(driver, gate.actor, program, input, runLimits(wallMs), controller.signal, inflight);
     } catch {
       outcome = failure('INTERNAL');
     } finally {
       clearTimeout(timer);
       external?.removeEventListener('abort', onExternal);
-      await lease.release();
+      // A timed-out / cancelled run answers now, but its slot is freed only once every read it started has settled:
+      // the port stops waiting at the signal, the statement keeps running (≤ the 5 s statement_timeout, and the lease
+      // TTL still frees a slot whose process died). Nothing in flight (the usual case): released before answering.
+      if (inflight.size) void inflight.settled().then(() => lease.release()).catch(() => undefined);
+      else await lease.release();
     }
     // Stopped by our own wall-time limit: always TIMEOUT, whichever node the runner was at.
     if (!outcome.ok && timedOut && (outcome.error.code === 'ABORTED' || outcome.error.code === 'READ_FAILED' || outcome.error.code === 'TIMEOUT')) outcome = { ok: false, error: timeoutFailure(program.timeoutSeconds, wallMs) };
@@ -115,7 +120,7 @@ export class LogicFunctionExecutorService {
       : { ok: false, error: outcome.error, durationMs, provider: gate.provider };
   }
 
-  private async evaluate(driver: LogicFunctionDriver, actor: LogicFunctionRunActor, program: LogicFunctionProgram, input: { text: string } | { value: unknown }, limits: Limits, signal: AbortSignal): Promise<Outcome> {
+  private async evaluate(driver: LogicFunctionDriver, actor: LogicFunctionRunActor, program: LogicFunctionProgram, input: { text: string } | { value: unknown }, limits: Limits, signal: AbortSignal, inflight: LogicFunctionInflightReads): Promise<Outcome> {
     let value: unknown;
     if ('text' in input) {
       const parsed = driver.parseInput(input.text, limits);
@@ -126,10 +131,10 @@ export class LogicFunctionExecutorService {
       if (jsonBytesOf(input.value) > limits.maxInputBytes) return failure('INPUT_TOO_LARGE');
       value = input.value;
     }
-    if (program.mode === 'guided') return this.evaluateGuided(actor, program.guided, value, limits, signal);
+    if (program.mode === 'guided') return this.evaluateGuided(actor, program.guided, value, limits, signal, inflight);
     const parsed = driver.parse(program.source, limits);
     if (!parsed.ok) return { ok: false, error: parsed.errors[0] ?? safeFailure('SYNTAX_ERROR') };
-    const port = this.readPorts.create(actor, parsed.program.readLookup);
+    const port = this.readPorts.create(actor, parsed.program.readLookup, inflight);
     const result = await driver.evaluate(parsed.program, value, port, limits, signal);
     if (!result.ok) return { ok: false, error: result.error };
     if (result.outputBytes > limits.maxOutputBytes) return failure('OUTPUT_TOO_LARGE');
@@ -141,12 +146,12 @@ export class LogicFunctionExecutorService {
    * arguments) may give `date` and `name` (strings) for this run only. The same ReadPort as code mode (flag re-check,
    * domain read, declared fields).
    */
-  private async evaluateGuided(actor: LogicFunctionRunActor, guided: LogicFunctionGuidedSpec | null, value: unknown, limits: Limits, signal: AbortSignal): Promise<Outcome> {
+  private async evaluateGuided(actor: LogicFunctionRunActor, guided: LogicFunctionGuidedSpec | null, value: unknown, limits: Limits, signal: AbortSignal, inflight: LogicFunctionInflightReads): Promise<Outcome> {
     if (!guided || typeof guided.lookup !== 'string') return failure('INVALID_READ');
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure('INVALID_INPUT');
     const given = value as Record<string, unknown>;
     if (Object.keys(given).some((k) => !GUIDED_INPUT_KEYS.has(k)) || Object.values(given).some((v) => v !== undefined && typeof v !== 'string')) return failure('INVALID_PARAMETER');
-    const port = this.readPorts.create(actor, guided.lookup);
+    const port = this.readPorts.create(actor, guided.lookup, inflight);
     if (!(await port.describe(guided.lookup, signal))) return failure(signal.aborted ? 'ABORTED' : 'READ_NOT_PERMITTED');
     const date = (given.date as string | undefined) ?? guided.dateFilter ?? 'today';
     const name = (given.name as string | undefined) ?? guided.nameFilter ?? undefined;

@@ -15825,6 +15825,7 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
     - The lease never reads `RAB_DISABLE_RATE_LIMIT`.
     - Nothing is ever flushed or scanned.
   - A long-running function: the function's 1..900 s is capped at **30 s** on the server, enforced with an AbortController. Client disconnect and chat-turn abort both cancel the run and release its slot.
+    - A run stopped during a lookup answers at once, but its slot is released only after the database read it started has finished or failed. The read is bounded by the 5 s statement_timeout, and the 35 s lease TTL is the backstop. So an aborted run cannot free its slot while its query still holds a connection (`logic-function-executor.service.spec.ts`, timeout during a lookup).
   - Oversized input or output: 8 KB input, depth 8, 16 KB output, 16 000 B source (the runner's hard ceiling).
 - **Audit:** `logic_function.tested` and `logic_function.executed` record actor, workspace, function id, version, outcome, trigger and duration, and nothing else: no source, inputs, outputs or model text. A successful run whose audit row fails to write is **withheld** and returned as INTERNAL. Chat calls also write `ai.tool_called` / `ai.tool_denied` with the fixed tool label `custom_function` and the function id. The owner's private function name is never stored.
 - **Manual triggers are inert:** the module registers only the two Test routes. There is no schedule, listener, queue processor or other verb (`__tests__/static/logic-function-execution-inert-triggers.spec.ts`).

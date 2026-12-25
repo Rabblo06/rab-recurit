@@ -4,7 +4,7 @@ import { ForbiddenException } from '@nestjs/common';
 import { buildRegistry } from '../../../../__tests__/support/ai/tool-fakes';
 import { LOGIC_FUNCTION_LOOKUPS, LOGIC_FUNCTION_LOOKUP_BY_NAME } from '../../logic-function-permission/constants/lookup-catalogue';
 import { LogicFunctionPermissionService } from '../../logic-function-permission/services/logic-function-permission.service';
-import { buildToolInput, LogicFunctionReadPortFactory, LogicFunctionRunActor, shapeResult } from '../services/logic-function-read-port.service';
+import { buildToolInput, LogicFunctionInflightReads, LogicFunctionReadPortFactory, LogicFunctionRunActor, shapeResult } from '../services/logic-function-read-port.service';
 
 const actor: LogicFunctionRunActor = {
   organisationId: '11111111-1111-4111-8111-111111111111',
@@ -131,6 +131,27 @@ describe('LogicFunctionReadPortFactory (the runner ReadPort: permitted read-only
     c.abort();
     expect((await factory.create(actor, 'find_shifts').read('find_shifts', {}, c.signal)).ok).toBe(false);
     expect(svc.calls).toEqual([]);
+  });
+
+  it('a read aborted mid-query answers at once but stays in flight until the domain read itself settles', async () => {
+    const { factory, svc } = make();
+    let settle!: (v: unknown) => void;
+    svc.schedulingAssistant.assistantFindShifts = (() => new Promise((resolve) => (settle = resolve))) as never;
+    const inflight = new LogicFunctionInflightReads();
+    const c = new AbortController();
+    const pending = factory.create(actor, 'find_shifts', inflight).read('find_shifts', {}, c.signal);
+    while (!settle) await new Promise((r) => setImmediate(r));
+    c.abort();
+    expect(await pending).toEqual({ ok: false, reason: 'failed' });
+    expect(inflight.size).toBe(1);
+    let drained = false;
+    void inflight.settled().then(() => (drained = true));
+    await new Promise((r) => setImmediate(r));
+    expect(drained).toBe(false);
+    settle({ shifts: [] });
+    await new Promise((r) => setImmediate(r));
+    expect(inflight.size).toBe(0);
+    expect(drained).toBe(true);
   });
 
   describe('buildToolInput (arguments are untrusted)', () => {
