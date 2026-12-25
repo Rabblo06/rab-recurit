@@ -15754,3 +15754,37 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   name in the API and the Worker), `never-in-runtime-env.spec.ts` (every process refuses the same full list),
   `runtime-login.spec.ts`, the boot-gate rule specs, `schema-compatibility.spec.ts` (the strict cases now use
   `migrate-apply`), `pg-config.spec.ts`, `dispatch-notify-session.spec.ts`, `ops-run.spec.ts`, the worker scheduler specs.
+
+## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list and closes every screen opened over a tab on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile/lib/features/venue_manager/` only: the provider, the shell, the Reports/History lists and the read paths of the screens opened over a tab. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
+- **Gap (found in the #485 review, from before #485):** a 403 on a Sent Shifts tab's own first load (`selectSentView`) set only that tab's error line. The shifts, offers, the other Sent Shifts tabs, the counts and the report totals all stayed until the next full read. The Reports and History lists did the same with their own 403s, and History even kept its rows with a toast. Screens opened over a tab kept their own copy of what they had read. The full refresh and the Sent Shifts poll already cleared the provider's lists on a 403.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager whose venue scope or `schedule.view` / `report.view` was removed by an admin, while the app is open:* any read the server refuses with 403 now goes through one place, `VenueManagerProvider.permissionLost` → the existing `_clear()`. That covers:
+    - the full refresh, including its directory and report-count reads;
+    - the poll;
+    - a tab's first load;
+    - the Reports/History lists;
+    - the shift report, the sent-shift detail and roster, the event detail, the PDF, the QR, the review and the teams screen.
+    
+    Every list is cleared. `VenueManagerShell` then closes every screen opened over a tab, so each tab's own page shows the existing permission-denied state (`VmError`). Before the fix, other venues' shifts, staff names and report rows could stay visible until a resume or pull-to-refresh.
+  - *Reads already in flight when the refusal lands (a refresh at any stage, the poll, another tab, a History reload):* `permissionLost` starts a new generation, so none of them can put rows back or clear the denial. It ends `loading` itself, so no screen is left on a spinner. It is fail closed: it clears even when a newer read overtook the refused one, or when the screen was already left.
+  - *A silent (resume, realtime) refresh after the refusal:* it keeps the denial page until its own answer, never an empty "nothing here" screen.
+  - *The 10 s Sent Shifts reuse from #485 (owner M2):* `_clear()` invalidates it, so no list read before the refusal is answered from memory after it. Re-opening a tab after Retry sends a real request.
+  - *A 403 on an action (sending, correcting, reviewing):* unchanged. It can mean "lacks this one permission" and still shows its own message; only reads trigger the clear.
+  - *A Venue Manager without `review.create` (but with `report.view`) opening a staff report:* the Staff review tab no longer sends its read (`GET …/reviews/:staffProfileId`, server-guarded by `review.create`) and shows "not available". Before, that expected 403 would have cleared everything and closed the screen on every open.
+  - *An action that finishes after a 403 closed its screen or sheet:* it pops only if its own route is still on top, so it can never pop the tab's own page. This covers mark reviewed, saving a review, sign-off, a correction, clock-in/out on behalf, and the Send Shift success sheet.
+  - *A dialog open over the app when the refusal lands (`showDialog` uses the root navigator):* the shell closes it too. The unusual clock-in Confirm never sends its write once the screen under it has closed.
+  - *A screen that re-reads when its child closes (Send Shift, the shift report, the event detail, the teams sheets):* when the child was closed by a 403, no re-read runs behind the denial; only Retry re-reads.
+  - *A refused presigned-storage download (an expired URL answers 403 from the storage host):* reported as a bad gateway (502), not as a lost permission. A missing object stays 404. This is `ApiClient.downloadFile` only.
+  - *An outage (5xx, timeout):* unchanged. Lists and open screens stay, with their notices.
+- **Not changed:** 401 handling (session end); the staff directory and staff profile screens, which already show their own denial and drop their rows on 403; the server's guards and scoping; the full refresh's first-load error page.
+- **Known limit:** when a refresh's parallel reads fail with different errors, `Future.wait` reports the first one only, so a 500 that arrives before a 403 is handled as an outage until the next read. This predates the change.
+- **SQL:** none.
+- **Tests:** `test/bug022_vm_403_clears_test.dart`, 27 tests.
+  - Against the code before the fix: the original 6 fail (the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, History first load, History with rows, Reports first load).
+  - Against the first commit, the 4 added after review fail: a refresh dropped at its report-count stage; a 403 on that read; a report opened from Home that gets a 403; an open report closed by a 403 elsewhere.
+  - Against b78f5e9, the re-review tests fail: no review read without `review.create`; a late action pop; Send Shift's refresh behind the denial; a 403 arriving after the report or sent-shift screen was left; a storage 403 becoming 502.
+  - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet or a root dialog open at the refusal is closed, History's own reload 403 with rows on screen clears (the refresh itself succeeding), the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
+  - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
+  - The reuse-window test needs the new test hook.

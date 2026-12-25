@@ -329,7 +329,12 @@ class ApiClient {
         throw ApiTimeoutException('The download timed out. Check your connection and try again.');
       }
       if (stored.statusCode != 200) {
-        throw ApiException(stored.statusCode, 'The file could not be fetched from storage. Please try again.');
+        // The storage host's own status (an expired or refused presigned URL answers 403) is not an API permission
+        // answer: only "not found" keeps its meaning, every other storage failure is a bad gateway (502).
+        throw ApiException(
+          stored.statusCode == 404 ? 404 : 502,
+          'The file could not be fetched from storage. Please try again.',
+        );
       }
       return DownloadedFile(stored.bodyBytes, filename: _dispositionFilename(stored.headers) ?? _dispositionFilename(res.headers), mimeType: stored.headers['content-type']);
     }

@@ -162,6 +162,10 @@ class VenueManagerProvider extends ChangeNotifier {
     }
   }
 
+  /// Whether [view]'s rows would be reused without a request (tests only).
+  @visibleForTesting
+  bool sentReuseFresh(String view) => _recentSent[view]?.isFresh ?? false;
+
   final String userId;
   bool loading = true;
   String? error;
@@ -225,7 +229,11 @@ class VenueManagerProvider extends ChangeNotifier {
       sentViewErrors.remove(view);
       recent.loaded(ticket);
     } catch (e) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed) return;
+      // BUG-022: a 403 on a tab's first load clears every list, not only
+      // this tab's error line, even when a newer read overtook this one.
+      if (permissionLost(e)) return;
+      if (generation != _generation) return;
       recent.invalidate();
       sentViewErrors[view] = _message(e);
     }
@@ -266,7 +274,10 @@ class VenueManagerProvider extends ChangeNotifier {
             as Map,
       );
     } catch (e) {
-      if (_disposed || generation != _generation) rethrow;
+      // BUG-022: a 403 clears every list even when a refresh overtook it.
+      if (_disposed || permissionLost(e) || generation != _generation) {
+        rethrow;
+      }
       recent.invalidate();
       _backgroundFailure(e);
       notifyListeners();
@@ -333,12 +344,34 @@ class VenueManagerProvider extends ChangeNotifier {
   /// list — sensitive records are never kept after the scope changed.
   bool refreshFailed = false;
 
+  /// How many times [permissionLost] cleared the lists: the shell closes
+  /// every screen opened over a tab when it changes, so no screen keeps its
+  /// own copy of what was read before the refusal.
+  int permissionLosses = 0;
+
   void _backgroundFailure(Object e) {
-    if (e is ApiException && e.statusCode == 403) {
-      _clear(_message(e));
-    } else {
-      refreshFailed = true;
+    if (!permissionLost(e)) refreshFailed = true;
+  }
+
+  /// BUG-022: a 403 from any Venue Manager read (a full refresh, the Sent
+  /// Shifts poll, a tab's own first load, the Reports and History lists)
+  /// means the permission or scope changed. Every list goes, the 10 s Sent
+  /// Shifts reuse included (see [_clear]), and the screens show the
+  /// permission-denied state ([error]); nothing read before the refusal is
+  /// shown or reused after it. Reads still in flight are dropped (new
+  /// generation), so none of them can put rows back. Returns whether [error]
+  /// was a 403; anything else is left to the caller.
+  bool permissionLost(Object error) {
+    if (_disposed || error is! ApiException || error.statusCode != 403) {
+      return false;
     }
+    permissionLosses++;
+    _generation++;
+    _clear(_message(error));
+    // The dropped reads never reach their own `loading = false`.
+    loading = false;
+    notifyListeners();
+    return true;
   }
 
   void _clear(String message) {
@@ -534,7 +567,9 @@ class VenueManagerProvider extends ChangeNotifier {
     if (_disposed) return;
     final generation = ++_generation;
     if (!silent) loading = true;
-    if (updatedAt == null) error = null;
+    // A silent (resume, realtime) refresh after a refusal keeps the
+    // permission-denied page until its own answer, never an empty screen.
+    if (updatedAt == null && !silent) error = null;
     directoryError = null;
     notifyListeners();
     try {
@@ -620,6 +655,11 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           userCount = response['total'] as int;
         } catch (e) {
+          // BUG-022: a refusal (or this refresh being dropped meanwhile)
+          // ends it here; it never goes on to clear [error].
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           directoryError = _message(e);
         }
       }
@@ -632,11 +672,15 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           currentReportCount = counts[0].total;
           historyReportCount = counts[1].total;
-        } catch (_) {
+        } catch (e) {
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           currentReportCount = null;
           historyReportCount = null;
         }
       }
+      if (_disposed || generation != _generation) return;
       error = null;
       refreshFailed = false;
       updatedAt = DateTime.now();
