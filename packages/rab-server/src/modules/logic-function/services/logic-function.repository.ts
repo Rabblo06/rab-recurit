@@ -57,6 +57,16 @@ export class LogicFunctionContextMismatchError extends Error {
  * `core.ai_actor_eligible()` (owner decision 2026-12-25: a removed owner's functions stop running and leave the AI tools
  * at once; the rows are kept, never deleted automatically).
  */
+/**
+ * `UPDATE … RETURNING` through EntityManager.query on Postgres resolves to `[rows, rowCount]` (SELECT and INSERT resolve to
+ * the rows). Reading it as rows binds the rows ARRAY as "the row" (a 500 on update; a NaN version on delete). Any other shape
+ * is a driver change: refuse it (fail closed) rather than guess.
+ */
+function updatedRows<T>(result: unknown): T[] {
+  if (Array.isArray(result) && result.length === 2 && Array.isArray(result[0]) && typeof result[1] === 'number') return result[0] as T[];
+  throw new Error('core.logic_function: unexpected UPDATE … RETURNING result shape');
+}
+
 @Injectable()
 export class LogicFunctionRepository implements LogicFunctionRepositoryPort {
   // ── port (be-exec) ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -176,7 +186,7 @@ export class LogicFunctionRepository implements LogicFunctionRepositoryPort {
     expectedVersion: number,
     def: LogicFunctionDefinition,
   ): Promise<LogicFunctionRecord | null> {
-    const rows = await manager.query<LogicFunctionRow[]>(
+    const result: unknown = await manager.query(
       `UPDATE core.logic_function
           SET name = $6, description = $7, timeout_seconds = $8, mode = $9, source = $10, guided = $11::jsonb, is_tool = $12,
               tool_input_schema = $13::jsonb, version = version + 1, updated_at = now()
@@ -199,18 +209,20 @@ export class LogicFunctionRepository implements LogicFunctionRepositoryPort {
         JSON.stringify(def.toolInputSchema),
       ],
     );
+    const rows = updatedRows<LogicFunctionRow>(result);
     return rows[0] ? toRecord(rows[0]) : null;
   }
 
   /** Soft delete (the owner confirmed): hidden everywhere, AI tool off, version bumped. Null = stale or gone. */
   async softDeleteTx(manager: EntityManager, actor: LogicFunctionActor, id: string, expectedVersion: number): Promise<{ version: number } | null> {
-    const rows = await manager.query<Array<{ version: number }>>(
+    const result: unknown = await manager.query(
       `UPDATE core.logic_function
           SET deleted_at = now(), is_tool = false, version = version + 1, updated_at = now()
         WHERE id = $1 AND organisation_id = $2 AND workspace_id = $3 AND owner_user_id = $4 AND version = $5 AND deleted_at IS NULL
         RETURNING version`,
       [id, actor.organisationId, actor.workspaceId, actor.userId, expectedVersion],
     );
+    const rows = updatedRows<{ version: number }>(result);
     return rows[0] ? { version: Number(rows[0].version) } : null;
   }
 

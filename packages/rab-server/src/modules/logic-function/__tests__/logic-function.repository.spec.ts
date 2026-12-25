@@ -84,7 +84,8 @@ describe('LogicFunctionRepository', () => {
   });
 
   it('update and soft delete: owner-scoped, at the expected version, live rows only; bump the version', async () => {
-    const m = { query: jest.fn(async () => []) };
+    // TypeORM's Postgres runner resolves UPDATE … RETURNING to [rows, rowCount]: a stale save matches nothing.
+    const m = { query: jest.fn(async () => [[], 0]) };
     const def = { name: 'a1', description: '', timeoutSeconds: 1, mode: 'code' as const, source: 'x', guided: null, isTool: false, toolInputSchema: SCHEMA };
     expect(await repo.updateTx(m as never, ACTOR, ID, 2, def)).toBeNull();
     expect(await repo.softDeleteTx(m as never, ACTOR, ID, 2)).toBeNull();
@@ -94,6 +95,18 @@ describe('LogicFunctionRepository', () => {
       expect(call[1].slice(0, 5)).toEqual([ID, 'org-a', 'ws-a', 'user-a', 2]);
     }
     expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/deleted_at = now\(\), is_tool = false/);
+  });
+
+  it('update and soft delete read the matched row out of the [rows, rowCount] tuple, and refuse any other shape', async () => {
+    const def = { name: 'a1', description: '', timeoutSeconds: 1, mode: 'code' as const, source: 'x', guided: null, isTool: false, toolInputSchema: SCHEMA };
+    const updated = await repo.updateTx({ query: jest.fn(async () => [[row({ version: 3 })], 1]) } as never, ACTOR, ID, 2, def);
+    expect(updated).toMatchObject({ id: row().id, version: 3 });
+    const deleted = await repo.softDeleteTx({ query: jest.fn(async () => [[{ version: 3 }], 1]) } as never, ACTOR, ID, 2);
+    expect(deleted).toEqual({ version: 3 });
+    expect(Number.isInteger(deleted!.version)).toBe(true);
+    // A bare rows array is not what the driver returns for UPDATE: fail closed instead of reading the array as the row.
+    await expect(repo.updateTx({ query: jest.fn(async () => [row()]) } as never, ACTOR, ID, 2, def)).rejects.toThrow(/unexpected UPDATE/);
+    await expect(repo.softDeleteTx({ query: jest.fn(async () => [{ version: 3 }]) } as never, ACTOR, ID, 2)).rejects.toThrow(/unexpected UPDATE/);
   });
 
   it('port (be-exec): refuses a manager bound to another user, workspace or organisation, or to nothing', async () => {

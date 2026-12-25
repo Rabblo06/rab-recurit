@@ -98,4 +98,55 @@ describeIfDb('logic-function wiring in AppModule (integration)', () => {
     expect(refused.body).toMatchObject({ code: 'LOGIC_FUNCTION_NOT_AVAILABLE' });
     expect((await http().get(`/rest/v1/logic-functions/${created.body.id}`).set(otherAuth)).status).toBe(404);
   });
+
+  // Regression (apps-sec on fe6fbb2b7): UPDATE … RETURNING through EntityManager.query resolves to [rows, rowCount]; reading
+  // it as rows made PATCH a 500 (rolled back) and DELETE commit with an audit `version` of null.
+  const eligibleCeo = async (label: string) => {
+    const org = await factory.createOrganisation(label);
+    const ceo = await factory.createCeo(org, { permissions: 'production' });
+    await admin.query(
+      `INSERT INTO core.organisation_ai_setting (organisation_id, enabled) VALUES ($1, true)
+       ON CONFLICT (organisation_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+      [org.id],
+    );
+    const auth = { Authorization: `Bearer ${await factory.login(ceo)}`, Origin: 'http://localhost:5173' };
+    const created = await request(app.getHttpServer())
+      .post('/rest/v1/logic-functions')
+      .set(auth)
+      .send({ name: label, description: '', timeoutSeconds: 30, mode: 'code', source: 'export const main = async () => ({ ok: true });' });
+    expect({ status: created.status, version: created.body.version }).toEqual({ status: 201, version: 1 });
+    return { orgId: org.id, auth, id: created.body.id as string };
+  };
+  const auditsOf = async (orgId: string, id: string) =>
+    ((await admin.query(
+      `SELECT action, metadata FROM core.audit_log
+        WHERE organisation_id = $1 AND action IN ('logic_function.updated', 'logic_function.deleted') AND metadata->>'functionId' = $2
+        ORDER BY created_at`,
+      [orgId, id],
+    )) as Array<{ action: string; metadata: { version: unknown } }>).map((a) => [a.action, a.metadata.version]);
+
+  it('PATCH returns 200 with version + 1 (and a stale save is still the 409)', async () => {
+    const { orgId, auth, id } = await eligibleCeo('lf-wiring-patch');
+    const http = () => request(app.getHttpServer());
+    const patched = await http().patch(`/rest/v1/logic-functions/${id}`).set(auth).send({ expectedVersion: 1, description: 'Now with a description.' });
+    expect({ status: patched.status, version: patched.body.version, description: patched.body.description }).toEqual({
+      status: 200,
+      version: 2,
+      description: 'Now with a description.',
+    });
+    expect((await http().patch(`/rest/v1/logic-functions/${id}`).set(auth).send({ expectedVersion: 1, description: 'stale' })).status).toBe(409);
+    expect(await auditsOf(orgId, id)).toEqual([['logic_function.updated', 2]]);
+  });
+
+  it('DELETE audits the deleted version as an integer, and keeps the soft-deleted row', async () => {
+    const { orgId, auth, id } = await eligibleCeo('lf-wiring-delete');
+    const http = () => request(app.getHttpServer());
+    const removed = await http().delete(`/rest/v1/logic-functions/${id}`).set(auth).send({ confirm: true, expectedVersion: 1 });
+    expect({ status: removed.status, body: removed.body }).toEqual({ status: 200, body: { deleted: true } });
+    const audits = await auditsOf(orgId, id);
+    expect(audits).toEqual([['logic_function.deleted', 2]]);
+    expect(Number.isInteger(audits[0]![1])).toBe(true);
+    expect((await http().get(`/rest/v1/logic-functions/${id}`).set(auth)).status).toBe(404);
+    expect(await admin.query(`SELECT version, deleted_at IS NOT NULL AS deleted FROM core.logic_function WHERE id = $1`, [id])).toEqual([{ version: 2, deleted: true }]);
+  });
 });
