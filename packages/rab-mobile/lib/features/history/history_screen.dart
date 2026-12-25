@@ -36,7 +36,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _firstReadPending = false;
-      context.read<AttendanceProvider>().loadHistory();
+      // Owner M2: a history loaded under 10 s ago is shown as it is.
+      context.read<AttendanceProvider>().loadHistory(reuseRecent: true);
     });
   }
 

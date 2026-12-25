@@ -635,7 +635,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Teams'));
       await tester.pumpAndSettle();
-      expect(f.teamReads, greaterThanOrEqualTo(2));
+      // Owner M2: the Teams screen shows the team the clock screen read just
+      // now (under 10 s ago) instead of reading it again.
+      expect(f.teamReads, 1);
       expect(find.text('Test coworker'), findsOneWidget);
       await shot(tester, 'teams-overdue');
       // Phase C1: a failed refresh keeps the rows, with a non-blocking notice.

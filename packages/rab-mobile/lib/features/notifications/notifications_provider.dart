@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../../core/api/api_client.dart';
 import '../../core/models/notification_item.dart';
 import '../../core/polling/poll_scheduler.dart';
+import '../../core/polling/recent_read.dart';
 
 /// In-app only — polling, no push (mirrors the web console's
 /// `NotificationBell.tsx` scope decision this session). Polls unread-count
@@ -13,7 +14,9 @@ import '../../core/polling/poll_scheduler.dart';
 /// (one immediate refresh on resume after real backgrounding), all as background traffic
 /// (`X-Crewflow-Background`), with 429/backoff from [PollScheduler].
 class NotificationsProvider extends ChangeNotifier {
-  NotificationsProvider(this._api) {
+  /// [clock]: the monotonic clock of the M2 reuse window (tests only).
+  NotificationsProvider(this._api, {Duration Function()? clock})
+    : _recent = RecentRead(_api, clock: clock) {
     unawaited(_refreshUnreadCount().catchError((Object _) {}));
     _poll = PollScheduler(
       interval: pollInterval,
@@ -26,6 +29,9 @@ class NotificationsProvider extends ChangeNotifier {
 
   final ApiClient _api;
   late final PollScheduler _poll;
+
+  /// Owner M2: when the inbox list was just loaded (memory only).
+  final RecentRead _recent;
   bool _disposed = false;
 
   List<NotificationItem> notifications = [];
@@ -34,7 +40,18 @@ class NotificationsProvider extends ChangeNotifier {
 
   /// [background]: a push ARRIVAL (`X-Crewflow-Background`); a tap or the
   /// inbox screen is the user's own request.
-  Future<void> load({bool background = false}) async {
+  ///
+  /// [reuseRecent] (owner M2: the inbox opening again): a list loaded less
+  /// than 10 s ago, with nothing written, no new notification and no other
+  /// read since, is shown without a request (see [RecentRead]). Every other
+  /// load (a push, after marking read) reads as before and stops that reuse.
+  Future<void> load({bool background = false, bool reuseRecent = false}) async {
+    if (reuseRecent) {
+      if (_recent.isFresh) return;
+    } else {
+      _recent.invalidate();
+    }
+    final ticket = _recent.begin();
     isLoading = true;
     notifyListeners();
     try {
@@ -45,6 +62,10 @@ class NotificationsProvider extends ChangeNotifier {
           .map((e) => NotificationItem.fromJson(e as Map<String, dynamic>))
           .toList();
       unreadCount = notifications.where((n) => n.isUnread).length;
+      _recent.loaded(ticket);
+    } catch (_) {
+      _recent.invalidate();
+      rethrow;
     } finally {
       isLoading = false;
       notifyListeners();
@@ -58,13 +79,21 @@ class NotificationsProvider extends ChangeNotifier {
         await _api.get('/notifications/unread-count', background: background)
             as Map<String, dynamic>;
     if (_disposed) return;
-    unreadCount = data['count'] as int;
+    final count = data['count'] as int;
+    // M2: the inbox changed since the list was read; do not reuse it.
+    if (count != unreadCount) _recent.invalidate();
+    unreadCount = count;
     notifyListeners();
   }
 
   /// Realtime `notification.created` (background traffic). Never throws.
-  Future<void> refreshUnreadCount({bool background = false}) =>
-      _refreshUnreadCount(background: background).catchError((Object _) {});
+  /// The event names the inbox: a list read before it is never reused (M2).
+  Future<void> refreshUnreadCount({bool background = false}) {
+    _recent.invalidate();
+    return _refreshUnreadCount(
+      background: background,
+    ).catchError((Object _) {});
+  }
 
   /// While the realtime stream is live the badge poll is only a safety net.
   void setRealtimeLive(bool live) =>
