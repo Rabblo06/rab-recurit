@@ -615,12 +615,14 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     // this flaky: AsyncLocalStorage follows only the request's own async chain.
     const inTransaction = new AsyncLocalStorage<true>();
     let reencodes: boolean[];
+    let owners: Array<string | undefined>;
     let transactions: number;
     const avatar = (t: string, path: string, buffer: Buffer) =>
       http().post(`/rest/v1${path}`).set('Authorization', `Bearer ${t}`).attach('file', buffer, { filename: 'photo.png', contentType: 'image/png' });
 
     beforeEach(() => {
       reencodes = [];
+      owners = [];
       transactions = 0;
       const realTransaction = dataSource.transaction.bind(dataSource) as (...args: unknown[]) => Promise<unknown>;
       jest.spyOn(dataSource, 'transaction').mockImplementation(((...args: unknown[]) => {
@@ -629,9 +631,10 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
         return realTransaction(...args.slice(0, -1), (manager: unknown) => inTransaction.run(true, () => work(manager)));
       }) as never);
       const realReencode = reencodeModule.reencodeImage;
-      jest.spyOn(reencodeModule, 'reencodeImage').mockImplementation(async (input, mimeType) => {
+      jest.spyOn(reencodeModule, 'reencodeImage').mockImplementation(async (input, mimeType, options) => {
         reencodes.push(inTransaction.getStore() === true);
-        return realReencode(input, mimeType);
+        owners.push(options?.ownerKey);
+        return realReencode(input, mimeType, options);
       });
     });
     afterEach(() => jest.restoreAllMocks());
@@ -651,15 +654,25 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     it('own avatar (multipart): re-encoded before the transaction opens', async () => {
       expect((await avatar(token.staffA!, '/profile/avatar', PNG)).status).toBe(201);
       expectReencodedOutsideTransactions();
+      expect(owners).toEqual([staffA.userId]); // the per-user re-encode cap is keyed by the verified caller
     });
 
     it('a manager setting a staff avatar (the path that also takes the user row lock): re-encoded before the transaction', async () => {
       expect((await avatar(token.imA!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(201);
       expectReencodedOutsideTransactions();
+      expect(owners).toEqual([imA.userId]); // the caller, not the staff member whose avatar it is
     });
 
     it('a manager of another workspace uploading to this staff member gets 404, and nothing is decoded (checks come first)', async () => {
       expect((await avatar(token.imA2!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(404);
+      expect(reencodes).toEqual([]);
+    });
+
+    it('a manager of another workspace uploading a photo for this workspace\'s venue gets 404, and nothing is decoded', async () => {
+      const venue = await tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
+        m.save(Venue, { organisationId: orgA.id, name: 'Other workspace venue', createdBy: imA.userId, workspaceId: imA.workspaceId! }),
+      );
+      expect((await avatar(token.imA2!, `/venues/${venue.id}/photo`, PNG)).status).toBe(404);
       expect(reencodes).toEqual([]);
     });
 
@@ -672,6 +685,7 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       expect((await avatar(token.imA!, `/venues/${venue.id}/photo`, PNG)).status).toBe(201);
       expect(reencodes).toHaveLength(3);
       expectReencodedOutsideTransactions();
+      expect(owners).toEqual([imA.userId, imA.userId, imA.userId]);
     });
 
     it('direct upload completion: re-encoded between two short transactions, never inside one', async () => {
@@ -683,12 +697,14 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       const done = await post(token.vmA1!, `/files/${res.body.fileId}/complete`);
       expect(done.status).toBe(201);
       expectReencodedOutsideTransactions();
+      expect(owners).toEqual([vmA1.userId]); // direct uploads are keyed by the row's creator
     });
 
     it('a flood beyond the re-encode queue gets 503 at once, stores nothing for it, and a concurrent login is not stalled', async () => {
       jest.restoreAllMocks(); // the real pipeline, unobserved
       // 7999 x 5000 (40 MP) solid PNG: tiny on the wire, about 120 MB decoded (360 MB weighted), so one runs at a time
-      // within the memory budget, four wait and the rest are refused at once.
+      // within the memory budget. All twelve come from one user, so the per-user cap (2 running or waiting) refuses the
+      // rest at once; the global waiting bound is covered by the ReencodeQueue unit tests (image-reencode.spec.ts).
       const heavy = await sharp({ create: { width: 7999, height: 5000, channels: 3, background: { r: 30, g: 90, b: 160 } } }).png().toBuffer();
       expect(heavy.length).toBeLessThan(AVATAR_LIMIT);
       const countRows = async () =>

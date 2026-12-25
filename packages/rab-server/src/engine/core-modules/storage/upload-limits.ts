@@ -56,10 +56,12 @@ export function singleImageUploadOptions(maxBytes: number) {
 }
 
 /**
- * §6e: per-IP rate limit on the six image upload routes (profile avatar, staff avatar, Venue Manager avatar, workspace logo,
- * organisation logo, venue photo), on top of the global 120/min tier. Every accepted image is decoded and re-encoded, so
- * these routes cost far more CPU and memory than an ordinary request; the per-user queue cap in image-reencode.ts bounds
- * concurrency, this bounds the rate. Same named tier ('default'), tighter values for these handlers only.
+ * §6e: rate limit on the six image upload routes (profile avatar, staff avatar, Venue Manager avatar, workspace logo,
+ * organisation logo, venue photo). Every accepted image is decoded and re-encoded, so these routes cost far more CPU and
+ * memory than an ordinary request; the per-user queue cap in image-reencode.ts bounds concurrency, this bounds the rate.
+ * Same named tier ('default'), so for these handlers it replaces the global 120/min with 10/min. Like every @Throttle in
+ * this app it counts per route and per client IP (nest/throttler keys on controller + handler + tracker), so one IP can
+ * reach 10 a minute on each of the six routes, not 10 in total.
  */
 export const IMAGE_UPLOAD_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 

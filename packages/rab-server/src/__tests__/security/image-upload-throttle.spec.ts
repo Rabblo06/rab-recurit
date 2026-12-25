@@ -9,9 +9,10 @@ import { StaffController } from '../../modules/staff/controllers/staff.controlle
 import { VenueController } from '../../modules/venue/controllers/venue.controller';
 
 /**
- * §6e: every accepted image is decoded and re-encoded, so the six image upload routes carry their own per-IP limit on top of
- * the global 120/min tier. The real throttle is exercised by rate-limiting.integration.spec.ts; this pins which handlers carry
- * it, so a new image route or a refactor cannot silently drop it.
+ * §6e: every accepted image is decoded and re-encoded, so the six image upload routes carry their own per-route, per-IP
+ * limit (10/min, replacing the global 120/min tier for these handlers). The real throttle mechanism is exercised by
+ * rate-limiting.integration.spec.ts; this pins the six existing handlers, so a refactor cannot silently drop it from one of
+ * them. A NEW image route is not caught here: it must be added to this list.
  */
 describe('image upload routes are rate-limited (§6e)', () => {
   const limitOf = (handler: unknown) => Reflect.getMetadata('THROTTLER:LIMITdefault', handler as object);

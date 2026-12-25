@@ -15665,9 +15665,12 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - Re-review (MEDIUM): one user streaming 40 MP images could keep every tenant's image uploads at 503 (fails closed;
     the upload feature only). Fixed in the queue: at most 2 running or waiting re-encodes per user (direct uploads keyed
     by the row's creator). The six multipart services now pass the caller's user id too, so the cap covers every
-    path, and the six image routes carry their own per-IP throttle of 10 per minute (`IMAGE_UPLOAD_THROTTLE`, on top of
-    the global 120/min tier; same Redis outage policy as every other non-credential route). Residual: per IP, so one
-    office behind one NAT address shares 10 image uploads a minute;
+    path, and the six image routes carry their own throttle of 10 per minute (`IMAGE_UPLOAD_THROTTLE`; it replaces the
+    global 120/min tier for these handlers; same Redis outage policy as every other non-credential route, so it fails
+    open if Redis is down). Residuals: it counts per route and per client IP, so one IP can reach 10 a minute on each of
+    the six routes (60 in all), and one office behind one NAT address shares 10 a minute per route. The direct-upload
+    completion route keeps its existing 30/min. The per-user queue cap, not the throttle, is what bounds concurrent
+    decodes;
   - LOW: a re-encoded copy was never re-capped. Fixed: refused (400) above twice the kind's limit;
   - INFO: metadata test coverage was extended to PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC and WebP EXIF/XMP;
   - INFO: supply chain. sharp 0.35.6 is pinned and has no install script. `@img/sharp-libvips-*` 1.3.5 is
