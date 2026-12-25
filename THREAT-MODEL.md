@@ -15618,6 +15618,85 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
 - **Tests:** `check-spec-coverage.mjs` (the spec-coverage job) with the browser-mode assertions above; the
   three-browser path itself is exercised by every push to main and the nightly.
 
+## 2026-12-25 — One-URL plan, Stream 2 PR 2: provisioner leftovers removed (code only); retired provisioner switches are ignored with one warning (branch s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the Worker has not provisioned since Part C4 (2026-12-11); this removes what was left of it in code.
+  - `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`, `CREWFLOW_PROVISIONER_ENABLED` and any other `CREWFLOW_PROVISIONER_*` switch
+    no longer refuse an API or Worker start (`never-in-runtime-env.ts`, `api-prestart.sh`). Nothing reads them; the API
+    and the Worker log ONE warning line naming them, once per process, names only (`retiredRuntimeEnvWarning`,
+    `runtime-database-guard.ts`). Owner plan §3.4.
+  - The Redis keys `rab:workspace-provisioner:{heartbeat,stats,cycle-durations}` are renamed
+    `rab:workspace-daily-checks:*` (their only writer is the drift / core-orphan daily-check runtime). The Admin health
+    card keeps its API key `provisioner` until rab-front renames it.
+  - The Worker health check is jobs-only; `CREWFLOW_PROVISIONER_ENABLED` is ignored by it. The compose files keep the
+    `env CREWFLOW_PROVISIONER_ENABLED=false` prefix on the check command for now: the pinned older image's copy of the
+    script still needs it.
+  - `WORKER_PROVISIONER_CONNECTIONS` (a code constant) is renamed `WORKER_DAILY_CHECK_CONNECTIONS`, value unchanged (2):
+    the drift and core-orphan clients are real connections and can overlap, so the connection budget does not shrink.
+- **SECURITY TRADE-OFF (owner plan §3.4; H43 pending):**
+  ```
+  Decision:   Retired provisioner SWITCHES and TIMINGS are ignored with one warning instead of refusing the start.
+  Reason:     Owner decision 2026-12-23: an old setting left in someone's environment must never crash a deploy.
+  Risk:       A start no longer fails closed on a stale provisioner switch. Nothing reads these names, so no code path
+              changes; the only loss is the "configured for a mode that no longer exists" signal, now a warning line.
+  Kept:       CREWFLOW_PROVISIONER_DATABASE_URL (a database CREDENTIAL) is still REFUSED in-process and by api-prestart.sh
+              (Phase B P7: no unused credential in a long-running process). Lead decision 2026-12-25 until the owner
+              answers H43. The image entrypoints also still refuse any other variable holding a postgres:// URL.
+              HWS_RUNTIME_ENABLED is unchanged (still refused). Security review of this PR (LOW): any other
+              CREWFLOW_PROVISIONER_* name shaped like a credential (…PASS…, …SECRET…, …TOKEN…, …KEY…, …URL…, …URI…,
+              …DSN…, …CRED…, …CERT…) is still REFUSED, in-process and by api-prestart.sh, matched on the name only;
+              only plain switches and timings became warn-only.
+  Reversal:   Put WORKSPACE_PROVISIONER_INTERVAL_SECONDS back in NEVER_IN_RUNTIME_ENV and the CREWFLOW_PROVISIONER_ prefix
+              back in the refusal list and the api-prestart.sh loops.
+  ```
+- **Actor → action → consequence considered:** an operator who left `CREWFLOW_PROVISIONER_ENABLED=true` in OpenShip →
+  the API and the Worker start and log one warning naming it (before: exit 64). Someone who sets
+  `CREWFLOW_PROVISIONER_DATABASE_URL` → still refused (64), value never shown. A warning line never carries a value
+  (tested with a secret-looking value).
+- **SQL:** none.
+- **Tests:** `never-in-runtime-env.spec.ts` (warn, not refuse, for the interval and every `CREWFLOW_PROVISIONER_*`
+  switch in production and development; one sorted line, no value; DENIAL: the credential is still refused, in-process
+  and by api-prestart.sh; DENIAL: credential-shaped `CREWFLOW_PROVISIONER_*` names are refused by both enforcers),
+  `runtime-database-guard.spec.ts`, `workspace-daily-checks.loops.spec.ts` (Worker side, plus
+  the credential denial), `run-prestart-shell-tests.cjs` (case 3r: the image entrypoint starts with the retired
+  switches set; the credential stays in the refused list; case 3s: credential-shaped retired names are refused, value
+  never shown), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
+  `worker-runtime.spec.ts`.
+
+## 2026-12-25 — Android M2: a just-loaded list is reused for 10 s, never after the person's own action (owner M2, audit D2; branch perf/android-m2-list-reuse; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only. No new request, route or header; the change only SKIPS some repeat GETs.
+  `core/polling/recent_read.dart` (`RecentRead`) holds a stamp, never rows; the rows stay in the existing per-user
+  providers, in memory only (owner M10), disposed with the keyed signed-in subtree on sign-out or a user switch.
+- **What changed:** a screen opening or a tab switch (`reuseRecent: true`) shows the copy already in memory when it was
+  read less than 10 s ago: staff history (History tab, clock screen), the shift team (clock and Teams screens), the
+  notifications inbox, and Venue Manager Sent Shifts (coming back to the screen, re-selecting a tab). Every other read
+  (pull-to-refresh, the follow-up of an action, resume, timers, realtime events, push arrivals) is sent exactly as before.
+- **Threats and controls:**
+  - *The person sees a state from before their own action (accept, decline, check-in, clock-in/out, submit, mark read,
+    any Venue Manager change):* `ApiClient.writeGeneration` changes when every POST/PATCH/PUT starts and ends, success
+    or not; a copy whose read started before the latest change, or while a write is still in flight, is never reused.
+    Attendance actions also drop the stamps explicitly (covers a punch only saved on the phone). The fresh read that
+    follows an action may itself be reused for 10 s (owner question Q31; built as "never answer from a copy older than
+    the action").
+  - *Data from one identity shown to another:* a stamp is valid only under the `sessionGeneration` it was taken in
+    (every sign-out bumps it), on top of the providers being per user.
+  - *A list changed by someone else:* a realtime event naming the list (attendance, history, `notification.created`, a
+    changed unread count, any Venue Manager event) invalidates it; at worst the person sees a copy up to 10 s old, as
+    they would have just before.
+  - *Stretching the window:* age is measured from when the read STARTED, on a monotonic clock AND the wall clock, so
+    neither a device-clock change nor time asleep extends it; a failed read, a 403 (Venue Manager lists cleared) and an
+    older response overtaking a newer one all stop the reuse.
+  - *Other people's rows kept longer:* the cached shift team (names, shift times of colleagues) lives in the attendance
+    provider until the next team or attendance read, an action, or sign-out, instead of only while the screen is open.
+    Memory only.
+- **Tests:** `test/m2_recent_reuse_test.dart` (reuse under 10 s, a read at 10 s, never after an action or across a write
+  in flight, pull-to-refresh fresh, realtime events, failed reads, out-of-order responses, wall clock, sign-out, screen
+  re-mounts, Venue Manager 403).
+- **Security trade-off (vetoable):** for up to 10 s after a read, a screen opened again can show data that changed on the
+  server through someone else's action when no realtime event reached the phone (realtime is off in production today).
+  This is the owner's M2 decision; the person's own actions are never affected.
+
 ## 2026-12-25 — Realtime R2 + R3 client follow-up, iPhone: refresh ahead of `exp`, make-before-break, spread first retry (REFERENCES.md topic 2 (a)2–3; branch feat/realtime-r2-iphone; client only, no SQL, no server change)
 - **What changed (iPhone `RealtimeClient` / `APIClient` only):** at a jittered 60–120 s before the stream's access
   token `exp`, the client refreshes the token through the EXISTING single-flight refresh (`SessionGate`: same

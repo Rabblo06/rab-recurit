@@ -69,7 +69,7 @@ test('the connection-budget constants match connection-budget.ts (the lint compu
   const num = (name) => Number(new RegExp(`export const ${name} = (\\d+);`).exec(ts)?.[1]);
   assert.equal(v.BUDGET.workerDirect, num('WORKER_DIRECT_POOL_MAX_BUDGET'));
   assert.equal(v.BUDGET.workerLocks, num('WORKER_SCAN_LOCK_CONNECTIONS') + num('WORKER_STORAGE_LOCK_CONNECTIONS'));
-  assert.equal(v.BUDGET.workerProvisioner, num('WORKER_PROVISIONER_CONNECTIONS'));
+  assert.equal(v.BUDGET.workerDailyChecks, num('WORKER_DAILY_CHECK_CONNECTIONS'));
   assert.equal(v.BUDGET.apiHealthProbe, num('API_HEALTH_LOGIN_PROBE_CONNECTIONS'));
   assert.equal(v.BUDGET.bootProbes, num('BOOT_PROBE_ALLOWANCE'));
   assert.equal(v.BUDGET.apiPoolDefault, num('DEFAULT_API_POOL_MAX'));

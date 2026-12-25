@@ -35,7 +35,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     // `load()`'s synchronous first `notifyListeners()` at that point throws
     // "setState() called during build".
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<NotificationsProvider>().load();
+      // Owner M2: an inbox loaded under 10 s ago is shown as it is.
+      if (mounted) {
+        context.read<NotificationsProvider>().load(reuseRecent: true);
+      }
     });
   }
 

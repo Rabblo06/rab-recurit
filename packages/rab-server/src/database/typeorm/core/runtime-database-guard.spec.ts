@@ -443,7 +443,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
       for (const processName of ['api', 'worker'] as const) {
         expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_DB_MODE: 'twenty' }, new RegExp(`^The ${processName} process: There is no database mode switch any more`));
       }
-      expectRefused('api', { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_ENABLED: 'false' }, /^CREWFLOW_PROVISIONER_ENABLED is present in the api process's environment\. Workspace provisioning runs inside the Worker/);
+      // One-URL plan §3.4: the retired provisioner switch is ignored (one warning at the identity step), never refused.
+      expect(resolveRuntimeDatabase({ processName: 'api', env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_ENABLED: 'false' }, dotenvValues: {} }).classification).toBe('LOCAL');
     });
 
     it('24. a malformed CREWFLOW_MIGRATE_ON_START / APPROVAL_MODE, or a removed CREWFLOW_UPGRADE_FAILURE(_POLICY), is refused in-process too (a start that skips api-prestart.sh)', () => {
