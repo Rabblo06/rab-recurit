@@ -7,7 +7,7 @@ import type { LogicFunctionAiParameter, LogicFunctionDraft } from '../types/apps
 /**
  * Triggers tab (owner decision 2026-12-25 12:50): the AI tool is live and lists the parameters the assistant fills.
  * HTTP, Cron, Database event and Workflow action are "Coming soon": greyed out, their switch cannot be turned on, they
- * have no fields and no sample button, and nothing about them is saved (appsApi sends every manual trigger off).
+ * have no fields and no sample button, and nothing about them is saved (appsApi never sends a `triggers` key).
  */
 export function LogicFunctionTriggersTab({
   draft,
@@ -29,10 +29,10 @@ export function LogicFunctionTriggersTab({
           <section key={key} className="cfa-section lf-trigger">
             <div className="cfa-heading">
               <h3>{label}</h3>
-              <Toggle label={label} on={draft.aiTool.enabled} onChange={(v) => update({ aiTool: { ...draft.aiTool, enabled: v } })} />
+              <Toggle label={label} on={draft.isTool} onChange={(v) => update({ isTool: v })} />
             </div>
             <p>{hint}</p>
-            {draft.aiTool.enabled && (
+            {draft.isTool && (
               <div className="lf-trigger-fields">
                 {parameters.length ? (
                   <div className="cfa-table lf-schema">

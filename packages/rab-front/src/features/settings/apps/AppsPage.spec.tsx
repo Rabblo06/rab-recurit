@@ -8,7 +8,7 @@ jest.mock('../../../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn()
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { api } = require('../../../shared/api') as { api: Record<'get' | 'post' | 'patch' | 'delete', jest.Mock> };
 
-const FN = { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', name: 'shift-gross', description: 'Gross pay for a shift', timeoutSeconds: 300, version: 1, triggers: ['ai'], updatedAt: '2026-12-25T00:00:00Z' };
+const FN = { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', name: 'shift-gross', description: 'Gross pay for a shift', timeoutSeconds: 300, version: 1, isTool: true, updatedAt: '2026-12-25T00:00:00Z' };
 const custom = (available = true) => ({
   logicFunctions: { available, count: available ? 1 : 0, items: available ? [FN] : [] },
   roles: { available: false, count: 0, items: [] },

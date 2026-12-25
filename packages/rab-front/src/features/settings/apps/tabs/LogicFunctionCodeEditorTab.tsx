@@ -2,8 +2,11 @@ import type { ReactNode } from 'react';
 
 import { AppsSection } from '../components/AppsChrome';
 import { CodePane } from '../components/CodePane';
-import { GUIDED_LOOKUPS, LOGIC_FUNCTION_LIMITS } from '../constants/appsConstants';
+import { LOGIC_FUNCTION_LIMITS } from '../constants/appsConstants';
 import type { LogicFunctionDraft, LogicFunctionGuidedDateFilter, LogicFunctionGuidedSpec, PermittedLookup } from '../types/appsTypes';
+
+/** What a lookup returns, from the fields the server lists for it. */
+const lookupSummary = (l: PermittedLookup | undefined) => (l?.fields.length ? `Returns ${l.fields.join(', ')}.` : undefined);
 
 /** Editor tab: the Guided builder or the index.ts code pane, whichever mode the draft is in. */
 export function LogicFunctionCodeEditorTab({
@@ -27,7 +30,7 @@ export function LogicFunctionCodeEditorTab({
   testButton: ReactNode;
   nameInput: ReactNode;
   lookup: PermittedLookup | undefined;
-  lookupSpec: (typeof GUIDED_LOOKUPS)[string] | undefined;
+  lookupSpec: { nameFilter: boolean; limit: boolean } | undefined;
   lookups: PermittedLookup[];
   lookupsFailed: boolean;
   guided: LogicFunctionGuidedSpec;
@@ -56,7 +59,7 @@ export function LogicFunctionCodeEditorTab({
                   </option>
                 ))}
               </select>
-              <small>{lookupsFailed ? 'Your lookups could not be loaded. Refresh the page to try again.' : lookups.length ? lookup?.summary : 'No lookups are available to your role.'}</small>
+              <small>{lookupsFailed ? 'Your lookups could not be loaded. Refresh the page to try again.' : lookups.length ? lookupSummary(lookup) : 'No lookups are available to your role.'}</small>
             </label>
             <label>
               Which day?
@@ -88,12 +91,12 @@ export function LogicFunctionCodeEditorTab({
           </div>
         </div>
         <div className="cfa-example">
-          <strong>{draft.aiTool.enabled ? 'Try it in chat' : 'Manual test'}</strong>
+          <strong>{draft.isTool ? 'Try it in chat' : 'Manual test'}</strong>
           <p>
-            {draft.aiTool.enabled ? `After saving, ask the assistant to use “${name || 'your function'}” in chat.` : 'Use the Test tab to run this function.'} {lookup?.summary}
+            {draft.isTool ? `After saving, ask the assistant to use “${name || 'your function'}” in chat.` : 'Use the Test tab to run this function.'} {lookupSummary(lookup)}
           </p>
           <p>Save keeps the version you last selected: saving in Guided keeps the lookup and drops the index.ts code.</p>
-          {draft.aiTool.enabled && providerNote}
+          {draft.isTool && providerNote}
         </div>
       </AppsSection>
     ) : (

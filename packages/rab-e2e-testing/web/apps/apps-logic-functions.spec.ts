@@ -13,10 +13,10 @@ const SHOTS = process.env.APPS_SHOT_DIR;
 const FN_ID = '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11';
 const VIEW = {
   id: FN_ID, name: 'shift-gross', description: '', timeoutSeconds: 300, version: 1, mode: 'code', source: 'export const main = async (params: { a: string }) => ({ a: params.a });',
-  guided: null, aiTool: { enabled: true, parameters: [] }, createdAt: '2026-12-25T00:00:00Z', updatedAt: '2026-12-25T00:00:00Z',
-  triggers: { http: { enabled: false, method: 'POST', path: '/my-function', requireAuth: true }, cron: { enabled: false, expression: '0 9 * * *' }, database: { enabled: false, object: 'Shifts', event: 'updated' }, workflow: { enabled: false } },
+  guided: null, isTool: true, createdAt: '2026-12-25T00:00:00Z', updatedAt: '2026-12-25T00:00:00Z',
+  toolInputSchema: { type: 'object', properties: { a: { type: 'string', description: 'Input for a.' } }, required: ['a'], additionalProperties: false },
 };
-const LOOKUPS = { tools: [{ name: 'list_unfilled_shifts', label: 'Unfilled shifts', summary: 'Shifts that still need staff.' }] };
+const LOOKUPS = { lookups: [{ name: 'list_unfilled_shifts', label: 'Unfilled shifts', fields: ['date', 'venue', 'openPlaces'], nameFilter: true, limit: true }] };
 const FEATURES = { skills: false, tools: true, usage: false, promptPreview: false, approvals: false, agents: false, agentExecution: false, assistant: false, instructions: false, levels: false, capabilities: false };
 const AI_TOOLS = { tools: [{ name: 'list_unfilled_shifts', label: 'Unfilled shifts', summary: 'Shifts that still need staff.', kind: 'read', permission: 'schedule.view', permissionLabel: 'View shifts and schedules', held: true, maxRows: 25, maxBytes: null, requiresApproval: false }] };
 
@@ -35,7 +35,7 @@ async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: u
   const api: Api = { writes: [], requests: [] };
   const fns = opts.functions ?? [];
   page.on('request', (r: Request) => { if (r.url().includes('/rest/v1/')) api.requests.push(r.url()); });
-  await page.route(/\/rest\/v1\/(apps|logic-functions|ai)(\/|\?|$)/, async (route) => {
+  await page.route(/\/rest\/v1\/(apps|logic-functions|logic-function-lookups|ai)(\/|\?|$)/, async (route) => {
     const req = route.request();
     const p = new URL(req.url()).pathname.replace('/rest/v1', '');
     const send = (data: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
@@ -45,7 +45,8 @@ async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: u
     if (p === '/logic-functions' && req.method() === 'POST') return send(VIEW, 201);
     if (p === `/logic-functions/${FN_ID}`) return send(VIEW);
     if (p === '/logic-functions/test') return send(opts.testResult ?? { ok: true, value: { a: 'Alex' }, text: '{"a":"Alex"}', outputBytes: 12, durationMs: 3 });
-    if (p === '/ai/capabilities') return send(LOOKUPS);
+    if (p === '/logic-function-lookups') return send(LOOKUPS);
+    if (p === '/ai/capabilities') return send({ tools: [] });
     if (p === '/ai/availability' && opts.noProvider) return send({ available: false, reason: 'not_configured', setup: {}, message: 'not configured', limits: { maxInputChars: 4000, userRatePerMinute: 10, orgDailyTokenBudget: 200000 }, usage: null });
     if (p === '/ai/availability') return send({ available: true, reason: null, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgDailyTokenBudget: 200000 }, usage: { day: '2026-12-25', tokensUsedOrReserved: 0 } });
     if (p === '/ai/settings') return send({ features: FEATURES, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgRatePerMinute: 60, userTurnsPerDay: 100, orgDailyTokenBudget: 200000, orgDailyCostCeilingMicros: 5_000_000, userDailyCostCeilingMicros: 1_000_000 } });
@@ -111,7 +112,7 @@ test('Save sends only the declared fields, never organisationId, and opens the s
   expect(api.writes).toHaveLength(1);
   const { method, path: p, body } = api.writes[0]!;
   expect([method, p]).toEqual(['POST', '/logic-functions']);
-  expect(Object.keys(body as object).sort()).toEqual(['aiTool', 'description', 'guided', 'mode', 'name', 'source', 'timeoutSeconds', 'triggers']);
+  expect(Object.keys(body as object).sort()).toEqual(['description', 'guided', 'isTool', 'mode', 'name', 'source', 'timeoutSeconds']);
   expect(JSON.stringify(body)).not.toMatch(/organisationId|ownerId|status/);
 });
 
@@ -133,8 +134,17 @@ test('Triggers: only the AI tool is live; HTTP, Cron, Database event and Workflo
   await page.getByLabel('Function name').fill('shift-gross');
   await page.getByRole('button', { name: 'Save' }).click();
   await expect(page).toHaveURL(new RegExp(`/settings/apps/custom/functions/${FN_ID}`));
-  const t = (api.writes[0]!.body as { triggers: Record<string, { enabled: boolean }> }).triggers;
-  expect(Object.values(t).map((x) => x.enabled)).toEqual([false, false, false, false]);
+  // No trigger setting is ever sent (the server answers 400 TRIGGER_COMING_SOON to one): only isTool.
+  expect(api.writes[0]!.body).not.toHaveProperty('triggers');
+  expect((api.writes[0]!.body as { isTool: boolean }).isTool).toBe(true);
+});
+
+test('a saved function lists the AI tool parameters the server derived (toolInputSchema)', async ({ page }) => {
+  await appsApi(page, { functions: [{ id: FN_ID, name: 'shift-gross', description: '', timeoutSeconds: 300, version: 1, isTool: true, updatedAt: '2026-12-25T00:00:00Z' }] });
+  await page.goto(`/settings/apps/custom/functions/${FN_ID}?tab=triggers`);
+  const row = page.locator('.lf-schema .cfa-row');
+  await expect(row).toHaveCount(1);
+  await expect(row).toHaveText(/a\s*string\s*Yes/);
 });
 
 test('with no AI provider set up, the editor says chat cannot use the function yet', async ({ page }) => {
@@ -178,7 +188,7 @@ test('Run Function shows a runner failure with its line, as plain text', async (
 });
 
 test('demo-only query parameters never reach the API', async ({ page }) => {
-  const api = await appsApi(page, { functions: [{ id: FN_ID, name: 'shift-gross', description: '', timeoutSeconds: 300, version: 1, triggers: ['ai'], updatedAt: '2026-12-25T00:00:00Z' }] });
+  const api = await appsApi(page, { functions: [{ id: FN_ID, name: 'shift-gross', description: '', timeoutSeconds: 300, version: 1, isTool: true, updatedAt: '2026-12-25T00:00:00Z' }] });
   await page.goto('/settings/apps/custom/functions?role=platformAdmin&viewAs=ceo');
   await expect(page.getByRole('link', { name: /shift-gross/ })).toBeVisible();
   expect(api.requests.filter((u) => /role=|viewAs/.test(u))).toEqual([]);
@@ -213,7 +223,7 @@ for (const theme of ['light', 'dark'] as const) {
     test(`audit screenshots, ${theme} ${vp}`, async ({ page }) => {
       test.skip(!SHOTS, 'audit screenshots only');
       await page.setViewportSize(size);
-      await appsApi(page, { functions: [{ id: FN_ID, name: 'shift-gross', description: 'Gross pay for a shift', timeoutSeconds: 300, version: 1, triggers: ['ai'], updatedAt: '2026-12-25T00:00:00Z' }] });
+      await appsApi(page, { functions: [{ id: FN_ID, name: 'shift-gross', description: 'Gross pay for a shift', timeoutSeconds: 300, version: 1, isTool: true, updatedAt: '2026-12-25T00:00:00Z' }] });
       await page.route('**/rest/v1/profile/preferences', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ theme }) }));
       for (const [id, route] of AUDIT) {
         await page.goto(route);

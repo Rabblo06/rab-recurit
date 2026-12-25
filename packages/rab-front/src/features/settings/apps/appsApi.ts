@@ -9,8 +9,6 @@ import type {
   LogicFunctionView,
   PermittedLookup,
 } from './types/appsTypes';
-import { GUIDED_LOOKUPS } from './constants/appsConstants';
-import { defaultTriggers } from './utils/logicFunctionDraft';
 
 /**
  * Settings → Apps REST client (`rest/v1`, the base the shared client adds). Identity, organisation and workspace come
@@ -41,10 +39,10 @@ function body(draft: LogicFunctionDraft) {
     mode: draft.mode,
     source: draft.mode === 'code' ? draft.source : '',
     guided: draft.mode === 'guided' ? draft.guided : null,
-    // Owner decision 2026-12-25: HTTP, Cron, Database event and Workflow action are "Coming soon". Nothing about them is
-    // saved, whatever the draft holds: every manual trigger is sent switched off with its defaults.
-    triggers: defaultTriggers(),
-    aiTool: draft.aiTool,
+    // The AI tool trigger only. HTTP, Cron, Database event and Workflow action are "Coming soon" (owner decision
+    // 2026-12-25): no `triggers` key is ever sent (the server answers 400 TRIGGER_COMING_SOON to one). The tool's input
+    // schema is derived by the server from the program, so the client never sends parameters either.
+    isTool: draft.isTool,
   };
 }
 
@@ -75,11 +73,10 @@ export const appsApi = {
   /** Runs the SAVED version of one of the caller's own functions (be-exec `POST /logic-functions/:id/test`). */
   testSaved: async (id: string, input: string) => (await api.post<LogicFunctionTestResult>(`/logic-functions/${enc(id)}/test`, { input })).data,
   /**
-   * The Guided lookups this user may use right now: the AI read tools they hold (`GET /ai/capabilities`) that are also
-   * logic-function lookups. Offering one grants nothing; every run re-checks its flag.
+   * The Guided lookups this user may use right now (be-exec `GET /logic-function-lookups`; it needs no model). Offering
+   * one grants nothing; every run re-checks its flag.
    */
-  lookups: async (): Promise<PermittedLookup[]> =>
-    ((await api.get<{ tools: PermittedLookup[] }>('/ai/capabilities')).data.tools ?? []).filter((t) => t.name in GUIDED_LOOKUPS),
+  lookups: async (): Promise<PermittedLookup[]> => (await api.get<{ lookups?: PermittedLookup[] }>('/logic-function-lookups')).data.lookups ?? [],
   /** Whether the assistant can run at all (a provider key and a model). Test runs on the Test tab never need it. */
   aiAvailability: async (): Promise<AppsAiAvailability> => {
     const d = (await api.get<{ available?: unknown; reason?: unknown }>('/ai/availability')).data;

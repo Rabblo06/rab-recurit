@@ -7,14 +7,14 @@ import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { getApiErrorCode } from '../../../shared/lib/apiError';
 import { AppsShell, FunctionUnavailable } from './components/AppsChrome';
 import { appsApi, appsKeys } from './appsApi';
-import { GUIDED_LOOKUPS, LOGIC_FUNCTION_LIMITS, LOGIC_FUNCTION_NAME_PATTERN } from './constants/appsConstants';
+import { LOGIC_FUNCTION_LIMITS, LOGIC_FUNCTION_NAME_PATTERN } from './constants/appsConstants';
 import { AI_TOOLS, EDITOR_LINKS, LIST, TABS, TRIGGER_ROWS } from './constants/logicFunctionEditorConstants';
 import { LogicFunctionCodeEditorTab } from './tabs/LogicFunctionCodeEditorTab';
 import { LogicFunctionSettingsTab } from './tabs/LogicFunctionSettingsTab';
 import { LogicFunctionTestTab } from './tabs/LogicFunctionTestTab';
 import { LogicFunctionTriggersTab } from './tabs/LogicFunctionTriggersTab';
 import type { LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionProblem, LogicFunctionTriggerKey, LogicFunctionView, PermittedLookup } from './types/appsTypes';
-import { declaredParameters, emptyDraft, fromView, nextName, sampleValue, tabOf } from './utils/logicFunctionDraft';
+import { declaredParameters, emptyDraft, fromView, nextName, sampleValue, schemaParameters, tabOf } from './utils/logicFunctionDraft';
 import { logicFunctionToolName } from './utils/logicFunctionToolName';
 import { useUnsavedGuard } from './utils/useUnsavedGuard';
 
@@ -101,8 +101,12 @@ function Editor({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [timeoutText, setTimeoutText] = useState(String(initial.timeoutSeconds));
 
-  const parameters = useMemo(() => (draft.mode === 'code' ? declaredParameters(draft.source) : []), [draft.mode, draft.source]);
-  const effective: LogicFunctionDraft = useMemo(() => ({ ...draft, aiTool: { ...draft.aiTool, parameters } }), [draft, parameters]);
+  // The saved program shows the server-derived schema; an edited one shows the client's preview until the next save.
+  const parameters = useMemo(
+    () => (draft.mode !== 'code' ? [] : saved && saved.mode === 'code' && saved.source === draft.source ? schemaParameters(saved.toolInputSchema) : declaredParameters(draft.source)),
+    [draft.mode, draft.source, saved],
+  );
+  const effective: LogicFunctionDraft = draft;
   const dirty = JSON.stringify(draft) !== baseline.current;
   useUnsavedGuard(dirty);
 
@@ -113,7 +117,7 @@ function Editor({
   };
   const aiAvailability = useQuery({ queryKey: appsKeys.aiAvailability(), queryFn: appsApi.aiAvailability, staleTime: 60_000, retry: false, meta: { silent: true } });
   const lookup = lookups.find((l) => l.name === draft.guided?.lookup);
-  const lookupSpec = lookup ? GUIDED_LOOKUPS[lookup.name] : undefined;
+  const lookupSpec = lookup ? { nameFilter: lookup.nameFilter, limit: lookup.limit } : undefined;
   const name = draft.name.trim();
 
   const invalidate = async () => {
@@ -155,7 +159,7 @@ function Editor({
     onSuccess: async (view) => {
       baseline.current = JSON.stringify(draft);
       await invalidate();
-      navigate(view.aiTool.enabled && fromAi ? AI_TOOLS : `${LIST}/${view.id}`, { replace: true });
+      navigate(view.isTool && fromAi ? AI_TOOLS : `${LIST}/${view.id}`, { replace: true });
     },
     onError: (e: unknown) => {
       const code = getApiErrorCode(e);
@@ -167,6 +171,9 @@ function Editor({
         setError('This function changed somewhere else. Reload the page to see the latest version; your edits here are kept until you leave.');
       } else if (code === 'LOGIC_FUNCTION_LIMIT_REACHED') {
         setError(`You can keep up to ${LOGIC_FUNCTION_LIMITS.maxPerOwner} functions. Delete one first.`);
+      } else if (code === 'TRIGGER_COMING_SOON') {
+        choose('triggers');
+        setError('Only the AI tool trigger is available. The other triggers are coming soon.');
       } else if (code === 'LOGIC_FUNCTION_INVALID' && body?.problems?.length) {
         setProblems(body.problems);
         choose(tabOf(body.problems[0]!.field));
@@ -240,7 +247,7 @@ function Editor({
   };
 
   // Sample buttons exist for the AI tool only: the "Coming soon" triggers have none (owner decision 2026-12-25).
-  const enabledTriggers = TRIGGER_ROWS.filter(([k]) => k === 'ai' && draft.aiTool.enabled);
+  const enabledTriggers = TRIGGER_ROWS.filter(([k]) => k === 'ai' && draft.isTool);
   function sample(_key: LogicFunctionTriggerKey | 'manual') {
     if (draft.mode === 'guided') {
       // A guided run takes only `date` and `name` (strings) for this run; nothing else.

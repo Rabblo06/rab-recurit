@@ -9,7 +9,7 @@ jest.mock('../../../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn()
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { api } = require('../../../shared/api') as { api: Record<'get' | 'post' | 'patch' | 'delete', jest.Mock> };
 
-const LOOKUPS = { tools: [{ name: 'list_unfilled_shifts', label: 'Unfilled shifts', summary: 'Shifts with open places.' }] };
+const LOOKUPS = { lookups: [{ name: 'list_unfilled_shifts', label: 'Unfilled shifts', fields: ['date', 'venue', 'openPlaces'], nameFilter: true, limit: true }] };
 
 function Where() {
   const l = useLocation();
@@ -34,7 +34,7 @@ beforeEach(() => {
   jest.resetAllMocks();
   api.get.mockImplementation(async (url: string) => {
     if (url === '/logic-functions') return { data: { items: [{ id: 'a', name: 'new-tool' }] } };
-    if (url === '/ai/capabilities') return { data: LOOKUPS };
+    if (url === '/logic-function-lookups') return { data: LOOKUPS };
     if (url === '/ai/availability') return { data: { available: true, reason: null } };
     throw new Error(`unexpected GET ${url}`);
   });
@@ -73,15 +73,16 @@ describe('Triggers: AI tool live, workflow triggers "Coming soon" (owner decisio
     expect(ai).toHaveAttribute('aria-checked', 'false');
   });
 
-  it('saves every manual trigger switched off', async () => {
-    api.post.mockResolvedValue({ data: { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', aiTool: { enabled: true } } });
+  it('never sends a trigger setting: only isTool for the AI tool', async () => {
+    api.post.mockResolvedValue({ data: { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', isTool: true } });
     mount();
     fireEvent.change(await screen.findByLabelText('Function name'), { target: { value: 'shift-gross' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
     const sent = api.post.mock.calls[0]![1];
-    expect([sent.triggers.http.enabled, sent.triggers.cron.enabled, sent.triggers.database.enabled, sent.triggers.workflow.enabled]).toEqual([false, false, false, false]);
-    expect(sent.aiTool.enabled).toBe(true);
+    expect(sent).not.toHaveProperty('triggers');
+    expect(sent).not.toHaveProperty('toolInputSchema');
+    expect(sent.isTool).toBe(true);
   });
 
   it('offers no sample-input button for a workflow trigger', async () => {
@@ -179,14 +180,14 @@ describe('New function editor', () => {
   });
 
   it('saves only the declared fields and opens the saved function', async () => {
-    api.post.mockResolvedValue({ data: { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', aiTool: { enabled: true } } });
+    api.post.mockResolvedValue({ data: { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', isTool: true } });
     mount();
     fireEvent.change(await screen.findByLabelText('Function name'), { target: { value: 'shift-gross' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
     const [url, sent] = api.post.mock.calls[0]!;
     expect(url).toBe('/logic-functions');
-    expect(Object.keys(sent).sort()).toEqual(['aiTool', 'description', 'guided', 'mode', 'name', 'source', 'timeoutSeconds', 'triggers']);
+    expect(Object.keys(sent).sort()).toEqual(['description', 'guided', 'isTool', 'mode', 'name', 'source', 'timeoutSeconds']);
     expect(sent).not.toHaveProperty('organisationId');
     expect(sent.guided).toBeNull();
     expect(await screen.findByTestId('where')).toHaveTextContent('/settings/apps/custom/functions/0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11');
@@ -194,7 +195,7 @@ describe('New function editor', () => {
 
   it('shows the hidden-function state when the server says Apps functions are not available', async () => {
     api.get.mockImplementation(async (url: string) => {
-      if (url === '/ai/capabilities') return { data: LOOKUPS };
+      if (url === '/logic-function-lookups') return { data: LOOKUPS };
       throw Object.assign(new Error('nope'), { isAxiosError: true, response: { status: 404, data: { code: 'LOGIC_FUNCTION_NOT_AVAILABLE' } } });
     });
     mount();

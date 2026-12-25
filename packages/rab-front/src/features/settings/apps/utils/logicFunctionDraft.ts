@@ -1,14 +1,6 @@
 import { LOGIC_FUNCTION_LIMITS } from '../constants/appsConstants';
 import { STARTER } from '../constants/logicFunctionEditorConstants';
-import type { LogicFunctionAiParameter, LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionTriggers, LogicFunctionView } from '../types/appsTypes';
-
-/** The only manual-trigger state the client holds or sends: all off (they are "Coming soon"). */
-export const defaultTriggers = (): LogicFunctionTriggers => ({
-  http: { enabled: false, method: 'POST', path: '/my-function', requireAuth: true },
-  cron: { enabled: false, expression: '0 9 * * *' },
-  database: { enabled: false, object: 'Shifts', event: 'updated' },
-  workflow: { enabled: false },
-});
+import type { LogicFunctionAiParameter, LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionToolInputSchema, LogicFunctionView } from '../types/appsTypes';
 
 /** A unique starting name among the caller's own functions: new-tool, new-tool-2, ... */
 export function nextName(taken: readonly string[]): string {
@@ -20,8 +12,8 @@ export function nextName(taken: readonly string[]): string {
 }
 
 /**
- * The AI tool's input fields, read from `main`'s parameter type for display and for the saved tool schema. The server
- * parses the same source with the runner and refuses anything this sketch accepts but the language does not.
+ * A PREVIEW of the AI tool's input fields, read from `main`'s parameter type while the source is being edited. Never sent:
+ * the server derives the stored `toolInputSchema` from the runner's parse on save (owner decision 2026-12-25).
  */
 export function declaredParameters(source: string): LogicFunctionAiParameter[] {
   const m = /main\s*=\s*(?:async\s*)?\(\s*[A-Za-z_$][\w$]*\s*:\s*\{([^}]*)\}/.exec(source) ?? /function\s+main\s*\(\s*[A-Za-z_$][\w$]*\s*:\s*\{([^}]*)\}/.exec(source);
@@ -35,7 +27,7 @@ export function declaredParameters(source: string): LogicFunctionAiParameter[] {
 }
 
 export function sampleValue(p: LogicFunctionAiParameter): unknown {
-  return { number: 2, integer: 2, boolean: true, date: 'today', string: 'Alex' }[p.type] ?? 'Alex';
+  return { number: 2, boolean: true, object: {}, array: [], string: 'Alex' }[p.type] ?? 'Alex';
 }
 
 export function emptyDraft(name: string, guided: boolean, lookup: string | null): LogicFunctionDraft {
@@ -46,8 +38,7 @@ export function emptyDraft(name: string, guided: boolean, lookup: string | null)
     mode: guided ? 'guided' : 'code',
     source: STARTER,
     guided: { lookup: lookup ?? '', dateFilter: 'today', nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
-    triggers: defaultTriggers(),
-    aiTool: { enabled: true, parameters: [] },
+    isTool: true,
   };
 }
 
@@ -59,15 +50,20 @@ export function fromView(v: LogicFunctionView, lookup: string | null): LogicFunc
     mode: v.mode,
     source: v.source || STARTER,
     guided: v.guided ?? { lookup: lookup ?? '', dateFilter: 'today', nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
-    // A manual trigger saved before "Coming soon" is shown off and saved off: none of them ever runs.
-    triggers: defaultTriggers(),
-    aiTool: v.aiTool,
+    isTool: v.isTool,
   };
+}
+
+/** The saved, server-derived AI tool parameters, in declaration order. */
+export function schemaParameters(schema: LogicFunctionToolInputSchema | null | undefined): LogicFunctionAiParameter[] {
+  if (!schema?.properties) return [];
+  const required = new Set(schema.required ?? []);
+  return Object.entries(schema.properties).map(([name, p]) => ({ name, type: p.type, required: required.has(name), description: p.description }));
 }
 
 /** Which tab a server problem belongs to. */
 export function tabOf(field: string): LogicFunctionEditorTab {
   if (/^(name|description|timeoutSeconds)/.test(field)) return 'settings';
-  if (/^triggers|^aiTool/.test(field)) return 'triggers';
+  if (/^(isTool|toolInputSchema|triggers)/.test(field)) return 'triggers';
   return 'editor';
 }

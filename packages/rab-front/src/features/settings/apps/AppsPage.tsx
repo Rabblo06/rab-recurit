@@ -158,7 +158,7 @@ function functionRows(items: LogicFunctionSummaryView[]): AppsRow[] {
     Icon: IconCode,
     colour: 'var(--cfa-orange)',
     to: `${APPS_ROOT}/custom/functions/${f.id}`,
-    values: [f.description || 'Custom logic function', <TriggerBadge key="t" triggers={f.triggers} />, duration(f.timeoutSeconds)],
+    values: [f.description || 'Custom logic function', <TriggerBadge key="t" triggers={f.isTool ? ['ai'] : []} />, duration(f.timeoutSeconds)],
   }));
 }
 

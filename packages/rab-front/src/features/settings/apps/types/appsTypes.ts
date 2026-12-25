@@ -8,10 +8,10 @@
  */
 
 export type LogicFunctionMode = 'code' | 'guided';
-export type LogicFunctionHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-export type LogicFunctionDatabaseEvent = 'created' | 'updated' | 'deleted';
-export type LogicFunctionAiParameterType = 'string' | 'number' | 'integer' | 'boolean' | 'date';
+/** be-core `LOGIC_FUNCTION_TOOL_PARAMETER_TYPES`. */
+export type LogicFunctionAiParameterType = 'string' | 'number' | 'boolean' | 'object' | 'array';
 export type LogicFunctionGuidedDateFilter = 'today' | 'tomorrow';
+/** The Triggers tab's rows. Only `ai` (the stored `isTool`) is live; the other four are "Coming soon" and never sent. */
 export type LogicFunctionTriggerKey = 'http' | 'cron' | 'database' | 'ai' | 'workflow';
 /** The four tabs of the function editor (tabs/: one file per tab). */
 export type LogicFunctionEditorTab = 'editor' | 'settings' | 'test' | 'triggers';
@@ -23,13 +23,7 @@ export interface LogicFunctionGuidedSpec {
   limit: number;
 }
 
-export interface LogicFunctionTriggers {
-  http: { enabled: boolean; method: LogicFunctionHttpMethod; path: string; requireAuth: boolean };
-  cron: { enabled: boolean; expression: string };
-  database: { enabled: boolean; object: string; event: LogicFunctionDatabaseEvent };
-  workflow: { enabled: boolean };
-}
-
+/** One AI tool input parameter as the editor lists it (a row of `toolInputSchema`, or the client's preview of one). */
 export interface LogicFunctionAiParameter {
   name: string;
   type: LogicFunctionAiParameterType;
@@ -37,9 +31,12 @@ export interface LogicFunctionAiParameter {
   description: string;
 }
 
-export interface LogicFunctionAiTool {
-  enabled: boolean;
-  parameters: LogicFunctionAiParameter[];
+/** be-core `LogicFunctionToolInputSchema`: DERIVED by the server from the parsed program on save. */
+export interface LogicFunctionToolInputSchema {
+  type: 'object';
+  properties: Record<string, { type: LogicFunctionAiParameterType; description: string }>;
+  required: string[];
+  additionalProperties: false;
 }
 
 export interface LogicFunctionView {
@@ -51,8 +48,9 @@ export interface LogicFunctionView {
   mode: LogicFunctionMode;
   source: string;
   guided: LogicFunctionGuidedSpec | null;
-  triggers: LogicFunctionTriggers;
-  aiTool: LogicFunctionAiTool;
+  /** The AI tool trigger, the only live one. */
+  isTool: boolean;
+  toolInputSchema: LogicFunctionToolInputSchema;
   createdAt: string;
   updatedAt: string;
 }
@@ -63,7 +61,8 @@ export interface LogicFunctionSummaryView {
   description: string;
   timeoutSeconds: number;
   version: number;
-  triggers: LogicFunctionTriggerKey[];
+  /** The AI tool trigger is on (the table's Trigger column). */
+  isTool: boolean;
   updatedAt: string;
 }
 
@@ -79,14 +78,15 @@ export interface LogicFunctionDraft {
   mode: LogicFunctionMode;
   source: string;
   guided: LogicFunctionGuidedSpec | null;
-  triggers: LogicFunctionTriggers;
-  aiTool: LogicFunctionAiTool;
+  isTool: boolean;
 }
 
 export interface LogicFunctionProblem {
   field: string;
   code: string;
   message: string;
+  line?: number;
+  column?: number;
 }
 
 export type AppsStandardResourceKey =
@@ -147,9 +147,12 @@ export type LogicFunctionTestResult =
   | { ok: true; value: unknown; text: string; outputBytes: number; durationMs: number; provider?: unknown }
   | { ok: false; error: RunnerFailure; durationMs: number; provider?: unknown };
 
-/** A read lookup the caller may use right now (the server's permitted read-tool catalogue). */
+/** A lookup the caller may use right now in Guided (be-exec `GET /logic-function-lookups`). Offering one grants nothing. */
 export interface PermittedLookup {
   name: string;
   label: string;
-  summary: string;
+  /** The fields a run returns, shown under the choice. */
+  fields: string[];
+  nameFilter: boolean;
+  limit: boolean;
 }

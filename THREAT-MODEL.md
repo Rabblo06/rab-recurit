@@ -15833,9 +15833,10 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   - New: when the owner is removed or loses that access, their functions stop running and leave the AI tools immediately. Records are kept for audit and never deleted automatically. This is enforced on the server (be-core / be-exec entries). The client only shows what the server returns.
 - **Workflow triggers are "Coming soon".** HTTP, Cron, Database event and Workflow action render greyed out, with a disabled switch, no fields and no sample-input button.
   - Threat: a client that still offered them could save a trigger configuration the platform never runs, or that a later server change starts running without review.
-  - Control: the client never sends one. `appsApi.body()` always sends every manual trigger switched off with its defaults, whatever the draft holds. A function loaded with a manual trigger already on is shown off and saved off.
+  - Control: the client never sends one. `appsApi.body()` sends `isTool` for the AI tool and no `triggers` key at all. be-core answers any request carrying `triggers` (any value) with 400 `TRIGGER_COMING_SOON` and stores nothing about it.
+  - The client sends no tool parameters either. The server derives `toolInputSchema` from the runner's parse on save, and the editor lists that saved schema. While the source is being edited, it shows only a local preview.
   - The server stays the authority: be-exec registers no route, schedule, listener or queue processor for them (`logic-function-execution-inert-triggers.spec.ts`).
-  - Tests: `LogicFunctionEditor.spec.tsx` covers the switches disabled, no sample buttons, and a save with all four off. e2e `web/apps/apps-logic-functions.spec.ts` covers the same in Chromium.
+  - Tests: `LogicFunctionEditor.spec.tsx` covers the switches disabled, no sample buttons, and a save body with `isTool` and no `triggers`. e2e `web/apps/apps-logic-functions.spec.ts` covers the same in Chromium, plus the saved schema's parameters.
 - **Missing provider.** When `GET /ai/availability` reports `not_configured`, the editor says chat cannot use the function yet and that Test still works.
   - Threat: promising chat use that cannot happen.
   - The availability read carries no secret. The client reads only `available` and `reason`.
