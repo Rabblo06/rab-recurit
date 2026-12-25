@@ -15563,6 +15563,61 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
 
+## 2026-12-25 — Faster PR checks: live e2e in Chrome only on PRs; Firefox and Safari on main, nightly, before release and on labelled PRs (plan §6g, owner decision 2026-12-24; branch ci/e2e-chrome-only-prs; CI only, no SQL)
+
+- **Why it is here:** it loosens what the required `ci-e2e gate` proves on a PR. The owner approved exactly this
+  loosening on 2026-12-24 and nothing else; every other check keeps its scope.
+- **Before:** every PR's `web-live` job ran the single (one-address, BUG-001) stack's journey in Chromium, Firefox,
+  WebKit and Firefox with third-party cookies blocked, and installed all three browsers.
+- **After:**
+  - PRs (`ci-e2e.yaml` → `e2e-web-live.yaml`, `browsers: chromium`): every live spec file still runs; the single stack
+    runs only its Chromium project (`live/live-specs.json` `singleProjects.chromium`) and only Chromium is installed.
+    The console and qa stacks were Chromium already. `web-mocked`, `web-isolated`, `web-ai-visual`, `spec-coverage`,
+    the `changed` filter, every `if:` and the `ci-e2e gate` (name and logic) are unchanged; the gate still reports on
+    every PR.
+  - push to `main` (`ci-e2e.yaml`), every night at 02:17 UTC and by hand (`ci-e2e-cross-browser.yaml`), and any PR
+    labelled `e2e-all-browsers` (at once when the label is added, and on every later push): all four browser projects.
+    A nightly that does not succeed (failure, timeout, cancellation) opens, or comments on, one issue labelled `e2e-cross-browser` with the failed spec names and the
+    run link; that job holds only `issues: write`, checks nothing out and never opens a PR or changes code.
+  - `publish-image.yaml` (new job `cross-browser-e2e`, required by `publish`): refuses to publish unless a successful
+    `web-live (chromium, firefox, webkit)` job ran on the exact commit, in this repository's own push-to-main,
+    nightly or manual run. Pull-request runs never count (their workflow file comes from the PR); an unreadable API
+    answer fails closed.
+  - `check-spec-coverage.mjs` (spec-coverage job) now also fails when `singleProjects.all` is not exactly the config's
+    single-* projects, when the PR mode loses its Chromium project, or when the runner or the workflows stop taking
+    the modes from that list.
+- **Actor → action → consequence considered:**
+  - a PR that breaks sign-in, cookies or the edge Worker in Firefox or Safari only → passes its required gate and
+    merges; caught by the push-to-main run (minutes), or the nightly at the latest, and a release of that commit is
+    refused. The label exists for PRs that touch those areas.
+  - a PR author who edits `e2e-web-live.yaml` or `ci-e2e.yaml` to make its own run look three-browser → only changes
+    its own PR run, which `publish-image` never accepts; main's push run uses main's reviewed files. `.github/` is
+    CODEOWNED.
+  - a fork PR labelled `e2e-all-browsers` → `pull_request` (not `pull_request_target`): read-only token, no secrets.
+  - adding some other label → its run is skipped and, having its own concurrency group, cancels nothing.
+
+```
+SECURITY TRADE-OFF
+Decision:   Chrome-only live e2e on PRs (the single stack's Chromium project; every live spec file still runs).
+Reason:     owner decision 2026-12-24, like Twenty (its .github/workflows/ci-e2e-main.yaml and ci-main.yaml run
+            the full e2e mostly after merge): faster PR checks; Firefox and WebKit install and run on every PR cost
+            minutes on every change, most of which touch no browser-specific path.
+Risk:       a Firefox- or Safari-only break (e.g. a cookie, reload or third-party-cookie behaviour like BUG-001/BUG-013)
+            can reach main and is caught within one push or one night.
+Mitigation: three browsers on every push to main, nightly (issue labelled e2e-cross-browser on failure) and before every
+            release (publish-image refuses without a green three-browser run on that commit), plus the
+            e2e-all-browsers label for PRs touching sign-in, cookies, the edge Worker, file downloads, PDFs or the
+            realtime client.
+Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yaml pass `browsers: all` to
+            e2e-web-live.yaml for every event (one line); nothing else depends on the PR mode.
+```
+
+- **Not changed:** the five required checks' names and logic; real throttles; the seeded-users and loopback-only
+  rules; artifact retention (3 days).
+- **SQL:** none.
+- **Tests:** `check-spec-coverage.mjs` (the spec-coverage job) with the browser-mode assertions above; the
+  three-browser path itself is exercised by every push to main and the nightly.
+
 ## 2026-12-25 — Android M2: a just-loaded list is reused for 10 s, never after the person's own action (owner M2, audit D2; branch perf/android-m2-list-reuse; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-mobile` only. No new request, route or header; the change only SKIPS some repeat GETs.
