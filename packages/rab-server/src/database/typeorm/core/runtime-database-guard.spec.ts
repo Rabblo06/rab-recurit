@@ -80,7 +80,7 @@ describe('runtime database identity guard (API and worker boot)', () => {
 
   it('4b. DENIAL one-URL plan §2: after the swap, the admin URL the process was started with in a .env file is still refused', () => {
     const admin = `postgres://neondb_owner:${SECRET}@ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
-    const env = PROD_ENV({ PG_DATABASE_URL: admin, APP_SECRET: 'a'.repeat(48) });
+    const env = PROD_ENV({ PG_DATABASE_URL: admin, APP_SECRET: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' });
     try {
       expect(applyOneUrlEnv(env).mode).toBe('one-url');
       expect(env.PG_DATABASE_URL).not.toBe(admin);

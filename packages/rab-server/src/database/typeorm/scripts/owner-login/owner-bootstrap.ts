@@ -886,7 +886,8 @@ export const PASSWORD_REQUIRED_SQLSTATES: ReadonlySet<string> = new Set(['28P01'
 async function planFromDatabase(session: SqlSession, io: OwnerBootstrapIo, logNotes: boolean): Promise<WritePlan & { wrongPasswordChecked: boolean; awaiting: boolean }> {
   const facts = await readFacts(session);
   // Independent re-review N5 of #259: an expired awaiting mark is refused below; print the step the operator may run.
-  if (logNotes && facts.ownerExists && facts.oAwaitingMarkExpired) logPasswordStep(io, OWNER_BOOTSTRAP_MESSAGES.setPasswordStep, OWNER_SET_PASSWORD_SQL);
+  // One-URL plan §2.6 (security review nit of #493): with manualSteps false no SQL step is ever printed; the refusal stays.
+  if (logNotes && io.manualSteps !== false && facts.ownerExists && facts.oAwaitingMarkExpired) logPasswordStep(io, OWNER_BOOTSTRAP_MESSAGES.setPasswordStep, OWNER_SET_PASSWORD_SQL);
   const notes = decideBeforeProbe(facts);
   if (logNotes) for (const note of notes) io.log(note);
   const probe = facts.ownerExists ? await io.probeOwner() : null;

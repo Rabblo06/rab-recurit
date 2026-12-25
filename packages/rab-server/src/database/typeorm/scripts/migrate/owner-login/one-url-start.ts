@@ -25,7 +25,7 @@ export const ONE_URL_START_MESSAGES = Object.freeze({
   vocabulary:
     "one-URL bootstrap: in the bootstrap lines below, 'PG_ADMIN_URL' means your PG_DATABASE_URL (your database's admin login) and 'the password inside PG_DATABASE_URL' means the crewflow_owner password derived from APP_SECRET.",
   passwordMismatchH42:
-    'one-URL bootstrap: crewflow_owner exists but does not log in with the password derived from APP_SECRET. One-URL mode never changes an existing crewflow_owner password by itself (TODO-OWNER H42, pending). If APP_SECRET was changed, put the previous APP_SECRET back. Refusing to start.',
+    "one-URL bootstrap: a password did not log in (SQLSTATE 28P01; the line above says which). If it is your admin login's, fix the password in PG_DATABASE_URL. If it is crewflow_owner's: one-URL mode never changes an existing crewflow_owner password by itself (TODO-OWNER H42, pending), so if APP_SECRET was changed, put the previous APP_SECRET back. Refusing to start.",
   bootstrapRefused: 'one-URL bootstrap refused: crewflow_owner was not set up (see the line above). The API does not start.',
   bootstrapFailed: 'one-URL bootstrap failed: crewflow_owner was not set up (see the line above). The API does not start; the next start retries.',
   hardenFailed: 'one-URL harden failed: crewflow_owner may still hold CREATEROLE (see the line above). The API does not start; the next start retries.',

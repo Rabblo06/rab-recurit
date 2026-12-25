@@ -510,6 +510,11 @@ run_migrate_child() {
   return "$STATUS"
 }
 
+# One-URL plan §2 (security review F2 of #493): only the migrate child sets up crewflow_owner and removes CREATEROLE in the
+# same start, so one-URL mode never starts the API without it (a harden failure must never be followed by a serving start).
+if [ "$ONE_URL_MODE" = true ] && [ "$MIGRATE_ON_START" != true ]; then
+  refuse 'one-URL mode (PG_DATABASE_URL is your database admin login) needs CREWFLOW_MIGRATE_ON_START=true and DISABLE_DB_MIGRATIONS unset or false: the API start sets up crewflow_owner and removes CREATEROLE before it serves. Refusing to start.'
+fi
 if [ "$MIGRATE_ON_START" = true ]; then
   attempt=1
   while :; do

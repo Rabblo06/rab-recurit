@@ -28,6 +28,7 @@
 import { createHash, hkdfSync, timingSafeEqual } from 'node:crypto';
 
 import { LAYOUT_SCHEMA_ROLES } from '../boot-checks/owner-login-posture';
+import { weakKeyMaterialReason } from '../../engine/core-modules/secret-encryption/keyring.util';
 import { parsePgUrl, PgConfigError, type PgTarget } from '../postgres/pg-url-policy';
 import { isStrongOwnerPassword, OWNER_LOGIN, sameDatabase } from './owner-credential';
 
@@ -59,6 +60,7 @@ export class OneUrlConfigError extends Error {
 
 export const ONE_URL_MESSAGES = Object.freeze({
   appSecretMissing: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than ${ONE_URL_APP_SECRET_MIN_LENGTH} characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing before connecting.`,
+  appSecretWeak: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is too weak (fewer than 8 different characters, or placeholder wording). Set a random APP_SECRET (openssl rand -hex 48). Values not shown. Refusing before connecting.`,
   transactionPooler: `${URL_LABEL} logs in as your database's admin login (one-URL mode) but names a transaction pooler. Setting up the database needs one real session: use your provider's DIRECT host and port (Neon: the host without -pooler; DigitalOcean: the direct port, not the connection pool). TODO-OWNER H41. Host not shown. Refusing before connecting.`,
   sessionRoleOption: `${URL_LABEL} sets a session role in its options (-c role=...). In one-URL mode the URL is your admin login as it is: remove the role option. Refusing before connecting.`,
   conflictingSetting: (name: string) =>
@@ -81,6 +83,9 @@ const present = (env: Record<string, string | undefined>, name: string): string 
  */
 export function deriveOwnerPassword(appSecret: string | undefined | null): string {
   if (typeof appSecret !== 'string' || appSecret.trim().length < ONE_URL_APP_SECRET_MIN_LENGTH) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretMissing);
+  // Security review F1 of #493: the secret becomes the schema owner's password, so production's weak-secret rule (env
+  // validation, which the migrate child never runs) applies here in EVERY environment, before anything connects.
+  if (weakKeyMaterialReason(appSecret) !== null) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretWeak);
   for (let counter = 0; counter < 8; counter += 1) {
     const suffix = counter === 0 ? '' : `:${counter}`;
     const bytes = Buffer.from(hkdfSync('sha256', Buffer.from(appSecret, 'utf8'), Buffer.alloc(0), `${ONE_URL_PASSWORD_INFO}${suffix}`, ONE_URL_PASSWORD_BYTES));

@@ -61,6 +61,14 @@ describe('deriveOwnerPassword (plan §2.3)', () => {
     expect(deriveOwnerPassword(`${SECRET}-rotated`)).not.toBe(deriveOwnerPassword(SECRET));
   });
 
+  it('DENIAL (security review F1 of #493): a weak or placeholder APP_SECRET is refused in every environment, before it can become the owner password', () => {
+    for (const secret of ['x'.repeat(40), 'change-me-change-me-change-me-change-me', 'abcdabcdabcdabcdabcdabcdabcdabcdabcd', `your-app-secret-${'0123456789'.repeat(3)}`]) {
+      const error = refusal(() => deriveOwnerPassword(secret));
+      expect(error.message).toBe(ONE_URL_MESSAGES.appSecretWeak);
+      expect(error.message).not.toContain(secret);
+    }
+  });
+
   it('DENIAL: a missing, blank or short APP_SECRET is refused with a clear, value-free line', () => {
     for (const secret of [undefined, null, '', '   ', 'x'.repeat(31)]) {
       const error = refusal(() => deriveOwnerPassword(secret as string));

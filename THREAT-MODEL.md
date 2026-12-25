@@ -15663,6 +15663,10 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     which swaps first, may run). A schema-role login, a percent-escaped or case-variant role name, a missing or short
     APP_SECRET, a transaction pooler (TODO-OWNER H41) and the retired db-setup settings (PG_ADMIN_URL,
     PG_ADMIN_DIRECT_URL, PG_DATABASE_SESSION_URL, CREWFLOW_ROTATE_APP_PASSWORD) are refused before connecting.
+    A weak or placeholder APP_SECRET (fewer than 8 different characters, "change-me" wording) is refused in every
+    environment before it can become the owner password (security review F1 of #493). One-URL mode never starts the API
+    without the migrate child: CREWFLOW_MIGRATE_ON_START=false or DISABLE_DB_MIGRATIONS=true is refused (64), so a failed
+    harden can never be followed by a serving start (security review F2 of #493).
   ```
 - **Stubs awaiting the owner:** H41: a pooler-shaped URL is refused, never rewritten. H42: an existing crewflow_owner whose
   password does not match the derived one is never changed (exit 64, "TODO-OWNER H42"). Until H42 is answered, rotating

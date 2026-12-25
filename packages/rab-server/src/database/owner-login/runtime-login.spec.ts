@@ -269,7 +269,7 @@ describe('runtime-login rule in the migrate child (twenty-migrate.ts), refused b
   }, 240_000);
 
   it('DENIAL production + a schema-role login (crewflow_app) is never an admin login: the owner-login refusal, exit 64; control: crewflow_owner tries to connect', () => {
-    const refused = run(ADMIN_URL_UNREACHABLE.replace(`${ADMIN_LOGIN}:`, 'crewflow_app:'), { APP_SECRET: 'a'.repeat(48) });
+    const refused = run(ADMIN_URL_UNREACHABLE.replace(`${ADMIN_LOGIN}:`, 'crewflow_app:'), { APP_SECRET: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' });
     const out = `${refused.stdout}\n${refused.stderr}`;
     expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
     expect(out).toMatch(/\[migrate-on-start\] FAILED \(config\): The migrate process: PG_DATABASE_URL does not log in as crewflow_owner\./);
@@ -282,7 +282,7 @@ describe('runtime-login rule in the migrate child (twenty-migrate.ts), refused b
   }, 240_000);
 
   it('DENIAL (TODO-OWNER H41) production + an admin URL with a transaction-pooler shape: exit 64 before connecting, never rewritten', () => {
-    const refused = run(`postgres://${ADMIN_LOGIN}:${SECRET}@aws-0-eu-west-2.pooler.supabase.com:6543/crewflow?sslmode=verify-full`, { APP_SECRET: 'a'.repeat(48) });
+    const refused = run(`postgres://${ADMIN_LOGIN}:${SECRET}@aws-0-eu-west-2.pooler.supabase.com:6543/crewflow?sslmode=verify-full`, { APP_SECRET: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' });
     const out = `${refused.stdout}\n${refused.stderr}`;
     expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
     expect(out).toMatch(/TODO-OWNER H41/);

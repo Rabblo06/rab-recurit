@@ -719,7 +719,7 @@ for (const [label, env, want] of [
     ['rab-api: a schema-role login (crewflow_app)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_app:') }, NOT_ADMIN],
     ['rab-api: a schema-role login in another letter case (Rab_Secure_Owner)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'Rab_Secure_Owner:') }, NOT_ADMIN],
     ['rab-api: a percent-escaped login (crewflow%5Fapp)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow%5Fapp:') }, NOT_ADMIN],
-    ['rab-api: a look-alike of crewflow_owner (crewflow_owner2)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: RUNTIME_URL.replace('crewflow_owner:', 'crewflow_owner2:').replace(OWNER_PW, 'ADMINSENTINEL3') }, null],
+    ['rab-api: a look-alike of crewflow_owner (crewflow_owner2)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: RUNTIME_URL.replace('crewflow_owner:', 'crewflow_owner2:').replace(OWNER_PW, 'ADMINSENTINEL3') }, null],
     ['rab-api: an admin login with an empty password', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: 'postgresql://doadmin:@db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
     ['rab-api: an admin login without APP_SECRET', 'api-prestart.sh', withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
     ['rab-api: an admin login with a short APP_SECRET', 'api-prestart.sh', { ...BASE, APP_SECRET: 'x'.repeat(31), PG_DATABASE_URL: L2_ADMIN }, NO_SECRET],
@@ -729,7 +729,7 @@ for (const [label, env, want] of [
     ['rab-worker (no userinfo)', 'worker-start.sh', { ...W, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
     ['rab-worker: an admin login without APP_SECRET', 'worker-start.sh', withoutSecret({ ...W, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
   ]) {
-    r = run(`l2-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry });
+    r = run(`l2-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
     // crewflow_owner2 is a plain non-schema login: one-URL mode accepts it in the shell (the node side decides); listed to
     // prove a look-alike is never taken as crewflow_owner itself (no owner-only path, no bypass of the node checks).
     if (pattern === null) {
@@ -759,6 +759,14 @@ for (const [label, env, want] of [
   }
   r = run('one-off-other-owner-url', BASE, { entry: 'api-prestart.sh node /app/x.js' });
   check('16c5 with a crewflow_owner URL any one-off still runs as before (the restriction is one-URL mode only)', r.code !== 64 || !/the only one-off command is the owner CLI/.test(r.out), r.out);
+  // Security review F2 of #493: one-URL mode never starts the API without the migrate child (bootstrap + harden).
+  for (const [label, env] of [['CREWFLOW_MIGRATE_ON_START=false', { ...BASE, PG_DATABASE_URL: L2_ADMIN }], ['DISABLE_DB_MIGRATIONS=true', { ...BASE, DISABLE_DB_MIGRATIONS: 'true', PG_DATABASE_URL: L2_ADMIN }]]) {
+    r = run(`one-url-no-migrate-${label.replace(/[^a-z0-9]+/gi, '-')}`, env);
+    check(`16e DENIAL one-URL mode with ${label} -> refused (64): no schema check, no registration, no API`, r.code === 64 &&
+      /one-URL mode \(PG_DATABASE_URL is your database admin login\) needs CREWFLOW_MIGRATE_ON_START=true/.test(r.out) && !line(r.out, 'check') && !line(r.out, 'register') && !line(r.out, 'main') && !r.out.includes('ADMINSENTINEL'), r.out);
+  }
+  r = run('owner-url-no-migrate', BASE);
+  check('16e2 a crewflow_owner URL with CREWFLOW_MIGRATE_ON_START=false still starts as before (the read-only check path)', r.code === 0 && Boolean(line(r.out, 'check')) && Boolean(line(r.out, 'main')), r.out);
   const oneUrlBlock = (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf('# BEGIN crewflow one-URL login check'); const b = t.indexOf('# END crewflow one-URL login check'); return a >= 0 && b > a ? t.slice(a, b) : null; };
   check('16d the one-URL login check block is identical in api-prestart.sh and worker-start.sh', oneUrlBlock(PRESTART) !== null && oneUrlBlock(PRESTART) === oneUrlBlock(WORKER_START), 'the BEGIN/END crewflow one-URL login check blocks differ');
   const ENCODED = RUNTIME_URL.replace('crewflow_owner:', 'crewflow%5Fowner:');
