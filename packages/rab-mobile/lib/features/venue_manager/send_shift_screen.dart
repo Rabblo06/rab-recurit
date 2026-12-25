@@ -905,6 +905,9 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
       return;
     }
     final p = context.read<VenueManagerProvider>();
+    // BUG-022: a 403 elsewhere while this sends closes the screen; nothing
+    // after the send (refresh, success sheet, toast, pop) runs behind it.
+    final losses = p.permissionLosses;
     if (!form.currentState!.validate()) return;
     if (selected.isEmpty) {
       setState(() => error = 'Select at least one staff member.');
@@ -1015,8 +1018,8 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         );
         createdId = request['id'] as String;
         completed = true;
-        await p.refresh();
-        if (!mounted) return;
+        if (p.permissionLosses == losses) await p.refresh();
+        if (!mounted || p.permissionLosses != losses) return;
         setState(() => busy = false);
         await showScheduleSheet<void>(
           context: context,
@@ -1098,8 +1101,8 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
         draft.assignments.remove(result['staffProfileId']);
       }
       completed = failures.isEmpty;
-      await p.refresh();
-      if (!mounted) return;
+      if (p.permissionLosses == losses) await p.refresh();
+      if (!mounted || p.permissionLosses != losses) return;
       setState(() => busy = false);
       if (completed) {
         // Full success is a transient result; the screen closes with it.
@@ -1108,7 +1111,9 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
           'Shift offers sent. Staff acceptance still requires Manager confirmation.',
           kind: ScheduleMessageKind.success,
         );
-        Navigator.pop(context, createdId);
+        if (ModalRoute.of(context)?.isCurrent ?? false) {
+          Navigator.pop(context, createdId);
+        }
       } else {
         // A partial failure lists each recipient's reason: it stays a sheet
         // the manager reads and closes, not a timed message.
