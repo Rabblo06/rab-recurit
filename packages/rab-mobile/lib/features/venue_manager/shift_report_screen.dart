@@ -175,18 +175,17 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
       _loading = true;
       _error = null;
     });
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReport(
-        widget.shiftId,
-      );
+      final r = await provider.loadReport(widget.shiftId);
       if (mounted) setState(() => _report = r);
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a 403 clears every Venue Manager list and closes this screen.
-      if (context.read<VenueManagerProvider>().permissionLost(e)) {
-        setState(() => _report = null);
+      if (provider.permissionLost(e)) {
+        if (mounted) setState(() => _report = null);
         return;
       }
+      if (!mounted) return;
       setState(
         () =>
             _error = userMessageFor(e, fallback: 'Could not load this report.'),

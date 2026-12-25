@@ -79,10 +79,9 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       return;
     }
     // The server confirmed the correction; show what it actually stored, not what was typed.
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final fresh = await context.read<VenueManagerProvider>().loadReport(
-        _report.shiftId,
-      );
+      final fresh = await provider.loadReport(_report.shiftId);
       if (!mounted) return;
       setState(() {
         _adopt(fresh);
@@ -90,9 +89,8 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       });
       _attendance.currentState?.reset();
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a 403 clears every Venue Manager list and closes this screen.
-      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      if (provider.permissionLost(e) || !mounted) return;
       setState(
         () => _confirmation =
             'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
@@ -134,7 +132,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       // Owner decision: no success toast in the mobile app. The report the
       // manager returns to shows the result itself (the card's "Reviewed"
       // badge and the remaining-review count, both from the server).
-      Navigator.of(context).pop(true);
+      // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+      if (ModalRoute.of(context)?.isCurrent ?? false) {
+        Navigator.of(context).pop(true);
+      }
     } catch (e) {
       // A transient action result: the screen (and its "Awaiting review"
       // state) stays as it was, so the failure is announced, not pinned.
@@ -858,10 +859,21 @@ class _ReviewTabState extends State<_ReviewTab> {
   bool _loading = true, _editable = false;
   String? _error, _savedBy;
 
+  /// The review read is guarded by `review.create` on the server: without it
+  /// the tab is not offered and nothing is read (a 403 there would otherwise
+  /// count as a lost permission and close the whole screen on every open).
+  late final bool _permitted = context.read<VenueManagerProvider>().allows(
+    'review.create',
+  );
+
   @override
   void initState() {
     super.initState();
-    _load();
+    if (_permitted) {
+      _load();
+    } else {
+      _loading = false;
+    }
   }
 
   @override
@@ -871,8 +883,9 @@ class _ReviewTabState extends State<_ReviewTab> {
   }
 
   Future<void> _load() async {
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReview(
+      final r = await provider.loadReview(
         widget.report.shiftId,
         widget.row.staffProfileId,
       );
@@ -886,9 +899,8 @@ class _ReviewTabState extends State<_ReviewTab> {
         }
       });
     } catch (e) {
-      if (!mounted) return;
       // BUG-022: a 403 clears every Venue Manager list and closes this screen.
-      if (context.read<VenueManagerProvider>().permissionLost(e)) return;
+      if (provider.permissionLost(e) || !mounted) return;
       setState(
         () =>
             _error = userMessageFor(e, fallback: 'Could not load the review.'),
@@ -899,7 +911,7 @@ class _ReviewTabState extends State<_ReviewTab> {
   }
 
   Future<bool> save() async {
-    if (!_editable) return false;
+    if (!_permitted || !_editable) return false;
     final missing = staffReviewCategories
         .where((c) => !_ratings.containsKey(c.$1))
         .map((c) => c.$2)
@@ -931,6 +943,16 @@ class _ReviewTabState extends State<_ReviewTab> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_permitted) {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: ScheduleMessageCard(
+          key: Key('staff-review-not-permitted'),
+          title: 'Staff reviews are not available for this account.',
+          kind: ScheduleMessageKind.error,
+        ),
+      );
+    }
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.all(24),

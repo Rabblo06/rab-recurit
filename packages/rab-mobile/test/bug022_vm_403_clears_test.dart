@@ -10,9 +10,13 @@ import 'package:provider/provider.dart';
 import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/features/notifications/notifications_provider.dart';
+import 'package:rab_staff/features/venue_manager/review_staff_report_screen.dart';
+import 'package:rab_staff/features/venue_manager/shift_report.dart';
 import 'package:rab_staff/features/venue_manager/shift_report_screen.dart';
+import 'package:rab_staff/features/venue_manager/shift_staff_screens.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
+import 'package:rab_staff/features/venue_manager/sent_shift.dart';
 import 'package:rab_staff/features/venue_manager/sent_shifts_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_screens.dart';
@@ -37,6 +41,10 @@ class _Server {
   final Map<String, Completer<void>> gates = {};
 
   final DateTime base = DateTime.utc(2026, 10, 1, 12);
+
+  /// Capabilities the session holds besides the schedule, venue and report
+  /// views every test has.
+  bool staffView = false, reviewCreate = false;
 
   Map<String, dynamic> sentRow(int i) => {
     'id': 'sent-$i',
@@ -77,6 +85,40 @@ class _Server {
     };
   }
 
+  /// `GET /attendance/report/shift/:id`: one clocked-out seat, not reviewed.
+  Map<String, dynamic> detail(String id, {bool reviewed = false}) {
+    final row = report(id);
+    final day = DateTime.parse(row['startsAt'] as String);
+    return {
+      'shiftId': id,
+      'roleName': row['roleName'],
+      'venueName': row['venueName'],
+      'startsAt': row['startsAt'],
+      'endsAt': row['endsAt'],
+      'reportStatus': 'pending',
+      'staff': [
+        {
+          'staffProfileId': '$id-0',
+          'staffName': 'Team member',
+          'roleName': 'Bartender',
+          'scheduledStart': row['startsAt'],
+          'scheduledEnd': row['endsAt'],
+          'assignmentStatus': 'completed',
+          'attendanceId': 'att-$id',
+          'attendanceStatus': 'clocked_out',
+          'clockInAt': day.toUtc().toIso8601String(),
+          'clockOutAt': day
+              .add(const Duration(hours: 8))
+              .toUtc()
+              .toIso8601String(),
+          'scheduledBreakMinutes': 0,
+          'attendanceVersion': 'v-att-$id',
+          'attendanceReviewed': reviewed,
+        },
+      ],
+    };
+  }
+
   late final api = ApiClient(
     httpClient: MockClient((r) async {
       final path = r.url.path.replaceFirst('/rest/v1', '');
@@ -106,10 +148,13 @@ class _Server {
           body = {
             'schedule.view': true,
             'venue.view': true,
-            'staff.view': false,
+            'staff.view': staffView,
             'report.view': true,
+            'review.create': reviewCreate,
             'offer.send': false,
           };
+        case '/staff/venue-directory':
+          body = {'data': <Object>[], 'total': 3};
         case '/shifts':
           body = {
             'data': [
@@ -181,33 +226,40 @@ class _Server {
         case '/attendance/report/shifts':
           final rows = [report('report-a'), report('report-b')];
           body = {'data': rows, 'total': rows.length};
+        case final p when p.contains('/reviews/'):
+          body = {'review': null, 'editable': true};
+        case final p when p.endsWith('/attendance-review'):
+          body = detail(p.split('/')[4], reviewed: true);
         case final p when p.startsWith('/attendance/report/shift/'):
-          final id = p.split('/').last;
-          final row = report(id);
-          body = {
-            'shiftId': id,
-            'roleName': row['roleName'],
-            'venueName': row['venueName'],
-            'startsAt': row['startsAt'],
-            'endsAt': row['endsAt'],
-            'reportStatus': 'pending',
-            'staff': [
-              {
-                'staffProfileId': '$id-0',
-                'staffName': 'Team member',
-                'roleName': 'Bartender',
-                'assignmentStatus': 'completed',
-                'scheduledBreakMinutes': 0,
-                'attendanceReviewed': false,
-              },
-            ],
-          };
+          body = detail(p.split('/').last);
         default:
           return http.Response('not found', 404);
       }
       return http.Response(jsonEncode(body), 200);
     }),
   );
+}
+
+/// A provider whose single-report and sent-shift reads wait for the test
+/// (the screen can be left while they are out).
+class _HeldProvider extends VenueManagerProvider {
+  _HeldProvider(super.api, super.userId);
+  final held = Completer<void>();
+
+  @override
+  Future<ShiftReportDetail> loadReport(
+    String shiftId, {
+    bool background = false,
+  }) async {
+    await held.future;
+    return super.loadReport(shiftId, background: background);
+  }
+
+  @override
+  Future<SentShift> loadSentShift(String shiftId) async {
+    await held.future;
+    return super.loadSentShift(shiftId);
+  }
 }
 
 void main() {
@@ -362,6 +414,29 @@ void main() {
       },
     );
 
+    test('a 403 on the refresh\'s staff directory count clears every list '
+        '(staff.view held)', () async {
+      final (p, server) = await loaded();
+      server.staffView = true;
+      server.forbidden.add('/staff/venue-directory');
+      await p.refresh(silent: true);
+      expectEverythingCleared(p);
+    });
+
+    test(
+      'a 503 on that directory count keeps every list and says so',
+      () async {
+        final (p, server) = await loaded();
+        server.staffView = true;
+        server.failing.add('/staff/venue-directory');
+        await p.refresh(silent: true);
+        expect(p.error, isNull);
+        expect(p.directoryError, isNotNull);
+        expect(p.events, isNotEmpty);
+        expect(p.sentShifts, isNotEmpty);
+      },
+    );
+
     test('a 403 on the first-page poll still clears every list', () async {
       final (p, server) = await loaded();
       server.forbidden.add('/shifts/sent');
@@ -479,7 +554,11 @@ void main() {
   });
 
   group('Screens opened over a tab (review Medium 2)', () {
-    Future<(VenueManagerProvider, _Server)> shell(WidgetTester tester) async {
+    Future<(VenueManagerProvider, _Server)> shell(
+      WidgetTester tester, {
+      void Function(_Server server)? configure,
+      VenueManagerProvider Function(ApiClient api)? provider,
+    }) async {
       tester.view.physicalSize = const Size(393, 852);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
@@ -489,6 +568,7 @@ void main() {
         ..['rab.accessToken'] = 'test'
         ..['rab.refreshToken'] = 'test';
       final server = _Server();
+      configure?.call(server);
       final auth = AuthProvider(
         apiClient: server.api,
         biometricAuthenticator: FakeBiometricAuthenticator(),
@@ -497,7 +577,9 @@ void main() {
       for (var i = 0; i < 20 && auth.user == null; i++) {
         await tester.pumpAndSettle();
       }
-      final p = VenueManagerProvider(server.api, 'user-1');
+      final p =
+          provider?.call(server.api) ??
+          VenueManagerProvider(server.api, 'user-1');
       addTearDown(p.dispose);
       await tester.pumpWidget(
         MultiProvider(
@@ -567,6 +649,209 @@ void main() {
       expect(p.error, isNull);
       expect(p.events, isNotEmpty);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    ShiftReportDetail reportOf(_Server server) =>
+        ShiftReportDetail.fromJson(server.detail('shift-1'));
+
+    void open(WidgetTester tester, Widget screen) => Navigator.of(
+      tester.element(find.byType(VenueManagerHome)),
+    ).push(MaterialPageRoute<void>(builder: (_) => screen));
+
+    /// A 403 on another read (the Sent Shifts poll), outside the screen.
+    Future<void> refuseElsewhere(
+      WidgetTester tester,
+      VenueManagerProvider p,
+      _Server server,
+    ) async {
+      server.forbidden.add('/shifts/sent');
+      await tester.runAsync(() => p.pollSentView().catchError((Object _) {}));
+      server.forbidden.remove('/shifts/sent');
+    }
+
+    testWidgets('without review.create the review tab sends no request and '
+        'the screen stays open (re-review Medium)', (tester) async {
+      final (p, server) = await shell(tester);
+      // As the server guards it: REVIEW_CREATE on the review read.
+      server.forbidden.add('/reviews/');
+      final report = reportOf(server);
+      open(
+        tester,
+        ReviewStaffReportScreen(
+          report: report,
+          row: report.staff.first,
+          initialReview: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(server.log.where((r) => r.contains('/reviews/')), isEmpty);
+      expect(find.byType(ReviewStaffReportScreen), findsOneWidget);
+      expect(
+        find.byKey(const Key('staff-review-not-permitted')),
+        findsOneWidget,
+      );
+      expect(p.error, isNull);
+      expect(p.events, isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('with review.create the review is read once, as before', (
+      tester,
+    ) async {
+      final (p, server) = await shell(
+        tester,
+        configure: (s) => s.reviewCreate = true,
+      );
+      final report = reportOf(server);
+      open(
+        tester,
+        ReviewStaffReportScreen(
+          report: report,
+          row: report.staff.first,
+          initialReview: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(server.log.where((r) => r.contains('/reviews/')), hasLength(1));
+      expect(find.byKey(const Key('staff-review-not-permitted')), findsNothing);
+      expect(p.error, isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('an action that finishes after a 403 closed its screen never '
+        'pops the tab\'s own page (re-review Low 1)', (tester) async {
+      final (p, server) = await shell(
+        tester,
+        configure: (s) => s.reviewCreate = true,
+      );
+      final report = reportOf(server);
+      open(
+        tester,
+        ReviewStaffReportScreen(report: report, row: report.staff.first),
+      );
+      await tester.pumpAndSettle();
+      final gate = server.gates['/attendance-review'] = Completer<void>();
+      await tester.tap(find.byKey(const Key('mark-attendance-reviewed')));
+      await tester.pump();
+      await refuseElsewhere(tester, p, server);
+      await tester.pump(); // the shell closes the screen
+      gate.complete(); // the review POST answers while it closes
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ReviewStaffReportScreen), findsNothing);
+      expect(find.byType(VenueManagerHome), findsOneWidget);
+      expect(find.byType(VmError), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a bottom sheet open when the 403 lands is closed too', (
+      tester,
+    ) async {
+      final (p, server) = await shell(tester);
+      open(tester, const VenueSentShiftsScreen());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Filter shifts'));
+      await tester.pumpAndSettle();
+      expect(find.text('Show shifts'), findsOneWidget);
+      await refuseElsewhere(tester, p, server);
+      await tester.pumpAndSettle();
+      expect(find.text('Show shifts'), findsNothing);
+      expect(find.byType(VenueSentShiftsScreen), findsNothing);
+      expect(find.byType(VmError), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('Send Shift closed by a 403 does not re-read behind the '
+        'denial (re-review Low 2)', (tester) async {
+      final (p, server) = await shell(tester);
+      open(tester, const VenueSentShiftsScreen());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Send Shift'));
+      await tester.pumpAndSettle();
+      final from = server.log.length;
+      await refuseElsewhere(tester, p, server);
+      await tester.pumpAndSettle();
+      expect(
+        server.log.skip(from).where((r) => r == '/auth/capabilities'),
+        isEmpty,
+      );
+      expect(p.error, isNotNull);
+      expect(find.byType(VmError), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a 403 that arrives after the report screen was left still '
+        'clears every list (re-review Low 4)', (tester) async {
+      late _HeldProvider held;
+      final (p, server) = await shell(
+        tester,
+        provider: (api) => held = _HeldProvider(api, 'user-1'),
+      );
+      server.forbidden.add('/attendance/report/shift/shift-1');
+      open(tester, const ShiftReportScreen(shiftId: 'shift-1'));
+      // Its read is held, so it shows a spinner: bounded pumps, not settle.
+      await tester.pump(const Duration(milliseconds: 500));
+      Navigator.of(tester.element(find.byType(ShiftReportScreen))).pop();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(ShiftReportScreen), findsNothing);
+      held.held.complete();
+      await tester.pumpAndSettle();
+      expectEverythingCleared(p);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the same for the sent-shift detail (re-review Low 4)', (
+      tester,
+    ) async {
+      late _HeldProvider held;
+      final (p, server) = await shell(
+        tester,
+        provider: (api) => held = _HeldProvider(api, 'user-1'),
+      );
+      server.forbidden.add('/shifts/sent/sent-0');
+      open(tester, const VenueSentShiftDetail(shiftId: 'sent-0'));
+      // Its read is held, so it shows a spinner: bounded pumps, not settle.
+      await tester.pump(const Duration(milliseconds: 500));
+      Navigator.of(tester.element(find.byType(VenueSentShiftDetail))).pop();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(VenueSentShiftDetail), findsNothing);
+      held.held.complete();
+      await tester.pumpAndSettle();
+      expectEverythingCleared(p);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('File downloads (re-review Low 3)', () {
+    Future<int> storageAnswer(int status) async {
+      final api = ApiClient(
+        httpClient: MockClient((r) async {
+          if (r.url.host == 'storage.example.test') {
+            return http.Response('denied', status);
+          }
+          return http.Response(
+            '',
+            302,
+            headers: {'location': 'https://storage.example.test/f?sig=1'},
+          );
+        }),
+      );
+      try {
+        await api.downloadFile('/files/file-1/download');
+      } on ApiException catch (e) {
+        return e.statusCode;
+      }
+      fail('the download should have failed');
+    }
+
+    test('a storage refusal (an expired presigned URL) is a bad gateway, not '
+        'a lost permission', () async {
+      expect(await storageAnswer(403), 502);
+      expect(await storageAnswer(500), 502);
+    });
+
+    test('a file missing from storage is still "not found"', () async {
+      expect(await storageAnswer(404), 404);
     });
   });
 }

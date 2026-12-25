@@ -161,8 +161,9 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         _error = null;
       });
     }
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final report = await context.read<VenueManagerProvider>().loadReport(
+      final report = await provider.loadReport(
         widget.event.id,
         background: background,
       );
@@ -182,7 +183,7 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
       // permanent refusal (401/403/404/410), which drops them: the screen never
       // keeps showing a report the server has just refused.
       // BUG-022: a 403 clears every Venue Manager list and closes this screen.
-      if (mounted && context.read<VenueManagerProvider>().permissionLost(e)) {
+      if (provider.permissionLost(e)) {
         _report = null;
         return e;
       }
@@ -802,7 +803,10 @@ class _OnBehalfReasonSheetState extends State<OnBehalfReasonSheet> {
               reason: _reason.text,
             );
       // Owner decision: no success toast — the row shows the new state.
-      if (mounted) Navigator.of(context).pop(fresh);
+      // Not if a 403 meanwhile closed this sheet: never pop the tab's root.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.of(context).pop(fresh);
+      }
     } catch (e) {
       if (mounted) setState(() => _error = AttendanceMessages.forManager(e));
     } finally {

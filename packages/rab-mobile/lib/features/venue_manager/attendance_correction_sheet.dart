@@ -227,7 +227,10 @@ class _AttendanceEntrySheetState extends State<AttendanceEntrySheet> {
         fresh = await send(confirmUnusualClockIn: true);
       }
       // Owner decision: no success toast — the review screen shows the saved attendance itself.
-      if (mounted) Navigator.of(context).pop(fresh);
+      // Not if a 403 meanwhile closed this sheet: never pop the tab's root.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.of(context).pop(fresh);
+      }
     } catch (e) {
       if (!mounted || overlay == null) return;
       // CLOCK_IN_TOO_EARLY_ABSOLUTE (422): the server's own message, as an error — never the confirmation dialog.

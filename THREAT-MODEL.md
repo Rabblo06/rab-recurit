@@ -15714,12 +15714,18 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - *A silent (resume, realtime) refresh after the refusal:* it keeps the denial page until its own answer, never an empty "nothing here" screen.
   - *The 10 s Sent Shifts reuse from #485 (owner M2):* `_clear()` invalidates it, so no list read before the refusal is answered from memory after it. Re-opening a tab after Retry sends a real request.
   - *A 403 on an action (sending, correcting, reviewing):* unchanged. It can mean "lacks this one permission" and still shows its own message; only reads trigger the clear.
+  - *A Venue Manager without `review.create` (but with `report.view`) opening a staff report:* the Staff review tab no longer sends its read (`GET …/reviews/:staffProfileId`, server-guarded by `review.create`) and shows "not available". Before, that expected 403 would have cleared everything and closed the screen on every open.
+  - *An action that finishes after a 403 closed its screen or sheet (mark reviewed, sign-off, correction, clock-in/out on behalf):* it pops only if its own route is still on top, so it can never pop the tab's own page.
+  - *Send Shift closed by a 403:* no refresh runs behind the denial; only Retry re-reads.
+  - *A refused presigned-storage download (an expired URL answers 403 from the storage host):* reported as a bad gateway (502), not as a lost permission. A missing object stays 404. This is `ApiClient.downloadFile` only.
   - *An outage (5xx, timeout):* unchanged. Lists and open screens stay, with their notices.
 - **Not changed:** 401 handling (session end); the staff directory and staff profile screens, which already show their own denial and drop their rows on 403; the server's guards and scoping; the full refresh's first-load error page.
 - **Known limit:** when a refresh's parallel reads fail with different errors, `Future.wait` reports the first one only, so a 500 that arrives before a 403 is handled as an outage until the next read. This predates the change.
 - **SQL:** none.
-- **Tests:** `test/bug022_vm_403_clears_test.dart`, 15 tests.
+- **Tests:** `test/bug022_vm_403_clears_test.dart`, 26 tests.
   - Against the code before the fix: the original 6 fail (the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, History first load, History with rows, Reports first load).
   - Against the first commit, the 4 added after review fail: a refresh dropped at its report-count stage; a 403 on that read; a report opened from Home that gets a 403; an open report closed by a 403 elsewhere.
-  - Guards that pass before and after: two 503s keep the other lists, the poll 403 still clears, and an outage on an open report keeps it open.
+  - Against b78f5e9, the re-review tests fail: no review read without `review.create`; a late action pop; Send Shift's refresh behind the denial; a 403 arriving after the report or sent-shift screen was left; a storage 403 becoming 502.
+  - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet open at the refusal is closed, the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
+  - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
   - The reuse-window test needs the new test hook.
