@@ -11,6 +11,7 @@ import { SessionValidityService } from '../auth/services/session-validity.servic
 import { EnvironmentService } from '../environment/environment.service';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { HttpFirstShutdown, installHttpFirstShutdown } from '../../utils/http-first-shutdown';
+import { applyGlobalValidationPipe } from '../../utils/global-validation-pipe';
 import { STREAM_CLOSE_INTERVAL_MS } from '../../utils/staggered-stream-close';
 import { RealtimeConnectionRegistryService } from './realtime-connection-registry.service';
 import { RealtimeGatewayController } from './realtime-gateway.controller';
@@ -117,7 +118,7 @@ describe('RealtimeGatewayController through Nest SSE — R3 shutdown drain', () 
         },
       })
       .compile();
-    app = moduleRef.createNestApplication({ logger: false });
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication({ logger: false }));
     registry = app.get(RealtimeConnectionRegistryService);
     handle = installHttpFirstShutdown(app, { listen: false, reraise, exit, log: () => undefined, drainMs: 10_000, closeStreams: (budgetMs) => registry.drainStreams(budgetMs) });
     await app.listen(0, '127.0.0.1');
