@@ -77,7 +77,7 @@ const DO_PLAN_CONNECTIONS = 47;
  * storage locks 2, provisioner 2, API /readyz probe 1, BOOT_PROBE_ALLOWANCE 3, defaults 10 / 12 / 5); the test file reads
  * those constants from the TypeScript source and fails if they drift.
  */
-const BUDGET = Object.freeze({ workerDirect: 6, workerLocks: 2, workerProvisioner: 2, apiHealthProbe: 1, bootProbes: 3, apiPoolDefault: 10, workerPoolDefault: 12, migrateDefault: 5 });
+const BUDGET = Object.freeze({ workerDirect: 6, workerLocks: 2, workerDailyChecks: 2, apiHealthProbe: 1, bootProbes: 3, apiPoolDefault: 10, workerPoolDefault: 12, migrateDefault: 5 });
 /** The Worker pool committed in docker-compose.image.yml (the compose value wins over runtime.env on rab-worker). */
 const WORKER_POOL_COMMITTED = 12;
 
@@ -289,7 +289,7 @@ function connectionBudget(text) {
   const workerPool = intOr(env, 'PG_EXPECTED_WORKER_POOL_MAX', BUDGET.workerPoolDefault);
   const migrate = intOr(env, 'PG_EXPECTED_MIGRATE_CONNECTIONS', BUDGET.migrateDefault);
   const total = apiInstances * (apiPool + BUDGET.apiHealthProbe)
-    + workerInstances * (workerPool + BUDGET.workerDirect + BUDGET.workerLocks + BUDGET.workerProvisioner)
+    + workerInstances * (workerPool + BUDGET.workerDirect + BUDGET.workerLocks + BUDGET.workerDailyChecks)
     + migrate + BUDGET.bootProbes;
   return { total, apiInstances, workerInstances, apiPool, workerPool, migrate, runtimePool: intOr(env, 'PG_POOL_MAX_CONNECTIONS', BUDGET.apiPoolDefault) };
 }
