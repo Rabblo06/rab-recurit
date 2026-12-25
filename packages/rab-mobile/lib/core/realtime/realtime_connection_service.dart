@@ -408,7 +408,9 @@ class RealtimeConnectionService extends ChangeNotifier
             _attendance?.refreshActive(
               silent: true,
               background: background,
-              joinInFlight: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
             ),
           );
         case RealtimeRefresh.history:
@@ -416,7 +418,9 @@ class RealtimeConnectionService extends ChangeNotifier
             _attendance?.loadHistory(
               silent: true,
               background: background,
-              joinInFlight: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
             ),
           );
         case RealtimeRefresh.venueManager:

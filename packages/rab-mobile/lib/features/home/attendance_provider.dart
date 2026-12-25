@@ -78,9 +78,22 @@ class AttendanceProvider extends ChangeNotifier {
   /// never queued behind a slow poll, and is never shared, so the person's
   /// own refresh always sends its own unmarked request, and a read after
   /// their clock-in or clock-out always starts after it. Only the most
-  /// recently started read of each is applied (the sequences).
+  /// recently started read of each is applied (the sequences); a clock-out
+  /// or geofence clock-out also drops the active read in flight.
   Future<void>? _activeRead;
   Future<void>? _historyRead;
+
+  /// One read queued behind the read in flight, shared by every event-driven
+  /// caller meanwhile (`afterInFlight`): an event says something changed
+  /// just now, so a read sent before it will not do. N events cost at most
+  /// two reads.
+  Future<void>? _activeTrailing;
+  Future<void>? _historyTrailing;
+
+  /// Whether the history read in flight walks every page: a read that
+  /// supersedes it walks every page too, so pull-to-refresh is never
+  /// downgraded to a first page by a later read.
+  bool _historyReadFull = false;
 
   /// Owner M5: whether the whole history has been walked once this session
   /// (this provider lives for one signed-in session). Until then every read
@@ -341,13 +354,28 @@ class AttendanceProvider extends ChangeNotifier {
   /// [background]: AppShell's timer reconcile (`X-Crewflow-Background`). Only
   /// the most recently started read is applied, so a slow poll can never
   /// overwrite the state a clock-in/out just reloaded.
+  ///
+  /// [joinInFlight] (timer, resume): share the read in flight; the returned
+  /// future waits for any newer read that superseded it, so a poller reads
+  /// the outcome ([lastActiveFailure]) of the read that was applied.
+  /// [afterInFlight] (a realtime event): one read after the read in flight.
   Future<void> refreshActive({
     bool silent = false,
     bool background = false,
     bool joinInFlight = false,
+    bool afterInFlight = false,
   }) {
     final inFlight = _activeRead;
-    if (joinInFlight && inFlight != null) return inFlight;
+    if (joinInFlight && inFlight != null) return _settled(inFlight);
+    if (afterInFlight && inFlight != null) {
+      return _activeTrailing ??= inFlight
+          .then<void>((_) {}, onError: (Object _) {})
+          .then((_) {
+            _activeTrailing = null;
+            if (_disposed) return null;
+            return refreshActive(silent: true, background: background);
+          });
+    }
     final sequence = ++_activeSequence;
     if (!silent) {
       isLoadingActive = true;
@@ -357,7 +385,23 @@ class AttendanceProvider extends ChangeNotifier {
     read = _readActive(sequence, background: background).whenComplete(() {
       if (identical(_activeRead, read)) _activeRead = null;
     });
-    return _activeRead = read;
+    return joinInFlight ? _settled(_activeRead = read) : _activeRead = read;
+  }
+
+  /// [read], then any newer `/attendance/me/active` read that superseded it.
+  Future<void> _settled(Future<void> read) async {
+    await read;
+    final newer = _activeRead;
+    if (newer != null && !identical(newer, read)) await _settled(newer);
+  }
+
+  /// After the person's clock-out (or a geofence auto clock-out) the server
+  /// state changed: a read sent before it must neither apply nor be joined.
+  void _supersedeActiveReads() {
+    ++_activeSequence;
+    _activeRead = null;
+    // The dropped read would have cleared it.
+    isLoadingActive = false;
   }
 
   Future<void> _readActive(int sequence, {required bool background}) async {
@@ -421,28 +465,38 @@ class AttendanceProvider extends ChangeNotifier {
   /// [full]: walk every page (pull-to-refresh). Owner M5: otherwise, once the
   /// whole history was walked this session, only the first page is read and
   /// merged in (same ids replaced, older rows kept, server order).
+  /// [afterInFlight] (a realtime event): one read after the read in flight.
   Future<void> loadHistory({
     bool silent = false,
     bool background = false,
     bool joinInFlight = false,
+    bool afterInFlight = false,
     bool full = false,
   }) {
     final inFlight = _historyRead;
     if (joinInFlight && inFlight != null) return inFlight;
+    if (afterInFlight && inFlight != null && !full) {
+      return _historyTrailing ??= inFlight
+          .then<void>((_) {}, onError: (Object _) {})
+          .then((_) {
+            _historyTrailing = null;
+            if (_disposed) return null;
+            return loadHistory(silent: true, background: background);
+          });
+    }
+    final walk =
+        full || !_historyComplete || (inFlight != null && _historyReadFull);
     final sequence = ++_historySequence;
     if (!silent) {
       isLoadingHistory = true;
       notifyListeners();
     }
     late final Future<void> read;
-    read =
-        _readHistory(
-          sequence,
-          background: background,
-          full: full || !_historyComplete,
-        ).whenComplete(() {
+    read = _readHistory(sequence, background: background, full: walk)
+        .whenComplete(() {
           if (identical(_historyRead, read)) _historyRead = null;
         });
+    _historyReadFull = walk;
     return _historyRead = read;
   }
 
@@ -603,6 +657,7 @@ class AttendanceProvider extends ChangeNotifier {
       final completed = AttendanceSummary.fromJson(
         result as Map<String, dynamic>,
       );
+      _supersedeActiveReads();
       history = [completed, ...history.where((row) => row.id != completed.id)];
       active = null;
       stopGeofenceMonitoring();
@@ -671,6 +726,7 @@ class AttendanceProvider extends ChangeNotifier {
       // The server re-verifies the exit independently (never trusts this
       // report alone) — a 409 "still inside" no-op throws and is swallowed
       // below; only a genuine auto clock-out updates state here.
+      _supersedeActiveReads();
       active = AttendanceSummary.fromJson(data);
       stopGeofenceMonitoring();
       await loadHistory();
