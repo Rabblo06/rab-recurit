@@ -493,6 +493,44 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
       expect(await objectExists(final.object_key)).toBe(true);
       expect(await objectExists(row.object_key)).toBe(false);
     });
+
+    it('§6e: a rollback cleanup that runs while the winning COMMIT is still in flight waits for it, and never deletes the copy the row now references', async () => {
+      const row = await tenantContext.runInTenantContext(ctx, (m) =>
+        seedRow(m, { expiresAtSql: "now() + interval '1 hour'" }),
+      );
+      const file = asStoredFileLike(row);
+      const plan = await files.prepareCompletion(file);
+      if (plan.action !== 'flip' || !plan.freshKey) throw new Error('expected a flip to a fresh key');
+      const freshKey = plan.freshKey;
+      let casApplied!: () => void;
+      const applied = new Promise<void>((resolve) => (casApplied = resolve));
+      let releaseCommit!: () => void;
+      const held = new Promise<void>((resolve) => (releaseCommit = resolve));
+      // The winner has run its CAS but not committed yet (as when its COMMIT is still in flight after a client-side
+      // timeout): it holds the row lock.
+      const winner = tenantContext.runInTenantContext(ctx, async (m) => {
+        const result = await files.commitCompletion(m, file, plan);
+        expect('file' in result && result.won).toBe(true);
+        casApplied();
+        await held;
+      });
+      await applied;
+      let abandonSettled = false;
+      const abandon = tenantContext
+        .runInTenantContext(ctx, (m) => files.abandonCompletion(m, file, plan))
+        .then(() => {
+          abandonSettled = true;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(abandonSettled).toBe(false); // blocked on the row lock, not deciding on a stale PENDING
+      releaseCommit();
+      await winner;
+      await abandon;
+      const final = await rowOf(row.id);
+      expect(final.status).toBe('AVAILABLE');
+      expect(final.object_key).toBe(freshKey);
+      expect(await objectExists(freshKey)).toBe(true); // AVAILABLE never points at a deleted object
+    });
   });
 
   // ================================================================================================ D. Delete failure recovery

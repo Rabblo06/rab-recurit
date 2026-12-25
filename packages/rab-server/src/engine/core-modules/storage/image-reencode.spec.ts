@@ -165,10 +165,10 @@ describe('§6e re-encode queue (ReencodeQueue)', () => {
     return { promise, resolve };
   };
   const tick = () => new Promise((r) => setImmediate(r));
-  const limits = { maxRunning: 2, maxWaiting: 2, waitTimeoutMs: 60_000, memoryBudgetBytes: 100 };
+  const limits = { maxRunning: 2, maxWaiting: 2, maxPerOwner: 10, waitTimeoutMs: 60_000, memoryBudgetBytes: 100 };
 
   it('the process-wide limits are the reviewed ones', () => {
-    expect(REENCODE_QUEUE_LIMITS).toEqual({ maxRunning: 2, maxWaiting: 4, waitTimeoutMs: 10_000, memoryBudgetBytes: 400_000_000 });
+    expect(REENCODE_QUEUE_LIMITS).toEqual({ maxRunning: 2, maxWaiting: 4, maxPerOwner: 2, waitTimeoutMs: 10_000, memoryBudgetBytes: 400_000_000 });
   });
 
   it('runs at most maxRunning at once, admits waiters in arrival order, and refuses one more waiter with 503', async () => {
@@ -182,7 +182,7 @@ describe('§6e re-encode queue (ReencodeQueue)', () => {
     }));
     await tick();
     expect(started).toEqual([0, 1]);
-    expect(queue.stats).toEqual({ running: 2, waiting: 2, usedBytes: 2 });
+    expect(queue.stats).toEqual({ running: 2, waiting: 2, usedBytes: 2, owners: 0 });
     // The queue is full: the next one is refused at once, and it never runs.
     const refused = queue.run(1, async () => started.push(99));
     await expect(refused).rejects.toBeInstanceOf(ServiceUnavailableException);
@@ -196,7 +196,7 @@ describe('§6e re-encode queue (ReencodeQueue)', () => {
     gates[3]!.resolve();
     expect(await Promise.all(jobs)).toEqual([0, 1, 2, 3]);
     expect(started).not.toContain(99);
-    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0 });
+    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0, owners: 0 });
   });
 
   it('a waiter that waits longer than waitTimeoutMs is refused with 503 and never runs', async () => {
@@ -236,6 +236,33 @@ describe('§6e re-encode queue (ReencodeQueue)', () => {
     await expect(queue.run(50, async () => {
       throw new Error('boom');
     })).rejects.toThrow('boom');
-    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0 });
+    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0, owners: 0 });
+  });
+
+  it('one owner can have at most maxPerOwner jobs running or waiting; others still get in; the count is released', async () => {
+    const queue = new ReencodeQueue({ ...limits, maxRunning: 1, maxWaiting: 4, maxPerOwner: 2 });
+    const gate = deferred();
+    const a1 = queue.run(1, () => gate.promise, 'user-a');
+    const a2 = queue.run(1, async () => 'a2', 'user-a'); // waits
+    await expect(queue.run(1, async () => 'a3', 'user-a')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    const b1 = queue.run(1, async () => 'b1', 'user-b'); // another user still queues
+    expect(queue.stats.waiting).toBe(2);
+    gate.resolve();
+    await a1;
+    expect(await a2).toBe('a2');
+    expect(await b1).toBe('b1');
+    expect(queue.stats).toEqual({ running: 0, waiting: 0, usedBytes: 0, owners: 0 });
+    expect(await queue.run(1, async () => 'a4', 'user-a')).toBe('a4'); // released: user A may upload again
+  });
+
+  it('an owner refused by the global queue (full) does not leak its per-owner count', async () => {
+    const queue = new ReencodeQueue({ ...limits, maxRunning: 1, maxWaiting: 0, maxPerOwner: 1 });
+    const gate = deferred();
+    const first = queue.run(1, () => gate.promise, 'user-a');
+    await expect(queue.run(1, async () => 0, 'user-b')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    gate.resolve();
+    await first;
+    expect(queue.stats.owners).toBe(0);
+    expect(await queue.run(1, async () => 'b', 'user-b')).toBe('b');
   });
 });

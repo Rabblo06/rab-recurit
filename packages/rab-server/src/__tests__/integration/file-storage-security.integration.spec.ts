@@ -642,6 +642,12 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       expect(reencodes.every((inside) => inside === false)).toBe(true);
     };
 
+    it('positive control: a re-encode called INSIDE a tenant transaction is recorded as inside (the check can fail)', async () => {
+      await tenantContext.runInTenantContext(ctxOf(imA, orgA), () => reencodeModule.reencodeImage(PNG, 'image/png'));
+      expect(transactions).toBeGreaterThanOrEqual(1);
+      expect(reencodes).toEqual([true]);
+    });
+
     it('own avatar (multipart): re-encoded before the transaction opens', async () => {
       expect((await avatar(token.staffA!, '/profile/avatar', PNG)).status).toBe(201);
       expectReencodedOutsideTransactions();
@@ -649,6 +655,17 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
 
     it('a manager setting a staff avatar (the path that also takes the user row lock): re-encoded before the transaction', async () => {
       expect((await avatar(token.imA!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(201);
+      expectReencodedOutsideTransactions();
+    });
+
+    it('a workspace manager setting a Venue Manager avatar, the workspace logo and a venue photo: all re-encoded outside', async () => {
+      expect((await avatar(token.imA!, `/venue-managers/${vmA1.profileId}/avatar`, PNG)).status).toBe(201);
+      expect((await avatar(token.imA!, '/manager-workspaces/me/logo', PNG)).status).toBe(201);
+      const venue = await tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
+        m.save(Venue, { organisationId: orgA.id, name: 'Photo venue', createdBy: imA.userId, workspaceId: imA.workspaceId! }),
+      );
+      expect((await avatar(token.imA!, `/venues/${venue.id}/photo`, PNG)).status).toBe(201);
+      expect(reencodes).toHaveLength(3);
       expectReencodedOutsideTransactions();
     });
 
@@ -673,7 +690,9 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
         Number((await ownerSql<Array<{ n: string }>>(`SELECT count(*) AS n FROM core.stored_file WHERE created_by = $1 AND kind = 'PROFILE_IMAGE'`, [staffA.userId]))[0]!.n);
       const before = await countRows();
 
-      const flood = Promise.all(Array.from({ length: 12 }, () => avatar(token.staffA!, '/profile/avatar', heavy).then((res) => res.status)));
+      const flood = Promise.all(
+        Array.from({ length: 12 }, () => avatar(token.staffA!, '/profile/avatar', heavy).then((res) => ({ status: res.status, message: String(res.body?.message ?? '') }))),
+      );
       await new Promise((resolve) => setTimeout(resolve, 500)); // let the queue fill
       const started = Date.now();
       const login = await factory.loginRaw(staffA);
@@ -682,11 +701,31 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
 
       expect(login.status).toBe(200);
       expect(loginMs).toBeLessThan(5_000);
-      expect(statuses.every((status) => status === 201 || status === 503)).toBe(true);
-      expect(statuses.filter((status) => status === 503).length).toBeGreaterThanOrEqual(1);
+      // 201 stored; 503 refused as busy; 400 only for "took too long" on a very slow runner (the libvips timeout).
+      for (const { status, message } of statuses) {
+        expect([201, 503, 400]).toContain(status);
+        if (status === 400) expect(message).toMatch(/took too long/);
+      }
+      expect(statuses.filter(({ status }) => status === 503).length).toBeGreaterThanOrEqual(1);
       // A refused upload stored nothing: exactly one new row per accepted upload.
-      expect((await countRows()) - before).toBe(statuses.filter((status) => status === 201).length);
+      expect((await countRows()) - before).toBe(statuses.filter(({ status }) => status === 201).length);
     }, 180_000);
+
+    it('two concurrent completions of one direct upload: both answer AVAILABLE, the hook and the audit run exactly once', async () => {
+      jest.restoreAllMocks();
+      const res = await post(token.vmA2!, '/files/upload-intent', { kind: 'PROFILE_IMAGE', filename: 'twice.png', sizeBytes: PNG.length, contentType: 'image/png' });
+      expect(res.status).toBe(201);
+      expect((await fetch(res.body.uploadUrl, { method: 'PUT', body: PNG, headers: res.body.headers })).status).toBe(200);
+      const [a, b] = await Promise.all([post(token.vmA2!, `/files/${res.body.fileId}/complete`), post(token.vmA2!, `/files/${res.body.fileId}/complete`)]);
+      // Each call either completed/reflected it (201), or found it no longer PENDING (404) or not yet promoted (400).
+      for (const r of [a, b]) expect([201, 404, 400]).toContain(r.status);
+      expect([a.status, b.status]).toContain(201);
+      expect((await auditActions(orgA, imA, 'file.uploaded', res.body.fileId)).length).toBe(1);
+      const [row] = await fileRow(res.body.fileId);
+      expect(row.status).toBe('AVAILABLE');
+      expect((await get(token.vmA2!, '/profile')).body.avatarKey).toBe(res.body.fileId); // the hook's effect stands
+      expect((await get(token.vmA2!, `/files/${res.body.fileId}`)).status).toBe(200);
+    });
   });
 
   describe('integrity and failure of the stored evidence', () => {

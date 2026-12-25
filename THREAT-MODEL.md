@@ -15602,8 +15602,9 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     transaction opens (multipart: `FileService.prepareImageUpload` in each of the six upload services; direct upload:
     `prepareCompletion` between two short transactions), so it holds no pool connection and no row lock. The process
     runs at most 2 re-encodes at once, within a 400 MB memory budget (decoded bytes × 3, from measured peaks; a 40 MP
-    image runs alone). At most 4 more wait, each for at most 10 s; beyond that the upload gets 503 at once, stores
-    nothing and may be retried. libvips stops any single pipeline after 10 s. One libvips thread per image, no cache;
+    image runs alone). At most 4 more wait, each for at most 10 s, and one user may have at most 2 running or waiting;
+    beyond that the upload gets 503 at once, stores nothing and may be retried. libvips stops any single pipeline after
+    10 s. One libvips thread per image, no cache;
   - an attacker uploads SVG / HTML / a script named `.png` or `.jpg`, or a PNG presented as a JPEG → refused (400) by the
     sniff, or by the decoder-format pin. libvips would decode SVG, so the pin is what keeps SVG out, and a test proves it;
   - an attacker crafts an image that exploits a libvips/libjpeg/libpng/libwebp parser bug → this is the residual risk of
@@ -15652,7 +15653,14 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     `completeUpload` reports `won`, and only the winning call runs the hook and the audit;
   - LOW: the raw object was deleted before commit. Fixed: it is deleted after commit (`finishCompletion`). On rollback,
     `abandonCompletion` deletes the fresh copy, but only after a re-read in a new transaction shows the row does not
-    reference it;
+    reference it. Re-review (MEDIUM, fixed): that re-read takes the row lock (FOR UPDATE), so a COMMIT still in flight
+    after a client-side timeout is waited for, and the row can never end up AVAILABLE at a deleted copy (real-DB
+    regression test with a held-open winner). `FileService.completeUpload`, which runs both phases in one transaction,
+    is documented as a test/tool helper that no request path may call;
+  - Re-review (MEDIUM): one user streaming 40 MP images could keep every tenant's image uploads at 503 (fails closed;
+    the upload feature only). Fixed in the queue: at most 2 running or waiting re-encodes per user (direct uploads keyed
+    by the row's creator). Passing the caller from the six multipart services, and a 10-per-minute route throttle on
+    the six image routes, depend on the lead's lane decision (see the PR);
   - LOW: a re-encoded copy was never re-capped. Fixed: refused (400) above twice the kind's limit;
   - INFO: metadata test coverage was extended to PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC and WebP EXIF/XMP;
   - INFO: supply chain. sharp 0.35.6 is pinned and has no install script. `@img/sharp-libvips-*` 1.3.5 is
@@ -15669,6 +15677,8 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - a presigned PUT replayed after promotion recreates an unreferenced raw object (at most 5 MB, one per intent, until
     the URL's TTL). `storage:reconcile` reports it but does not delete it. An opt-in purge of orphans in client-upload
     folders older than the PUT TTL is a follow-up;
+  - a re-encode that hits the 10 s libvips timeout is a 400 ("took too long"), so a direct upload is marked FAILED and
+    the user starts again. This fails closed; on a heavily loaded host a valid huge image could be refused;
   - images stored before this change keep their EXIF/GPS and are still served. There is no backfill here. A one-off
     `storage:reencode-images` command (dry-run first, the same CAS promotion per row) is a follow-up for the owner to
     schedule;
@@ -15682,7 +15692,7 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     WHERE id = $ AND status = 'PENDING'` now also sets `size_bytes` and `object_key` (images only; other kinds keep the
     old statement);
   - a new `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1 FOR UPDATE` (the winner re-read);
-  - a new `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1` (no lock), run in its own short transaction only
+  - the same `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1 FOR UPDATE`, also run in its own short transaction
     after a failed commit, to decide whether the fresh copy may be deleted.
 
   All three run as `crewflow_app` in a tenant transaction, under the existing `stored_file_tenant` RLS policy and the
@@ -15702,10 +15712,13 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     AVAILABLE, a missing raw object is still 400. Two-phase: a prepared upload is stored without decoding again and
     cannot be forged or reused for another kind; a re-encode over twice the cap is refused; `prepareCompletion` takes
     no EntityManager; the raw object is deleted only after commit; abandon deletes only an unreferenced fresh copy; only
-    the winner has `won`; a 503 leaves the row PENDING and retryable;
+    the winner has `won`; a 503 leaves the row PENDING and retryable; the per-user cap and its release;
   - `virus-scanner.spec.ts`: the boot warning appears only in production without `CLAMAV_HOST`, and never throws;
   - integration (`file-storage-security`, `storage-cleanup-correctness`, `venue-photo`, `multipart-upload-security`):
     real fixtures; served bytes = the stored copy ≠ the upload; GPS stripped through `/profile/avatar`; the new 5 MB
     boundary; raw object deleted and the replayed PUT harmless through the real S3 (MinIO) path; race tests check the
     row's current key; the re-encode runs outside any transaction (own avatar, a manager setting a staff avatar,
-    direct-upload completion); a flood beyond the queue gets 503, stores nothing and does not stall a concurrent login.
+    direct-upload completion, Venue Manager avatar, workspace logo, venue photo, plus a positive control proving the
+    check detects a call inside a transaction); a flood beyond the queue gets 503, stores nothing and does not stall a
+    concurrent login; two concurrent completions of one upload run the hook and the audit exactly once; a rollback
+    cleanup waits for an in-flight winning commit.

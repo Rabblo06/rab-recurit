@@ -147,10 +147,10 @@ export class FileService {
    * the upload itself is never stored. PDFs and documents (including PNG/JPEG document scans) keep their exact bytes:
    * they are evidence, and the first-bytes check above is their content control.
    */
-  async prepareContent(kind: FileKindType, buffer: Buffer): Promise<{ ext: string; mimeType: string; buffer: Buffer }> {
+  async prepareContent(kind: FileKindType, buffer: Buffer, ownerKey?: string): Promise<{ ext: string; mimeType: string; buffer: Buffer }> {
     const { ext, mimeType } = this.validateContent(kind, buffer);
     if (FILE_KIND_RULES[kind].content !== 'image') return { ext, mimeType, buffer };
-    const fresh = await this.reencodeWithinCap(kind, buffer, mimeType);
+    const fresh = await this.reencodeWithinCap(kind, buffer, mimeType, ownerKey);
     return { ext, mimeType: fresh.mimeType, buffer: fresh.buffer };
   }
 
@@ -158,17 +158,18 @@ export class FileService {
    * `prepareContent` for API-mediated uploads, run BEFORE the caller opens its database transaction: the decode and
    * re-encode (seconds of CPU for a large image, and a 503 when the process is busy) then hold no DB connection and no
    * row lock. Pass the result as `buffer` to `store`/`putObject` with the same kind. Throws exactly what the upload would
-   * have thrown inside `store`, so nothing is stored for a refused file.
+   * have thrown inside `store`, so nothing is stored for a refused file. `ownerKey` (the uploading user's id) caps how many
+   * re-encodes one user may have running or waiting, so one user cannot occupy the whole queue.
    */
-  async prepareImageUpload(kind: FileKindType, buffer: Buffer): Promise<PreparedUpload> {
-    const { ext, mimeType, buffer: body } = await this.prepareContent(kind, buffer);
+  async prepareImageUpload(kind: FileKindType, buffer: Buffer, ownerKey?: string): Promise<PreparedUpload> {
+    const { ext, mimeType, buffer: body } = await this.prepareContent(kind, buffer, ownerKey);
     const prepared: PreparedUpload = Object.freeze({ kind, ext, mimeType, buffer: body });
     issuedPreparedUploads.add(prepared);
     return prepared;
   }
 
-  private async reencodeWithinCap(kind: FileKindType, buffer: Buffer, mimeType: string) {
-    const fresh = await reencodeImage(buffer, mimeType);
+  private async reencodeWithinCap(kind: FileKindType, buffer: Buffer, mimeType: string, ownerKey?: string) {
+    const fresh = await reencodeImage(buffer, mimeType, { ownerKey });
     if (fresh.buffer.length > FILE_KIND_RULES[kind].maxBytes * REENCODED_MAX_GROWTH) {
       throw new BadRequestException('The image is too large once processed. Please upload a smaller image.');
     }
@@ -422,7 +423,9 @@ export class FileService {
    *   2. `commitCompletion(manager)` — a short tenant transaction: apply the plan (CAS, FAILED claim or reflect).
    *   After COMMIT, `finishCompletion` deletes the raw object; if the transaction rolled back instead,
    *   `abandonCompletion` deletes the fresh copy unless the row references it.
-   * This method runs both phases in the caller's transaction; it is kept for callers with no domain hook (tests, tools).
+   * This method runs both phases in the caller's transaction AND deletes the raw object before that transaction commits.
+   * It is a helper for tests and tools only; no request path may call it. Production completion is
+   * FilesController.completeUpload, which runs the phases separately and deletes the raw object only after COMMIT.
    */
   async completeUpload(manager: EntityManager, file: StoredFile): Promise<CompletionResult> {
     if (file.status !== FileStatus.PENDING) throw new BadRequestException('This upload is not pending.');
@@ -459,7 +462,7 @@ export class FileService {
 
     let fresh: Buffer;
     try {
-      fresh = (await this.reencodeWithinCap(kind, bytes, mimeType)).buffer;
+      fresh = (await this.reencodeWithinCap(kind, bytes, mimeType, file.createdBy ?? undefined)).buffer;
     } catch (error) {
       // Unreadable or over a limit: the upload fails. Anything else (503 busy, an unexpected error) is thrown, so the row
       // stays PENDING with its raw object and the client may retry.
@@ -517,12 +520,14 @@ export class FileService {
 
   /**
    * Phase 2 failed (the transaction rolled back, or its outcome is unknown): delete this call's fresh copy, but only after
-   * re-reading the row (`manager`: a NEW tenant transaction) shows it does not reference that key. If the re-read fails,
-   * nothing is deleted: an orphan is reconcilable, a row pointing at a deleted object is not.
+   * re-reading the row (`manager`: a NEW tenant transaction) shows it does not reference that key. The re-read takes the
+   * row lock: a phase-2 transaction whose COMMIT is still in flight (a client-side timeout or a dropped socket) holds that
+   * lock from its CAS, so this waits for its real outcome instead of deleting a copy the row is about to reference. If the
+   * re-read fails, nothing is deleted: an orphan is reconcilable, a row pointing at a deleted object is not.
    */
   async abandonCompletion(manager: EntityManager, file: StoredFile, plan: CompletionPlan): Promise<void> {
     if (plan.action !== 'flip' || !plan.freshKey) return;
-    const current = await manager.findOneBy(StoredFile, { id: file.id });
+    const current = await manager.findOne(StoredFile, { where: { id: file.id }, lock: { mode: 'pessimistic_write' } });
     if (current && current.objectKey === plan.freshKey) return;
     await this.driver.delete(plan.freshKey).catch(() => undefined);
   }

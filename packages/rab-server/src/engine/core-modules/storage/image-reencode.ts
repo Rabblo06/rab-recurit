@@ -39,6 +39,8 @@ export const REENCODE_QUEUE_LIMITS = Object.freeze({
   maxRunning: 2,
   /** Re-encodes allowed to wait for a slot; one more is refused at once with 503. */
   maxWaiting: 4,
+  /** Re-encodes one owner (uploading user) may have running or waiting at once; one more is refused with 503. */
+  maxPerOwner: 2,
   /** How long a waiting re-encode may wait for a slot before it is refused with 503. */
   waitTimeoutMs: 10_000,
   /**
@@ -121,14 +123,33 @@ export class ReencodeQueue {
   private running = 0;
   private usedBytes = 0;
   private readonly waiting: Waiter[] = [];
+  private readonly perOwner = new Map<string, number>();
 
-  constructor(private readonly limits: { maxRunning: number; maxWaiting: number; waitTimeoutMs: number; memoryBudgetBytes: number }) {}
+  constructor(private readonly limits: { maxRunning: number; maxWaiting: number; maxPerOwner: number; waitTimeoutMs: number; memoryBudgetBytes: number }) {}
 
-  get stats(): { running: number; waiting: number; usedBytes: number } {
-    return { running: this.running, waiting: this.waiting.length, usedBytes: this.usedBytes };
+  get stats(): { running: number; waiting: number; usedBytes: number; owners: number } {
+    return { running: this.running, waiting: this.waiting.length, usedBytes: this.usedBytes, owners: this.perOwner.size };
   }
 
-  async run<T>(weightBytes: number, job: () => Promise<T>): Promise<T> {
+  /** `ownerKey`: who the job is for (the uploading user); at most `maxPerOwner` of one owner's jobs run or wait at once. */
+  async run<T>(weightBytes: number, job: () => Promise<T>, ownerKey?: string): Promise<T> {
+    if (ownerKey !== undefined) {
+      const mine = this.perOwner.get(ownerKey) ?? 0;
+      if (mine >= this.limits.maxPerOwner) throw new ServiceUnavailableException(BUSY);
+      this.perOwner.set(ownerKey, mine + 1);
+    }
+    try {
+      return await this.runUnkeyed(weightBytes, job);
+    } finally {
+      if (ownerKey !== undefined) {
+        const left = (this.perOwner.get(ownerKey) ?? 1) - 1;
+        if (left > 0) this.perOwner.set(ownerKey, left);
+        else this.perOwner.delete(ownerKey);
+      }
+    }
+  }
+
+  private async runUnkeyed<T>(weightBytes: number, job: () => Promise<T>): Promise<T> {
     const weight = Math.max(0, Math.min(weightBytes, this.limits.memoryBudgetBytes));
     if (this.waiting.length === 0 && this.fits(weight)) {
       this.take(weight);
@@ -149,6 +170,8 @@ export class ReencodeQueue {
             this.admitWaiting();
           }, this.limits.waitTimeoutMs),
         };
+        // A waiting upload must never keep the process alive on its own (shutdown, tests).
+        waiter.timer.unref?.();
         this.waiting.push(waiter);
       });
     }
@@ -217,7 +240,7 @@ export async function assertImageHeaderWithinLimits(input: Buffer, sniffedMimeTy
  * Throws 400 for an image that is unreadable or over a limit, and 503 (ServiceUnavailableException) when the process is
  * already re-encoding as much as it allows: the caller has stored nothing and may try again.
  */
-export async function reencodeImage(input: Buffer, sniffedMimeType: string): Promise<ReencodedImage> {
+export async function reencodeImage(input: Buffer, sniffedMimeType: string, options: { ownerKey?: string } = {}): Promise<ReencodedImage> {
   const { format, decodedBytes } = await assertImageHeaderWithinLimits(input, sniffedMimeType);
   return queue.run(decodedBytes * REENCODE_MEMORY_FACTOR, async () => {
     const pipeline = sharp(input, { ...INPUT_OPTIONS, autoOrient: true })
@@ -238,5 +261,5 @@ export async function reencodeImage(input: Buffer, sniffedMimeType: string): Pro
     }
     if (result.data.length === 0 || result.info.format !== format) throw new BadRequestException(UNREADABLE);
     return { buffer: result.data, mimeType: sniffedMimeType, width: result.info.width, height: result.info.height };
-  });
+  }, options.ownerKey);
 }
