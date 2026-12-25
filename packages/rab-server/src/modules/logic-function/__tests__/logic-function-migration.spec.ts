@@ -23,7 +23,7 @@ describe('LogicFunctionSchema1786724600000 (static)', () => {
     expect(SOURCE).toMatch(/ALTER TABLE core\.logic_function OWNER TO crewflow/);
     expect(SOURCE).toMatch(/FOR SELECT USING \(\$\{OWNER\}\)/);
     expect(SOURCE).toMatch(/FOR INSERT WITH CHECK \(\$\{OWNER\} AND core\.ai_actor_eligible\(\)\)/);
-    expect(SOURCE).toMatch(/FOR UPDATE USING \(\$\{OWNER\}\) WITH CHECK \(\$\{OWNER\} AND core\.ai_actor_eligible\(\)\)/);
+    expect(SOURCE).toMatch(/FOR UPDATE USING \(\$\{OWNER\} AND deleted_at IS NULL\) WITH CHECK \(\$\{OWNER\} AND core\.ai_actor_eligible\(\)\)/);
   });
 
   it('the owner predicate binds organisation, workspace AND owner to the session', () => {
