@@ -69,7 +69,24 @@ class AttendanceProvider extends ChangeNotifier {
   List<AttendanceSummary> history = [];
   static const historyPageSize = 200;
   int _activeSequence = 0;
+  int _historySequence = 0;
   bool _disposed = false;
+
+  /// Audit F4: the latest `/attendance/me/active` and history reads still in
+  /// flight. An automatic caller (`joinInFlight`: timer, resume, realtime)
+  /// shares one instead of sending another. Every other read starts at once,
+  /// never queued behind a slow poll, and is never shared, so the person's
+  /// own refresh always sends its own unmarked request, and a read after
+  /// their clock-in or clock-out always starts after it. Only the most
+  /// recently started read of each is applied (the sequences).
+  Future<void>? _activeRead;
+  Future<void>? _historyRead;
+
+  /// Owner M5: whether the whole history has been walked once this session
+  /// (this provider lives for one signed-in session). Until then every read
+  /// is a full walk; after it, an ordinary read takes the first page and
+  /// merges it in, and only pull-to-refresh (`full: true`) walks again.
+  bool _historyComplete = false;
 
   /// The error of the last `/attendance/me/active` read (null after a
   /// success), for pollers' backoff.
@@ -327,12 +344,23 @@ class AttendanceProvider extends ChangeNotifier {
   Future<void> refreshActive({
     bool silent = false,
     bool background = false,
-  }) async {
+    bool joinInFlight = false,
+  }) {
+    final inFlight = _activeRead;
+    if (joinInFlight && inFlight != null) return inFlight;
     final sequence = ++_activeSequence;
     if (!silent) {
       isLoadingActive = true;
       notifyListeners();
     }
+    late final Future<void> read;
+    read = _readActive(sequence, background: background).whenComplete(() {
+      if (identical(_activeRead, read)) _activeRead = null;
+    });
+    return _activeRead = read;
+  }
+
+  Future<void> _readActive(int sequence, {required bool background}) async {
     try {
       final fetch = Stopwatch()..start();
       final data =
@@ -389,31 +417,91 @@ class AttendanceProvider extends ChangeNotifier {
   /// since `isLoadingHistory` feeds the same loading-state checks.
   ///
   /// [background]: a realtime-driven reload (`X-Crewflow-Background`).
+  /// [joinInFlight]: automatic callers share the read in flight (F4).
+  /// [full]: walk every page (pull-to-refresh). Owner M5: otherwise, once the
+  /// whole history was walked this session, only the first page is read and
+  /// merged in (same ids replaced, older rows kept, server order).
   Future<void> loadHistory({
     bool silent = false,
     bool background = false,
-  }) async {
+    bool joinInFlight = false,
+    bool full = false,
+  }) {
+    final inFlight = _historyRead;
+    if (joinInFlight && inFlight != null) return inFlight;
+    final sequence = ++_historySequence;
     if (!silent) {
       isLoadingHistory = true;
       notifyListeners();
     }
+    late final Future<void> read;
+    read =
+        _readHistory(
+          sequence,
+          background: background,
+          full: full || !_historyComplete,
+        ).whenComplete(() {
+          if (identical(_historyRead, read)) _historyRead = null;
+        });
+    return _historyRead = read;
+  }
+
+  Future<void> _readHistory(
+    int sequence, {
+    required bool background,
+    required bool full,
+  }) async {
     try {
-      // Every page (keyset, API contract §3), never truncated.
-      final data = await fetchAllKeysetPages(
-        _api,
-        '/attendance/me/history',
-        limit: historyPageSize,
-        background: background,
-      );
-      history = data.map(AttendanceSummary.fromJson).toList();
+      if (full) {
+        // Every page (keyset, API contract §3), never truncated.
+        final data = await fetchAllKeysetPages(
+          _api,
+          '/attendance/me/history',
+          limit: historyPageSize,
+          background: background,
+        );
+        if (_disposed || sequence != _historySequence) return;
+        history = data.map(AttendanceSummary.fromJson).toList();
+        _historyComplete = true;
+      } else {
+        final page = await fetchFirstKeysetPage(
+          _api,
+          '/attendance/me/history',
+          limit: historyPageSize,
+          background: background,
+        );
+        if (_disposed || sequence != _historySequence) return;
+        final fresh = page.rows.map(AttendanceSummary.fromJson).toList();
+        history = page.complete ? fresh : mergeHistory(history, fresh);
+      }
       historyLoadError = null;
     } catch (_) {
+      if (_disposed || sequence != _historySequence) return;
       historyLoadError = 'Could not check completed shifts. Please try again.';
       // Leave the previous list in place on a transient failure.
     } finally {
-      isLoadingHistory = false;
-      notifyListeners();
+      if (!_disposed && sequence == _historySequence) {
+        isLoadingHistory = false;
+        notifyListeners();
+      }
     }
+  }
+
+  /// Fresh rows replace the same ids; rows not in [fresh] are kept. Server
+  /// order (`clock_in_at DESC, id DESC`).
+  @visibleForTesting
+  static List<AttendanceSummary> mergeHistory(
+    List<AttendanceSummary> previous,
+    List<AttendanceSummary> fresh,
+  ) {
+    final byId = {for (final row in previous) row.id: row};
+    for (final row in fresh) {
+      byId[row.id] = row;
+    }
+    return byId.values.toList()..sort((a, b) {
+      final byClockIn = b.clockInAt.compareTo(a.clockInAt);
+      return byClockIn != 0 ? byClockIn : b.id.compareTo(a.id);
+    });
   }
 
   /// Only ever reflects success after the backend confirms — no optimistic

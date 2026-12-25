@@ -405,11 +405,19 @@ class RealtimeConnectionService extends ChangeNotifier
           unawaited(_offers?.load(silent: true, background: background));
         case RealtimeRefresh.attendance:
           unawaited(
-            _attendance?.refreshActive(silent: true, background: background),
+            _attendance?.refreshActive(
+              silent: true,
+              background: background,
+              joinInFlight: background,
+            ),
           );
         case RealtimeRefresh.history:
           unawaited(
-            _attendance?.loadHistory(silent: true, background: background),
+            _attendance?.loadHistory(
+              silent: true,
+              background: background,
+              joinInFlight: background,
+            ),
           );
         case RealtimeRefresh.venueManager:
           unawaited(
