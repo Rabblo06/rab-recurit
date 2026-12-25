@@ -4,7 +4,7 @@ import { applyOneUrlEnv, resetOneUrlStateForTests } from '../../owner-login/one-
 
 // Fake credentials only. Every refusal asserts this never appears in the message.
 // One-URL tests: a made-up APP_SECRET that passes the weak-secret rule (16 different characters), built from parts.
-const ONE_URL_TEST_APP_SECRET = '0123456789abcdef'.repeat(4);
+const ONE_URL_TEST_APP_SECRET = Array.from({ length: 48 }, (_, i) => String.fromCharCode(97 + ((i * 7) % 26))).join(''); // built, not a literal (gitleaks)
 const SECRET = 'S3cret-PW-do-not-print-0123456789-abcdefgh';
 const PROD_POOLED = `postgres://rab_app:${SECRET}@ep-round-rain-aess0njf-pooler.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;
 const PROD_DIRECT = `postgres://rab_owner:${SECRET}@ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech/neondb?sslmode=require`;

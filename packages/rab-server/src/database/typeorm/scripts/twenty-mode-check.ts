@@ -728,7 +728,10 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     expect(r, JSON.stringify(after.ledger) === JSON.stringify(before.ledger), 'ledger unchanged');
   });
 
-  await step('ID-1', 'identity refusals: superuser, BYPASSRLS+CREATEROLE login, a plain login: 67, nothing created on an EMPTY database', async (r) => {
+  // One-URL plan §2 (Stream 2 PR 3): a login that is not crewflow_owner (nor a schema role) is now read as your database
+  // admin login (one-URL mode). Without APP_SECRET there is no crewflow_owner password to derive, so the child refuses
+  // before it connects (64, never served), and nothing is created. Before one-URL mode these were identity refusals (67).
+  await step('ID-1', 'one-URL refusals without APP_SECRET: superuser, BYPASSRLS+CREATEROLE login, a plain login: 64, nothing created on an EMPTY database', async (r) => {
     const empty = dbName('id1');
     r.database = empty;
     await createEmptyDatabase(ctx, empty);
@@ -751,7 +754,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
         ['plain login (not crewflow_owner, no CREATEROLE)', withDb(ctx.admin, empty, plain, pw)],
       ] as const) {
         const c = await runChild(ctx.entrypoint, childEnvironment(url));
-        expect(r, c.exitCode === EXIT.identity && c.result?.serve === false, `${label}: exit 67 (${summary(c)})`);
+        expect(r, c.exitCode === EXIT.config && c.result?.serve === false && c.result?.reason === 'configuration refused', `${label}: exit 64 (${summary(c)})`);
       }
       const s = await readState(ctx, empty);
       expect(r, s.ledger.length === 0 && s.coreTables === 0, `nothing created (ledger ${s.ledger.length}, core tables ${s.coreTables})`);
