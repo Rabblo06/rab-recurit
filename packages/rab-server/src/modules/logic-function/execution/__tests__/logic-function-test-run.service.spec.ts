@@ -14,8 +14,7 @@ function record(patch: Partial<LogicFunctionRecord> = {}): LogicFunctionRecord {
   return {
     id: FN, organisationId: ORG, workspaceId: WS, ownerUserId: ME, version: 2, name: 'gross-pay', description: '', timeoutSeconds: 60, mode: 'code',
     source: 'export const main = (params: { hours: number }) => params.hours;', guided: null,
-    triggers: { http: { enabled: true, method: 'GET', path: '/x', requireAuth: true }, cron: { enabled: true, expression: '* * * * *' }, database: { enabled: false, object: '', event: 'created' }, workflow: { enabled: false } },
-    aiTool: { enabled: false, parameters: [] }, createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:00:00.000Z', deletedAt: null, ...patch,
+    isTool: false, toolInputSchema: { type: 'object', properties: { hours: { type: 'number', description: '' } }, required: ['hours'], additionalProperties: false }, createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:00:00.000Z', deletedAt: null, ...patch,
   };
 }
 

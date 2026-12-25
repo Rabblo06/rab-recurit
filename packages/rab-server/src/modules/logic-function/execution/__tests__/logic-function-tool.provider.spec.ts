@@ -5,7 +5,7 @@ import type { LogicFunctionRecord } from '../../contract/logic-function.contract
 import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
 import { LogicFunctionPermissionService } from '../services/logic-function-permission.service';
-import { descriptorOf, LogicFunctionToolProvider, parameterSchemaOf } from '../services/logic-function-tool.provider';
+import { descriptorOf, LogicFunctionToolProvider, toolSchemaOf } from '../services/logic-function-tool.provider';
 
 const actor = fakeActor();
 const OTHER_USER = '99999999-9999-4999-8999-999999999999';
@@ -23,8 +23,8 @@ function record(patch: Partial<LogicFunctionRecord> = {}): LogicFunctionRecord {
     mode: 'code',
     source: 'export const main = (params: { hours: number; rate: number }) => ({ gross: params.hours * params.rate });',
     guided: null,
-    triggers: { http: { enabled: false, method: 'GET', path: '/x', requireAuth: true }, cron: { enabled: false, expression: '' }, database: { enabled: false, object: '', event: 'created' }, workflow: { enabled: false } },
-    aiTool: { enabled: true, parameters: [{ name: 'hours', type: 'number', required: true, description: 'Hours worked.' }, { name: 'rate', type: 'number', required: true, description: 'Hourly rate.' }] },
+    isTool: true,
+    toolInputSchema: { type: 'object', properties: { hours: { type: 'number', description: 'Hours worked.' }, rate: { type: 'number', description: 'Hourly rate.' } }, required: ['hours', 'rate'], additionalProperties: false },
     createdAt: '2026-12-25T00:00:00.000Z',
     updatedAt: '2026-12-25T00:00:00.000Z',
     deletedAt: null,
@@ -72,7 +72,7 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
     ["another member's function", { ownerUserId: OTHER_USER }],
     ["another organisation's function", { organisationId: '77777777-7777-4777-8777-777777777777' }],
     ["another workspace's function", { workspaceId: '88888888-8888-4888-8888-888888888888' }],
-    ['a disabled AI tool', { aiTool: { enabled: false, parameters: [] } }],
+    ['a disabled AI tool', { isTool: false }],
     ['a deleted function', { deletedAt: '2026-12-25T01:00:00.000Z' }],
   ])('never lists %s, even if the port returned it (second net)', async (_label, patch) => {
     const { source } = make({ list: [record(patch)] });
@@ -132,7 +132,7 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
 
     it.each<[string, LogicFunctionRecord | null]>([
       ['deleted (gone)', null],
-      ['disabled since the turn listed it', record({ aiTool: { enabled: false, parameters: [] } })],
+      ['disabled since the turn listed it', record({ isTool: false })],
       ['renamed since the turn listed it', record({ name: 'net-pay' })],
       ['saved again (new version)', record({ version: 4 })],
       ["another member's (the port should never, the net still refuses)", record({ ownerUserId: OTHER_USER })],
@@ -143,7 +143,7 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
     });
 
     it('arguments are re-validated against the CURRENT saved schema (a schema change mid-turn refuses stale args)', async () => {
-      const { source, runs } = make({ found: record({ aiTool: { enabled: true, parameters: [{ name: 'minutes', type: 'integer', required: true, description: '' }] } }) });
+      const { source, runs } = make({ found: record({ toolInputSchema: { type: 'object', properties: { minutes: { type: 'number', description: '' } }, required: ['minutes'], additionalProperties: false } }) });
       expect(await source.invoke(actor, tool, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'invalid_input' });
       expect(runs.execute).not.toHaveBeenCalled();
     });
@@ -161,30 +161,42 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
     });
   });
 
-  describe('parameterSchemaOf (the saved schema → a strict zod object)', () => {
+  describe('toolSchemaOf (the input schema → a strict zod object)', () => {
+    const schema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false }) as never;
     it('types and required flags; unknown keys refused', () => {
-      const s = parameterSchemaOf([
-        { name: 'day', type: 'date', required: true, description: '' },
-        { name: 'count', type: 'integer', required: false, description: '' },
-        { name: 'flag', type: 'boolean', required: false, description: '' },
-        { name: 'label', type: 'string', required: false, description: '' },
-      ])!;
-      expect(s.safeParse({ day: 'today' }).success).toBe(true);
-      expect(s.safeParse({ day: '2026-12-25', count: 3, flag: true, label: 'x' }).success).toBe(true);
-      expect(s.safeParse({ day: '2026-13-40' }).success).toBe(false);
-      expect(s.safeParse({ day: 'today', count: 1.5 }).success).toBe(false);
-      expect(s.safeParse({ day: 'today', extra: 1 }).success).toBe(false);
-      expect(s.safeParse({ day: 'today', label: 'x'.repeat(501) }).success).toBe(false);
+      const s = toolSchemaOf(
+        schema(
+          {
+            label: { type: 'string', description: '' },
+            count: { type: 'number', description: '' },
+            flag: { type: 'boolean', description: '' },
+            meta: { type: 'object', description: '' },
+            items: { type: 'array', description: '' },
+          },
+          ['label'],
+        ),
+      )!;
+      expect(s.safeParse({ label: 'x' }).success).toBe(true);
+      expect(s.safeParse({ label: 'x', count: 3.5, flag: true, meta: { a: 1 }, items: [1, 'b'] }).success).toBe(true);
+      expect(s.safeParse({}).success).toBe(false);
+      expect(s.safeParse({ label: 'x', count: '3' }).success).toBe(false);
+      expect(s.safeParse({ label: 'x', meta: [1] }).success).toBe(false);
+      expect(s.safeParse({ label: 'x', items: Array.from({ length: 101 }, () => 1) }).success).toBe(false);
+      expect(s.safeParse({ label: 'x', extra: 1 }).success).toBe(false);
+      expect(s.safeParse({ label: 'x'.repeat(501) }).success).toBe(false);
     });
     it.each([
-      ['a forbidden identity key', [{ name: 'userId', type: 'string', required: true, description: '' }]],
-      ['a malformed name', [{ name: 'Bad Name', type: 'string', required: true, description: '' }]],
-      ['a duplicate name', [{ name: 'a', type: 'string', required: true, description: '' }, { name: 'a', type: 'number', required: true, description: '' }]],
-      ['an unknown type', [{ name: 'a', type: 'object', required: true, description: '' }]],
-      ['more than 10 parameters', Array.from({ length: 11 }, (_, i) => ({ name: `p${i}`, type: 'string', required: false, description: '' }))],
-    ])('makes the tool unofferable for %s (never silently fixed)', (_label, params) => {
-      expect(parameterSchemaOf(params as never)).toBeNull();
-      expect(descriptorOf(record({ aiTool: { enabled: true, parameters: params as never } }))).toBeNull();
+      ['a forbidden identity key', schema({ userId: { type: 'string', description: '' } }, ['userId'])],
+      ['a malformed name', schema({ 'Bad Name': { type: 'string', description: '' } })],
+      ['a name over 40 characters', schema({ ['a'.repeat(41)]: { type: 'string', description: '' } })],
+      ['an unknown type', schema({ a: { type: 'date', description: '' } })],
+      ['a required name that is not a property', schema({ a: { type: 'string', description: '' } }, ['b'])],
+      ['more than 10 parameters', schema(Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`p${i}`, { type: 'string', description: '' }])))],
+      ['additionalProperties not false', { type: 'object', properties: {}, required: [], additionalProperties: true } as never],
+      ['a missing schema', null],
+    ])('makes the tool unofferable for %s (never silently fixed)', (_label, input) => {
+      expect(toolSchemaOf(input)).toBeNull();
+      expect(descriptorOf(record({ toolInputSchema: input as never }))).toBeNull();
     });
   });
 
@@ -197,7 +209,7 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
   });
 
   it('bidi / zero-width characters in owner text never reach the model (summary and parameter descriptions)', () => {
-    const d = descriptorOf(record({ description: 'Pay\u202Eyap\u200B total', aiTool: { enabled: true, parameters: [{ name: 'hours', type: 'number', required: true, description: 'Hours\u200D\u2066 worked' }] } }))!;
+    const d = descriptorOf(record({ description: 'Pay\u202Eyap\u200B total', toolInputSchema: { type: 'object', properties: { hours: { type: 'number', description: 'Hours\u200D\u2066 worked' } }, required: ['hours'], additionalProperties: false } }))!;
     expect(d.summary).toBe('Your saved function: Payyap total');
     expect((d.input as unknown as { shape: Record<string, { description?: string }> }).shape.hours!.description).toBe('Hours worked');
   });

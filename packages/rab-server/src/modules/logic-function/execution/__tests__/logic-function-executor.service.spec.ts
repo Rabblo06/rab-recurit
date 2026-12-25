@@ -90,11 +90,11 @@ describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', 
     });
 
     it('redaction: a runner failure message carrying a path, URL or stack never leaves; READ_FAILED / INTERNAL get the fixed text', async () => {
-      const { service } = make({ evaluate: async () => ({ ok: false, error: { code: 'TYPE_ERROR', message: 'bad at /srv/app/x.ts https://u:p@host/ \n    at foo (/srv/a.js:1:1)' } }) });
+      const { service } = make({ evaluate: async () => ({ ok: false, error: { code: 'TYPE_ERROR', message: 'bad at /srv/app/x.ts https://u:p@host/ \n    at foo (/srv/a.js:1:1)' }, stats }) });
       const out = await service.execute(gate, program(), { text: '{}' }, meta);
       expect(out.ok).toBe(false);
       expect(JSON.stringify(out)).not.toMatch(/srv|u:p@|at foo/);
-      const failed = make({ evaluate: async () => ({ ok: false, error: { code: 'READ_FAILED', message: 'row 42 belongs to Jane' } }) });
+      const failed = make({ evaluate: async () => ({ ok: false, error: { code: 'READ_FAILED', message: 'row 42 belongs to Jane' }, stats }) });
       expect(JSON.stringify(await failed.service.execute(gate, program(), { text: '{}' }, meta))).not.toContain('Jane');
     });
 

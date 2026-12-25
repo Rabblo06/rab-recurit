@@ -156,9 +156,9 @@ describe('LogicFunctionReadPortFactory (the runner ReadPort: permitted read-only
       expect(buildToolInput(fill, { limit: 5 }, 'Europe/London', 62).ok).toBe(false);
     });
     it('no date means today (organisation-local); tomorrow is the next local day', () => {
-      const today = buildToolInput(shifts, {}, 'Europe/London', 31) as { ok: true; input: { from: string; to: string } };
+      const today = buildToolInput(shifts, {}, 'Europe/London', 31) as unknown as { ok: true; input: { from: string; to: string } };
       expect(today.input.from).toBe(today.input.to);
-      const tomorrow = buildToolInput(shifts, { date: 'tomorrow' }, 'Europe/London', 31) as { ok: true; input: { from: string } };
+      const tomorrow = buildToolInput(shifts, { date: 'tomorrow' }, 'Europe/London', 31) as unknown as { ok: true; input: { from: string } };
       expect(tomorrow.input.from > today.input.from).toBe(true);
     });
   });
