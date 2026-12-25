@@ -67,3 +67,15 @@ it('duration shows whole minutes as min and the rest as seconds', () => {
   expect(duration(300)).toBe('5 min');
   expect(duration(45)).toBe('45 s');
 });
+
+it('links only in-app paths from the Standard inventory (an external or script href is plain text)', async () => {
+  const item = (key: string, href: string) => ({ key, label: key, description: null, href });
+  api.get.mockResolvedValue({
+    data: { resources: [{ key: 'views', section: 'interface', available: true, count: 3, items: [item('ok', '/users'), item('ext', 'https://example.test/x'), item('js', 'javascript:alert(1)')] }] },
+  });
+  mount('/settings/apps/standard/views');
+  expect(await screen.findByRole('link', { name: /ok/ })).toHaveAttribute('href', '/users');
+  expect(screen.queryByRole('link', { name: /ext/ })).toBeNull();
+  expect(screen.queryByRole('link', { name: /js/ })).toBeNull();
+  expect(screen.getByText('ext')).toBeInTheDocument();
+});

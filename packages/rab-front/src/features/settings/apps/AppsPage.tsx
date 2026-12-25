@@ -124,6 +124,9 @@ interface Resource {
   create?: [string, string];
 }
 
+/** Only an in-app path is ever linked (a server href that is not one renders as plain text, never a link). */
+const internal = (href: string | null | undefined): string | undefined => (href && href.startsWith('/') && !href.startsWith('//') ? href : undefined);
+
 function standardResources(view: { resources: AppsStandardResource[] }): Array<[string, string, Resource[]]> {
   return SECTIONS.map(([section, name, desc]) => [
     name,
@@ -141,7 +144,7 @@ function standardResources(view: { resources: AppsStandardResource[] }): Array<[
           count: r.count,
           headers: ['Name', 'Description'],
           kind: 'pairs',
-          rows: r.items.map((i) => ({ key: i.key, name: i.label, Icon: meta.Icon, values: [i.description ?? ''], to: i.href })),
+          rows: r.items.map((i) => ({ key: i.key, name: i.label, Icon: meta.Icon, values: [i.description ?? ''], to: internal(i.href) })),
         };
       }),
   ]);
@@ -191,7 +194,7 @@ function useResources(appId: AppId) {
         count: c.roles.count,
         headers: ['Name', 'Description'],
         kind: 'pairs',
-        rows: c.roles.items.map((r) => ({ key: r.key, name: r.label, Icon: IconShield, values: [r.description || 'Custom workspace role'], to: r.href ?? `${ROLE_EDITOR}${encodeURIComponent(r.key)}` })),
+        rows: c.roles.items.map((r) => ({ key: r.key, name: r.label, Icon: IconShield, values: [r.description || 'Custom workspace role'], to: internal(r.href) ?? `${ROLE_EDITOR}${encodeURIComponent(r.key)}` })),
         create: [`${ROLE_EDITOR}new`, 'New role'],
       });
     }
