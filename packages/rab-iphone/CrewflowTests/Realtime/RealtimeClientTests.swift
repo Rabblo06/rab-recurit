@@ -357,7 +357,7 @@ final class RealtimeClientTests: XCTestCase {
         await waitUntil { client.status == .connected && transport.opens == 3 }
         stream.send(": connected")
         stream.send("")
-        await advanceKeepingAlive(stream, 10)
+        await advanceKeepingAlive(stream, 30) // held one keepalive
         stream.send(": reconnect")
         stream.send("")
         stream.finish()
@@ -425,6 +425,9 @@ final class RealtimeClientTests: XCTestCase {
         XCTAssertEqual(client.handovers, 1)
         XCTAssertEqual(client.maxOpenStreams, 2, "never more than two of this client's streams (the per-user cap is 3)")
         XCTAssertEqual(client.status, .connected)
+        await waitUntil { self.clock.pending >= 2 }
+        clock.advance(2.5)
+        await settle()
         XCTAssertEqual(reconciles, 0, "no gap: the old stream was live until the new one was")
         // The new stream arms its own next handover (remaining capped at the 900 s lifetime, minus the 90 s lead).
         await waitUntil { self.clock.requested.filter { $0 == 810 }.count == 2 }
@@ -508,15 +511,63 @@ final class RealtimeClientTests: XCTestCase {
         XCTAssertEqual(transport.refreshes, 0, "the server's close at exp and the ordinary reconnect take over")
     }
 
-    func testAClockFarAheadNeverTriggersAnEarlyRefresh() async {
-        // A device clock 14 min ahead: every token looks almost expired, so no handover is armed at all.
-        let streams = (0..<4).map { _ in FakeEventStream() }
-        let transport = FakeRealtimeTransport(streams.map { .stream($0, expiry: Self.expiry(remaining: 60)) })
+    func testAClockAheadRefreshesAtMostOncePerHalfLifetime() async {
+        // A device clock 10 min ahead: every fresh token looks 300 s from expiry.
+        let streams = (0..<3).map { _ in FakeEventStream() }
+        let transport = FakeRealtimeTransport([
+            .stream(streams[0], expiry: Self.expiry(remaining: 300)), // opened at 0 s
+            .stream(streams[1], expiry: Self.expiry(remaining: 510)), // opened at 210 s: again 300 s left
+            .stream(streams[2]),
+        ])
         let client = makeRealtime(transport, random: 0.5)
         await start(client)
         await waitUntil { client.status == .connected }
-        await advanceKeepingAlive(streams[0], 300)
-        XCTAssertEqual(transport.refreshes, 0)
+        // First handover at 300 − 90 = 210 s.
+        await advanceKeepingAlive(streams[0], 210)
+        await waitUntil { transport.opens == 2 }
+        streams[1].send(": connected")
+        streams[1].send("")
+        await waitUntil { client.handovers == 1 }
+        // The next stream again looks 300 s from expiry, but the next refresh waits half a lifetime (450 s) after the last.
+        await advanceKeepingAlive(streams[1], 440)
+        XCTAssertEqual(transport.refreshes, 1, "never sooner than half a token lifetime after the last refresh-ahead")
+        await advanceKeepingAlive(streams[1], 20)
+        await waitUntil { transport.refreshes == 2 }
+    }
+
+    func testOldStreamEndingWhileTheNewOneIsSilentFinishesBoth() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let third = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .stream(second), .stream(third)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 810)
+        await waitUntil { transport.opens == 2 && client.openStreams == 2 }
+        first.finish() // the old stream ends before the new one said anything
+        await waitUntil { client.status == .waiting && second.isTerminated }
+        XCTAssertEqual(client.openStreams, 0)
+        XCTAssertEqual(client.handovers, 0)
+        second.send(": connected") // too late: never promoted
+        second.send("")
+        await settle()
+        XCTAssertEqual(client.handovers, 0)
+        XCTAssertLessThanOrEqual(client.maxOpenStreams, 2)
+    }
+
+    func testBackgroundDuringAHandoverClosesBothStreams() async {
+        let first = FakeEventStream()
+        let second = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(first, expiry: Self.expiry()), .stream(second)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 2 }
+        await advanceKeepingAlive(first, 810)
+        await waitUntil { transport.opens == 2 && client.openStreams == 2 }
+        client.setForeground(false)
+        await waitUntil { first.isTerminated && second.isTerminated && client.openStreams == 0 }
+        XCTAssertEqual(client.status, .idle)
     }
 
     func testAQuietOldStreamAtHandoverReconciles() async {
@@ -531,7 +582,7 @@ final class RealtimeClientTests: XCTestCase {
         await waitUntil { transport.opens == 2 }
         second.send(": connected")
         second.send("")
-        await waitUntil { first.isTerminated && client.handovers == 1 }
+        await waitUntil { first.isTerminated && client.handovers == 1 && self.clock.pending == 2 }
         clock.advance(2)
         await waitUntil { self.reconciles == 1 }
     }
@@ -758,16 +809,17 @@ final class RealtimeClientTests: XCTestCase {
             if (request.url?.path ?? "").hasSuffix("/auth/refresh") { return .fixture("auth_refresh") }
             return .empty(204)
         }
-        try await client.refreshAccessTokenAhead()
+        try await client.refreshAccessTokenAhead(unlessNewerThan: .distantPast)
         XCTAssertEqual(URLProtocolStub.server.requests(to: "/auth/refresh").count, 1, "the existing refresh, through SessionGate's single flight")
         XCTAssertEqual(tokens.accessToken(), "access-token-2")
     }
 
     func testRefreshAheadSkipsWhenTheStoredTokenIsAlreadyFresh() async throws {
         let (client, tokens) = makeClient()
-        try tokens.store(accessToken: Self.jwt(exp: Date().timeIntervalSince1970 + 3600, iat: Date().timeIntervalSince1970), refreshToken: "R")
+        // The stored token (exp 2_000_000_900) was already rotated past the stream's (exp 2_000_000_000).
+        try tokens.store(accessToken: Self.jwt(exp: 2_000_000_900, iat: 2_000_000_000), refreshToken: "R")
         URLProtocolStub.server.setHandler { _ in .empty(204) }
-        try await client.refreshAccessTokenAhead()
+        try await client.refreshAccessTokenAhead(unlessNewerThan: Date(timeIntervalSince1970: 2_000_000_000))
         XCTAssertEqual(URLProtocolStub.server.requests(to: "/auth/refresh").count, 0)
     }
 
@@ -776,7 +828,7 @@ final class RealtimeClientTests: XCTestCase {
         try tokens.store(accessToken: "OLD", refreshToken: "R")
         URLProtocolStub.server.setHandler { _ in .json(401, #"{"statusCode":401,"message":"Unauthorized"}"#) }
         do {
-            try await client.refreshAccessTokenAhead()
+            try await client.refreshAccessTokenAhead(unlessNewerThan: .distantPast)
             XCTFail("expected the session to end")
         } catch {
             XCTAssertEqual((error as? APIError)?.endsSession, true)

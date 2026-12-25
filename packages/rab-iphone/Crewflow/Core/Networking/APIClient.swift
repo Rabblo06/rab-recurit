@@ -329,18 +329,20 @@ public final class APIClient: @unchecked Sendable {
     /// same refresh token). Nothing about the refresh itself changes: same
     /// endpoint, same request, same rotation.
     ///
-    /// - Already refreshed meanwhile (the stored token outlives `freshFor`
-    ///   seconds): returns without a request.
+    /// - Already refreshed meanwhile (the stored token expires later than
+    ///   `unlessNewerThan`, the stream's own token): returns without a
+    ///   request. Compares two server-issued `exp` values, never the device
+    ///   clock.
     /// - Rejected refresh (401/403): the session ends through the usual
     ///   expiry path and this throws `.unauthorized` — signed out stays
     ///   signed out.
     /// - A different identity meanwhile: `.sessionChanged`.
     /// - Timeouts / 5xx: thrown, the session untouched (as for every refresh).
-    public func refreshAccessTokenAhead(freshFor: TimeInterval = 300) async throws {
+    public func refreshAccessTokenAhead(unlessNewerThan streamTokenExpiresAt: Date) async throws {
         let generation = await gate.generation
         let bearer = tokens.accessToken()
         guard bearer != nil else { throw APIError.unauthorized(message: APIMessages.sessionExpired) }
-        if let expiry = AccessTokenExpiry.read(bearer), expiry.expiresAt.timeIntervalSinceNow > freshFor { return }
+        if let expiry = AccessTokenExpiry.read(bearer), expiry.expiresAt > streamTokenExpiresAt { return }
         let refreshed = try await refreshAccessToken(presented: bearer)
         guard await gate.isCurrent(generation) else { throw APIError.sessionChanged }
         if refreshed { return }

@@ -6,9 +6,11 @@ import Foundation
 protocol RealtimeTransport: Sendable {
     func open() async throws -> EventStreamResponse
     /// R2: refresh the access token ahead of its expiry through the existing
-    /// single-flight refresh. Throws `.unauthorized` when the session ended
-    /// (already signed out), `.sessionChanged`, or a transport error.
-    func refreshAhead() async throws
+    /// single-flight refresh, unless the stored token already outlives the
+    /// stream's (`streamTokenExpiresAt`: it was rotated meanwhile). Throws
+    /// `.unauthorized` when the session ended (already signed out),
+    /// `.sessionChanged`, or a transport error.
+    func refreshAhead(streamTokenExpiresAt: Date) async throws
 }
 
 struct APIRealtimeTransport: RealtimeTransport {
@@ -19,8 +21,8 @@ struct APIRealtimeTransport: RealtimeTransport {
         try await api.openEventStream(Self.path)
     }
 
-    func refreshAhead() async throws {
-        try await api.refreshAccessTokenAhead()
+    func refreshAhead(streamTokenExpiresAt: Date) async throws {
+        try await api.refreshAccessTokenAhead(unlessNewerThan: streamTokenExpiresAt)
     }
 }
 
@@ -93,8 +95,10 @@ final class RealtimeClient: ObservableObject {
         var firstRetrySpread: TimeInterval = 10
         /// R3: `onReconnect` runs after a uniform 0–this delay.
         var reconcileSpread: TimeInterval = 2
-        /// A `: reconnect` resets the backoff only on a stream up this long.
-        var plannedCloseMinimumUptime: TimeInterval = 5
+        /// A `: reconnect` resets the backoff only on a stream up this long
+        /// (one keepalive): a server writing it on every short stream cannot
+        /// hold the backoff down.
+        var plannedCloseMinimumUptime: TimeInterval = 25
         /// Every Retry-After is clamped to this range.
         var minRetryAfter: TimeInterval = 1
         var maxRetryAfter: TimeInterval = 300
@@ -392,7 +396,7 @@ final class RealtimeClient: ObservableObject {
                         firstLine = nil
                         callback()
                     }
-                    if Self.isPlannedClose(line), current - stream.connectedAt >= minimumUptime {
+                    if RealtimeClient.isPlannedClose(line), current - stream.connectedAt >= minimumUptime {
                         stream.plannedClose = true
                     }
                     if let event = parser.feed(line) { self.receive(event) }
@@ -443,6 +447,8 @@ final class RealtimeClient: ObservableObject {
                     return nil
                 }
                 handovers += 1
+                // The handover chain counts as one sustained connection.
+                if now() - stream.connectedAt >= configuration.sustainedConnection { attempt = 0 }
                 stream = replacement
                 continue
             }
@@ -480,7 +486,7 @@ final class RealtimeClient: ObservableObject {
     /// it would be too soon (see `minimumHandoverDelay`).
     private func scheduleHandover(from stream: LiveStream) -> Task<Void, Never>? {
         guard let expiry = stream.response.tokenExpiry else { return nil }
-        let lifetime = expiry.lifetime > 0 ? expiry.lifetime : configuration.defaultTokenLifetime
+        let lifetime = min(expiry.lifetime > 0 ? expiry.lifetime : configuration.defaultTokenLifetime, 24 * 3600)
         let lead = configuration.handoverLeadMin + random() * (configuration.handoverLeadMax - configuration.handoverLeadMin)
         let remaining = min(expiry.expiresAt.timeIntervalSince(wallNow()), lifetime)
         var delay = remaining - lead
@@ -492,10 +498,12 @@ final class RealtimeClient: ObservableObject {
         if let last = lastHandoverAttempt {
             delay = max(delay, last + lifetime / 2 - now())
         }
+        // Bounded, whatever the token claims (a later close is always safe).
+        let wait = min(delay, 24 * 3600)
         let sleeper = self.sleeper
         return Task { @MainActor [weak self] in
             do {
-                try await sleeper(delay)
+                try await sleeper(wait)
             } catch {
                 return
             }
@@ -507,7 +515,7 @@ final class RealtimeClient: ObservableObject {
         guard canConnect, !current.ended, !Task.isCancelled else { return }
         lastHandoverAttempt = now()
         do {
-            try await transport.refreshAhead()
+            try await transport.refreshAhead(streamTokenExpiresAt: current.response.tokenExpiry?.expiresAt ?? .distantPast)
         } catch {
             guard !Task.isCancelled else { return }
             if Self.endsSession(error) {

@@ -210,7 +210,7 @@ final class FakeRealtimeTransport: RealtimeTransport, @unchecked Sendable {
         return refreshResults.isEmpty ? nil : refreshResults.removeFirst()
     }
 
-    func refreshAhead() async throws {
+    func refreshAhead(streamTokenExpiresAt: Date) async throws {
         if let error = nextRefresh() { throw error }
     }
 
