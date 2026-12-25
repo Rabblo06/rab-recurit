@@ -20,8 +20,10 @@ import {
 /**
  * Settings → Apps and its Custom → Logic functions (owner prompt 2026-12-25). be-core: storage, CRUD, versioning, owner
  * checks and the Apps inventory. be-runner adds `runner/` (the parser and allow-list interpreter, no JavaScript is ever
- * evaluated) and be-exec `execution/` (test and invoke, throttles, the AI tool hook) — both consume the contract and
- * LOGIC_FUNCTION_REPOSITORY / LogicFunctionAccessService exported here.
+ * evaluated) and be-exec the run side in Twenty's layout — `logic-function-executor/`, `logic-function-execution-throttle/`,
+ * `logic-function-permission/`, `logic-function-drivers/`, `logic-function-trigger/` and `logic-function-tool-provider/`
+ * (test and invoke, throttles, the AI tool hook). Both consume the contract and LOGIC_FUNCTION_REPOSITORY /
+ * LogicFunctionAccessService exported here.
  */
 @Module({
   imports: [AuthModule, AiCoreModule, LogicFunctionRunnerModule],

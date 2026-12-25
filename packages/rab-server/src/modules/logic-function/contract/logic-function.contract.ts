@@ -3,7 +3,11 @@
  * Types and constants only: no behaviour, no Nest providers, no I/O. A change after publication is announced to every lane
  * with the diff (plan-docs/apps-fn-BACKEND-SPLIT.md, "Contracts").
  *
- * Owner: be-core (`modules/logic-function/` except `runner/` and `execution/`).
+ * Owner: be-core — the record itself (`logic-function.module.ts`, `contract/`, `entities/`, `dto/`, `controllers/`,
+ * `services/`, `constants/`, `exceptions/`), `logic-function-permission/policies/` and
+ * `logic-function-trigger/services/logic-function-trigger-settings.ts`. be-runner owns `runner/`; be-exec owns the run side
+ * (`logic-function-executor/`, `logic-function-execution-throttle/`, `logic-function-permission/` except `policies/`,
+ * `logic-function-drivers/`, `logic-function-tool-provider/`, `logic-function-trigger/constants/`).
  *
  * Transport: REST under `rest/v1`, like every other Crewflow module (no GraphQL). Web console only (`@ManagerApplication`).
  * Every route sits behind `JwtAuthGuard` + `LogicFunctionAccessGuard` (layer 1) and the service repeats the same checks
