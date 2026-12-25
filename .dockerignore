@@ -38,3 +38,34 @@ packages/rab-docs
 **/test-results
 **/playwright-report
 **/*.tsbuildinfo
+
+# §6f: the build context carries only what the image build reads. The build stage copies the four packages the server
+# build compiles (rab-shared, rab-emails, rab-server, rab-worker) plus nx.json and tsconfig.base.json; the deps and
+# worker-modules stages copy the root manifests, .yarn and EVERY workspace's package.json (`yarn install --immutable` and
+# `yarn workspaces focus` need each workspace manifest to match the lockfile); the other stages bind-mount or copy named
+# files under packages/rab-docker/rab. Nothing else is read, so nothing else is sent:
+# - the apps and sites that are not in this image (rab-mobile and rab-docs are excluded above);
+packages/rab-iphone
+packages/rab-website
+packages/rab-readme
+packages/rab-edge
+# - the workspaces the image does not build: their sources go, their package.json stays (the lockfile check above);
+packages/rab-front/*
+!packages/rab-front/package.json
+packages/rab-e2e-testing/*
+!packages/rab-e2e-testing/package.json
+packages/rab-ui/*
+!packages/rab-ui/package.json
+packages/rab-utils/*
+!packages/rab-utils/package.json
+# - local build output the build stage would otherwise copy and build on top of (CI checkouts never have it);
+**/dist-cjs
+**/dist-esm
+# - repository documentation, CI and repository tooling (no image stage reads any of it).
+docs
+*.md
+.github
+tools
+skills-lock.json
+.coderabbit.yaml
+.gitleaksignore

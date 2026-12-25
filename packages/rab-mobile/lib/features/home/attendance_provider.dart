@@ -8,6 +8,7 @@ import '../../core/api/attendance_messages.dart';
 import '../../core/models/attendance.dart';
 import '../../core/models/offer.dart';
 import '../../core/polling/keyset_pages.dart';
+import '../../core/polling/recent_read.dart';
 import '../../core/services/location_service.dart';
 import '../../core/offline_sync/offline_entry.dart';
 import '../../core/offline_sync/offline_messages.dart';
@@ -21,8 +22,14 @@ import 'shift_team_member.dart';
 /// called, e.g. on app resume) — this is what makes the live timer survive
 /// an app kill/reopen without resetting to `00:00:00`.
 class AttendanceProvider extends ChangeNotifier {
-  AttendanceProvider(this._api, {OfflineSyncController? offline})
-    : _offline = offline {
+  /// [clock]: the monotonic clock of the M2 reuse window (tests only).
+  AttendanceProvider(
+    this._api, {
+    OfflineSyncController? offline,
+    Duration Function()? clock,
+  }) : _offline = offline,
+       _recentHistory = RecentRead(_api, clock: clock),
+       _recentTeam = RecentRead(_api, clock: clock) {
     // M4: once the server acknowledges saved punches, re-read the real attendance (server timer, history).
     offline?.onApplied = _onOfflineApplied;
     refreshActive();
@@ -30,6 +37,7 @@ class AttendanceProvider extends ChangeNotifier {
 
   void _onOfflineApplied() {
     if (_disposed) return;
+    _forgetRecent();
     unawaited(refreshActive(silent: true));
     unawaited(loadHistory(silent: true));
   }
@@ -50,19 +58,65 @@ class AttendanceProvider extends ChangeNotifier {
       active?.shiftId ?? _offline?.pendingClockInShiftId;
 
   /// [background]: the Teams screen's timer refresh (`X-Crewflow-Background`).
+  ///
+  /// [reuseRecent] (owner M2: the clock screen opening): the team of
+  /// [shiftId] read less than 10 s ago is returned without a request (see
+  /// [RecentRead]). Every other read is sent, and stops that reuse.
   Future<List<ShiftTeamMember>> loadTeam(
     String shiftId, {
     bool background = false,
+    bool reuseRecent = false,
   }) async {
-    final rows =
-        await _api.get(
-              '/attendance/me/shift/${Uri.encodeComponent(shiftId)}/team',
-              background: background,
-            )
-            as List<dynamic>;
-    return rows
+    final cached = _team;
+    if (reuseRecent) {
+      if (cached != null && cached.shiftId == shiftId) {
+        if (_recentTeam.isFresh) return List.of(cached.rows);
+      }
+    } else {
+      _recentTeam.invalidate();
+    }
+    // Other people's rows are kept only while they may be reused.
+    if (!_recentTeam.isFresh) _team = null;
+    final ticket = _recentTeam.begin();
+    final List<dynamic> response;
+    try {
+      response =
+          await _api.get(
+                '/attendance/me/shift/${Uri.encodeComponent(shiftId)}/team',
+                background: background,
+              )
+              as List<dynamic>;
+    } catch (_) {
+      _recentTeam.invalidate();
+      _team = null;
+      rethrow;
+    }
+    final rows = response
         .map((row) => ShiftTeamMember.fromJson(row as Map<String, dynamic>))
         .toList();
+    if (!_disposed && _recentTeam.loaded(ticket)) {
+      _team = (shiftId: shiftId, rows: List.unmodifiable(rows));
+    }
+    return rows;
+  }
+
+  /// Owner M2: when the history and the last team read were just loaded
+  /// (memory only, gone with this provider at sign-out or a user switch).
+  /// [_team] (other people's names and times) is kept only until the next
+  /// team read, any attendance read or action, or sign-out, whichever is
+  /// first, and is reused only within the window.
+  final RecentRead _recentHistory;
+  final RecentRead _recentTeam;
+  ({String shiftId, List<ShiftTeamMember> rows})? _team;
+
+  /// The person's own attendance action (check-in, clock-in/out, also one
+  /// only saved on this phone) or its result: nothing read before it is
+  /// reused. Its POST already does this ([ApiClient.writeGeneration]); this
+  /// also covers a punch saved offline, which sends nothing.
+  void _forgetRecent() {
+    _recentHistory.invalidate();
+    _recentTeam.invalidate();
+    _team = null;
   }
 
   AttendanceSummary? active;
@@ -293,6 +347,7 @@ class AttendanceProvider extends ChangeNotifier {
     if (_rejectFix(location)) return false;
     isBusy = true;
     lastQueued = null;
+    _forgetRecent();
     notifyListeners();
     final attempt = _offlineAttempt(shiftId);
     try {
@@ -365,6 +420,10 @@ class AttendanceProvider extends ChangeNotifier {
     bool joinInFlight = false,
     bool afterInFlight = false,
   }) {
+    // M2: any attendance re-read (an event, a notification tap's reconcile,
+    // a poll, pull-to-refresh) means the team read just now may be stale.
+    _recentTeam.invalidate();
+    _team = null;
     final inFlight = _activeRead;
     if (joinInFlight && inFlight != null) return _settled(inFlight);
     // Background callers only: the person's own read always sends its own.
@@ -467,13 +526,25 @@ class AttendanceProvider extends ChangeNotifier {
   /// whole history was walked this session, only the first page is read and
   /// merged in (same ids replaced, older rows kept, server order).
   /// [afterInFlight] (a realtime event): one read after the read in flight.
+  ///
+  /// [reuseRecent] (owner M2: a screen opening, a tab switch): when the
+  /// history was just loaded (less than 10 s ago, nothing written or
+  /// invalidated since; see [RecentRead]) no request is sent. Every other call
+  /// (pull-to-refresh, after an action, a realtime event, resume) reads as
+  /// before and stops that reuse until its own read is applied.
   Future<void> loadHistory({
     bool silent = false,
     bool background = false,
     bool joinInFlight = false,
     bool afterInFlight = false,
     bool full = false,
+    bool reuseRecent = false,
   }) {
+    if (reuseRecent && !full) {
+      if (_recentHistory.isFresh) return Future<void>.value();
+    } else {
+      _recentHistory.invalidate();
+    }
     final inFlight = _historyRead;
     if (joinInFlight && inFlight != null) return inFlight;
     // Background callers only: the person's own read always sends its own.
@@ -493,8 +564,9 @@ class AttendanceProvider extends ChangeNotifier {
       isLoadingHistory = true;
       notifyListeners();
     }
+    final ticket = _recentHistory.begin();
     late final Future<void> read;
-    read = _readHistory(sequence, background: background, full: walk)
+    read = _readHistory(sequence, ticket, background: background, full: walk)
         .whenComplete(() {
           if (identical(_historyRead, read)) _historyRead = null;
         });
@@ -503,7 +575,8 @@ class AttendanceProvider extends ChangeNotifier {
   }
 
   Future<void> _readHistory(
-    int sequence, {
+    int sequence,
+    RecentReadTicket ticket, {
     required bool background,
     required bool full,
   }) async {
@@ -531,8 +604,10 @@ class AttendanceProvider extends ChangeNotifier {
         history = page.complete ? fresh : mergeHistory(history, fresh);
       }
       historyLoadError = null;
+      _recentHistory.loaded(ticket);
     } catch (_) {
       if (_disposed || sequence != _historySequence) return;
+      _recentHistory.invalidate();
       historyLoadError = 'Could not check completed shifts. Please try again.';
       // Leave the previous list in place on a transient failure.
     } finally {
@@ -578,6 +653,7 @@ class AttendanceProvider extends ChangeNotifier {
     if (_rejectFix(location)) return false;
     isBusy = true;
     lastQueued = null;
+    _forgetRecent();
     notifyListeners();
     final attempt = _offlineAttempt(shiftId);
     try {
@@ -637,6 +713,7 @@ class AttendanceProvider extends ChangeNotifier {
     if (_rejectFix(location)) return false;
     isBusy = true;
     lastQueued = null;
+    _forgetRecent();
     notifyListeners();
     final shiftId = clockOutShiftId;
     final attempt = _offlineAttempt(shiftId);
@@ -742,6 +819,7 @@ class AttendanceProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _forgetRecent();
     if (_offline?.onApplied == _onOfflineApplied) _offline?.onApplied = null;
     stopGeofenceMonitoring();
     super.dispose();

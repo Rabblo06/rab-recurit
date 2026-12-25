@@ -67,7 +67,7 @@ import {
   isRemoteDatabaseHost,
 } from '../../deployment-identity/deployment-identity';
 import { unmarkedProductionRefusal } from '../../deployment-identity/unmarked-production-endpoints';
-import { runtimeEnvRefusal } from './never-in-runtime-env';
+import { retiredRuntimeEnvWarning, runtimeEnvRefusal } from './never-in-runtime-env';
 import { checkRuntimeLogin, RuntimeDbConfigError, runtimeDbConfigProblems } from '../../owner-login/runtime-db-config';
 
 export const RUNTIME_ENV_VAR = 'RAB_RUNTIME_ENV';
@@ -384,6 +384,9 @@ export function readRuntimeDotenvValues(filePath?: string): Record<string, strin
   return readDotenvFilesValues([path.join(process.cwd(), '.env'), ...nxDotenvPaths()]);
 }
 
+/** One-URL plan §3.4: the retired-settings warning is logged once per process (see assertRuntimeDatabaseIdentity). */
+let retiredWarningLogged = false;
+
 /**
  * Called first in the API, Worker and Provisioner bootstrap, before any listener starts, any job
  * is consumed, or any provisioning cycle runs. Throws RuntimeDbError on any mismatch. The caller
@@ -400,6 +403,14 @@ export async function assertRuntimeDatabaseIdentity(
   if (loginWarning) {
     // eslint-disable-next-line no-console
     console.warn(`[runtime-db-guard] WARNING process=${processName}: ${loginWarning}`);
+  }
+  // One-URL plan §3.4: retired provisioner switches / timings are ignored with ONE warning line (names only, never a value).
+  // Once per process: the Worker retries this step while it waits for the database.
+  const retiredWarning = processName === 'provisioner' || retiredWarningLogged ? null : retiredRuntimeEnvWarning(env, processName);
+  if (retiredWarning) {
+    retiredWarningLogged = true;
+    // eslint-disable-next-line no-console
+    console.warn(`[runtime-db-guard] WARNING ${retiredWarning}`);
   }
   const appProbe = await probeRuntimeIdentity(resolved.pg, 'primary', {
     env,

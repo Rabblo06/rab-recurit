@@ -147,9 +147,11 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        context.read<AttendanceProvider>().loadHistory();
+        // Owner M2: opening the screen reuses a history or team loaded
+        // under 10 s ago (never one read before the person's own action).
+        context.read<AttendanceProvider>().loadHistory(reuseRecent: true);
         if (widget.teams && widget.offer != null) {
-          _loadTeam(widget.offer!.shiftId);
+          _loadTeam(widget.offer!.shiftId, reuseRecent: true);
         }
       }
     });
@@ -526,7 +528,14 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   /// One team read at a time. Rows already shown for this shift stay on
   /// screen while it loads and when it fails (only a first load shows the
   /// spinner or the error card). Returns the failure, if any, for the poller.
-  Future<Object?> _loadTeam(String shiftId, {bool background = false}) async {
+  ///
+  /// [reuseRecent]: the screen opening (owner M2, see
+  /// `AttendanceProvider.loadTeam`).
+  Future<Object?> _loadTeam(
+    String shiftId, {
+    bool background = false,
+    bool reuseRecent = false,
+  }) async {
     if (_teamLoading) return null;
     setState(() {
       if (_teamShiftId != shiftId) {
@@ -541,6 +550,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
       final rows = await context.read<AttendanceProvider>().loadTeam(
         shiftId,
         background: background,
+        reuseRecent: reuseRecent,
       );
       if (mounted && _teamShiftId == shiftId) {
         setState(() {
@@ -646,7 +656,8 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         selected != null && confirmed || live != null && selected != null;
     if (canTeam && _teamShiftId != selected.shiftId && !_teamLoading) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _loadTeam(selected.shiftId);
+        // The first team read of this screen (owner M2 reuse).
+        if (mounted) _loadTeam(selected.shiftId, reuseRecent: true);
       });
     }
     final busy = _busy || _confirming || attendance.isBusy;

@@ -230,6 +230,27 @@ class ApiClient {
   /// (and stop) when it changed, so nothing loaded under one identity is ever applied under another.
   int get sessionGeneration => _tokenGeneration;
 
+  /// Owner M2: bumped when every write (POST/PATCH/PUT) starts and again when it ends, success or not. A list read
+  /// that started before the latest bump, or while [writesInFlight] is not 0, may never be reused as "just loaded"
+  /// (`RecentRead`): the person's own action always gets a fresh read.
+  int get writeGeneration => _writeGeneration;
+  int _writeGeneration = 0;
+
+  /// Writes sent and not yet answered (or failed).
+  int get writesInFlight => _writesInFlight;
+  int _writesInFlight = 0;
+
+  Future<dynamic> _write(Future<dynamic> Function() send) async {
+    _writeGeneration++;
+    _writesInFlight++;
+    try {
+      return await send();
+    } finally {
+      _writesInFlight--;
+      _writeGeneration++;
+    }
+  }
+
   Future<String?> getAccessToken() => _storage.read(key: _accessTokenKey);
   Future<String?> getRefreshToken() => _storage.read(key: _refreshTokenKey);
 
@@ -335,6 +356,12 @@ class ApiClient {
     String path, {
     Map<String, dynamic>? body,
     Map<String, String>? headers,
+  }) => _write(() => _post(path, body: body, headers: headers));
+
+  Future<dynamic> _post(
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? headers,
   }) async {
     final unexpected = headers?.keys.where(
       (k) => !allowedExtraHeaders.contains(k),
@@ -384,9 +411,9 @@ class ApiClient {
     return _http.send(request).timeout(requestTimeout);
   }
   Future<dynamic> patch(String path, {Map<String, dynamic>? body}) =>
-      _request('PATCH', path, body: body);
+      _write(() => _request('PATCH', path, body: body));
   Future<dynamic> put(String path, {Map<String, dynamic>? body}) =>
-      _request('PUT', path, body: body);
+      _write(() => _request('PUT', path, body: body));
 
   Future<dynamic> _request(
     String method,
