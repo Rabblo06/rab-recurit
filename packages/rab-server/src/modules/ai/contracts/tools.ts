@@ -131,7 +131,10 @@ export interface AiToolRunContextV2 {
   mode: 'interactive' | 'agent';
 }
 
-/** One permitted read tool in the system prompt's "Tools you may use" block, name-sorted, byte-stable. */
+/**
+ * One permitted read tool in the system prompt's "Tools you may use" block, name-sorted, byte-stable. `summary` is fixed
+ * server text for a built-in tool, or the owner's own sanitised description for their custom `fn_*` tool.
+ */
 export interface AiToolCatalogueLine {
   name: string;
   summary: string;

@@ -25,7 +25,7 @@ export const AI_TOOL_STATEMENT_TIMEOUT_MS = AI_TOOL_LIMITS.statementTimeoutMs;
 export const AI_ACCESS_RECHECK_MS = AI_TOOL_LIMITS.accessRecheckMs;
 export const AI_ACCESS_FULL_RECHECK_MS = AI_TOOL_LIMITS.fullRecheckMs;
 export const AI_ACCESS_MAX_RECHECK_FAILURES = AI_TOOL_LIMITS.maxRecheckFailures;
-/** Description and catalogue summary bound (fixed server text). */
+/** Description and catalogue summary bound: a built-in tool's fixed server text, and a custom tool's owner-written summary. */
 export const AI_TOOL_MAX_DESCRIPTION_CHARS = AI_TOOL_LIMITS.maxDescriptionChars;
 export const AI_TOOL_MAX_SUGGESTIONS = AI_TOOL_LIMITS.maxSuggestions;
 /**

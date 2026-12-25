@@ -81,8 +81,10 @@ export function learnedToolOf(def: AiToolDefinition): AiLearnedTool {
 export const AI_TOOL_CATALOGUE_HEADER = 'Tools you may use (call learn_tools with up to 5 of these names to see their arguments, then execute_tool with {"name", "args"}; no other tool exists):';
 
 /**
- * The catalogue block: one `- name: summary` line per PERMITTED read tool, name-sorted, fixed server text only (rule 5.2:
- * no record data in the system prompt) — byte-stable for a given permission set (Phase 7 prompt caching).
+ * The catalogue block: one `- name: summary` line per PERMITTED read tool, name-sorted, no record data (rule 5.2) —
+ * byte-stable for a given permission set and set of the user's own custom tools (Phase 7 prompt caching). A built-in
+ * tool's summary is fixed server text; a custom tool's (`fn_*`, Apps / logic functions) is its OWNER's own description,
+ * sanitised by its source, bounded by the registry, and listed only in that owner's turns.
  */
 export function renderToolCatalogue(catalogue: readonly AiToolCatalogueLine[]): string {
   const lines = [...catalogue].sort((a, b) => a.name.localeCompare(b.name)).map((l) => `- ${l.name}: ${l.summary}`);
