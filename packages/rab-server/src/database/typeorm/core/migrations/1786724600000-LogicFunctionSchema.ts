@@ -36,8 +36,10 @@ import { withCrewflowCoreCreate } from '../core-schema-create-scope';
  *       SELECT  organisation = core.current_org() AND workspace = core.current_workspace() AND owner = core.current_uid()
  *               — private per owner: another member of the same workspace reads 0 rows, counts included;
  *       INSERT  the same AND core.ai_actor_eligible() (CEO or CURRENT Initial Manager, the predicate on every AI insert);
- *       UPDATE  USING the same owner predicate; WITH CHECK the owner predicate AND core.ai_actor_eligible() (no row can be
- *               moved to another owner, workspace or organisation, and a user who lost AI eligibility cannot change one);
+ *       UPDATE  USING the same owner predicate AND deleted_at IS NULL (a soft-deleted row is never updated again, so it cannot
+ *               be restored); WITH CHECK the owner predicate AND core.ai_actor_eligible() (no row can be moved to another
+ *               owner, workspace or organisation, and a user who lost AI eligibility cannot change one; the soft delete of a
+ *               LIVE row passes, since WITH CHECK does not look at deleted_at);
  *       DELETE  no policy and no grant (soft delete is an UPDATE).
  *
  * Grants to `crewflow_app` (least privilege): SELECT; INSERT on the eleven writable columns (never id, version,
@@ -136,7 +138,7 @@ export class LogicFunctionSchema1786724600000 implements MigrationInterface {
     await runner.query(`CREATE POLICY logic_function_owner_select ON core.logic_function FOR SELECT USING (${OWNER});`);
     await runner.query(`CREATE POLICY logic_function_owner_insert ON core.logic_function FOR INSERT WITH CHECK (${OWNER} AND core.ai_actor_eligible());`);
     await runner.query(
-      `CREATE POLICY logic_function_owner_update ON core.logic_function FOR UPDATE USING (${OWNER}) WITH CHECK (${OWNER} AND core.ai_actor_eligible());`,
+      `CREATE POLICY logic_function_owner_update ON core.logic_function FOR UPDATE USING (${OWNER} AND deleted_at IS NULL) WITH CHECK (${OWNER} AND core.ai_actor_eligible());`,
     );
 
     await runner.query(`GRANT SELECT ON core.logic_function TO crewflow_app;`);

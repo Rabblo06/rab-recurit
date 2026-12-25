@@ -129,6 +129,29 @@ describeIfDb('core.logic_function RLS (integration)', () => {
     expect(await admin.query(`SELECT count(*)::int AS n FROM core.logic_function WHERE id = $1`, [id])).toEqual([{ n: 1 }]);
   });
 
+  it('a soft-deleted row is never updated again (USING deleted_at IS NULL): it cannot be restored; a live row still soft-deletes', async () => {
+    const a = await ceo('lf-rls-restore');
+    const [{ id }] = await as(a, (m) => insert(m, a));
+    // The owner's own soft delete of a LIVE row passes (WITH CHECK does not look at deleted_at).
+    const deleted = (await as(a, (m) => m.query(`UPDATE core.logic_function SET deleted_at = now(), version = version + 1 WHERE id = $1 RETURNING version`, [id]))) as [
+      Array<{ version: number }>,
+      number,
+    ];
+    expect(deleted[1]).toBe(1);
+    // A direct restore, or any other change, of the deleted row matches nothing for the runtime: 0 rows, no error.
+    for (const sql of [
+      `UPDATE core.logic_function SET deleted_at = NULL WHERE id = $1`,
+      `UPDATE core.logic_function SET deleted_at = NULL, version = version + 1, updated_at = now() WHERE id = $1`,
+      `UPDATE core.logic_function SET description = 'changed after delete' WHERE id = $1`,
+    ]) {
+      const result = (await as(a, (m) => m.query(sql, [id]))) as [unknown[], number];
+      expect({ sql, affected: result[1] }).toEqual({ sql, affected: 0 });
+    }
+    expect(await admin.query(`SELECT deleted_at IS NOT NULL AS deleted, version, description FROM core.logic_function WHERE id = $1`, [id])).toEqual([
+      { deleted: true, version: 2, description: '' },
+    ]);
+  });
+
   it('the CHECKs: timeout 1..900, deleted functions are never AI tools, one live name per owner', async () => {
     const a = await ceo('lf-rls-checks');
     for (const timeout of [0, 901]) await expect(as(a, (m) => insert(m, a, { timeout }))).rejects.toThrow(/logic_function_timeout_check/);
