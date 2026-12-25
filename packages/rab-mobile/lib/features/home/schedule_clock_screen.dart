@@ -191,8 +191,14 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   /// reconcile; a time boundary passes false so the read starts after it.
   /// [background]: an automatic read (the boundary timer, the resume refresh)
   /// is background traffic and never slides the session idle window (Phase
-  /// C1, owner I1).
-  Future<void> _refresh({bool join = true, bool background = false}) async =>
+  /// C1, owner I1). Only a background read shares the attendance reads in
+  /// flight (F4): the person's own refresh always sends its own, unmarked.
+  /// [full]: pull-to-refresh walks the whole history again (owner M5).
+  Future<void> _refresh({
+    bool join = true,
+    bool background = false,
+    bool full = false,
+  }) async =>
       Future.wait([
         context.read<OffersProvider>().load(
           silent: true,
@@ -202,10 +208,13 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         context.read<AttendanceProvider>().refreshActive(
           silent: true,
           background: background,
+          joinInFlight: join && background,
         ),
         context.read<AttendanceProvider>().loadHistory(
           silent: true,
           background: background,
+          joinInFlight: join && background,
+          full: full,
         ),
       ]);
 
@@ -882,7 +891,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         Expanded(
           child: CrewRefreshIndicator(
             onRefresh: () async {
-              await _refresh();
+              await _refresh(full: true);
               if (selected != null) await _loadTeam(selected.shiftId);
             },
             child: ListView(

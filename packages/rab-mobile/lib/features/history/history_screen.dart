@@ -40,8 +40,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
     });
   }
 
+  // Pull-to-refresh walks the whole history again (owner M5).
   Future<void> _refresh() => Future.wait([
-    context.read<AttendanceProvider>().loadHistory(),
+    context.read<AttendanceProvider>().loadHistory(full: true),
     context.read<OffersProvider>().refresh(),
   ]);
   Future<void> _dates() async {

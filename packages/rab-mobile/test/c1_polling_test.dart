@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/offer.dart';
+import 'package:rab_staff/core/polling/keyset_pages.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/core/widgets/crew_spinner.dart';
 import 'package:rab_staff/features/calendar/calendar_screen.dart';
@@ -206,6 +207,8 @@ class _Server {
                   'data': [offer(0)],
                   'nextCursor': null,
                 };
+        case '/attendance/clock-out':
+          body = {...attendance(0), 'status': 'clocked_out'};
         case '/attendance/me/active':
           body = {
             'attendance': activeAtArrival,
@@ -1070,6 +1073,410 @@ void main() {
       attendance.dispose();
     },
   );
+
+  // Audit F4: one shared in-flight read for automatic callers; the person's
+  // own reads are never shared, queued or marked.
+  group('F4 shared attendance reads', () {
+    List<_Request> reads(_Server server, String path, int from) =>
+        server.since(from).where((r) => r.path == path).toList();
+
+    testWidgets('automatic callers share the active read in flight', (
+      tester,
+    ) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final automatic = [
+        for (var i = 0; i < 4; i++)
+          attendance.refreshActive(
+            silent: true,
+            background: true,
+            joinInFlight: true,
+          ),
+      ];
+      await tester.pump();
+      final sent = reads(server, '/attendance/me/active', from);
+      expect(sent, hasLength(1), reason: 'timer, resume, realtime: one read');
+      expect(sent.single.background, '1');
+      server.gates.clear();
+      gate.complete();
+      await Future.wait(automatic);
+      // Nothing in flight any more: the next automatic call reads again.
+      await attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      expect(reads(server, '/attendance/me/active', from), hasLength(2));
+      attendance.dispose();
+    });
+
+    testWidgets("the person's refresh is never shared or held behind a slow "
+        'automatic read, and stays unmarked', (tester) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final slow = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      await tester.pump();
+      server.gates.clear();
+      // Pull-to-refresh: its own request, answered while the poll still hangs.
+      await attendance.refreshActive(silent: true);
+      final sent = reads(server, '/attendance/me/active', from);
+      expect(sent.map((r) => r.background), ['1', null]);
+      gate.complete();
+      await slow;
+      attendance.dispose();
+    });
+
+    testWidgets('automatic history callers share one read; the person\'s '
+        'read sends its own', (tester) async {
+      final server = _Server()
+        ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await attendance.loadHistory();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/history'] = Completer<void>();
+      final automatic = [
+        for (var i = 0; i < 3; i++)
+          attendance.loadHistory(
+            silent: true,
+            background: true,
+            joinInFlight: true,
+          ),
+      ];
+      await tester.pump();
+      expect(reads(server, '/attendance/me/history', from), hasLength(1));
+      server.gates.clear();
+      await attendance.loadHistory(silent: true);
+      expect(
+        reads(server, '/attendance/me/history', from).map((r) => r.background),
+        ['1', null],
+      );
+      gate.complete();
+      await Future.wait(automatic);
+      expect(attendance.history, hasLength(3));
+      attendance.dispose();
+    });
+
+    testWidgets('a slow history read never overwrites a newer one', (
+      tester,
+    ) async {
+      final server = _Server()..historyRows = [server0.attendance(0)];
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await attendance.loadHistory();
+      final gate = server.gates['/attendance/me/history'] = Completer<void>();
+      final slow = attendance.loadHistory(silent: true, background: true);
+      await tester.pump();
+      server.gates.clear();
+      server.historyRows = [server0.attendance(1), server0.attendance(0)];
+      await attendance.loadHistory(silent: true);
+      expect(attendance.history.map((a) => a.id), [
+        'attendance-1',
+        'attendance-0',
+      ]);
+      gate.complete();
+      await slow;
+      expect(attendance.history.map((a) => a.id), [
+        'attendance-1',
+        'attendance-0',
+      ], reason: 'stale read dropped');
+      attendance.dispose();
+    });
+  });
+
+  group('F4 review: freshness after actions and events', () {
+    List<_Request> activeReads(_Server server, int from) => server
+        .since(from)
+        .where((r) => r.path == '/attendance/me/active')
+        .toList();
+
+    testWidgets('a clock-out drops the active read in flight: it neither '
+        'applies nor is joined', (tester) async {
+      final server = _Server()
+        ..activeAttendance = {
+          ...server0.attendance(0),
+          'status': 'clocked_in',
+          'clockOutAt': null,
+        };
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      expect(attendance.active?.isOpen, isTrue);
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final stale = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      ); // answered as "still clocked in"
+      await tester.pump();
+      server.gates.clear();
+      server.activeAttendance = null;
+      expect(await attendance.clockOut(qrToken: 'qr'), isTrue);
+      expect(attendance.active, isNull);
+      final from = server.log.length;
+      await attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      expect(activeReads(server, from), hasLength(1), reason: 'a new read');
+      gate.complete();
+      await stale;
+      expect(attendance.active, isNull, reason: 'the old read never applies');
+      expect(attendance.isLoadingActive, isFalse);
+      attendance.dispose();
+    });
+
+    testWidgets('realtime events during a read get one read after it; a '
+        'burst costs at most two', (tester) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final poll = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      await tester.pump();
+      final events = [
+        for (var i = 0; i < 5; i++)
+          attendance.refreshActive(
+            silent: true,
+            background: true,
+            afterInFlight: true,
+          ),
+      ];
+      await tester.pump();
+      expect(activeReads(server, from), hasLength(1));
+      server.gates.clear();
+      gate.complete();
+      await poll;
+      await Future.wait(events);
+      final sent = activeReads(server, from);
+      expect(sent, hasLength(2), reason: 'the poll, then one trailing read');
+      expect(sent.every((r) => r.background == '1'), isTrue);
+      attendance.dispose();
+    });
+
+    testWidgets("afterInFlight never makes the person's read share a "
+        'trailing one: it sends its own, unmarked', (tester) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final poll = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      await tester.pump();
+      server.gates.clear();
+      await attendance.refreshActive(silent: true, afterInFlight: true);
+      expect(activeReads(server, from).map((r) => r.background), ['1', null]);
+      gate.complete();
+      await poll;
+      attendance.dispose();
+    });
+
+    testWidgets('a joined poll waits for the read that superseded it', (
+      tester,
+    ) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final first = server.gates['/attendance/me/active'] = Completer<void>();
+      final starter = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      await tester.pump();
+      final second = server.gates['/attendance/me/active'] = Completer<void>();
+      final user = attendance.refreshActive(silent: true);
+      await tester.pump();
+      var settled = false;
+      final joined = attendance
+          .refreshActive(silent: true, background: true, joinInFlight: true)
+          .then((_) => settled = true);
+      first.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(settled, isFalse, reason: 'the applied read is still in flight');
+      server.gates.clear();
+      second.complete();
+      await user;
+      await joined;
+      await starter;
+      expect(settled, isTrue);
+      attendance.dispose();
+    });
+
+    testWidgets('a full walk superseded by a later read is still a full walk', (
+      tester,
+    ) async {
+      final server = _Server()
+        ..historyRows = [for (var i = 0; i < 203; i++) server0.attendance(i)];
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await attendance.loadHistory();
+      final gate = server.gates['/attendance/me/history'] = Completer<void>();
+      final pull = attendance.loadHistory(full: true);
+      await tester.pump();
+      server.gates.clear();
+      final from = server.log.length;
+      await attendance.loadHistory(silent: true);
+      expect(
+        server
+            .since(from)
+            .where((r) => r.path == '/attendance/me/history')
+            .map((r) => r.query),
+        ['limit=200', 'limit=200&cursor=200'],
+      );
+      gate.complete();
+      await pull;
+      expect(attendance.history, hasLength(203));
+      attendance.dispose();
+    });
+
+    test('first page on an older server: a 400 falls back to one legacy '
+        'call', () async {
+      final requests = <String>[];
+      final api = ApiClient(
+        httpClient: MockClient((r) async {
+          requests.add(r.url.query);
+          if (r.url.query.isNotEmpty) {
+            return http.Response('{"message":["property limit"]}', 400);
+          }
+          return http.Response(jsonEncode([server0.attendance(0)]), 200);
+        }),
+      );
+      final page = await fetchFirstKeysetPage(
+        api,
+        '/attendance/me/history',
+        limit: 200,
+      );
+      expect(requests, ['limit=200', '']);
+      expect(page.complete, isTrue);
+      expect(page.rows, hasLength(1));
+    });
+  });
+
+  // Owner M5: the first read of a session walks every page; later ordinary
+  // reads take the first page and merge; pull-to-refresh walks again.
+  group('M5 history first page and merge', () {
+    List<String> historyReads(_Server server, int from) => server
+        .since(from)
+        .where((r) => r.path == '/attendance/me/history')
+        .map((r) => r.query)
+        .toList();
+
+    test(
+      'the first read of a session is a full walk, even when automatic',
+      () async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 203; i++) server0.attendance(i)];
+        final attendance = AttendanceProvider(server.api);
+        await attendance.loadHistory(
+          silent: true,
+          background: true,
+          joinInFlight: true,
+        );
+        expect(historyReads(server, 0), ['limit=200', 'limit=200&cursor=200']);
+        expect(attendance.history, hasLength(203));
+        attendance.dispose();
+      },
+    );
+
+    test(
+      'after it, a read takes the first page only and merges it in',
+      () async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 203; i++) server0.attendance(i)];
+        final attendance = AttendanceProvider(server.api);
+        await attendance.loadHistory();
+        // A new shift on top, and the newest row approved since.
+        server.historyRows = [
+          {...server0.attendance(0), 'id': 'attendance-new', 'shiftId': 'new'},
+          {...server0.attendance(0), 'status': 'disputed'},
+          for (var i = 1; i < 203; i++) server0.attendance(i),
+        ]..first['clockInAt'] = server0.base.toIso8601String();
+        var from = server.log.length;
+        await attendance.loadHistory(silent: true, background: true);
+        expect(historyReads(server, from), ['limit=200']);
+        expect(attendance.history, hasLength(204));
+        expect(attendance.history.first.id, 'attendance-new');
+        expect(
+          attendance.history.firstWhere((a) => a.id == 'attendance-0').status,
+          'disputed',
+        );
+        expect(
+          attendance.history.last.id,
+          'attendance-202',
+          reason: 'rows beyond the first page are kept, in server order',
+        );
+
+        // Pull-to-refresh walks every page again (and drops what is gone).
+        server.historyRows = [
+          for (var i = 0; i < 202; i++) server0.attendance(i),
+        ];
+        from = server.log.length;
+        await attendance.loadHistory(full: true);
+        expect(historyReads(server, from), [
+          'limit=200',
+          'limit=200&cursor=200',
+        ]);
+        expect(attendance.history, hasLength(202));
+        attendance.dispose();
+      },
+    );
+
+    test('a first page that is the whole list replaces it', () async {
+      final server = _Server()
+        ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+      final attendance = AttendanceProvider(server.api);
+      await attendance.loadHistory();
+      server.historyRows = [server0.attendance(0)];
+      final from = server.log.length;
+      await attendance.loadHistory(silent: true);
+      expect(historyReads(server, from), ['limit=200']);
+      expect(attendance.history.map((a) => a.id), ['attendance-0']);
+      attendance.dispose();
+    });
+
+    test(
+      'an older server (bare array shorter than a page) replaces the list',
+      () async {
+        final server = _Server()
+          ..historyRows = [for (var i = 0; i < 3; i++) server0.attendance(i)];
+        final attendance = AttendanceProvider(server.api);
+        await attendance.loadHistory();
+        server.legacyHistory = true;
+        final from = server.log.length;
+        await attendance.loadHistory(silent: true);
+        expect(historyReads(server, from), ['limit=200']);
+        expect(attendance.history, hasLength(3));
+        attendance.dispose();
+      },
+    );
+  });
 
   group('History paging', () {
     test('walks every keyset page until nextCursor is null', () async {

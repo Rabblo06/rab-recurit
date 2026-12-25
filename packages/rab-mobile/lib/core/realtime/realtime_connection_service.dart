@@ -405,11 +405,23 @@ class RealtimeConnectionService extends ChangeNotifier
           unawaited(_offers?.load(silent: true, background: background));
         case RealtimeRefresh.attendance:
           unawaited(
-            _attendance?.refreshActive(silent: true, background: background),
+            _attendance?.refreshActive(
+              silent: true,
+              background: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
+            ),
           );
         case RealtimeRefresh.history:
           unawaited(
-            _attendance?.loadHistory(silent: true, background: background),
+            _attendance?.loadHistory(
+              silent: true,
+              background: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
+            ),
           );
         case RealtimeRefresh.venueManager:
           unawaited(
