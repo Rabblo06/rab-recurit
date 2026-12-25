@@ -271,6 +271,15 @@ void main() {
     tester,
   ) async {
     await mount(tester, const Size(393, 852), completed: true);
+    // Audit F1: the History tab no longer loads the attendance history at
+    // sign-in. This offer has no server `presentation` (the current server
+    // always sends one), so Home falls back to a history another screen has
+    // loaded (History, the clock screen, pull-to-refresh).
+    await tester
+        .element(find.byType(AppShell))
+        .read<AttendanceProvider>()
+        .loadHistory(silent: true);
+    await tester.pumpAndSettle();
     // The owner's December home has no inline Clock in / Clock out action:
     // only a "Clock in/out" entry to the clock screen, which applies the
     // server's attendance state. Home must still never offer either action.
