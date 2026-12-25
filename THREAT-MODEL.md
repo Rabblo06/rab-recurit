@@ -15601,8 +15601,9 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - a duplicate name → 409 NAME_TAKEN (live rows only);
   - moving a row to another owner, workspace or organisation → 42501 permission denied. This comes from the column
     grant on crewflow_app, and from the BEFORE UPDATE grant-parity trigger under the owner login. The RLS WITH CHECK
-    backs both up. There is no DELETE grant or policy for the runtime, and the BEFORE DELETE parity trigger refuses
-    DELETE under the owner login;
+    backs both up. There is no DELETE grant or policy for the runtime. Under the owner login (which inherits crewflow's
+    DELETE and TRUNCATE), the per-STATEMENT BEFORE DELETE and BEFORE TRUNCATE parity triggers refuse both with 42501,
+    even when RLS leaves no row. Without them, TRUNCATE would wipe every tenant's rows, because RLS never filters it;
   - a hard delete of the owner user or of the workspace → refused while a function row exists (FKs ON DELETE RESTRICT;
     retention: never delete automatically);
   - the Apps inventory never counts another user's private functions. Permission flags and roles need `ROLE_VIEW` in
@@ -15619,13 +15620,14 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **Residual (recorded, not a trade-off):** dead rows don't count toward the 50-per-owner limit, so one owner can grow
   them (at most about 33 KB each) at the write throttle's pace.
 - **Security trade-offs:** none. The earlier "no grant-parity trigger" trade-off is withdrawn: the migration attaches
-  `_logic_function_grant_parity_update` and `_delete` (the ReportExport1786723410000 pattern).
+  `_logic_function_grant_parity_update` (per row, with an allow-list), plus `_delete` and `_truncate` (per statement,
+  at the levels the canonical `grant-parity-guard-sql.ts` generates).
 - **SQL:** one new migration:
   - a precondition that refuses to run without the parity guard;
   - the table, with 9 CHECKs and RESTRICT FKs;
   - 3 indexes;
   - owner crewflow;
-  - the 2 parity triggers;
+  - the 3 parity triggers;
   - ENABLE + FORCE RLS and 3 policies;
   - column-level grants;
   - a post-condition.
