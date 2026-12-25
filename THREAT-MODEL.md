@@ -15562,3 +15562,57 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
+
+## 2026-12-25 — Settings → Apps and New function: private logic-function storage, CRUD and the Apps inventory (owner prompt docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md; branch feat/apps-be-core; SQL pending owner review in plan-docs/apps-fn-SQL-DRAFT.md)
+
+- **What:** the new tenant table `core.logic_function` (migration LogicFunctionSchema1786724600000), with
+  `GET/POST /rest/v1/logic-functions` and `GET/PATCH/DELETE /rest/v1/logic-functions/:id` (owner-only CRUD,
+  optimistic version, confirmed soft delete). It also adds `GET /rest/v1/apps`, `/apps/standard` and `/apps/custom`
+  (counts and lists of the caller's resources). Storage only: nothing here executes a function. Trigger settings are
+  stored INERT: no route, schedule, listener or job reads them. `source` is never evaluated as JavaScript (be-runner
+  owns the expression interpreter).
+- **Actor → action → consequence covered:**
+  - another member of the same workspace (even a CEO) lists, reads, counts, searches, updates or deletes someone's
+    function → 404 / zero rows / zero count. RLS on organisation + workspace + owner, the same predicate in every WHERE,
+    and the service re-reads only the actor's rows;
+  - another workspace or organisation → the same;
+  - with no tenant context bound → zero rows and refused writes;
+  - a restricted role, a missing `ai.use`, a non-eligible user (not the CEO or current Initial Manager), the AI switch
+    off at the platform or org, an inspection session or a missing workspace → 404 `LOGIC_FUNCTION_NOT_AVAILABLE`
+    (uniform, so it does not confirm the feature or the row). This is checked by the guard AND in the service, inside
+    the same transaction (`ai.use` re-read from the DB plus `core.ai_actor_eligible()`), and by the RLS INSERT and
+    UPDATE WITH CHECK (`core.ai_actor_eligible()`). A role revoked mid-session takes effect on the next request;
+  - a body carrying `organisationId`, `workspaceId`, `ownerUserId`, `id`, `version`, `status`, `deletedAt` or
+    `createdAt` → 400 (`forbidNonWhitelisted`). Fields are mapped explicitly and never spread;
+  - a timeout of 0, 901, 1.5, null or a string → 400 `LOGIC_FUNCTION_TIMEOUT_INVALID`, also on a direct service call;
+    the DB CHECK enforces 1..900 too;
+  - an oversized or malformed source, guided spec, triggers or AI parameters, a control character in the source, or an
+    unknown nested key → 400. The DB CHECKs bound each to 16 KiB / 8 KiB / 10 parameters;
+  - concurrent creates racing past the 50-per-owner limit → serialised by a per-owner transaction advisory lock;
+  - a stale save → 409 VERSION_CONFLICT;
+  - a duplicate name → 409 NAME_TAKEN (live rows only);
+  - moving a row to another owner, workspace or organisation → impossible (no UPDATE grant on those columns; WITH CHECK).
+    No DELETE grant or policy for the runtime;
+  - the Apps inventory never counts another user's private functions. Permission flags and roles need `ROLE_VIEW` in
+    the same transaction, otherwise `not_permitted`. AI skill and tool counts go through the existing AI gates.
+    Views, view fields, page layouts and page-layout tabs are reported as `not_in_crewflow`; no count is invented.
+- **Audit:** `logic_function.created` / `updated` / `deleted` (be-core) and `tested` / `executed` (be-exec). Each row
+  holds the actor, workspace, function id, version, outcome (and the changed field names on update), and never the
+  source, name, description, inputs or outputs. The five actions are classified NOT_SHIPPED; the frozen outbox list
+  is unchanged.
+- **OWNER-PENDING ASSUMPTION (permissions):** a function is private to its owner. Create, edit, test and run need
+  the existing AI gates, and there is no new permission flag.
+- **Owner questions:** retention of soft-deleted rows (today they go only with the user or workspace cascade); the
+  50-per-owner limit and the write throttle (20 per minute) are resource bounds, not product rules.
+- **SECURITY TRADE-OFF:** no owner-login grant-parity trigger on the new table. Under the owner login the runtime
+  could hard-delete or rewrite id / created_at of the CALLER'S OWN rows only; FORCE RLS still binds organisation +
+  workspace + owner. Recorded in the SQL draft for veto.
+- **SQL:** one new migration (table, 10 CHECKs, 3 indexes, owner crewflow, ENABLE + FORCE RLS, 3 policies,
+  column-level grants, post-condition). No existing object changed. Pending the owner's review.
+- **Tests:**
+  - `logic-function.service.spec.ts`, `logic-function-access.spec.ts`, `logic-function-validation.spec.ts`,
+    `logic-function.repository.spec.ts`, `logic-function-migration.spec.ts` and `apps-inventory.service.spec.ts`
+    (unit, mocks): the denials above;
+  - `logic-function-rls.integration.spec.ts` (real PostgreSQL; written, not yet run, because no test database was
+    approved): zero rows without context, for another member and for another organisation; no owner move; no DELETE;
+    the CHECKs; a non-eligible user cannot write.

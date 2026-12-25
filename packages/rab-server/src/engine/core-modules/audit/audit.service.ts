@@ -407,6 +407,16 @@ export const AuditAction = {
   AI_SKILL_ACTIVATED: 'ai.skill_activated',
   AI_SKILL_DEACTIVATED: 'ai.skill_deactivated',
   /**
+   * Settings → Apps → Custom → Logic functions (modules/logic-function): the OWNER created, edited, (soft-)deleted, tested
+   * or ran (AI tool) one of their private functions. Metadata ONLY: functionId, workspaceId, version, outcome (+ for
+   * tested / executed: trigger, durationMs, errorCode). NEVER the source, name, description, inputs, outputs or model text.
+   */
+  LOGIC_FUNCTION_CREATED: 'logic_function.created',
+  LOGIC_FUNCTION_UPDATED: 'logic_function.updated',
+  LOGIC_FUNCTION_DELETED: 'logic_function.deleted',
+  LOGIC_FUNCTION_TESTED: 'logic_function.tested',
+  LOGIC_FUNCTION_EXECUTED: 'logic_function.executed',
+  /**
    * C1 / CD-4 (p4 merge): the CEO set, replaced or cleared the workspace instructions. Metadata: contentLength,
    * contentSha256, previousContentSha256, cleared, reason. NEVER the instruction text.
    */
