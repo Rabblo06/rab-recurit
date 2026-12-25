@@ -32,6 +32,11 @@ class NotificationsProvider extends ChangeNotifier {
 
   /// Owner M2: when the inbox list was just loaded (memory only).
   final RecentRead _recent;
+
+  /// Only the most recently started list read is applied: an older one
+  /// finishing last (a push arrival's read overtaken by the one after mark
+  /// read) never puts the older list back.
+  int _loadSequence = 0;
   bool _disposed = false;
 
   List<NotificationItem> notifications = [];
@@ -52,23 +57,28 @@ class NotificationsProvider extends ChangeNotifier {
       _recent.invalidate();
     }
     final ticket = _recent.begin();
+    final sequence = ++_loadSequence;
     isLoading = true;
     notifyListeners();
     try {
       final data =
           await _api.get('/notifications', background: background)
               as List<dynamic>;
+      if (sequence != _loadSequence) return;
       notifications = data
           .map((e) => NotificationItem.fromJson(e as Map<String, dynamic>))
           .toList();
       unreadCount = notifications.where((n) => n.isUnread).length;
       _recent.loaded(ticket);
     } catch (_) {
+      if (sequence != _loadSequence) return;
       _recent.invalidate();
       rethrow;
     } finally {
-      isLoading = false;
-      notifyListeners();
+      if (sequence == _loadSequence) {
+        isLoading = false;
+        notifyListeners();
+      }
     }
   }
 

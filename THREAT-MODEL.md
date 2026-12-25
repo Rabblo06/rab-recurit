@@ -15512,3 +15512,37 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **Residual:** a browser back/forward navigation is not DOM input; a read it sends while an automatic refresh is in
   flight is marked (fails toward a shorter session). Static assets (lazy route chunks) are not API requests and never
   touch the session.
+
+## 2026-12-25 — Android M2: a just-loaded list is reused for 10 s, never after the person's own action (owner M2, audit D2; branch perf/android-m2-list-reuse; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only. No new request, route or header; the change only SKIPS some repeat GETs.
+  `core/polling/recent_read.dart` (`RecentRead`) holds a stamp, never rows; the rows stay in the existing per-user
+  providers, in memory only (owner M10), disposed with the keyed signed-in subtree on sign-out or a user switch.
+- **What changed:** a screen opening or a tab switch (`reuseRecent: true`) shows the copy already in memory when it was
+  read less than 10 s ago: staff history (History tab, clock screen), the shift team (clock and Teams screens), the
+  notifications inbox, and Venue Manager Sent Shifts (coming back to the screen, re-selecting a tab). Every other read
+  (pull-to-refresh, the follow-up of an action, resume, timers, realtime events, push arrivals) is sent exactly as before.
+- **Threats and controls:**
+  - *The person sees a state from before their own action (accept, decline, check-in, clock-in/out, submit, mark read,
+    any Venue Manager change):* `ApiClient.writeGeneration` changes when every POST/PATCH/PUT starts and ends, success
+    or not; a copy whose read started before the latest change, or while a write is still in flight, is never reused.
+    Attendance actions also drop the stamps explicitly (covers a punch only saved on the phone). The fresh read that
+    follows an action may itself be reused for 10 s (owner question Q31; built as "never answer from a copy older than
+    the action").
+  - *Data from one identity shown to another:* a stamp is valid only under the `sessionGeneration` it was taken in
+    (every sign-out bumps it), on top of the providers being per user.
+  - *A list changed by someone else:* a realtime event naming the list (attendance, history, `notification.created`, a
+    changed unread count, any Venue Manager event) invalidates it; at worst the person sees a copy up to 10 s old, as
+    they would have just before.
+  - *Stretching the window:* age is measured from when the read STARTED, on a monotonic clock AND the wall clock, so
+    neither a device-clock change nor time asleep extends it; a failed read, a 403 (Venue Manager lists cleared) and an
+    older response overtaking a newer one all stop the reuse.
+  - *Other people's rows kept longer:* the cached shift team (names, shift times of colleagues) lives in the attendance
+    provider until the next team or attendance read, an action, or sign-out, instead of only while the screen is open.
+    Memory only.
+- **Tests:** `test/m2_recent_reuse_test.dart` (reuse under 10 s, a read at 10 s, never after an action or across a write
+  in flight, pull-to-refresh fresh, realtime events, failed reads, out-of-order responses, wall clock, sign-out, screen
+  re-mounts, Venue Manager 403).
+- **Security trade-off (vetoable):** for up to 10 s after a read, a screen opened again can show data that changed on the
+  server through someone else's action when no realtime event reached the phone (realtime is off in production today).
+  This is the owner's M2 decision; the person's own actions are never affected.

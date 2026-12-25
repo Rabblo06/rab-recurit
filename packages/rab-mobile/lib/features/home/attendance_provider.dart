@@ -88,6 +88,7 @@ class AttendanceProvider extends ChangeNotifier {
               as List<dynamic>;
     } catch (_) {
       _recentTeam.invalidate();
+      _team = null;
       rethrow;
     }
     final rows = response
@@ -101,6 +102,9 @@ class AttendanceProvider extends ChangeNotifier {
 
   /// Owner M2: when the history and the last team read were just loaded
   /// (memory only, gone with this provider at sign-out or a user switch).
+  /// [_team] (other people's names and times) is kept only until the next
+  /// team read, any attendance read or action, or sign-out, whichever is
+  /// first, and is reused only within the window.
   final RecentRead _recentHistory;
   final RecentRead _recentTeam;
   ({String shiftId, List<ShiftTeamMember> rows})? _team;
@@ -416,11 +420,10 @@ class AttendanceProvider extends ChangeNotifier {
     bool joinInFlight = false,
     bool afterInFlight = false,
   }) {
-    // M2: an event about attendance: the team read just now may be stale.
-    if (afterInFlight) {
-      _recentTeam.invalidate();
-      _team = null;
-    }
+    // M2: any attendance re-read (an event, a notification tap's reconcile,
+    // a poll, pull-to-refresh) means the team read just now may be stale.
+    _recentTeam.invalidate();
+    _team = null;
     final inFlight = _activeRead;
     if (joinInFlight && inFlight != null) return _settled(inFlight);
     // Background callers only: the person's own read always sends its own.

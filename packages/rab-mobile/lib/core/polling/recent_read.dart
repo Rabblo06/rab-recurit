@@ -12,11 +12,13 @@ import '../api/api_client.dart';
 ///
 /// A copy counts as just loaded ([isFresh]) only while ALL of these hold:
 /// - the read that produced it STARTED less than [window] ago, on a monotonic
-///   clock (a changed device clock can never stretch it);
+///   clock AND on the wall clock: a changed device clock can never stretch it,
+///   and time the phone spent asleep (which a monotonic clock may not count)
+///   still ends it;
 /// - no write (POST/PATCH/PUT) went through the session's client since that
-///   read started ([ApiClient.writeGeneration]), so the person's own action
-///   (accept, decline, check-in, clock-in/out, submit, mark read, ...) is never
-///   answered from a copy read before or during it;
+///   read started, and none is in flight now ([ApiClient.writeGeneration]), so
+///   the person's own action (accept, decline, check-in, clock-in/out, submit,
+///   mark read, ...) is never answered from a copy read before or during it;
 /// - the session is the same ([ApiClient.sessionGeneration]: sign-out, user or
 ///   organisation switch);
 /// - nothing called [invalidate] since that read started: a realtime event
@@ -26,14 +28,20 @@ import '../api/api_client.dart';
 /// Only callers that ask for it reuse ([isFresh]); every other read is sent as
 /// before.
 class RecentRead {
-  RecentRead(this._api, {Duration Function()? clock})
-    : _clock = clock ?? _monotonicNow;
+  /// [clock] (monotonic) and [wallClock]: injectable for tests only.
+  RecentRead(
+    this._api, {
+    Duration Function()? clock,
+    DateTime Function()? wallClock,
+  }) : _clock = clock ?? _monotonicNow,
+       _wallClock = wallClock ?? DateTime.now;
 
   /// Owner M2: 10 s.
   static const window = Duration(seconds: 10);
 
   final ApiClient _api;
   final Duration Function() _clock;
+  final DateTime Function() _wallClock;
   int _epoch = 0;
   int _sequence = 0;
   RecentReadTicket? _stamp;
@@ -41,6 +49,7 @@ class RecentRead {
   /// Taken right before a read is sent.
   RecentReadTicket begin() => RecentReadTicket._(
     at: _clock(),
+    wallAt: _wallClock(),
     session: _api.sessionGeneration,
     writes: _api.writeGeneration,
     epoch: _epoch,
@@ -49,10 +58,15 @@ class RecentRead {
 
   /// The read [ticket] began was applied. Returns false (and stamps nothing)
   /// when it was invalidated meanwhile or a newer read was already stamped.
+  /// In the second case the caller may just have applied rows OLDER than the
+  /// stamped ones, so the reuse stops altogether.
   bool loaded(RecentReadTicket ticket) {
     if (ticket.epoch != _epoch) return false;
     final stamp = _stamp;
-    if (stamp != null && stamp.sequence > ticket.sequence) return false;
+    if (stamp != null && stamp.sequence > ticket.sequence) {
+      invalidate();
+      return false;
+    }
     _stamp = ticket;
     return true;
   }
@@ -69,12 +83,17 @@ class RecentRead {
     final stamp = _stamp;
     if (stamp == null) return false;
     final age = _clock() - stamp.at;
+    final wallAge = _wallClock().difference(stamp.wallAt);
+    final writes = _api.writeGeneration;
     final fresh =
         stamp.epoch == _epoch &&
         stamp.session == _api.sessionGeneration &&
-        stamp.writes == _api.writeGeneration &&
+        stamp.writes == writes &&
+        writes.isEven && // no write in flight
         !age.isNegative &&
-        age < window;
+        age < window &&
+        !wallAge.isNegative &&
+        wallAge < window;
     if (!fresh) _stamp = null;
     return fresh;
   }
@@ -84,12 +103,14 @@ class RecentRead {
 class RecentReadTicket {
   const RecentReadTicket._({
     required this.at,
+    required this.wallAt,
     required this.session,
     required this.writes,
     required this.epoch,
     required this.sequence,
   });
   final Duration at;
+  final DateTime wallAt;
   final int session;
   final int writes;
   final int epoch;

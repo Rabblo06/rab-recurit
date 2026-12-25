@@ -45,7 +45,7 @@ DateTime clockTestNow() {
 }
 
 class _TestAttendance extends AttendanceProvider {
-  _TestAttendance(super.api);
+  _TestAttendance(super.api, {super.clock});
   @override
   DateTime? get trustedNow => serverNow;
 }
@@ -227,7 +227,13 @@ void main() {
         providers: [
           ChangeNotifierProvider(create: (_) => OffersProvider(f.api)),
           ChangeNotifierProvider<AttendanceProvider>(
-            create: (_) => _TestAttendance(f.api),
+            // M2's 10 s reuse window follows the test's fake time.
+            create: (_) => _TestAttendance(
+              f.api,
+              clock: () => Duration(
+                microseconds: tester.binding.clock.now().microsecondsSinceEpoch,
+              ),
+            ),
           ),
         ],
         child: MaterialApp(

@@ -27,7 +27,10 @@ class _Server {
   final log = <String>[];
   final Map<String, Completer<void>> gates = {};
   final Set<String> failing = {};
+  final Set<String> forbidden = {};
+  bool emptyHistory = false;
   int unread = 1;
+  bool firstUnread = true;
   DateTime base = DateTime.utc(2026, 10, 1, 12);
 
   Map<String, dynamic> attendance(int i, {String status = 'approved'}) => {
@@ -69,13 +72,16 @@ class _Server {
       if (failing.contains(path)) {
         return http.Response('{"message":"Unavailable"}', 503);
       }
+      if (forbidden.contains(path)) {
+        return http.Response('{"message":"Forbidden"}', 403);
+      }
       Object? body;
       switch (path) {
         case '/attendance/me/active':
           body = {'attendance': null, 'serverNow': base.toIso8601String()};
         case '/attendance/me/history':
           body = {
-            'data': [attendance(0), attendance(1)],
+            'data': emptyHistory ? <Object>[] : [attendance(0), attendance(1)],
             'nextCursor': null,
           };
         case '/attendance/clock-in':
@@ -93,7 +99,12 @@ class _Server {
             },
           ];
         case '/notifications':
-          body = [notification(0)];
+          body = [
+            {
+              ...notification(0),
+              if (!firstUnread) 'readAt': base.toIso8601String(),
+            },
+          ];
         case '/notifications/unread-count':
           body = {'count': unread};
         case '/offers/mine':
@@ -194,9 +205,39 @@ void main() {
       now += const Duration(seconds: 5);
       final newer = recent.begin();
       expect(recent.loaded(newer), isTrue);
+      // The caller may already have applied the older rows: no reuse at all.
       expect(recent.loaded(older), isFalse);
-      now += const Duration(seconds: 9);
-      expect(recent.isFresh, isTrue, reason: 'aged from the newer read');
+      expect(recent.isFresh, isFalse);
+    });
+
+    test('a write still in flight: never fresh, even for a read that ran '
+        'inside it', () async {
+      final server = _Server();
+      final recent = RecentRead(server.api, clock: clock);
+      final gate = server.gates['/offers/o-1/accept'] = Completer<void>();
+      final write = server.api.post('/offers/o-1/accept');
+      recent.loaded(recent.begin());
+      expect(recent.isFresh, isFalse, reason: 'the accept is still in flight');
+      gate.complete();
+      await write;
+      expect(recent.isFresh, isFalse);
+    });
+
+    test('the wall clock ends it too (a phone asleep; a device clock moved '
+        'back)', () {
+      var wall = DateTime.utc(2026, 12, 25, 9);
+      final recent = RecentRead(
+        _Server().api,
+        clock: clock,
+        wallClock: () => wall,
+      );
+      recent.loaded(recent.begin());
+      wall = wall.add(const Duration(minutes: 20)); // asleep: monotonic paused
+      expect(recent.isFresh, isFalse);
+      wall = DateTime.utc(2026, 12, 25, 9);
+      recent.loaded(recent.begin());
+      wall = wall.subtract(const Duration(hours: 1));
+      expect(recent.isFresh, isFalse, reason: 'device clock moved back');
     });
 
     test('sign-out (or a user/organisation switch) clears it', () async {
@@ -252,8 +293,13 @@ void main() {
       await attendance.clockOut(qrToken: 'qr');
       final afterAction = server.countPath(_history);
       expect(afterAction, before + 1, reason: 'clock-out re-reads history');
-      // The clock-out's own follow-up started after the POST ended; a read
-      // that started before it is never reused (see RecentRead tests).
+      // Its own follow-up read started after the POST ended: that one is
+      // fresh, never the copy read before the clock-out.
+      await attendance.loadHistory(reuseRecent: true);
+      expect(server.countPath(_history), afterAction);
+      await server.api.post('/attendance/clock-out', body: {'qrToken': 'qr'});
+      await attendance.loadHistory(reuseRecent: true);
+      expect(server.countPath(_history), afterAction + 1);
       attendance.dispose();
     });
 
@@ -364,6 +410,29 @@ void main() {
     });
   });
 
+  testWidgets('History tab opened on a reused EMPTY history shows the empty '
+      'state, never a spinner', (tester) async {
+    final server = _Server()..emptyHistory = true;
+    final attendance = AttendanceProvider(server.api, clock: clock);
+    final offers = OffersProvider(server.api);
+    await tester.pump();
+    await attendance.loadHistory(); // e.g. the clock screen, just now
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: attendance),
+          ChangeNotifierProvider.value(value: offers),
+        ],
+        child: MaterialApp(theme: buildLightTheme(), home: const HistoryScreen()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(server.countPath(_history), 1, reason: 'reused');
+    expect(find.text('No approved shifts yet'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   group('Shift team', () {
     const team = 'GET /attendance/me/shift/shift-1/team';
 
@@ -399,9 +468,14 @@ void main() {
       await attendance.loadTeam('shift-1', reuseRecent: true);
       expect(server.count(team), 5, reason: "the person's own action");
 
+      // A notification tap's reconcile (not marked, not afterInFlight).
+      await attendance.refreshActive(silent: true);
+      await attendance.loadTeam('shift-1', reuseRecent: true);
+      expect(server.count(team), 6, reason: 'attendance re-read');
+
       now += const Duration(seconds: 10);
       await attendance.loadTeam('shift-1', reuseRecent: true);
-      expect(server.count(team), 6, reason: '10 s');
+      expect(server.count(team), 7, reason: '10 s');
       attendance.dispose();
     });
   });
@@ -447,6 +521,31 @@ void main() {
         notifications.dispose();
       },
     );
+
+    testWidgets('a slow read finishing after the mark-read reload never puts '
+        'the older list back, and is never reused', (tester) async {
+      final server = _Server();
+      final notifications = NotificationsProvider(server.api, clock: clock);
+      await tester.pump();
+      final gate = server.gates['/notifications'] = Completer<void>();
+      final pushRead = notifications.load(background: true); // still unread
+      await tester.pump();
+      server.gates.clear();
+      server.firstUnread = false;
+      await notifications.markRead('n-0'); // POST, then its own read
+      expect(notifications.notifications.single.isUnread, isFalse);
+      gate.complete();
+      await pushRead;
+      expect(
+        notifications.notifications.single.isUnread,
+        isFalse,
+        reason: 'the older response is dropped',
+      );
+      final reads = server.count(list);
+      await notifications.load(reuseRecent: true);
+      expect(server.count(list), reads, reason: 'the newest read is reused');
+      notifications.dispose();
+    });
 
     testWidgets('NotificationsScreen re-opened within 10 s: no second read', (
       tester,
@@ -504,6 +603,24 @@ void main() {
       now += const Duration(seconds: 10);
       await provider.pollSentView(background: false, reuseRecent: true);
       expect(server.count(all), 3, reason: '10 s');
+      provider.dispose();
+    });
+
+    testWidgets('a 403 on the poll clears every list and the reuse', (
+      tester,
+    ) async {
+      final server = _Server();
+      final provider = await loaded(server);
+      server.forbidden.add('/shifts/sent');
+      await expectLater(provider.pollSentView(), throwsA(isA<ApiException>()));
+      expect(provider.sentShifts, isEmpty);
+      expect(provider.updatedAt, isNull);
+      server.forbidden.clear();
+      await provider.refresh();
+      final reads = server.count(all);
+      await server.api.clearTokens();
+      await provider.pollSentView(background: false, reuseRecent: true);
+      expect(server.count(all), reads + 1);
       provider.dispose();
     });
 
