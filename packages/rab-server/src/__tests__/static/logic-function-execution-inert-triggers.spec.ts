@@ -73,6 +73,13 @@ describe('logic-function execution: manual triggers inert, fences held (static)'
     expect(routesOf(LogicFunctionLookupsController)).toEqual([{ path: '/', method: RequestMethod.GET }]);
   });
 
+  it('the Worker entry module mounts no controller (no HTTP route in the Worker)', () => {
+    // Read as text: importing the module graph here would boot the environment validation.
+    const worker = sources.find((s) => s.file === path.join('logic-function-executor', 'logic-function-worker.module.ts'));
+    expect(worker?.text).toMatch(/LogicFunctionExecutionModule\.register\(\{[^}]*\],\s*http:\s*false\s*\}\)/);
+    expect(worker?.text).not.toMatch(/controllers\s*:/);
+  });
+
   it('only the AI tool trigger is live; the other four are Coming soon', () => {
     expect(LOGIC_FUNCTION_TRIGGER_AVAILABILITY).toEqual({ aiTool: 'live', http: 'coming_soon', cron: 'coming_soon', database: 'coming_soon', workflow: 'coming_soon' });
   });
