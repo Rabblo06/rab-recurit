@@ -348,6 +348,17 @@ export function validateUpdate(
   return { next, changed };
 }
 
+/**
+ * The guided name filter of an UNSAVED draft sent to Test (it never goes through validateCreate / validateUpdate): the
+ * same text rule as a saved guided spec (≤ 80 characters, no line break, control character or lone surrogate), the same
+ * 400 LOGIC_FUNCTION_INVALID with an INVALID_CHARACTERS problem on `guided.nameFilter`. Null or absent: nothing to check.
+ */
+export function assertDraftGuidedNameFilter(nameFilter: unknown): void {
+  if (nameFilter === null || nameFilter === undefined) return;
+  const p = new Problems();
+  if (!p.text('guided.nameFilter', nameFilter, LOGIC_FUNCTION_LIMITS.guidedNameFilterMaxChars)) throw new LogicFunctionInvalidException(p.list);
+}
+
 /** `?search=` of the list route: optional, ≤ 80 characters, no control characters; matched case-insensitively in code. */
 export function normaliseSearch(value: unknown): string | null {
   if (value === undefined || value === null || value === '') return null;

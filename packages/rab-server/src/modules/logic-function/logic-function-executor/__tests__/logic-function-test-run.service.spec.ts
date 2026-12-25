@@ -1,4 +1,5 @@
 import type { LogicFunctionRecord } from '../../contract/logic-function.contract';
+import { LogicFunctionInvalidException } from '../../exceptions/logic-function.exceptions';
 import { LogicFunctionNotAvailableException, LogicFunctionNotFoundException } from '../exceptions/execution.exceptions';
 import { LogicFunctionTestRunService } from '../services/logic-function-test-run.service';
 
@@ -40,6 +41,29 @@ describe('LogicFunctionTestRunService (the Test tab; the only place a manual tri
     const { service, runs } = make();
     await service.testDraft(ctx, { mode: 'code', source: 'x', guided: { lookup: 'find_shifts', limit: 5 }, timeoutSeconds: 10, input: '' } as never);
     expect((runs.execute.mock.calls[0] as unknown[])[1]).toMatchObject({ guided: null });
+  });
+
+  it.each([
+    ['a line break', 'River\nside'],
+    ['a control character', 'River\u0007'],
+    ['a line separator', 'River\u2028'],
+    ['a lone surrogate', 'River\ud800'],
+  ])('a guided draft whose name filter holds %s is a 400 INVALID_CHARACTERS (the saved-spec rule) and nothing runs', async (_label, nameFilter) => {
+    const { service, runs } = make();
+    const body = { mode: 'guided', guided: { lookup: 'find_shifts', dateFilter: 'today', nameFilter, limit: 5 }, timeoutSeconds: 10, input: '{}' } as never;
+    const error = await service.testDraft(ctx, body).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(LogicFunctionInvalidException);
+    expect((error as LogicFunctionInvalidException).getStatus()).toBe(400);
+    expect((error as LogicFunctionInvalidException).problems).toEqual([{ field: 'guided.nameFilter', code: 'INVALID_CHARACTERS', message: 'Remove line breaks and control characters.' }]);
+    expect(runs.execute).not.toHaveBeenCalled();
+  });
+
+  it('a guided draft with a plain (or no) name filter runs', async () => {
+    const { service, runs } = make();
+    for (const nameFilter of ['Riverside', null, undefined]) {
+      await service.testDraft(ctx, { mode: 'guided', guided: { lookup: 'find_shifts', dateFilter: 'today', nameFilter, limit: 5 }, timeoutSeconds: 10, input: '{}' } as never);
+    }
+    expect(runs.execute).toHaveBeenCalledTimes(3);
   });
 
   it("a saved test loads the caller's own function fresh, read-only, in the caller's tenant context, and runs the SAVED program", async () => {

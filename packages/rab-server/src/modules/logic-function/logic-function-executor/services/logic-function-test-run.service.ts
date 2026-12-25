@@ -4,6 +4,7 @@ import { AuthContext } from '../../../../engine/core-modules/tenant/auth-context
 import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
 import { aiTenantContext } from '../../../ai/services/ai-access.service';
 import { LOGIC_FUNCTION_REPOSITORY, LogicFunctionRepositoryPort } from '../../contract/logic-function.contract';
+import { assertDraftGuidedNameFilter } from '../../services/logic-function-validation';
 import type { TestDraftLogicFunctionDto, TestSavedLogicFunctionDto } from '../dto/test-run.dto';
 import { LogicFunctionNotAvailableException, LogicFunctionNotFoundException } from '../exceptions/execution.exceptions';
 import { LogicFunctionRunIds, LogicFunctionExecutorService, LogicFunctionRunView } from './logic-function-executor.service';
@@ -30,7 +31,10 @@ export class LogicFunctionTestRunService {
 
   async testDraft(ctx: AuthContext, body: TestDraftLogicFunctionDto, signal?: AbortSignal): Promise<LogicFunctionRunView> {
     const gate = await this.runs.gate(runIdsOf(ctx));
-    const program = { mode: body.mode, source: body.source ?? '', guided: body.mode === 'guided' ? (body.guided ?? null) : null, timeoutSeconds: body.timeoutSeconds };
+    const guided = body.mode === 'guided' ? (body.guided ?? null) : null;
+    // Layer 2, not only the DTO: the draft's free-text filter obeys the saved guided spec's character rule (400).
+    assertDraftGuidedNameFilter(guided?.nameFilter);
+    const program = { mode: body.mode, source: body.source ?? '', guided, timeoutSeconds: body.timeoutSeconds };
     return this.runs.execute(gate, program, { text: body.input }, { action: 'tested', trigger: 'test', functionId: null, version: null }, signal);
   }
 
