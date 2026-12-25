@@ -125,7 +125,8 @@ jobs:
                   if (run.get('head_repository') or {}).get('full_name') != repo:
                       continue
                   seen += 1
-                  jobs = api(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")['jobs']
+                  # filter=latest: the latest attempt of every job, including jobs carried over by "Re-run failed jobs".
+                  jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")['jobs']
                   for job in jobs:
                       if job['name'].endswith(suffix) and job.get('conclusion') == 'success':
                           found.append(f"{wf} {run['event']} run {run['html_url']} job '{job['name']}'")

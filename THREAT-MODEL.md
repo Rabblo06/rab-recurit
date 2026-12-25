@@ -15577,7 +15577,7 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     every PR.
   - push to `main` (`ci-e2e.yaml`), every night at 02:17 UTC and by hand (`ci-e2e-cross-browser.yaml`), and any PR
     labelled `e2e-all-browsers` (at once when the label is added, and on every later push): all four browser projects.
-    A nightly failure opens, or comments on, one issue labelled `e2e-cross-browser` with the failed spec names and the
+    A nightly that does not succeed (failure, timeout, cancellation) opens, or comments on, one issue labelled `e2e-cross-browser` with the failed spec names and the
     run link; that job holds only `issues: write`, checks nothing out and never opens a PR or changes code.
   - `publish-image.yaml` (new job `cross-browser-e2e`, required by `publish`): refuses to publish unless a successful
     `web-live (chromium, firefox, webkit)` job ran on the exact commit, in this repository's own push-to-main,
