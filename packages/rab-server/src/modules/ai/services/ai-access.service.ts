@@ -238,6 +238,34 @@ export class AiAccessService {
   }
 
   /**
+   * Apps / logic functions (be-exec): the gate of every logic-function RUN (a Test click and a saved AI tool call), re-read
+   * in a fresh short transaction each time — the same statements as `assertStillAllowed` (session, account, organisation,
+   * `ai.use` from the database, eligibility, the platform and organisation switches) but WITHOUT requiring a chat model to
+   * resolve: a manual Test calls no model, so a missing provider credential is reported truthfully (`provider`), never
+   * turned into a refusal or a fake success. Throws AiAccessRevokedError (callers answer the uniform 404). Returns the
+   * organisation's timezone (lookups use organisation-local days) and the chat provider state.
+   */
+  async assertFunctionRunAllowed(actor: AiActorIds): Promise<{ timezone: string; provider: 'available' | 'not_configured' | 'demo_data_only' }> {
+    if (!this.config.enabled) throw new AiAccessRevokedError('platform_disabled');
+    const ctx = aiTenantContext(actor);
+    return this.tenantContext.runInTenantContext(ctx, async (m) => {
+      try {
+        await this.sessionValidity.assertActiveReadOnly(m, { sid: actor.sessionId, userId: actor.userId, organisationId: actor.organisationId });
+      } catch {
+        throw new AiAccessRevokedError('session');
+      }
+      const timezone = await this.assertAccountAndOrganisation(m, actor.userId, actor.organisationId);
+      if (!(await this.permissions.userHasPermissionTx(m, ctx, PermissionFlag.AI_USE))) throw new AiAccessRevokedError('permission');
+      const facts = await this.readFacts(m, actor.organisationId);
+      if (!facts.eligible) throw new AiAccessRevokedError('eligibility');
+      if (!facts.organisationEnabled) throw new AiAccessRevokedError('organisation_disabled');
+      const chat = this.config.resolveChat(facts.policy, facts.levelPins, { synthetic: facts.synthetic });
+      const provider = !chat.ok ? 'not_configured' : realProviderPermitted(isRealProvider(chat.resolution.model), facts) ? 'available' : 'demo_data_only';
+      return { timezone, provider };
+    });
+  }
+
+  /**
    * AI Phase 3 access FINGERPRINT (docs/ai/PHASE3_TWENTY_PLAN.md §2.3, P3-D5; registered on Phase 2's 2 s heartbeat at 3w —
    * resolution X-10, never a second timer). ONE read-only statement in the user's own tenant context (crewflow_app, RLS
    * bound) folding everything that can change the user's AI authority without a re-login into one hash: the security

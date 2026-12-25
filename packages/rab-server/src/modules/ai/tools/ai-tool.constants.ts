@@ -28,6 +28,16 @@ export const AI_ACCESS_MAX_RECHECK_FAILURES = AI_TOOL_LIMITS.maxRecheckFailures;
 /** Description and catalogue summary bound (fixed server text). */
 export const AI_TOOL_MAX_DESCRIPTION_CHARS = AI_TOOL_LIMITS.maxDescriptionChars;
 export const AI_TOOL_MAX_SUGGESTIONS = AI_TOOL_LIMITS.maxSuggestions;
+/**
+ * Apps / logic functions (be-exec): the name prefix of every custom tool (a saved function its owner enabled as an AI
+ * tool). No built-in tool starts with it, so a custom tool can never shadow one; at most this many are offered per turn.
+ */
+export const AI_CUSTOM_TOOL_PREFIX = 'fn_';
+/** The fixed tool label of a custom tool in audit rows (`ai.tool_called` / `ai.tool_denied` / `learn_tools`): the function's own name is private. */
+export const AI_CUSTOM_TOOL_AUDIT_LABEL = 'custom_function';
+export const AI_MAX_CUSTOM_TOOLS_PER_TURN = 20;
+/** The one key a custom tool's result is wrapped under before the output guard (its own keys are the function's). */
+export const AI_CUSTOM_TOOL_RESULT_KEY = 'result';
 /** The name every non-permitted inner tool is recorded and streamed under (never the model's string). */
 export const AI_UNAVAILABLE_TOOL_NAME = 'unavailable_tool';
 /** Argument keys no tool input may declare (rule 7.1 / CLAUDE.md: tenant, identity, raw status and SQL never come from the model). */
