@@ -172,6 +172,9 @@ jobs:
               - 'packages/rab-e2e-testing/**'
               - 'packages/rab-docs/tools/web/**'
               - '.github/workflows/ci-e2e.yaml'
+              # Plan §6g: the web-live job's body (called by ci-e2e.yaml) and the nightly that also calls it.
+              - '.github/workflows/e2e-web-live.yaml'
+              - '.github/workflows/ci-e2e-cross-browser.yaml'
               - '.github/workflows/changed-files.yaml'
               - '.github/actions/**'
               # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
