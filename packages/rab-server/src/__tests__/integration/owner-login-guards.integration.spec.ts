@@ -14,6 +14,8 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
 
 /** core.report_export's parity triggers (ReportExport1786723410000, which exports no trigger-name list of its own). */
 const REPORT_EXPORT_PARITY_TRIGGERS = ['_report_export_grant_parity_delete', '_report_export_grant_parity_update'] as const;
+/** core.logic_function's parity triggers (LogicFunctionSchema1786724600000: UPDATE allow-list per row; DELETE and TRUNCATE per statement). */
+const LOGIC_FUNCTION_PARITY_TRIGGERS = ['_logic_function_grant_parity_delete', '_logic_function_grant_parity_truncate', '_logic_function_grant_parity_update'] as const;
 
 /**
  * Owner-login guards on REAL PostgreSQL (disposable PG16 / PG18 built with the owner-login bootstrap), as crewflow_owner:
@@ -209,15 +211,16 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       // Core only: every workspace schema adds its own module-20 copies (16 each), so a database-wide count depends on how
       // many workspaces exist (67 core + 16 per workspace). Tables created after OwnerLoginGrantParityGuards1786721420000 carry
       // their own parity triggers from their own migration (GRANT_PARITY_TARGETS stays frozen for that historical migration):
-      // ReportExport1786723410000 adds _report_export_grant_parity_update and _report_export_grant_parity_delete.
+      // ReportExport1786723410000 adds _report_export_grant_parity_update and _report_export_grant_parity_delete;
+      // LogicFunctionSchema1786724600000 adds _logic_function_grant_parity_update, _delete and _truncate.
       const rows = await q(owner)(
         `SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
           WHERE c.relnamespace = 'core'::regnamespace AND t.tgname LIKE '\\_%\\_grant\\_parity\\_%' AND t.tgenabled = 'O'`,
       );
       // + the parity triggers later migrations add with the same reviewed function: core.staff_role_rate 1786722210000,
       // core.shift_resolved_rate 1786722220000, core.payroll_adjustment 1786723100000, core.organisation_payroll_setting and
-      // core.payroll_record_holiday_pay 1786723110000, core.staff_time_off 1786723230000, core.report_export 1786723410000.
-      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length);
+      // core.payroll_record_holiday_pay 1786723110000, core.staff_time_off 1786723230000, core.report_export 1786723410000, core.logic_function 1786724600000.
+      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length + LOGIC_FUNCTION_PARITY_TRIGGERS.length);
     });
 
     it('PAY-1b: an operation crewflow_app lacked entirely is refused per statement, even when RLS leaves no row', async () => {
@@ -228,6 +231,8 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
         `DELETE FROM core.payroll_calendar_period WHERE false`,
         `DELETE FROM core.payroll_record WHERE false`,
         `DELETE FROM core.payslip WHERE false`,
+        `DELETE FROM core.logic_function WHERE false`,
+        `TRUNCATE core.logic_function`,
       ];
       for (const sql of zeroRow) expect({ sql, code: await tx(owner, () => code(owner.query(sql))) }).toEqual({ sql, code: '42501' });
       // The allow-list UPDATE guard stays per row: an allowed column on no row is not an error (crewflow_app parity).
