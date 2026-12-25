@@ -26,10 +26,10 @@ const MB = 1024 * 1024;
 const IMAGE_MIME = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'] as const;
 const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp'] as const;
 
-/** PROFILE_IMAGE: `POST /profile/avatar`, `/staff/:id/avatar`, `/venue-managers/:id/avatar` (AVATAR_MAX_BYTES = 10 MB). */
-export const PROFILE_PHOTO_RULE: UploadRule = { noun: 'photo', mimeTypes: IMAGE_MIME, extensions: IMAGE_EXT, typesLabel: 'PNG, JPG or WebP image', maxBytes: 10 * MB };
-/** WORKSPACE_LOGO / ORGANISATION_LOGO: `POST /manager-workspaces/me/logo`, admin organisation logo (LOGO_MAX_BYTES = 10 MB). */
-export const LOGO_RULE: UploadRule = { noun: 'logo', mimeTypes: IMAGE_MIME, extensions: IMAGE_EXT, typesLabel: 'PNG, JPG or WebP image', maxBytes: 10 * MB };
+/** PROFILE_IMAGE: `POST /profile/avatar`, `/staff/:id/avatar`, `/venue-managers/:id/avatar` (AVATAR_MAX_BYTES = 5 MB since §6e). */
+export const PROFILE_PHOTO_RULE: UploadRule = { noun: 'photo', mimeTypes: IMAGE_MIME, extensions: IMAGE_EXT, typesLabel: 'PNG, JPG or WebP image', maxBytes: 5 * MB };
+/** WORKSPACE_LOGO / ORGANISATION_LOGO: `POST /manager-workspaces/me/logo`, admin organisation logo (LOGO_MAX_BYTES = 5 MB since §6e). */
+export const LOGO_RULE: UploadRule = { noun: 'logo', mimeTypes: IMAGE_MIME, extensions: IMAGE_EXT, typesLabel: 'PNG, JPG or WebP image', maxBytes: 5 * MB };
 /** VENUE_PHOTO: `POST /venues/:id/photo` (VENUE_PHOTO_MAX_BYTES = 5 MB). */
 export const VENUE_PHOTO_RULE: UploadRule = { noun: 'photo', mimeTypes: IMAGE_MIME, extensions: IMAGE_EXT, typesLabel: 'PNG, JPG or WebP image', maxBytes: 5 * MB };
 /** PAYSLIP_PDF: payroll payslip upload (PAYSLIP_MAX_BYTES = 10 MB; the server checks the %PDF- signature). */

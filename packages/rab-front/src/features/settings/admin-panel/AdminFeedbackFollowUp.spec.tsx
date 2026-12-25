@@ -189,12 +189,12 @@ describe('OrganisationSettingsSection (items 7-11)', () => {
     fireEvent.change(input, { target: { files: [new File(['GIF89a'], 'logo.gif', { type: 'image/gif' })] } });
     await waitFor(() => expect(toasts).toHaveLength(1));
     expect(toasts[0]).toMatchObject({ variant: 'error' });
-    expect(toasts[0]!.message).toMatch(/isn't supported. Please choose a PNG, JPG or WebP image smaller than 10 MB./);
+    expect(toasts[0]!.message).toMatch(/isn't supported. Please choose a PNG, JPG or WebP image smaller than 5 MB./);
     const big = new File(['x'], 'big.png', { type: 'image/png' });
-    Object.defineProperty(big, 'size', { value: 11 * 1024 * 1024 });
+    Object.defineProperty(big, 'size', { value: 5 * 1024 * 1024 + 1 });
     fireEvent.change(input, { target: { files: [big] } });
     await waitFor(() => expect(toasts).toHaveLength(2));
-    expect(toasts[1]!.message).toMatch(/larger than 10 MB/);
+    expect(toasts[1]!.message).toMatch(/larger than 5 MB/);
     expect(post).not.toHaveBeenCalled();
 
     let progress: ((e: { loaded: number; total: number }) => void) | undefined;
@@ -220,7 +220,7 @@ describe('OrganisationSettingsSection (items 7-11)', () => {
     post.mockRejectedValueOnce(axiosError(413, { message: 'File too large' }));
     fireEvent.change(await screen.findByLabelText('Choose an organisation logo'), { target: { files: [new File(['png'], 'logo.png', { type: 'image/png' })] } });
     await waitFor(() => expect(toasts).toHaveLength(1));
-    expect(toasts[0]!.message).toMatch(/larger than 10 MB/);
+    expect(toasts[0]!.message).toMatch(/larger than 5 MB/);
   });
 
   it('item 10: Remove asks first, then "Please wait…" until the server answers; success only after it', async () => {
