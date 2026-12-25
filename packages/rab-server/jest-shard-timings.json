@@ -422,7 +422,6 @@
     "src/database/typeorm/core/permission-catalogue.spec.ts": 0.5,
     "src/database/typeorm/core/preauth-force-sql.spec.ts": 0,
     "src/database/typeorm/core/production-migration-approval.spec.ts": 0.2,
-    "src/database/typeorm/core/provisioner-process-role-callers.spec.ts": 1.5,
     "src/database/typeorm/core/provisioning-drafts-sql.spec.ts": 0.1,
     "src/database/typeorm/core/report-export-notification-check.spec.ts": 0,
     "src/database/typeorm/core/role-key-no-comma-migration.spec.ts": 0,
