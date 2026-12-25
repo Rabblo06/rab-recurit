@@ -16,6 +16,7 @@ import {
   LogicFunctionUpdateRequest,
 } from '../contract/logic-function.contract';
 import { LogicFunctionInvalidException } from '../exceptions/logic-function.exceptions';
+import { triggerSettingsProblem } from '../logic-function-trigger/services/logic-function-trigger-settings';
 import type { ParameterSpec, ParseResult } from '../runner/runner.contract';
 
 /**
@@ -179,11 +180,10 @@ function checkGuided(p: Problems, value: unknown): LogicFunctionGuidedSpec | und
   return spec;
 }
 
-/** HTTP, Cron, Database event and Workflow action are "Coming soon": any `triggers` value is refused, nothing is stored. */
+/** HTTP, Cron, Database event and Workflow action are "Coming soon" (logic-function-trigger/): any `triggers` value is refused. */
 function checkNoTriggers(p: Problems, value: unknown): void {
-  if (value !== undefined) {
-    p.add('triggers', 'TRIGGER_COMING_SOON', 'HTTP, Cron, Database event and Workflow action triggers are coming soon. Only the AI tool trigger can be used.');
-  }
+  const problem = triggerSettingsProblem(value);
+  if (problem) p.add(problem.field, problem.code, problem.message);
 }
 
 /** Runner messages are fixed text naming at most a construct or a limit of the caller's OWN source; bounded anyway. */

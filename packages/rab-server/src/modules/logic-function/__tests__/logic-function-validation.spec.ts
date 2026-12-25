@@ -142,26 +142,7 @@ describe('logic function validation: mode decides which program is saved', () =>
   });
 });
 
-describe('logic function validation: "Coming soon" triggers are refused and nothing is stored', () => {
-  it.each([
-    ['an HTTP route', { http: { enabled: true, method: 'POST', path: '/x', requireAuth: true } }],
-    ['a Cron schedule', { cron: { enabled: true, expression: '0 9 * * *' } }],
-    ['a Database event', { database: { enabled: true, object: 'Shifts', event: 'updated' } }],
-    ['a Workflow action', { workflow: { enabled: true } }],
-    ['all switched OFF', { http: { enabled: false }, cron: { enabled: false } }],
-    ['null', null],
-    ['an empty object', {}],
-  ])('refuses %s with TRIGGER_COMING_SOON, on create and on update', (_label, triggers) => {
-    expect(problemsOf(() => vCreate(base({ triggers }))).problems[0]).toMatchObject({ field: 'triggers', code: 'TRIGGER_COMING_SOON' });
-    expect(problemsOf(() => vUpdate(stored(), { triggers })).problems[0]).toMatchObject({ field: 'triggers', code: 'TRIGGER_COMING_SOON' });
-  });
-
-  it('the definition has no trigger settings at all; the AI tool is off by default (fail closed)', () => {
-    const def = vCreate(base());
-    expect(Object.keys(def).sort()).toEqual(['description', 'guided', 'isTool', 'mode', 'name', 'source', 'timeoutSeconds', 'toolInputSchema']);
-    expect(def.isTool).toBe(false);
-  });
-
+describe('logic function validation: the AI tool switch (the only live trigger; the others are in logic-function-trigger/)', () => {
   it('isTool must be a boolean', () => {
     for (const isTool of ['true', 1, null]) expect(problemsOf(() => vCreate(base({ isTool: isTool as never }))).problems[0]).toMatchObject({ field: 'isTool', code: 'INVALID_TYPE' });
   });
