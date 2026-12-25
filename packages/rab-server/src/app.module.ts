@@ -51,6 +51,7 @@ import { StaffModule } from './modules/staff/staff.module';
 import { StaffDocumentModule } from './modules/staff/staff-document.module';
 import { VenueModule } from './modules/venue/venue.module';
 import { AiModule } from './modules/ai/ai.module';
+import { LogicFunctionModule } from './modules/logic-function/logic-function.module';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
 
 @Module({
@@ -108,6 +109,7 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     RealtimeGatewayModule,
     // AI Phase 1 (docs/ai/PHASE1_PLAN.md): read-only assistant API. Off unless AI_ENABLED and the organisation's switch.
     AiModule,
+    LogicFunctionModule,
   ],
   providers: [
     // Order matters — Nest checks APP_FILTER providers in reverse

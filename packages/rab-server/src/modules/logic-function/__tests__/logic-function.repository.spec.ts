@@ -1,0 +1,114 @@
+import { LogicFunctionActor } from '../contract/logic-function.contract';
+import { LogicFunctionRow } from '../entities/logic-function.row';
+import { LogicFunctionContextMismatchError, LogicFunctionRepository } from '../services/logic-function.repository';
+import { DEFAULT_LOGIC_FUNCTION_TRIGGERS } from '../services/logic-function-validation';
+
+/**
+ * Layer 3: every statement names organisation, workspace AND owner from the actor (never from a request), excludes
+ * deleted rows and binds every value as a parameter. The port methods (be-exec) refuse a manager bound to anyone else.
+ */
+const ACTOR: LogicFunctionActor = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a' };
+const ID = '44444444-4444-4444-8444-444444444444';
+
+const row = (over: Partial<LogicFunctionRow> = {}): LogicFunctionRow => ({
+  id: ID,
+  organisation_id: 'org-a',
+  workspace_id: 'ws-a',
+  owner_user_id: 'user-a',
+  version: '2',
+  name: 'gross-pay',
+  description: '',
+  timeout_seconds: '300',
+  mode: 'code',
+  source: 'return 1;',
+  guided: null,
+  triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS,
+  ai_tool_enabled: true,
+  ai_parameters: '[]',
+  created_at: new Date('2026-12-25T00:00:00Z'),
+  updated_at: '2026-12-25T01:00:00Z',
+  deleted_at: null,
+  ...over,
+});
+
+const bound = (over: Partial<{ org: string | null; ws: string | null; uid: string | null }> = {}) => [{ org: 'org-a', ws: 'ws-a', uid: 'user-a', ...over }];
+
+describe('LogicFunctionRepository', () => {
+  const repo = new LogicFunctionRepository();
+
+  it('a malformed id answers null without a query (→ 404, never a 500)', async () => {
+    const m = { query: jest.fn() };
+    for (const id of ['not-a-uuid', '', "' OR 1=1 --", 42 as never]) expect(await repo.findOwnedTx(m as never, ACTOR, id)).toBeNull();
+    expect(m.query).not.toHaveBeenCalled();
+  });
+
+  it('find: scoped to organisation + workspace + owner + live rows, values as parameters; maps the row', async () => {
+    const m = { query: jest.fn(async () => [row()]) };
+    const record = await repo.findOwnedTx(m as never, ACTOR, ID);
+    const [sql, params] = m.query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toMatch(/organisation_id = \$2 AND workspace_id = \$3 AND owner_user_id = \$4 AND deleted_at IS NULL/);
+    expect(sql).not.toMatch(/FOR UPDATE/);
+    expect(params).toEqual([ID, 'org-a', 'ws-a', 'user-a']);
+    expect(record).toMatchObject({ version: 2, timeoutSeconds: 300, aiTool: { enabled: true, parameters: [] }, createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T01:00:00.000Z' });
+    await repo.findOwnedTx(m as never, ACTOR, ID, true);
+    expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/FOR UPDATE/);
+  });
+
+  it('list: owner-scoped and never selects the source', async () => {
+    const m = { query: jest.fn(async () => [row({ source: '' })]) };
+    await repo.listOwnedTx(m as never, ACTOR);
+    const [sql, params] = m.query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toMatch(/'' AS source/);
+    expect(sql).toMatch(/owner_user_id = \$3 AND deleted_at IS NULL/);
+    expect(params).toEqual(['org-a', 'ws-a', 'user-a', 50]);
+  });
+
+  it('insert: identity columns come from the actor; JSON as parameters', async () => {
+    const m = { query: jest.fn(async () => [row()]) };
+    await repo.insertTx(m as never, ACTOR, {
+      name: 'gross-pay',
+      description: '',
+      timeoutSeconds: 300,
+      mode: 'code',
+      source: 'return 1;',
+      guided: null,
+      triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS,
+      aiTool: { enabled: false, parameters: [] },
+    });
+    const [sql, params] = m.query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).not.toMatch(/\bversion\b.*VALUES/s);
+    expect(params.slice(0, 3)).toEqual(['org-a', 'ws-a', 'user-a']);
+    expect(params[8]).toBeNull();
+    expect(JSON.parse(params[9] as string)).toEqual(DEFAULT_LOGIC_FUNCTION_TRIGGERS);
+  });
+
+  it('update and soft delete: owner-scoped, at the expected version, live rows only; bump the version', async () => {
+    const m = { query: jest.fn(async () => []) };
+    const def = { name: 'a1', description: '', timeoutSeconds: 1, mode: 'code' as const, source: 'x', guided: null, triggers: DEFAULT_LOGIC_FUNCTION_TRIGGERS, aiTool: { enabled: false, parameters: [] } };
+    expect(await repo.updateTx(m as never, ACTOR, ID, 2, def)).toBeNull();
+    expect(await repo.softDeleteTx(m as never, ACTOR, ID, 2)).toBeNull();
+    for (const call of m.query.mock.calls as unknown as Array<[string, unknown[]]>) {
+      expect(call[0]).toMatch(/owner_user_id = \$4 AND version = \$5 AND deleted_at IS NULL/);
+      expect(call[0]).toMatch(/version = version \+ 1/);
+      expect(call[1].slice(0, 5)).toEqual([ID, 'org-a', 'ws-a', 'user-a', 2]);
+    }
+    expect((m.query.mock.calls[1] as unknown as [string])[0]).toMatch(/deleted_at = now\(\), ai_tool_enabled = false/);
+  });
+
+  it('port (be-exec): refuses a manager bound to another user, workspace or organisation, or to nothing', async () => {
+    for (const ctx of [bound({ uid: 'user-b' }), bound({ ws: 'ws-b' }), bound({ org: 'org-b' }), bound({ org: null, ws: null, uid: null }), []]) {
+      const m = { query: jest.fn(async () => ctx) };
+      await expect(repo.findOwned(m as never, ACTOR, ID)).rejects.toBeInstanceOf(LogicFunctionContextMismatchError);
+      await expect(repo.listAiTools(m as never, ACTOR)).rejects.toBeInstanceOf(LogicFunctionContextMismatchError);
+    }
+  });
+
+  it('port (be-exec): listAiTools returns only the owner’s live AI-enabled functions', async () => {
+    const m = { query: jest.fn().mockResolvedValueOnce(bound()).mockResolvedValueOnce([row()]) };
+    const list = await repo.listAiTools(m as never, ACTOR);
+    expect(list).toHaveLength(1);
+    const [sql, params] = m.query.mock.calls[1] as unknown as [string, unknown[]];
+    expect(sql).toMatch(/owner_user_id = \$3 AND deleted_at IS NULL AND ai_tool_enabled/);
+    expect(params).toEqual(['org-a', 'ws-a', 'user-a', 50]);
+  });
+});
