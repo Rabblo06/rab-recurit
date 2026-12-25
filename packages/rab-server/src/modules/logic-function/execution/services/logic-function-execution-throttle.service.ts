@@ -52,8 +52,8 @@ export interface LogicFunctionRunLease {
  * per-actor bucket and the in-flight cap so one member cannot drain the organisation's allowance.
  */
 @Injectable()
-export class LogicFunctionThrottleService {
-  private readonly logger = new Logger(LogicFunctionThrottleService.name);
+export class LogicFunctionExecutionThrottleService {
+  private readonly logger = new Logger(LogicFunctionExecutionThrottleService.name);
 
   constructor(
     private readonly rate: ExpensiveActionRateLimitService,

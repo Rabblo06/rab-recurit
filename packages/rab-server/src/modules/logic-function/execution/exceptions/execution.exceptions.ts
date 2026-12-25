@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { HttpException, HttpStatus, ServiceUnavailableException } from '@nestjs/common';
 
 /**
  * HTTP refusals of a logic-function run. A run that STARTED and failed is not an exception: it answers 200 with
@@ -6,21 +6,11 @@ import { HttpException, HttpStatus, NotFoundException, ServiceUnavailableExcepti
  */
 
 /**
- * The uniform 404 (contract: LOGIC_FUNCTION_NOT_FOUND): another member's private function, another organisation's, a
- * deleted one and an unknown or malformed id are indistinguishable (CLAUDE.md: 404, not 403).
+ * The uniform 404s are be-core's own classes (one definition, so `instanceof` holds across the module): NOT_FOUND for
+ * another member's, another organisation's, a deleted, an unknown or a malformed id; NOT_AVAILABLE for every AI-gate
+ * refusal (which gate refused is never said). CLAUDE.md: 404, not 403.
  */
-export class LogicFunctionNotFoundException extends NotFoundException {
-  constructor() {
-    super({ statusCode: HttpStatus.NOT_FOUND, code: 'LOGIC_FUNCTION_NOT_FOUND', message: 'Not found.' });
-  }
-}
-
-/** The uniform 404 of every AI-gate refusal (contract: LOGIC_FUNCTION_NOT_AVAILABLE; which gate refused is never said). */
-export class LogicFunctionNotAvailableException extends NotFoundException {
-  constructor() {
-    super({ statusCode: HttpStatus.NOT_FOUND, code: 'LOGIC_FUNCTION_NOT_AVAILABLE', message: 'Not found.' });
-  }
-}
+export { LogicFunctionNotAvailableException, LogicFunctionNotFoundException } from '../../exceptions/logic-function.exceptions';
 
 /** Too many runs in flight for this person or organisation right now (429, never queued). */
 export class LogicFunctionConcurrencyException extends HttpException {

@@ -18,7 +18,8 @@ import {
   logicFunctionToolName,
 } from '../../contract/logic-function.contract';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
-import { LogicFunctionRunService } from './logic-function-run.service';
+import { LogicFunctionExecutorService } from './logic-function-executor.service';
+import { LogicFunctionPermissionService } from './logic-function-permission.service';
 
 /** Characters of one string argument a custom tool accepts (the model's text; the runner bounds it again). */
 const MAX_STRING_ARG_CHARS = 500;
@@ -31,19 +32,22 @@ const SUMMARY_PREFIX = 'Your saved function: ';
  *   listFor — every turn, fresh (no cache): the owner's live, enabled functions through be-core's repository port in the
  *             owner's own tenant context (RLS org + owner predicates, plus the port's explicit owner filter), and an
  *             in-code second net on organisation, workspace, owner and `enabled`.
+ *   (Twenty's logic-function tool provider, re-implemented: a tool is built from the saved name, description and input
+ *   schema, and permission is checked on every call — here also before every listing.) Only the AI tool trigger is live.
  *   invoke  — every call: the AI gates re-read for this run, the function RE-LOADED by id as the owner and refused as
  *             `unknown_tool` when it is gone, disabled, renamed or re-versioned since the turn listed it; the arguments
  *             re-validated against the CURRENT saved schema; then the shared run service (rate, concurrency, timeout,
  *             ReadPort flag re-checks, `logic_function.executed` audit). A built-in tool is never reachable from here.
  */
 @Injectable()
-export class LogicFunctionToolSource implements AiCustomToolSource, OnModuleInit {
-  private readonly logger = new Logger(LogicFunctionToolSource.name);
+export class LogicFunctionToolProvider implements AiCustomToolSource, OnModuleInit {
+  private readonly logger = new Logger(LogicFunctionToolProvider.name);
 
   constructor(
     private readonly registry: AiToolRegistry,
     private readonly tenantContext: TenantContextService,
-    private readonly runs: LogicFunctionRunService,
+    private readonly runs: LogicFunctionExecutorService,
+    private readonly permission: LogicFunctionPermissionService,
     @Inject(LOGIC_FUNCTION_REPOSITORY) private readonly repository: LogicFunctionRepositoryPort,
   ) {}
 
@@ -52,6 +56,8 @@ export class LogicFunctionToolSource implements AiCustomToolSource, OnModuleInit
   }
 
   async listFor(actor: AiActor): Promise<readonly AiCustomToolDescriptor[]> {
+    // The owner removed, or no longer holding Workspace AI access: their functions leave the tools at once (records kept).
+    if (!(await this.permission.canRun(actor))) return [];
     const ctx = aiTenantContext(actor);
     const records = await this.tenantContext.runInTenantContext(ctx, (m) => this.repository.listAiTools(m, idsOf(actor)), { readOnly: true });
     const out: AiCustomToolDescriptor[] = [];
@@ -66,7 +72,7 @@ export class LogicFunctionToolSource implements AiCustomToolSource, OnModuleInit
   async invoke(actor: AiActor, tool: Pick<AiCustomToolDescriptor, 'functionId' | 'version' | 'name'>, args: Record<string, unknown>, signal?: AbortSignal): Promise<AiCustomToolResult> {
     let gate;
     try {
-      gate = await this.runs.gate(actor);
+      gate = await this.permission.assertCanRun(actor);
     } catch (error) {
       if (error instanceof LogicFunctionNotAvailableException) return { ok: false, code: 'denied' };
       throw error;
@@ -93,6 +99,8 @@ export class LogicFunctionToolSource implements AiCustomToolSource, OnModuleInit
       return { ok: false, code: 'tool_failed' };
     } catch (error) {
       if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) return { ok: false, code: 'tool_call_limit' };
+      // The disabled driver (platform AI switched off between the gate and the run): refused like any other gate.
+      if (error instanceof LogicFunctionNotAvailableException) return { ok: false, code: 'denied' };
       this.logger.warn('custom tool run refused: limiter_unavailable_or_internal');
       return { ok: false, code: 'tool_failed' };
     }

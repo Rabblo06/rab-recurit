@@ -11,11 +11,13 @@ import { AiAccessService } from '../../modules/ai/services/ai-access.service';
 import { AiToolRegistry } from '../../modules/ai/tools/ai-tool-registry.service';
 import type { LogicFunctionGuidedSpec } from '../../modules/logic-function/contract/logic-function.contract';
 import { LogicFunctionNotAvailableException } from '../../modules/logic-function/execution/exceptions/execution.exceptions';
+import { ExpressionLogicFunctionDriver } from '../../modules/logic-function/execution/drivers/expression.driver';
 import { LogicFunctionAuditService } from '../../modules/logic-function/execution/services/logic-function-audit.service';
+import { LogicFunctionPermissionService } from '../../modules/logic-function/execution/services/logic-function-permission.service';
 import { LogicFunctionReadPortFactory } from '../../modules/logic-function/execution/services/logic-function-read-port.service';
-import { LogicFunctionRunIds, LogicFunctionRunService } from '../../modules/logic-function/execution/services/logic-function-run.service';
+import { LogicFunctionRunIds, LogicFunctionExecutorService } from '../../modules/logic-function/execution/services/logic-function-executor.service';
 import type { LogicFunctionRunner } from '../../modules/logic-function/execution/services/logic-function-runner.port';
-import { LogicFunctionThrottleService } from '../../modules/logic-function/execution/services/logic-function-throttle.service';
+import { LogicFunctionExecutionThrottleService } from '../../modules/logic-function/execution/services/logic-function-execution-throttle.service';
 import { seedStaffing, StaffingFixture } from './helpers/ai-fixtures';
 import { AiKit, aiOrganisation, bootAiKit, manager, setOrgAi } from './helpers/ai-test-kit';
 import { TestIdentity } from './helpers/test-identities';
@@ -51,7 +53,7 @@ const REFUSING_RUNNER: LogicFunctionRunner = {
 describeIfDb('logic-function execution (integration)', () => {
   jest.setTimeout(300_000);
   let kit: AiKit;
-  let runs: LogicFunctionRunService;
+  let runs: LogicFunctionExecutorService;
   let ceo: TestIdentity;
   let ids: LogicFunctionRunIds;
   let fx: StaffingFixture;
@@ -71,10 +73,12 @@ describeIfDb('logic-function execution (integration)', () => {
     kit = await bootAiKit();
     const m = kit.moduleRef;
     const tenant = m.get(TenantContextService);
-    const throttle = new LogicFunctionThrottleService(m.get(ExpensiveActionRateLimitService), m.get(AuthCacheRedisClientProvider), m.get(EnvironmentService));
-    const ports = new LogicFunctionReadPortFactory(m.get(AiToolRegistry), tenant, m.get(PermissionsService));
+    const throttle = new LogicFunctionExecutionThrottleService(m.get(ExpensiveActionRateLimitService), m.get(AuthCacheRedisClientProvider), m.get(EnvironmentService));
+    const permission = new LogicFunctionPermissionService(m.get(AiAccessService), tenant, m.get(PermissionsService));
+    const ports = new LogicFunctionReadPortFactory(m.get(AiToolRegistry), permission);
     const audit = new LogicFunctionAuditService(tenant, m.get(AuditService));
-    runs = new LogicFunctionRunService(m.get(AiAccessService), throttle, ports, audit, REFUSING_RUNNER);
+    const drivers = { driver: () => new ExpressionLogicFunctionDriver(REFUSING_RUNNER) };
+    runs = new LogicFunctionExecutorService(permission, throttle, ports, audit, drivers as never);
 
     const org = await aiOrganisation(kit, 'lf-exec');
     ceo = org.ceo;

@@ -2,8 +2,10 @@ import { HttpException } from '@nestjs/common';
 
 import { fakeActor } from '../../../../__tests__/support/ai/tool-fakes';
 import type { LogicFunctionRecord } from '../../contract/logic-function.contract';
+import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
-import { descriptorOf, LogicFunctionToolSource, parameterSchemaOf } from '../services/logic-function-tool-source.service';
+import { LogicFunctionPermissionService } from '../services/logic-function-permission.service';
+import { descriptorOf, LogicFunctionToolProvider, parameterSchemaOf } from '../services/logic-function-tool.provider';
 
 const actor = fakeActor();
 const OTHER_USER = '99999999-9999-4999-8999-999999999999';
@@ -33,22 +35,23 @@ function record(patch: Partial<LogicFunctionRecord> = {}): LogicFunctionRecord {
 function make(opts: { list?: LogicFunctionRecord[]; found?: LogicFunctionRecord | null } = {}) {
   const registry = { registerCustomToolSource: jest.fn() };
   const tenant = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => Promise<unknown>) => fn({ manager: true })) };
-  const gate = { actor: { ...actor, timezone: 'Europe/London' }, provider: 'available' };
+  const gate = { actor: { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId, sessionId: actor.sessionId, timezone: 'Europe/London' }, provider: 'available' };
+  const access = { assertFunctionRunAllowed: jest.fn(async () => ({ timezone: 'Europe/London', provider: 'available' as const })) };
+  const permission = new LogicFunctionPermissionService(access as never, tenant as never, {} as never);
   const runs = {
-    gate: jest.fn(async () => gate),
     execute: jest.fn(async () => ({ ok: true, value: { gross: 112 }, text: '', outputBytes: 1, durationMs: 1, provider: 'available' })),
   };
   const repository = {
     listAiTools: jest.fn(async () => opts.list ?? [record()]),
     findOwned: jest.fn(async () => (opts.found === undefined ? record() : opts.found)),
   };
-  const source = new LogicFunctionToolSource(registry as never, tenant as never, runs as never, repository as never);
-  return { source, registry, tenant, runs, repository, gate };
+  const source = new LogicFunctionToolProvider(registry as never, tenant as never, runs as never, permission, repository as never);
+  return { source, registry, tenant, runs, repository, gate, access };
 }
 
 const tool = { functionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', version: 3, name: 'fn_gross_pay' };
 
-describe('LogicFunctionToolSource (saved functions as AI tools: owner only, fresh, re-checked)', () => {
+describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fresh, re-checked)', () => {
   it('registers itself with the AI registry once at module init', () => {
     const { source, registry } = make();
     source.onModuleInit();
@@ -76,19 +79,52 @@ describe('LogicFunctionToolSource (saved functions as AI tools: owner only, fres
     expect(await source.listFor(actor)).toEqual([]);
   });
 
+  describe('the owner removed or no longer holding Workspace AI access (owner decision 2026-12-25)', () => {
+    it.each(['account', 'session', 'permission', 'eligibility', 'organisation_disabled', 'platform_disabled'])(
+      '%s: the functions leave the tools at once (nothing listed, the repository not even read) and records are untouched',
+      async (reason) => {
+        const { source, repository, access } = make();
+        access.assertFunctionRunAllowed.mockRejectedValueOnce(new AiAccessRevokedError(reason));
+        expect(await source.listFor(actor)).toEqual([]);
+        expect(repository.listAiTools).not.toHaveBeenCalled();
+        expect(Object.keys(repository)).toEqual(['listAiTools', 'findOwned']);
+      },
+    );
+
+    it.each(['account', 'eligibility'])('%s revoked mid-turn: the next call is denied and never runs', async (reason) => {
+      const { source, runs, access } = make();
+      expect((await source.listFor(actor)).length).toBe(1);
+      access.assertFunctionRunAllowed.mockRejectedValueOnce(new AiAccessRevokedError(reason));
+      expect(await source.invoke(actor, tool, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'denied' });
+      expect(runs.execute).not.toHaveBeenCalled();
+    });
+
+    it('a gate error (not a refusal) lists nothing either (fail closed)', async () => {
+      const { source, access } = make();
+      access.assertFunctionRunAllowed.mockRejectedValueOnce(new Error('db down'));
+      expect(await source.listFor(actor)).toEqual([]);
+    });
+
+    it('the platform AI switch turned off between the gate and the run (disabled driver 404) is denied', async () => {
+      const { source, runs } = make();
+      runs.execute.mockRejectedValueOnce(new LogicFunctionNotAvailableException());
+      expect(await source.invoke(actor, tool, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'denied' });
+    });
+  });
+
   describe('invoke (every chat call)', () => {
     it('re-checks the gate, reloads by id as the owner, re-validates args, then runs the saved program as executed / ai_tool', async () => {
-      const { source, runs, repository, gate } = make();
+      const { source, runs, repository, gate, access } = make();
       const signal = new AbortController().signal;
       expect(await source.invoke(actor, tool, { hours: 8, rate: 14 }, signal)).toEqual({ ok: true, output: { gross: 112 } });
-      expect(runs.gate).toHaveBeenCalledWith(actor);
+      expect(access.assertFunctionRunAllowed).toHaveBeenCalledWith(actor);
       expect(repository.findOwned).toHaveBeenCalledWith({ manager: true }, { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId }, tool.functionId);
       expect(runs.execute).toHaveBeenCalledWith(gate, expect.objectContaining({ mode: 'code', timeoutSeconds: 300 }), { value: { hours: 8, rate: 14 } }, { action: 'executed', trigger: 'ai_tool', functionId: tool.functionId, version: 3 }, signal);
     });
 
     it('a revoked role / AI switch between calls: denied, nothing loaded or run', async () => {
-      const { source, runs, repository } = make();
-      runs.gate.mockRejectedValueOnce(new LogicFunctionNotAvailableException());
+      const { source, runs, repository, access } = make();
+      access.assertFunctionRunAllowed.mockRejectedValueOnce(new AiAccessRevokedError('permission'));
       expect(await source.invoke(actor, tool, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'denied' });
       expect(repository.findOwned).not.toHaveBeenCalled();
       expect(runs.execute).not.toHaveBeenCalled();

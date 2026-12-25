@@ -1,16 +1,15 @@
 import { PermissionFlagType } from '@rab/shared';
 import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 
-import { PermissionsService } from '../../../../engine/core-modules/permissions/permissions.service';
-import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
 import { localToday } from '../../../ai/prompt/local-today';
-import { AiActor, aiTenantContext } from '../../../ai/services/ai-access.service';
+import { AiActor } from '../../../ai/services/ai-access.service';
 import { addDays, dayDiff } from '../../../ai/tools/ai-date-range';
 import { AiToolOutputRefused, guardToolOutput } from '../../../ai/tools/ai-output-guard';
 import { AiToolRegistry } from '../../../ai/tools/ai-tool-registry.service';
 import type { ReadArgs, ReadLookupSpec, ReadOutcome, ReadPort } from '../../runner/runner.contract';
 import { LOGIC_FUNCTION_LOOKUP_MAX_DAYS, LOGIC_FUNCTION_LOOKUP_MAX_ROWS, LOGIC_FUNCTION_NAME_FILTER_MAX_CHARS } from '../constants/execution.constants';
 import { LOGIC_FUNCTION_LOOKUP_BY_NAME, LogicFunctionLookupSpec } from '../constants/lookup-catalogue';
+import { LogicFunctionPermissionService } from './logic-function-permission.service';
 
 /** The verified actor one run is bound to (ids from the session; timezone from the organisation row). */
 export interface LogicFunctionRunActor {
@@ -45,8 +44,7 @@ export class LogicFunctionReadPortFactory {
 
   constructor(
     private readonly registry: AiToolRegistry,
-    private readonly tenantContext: TenantContextService,
-    private readonly permissions: PermissionsService,
+    private readonly permission: LogicFunctionPermissionService,
   ) {}
 
   /** A port for one run. `onlyLookup`: the program's statically named lookup (null: the program reads nothing). */
@@ -66,13 +64,8 @@ export class LogicFunctionReadPortFactory {
     const spec = LOGIC_FUNCTION_LOOKUP_BY_NAME.get(name);
     const tool = spec ? this.registry.readLookup(spec.name) : undefined;
     if (!spec || !tool?.permission) return null;
-    const ctx = aiTenantContext(actor);
-    let held: boolean;
-    try {
-      held = await this.tenantContext.runInTenantContext(ctx, (m) => this.permissions.userHasPermissionTx(m, ctx, tool.permission as PermissionFlagType), { readOnly: true });
-    } catch {
-      return null;
-    }
+    // The flag behind this lookup, re-read now (LogicFunctionPermissionService: own READ ONLY transaction, error refuses).
+    const held = await this.permission.isLookupPermitted(actor, tool.permission as PermissionFlagType);
     return held && !signal.aborted ? { spec, tool } : null;
   }
 

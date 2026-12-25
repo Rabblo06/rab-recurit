@@ -6,13 +6,17 @@ import * as path from 'path';
 import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 
+import { LogicFunctionLookupsController } from '../../modules/logic-function/execution/controllers/logic-function-lookups.controller';
 import { LogicFunctionTestController } from '../../modules/logic-function/execution/controllers/logic-function-test.controller';
+import { LOGIC_FUNCTION_TRIGGER_AVAILABILITY } from '../../modules/logic-function/execution/constants/trigger-availability';
 
 /**
  * apps-fn be-exec: manual triggers are INERT outside Test, and the execution code stays inside its fences.
  *
- *   1. The execution controller exposes exactly two routes, both POST: `rest/v1/logic-functions/test` (an unsaved draft)
- *      and `rest/v1/logic-functions/:id/test` (the caller's own saved function). No GET / PUT / PATCH / DELETE / ALL.
+ *   1. The execution controllers expose exactly three routes: POST `rest/v1/logic-functions/test` (an unsaved draft),
+ *      POST `rest/v1/logic-functions/:id/test` (the caller's own saved function) and the read-only GET
+ *      `rest/v1/logic-function-lookups` (the Guided picker). No PUT / PATCH / DELETE / ALL, no other GET.
+ *      Only the AI tool trigger is live; HTTP, Cron, Database event and Workflow action are Coming soon.
  *   2. No execution source registers a schedule, an interval, an event listener, a queue processor or a message handler:
  *      a saved HTTP / cron / database / workflow trigger can never fire a run.
  *   3. No execution source reads the rate-limit bypass flag, flushes or scans Redis, calls a model, or builds SQL text.
@@ -39,23 +43,40 @@ describe('logic-function execution: manual triggers inert, fences held (static)'
     expect(sources.length).toBeGreaterThanOrEqual(8);
   });
 
-  it('the controller has exactly the two POST Test routes', () => {
-    expect(Reflect.getMetadata(PATH_METADATA, LogicFunctionTestController)).toBe('rest/v1/logic-functions');
-    const proto = LogicFunctionTestController.prototype as unknown as Record<string, unknown>;
-    const routes = Object.getOwnPropertyNames(proto)
+  const routesOf = (controller: object) => {
+    const proto = (controller as { prototype: Record<string, unknown> }).prototype;
+    return Object.getOwnPropertyNames(proto)
       .filter((name) => name !== 'constructor' && typeof proto[name] === 'function' && Reflect.hasMetadata(PATH_METADATA, proto[name] as object))
-      .map((name) => ({ path: Reflect.getMetadata(PATH_METADATA, proto[name] as object) as string, method: Reflect.getMetadata(METHOD_METADATA, proto[name] as object) as RequestMethod }));
-    expect(routes.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      .map((name) => ({ path: Reflect.getMetadata(PATH_METADATA, proto[name] as object) as string, method: Reflect.getMetadata(METHOD_METADATA, proto[name] as object) as RequestMethod }))
+      .sort((x, y) => x.path.localeCompare(y.path));
+  };
+
+  it('the Test controller has exactly the two POST Test routes', () => {
+    expect(Reflect.getMetadata(PATH_METADATA, LogicFunctionTestController)).toBe('rest/v1/logic-functions');
+    expect(routesOf(LogicFunctionTestController)).toEqual([
       { path: ':id/test', method: RequestMethod.POST },
       { path: 'test', method: RequestMethod.POST },
     ]);
+  });
+
+  it('the lookups controller has exactly one GET, on its own path (never shadowed by be-core GET logic-functions/:id)', () => {
+    expect(Reflect.getMetadata(PATH_METADATA, LogicFunctionLookupsController)).toBe('rest/v1/logic-function-lookups');
+    expect(routesOf(LogicFunctionLookupsController)).toEqual([{ path: '/', method: RequestMethod.GET }]);
+  });
+
+  it('only the AI tool trigger is live; the other four are Coming soon', () => {
+    expect(LOGIC_FUNCTION_TRIGGER_AVAILABILITY).toEqual({ aiTool: 'live', http: 'coming_soon', cron: 'coming_soon', database: 'coming_soon', workflow: 'coming_soon' });
+  });
+
+  it('no execution source reads the HTTP / Cron / Database / Workflow trigger settings (no run path for them)', () => {
+    expect(sources.filter((s) => /triggers\??\.(http|cron|database|workflow)\b/.test(s.text)).map((s) => s.file)).toEqual([]);
   });
 
   it.each([
     ['a schedule', /@(Cron|Interval|Timeout)\s*\(|SchedulerRegistry|setInterval\s*\(/],
     ['an event listener', /@OnEvent\s*\(|EventEmitter2|\.on\(\s*['"](?!close['"])/],
     ['a queue processor or message handler', /@(Processor|Process|EventPattern|MessagePattern)\s*\(|new\s+Worker\s*\(|BullModule/],
-    ['another HTTP verb', /@(Get|Put|Patch|Delete|All)\s*\(/],
+    ['another HTTP verb', /@(Put|Patch|Delete|All)\s*\(|@Get\s*\(\s*['"`]/],
   ])('no execution source registers %s', (_label, pattern) => {
     expect(sources.filter((s) => pattern.test(s.text)).map((s) => s.file)).toEqual([]);
   });
