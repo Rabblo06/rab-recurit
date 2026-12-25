@@ -137,6 +137,13 @@ export class VirusScanner implements VirusScannerPort {
           env.get('CLAMAV_TIMEOUT_MS'),
         )
       : new NoVirusScanner();
+    // §6e: ClamAV is optional and off by default, so a missing CLAMAV_HOST never refuses to start. In production it is
+    // said once at boot, plainly, because without it no uploaded document is ever scanned clean.
+    if (!host && env.get('NODE_ENV') === 'production') {
+      this.logger.warn(
+        'CLAMAV_HOST is not set: uploaded documents are not virus-scanned, so none can be marked as scanned clean. ClamAV is optional; set CLAMAV_HOST to enable it.',
+      );
+    }
   }
 
   get engine(): string | null {

@@ -15562,3 +15562,97 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
+
+## 2026-12-25 — §6e: every uploaded image is re-encoded before storing; location data and all other metadata are removed (owner prompt CREWFLOW_ONE_URL §6e; branch feat/s8-upload-image-reencode; server only, no migration; one changed runtime UPDATE and one new SELECT … FOR UPDATE on `core.stored_file`, sent to the owner)
+
+- **Assets:** other people's photos and the data hidden in them. A staff member's profile picture taken on a phone
+  carries the GPS position of where it was taken (often their home), the capture time, and the camera make, model and
+  serial. Organisation and workspace logos and venue photos carry the same kind of EXIF/XMP/IPTC data. Until now these
+  bytes were stored exactly as uploaded and served to everyone who can see the image (managers, colleagues, the venue).
+- **Change:** `image-reencode.ts`, called from `FileService.prepareContent` for every kind with `content: 'image'`
+  (PROFILE_IMAGE, ORGANISATION_LOGO, WORKSPACE_LOGO, VENUE_PHOTO), after the existing first-bytes check and before
+  anything is stored:
+  1. the header is read with sharp `metadata()`, which decodes no pixels. The decoder it picks must be the one the sniff
+     chose (PNG/JPEG/WebP only, so SVG/HEIF/TIFF/GIF never reach a decoder). Anything over 8000 px on a side or 40 MP is
+     refused (400) **before decoding**. libvips' own `limitInputPixels` (40 MP) is a second, independent check on the
+     decode;
+  2. decode with `failOn: 'warning'` (truncated or corrupt data is refused, never half-decoded), first frame only,
+     EXIF orientation applied to the pixels, converted to sRGB;
+  3. encode a fresh copy in the same format. sharp's default output keeps no metadata: no EXIF, GPS, XMP, IPTC, PNG text
+     or ICC profile. Bytes appended after the image (polyglots) are gone too;
+  4. only the fresh copy is stored. `size_bytes` and `sha256` are taken from it, so `readVerified` (the only read path
+     for inline images) checks the copy itself.
+- **Direct-to-S3 (`completeUpload`):** the raw object the client PUT is never made AVAILABLE. After the existing HEAD,
+  size, sniff and declared-type checks, the server re-encodes the object and writes the fresh copy to a **new
+  server-generated key**. It then CAS-flips the row (`WHERE status = 'PENDING'`) to that key with the copy's size and
+  hash, and only then deletes the raw object. This is the same idea as Twenty's pending → final promotion, re-implemented,
+  with no AGPL code. Why a new key:
+  - the presigned PUT URL stays valid until its TTL and is bound to the raw key. Replaying it can only recreate an
+    unreferenced raw object, which `storage:reconcile` reports as an orphan; it can never overwrite the clean copy;
+  - a call that loses the CAS race deletes only its own fresh copy and reflects the winner;
+  - when the raw object is already gone (a concurrent winner promoted it), the re-read takes the row lock (FOR UPDATE).
+    It therefore waits for that winner's commit and answers AVAILABLE, not a false 400.
+- **Actor → action → consequence considered:**
+  - a staff member uploads a phone photo as their avatar → colleagues and managers see the picture, never the location
+    of their home. The stored object has no EXIF/GPS (proved by parsing the JPEG's APP1/IFD0 for the GPS IFD tag);
+  - an attacker uploads a decompression bomb (a tiny file whose header claims 100,000 × 100,000 px, or 7,000 × 6,000 =
+    42 MP) → 400 from the header check, before any pixel buffer is allocated. Parallel uploads are bounded by an
+    in-process limit of 2 concurrent re-encodes (the rest queue), one libvips thread each, no libvips cache. Each input
+    is already capped by Multer at 5 MB;
+  - an attacker uploads SVG / HTML / a script named `.png` or `.jpg`, or a PNG presented as a JPEG → refused (400) by the
+    sniff, or by the decoder-format pin. libvips would decode SVG, so the pin is what keeps SVG out, and a test proves it;
+  - an attacker crafts an image that exploits a libvips/libjpeg/libpng/libwebp parser bug → this is the residual risk of
+    decoding untrusted input at all, and the trade-off below. It is mitigated by the sniff allow-list (only three
+    formats reach libvips), the pre-decode size check, sharp's prebuilt, upstream-maintained binaries (patch updates
+    through Dependabot), and the non-root, read-only image the API runs in;
+  - a client replays its presigned PUT after completion → see "Direct-to-S3" above. The served bytes are unchanged
+    (test).
+- **Limits:** PROFILE_IMAGE, ORGANISATION_LOGO and WORKSPACE_LOGO go from 10 MB to 5 MB, in both Multer
+  (`AVATAR_MAX_BYTES`, `LOGO_MAX_BYTES`) and `FILE_KIND_RULES`. VENUE_PHOTO stays 5 MB.
+- **Not changed:** PDFs and documents, including PNG/JPEG staff-document scans, are not re-encoded. They are evidence
+  whose exact bytes are hashed, virus-scanned and verified, and the first-bytes check stays their content control.
+  Unchanged as well: random object keys, private bucket, short signed URLs (never for inline images), signed-in users
+  only, the per-kind read policies, RLS, 404-not-403, and the PENDING cap.
+- **ClamAV:** still optional and off by default. A missing `CLAMAV_HOST` in production now logs one plain warning at
+  boot ("uploaded documents are not virus-scanned …") and never refuses to start. Without it no document is ever marked
+  scanned clean (unchanged fail-closed behaviour).
+
+> **SECURITY TRADE-OFF: the API now decodes untrusted images in-process (libvips, native code).**
+> - Why: there is no way to remove metadata reliably without decoding. Byte-level EXIF strippers miss vendor blocks,
+>   XMP in odd places and polyglots, and the owner asked for a fresh copy.
+> - Stricter alternative: decode in a separate sandboxed process or container (for example a worker with no database or
+>   S3 credentials, seccomp, its own memory limit). That costs a new service, a queue hop on every avatar upload, and
+>   memory we do not have on the target box. Proposed as a later hardening step, not done here.
+> - Bound today: three formats only, size checked before decoding, 2 concurrent decodes, the API container's existing
+>   non-root/read-only/no-new-privileges posture, and patch releases of sharp/libvips through Dependabot.
+
+- **Residual:**
+  - a raw direct-upload object whose delete fails after promotion stays in the private bucket until `storage:reconcile`
+    reports it. No row references it and no read path can reach it;
+  - a re-encode can be up to a few per cent larger than the upload. It is not re-checked against the size cap, and is
+    bounded by the pixel caps;
+  - the web client's own fast-fail check still says 10 MB for photos and logos (rab-front `shared/lib/upload.ts`,
+    another lane). The server refuses 5–10 MB with its normal size error until that copy is updated.
+- **SQL:** no migration and no DDL. Two runtime statements, generated by TypeORM, are sent to the owner verbatim in the
+  PR:
+  - the completeUpload CAS `UPDATE core.stored_file SET status, sha256, size_bytes, object_key, expires_at, updated_at
+    WHERE id = $ AND status = 'PENDING'` now also sets `size_bytes` and `object_key`;
+  - a new `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1 FOR UPDATE` (the winner re-read).
+
+  Both run as `crewflow_app` inside the caller's tenant transaction, under the existing `stored_file_tenant` RLS policy
+  and the existing table UPDATE grant.
+- **Tests:**
+  - `image-reencode.spec.ts`: GPS, camera and orientation removed, picture upright; P3 profile removed; trailing
+    payload dropped; PNG/JPEG/WebP round-trip; format pin; SVG/HTML/script refused; fake magic bytes and truncated
+    data refused; > 8000 px refused; crafted 42 MP and 100,000² headers refused before decoding (a control case fails
+    at decode); parallel calls complete;
+  - `file.service.reencode.spec.ts`: the stored object is the fresh copy with its own size and hash; logos and venue
+    photos too; PDFs and document scans unchanged; renamed script, HTML, SVG and fake PNG refused with nothing stored;
+    5 MB caps. completeUpload: new key, raw deleted, GPS gone, replayed PUT harmless, undecodable content FAILED with
+    the raw object removed, SVG/HTML refused, a lost race deletes only its own copy, a duplicate completion reflects
+    AVAILABLE, a missing raw object is still 400;
+  - `virus-scanner.spec.ts`: the boot warning appears only in production without `CLAMAV_HOST`, and never throws;
+  - integration (`file-storage-security`, `storage-cleanup-correctness`, `venue-photo`, `multipart-upload-security`):
+    real fixtures; served bytes = the stored copy ≠ the upload; GPS stripped through `/profile/avatar`; the new 5 MB
+    boundary; raw object deleted and the replayed PUT harmless through the real S3 (MinIO) path; race tests check the
+    row's current key.

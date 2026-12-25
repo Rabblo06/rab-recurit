@@ -7,6 +7,7 @@ import { EnvironmentService } from '../environment/environment.service';
 import { StorageDriverInterface } from './drivers/interfaces/storage-driver.interface';
 import { StoredFile } from './entities/stored-file.entity';
 import { FILE_KIND_RULES, FileKind, FileKindType, FileStatus } from './file-kinds';
+import { reencodeImage } from './image-reencode';
 import { sniffImageType } from './image-sniff';
 import { sanitiseFilename } from './safe-filename';
 import { StorageDriverFactory } from './storage-driver.factory';
@@ -106,6 +107,19 @@ export class FileService {
     return { ext: sniffed.ext, mimeType: sniffed.mimetype };
   }
 
+  /**
+   * The bytes that will actually be stored for an upload of this kind. Images (`content: 'image'`: profile pictures,
+   * logos, venue photos) are sniffed, then decoded and re-encoded into a fresh copy with no metadata (image-reencode.ts);
+   * the upload itself is never stored. PDFs and documents (including PNG/JPEG document scans) keep their exact bytes:
+   * they are evidence, and the first-bytes check above is their content control.
+   */
+  async prepareContent(kind: FileKindType, buffer: Buffer): Promise<{ ext: string; mimeType: string; buffer: Buffer }> {
+    const { ext, mimeType } = this.validateContent(kind, buffer);
+    if (FILE_KIND_RULES[kind].content !== 'image') return { ext, mimeType, buffer };
+    const fresh = await reencodeImage(buffer, mimeType);
+    return { ext, mimeType: fresh.mimeType, buffer: fresh.buffer };
+  }
+
   buildObjectKey(input: { organisationId: string; workspaceId: string | null; kind: FileKindType; resourceId: string; ext: string; version?: number }): string {
     const rules = FILE_KIND_RULES[input.kind];
     const prefix = normaliseKeyPrefix(this.env.get('STORAGE_KEY_PREFIX'));
@@ -119,23 +133,24 @@ export class FileService {
 
   async putObject(params: PutParams): Promise<UploadedObject> {
     const started = Date.now();
-    const { ext, mimeType } = this.validateContent(params.kind, params.buffer);
-    const sha256 = createHash('sha256').update(params.buffer).digest('hex');
+    // `body` is what is stored: for images the fresh re-encoded copy, never the upload. Hash and size come from it.
+    const { ext, mimeType, buffer: body } = await this.prepareContent(params.kind, params.buffer);
+    const sha256 = createHash('sha256').update(body).digest('hex');
     const objectKey = this.buildObjectKey({ ...params, ext });
     const driver = this.driver;
     try {
-      await driver.put(objectKey, params.buffer, { contentType: mimeType, sha256 });
+      await driver.put(objectKey, body, { contentType: mimeType, sha256 });
       // Trust, but verify: the object must exist with the size we sent before anything claims it is stored.
       const head = await driver.head(objectKey);
-      if (!head || head.sizeBytes !== params.buffer.length) {
+      if (!head || head.sizeBytes !== body.length) {
         await driver.delete(objectKey).catch(() => undefined);
         throw new StorageError(StorageErrorCode.UPLOAD_FAILED, 'The object could not be verified after upload.', true);
       }
     } catch (error) {
-      this.logOp('put', params.kind, driver.name, params.buffer.length, started, error instanceof StorageError ? error.code : 'error');
+      this.logOp('put', params.kind, driver.name, body.length, started, error instanceof StorageError ? error.code : 'error');
       throw error;
     }
-    this.logOp('put', params.kind, driver.name, params.buffer.length, started, 'ok');
+    this.logOp('put', params.kind, driver.name, body.length, started, 'ok');
     return {
       kind: params.kind,
       organisationId: params.organisationId,
@@ -146,7 +161,7 @@ export class FileService {
       bucket: driver.bucket,
       storageDriver: driver.name,
       mimeType,
-      sizeBytes: params.buffer.length,
+      sizeBytes: body.length,
       sha256,
       originalFilename: sanitiseFilename(params.filename, `${params.kind.toLowerCase()}.${ext}`),
       createdBy: params.createdBy ?? null,
@@ -331,6 +346,12 @@ export class FileService {
    * Step 2. The client's word that "the upload finished" is worth nothing: the
    * server HEADs the object, checks the exact size, downloads and SNIFFS the
    * real bytes, hashes them, and only then flips PENDING -> AVAILABLE.
+   *
+   * Images (§6e) are never made AVAILABLE as uploaded. The raw object is re-encoded (image-reencode.ts: header limits,
+   * decode, fresh copy, no metadata) and the fresh copy is written to a NEW server-generated key; the row is CAS-flipped
+   * to that key with the copy's own size and SHA-256, and only then is the raw object deleted. The presigned PUT URL is
+   * bound to the raw key, so replaying it (it stays valid until its TTL) can only recreate an unreferenced raw object,
+   * never overwrite the clean copy. A lost race deletes only this call's own fresh copy.
    */
   async completeUpload(manager: EntityManager, file: StoredFile): Promise<{ file: StoredFile } | { rejected: string }> {
     if (file.status !== FileStatus.PENDING) throw new BadRequestException('This upload is not pending.');
@@ -340,36 +361,79 @@ export class FileService {
       return this.failPendingOrReflectWinner(manager, file, 'This upload has expired.');
     }
     const head = await this.driver.head(file.objectKey);
-    if (!head) throw new BadRequestException('The file has not been uploaded yet.');
+    // No raw object: not uploaded yet, or a concurrent completion already promoted it and deleted the raw object.
+    if (!head) return this.reflectAvailableOrThrow(manager, file, 'The file has not been uploaded yet.');
     if (head.sizeBytes !== file.sizeBytes) {
       return this.failPendingOrReflectWinner(manager, file, 'The uploaded file does not match the declared size.');
     }
     const bytes = await this.driver.get(file.objectKey);
-    if (!bytes) throw new BadRequestException('The file has not been uploaded yet.');
+    if (!bytes) return this.reflectAvailableOrThrow(manager, file, 'The file has not been uploaded yet.');
+    const kind = file.kind as FileKindType;
     let mimeType: string;
+    let ext: string;
     try {
-      ({ mimeType } = this.validateContent(file.kind as FileKindType, bytes));
+      ({ mimeType, ext } = this.validateContent(kind, bytes));
     } catch (error) {
       return this.failPendingOrReflectWinner(manager, file, error instanceof BadRequestException ? String(error.message) : 'The uploaded content is not valid.');
     }
     if (mimeType !== file.mimeType) {
       return this.failPendingOrReflectWinner(manager, file, 'The uploaded content does not match the declared type.');
     }
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (FILE_KIND_RULES[kind].content !== 'image') {
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const flipped = await manager
+        .createQueryBuilder()
+        .update(StoredFile)
+        .set({ status: FileStatus.AVAILABLE, sha256, expiresAt: null })
+        .where('id = :id AND status = :pending', { id: file.id, pending: FileStatus.PENDING })
+        .execute();
+      if (!flipped.affected) return this.reflectAvailableOrThrow(manager, file, 'This upload is not pending.');
+      return { file: await manager.findOneByOrFail(StoredFile, { id: file.id }) };
+    }
+
+    let fresh: Buffer;
+    try {
+      fresh = (await reencodeImage(bytes, mimeType)).buffer;
+    } catch (error) {
+      return this.failPendingOrReflectWinner(manager, file, error instanceof BadRequestException ? String(error.message) : 'The uploaded content is not valid.');
+    }
+    const sha256 = createHash('sha256').update(fresh).digest('hex');
+    const freshKey = this.buildObjectKey({ organisationId: file.organisationId, workspaceId: file.workspaceId ?? null, kind, resourceId: file.resourceId, ext });
+    const driver = this.driver;
+    // A storage failure here is thrown (retryable): the row stays PENDING and the raw object stays for the retry.
+    await driver.put(freshKey, fresh, { contentType: mimeType, sha256 });
+    const freshHead = await driver.head(freshKey);
+    if (!freshHead || freshHead.sizeBytes !== fresh.length) {
+      await driver.delete(freshKey).catch(() => undefined);
+      throw new StorageError(StorageErrorCode.UPLOAD_FAILED, 'The object could not be verified after upload.', true);
+    }
     const flipped = await manager
       .createQueryBuilder()
       .update(StoredFile)
-      .set({ status: FileStatus.AVAILABLE, sha256, expiresAt: null })
+      .set({ status: FileStatus.AVAILABLE, sha256, sizeBytes: fresh.length, objectKey: freshKey, expiresAt: null })
       .where('id = :id AND status = :pending', { id: file.id, pending: FileStatus.PENDING })
       .execute();
     if (!flipped.affected) {
       // Lost the race — most likely a concurrent completeUpload (retry) or a cleanup claim beat this one to the row.
-      // Never assume failure: reflect whatever actually won.
-      const current = await manager.findOneByOrFail(StoredFile, { id: file.id });
-      if (current.status === FileStatus.AVAILABLE) return { file: current };
-      throw new BadRequestException('This upload is not pending.');
+      // Only this call's own fresh copy is removed (no row will ever reference it); the winner owns everything else.
+      await driver.delete(freshKey).catch(() => undefined);
+      return this.reflectAvailableOrThrow(manager, file, 'This upload is not pending.');
     }
+    // The raw upload (with whatever metadata it carried) is never referenced again. Best-effort: if this delete fails it
+    // is an unreferenced object that storage:reconcile reports, never something a read path can reach.
+    await driver.delete(file.objectKey).catch(() => this.logger.warn(JSON.stringify({ operation: 'delete-raw-upload', fileId: file.id, result: 'error' })));
     return { file: await manager.findOneByOrFail(StoredFile, { id: file.id }) };
+  }
+
+  /**
+   * A concurrent call may already have won: reflect an AVAILABLE row, otherwise answer 400 with `message` (row unchanged).
+   * The re-read takes the row lock (FOR UPDATE), so it waits for a winner that has flipped the row and deleted the raw
+   * object but not yet committed, and then sees its committed outcome instead of a stale PENDING.
+   */
+  private async reflectAvailableOrThrow(manager: EntityManager, file: StoredFile, message: string): Promise<{ file: StoredFile }> {
+    const current = await manager.findOne(StoredFile, { where: { id: file.id }, lock: { mode: 'pessimistic_write' } });
+    if (current?.status === FileStatus.AVAILABLE) return { file: current };
+    throw new BadRequestException(message);
   }
 
   /**

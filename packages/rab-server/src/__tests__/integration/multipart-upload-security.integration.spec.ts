@@ -116,8 +116,9 @@ describeIfDb('multipart upload security (Phase 11 / DEP-01)', () => {
   });
 
   it('acceptance 4/5: the configured file-size boundary is enforced — over-limit rejected, no new object written', async () => {
-    // upload-limits.ts sets fileSize to 10 MiB for this route.
-    const overLimit = Buffer.alloc(10 * 1024 * 1024 + 1, 1);
+    // upload-limits.ts sets fileSize to 5 MiB for this route (§6e: AVATAR_MAX_BYTES lowered from 10 MiB), so one byte over
+    // the NEW boundary is what is refused here.
+    const overLimit = Buffer.alloc(5 * 1024 * 1024 + 1, 1);
     const before = countObjectsOnDisk();
     const res = await request(app.getHttpServer())
       .post('/rest/v1/profile/avatar')

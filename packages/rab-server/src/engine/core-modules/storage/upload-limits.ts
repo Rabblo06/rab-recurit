@@ -55,10 +55,12 @@ export function singleImageUploadOptions(maxBytes: number) {
   };
 }
 
-export const AVATAR_MAX_BYTES = 10 * 1024 * 1024;
+/** Profile picture (JPEG/PNG/WebP), re-encoded before storing (image-reencode.ts). Matches FILE_KIND_RULES.PROFILE_IMAGE (§6e: 5 MB, was 10 MB). */
+export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 /** Provider payslip PDF. Matches FILE_KIND_RULES.PAYSLIP_PDF; FileService.validateContent re-checks the bytes (%PDF-). */
 export const PAYSLIP_MAX_BYTES = 10 * 1024 * 1024;
-export const LOGO_MAX_BYTES = 10 * 1024 * 1024;
+/** Organisation / workspace logo (JPEG/PNG/WebP), re-encoded before storing. Matches FILE_KIND_RULES.*_LOGO (§6e: 5 MB, was 10 MB). */
+export const LOGO_MAX_BYTES = 5 * 1024 * 1024;
 /** Venue profile photo (JPEG/PNG/WebP). Matches FILE_KIND_RULES.VENUE_PHOTO; FileService.validateContent re-checks the bytes. */
 export const VENUE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 

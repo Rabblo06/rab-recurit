@@ -3,7 +3,7 @@ import './helpers/use-local-storage-env'; // MUST be imported before AppModule �
 
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
@@ -15,6 +15,7 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { businessTable } from './helpers/hws-fixtures';
+import { solidImage } from '../fixtures/image-fixtures';
 
 /**
  * Venue profile photo (VenuePhoto1786718700000): POST/DELETE /rest/v1/venues/:id/photo and the VENUE_PHOTO read
@@ -38,9 +39,12 @@ describeIfDb('venue profile photo (integration)', () => {
 
   // 1x1 PNG — real magic bytes (same fixture as multipart-upload-security / staff-avatar suites).
   const png = () => Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
-  // Minimal JPEG / WebP headers — the sniff is by magic bytes, which is all the storage layer decides on.
-  const jpeg = () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
-  const webp = () => Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x24, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(32, 1)]);
+  // Real, decodable JPEG / WebP images (§6e: every image upload is decoded and re-encoded, so magic bytes alone are refused
+  // now). Built in beforeAll.
+  let JPEG: Buffer;
+  let WEBP: Buffer;
+  const jpeg = () => JPEG;
+  const webp = () => WEBP;
   const gif = () => Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(32, 1)]);
 
   const http = () => request(app.getHttpServer());
@@ -104,6 +108,8 @@ describeIfDb('venue profile photo (integration)', () => {
   }
 
   beforeAll(async () => {
+    JPEG = await solidImage('jpeg');
+    WEBP = await solidImage('webp');
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     await app.init();
@@ -140,12 +146,18 @@ describeIfDb('venue profile photo (integration)', () => {
     const bytes = await http().get(`/rest/v1/files/${fileId}`).set(auth(w.tokenA));
     expect(bytes.status).toBe(200);
     expect(bytes.headers['content-type']).toBe('image/png');
-    expect(Buffer.from(bytes.body).equals(png())).toBe(true);
+    // §6e (was: the served bytes equal the upload): the served bytes are the STORED re-encoded copy (the row's own hash
+    // and size), not the uploaded bytes.
+    const served = Buffer.from(bytes.body);
+    expect(served.equals(png())).toBe(false);
 
     const [row] = await adminDataSource.query(
-      'SELECT organisation_id, workspace_id, kind, resource_type, resource_id, created_by FROM core.stored_file WHERE id = $1',
+      'SELECT organisation_id, workspace_id, kind, resource_type, resource_id, created_by, sha256, size_bytes FROM core.stored_file WHERE id = $1',
       [fileId],
     );
+    expect(row.sha256).toBe(createHash('sha256').update(served).digest('hex'));
+    expect(Number(row.size_bytes)).toBe(served.length);
+
     expect(row).toMatchObject({ organisation_id: w.orgId, workspace_id: w.a.workspaceId, kind: 'VENUE_PHOTO', resource_type: 'venue', resource_id: venueId, created_by: w.a.userId });
 
     const audit = await adminDataSource.query(
