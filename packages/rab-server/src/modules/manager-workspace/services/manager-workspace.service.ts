@@ -214,8 +214,11 @@ export class ManagerWorkspaceService {
   }
 
   async uploadLogo(ctx: AuthContext, buffer: Buffer): Promise<ManagerWorkspaceResponse> {
-    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
-    const prepared = await this.fileService.prepareImageUpload(FileKind.WORKSPACE_LOGO, buffer);
+    // §6e: the cheap permission / ownership checks first, in a short read-only transaction, so a caller who may not do
+    // this gets its 403/404 before any content check or decode. The write transaction below repeats them unchanged.
+    await this.tenantContext.runInTenantContext(ctx, (manager) => this.ownWorkspace(manager, ctx));
+    // Then validate and re-encode the image with no DB connection or row lock held.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.WORKSPACE_LOGO, buffer, ctx.userId);
     const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const workspace = await this.ownWorkspace(manager, ctx);
       // Defensive invariant, not a client-reachable authorization branch: `stored_file`'s

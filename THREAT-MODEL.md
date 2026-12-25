@@ -15638,6 +15638,11 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 >   make the server decode one image before getting its 404/403. The decode is bounded exactly as above, and nothing is
 >   stored. The stricter order (check, re-encode, then re-check in a second transaction) would mean restructuring all
 >   six services.
+>   **Superseded in this PR (lead decision, 2026-12-25):** the stricter order is now implemented. Staff avatar, venue photo,
+>   workspace logo and organisation logo run their existing permission and ownership checks in a short read-only tenant
+>   transaction first (no row lock), so a caller who may not do this gets its 403/404 before any content check or decode.
+>   Then the image is re-encoded with no transaction open, and the write transaction repeats the same checks unchanged.
+>   Own avatar and Venue Manager avatar already checked first. The one cost is a second short read transaction per upload.
 
 - **Security review (separate reviewer, 2026-12-25), findings and fixes in this PR:**
   - HIGH: a flood of heavy avatar uploads held a DB pool connection (and on two paths the user row lock) per waiting
@@ -15659,8 +15664,10 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     is documented as a test/tool helper that no request path may call;
   - Re-review (MEDIUM): one user streaming 40 MP images could keep every tenant's image uploads at 503 (fails closed;
     the upload feature only). Fixed in the queue: at most 2 running or waiting re-encodes per user (direct uploads keyed
-    by the row's creator). Passing the caller from the six multipart services, and a 10-per-minute route throttle on
-    the six image routes, depend on the lead's lane decision (see the PR);
+    by the row's creator). The six multipart services now pass the caller's user id too, so the cap covers every
+    path, and the six image routes carry their own per-IP throttle of 10 per minute (`IMAGE_UPLOAD_THROTTLE`, on top of
+    the global 120/min tier; same Redis outage policy as every other non-credential route). Residual: per IP, so one
+    office behind one NAT address shares 10 image uploads a minute;
   - LOW: a re-encoded copy was never re-capped. Fixed: refused (400) above twice the kind's limit;
   - INFO: metadata test coverage was extended to PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC and WebP EXIF/XMP;
   - INFO: supply chain. sharp 0.35.6 is pinned and has no install script. `@img/sharp-libvips-*` 1.3.5 is
@@ -15721,4 +15728,8 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     direct-upload completion, Venue Manager avatar, workspace logo, venue photo, plus a positive control proving the
     check detects a call inside a transaction); a flood beyond the queue gets 503, stores nothing and does not stall a
     concurrent login; two concurrent completions of one upload run the hook and the audit exactly once; a rollback
-    cleanup waits for an in-flight winning commit.
+    cleanup waits for an in-flight winning commit; a manager of another workspace uploading to a staff member gets
+    404 with nothing decoded (checks come first);
+  - `image-upload-throttle.spec.ts`: all six image upload handlers carry the 10-per-minute throttle;
+  - rab-front `upload.spec.ts`, `ProfileFeedback.spec.tsx`, `AdminFeedbackFollowUp.spec.tsx`: the client fast-fail
+    limit for photos and logos is 5 MB, matching the server.

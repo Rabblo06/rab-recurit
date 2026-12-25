@@ -55,6 +55,14 @@ export function singleImageUploadOptions(maxBytes: number) {
   };
 }
 
+/**
+ * §6e: per-IP rate limit on the six image upload routes (profile avatar, staff avatar, Venue Manager avatar, workspace logo,
+ * organisation logo, venue photo), on top of the global 120/min tier. Every accepted image is decoded and re-encoded, so
+ * these routes cost far more CPU and memory than an ordinary request; the per-user queue cap in image-reencode.ts bounds
+ * concurrency, this bounds the rate. Same named tier ('default'), tighter values for these handlers only.
+ */
+export const IMAGE_UPLOAD_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
+
 /** Profile picture (JPEG/PNG/WebP), re-encoded before storing (image-reencode.ts). Matches FILE_KIND_RULES.PROFILE_IMAGE (§6e: 5 MB, was 10 MB). */
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 /** Provider payslip PDF. Matches FILE_KIND_RULES.PAYSLIP_PDF; FileService.validateContent re-checks the bytes (%PDF-). */

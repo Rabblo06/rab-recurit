@@ -1453,8 +1453,16 @@ export class StaffService {
    */
   async uploadAvatar(ctx: AuthContext, id: string, buffer: Buffer): Promise<{ avatarKey: string }> {
     let avatarChangedFor: string | null = null;
-    // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
-    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer);
+    // §6e: the cheap permission / ownership checks first, in a short read-only transaction, so a caller who may not do
+    // this gets its 403/404 before any content check or decode. The write transaction below repeats them unchanged.
+    await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.STAFF_EDIT, 'Editing staff is not permitted.');
+      const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
+      if (!profile?.user) throw new NotFoundException('Staff member not found.');
+      this.assertOwned(ctx, profile);
+    });
+    // Then validate and re-encode the image with no DB connection or row lock held.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer, ctx.userId);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's staff.edit, before the profile is read or any file is stored.
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.STAFF_EDIT, 'Editing staff is not permitted.');

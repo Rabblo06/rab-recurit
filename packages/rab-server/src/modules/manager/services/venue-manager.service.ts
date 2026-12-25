@@ -404,7 +404,7 @@ export class VenueManagerService {
     await this.assertOwnWorkspaceVenueManager(ctx, id);
     let avatarChangedFor: string | null = null;
     // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
-    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer);
+    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer, ctx.userId);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       const profile = await manager.findOne(ManagerProfile, { where: { id, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Venue Manager not found.');

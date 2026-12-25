@@ -658,6 +658,11 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       expectReencodedOutsideTransactions();
     });
 
+    it('a manager of another workspace uploading to this staff member gets 404, and nothing is decoded (checks come first)', async () => {
+      expect((await avatar(token.imA2!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(404);
+      expect(reencodes).toEqual([]);
+    });
+
     it('a workspace manager setting a Venue Manager avatar, the workspace logo and a venue photo: all re-encoded outside', async () => {
       expect((await avatar(token.imA!, `/venue-managers/${vmA1.profileId}/avatar`, PNG)).status).toBe(201);
       expect((await avatar(token.imA!, '/manager-workspaces/me/logo', PNG)).status).toBe(201);

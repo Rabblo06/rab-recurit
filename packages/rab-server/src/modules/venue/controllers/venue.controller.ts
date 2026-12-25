@@ -15,13 +15,14 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guards/require-workspace.guard';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
-import { singleImageUploadOptions, VENUE_PHOTO_MAX_BYTES } from '../../../engine/core-modules/storage/upload-limits';
+import { IMAGE_UPLOAD_THROTTLE, singleImageUploadOptions, VENUE_PHOTO_MAX_BYTES } from '../../../engine/core-modules/storage/upload-limits';
 import { CreateVenueDto } from '../dto/create-venue.dto';
 import { CreateVenueRoleRateDto } from '../dto/create-venue-role-rate.dto';
 import { ListVenuesDto } from '../dto/list-venues.dto';
@@ -71,6 +72,7 @@ export class VenueController {
    * venue scope (404 outside it) and the storage layer re-decides the type and size from the bytes.
    */
   @Post(':id/photo')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseGuards(PermissionGuard(PermissionFlag.VENUE_EDIT), RequireWorkspaceGuard)
   @UseInterceptors(FileInterceptor('file', singleImageUploadOptions(VENUE_PHOTO_MAX_BYTES)))
   uploadPhoto(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @UploadedFile() file?: { buffer: Buffer }) {

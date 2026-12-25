@@ -14,10 +14,11 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
-import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
+import { AVATAR_MAX_BYTES, IMAGE_UPLOAD_THROTTLE, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { UpdateNotificationPreferenceDto } from '../dto/update-notification-preference.dto';
 import { UpdateProfileDto } from '../dto/update-profile.dto';
@@ -52,6 +53,7 @@ export class ProfileController {
   }
 
   @Post('avatar')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseInterceptors(FileInterceptor('file', AVATAR_UPLOAD_OPTIONS))
   uploadAvatar(@AuthUser() ctx: AuthContext, @UploadedFile() file?: { buffer: Buffer }) {
     if (!file) throw new BadRequestException('No file was uploaded.');

@@ -1,7 +1,8 @@
 import { PermissionFlag } from '@rab/shared';
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
+import { Throttle } from '@nestjs/throttler';
+import { AVATAR_MAX_BYTES, IMAGE_UPLOAD_THROTTLE, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 
 import { ManagerApplication } from '../../../engine/core-modules/auth/guards/manager-application.decorator';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
@@ -119,6 +120,7 @@ export class VenueManagerController {
 
   /** Profile photo, same limits as the Staff avatar (size and image type checked again by the storage layer). */
   @Post(':id/avatar')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseInterceptors(FileInterceptor('file', singleImageUploadOptions(AVATAR_MAX_BYTES)))
   uploadAvatar(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @UploadedFile() file?: { buffer: Buffer }) {
     if (!file) throw new BadRequestException('No file was uploaded.');

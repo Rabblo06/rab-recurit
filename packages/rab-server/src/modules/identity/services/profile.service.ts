@@ -136,7 +136,7 @@ export class ProfileService implements OnModuleInit {
 
   async uploadAvatar(ctx: AuthContext, buffer: Buffer): Promise<ProfileResponse> {
     // §6e: validate and re-encode the image BEFORE the transaction, so no DB connection or row lock is held while it runs.
-    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer);
+    const prepared = await this.fileService.prepareImageUpload(FileKind.PROFILE_IMAGE, buffer, ctx.userId);
     const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const before = await manager.findOneOrFail(User, { where: { id: ctx.userId } });
       const file = await this.fileService.store(manager, {
