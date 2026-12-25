@@ -367,7 +367,8 @@ class AttendanceProvider extends ChangeNotifier {
   }) {
     final inFlight = _activeRead;
     if (joinInFlight && inFlight != null) return _settled(inFlight);
-    if (afterInFlight && inFlight != null) {
+    // Background callers only: the person's own read always sends its own.
+    if (afterInFlight && background && inFlight != null) {
       return _activeTrailing ??= inFlight
           .then<void>((_) {}, onError: (Object _) {})
           .then((_) {
@@ -475,7 +476,8 @@ class AttendanceProvider extends ChangeNotifier {
   }) {
     final inFlight = _historyRead;
     if (joinInFlight && inFlight != null) return inFlight;
-    if (afterInFlight && inFlight != null && !full) {
+    // Background callers only: the person's own read always sends its own.
+    if (afterInFlight && background && inFlight != null && !full) {
       return _historyTrailing ??= inFlight
           .then<void>((_) {}, onError: (Object _) {})
           .then((_) {

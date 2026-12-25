@@ -1273,6 +1273,28 @@ void main() {
       attendance.dispose();
     });
 
+    testWidgets("afterInFlight never makes the person's read share a "
+        'trailing one: it sends its own, unmarked', (tester) async {
+      final server = _Server();
+      final attendance = AttendanceProvider(server.api);
+      await tester.pump();
+      await tester.pump();
+      final from = server.log.length;
+      final gate = server.gates['/attendance/me/active'] = Completer<void>();
+      final poll = attendance.refreshActive(
+        silent: true,
+        background: true,
+        joinInFlight: true,
+      );
+      await tester.pump();
+      server.gates.clear();
+      await attendance.refreshActive(silent: true, afterInFlight: true);
+      expect(activeReads(server, from).map((r) => r.background), ['1', null]);
+      gate.complete();
+      await poll;
+      attendance.dispose();
+    });
+
     testWidgets('a joined poll waits for the read that superseded it', (
       tester,
     ) async {
