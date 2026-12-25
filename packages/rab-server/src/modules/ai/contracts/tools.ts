@@ -155,6 +155,42 @@ export interface AiToolRegistryContract {
   catalogue(): ReadonlyArray<Pick<AiToolDefinitionV2, 'name' | 'kind' | 'permission' | 'maxRows' | 'maxBytes' | 'summary'> & { label: string; parameters: readonly AiToolParameterView[] }>;
 }
 
+/**
+ * Apps / logic functions (be-exec): ONE saved function its OWNER enabled as an AI tool, as a turn offers it. Built fresh
+ * for every turn by the custom tool source (never cached), from the saved record; the registry only ever ADDS these
+ * under the `fn_` prefix — a custom tool can never shadow, replace or edit a built-in tool.
+ */
+export interface AiCustomToolDescriptor {
+  /** The saved function's UUID and version the catalogue line was built from (re-checked on every call). */
+  functionId: string;
+  version: number;
+  /** `fn_` + slug; matches AI_TOOL_NAME_PATTERN. */
+  name: string;
+  /** One line of owner-written text, already sanitised (no control characters or markup, masked, ≤ 160). */
+  summary: string;
+  /** Strict zod object built from the saved parameter schema (type + required); the ONLY argument check. */
+  input: z.ZodType;
+}
+
+/** What one custom tool call returns to the registry (a fixed code on failure; never an exception message). */
+export type AiCustomToolResult =
+  | { ok: true; output: unknown }
+  | { ok: false; code: 'unknown_tool' | 'denied' | 'invalid_input' | 'tool_call_limit' | 'tool_failed' };
+
+/**
+ * The ONE source of custom tools (`AiToolRegistry.registerCustomToolSource`, registered once at boot by the
+ * logic-function execution module; AI never imports that module, so there is no cycle). Both methods re-check the
+ * actor's authority themselves; the registry still applies its own budget, strict parse, access re-check, output guard
+ * and `ai.tool_called` audit around them.
+ */
+export interface AiCustomToolSource {
+  /** The actor's OWN enabled functions right now (owner + org + RLS; fresh read). Throws ⇒ the turn offers none. */
+  listFor(actor: AiActor): Promise<readonly AiCustomToolDescriptor[]>;
+  /** Run one: reload by id (still owned, enabled, same version), re-check every gate and lookup flag, then evaluate. */
+  /** `signal`: the turn's abort (cancel, timeout, revocation); the run stops and releases its slot. */
+  invoke(actor: AiActor, tool: Pick<AiCustomToolDescriptor, 'functionId' | 'version' | 'name'>, args: Record<string, unknown>, signal?: AbortSignal): Promise<AiCustomToolResult>;
+}
+
 /** `learn_tools` input (strict; 1..AI_TOOL_LIMITS.maxNamesPerLearn names matching the pattern). */
 export interface AiLearnToolsInput {
   names: string[];

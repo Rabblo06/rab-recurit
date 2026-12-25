@@ -15717,3 +15717,51 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   ports, money, prototype pollution, input, value, output and step limits, wall time, caller timeout, abort while
   pending, abort mid-run, pre-aborted), `runner-security.spec.ts` (source scan and import allow-list, seeded property
   tests, redaction, the single Nest provider).
+
+## 2026-12-25 — Apps / New function, be-exec: Test runs, the ReadPort, throttle and concurrency, audit, and saved functions as owner-private AI tools (branch feat/apps-be-exec; no SQL; module not yet wired into AppModule / WorkerModule)
+
+- **What it adds:** `POST rest/v1/logic-functions/test` (an unsaved draft) and `POST rest/v1/logic-functions/:id/test` (the caller's own saved function). It also lets a saved function with AI tool enabled be offered in chat as `fn_<name>`, **to its owner only**. The code is under `modules/logic-function/execution/**`. A small hook goes in `modules/ai` (`AiToolRegistry.registerCustomToolSource` / `readLookup`, `AiCustomToolSource`, `AiAccessService.assertFunctionRunAllowed`).
+- **Layers:**
+  1. `JwtAuthGuard`, then `LogicFunctionRunGuard`: every AI gate (Inspect, `ai.use`, a workspace, CEO or current Initial Manager eligibility, the platform and organisation switches) answers the uniform 404 `LOGIC_FUNCTION_NOT_AVAILABLE`. `PermissionGuard(ai.use)` and `RequireWorkspaceGuard` follow as a backstop.
+  2. In the service, `LogicFunctionRunService.gate` re-reads every gate from PostgreSQL on **every** run. The session is re-checked read-only. This covers an editor that is already open and a saved AI tool on its next call.
+  3. A saved function is loaded fresh by id through be-core's owner-scoped port in the caller's tenant context, with a second check in code on organisation, workspace, owner and `deletedAt`.
+  4. RLS (be-core's table, plus every domain table a lookup reads).
+  5. Each lookup re-checks its own permission flag in a read-only transaction, and the domain `assistant*` service re-checks it again (layer 2 of that domain).
+- **Actor → action → consequence considered:**
+  - Another member, organisation or workspace, an unknown id, or a malformed id calls `:id/test`: the same 404, and nothing runs. The id is not parsed as a UUID, so there is no 400 that would tell the cases apart.
+  - A role, `ai.use`, an eligibility or an AI switch is revoked while an editor is open, or between two chat calls: the next run is refused (404 on HTTP, `denied` in chat). A chat revocation aborts the turn.
+  - A lookup flag is removed between runs: `READ_NOT_PERMITTED`, with no domain call.
+  - A field outside the declaration: never returned. The allowlist is the declared fields intersected with the tool's `outputKeys`. A denylisted key refuses the whole result, and text is masked.
+  - A tool is disabled, deleted, renamed or saved again mid-turn: `unknown_tool`, the same as an unknown name. The registry has no cache. The catalogue is rebuilt each turn, and `invoke` reloads the function by id and compares version and name.
+  - The model sends hostile arguments: a strict outer parse, then the strict saved schema, then the saved schema again inside the source. Forbidden identity, status and SQL keys make a tool unofferable.
+  - A tool name collides with a built-in or meta tool: never offered. Built-in definitions stay frozen.
+  - Owner-written names and descriptions reach the prompt: one line, `\p{Cf}`, control characters and `<>` stripped, masked and bounded. Only the owner ever sees their own tool, so this is self-injection at worst.
+  - Flooding runs: 10 per user and 30 per organisation per minute (the existing atomic token bucket), plus an in-flight lease of 2 per actor and 5 per organisation (a Redis ZSET using server time, members expire after 35 s, so a crashed run cannot leak a slot).
+    - A limiter fault fails closed with 503.
+    - The lease never reads `RAB_DISABLE_RATE_LIMIT`.
+    - Nothing is ever flushed or scanned.
+  - A long-running function: the function's 1..900 s is capped at **30 s** on the server, enforced with an AbortController. Client disconnect and chat-turn abort both cancel the run and release its slot.
+  - Oversized input or output: 8 KB input, depth 8, 16 KB output, 16 000 B source (the runner's hard ceiling).
+- **Audit:** `logic_function.tested` and `logic_function.executed` record actor, workspace, function id, version, outcome, trigger and duration, and nothing else: no source, inputs, outputs or model text. A successful run whose audit row fails to write is **withheld** and returned as INTERNAL. Chat calls also write `ai.tool_called` / `ai.tool_denied` with the fixed tool label `custom_function` and the function id. The owner's private function name is never stored.
+- **Manual triggers are inert:** the module registers only the two Test routes. There is no schedule, listener, queue processor or other verb (`__tests__/static/logic-function-execution-inert-triggers.spec.ts`).
+- **Disclosure:** unlike Twenty's tool registry, a refusal never names the missing permission flag.
+- **Flagged, not decided here:**
+  - payroll lookups are excluded from the ReadPort;
+  - the 30 s server cap;
+  - a guided run with no date reads "today";
+  - a name filter sees at most the 25 rows the tool returns for the window.
+- **Residual:**
+  - The runner implementation (be-runner) and the repository and table (be-core) are not in this branch. Their step limits, parse safety and owner predicate are reviewed in their lanes.
+  - `LogicFunctionExecutionModule.register({ imports: [...] })` still has to be wired into AppModule and WorkerModule.
+- **SQL:** none.
+- **Tests:**
+  - 178 unit tests in 8 suites (mocks only):
+    - registry custom-tool hook;
+    - throttle;
+    - ReadPort;
+    - run service;
+    - tool source;
+    - test-run service;
+    - static inert-trigger and fence checks;
+    - the existing registry spec.
+  - `logic-function-execution.integration.spec.ts`: real RLS and Redis. Cross-organisation and colleague rows never return, a flag revoked between runs, the organisation switch off on an open editor, a foreign session, and the audit row holding metadata only. It is written but not yet run, because local DB runs are not approved.
