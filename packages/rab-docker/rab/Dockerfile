@@ -98,13 +98,23 @@ RUN set -eu; \
 # clean-up above, and the five package.json files). Two builds with the same fingerprint ship the same compiled code,
 # whatever else changed in the build context: this is how a change to the build inputs (e.g. narrower COPYs) is proved
 # not to change the runtime.
-RUN set -eu; \
+# Every value is computed into a variable under pipefail first (a failing find/sha256sum/stat fails the build instead of
+# printing a hash of partial input); names are passed NUL-separated; symbolic links are hashed as `path -> target`.
+RUN set -euo pipefail; \
     roots="packages/rab-server/dist packages/rab-worker/dist packages/rab-shared/dist-cjs packages/rab-emails/dist"; \
     pkgs="package.json packages/rab-server/package.json packages/rab-worker/package.json packages/rab-shared/package.json packages/rab-emails/package.json"; \
-    list="$( { find $roots -type f; printf '%s\n' $pkgs; } | LC_ALL=C sort)"; \
-    for r in $roots; do echo "runtime-fingerprint $r: $(find "$r" -type f | wc -l) files, $(find "$r" -type l | wc -l) links, $(find "$r" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)"; done; \
-    echo "runtime-fingerprint content: $(echo "$list" | xargs sha256sum | sha256sum | cut -c1-64)"; \
-    echo "runtime-fingerprint modes: $(echo "$list" | xargs stat -c '%a %n' | sha256sum | cut -c1-64)"
+    files() { { find "$@" -type f; } | LC_ALL=C sort; }; \
+    content() { tr '\n' '\0' | xargs -0 sha256sum; }; \
+    links() { find "$@" -type l | LC_ALL=C sort | while read -r l; do printf '%s -> %s\n' "$l" "$(readlink "$l")"; done; }; \
+    for r in $roots; do \
+      n="$(files "$r" | wc -l)"; nl="$(links "$r" | wc -l)"; h="$( { files "$r" | content; links "$r"; } | sha256sum | cut -c1-64)"; \
+      echo "runtime-fingerprint $r: $n files, $nl links, $h"; \
+    done; \
+    all="$( { files $roots; printf '%s\n' $pkgs; } | LC_ALL=C sort)"; \
+    c="$( { printf '%s\n' "$all" | content; links $roots; } | sha256sum | cut -c1-64)"; \
+    m="$(printf '%s\n' "$all" | tr '\n' '\0' | xargs -0 stat -c '%a %n' | sha256sum | cut -c1-64)"; \
+    echo "runtime-fingerprint content: $c"; \
+    echo "runtime-fingerprint modes: $m"
 
 # H3: the runtime node_modules is the PRODUCTION dependency closure of @rab/server alone, not the deps stage's whole
 # workspace install (which also holds the front end's, the e2e suite's and every test and build package: Nx, TypeScript,
