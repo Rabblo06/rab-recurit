@@ -1,0 +1,17 @@
+{
+  "_comment": "§6f image size budget: tools/check-image-size.cjs fails the image gate when THE image (per platform) is more than 10 % above these values. Lowering a value is always allowed; raising one, or adding a platform, needs an owner-dated entry in tools/image-size.approved.json merged FIRST, in its own PR (the import-boundary baseline's rule). compressed_bytes = the layer blobs as published; uncompressed_bytes = the layers decompressed. The other fields are notes.",
+  "platforms": {
+    "linux/amd64": {
+      "compressed_bytes": 126896297,
+      "uncompressed_bytes": 470000000,
+      "recorded": "2026-12-25",
+      "source": "PLACEHOLDER: replaced by the measured values of this PR's first image-gate run"
+    },
+    "linux/arm64": {
+      "compressed_bytes": 126837903,
+      "uncompressed_bytes": 470000000,
+      "recorded": "2026-12-25",
+      "source": "PLACEHOLDER: replaced by the measured values of this PR's first image-gate run"
+    }
+  }
+}

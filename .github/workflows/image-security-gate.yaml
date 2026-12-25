@@ -91,6 +91,25 @@ jobs:
       - name: No ad-hoc apk repositories, alternative keys or unsigned packages in Dockerfiles
         if: ${{ !cancelled() }}
         run: bash packages/rab-docker/scripts/check-dockerfile-apk-options.sh
+      # §6f image size budget (owner OK before merge: it changes a gate): the check's own tests, then, in a pull request,
+      # the baseline ratchet against the base branch (tools/image-size.baseline.json may only grow through an owner-dated
+      # entry in tools/image-size.approved.json that is already on the base branch). Node built-ins only. The ratchet needs
+      # the base branch's history for the merge-base: this checkout is shallow, so it is fetched here (public repository,
+      # no credential).
+      - name: Image size budget, self-tests and the baseline ratchet against the base branch
+        if: ${{ !cancelled() }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          node --test tools/check-image-size.test.cjs
+          if [ -n "$BASE_REF" ]; then
+            [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::unexpected base ref"; exit 1; }
+            deepen=()
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then deepen=(--unshallow); fi
+            git fetch --no-tags --quiet "${deepen[@]}" origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            node tools/check-image-size.cjs base --base "origin/${BASE_REF}" --summary "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Candidate inputs are complete
         if: ${{ !cancelled() && env.CANDIDATE_RUN != '' }}
         run: |
@@ -193,6 +212,14 @@ jobs:
           IMAGE: ${{ steps.build.outputs.image }}
           IMAGE_ID: ${{ steps.build.outputs.image-id }}
           LAYOUT: ${{ steps.build.outputs.image-layout }}
+      # §6f image size budget: THE image's compressed (published layer blobs) and uncompressed (layers unpacked) size on
+      # this platform, read from the exact layout gated above, may not exceed tools/image-size.baseline.json by more than
+      # 10 %. Fails in every mode (pr and release) and in candidate mode. The sizes go to the evidence and the job summary.
+      - name: Image size budget (+10 % over tools/image-size.baseline.json fails)
+        if: ${{ !cancelled() && steps.build.outputs.image-id != '' }}
+        env:
+          LAYOUT: ${{ steps.build.outputs.image-layout }}
+        run: node tools/check-image-size.cjs check --layout "$LAYOUT" --platform "$PLATFORM" --out "$RESULTS/image-size.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Layout metadata for the multi-platform manifest check
         if: ${{ !cancelled() && env.CANDIDATE_RUN == '' && steps.build.outputs.image-id != '' }}
         run: python3 "$GATE" slim "$OUT/image-layout" "$RUNNER_TEMP/meta/image"
