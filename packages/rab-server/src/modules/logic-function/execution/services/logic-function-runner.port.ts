@@ -10,4 +10,5 @@ export interface LogicFunctionRunner {
   evaluate: EvaluateFn;
 }
 
-export const LOGIC_FUNCTION_RUNNER = Symbol('LOGIC_FUNCTION_RUNNER');
+/** Defined in the runner contract (bound by LogicFunctionRunnerModule); re-exported here for the execution services. */
+export { LOGIC_FUNCTION_RUNNER } from '../../runner/runner.contract';

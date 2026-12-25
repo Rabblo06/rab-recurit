@@ -6,7 +6,7 @@ import { LogicFunctionRunnerService } from '../logic-function-runner.service';
 import { auditSummary, previewText, publicFailure, redactMessage, sanitizeFailure, truncateUtf8 } from '../redaction';
 import { RunnerError } from '../errors';
 import { parse, runSource } from '../runner';
-import { RUNNER_ERROR_CODES, type ReadPort } from '../runner.contract';
+import { LOGIC_FUNCTION_RUNNER, RUNNER_ERROR_CODES, type ReadPort } from '../runner.contract';
 
 const RUNNER_DIR = join(__dirname, '..');
 
@@ -170,10 +170,10 @@ describe('logic-function runner: security', () => {
   });
 
   describe('Nest provider', () => {
-    it('is the single provider the module exports', () => {
+    it('provides one runner, also bound to the execution port token (an alias of the same instance, no second runner)', () => {
       const meta = (key: string): unknown => (Reflect as unknown as { getMetadata(k: string, t: object): unknown }).getMetadata(key, LogicFunctionRunnerModule);
-      expect(meta('providers')).toEqual([LogicFunctionRunnerService]);
-      expect(meta('exports')).toEqual([LogicFunctionRunnerService]);
+      expect(meta('providers')).toEqual([LogicFunctionRunnerService, { provide: LOGIC_FUNCTION_RUNNER, useExisting: LogicFunctionRunnerService }]);
+      expect(meta('exports')).toEqual([LogicFunctionRunnerService, LOGIC_FUNCTION_RUNNER]);
     });
 
     it('runs the acceptance case', async () => {
