@@ -52,7 +52,7 @@ import { StaffDocumentModule } from './modules/staff/staff-document.module';
 import { VenueModule } from './modules/venue/venue.module';
 import { AiModule } from './modules/ai/ai.module';
 import { LogicFunctionModule } from './modules/logic-function/logic-function.module';
-import { LogicFunctionExecutionModule } from './modules/logic-function/execution/logic-function-execution.module';
+import { LogicFunctionExecutionModule } from './modules/logic-function/logic-function-executor/logic-function-execution.module';
 import { LogicFunctionRunnerModule } from './modules/logic-function/runner/logic-function-runner.module';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
 
