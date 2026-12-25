@@ -11,7 +11,10 @@
 #   1. refuses arguments, PG_DATABASE_PASSWORD and PG_DATABASE_APP_PASSWORD (compose only interpolates them), PG_ADMIN_URL
 #      (and its other names), and any OTHER variable holding a postgres:// URL or a libpq password DSN (exit 64);
 #   2. refuses an empty PG_DATABASE_URL, one whose crewflow_owner password is empty, and one whose login is not crewflow_owner
-#      by a pure userinfo parse, before node runs (security review of PR #246, L2; exit 64);
+#      by a pure userinfo parse, before node runs (security review of PR #246, L2; exit 64). Since the one-URL plan §2 (PR 3)
+#      a non-crewflow_owner login is accepted only as one-URL mode's admin login (plain, with a password, not a Crewflow
+#      schema role, APP_SECRET set). The Worker then derives the crewflow_owner URL in node (one-url-env.ts) and connects
+#      only as crewflow_owner. It never sets up the database;
 #   3. sets PG_SSL_CA_CERT_PATH to the bundled db's CA when the URL's host is exactly `db` and neither it nor
 #      PG_SSL_CA_CERT is set (the block below is identical in api-prestart.sh and db-setup.sh;
 #      run-prestart-shell-tests.cjs compares them);
@@ -124,8 +127,56 @@ crewflow_is_owner_login() {
   return 1
 }
 # END crewflow owner-login check
+# BEGIN crewflow one-URL login check
+# One-URL plan §2 (Stream 2 PR 3): a pure userinfo parse of a database URL ($1), before any node process runs. Returns 0 only
+# when the URL can be one-URL mode's admin login: a non-empty login of plain characters (A-Z a-z 0-9 _ . -, so no
+# percent-escape can hide a name), with a non-empty password, that is NOT crewflow_owner and NOT one of the Crewflow schema
+# roles in any letter case (crewflow, crewflow_app, crewflow_worker, rab_owner, rab_app, rab_secure_owner). The node side
+# (database/owner-login/one-url.ts) decides the rest before connecting: the pooler shape (TODO-OWNER H41), APP_SECRET, the
+# rebuilt crewflow_owner URL. Never connects, never prints or keeps the value. The block is identical in api-prestart.sh and
+# worker-start.sh (run-prestart-shell-tests.cjs compares them).
+crewflow_is_one_url_login() {
+  ou_rest="${1#*://}"
+  ou_authority="${ou_rest%%[/?#]*}"
+  case "$ou_authority" in
+    *@*) ou_userinfo="${ou_authority%@*}" ;;
+    *) ou_userinfo='' ;;
+  esac
+  ou_login="${ou_userinfo%%:*}"
+  case "$ou_userinfo" in
+    *:*) ou_password="${ou_userinfo#*:}" ;;
+    *) ou_password='' ;;
+  esac
+  ou_rc=1
+  if [ -n "$ou_login" ] && [ -n "$ou_password" ]; then
+    # The schema roles are compared in any letter case (a look-alike such as Crewflow_App is refused too).
+    case "$(printf '%s' "$ou_login" | tr '[:upper:]' '[:lower:]')" in
+      *[!a-z0-9_.-]*) ou_rc=1 ;;
+      crewflow_owner | crewflow | crewflow_app | crewflow_worker | rab_owner | rab_app | rab_secure_owner) ou_rc=1 ;;
+      *) ou_rc=0 ;;
+    esac
+  fi
+  unset ou_rest ou_authority ou_userinfo ou_login ou_password
+  if [ "$ou_rc" = 0 ]; then
+    unset ou_rc
+    return 0
+  fi
+  unset ou_rc
+  return 1
+}
+# END crewflow one-URL login check
+# One-URL plan §2 (SECURITY TRADE-OFF, PR 3): a non-crewflow_owner login is accepted ONLY as one-URL mode's admin login (the
+# check above); every node process then swaps it for the derived crewflow_owner URL before reading it (one-url-env.ts).
 if ! crewflow_is_owner_login "$PG_DATABASE_URL"; then
-  refuse 'PG_DATABASE_URL does not log in as crewflow_owner: it is always the crewflow_owner URL. An admin URL belongs only in PG_ADMIN_URL of db-setup (a compose.env from before 2026-11-18 had the admin URL in PG_DATABASE_URL: move it to PG_ADMIN_URL and put the crewflow_owner URL in PG_DATABASE_URL). Value not shown.'
+  if ! crewflow_is_one_url_login "$PG_DATABASE_URL"; then
+    refuse 'PG_DATABASE_URL does not log in as crewflow_owner, and its login cannot be your database admin login (one-URL mode): the login is empty, has no password, uses characters other than A-Z a-z 0-9 _ . -, or is one of the Crewflow schema roles. Put your provider admin URL in PG_DATABASE_URL as it is (one-URL mode), or the crewflow_owner URL. Value not shown.'
+  fi
+  one_url_secret="${APP_SECRET:-}"
+  if [ "${#one_url_secret}" -lt 32 ]; then
+    refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than 32 characters. Set APP_SECRET (openssl rand -hex 48). Values not shown.'
+  fi
+  unset one_url_secret
+  echo "worker-start: one-URL mode: PG_DATABASE_URL is your database admin login; the Worker never sets up the database: it derives the crewflow_owner URL and connects only as crewflow_owner, waiting for the API start to set it up (values not shown)"
 fi
 export PG_DATABASE_URL
 crewflow_bundled_db_ca "$PG_DATABASE_URL"

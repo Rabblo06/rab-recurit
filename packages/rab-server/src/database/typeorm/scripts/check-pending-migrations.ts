@@ -14,6 +14,7 @@
  * schema-compatibility.ts, process 'api'): exit 1 on a refusal (pending, interleaved unknown ledger names, an incompatible
  * provision function), and a printed WARNING for what the API tolerates (a ledger ahead of the code: an image rollback).
  */
+import '../../owner-login/one-url-env'; // One-URL plan §2: before anything reads PG_DATABASE_URL
 import type { DataSource } from 'typeorm';
 
 import { readRuntimeDotenvValues, resolveRuntimeDatabase } from '../core/runtime-database-guard';

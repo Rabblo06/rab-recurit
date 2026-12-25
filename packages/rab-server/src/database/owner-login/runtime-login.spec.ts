@@ -12,6 +12,8 @@ import { checkRuntimeLogin, readRuntimeDbConfig, RuntimeDbConfigError, STARTUP_E
  * (owner decision D5); every existing guard keeps its own message and order. Fake credentials only; every refusal is checked
  * for the secret, the admin login and the URL.
  */
+// One-URL tests: a made-up APP_SECRET that passes the weak-secret rule (16 different characters), built from parts.
+const ONE_URL_TEST_APP_SECRET = Array.from({ length: 48 }, (_, i) => String.fromCharCode(97 + ((i * 7) % 26))).join(''); // built, not a literal (gitleaks)
 const SECRET = 'S3cret-PW-do-not-print-0123456789-abcdefgh';
 const ADMIN_LOGIN = 'doadmin_sentinel';
 const HOST = 'db-sentinel.example.internal';
@@ -248,24 +250,46 @@ function refuseWithDotenv(processName: 'api' | 'worker', env: Record<string, str
 describe('runtime-login rule in the migrate child (twenty-migrate.ts), refused before connecting', () => {
   const ENTRY = path.resolve(__dirname, '../typeorm/scripts/migrate/twenty/twenty-migrate.ts');
   const TSCONFIG = path.resolve(__dirname, '../../../tsconfig.app.json');
-  const run = (url: string) =>
+  const run = (url: string, extra: Record<string, string> = {}) =>
     spawnSync(process.execPath, [require.resolve('ts-node/dist/bin.js'), '--transpile-only', '-P', TSCONFIG, ENTRY], {
       encoding: 'utf8',
       timeout: 120_000,
-      env: { PATH: process.env.PATH ?? '', ...PROD, CREWFLOW_MIGRATE_ON_START: 'true', PG_DATABASE_URL: url },
+      env: { PATH: process.env.PATH ?? '', ...PROD, CREWFLOW_MIGRATE_ON_START: 'true', PG_DATABASE_URL: url, ...extra },
     });
 
-  it('production + admin URL: exit 64, configuration refused, value-free; control: crewflow_owner on the same dead port tries to connect', () => {
+  // One-URL plan §2 (Stream 2 PR 3): an admin login is one-URL mode now. Refused before connecting: without APP_SECRET (the
+  // crewflow_owner password cannot be derived), with a pooler shape (TODO-OWNER H41), and any schema-role login keeps
+  // today's refusal. Control: crewflow_owner on the same dead port tries to connect.
+  it('DENIAL production + admin URL without APP_SECRET: exit 64, configuration refused, value-free, nothing connects', () => {
     const refused = run(ADMIN_URL_UNREACHABLE);
     const out = `${refused.stdout}\n${refused.stderr}`;
     expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
-    expect(out).toMatch(/\[migrate-on-start\] FAILED \(config\): The migrate process: PG_DATABASE_URL does not log in as crewflow_owner\./);
+    expect(out).toMatch(/\[migrate-on-start\] FAILED \(config\): PG_DATABASE_URL logs in as your database's admin login \(one-URL mode\), and the crewflow_owner password is derived from APP_SECRET/);
     expect(out).toMatch(/TWENTY_MIGRATE_RESULT .*"exitCode":64.*"reason":"configuration refused"/);
+    expect(out).not.toMatch(/ECONNREFUSED/);
+    expectValueFree(out);
+  }, 240_000);
+
+  it('DENIAL production + a schema-role login (crewflow_app) is never an admin login: the owner-login refusal, exit 64; control: crewflow_owner tries to connect', () => {
+    const refused = run(ADMIN_URL_UNREACHABLE.replace(`${ADMIN_LOGIN}:`, 'crewflow_app:'), { APP_SECRET: ONE_URL_TEST_APP_SECRET });
+    const out = `${refused.stdout}\n${refused.stderr}`;
+    expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
+    expect(out).toMatch(/\[migrate-on-start\] FAILED \(config\): The migrate process: PG_DATABASE_URL does not log in as crewflow_owner\./);
     expect(out).not.toMatch(/ECONNREFUSED/);
     expectValueFree(out);
 
     const control = run(OWNER_URL_UNREACHABLE);
     expect(control.status).not.toBe(STARTUP_EXIT_CODES.config);
     expect(`${control.stdout}\n${control.stderr}`).toMatch(/ECONNREFUSED/);
+  }, 240_000);
+
+  it('DENIAL (TODO-OWNER H41) production + an admin URL with a transaction-pooler shape: exit 64 before connecting, never rewritten', () => {
+    const refused = run(`postgres://${ADMIN_LOGIN}:${SECRET}@aws-0-eu-west-2.pooler.supabase.com:6543/crewflow?sslmode=verify-full`, { APP_SECRET: ONE_URL_TEST_APP_SECRET });
+    const out = `${refused.stdout}\n${refused.stderr}`;
+    expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
+    expect(out).toMatch(/TODO-OWNER H41/);
+    expect(out).not.toMatch(/ECONNREFUSED|ENOTFOUND|EAI_AGAIN/);
+    expectValueFree(out);
+    expect(out).not.toContain('supabase.com');
   }, 240_000);
 });

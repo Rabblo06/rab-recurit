@@ -1,5 +1,6 @@
 import { releaseEarlyBootSignalGuard } from '@rab/server/engine/utils/early-boot-signal-guard'; // MUST stay the first import
 import 'dotenv/config';
+import '@rab/server/engine/worker-shared/one-url-env'; // One-URL plan §2: derive only; the Worker never bootstraps
 import '@rab/server/instrument';
 
 import { Logger as NestLogger } from '@nestjs/common';

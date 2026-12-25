@@ -327,6 +327,9 @@ export const OWNER_BOOTSTRAP_MESSAGES = Object.freeze({
   passwordRecheck: 'The database grant was added, and the crewflow_owner password inside PG_DATABASE_URL still does not log in: reading the facts again to set it.',
   raceExhausted: (stage: WriteStage, sqlstate: string) =>
     `crewflow_owner kept changing while this start tried to set it up (last: SQLSTATE ${sqlstate} ${stageText(stage)}). Giving up (the restart policy retries).`,
+  // sql-injection-reviewed: a log MESSAGE (printed, never executed); code comes from errorCode() ([0-9A-Za-z_]{1,40} or 'no-code').
+  noManualStep: (code: string) =>
+    `The database refused to store the crewflow_owner password (SQLSTATE ${code}). In one-URL mode there is no manual step: nothing was created or changed. Ask your provider to allow a role with a password set by its admin login (CREATEROLE on the admin login, password_encryption scram-sha-256). Refusing.`,
   unexpected: (code: string) => `Unexpected failure (${code}). Nothing secret is printed; see the database log for the SQLSTATE.`,
   ready: (what: string) => `crewflow_owner is ready (${what}).`,
   // ---- the CREATEROLE step (owner decision 2026-11-18) ----
@@ -785,6 +788,12 @@ export interface OwnerBootstrapIo {
   /** CREWFLOW_ROTATE_APP_PASSWORD=1 (one deploy): change an existing crewflow_owner's password to the one in PG_DATABASE_URL. */
   rotateAppPassword?: boolean;
   /**
+   * One-URL plan §2.6: false = no manual step is ever offered. The passwordless last resort, which creates a NOLOGIN
+   * crewflow_owner and prints SQL for the operator to run, becomes a refusal (64) before anything is written. In one-URL
+   * mode the operator cannot type the derived password into printed SQL. Absent = today's behaviour (db-setup).
+   */
+  manualSteps?: boolean;
+  /**
    * Security re-review R1 of #259: Q3 as crewflow_owner with a deliberately WRONG password. `ok` means the server does not
    * check the password for crewflow_owner (trust / peer / cert / ...): refused. Absent = skipped (unit tests of other steps).
    */
@@ -877,7 +886,8 @@ export const PASSWORD_REQUIRED_SQLSTATES: ReadonlySet<string> = new Set(['28P01'
 async function planFromDatabase(session: SqlSession, io: OwnerBootstrapIo, logNotes: boolean): Promise<WritePlan & { wrongPasswordChecked: boolean; awaiting: boolean }> {
   const facts = await readFacts(session);
   // Independent re-review N5 of #259: an expired awaiting mark is refused below; print the step the operator may run.
-  if (logNotes && facts.ownerExists && facts.oAwaitingMarkExpired) logPasswordStep(io, OWNER_BOOTSTRAP_MESSAGES.setPasswordStep, OWNER_SET_PASSWORD_SQL);
+  // One-URL plan §2.6 (security review nit of #493): with manualSteps false no SQL step is ever printed; the refusal stays.
+  if (logNotes && io.manualSteps !== false && facts.ownerExists && facts.oAwaitingMarkExpired) logPasswordStep(io, OWNER_BOOTSTRAP_MESSAGES.setPasswordStep, OWNER_SET_PASSWORD_SQL);
   const notes = decideBeforeProbe(facts);
   if (logNotes) for (const note of notes) io.log(note);
   const probe = facts.ownerExists ? await io.probeOwner() : null;
@@ -1280,6 +1290,8 @@ async function applyCreateRoleTransaction(session: SqlSession, io: OwnerBootstra
  * One transaction (race retries aside); never a password write. Exported through bootstrapOwnerWithIo only.
  */
 async function passwordlessSetup(session: SqlSession, io: OwnerBootstrapIo, refusedCode: string): Promise<OwnerBootstrapResult> {
+  // One-URL plan §2.6: never "run this SQL yourself". Refused before the transaction; nothing is written.
+  if (io.manualSteps === false) throw new OwnerBootstrapRefusal(OWNER_BOOTSTRAP_MESSAGES.noManualStep(refusedCode), refusedCode);
   let lastRace: WriteFailureInfo | null = null;
   for (let i = 1; i <= MAX_ATTEMPTS; i += 1) {
     let existed = false;
@@ -1623,6 +1635,8 @@ export interface RunOwnerBootstrapOptions {
   retryWindowMs?: number;
   /** Test seam: this image's migration names (default: imageMigrationNames(), the migration files beside this script). */
   expectedMigrations?: () => string[];
+  /** One-URL plan §2.6 (the migrate child passes false): see OwnerBootstrapIo.manualSteps. Absent = today's behaviour. */
+  manualSteps?: boolean;
 }
 
 /**
@@ -1804,6 +1818,7 @@ export async function runOwnerBootstrap(env: Record<string, string | undefined>,
         plainPassword: () => ownerPassword,
         adminTlsVerified: () => isVerifiedTlsConfig(adminConfig),
         rotateAppPassword: rotate,
+        manualSteps: options.manualSteps,
         probeWrongPassword: () => probeOwnerOnce(wrongProbeConfig),
         sessionProbe: async () => {
           await probePgSessionAffinity(adminConfig, { label: 'PG_ADMIN_URL connection' });

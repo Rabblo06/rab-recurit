@@ -7,8 +7,9 @@
  * step (the `ensure-database-exists` init container) holds the admin login, and it creates the app user with the app user's
  * own password (deployment-server.yaml:90-116). Crewflow does the same: rab-api and rab-worker read PG_DATABASE_URL = the
  * crewflow_owner URL from their environment, and the one-shot db-setup creates crewflow_owner with the password INSIDE that
- * URL (modes a and b) or only checks it (mode c). There is no password file and no generated password any more; APP_SECRET
- * is never part of any database credential.
+ * URL (modes a and b) or only checks it (mode c). There is no password file and no generated password. This module never
+ * reads APP_SECRET. One-URL mode (one-url.ts, one-URL plan §2.3) derives the crewflow_owner password from APP_SECRET there,
+ * in one place, and hands this module only the resulting crewflow_owner URL.
  *
  * PURE: no I/O, no logging, never imports `pg`. Every value this module returns that carries a secret (a password, a URL)
  * is a non-enumerable property, so a stray `JSON.stringify` or a logged plan object never prints it. Every error message is

@@ -145,6 +145,8 @@ describe('HKDF label separation across the repository', () => {
   it('finds exactly the reviewed call sites', () => {
     expect(sites.map((s) => `${s.file} ${s.label}`).sort()).toEqual(
       [
+        // One-URL plan §2.3 (Stream 2 PR 3, owner decision H42 pending): the derived crewflow_owner password.
+        'rab-server/src/database/owner-login/one-url.ts crewflow:database:crewflow_owner-password:v1',
         'rab-server/src/engine/core-modules/platform-admin/member-directory-search-hash.ts crewflow-admin-member-directory-search-v1',
         'rab-server/src/engine/core-modules/secret-encryption/keyring.util.ts crewflow:key-purpose:v1:',
         'rab-server/src/engine/core-modules/secret-encryption/secret-encryption.service.ts rab-secret-encryption',
@@ -167,8 +169,10 @@ describe('HKDF label separation across the repository', () => {
     }
   });
 
-  it('the crewflow_owner password is no longer HKDF-derived (APP_SECRET is never part of a database credential)', () => {
-    expect(sites.some((site) => site.file.includes('owner-login/'))).toBe(false);
+  it('the crewflow_owner password is HKDF-derived in exactly one place, one-url.ts (one-URL plan §2.3); owner-credential.ts has none', () => {
+    expect(sites.filter((site) => site.file.includes('owner-login/'))).toEqual([
+      { file: 'rab-server/src/database/owner-login/one-url.ts', label: 'crewflow:database:crewflow_owner-password:v1' },
+    ]);
     const source = fs.readFileSync(path.join(__dirname, 'owner-credential.ts'), 'utf8');
     expect(source).not.toMatch(/hkdfSync|deriveOwnerPassword|appSecret/);
   });

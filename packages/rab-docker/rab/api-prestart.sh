@@ -28,7 +28,9 @@
 #      (CREWFLOW_MIGRATION_APPROVED) when CREWFLOW_MIGRATE_ON_START=true AND CREWFLOW_MIGRATION_APPROVAL_MODE=token: it is
 #      taken out of this shell's environment first, handed ONLY to the short-lived migrate child, and never reaches main.js;
 #   2b. requires PG_DATABASE_URL (the crewflow_owner URL; exit 64 when it is empty, its password is empty, or its login is not
-#      crewflow_owner by a pure userinfo parse: security review of PR #246, L2) and points PG_SSL_CA_CERT_PATH at the
+#      crewflow_owner by a pure userinfo parse: security review of PR #246, L2; since the one-URL plan §2, PR 3, a
+#      non-crewflow_owner login is accepted only as one-URL mode's admin login, which only the migrate child connects with,
+#      and the only one-off allowed then is the owner CLI) and points PG_SSL_CA_CERT_PATH at the
 #      bundled db's CA when its host is `db` (details below);
 #   3. CREWFLOW_MIGRATE_ON_START=true (and DISABLE_DB_MIGRATIONS not true): runs the short-lived migrate child (Agent 1:
 #      migration lock, fresh-install classifier, post-checks, the upgrade logbook). Exit 0 = current / applied / ledger
@@ -382,13 +384,72 @@ crewflow_is_owner_login() {
   return 1
 }
 # END crewflow owner-login check
+# BEGIN crewflow one-URL login check
+# One-URL plan §2 (Stream 2 PR 3): a pure userinfo parse of a database URL ($1), before any node process runs. Returns 0 only
+# when the URL can be one-URL mode's admin login: a non-empty login of plain characters (A-Z a-z 0-9 _ . -, so no
+# percent-escape can hide a name), with a non-empty password, that is NOT crewflow_owner and NOT one of the Crewflow schema
+# roles in any letter case (crewflow, crewflow_app, crewflow_worker, rab_owner, rab_app, rab_secure_owner). The node side
+# (database/owner-login/one-url.ts) decides the rest before connecting: the pooler shape (TODO-OWNER H41), APP_SECRET, the
+# rebuilt crewflow_owner URL. Never connects, never prints or keeps the value. The block is identical in api-prestart.sh and
+# worker-start.sh (run-prestart-shell-tests.cjs compares them).
+crewflow_is_one_url_login() {
+  ou_rest="${1#*://}"
+  ou_authority="${ou_rest%%[/?#]*}"
+  case "$ou_authority" in
+    *@*) ou_userinfo="${ou_authority%@*}" ;;
+    *) ou_userinfo='' ;;
+  esac
+  ou_login="${ou_userinfo%%:*}"
+  case "$ou_userinfo" in
+    *:*) ou_password="${ou_userinfo#*:}" ;;
+    *) ou_password='' ;;
+  esac
+  ou_rc=1
+  if [ -n "$ou_login" ] && [ -n "$ou_password" ]; then
+    # The schema roles are compared in any letter case (a look-alike such as Crewflow_App is refused too).
+    case "$(printf '%s' "$ou_login" | tr '[:upper:]' '[:lower:]')" in
+      *[!a-z0-9_.-]*) ou_rc=1 ;;
+      crewflow_owner | crewflow | crewflow_app | crewflow_worker | rab_owner | rab_app | rab_secure_owner) ou_rc=1 ;;
+      *) ou_rc=0 ;;
+    esac
+  fi
+  unset ou_rest ou_authority ou_userinfo ou_login ou_password
+  if [ "$ou_rc" = 0 ]; then
+    unset ou_rc
+    return 0
+  fi
+  unset ou_rc
+  return 1
+}
+# END crewflow one-URL login check
+# One-URL plan §2 (SECURITY TRADE-OFF, PR 3): a non-crewflow_owner login is accepted ONLY as one-URL mode's admin login (the
+# check above); every node process then swaps it for the derived crewflow_owner URL before reading it (one-url-env.ts).
+ONE_URL_MODE=false
 if ! crewflow_is_owner_login "$PG_DATABASE_URL"; then
-  refuse 'PG_DATABASE_URL does not log in as crewflow_owner: it is always the crewflow_owner URL. An admin URL belongs only in PG_ADMIN_URL of db-setup (a compose.env from before 2026-11-18 had the admin URL in PG_DATABASE_URL: move it to PG_ADMIN_URL and put the crewflow_owner URL in PG_DATABASE_URL). Value not shown. Refusing to start.'
+  if ! crewflow_is_one_url_login "$PG_DATABASE_URL"; then
+    refuse 'PG_DATABASE_URL does not log in as crewflow_owner, and its login cannot be your database admin login (one-URL mode): the login is empty, has no password, uses characters other than A-Z a-z 0-9 _ . -, or is one of the Crewflow schema roles. Put your provider admin URL in PG_DATABASE_URL as it is (one-URL mode), or the crewflow_owner URL. Value not shown. Refusing to start.'
+  fi
+  one_url_secret="${APP_SECRET:-}"
+  if [ "${#one_url_secret}" -lt 32 ]; then
+    refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than 32 characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing to start.'
+  fi
+  unset one_url_secret
+  ONE_URL_MODE=true
+  echo "api-prestart: one-URL mode: PG_DATABASE_URL is your database admin login; the migrate child sets up crewflow_owner with it (and removes CREATEROLE in the same start), and every process connects only as crewflow_owner (values not shown)"
 fi
 export PG_DATABASE_URL
 crewflow_bundled_db_ca "$PG_DATABASE_URL"
 # The owner CLI one-off: no migrate child, no scheduler registration, no API; the cleaned environment only.
 if [ "$#" -gt 0 ]; then
+  # One-URL plan §2: in one-URL mode PG_DATABASE_URL is the admin URL until a node process swaps it. Only the owner CLI
+  # (command/main.js, which loads one-url-env.ts first) does that swap, so any other one-off would run as the admin login:
+  # refused (fail closed).
+  if [ "$ONE_URL_MODE" = true ]; then
+    case "${1:-} ${2:-}" in
+      'node /app/packages/rab-server/dist/command/main.js' | 'node packages/rab-server/dist/command/main.js') ;;
+      *) refuse 'one-URL mode: the only one-off command is the owner CLI (node packages/rab-server/dist/command/main.js <command>), which connects only as crewflow_owner. Any other command would hold the admin login. Refusing.' ;;
+    esac
+  fi
   trap - TERM INT
   echo "api-prestart: one-off command: running it as crewflow_owner (no migration, no scheduler registration, no API)"
   if [ -n "$ONEOFF_DB_TARGET" ]; then export DB_TARGET="$ONEOFF_DB_TARGET"; fi
@@ -449,6 +510,11 @@ run_migrate_child() {
   return "$STATUS"
 }
 
+# One-URL plan §2 (security review F2 of #493): only the migrate child sets up crewflow_owner and removes CREATEROLE in the
+# same start, so one-URL mode never starts the API without it (a harden failure must never be followed by a serving start).
+if [ "$ONE_URL_MODE" = true ] && [ "$MIGRATE_ON_START" != true ]; then
+  refuse 'one-URL mode (PG_DATABASE_URL is your database admin login) needs CREWFLOW_MIGRATE_ON_START=true and DISABLE_DB_MIGRATIONS unset or false: the API start sets up crewflow_owner and removes CREATEROLE before it serves. Refusing to start.'
+fi
 if [ "$MIGRATE_ON_START" = true ]; then
   attempt=1
   while :; do
