@@ -15663,6 +15663,73 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   never shown), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
   `worker-runtime.spec.ts`.
 
+## 2026-12-25 — Android M2: a just-loaded list is reused for 10 s, never after the person's own action (owner M2, audit D2; branch perf/android-m2-list-reuse; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only. No new request, route or header; the change only SKIPS some repeat GETs.
+  `core/polling/recent_read.dart` (`RecentRead`) holds a stamp, never rows; the rows stay in the existing per-user
+  providers, in memory only (owner M10), disposed with the keyed signed-in subtree on sign-out or a user switch.
+- **What changed:** a screen opening or a tab switch (`reuseRecent: true`) shows the copy already in memory when it was
+  read less than 10 s ago: staff history (History tab, clock screen), the shift team (clock and Teams screens), the
+  notifications inbox, and Venue Manager Sent Shifts (coming back to the screen, re-selecting a tab). Every other read
+  (pull-to-refresh, the follow-up of an action, resume, timers, realtime events, push arrivals) is sent exactly as before.
+- **Threats and controls:**
+  - *The person sees a state from before their own action (accept, decline, check-in, clock-in/out, submit, mark read,
+    any Venue Manager change):* `ApiClient.writeGeneration` changes when every POST/PATCH/PUT starts and ends, success
+    or not; a copy whose read started before the latest change, or while a write is still in flight, is never reused.
+    Attendance actions also drop the stamps explicitly (covers a punch only saved on the phone). The fresh read that
+    follows an action may itself be reused for 10 s (owner question Q31; built as "never answer from a copy older than
+    the action").
+  - *Data from one identity shown to another:* a stamp is valid only under the `sessionGeneration` it was taken in
+    (every sign-out bumps it), on top of the providers being per user.
+  - *A list changed by someone else:* a realtime event naming the list (attendance, history, `notification.created`, a
+    changed unread count, any Venue Manager event) invalidates it; at worst the person sees a copy up to 10 s old, as
+    they would have just before.
+  - *Stretching the window:* age is measured from when the read STARTED, on a monotonic clock AND the wall clock, so
+    neither a device-clock change nor time asleep extends it; a failed read, a 403 (Venue Manager lists cleared) and an
+    older response overtaking a newer one all stop the reuse.
+  - *Other people's rows kept longer:* the cached shift team (names, shift times of colleagues) lives in the attendance
+    provider until the next team or attendance read, an action, or sign-out, instead of only while the screen is open.
+    Memory only.
+- **Tests:** `test/m2_recent_reuse_test.dart` (reuse under 10 s, a read at 10 s, never after an action or across a write
+  in flight, pull-to-refresh fresh, realtime events, failed reads, out-of-order responses, wall clock, sign-out, screen
+  re-mounts, Venue Manager 403).
+- **Security trade-off (vetoable):** for up to 10 s after a read, a screen opened again can show data that changed on the
+  server through someone else's action when no realtime event reached the phone (realtime is off in production today).
+  This is the owner's M2 decision; the person's own actions are never affected.
+
+## 2026-12-25 — Realtime R2 + R3 client follow-up, iPhone: refresh ahead of `exp`, make-before-break, spread first retry (REFERENCES.md topic 2 (a)2–3; branch feat/realtime-r2-iphone; client only, no SQL, no server change)
+- **What changed (iPhone `RealtimeClient` / `APIClient` only):** at a jittered 60–120 s before the stream's access
+  token `exp`, the client refreshes the token through the EXISTING single-flight refresh (`SessionGate`: same
+  `/auth/refresh`, same rotation, never a second rotation of one refresh token), opens a second stream with the new
+  token, and closes the first once the second has sent its first line. After a clean server end, a `: reconnect` or a
+  5xx, the first retry is full jitter over 0–10 s; a 503 `Retry-After` is honoured (clamped to 1 s … 5 min, then
+  +0–20 %, so at most 6 min, and never shorter than the backoff already reached); the reconnect reconcile waits 0–2 s.
+- **How long an authenticated stream stays open:** unchanged per stream. The server still verifies each stream's own
+  Bearer token at connect and closes it within one 30 s heartbeat of THAT token's `exp`; revocation, idle/absolute
+  expiry and security-vector changes still close it within one heartbeat. The only new window is the overlap: for at
+  most one keepalive interval (25 s) two streams of the same client are open, both fully authenticated and both
+  re-checked. The overlap also holds one of the user's per-user cap slots (3, counted per API instance), so another
+  client of the same user reconnecting in that moment may get a 429, which every client already handles. The new
+  stream lives under the token it was opened with: normally the new one; if the stored token was not rotated (for
+  example the refresh failed on the network) the server still closes it at that token's `exp`, and the ordinary
+  reconnect follows.
+- **Abuse cases considered:**
+  - refresh rejected (revoked / expired session) → the session ends through the usual expiry path (tokens wiped) and
+    the client stops: signed out stays signed out (test `testRejectedRefreshAheadEndsSignedOut`, `APIClient`
+    `testRejectedRefreshAheadEndsTheSession`);
+  - the per-user cap: never more than two of this client's streams at once (cap 3); a 429 on the second stream leaves
+    the first as it is, with no retry loop;
+  - a device clock far off: the token `exp` is read unverified for scheduling only (never an authorisation input); no
+    handover sooner than 30 s after a stream opened, at most one refresh-ahead per half token lifetime, so a wrong
+    clock cannot make a refresh loop; the server's close at `exp` and the ordinary reconnect cover everything else;
+  - a server or proxy writing `: reconnect` on every stream: it resets the backoff only on a stream up at least one
+    keepalive (25 s).
+- **Idle window:** the refresh-ahead is the same `/auth/refresh` request the 401-after-`exp` reconnect already sent
+  every ~15 minutes while a stream is open. With a correct clock the number is unchanged; with a device clock far
+  ahead it is at most one per half token lifetime. Whether to refresh is decided by comparing two server-issued `exp`
+  values (the stored token's and the stream's), never the device clock.
+- **SQL:** none.
+
 ## 2026-12-25 — One-URL plan, Stream 2 PR 2b: the 'provisioner' process role and its exemptions are retired; workspace-provisioning-health is renamed workspace-setup-health (branch s2/provisioner-role, stacked on s2/provisioner-leftovers; no SQL)
 
 - **What changed:** the runtime guards no longer know a `provisioner` process (the separate process was removed in X5.1;
