@@ -2,6 +2,7 @@ import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/commo
 import { EntityManager } from 'typeorm';
 
 import { Organisation } from '../identity/entities';
+import { WorkspaceMetadataCacheService } from '../entity-cache/workspace-metadata-cache.service';
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
@@ -59,6 +60,7 @@ export class OrganisationSuspensionService {
     private readonly platformAdmin: PlatformAdminService,
     private readonly refreshToken: RefreshTokenService,
     private readonly hostResolver: WorkspaceHostResolverService,
+    private readonly workspaceMetadataCache: WorkspaceMetadataCacheService,
   ) {}
 
   async getStatus(
@@ -133,6 +135,12 @@ export class OrganisationSuspensionService {
     // Wave 3 lane H (C13): a suspended organisation's workspace hosts stop routing (the resolver excludes suspended
     // organisations); drop every cached host label after the commit. Best-effort, never throws.
     await this.hostResolver.invalidateAll();
+    // C2 (TO-5): and every cached workspace schema resolution (the routing epoch; the organisation's workspaces are not
+    // listed, that would be a new statement). After the commit, awaited, so the next request on every replica reads the
+    // registry again; the suspension itself is refused by the live security snapshot (OrganisationSuspendedGuard), never
+    // by this cache. Best-effort, never throws (a Redis failure is logged). Reactivation needs no clearing: this cache only
+    // ever holds READY resolutions, and lifting a suspension cannot make one of them wrong.
+    await this.workspaceMetadataCache.invalidateAll();
     return status;
   }
 

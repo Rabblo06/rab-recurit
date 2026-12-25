@@ -15,6 +15,7 @@ import '../../core/api/api_client.dart';
 import '../../core/models/attendance.dart';
 import '../../core/models/offer.dart';
 import '../../core/polling/poll_scheduler.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/polling/stale_refresh_notice.dart';
 import '../../core/widgets/venue_photo.dart';
 import '../../core/widgets/shift_countdown_panel.dart';
@@ -114,13 +115,23 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   /// The shift whose server Check In state this screen has requested.
   String? _checkInShiftId;
 
+  /// True from a resume refresh until the Check In re-read it causes is sent:
+  /// that read is part of the automatic resume refresh, so it is marked too.
+  bool _checkInReadBackground = false;
+
+  /// Audit F3: refresh on resume only after real backgrounding. The location
+  /// prompt during clock-in (and any other system dialog) is `inactive →
+  /// resumed` and must not re-read offers, attendance, history, the team and
+  /// the Check In state.
+  final _resume = ResumeGate();
+
   @override
   void initState() {
     super.initState();
     if (widget.teams) {
       _teamPoll = PollScheduler(
         interval: teamPollInterval,
-        // The resume handler below already reloads the team (foreground).
+        // The resume handler below already reloads the team (marked background).
         refreshOnResume: false,
         task: (trigger) async {
           final shiftId = _teamShiftId ?? widget.offer?.shiftId;
@@ -162,13 +173,13 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _scheduledBoundary = null;
-      _checkInShiftId = null;
-      _refresh();
-      if (_teamShiftId != null) {
-        _loadTeam(_teamShiftId!);
-      }
+    if (!_resume.shouldRefresh(state)) return;
+    _scheduledBoundary = null;
+    _checkInShiftId = null;
+    _checkInReadBackground = resumeRefreshIsBackground;
+    _refresh(background: resumeRefreshIsBackground);
+    if (_teamShiftId != null) {
+      _loadTeam(_teamShiftId!, background: resumeRefreshIsBackground);
     }
   }
 
@@ -178,9 +189,16 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   ///
   /// [join]: on resume the offers read is shared with AppShell's own resume
   /// reconcile; a time boundary passes false so the read starts after it.
-  /// [background]: a timer-driven read (the boundary timer) is background
-  /// traffic and never slides the session idle window (Phase C1).
-  Future<void> _refresh({bool join = true, bool background = false}) async =>
+  /// [background]: an automatic read (the boundary timer, the resume refresh)
+  /// is background traffic and never slides the session idle window (Phase
+  /// C1, owner I1). Only a background read shares the attendance reads in
+  /// flight (F4): the person's own refresh always sends its own, unmarked.
+  /// [full]: pull-to-refresh walks the whole history again (owner M5).
+  Future<void> _refresh({
+    bool join = true,
+    bool background = false,
+    bool full = false,
+  }) async =>
       Future.wait([
         context.read<OffersProvider>().load(
           silent: true,
@@ -190,10 +208,13 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         context.read<AttendanceProvider>().refreshActive(
           silent: true,
           background: background,
+          joinInFlight: join && background,
         ),
         context.read<AttendanceProvider>().loadHistory(
           silent: true,
           background: background,
+          joinInFlight: join && background,
+          full: full,
         ),
       ]);
 
@@ -643,9 +664,14 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
             state == OfferDetailUiState.ready) &&
         _checkInShiftId != selected.shiftId) {
       _checkInShiftId = selected.shiftId;
+      final background = _checkInReadBackground;
+      _checkInReadBackground = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          context.read<AttendanceProvider>().loadCheckIn(selected.shiftId);
+          context.read<AttendanceProvider>().loadCheckIn(
+            selected.shiftId,
+            background: background,
+          );
         }
       });
     }
@@ -865,7 +891,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         Expanded(
           child: CrewRefreshIndicator(
             onRefresh: () async {
-              await _refresh();
+              await _refresh(full: true);
               if (selected != null) await _loadTeam(selected.shiftId);
             },
             child: ListView(

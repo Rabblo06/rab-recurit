@@ -3,6 +3,7 @@ import { useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { useSessionStatus } from './SessionProvider';
 import { getIdentitySnapshot, subscribeToSession } from './auth-session';
 import { getRealtimeStatus, startRealtimeClient, subscribeToRealtimeStatus, type RealtimeConnectionStatus, type RealtimeEnvelope } from './realtime-client';
+import { runAutomatic } from './user-activity';
 
 /**
  * Maps a real-time event's `type` to the query keys it invalidates. Audited against the real backend
@@ -118,7 +119,10 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
       eventTimer = null;
       const keys = [...pendingKeys.values()];
       pendingKeys.clear();
-      for (const key of keys) void queryClient.invalidateQueries({ queryKey: key });
+      // I1: a refresh caused by a realtime event is automatic.
+      runAutomatic(() => {
+        for (const key of keys) void queryClient.invalidateQueries({ queryKey: key });
+      });
     };
 
     const handle = startRealtimeClient({
@@ -128,7 +132,9 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
             if (reconcileTimer) clearTimeout(reconcileTimer);
             reconcileTimer = setTimeout(() => {
               reconcileTimer = null;
-              for (const key of RECONCILIATION_QUERY_KEYS) void queryClient.invalidateQueries({ queryKey: key });
+              runAutomatic(() => {
+                for (const key of RECONCILIATION_QUERY_KEYS) void queryClient.invalidateQueries({ queryKey: key });
+              });
             }, RECONCILE_DEBOUNCE_MS);
           }
           hasConnectedOnceRef.current = true;

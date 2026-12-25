@@ -35,6 +35,13 @@ final class VenueManagerStore: ObservableObject {
     @Published private(set) var sentViewRows: [String: [SentShift]] = [:]
     /// Tabs whose first load failed (nothing to show for them yet).
     @Published private(set) var sentViewErrors: Set<String> = []
+    /// When the report totals were last re-read (a full refresh or an
+    /// event naming the reports). The report lists re-read on this, not on
+    /// `updatedAt`, so an offer or request event never re-reads them.
+    @Published private(set) var reportsRefreshedAt: Date?
+    /// The realtime stream is connected: Sent Shifts polls only as a safety
+    /// net (120 s instead of 30 s, owner M7). Set by the shell.
+    @Published private(set) var liveUpdates = false
 
     let repository: VenueManagerRepository
     let userId: String
@@ -43,10 +50,26 @@ final class VenueManagerStore: ObservableObject {
     private var pendingLoud = false
     /// True when any caller of the queued refresh is the person acting (not background).
     private var pendingForeground = false
+    /// A full refresh is owed by the next run of `refreshFlight`.
+    private var pendingFull = false
+    /// Areas owed by the next run (events only); a full refresh covers them.
+    private var pendingAreas = Set<VMRefreshArea>()
+    /// Venue / role ids a shift named that a fresh name read still lacked
+    /// (not re-read on every event; the next full refresh tries again).
+    private var unresolvedNameIds = Set<String>()
+    /// Realtime events refresh each area at most once every 5 s (O3 / M7).
+    let eventGate: VMEventRefreshGate
 
-    init(repository: VenueManagerRepository, userId: String) {
+    /// - Parameter eventGate: tests pass one on a virtual clock.
+    init(repository: VenueManagerRepository, userId: String, eventGate: VMEventRefreshGate? = nil) {
         self.repository = repository
         self.userId = userId
+        let gate = eventGate ?? VMEventRefreshGate()
+        self.eventGate = gate
+        gate.onFire = { [weak self] areas in
+            guard let self else { return }
+            Task { await self.refresh(areas: areas) }
+        }
     }
 
     /// Display hint only; the server enforces every route.
@@ -77,15 +100,65 @@ final class VenueManagerStore: ObservableObject {
     ///
     /// - Parameters:
     ///   - silent: keep the current content on screen (resume, after a change).
-    ///   - background: `X-Crewflow-Background: 1`. Nothing timer-driven calls
-    ///     the full refresh any more; kept for callers that need it.
+    ///   - background: `X-Crewflow-Background: 1`, for the automatic callers
+    ///     (resume, push arrival, realtime event or reconnect). Nothing
+    ///     timer-driven calls the full refresh any more.
     func refresh(silent: Bool = false, background: Bool = false) async {
         pendingLoud = pendingLoud || !silent
         pendingForeground = pendingForeground || !background
+        pendingFull = true
+        await runPending()
+    }
+
+    /// Realtime events (`RealtimeClient.onEvents`): only the areas the event
+    /// types name (`VMRealtimeRefresh.areas`), each at most once every 5 s
+    /// (`eventGate`: the first at once, one trailing refresh for the rest,
+    /// never dropped). Background-flagged: an event is not the person.
+    func applyRealtime(_ types: Set<String>) {
+        let areas = VMRealtimeRefresh.areas(for: types)
+        guard !areas.isEmpty else { return }
+        eventGate.request(areas)
+    }
+
+    /// Re-reads only `areas`, background-flagged (the event gate calls this;
+    /// tests call it directly). Shares `refreshFlight` with the full refresh:
+    /// one run at a time, queued behind a run in flight (never dropped, so
+    /// it reads state from after the change the event announced), and
+    /// folded into a full refresh that is queued too.
+    func refresh(areas: Set<VMRefreshArea>) async {
+        guard !areas.isEmpty else { return }
+        pendingAreas.formUnion(areas)
+        await runPending()
+    }
+
+    /// The shell forwards the realtime status (Sent Shifts' 120 s fallback).
+    func setRealtimeStatus(_ status: RealtimeClient.Status) {
+        let live = status == .connected
+        if liveUpdates != live { liveUpdates = live }
+    }
+
+    private func runPending() async {
         await refreshFlight.run { [weak self] in
             guard let self else { return }
-            await self.runRefresh()
+            if self.pendingFull {
+                self.pendingFull = false
+                // Started after every area request queued so far: covers them.
+                self.pendingAreas = []
+                await self.runRefresh()
+            } else if !self.pendingAreas.isEmpty {
+                let areas = self.pendingAreas
+                self.pendingAreas = []
+                await self.runAreas(areas)
+            }
         }
+    }
+
+    /// Returning to the app after it was really in the background (the shell
+    /// asks `ResumeGate`): the full refresh, silent and background-flagged.
+    /// It is automatic traffic, so it never slides the idle window by itself
+    /// (owner I1); the person's next real action does.
+    func refreshOnResume() async {
+        await refresh(silent: true, background: true)
     }
 
     /// Reads the merged flags of every caller this run serves: loud if any was loud, foreground if any was the person.
@@ -118,13 +191,9 @@ final class VenueManagerStore: ObservableObject {
             }
             guard stamp == generation else { return }
 
-            let venueNames = Dictionary(venues.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            let roleNames = Dictionary(roles.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            let built = shifts
-                .map { VenueEvent(shift: $0, role: roleNames[$0.jobRoleId] ?? "Shift", venue: venueNames[$0.venueId] ?? "Venue unavailable") }
-                .sorted { $0.start < $1.start }
-            ShiftVisualStyle.registerGroup(built.map(\.id))
+            let built = Self.buildEvents(shifts, venues: venues, roles: roles)
 
+            unresolvedNameIds = []
             capabilities = caps
             self.venues = venues
             jobRoles = roles
@@ -169,7 +238,9 @@ final class VenueManagerStore: ObservableObject {
             }
             error = nil
             refreshFailed = false
-            updatedAt = Date()
+            let now = Date()
+            updatedAt = now
+            reportsRefreshedAt = now
         } catch {
             guard stamp == generation else { return }
             if Self.ignorable(error) {
@@ -183,6 +254,116 @@ final class VenueManagerStore: ObservableObject {
             }
         }
         if stamp == generation { loading = false }
+    }
+
+    // MARK: Event-driven area refresh (O3 / M7)
+
+    /// One event-driven run: only `areas`, every read background-flagged.
+    /// Nothing loaded yet (first load still running or failed): nothing to
+    /// refresh — the full refresh owns that. A permission refusal clears
+    /// everything (as the full refresh does); any other failure keeps the
+    /// data and shows the non-blocking notice; one failing area never stops
+    /// the others. Like the Sent Shifts poll, it never moves `updatedAt`
+    /// ("Updated at" is the last full refresh) and never clears a notice a
+    /// failed full refresh raised (other lists may still be stale).
+    private func runAreas(_ areas: Set<VMRefreshArea>) async {
+        guard updatedAt != nil, error == nil else { return }
+        let stamp = generation
+        let options: RequestOptions = .backgroundPoll
+        let repository = self.repository
+        var failed = false
+
+        /// False: stop (ignored, or the scope was revoked and cleared).
+        func handle(_ failure: Error) -> Bool {
+            guard stamp == generation, !Self.ignorable(failure) else { return false }
+            if Self.revokesScope(failure) {
+                clear(vmMessage(failure, fallback: "Unable to load venue data. Please try again."))
+                return false
+            }
+            failed = true
+            return true
+        }
+
+        if areas.contains(.shifts) {
+            do {
+                let shifts = try await repository.shifts(options: options)
+                var venues = self.venues
+                var roles = jobRoles
+                let named = Set(shifts.flatMap { [$0.venueId, $0.jobRoleId] })
+                let unknown = named
+                    .subtracting(venues.map(\.id))
+                    .subtracting(roles.map(\.id))
+                    .subtracting(unresolvedNameIds)
+                if !unknown.isEmpty {
+                    // A shift names a venue or role this store has not read
+                    // yet (once per id: one the lists still lack shows as
+                    // "Venue unavailable" / "Shift", as in the full refresh).
+                    venues = try await repository.venues(options: options)
+                    roles = try await repository.jobRoles(options: options)
+                }
+                guard stamp == generation else { return }
+                if !unknown.isEmpty {
+                    unresolvedNameIds.formUnion(unknown.subtracting(venues.map(\.id)).subtracting(roles.map(\.id)))
+                }
+                self.venues = venues
+                jobRoles = roles
+                events = Self.buildEvents(shifts, venues: venues, roles: roles)
+            } catch {
+                guard handle(error) else { return }
+            }
+        }
+        if areas.contains(.offers) {
+            do {
+                let offers = try await repository.offers(options: options)
+                guard stamp == generation else { return }
+                self.offers = offers
+            } catch {
+                guard handle(error) else { return }
+            }
+        }
+        if areas.contains(.sentShifts) {
+            do {
+                let view = sentView
+                let all = try await repository.sentShiftsPage(view: "all", options: options)
+                var other: SentShiftsPage?
+                if view != "all", sentViewRows[view] != nil {
+                    other = try await repository.sentShiftsPage(view: view, options: options)
+                }
+                guard stamp == generation else { return }
+                sentShifts = Self.mergeSentFirstPage(sentShifts, all.data, total: all.total)
+                if let other, let previous = sentViewRows[view] {
+                    sentViewRows[view] = Self.mergeSentFirstPage(previous, other.data, total: other.total)
+                }
+                if !all.counts.isEmpty { sentCounts = all.counts }
+            } catch {
+                guard handle(error) else { return }
+            }
+        }
+        if areas.contains(.reports), capabilities.allows(.reportView) {
+            do {
+                let current = try await repository.reports(bucket: "current", limit: 1, options: options)
+                let history = try await repository.reports(bucket: "history", limit: 1, options: options)
+                guard stamp == generation else { return }
+                currentReportCount = current.total
+                historyReportCount = history.total
+                // The report lists on screen re-read (background) on this.
+                reportsRefreshedAt = Date()
+            } catch {
+                guard handle(error) else { return }
+            }
+        }
+        if failed, stamp == generation { refreshFailed = true }
+    }
+
+    /// Events from shifts plus the venue / role names (main actor: registers the shift colours).
+    static func buildEvents(_ shifts: [VenueShift], venues: [VenueSummary], roles: [JobRoleSummary]) -> [VenueEvent] {
+        let venueNames = Dictionary(venues.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let roleNames = Dictionary(roles.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let built = shifts
+            .map { VenueEvent(shift: $0, role: roleNames[$0.jobRoleId] ?? "Shift", venue: venueNames[$0.venueId] ?? "Venue unavailable") }
+            .sorted { $0.start < $1.start }
+        ShiftVisualStyle.registerGroup(built.map(\.id))
+        return built
     }
 
     // MARK: Sent Shifts tab + first-page poll
@@ -218,12 +399,17 @@ final class VenueManagerStore: ObservableObject {
     /// The Sent Shifts poll: ONLY the first page of the tab on screen
     /// (`/shifts/sent?view=<tab>&page=1&limit=50`), merged into the rows
     /// already loaded (nothing loaded is discarded) together with the
-    /// server's `counts`. Skipped while a full refresh is in flight (no
+    /// server's `counts`. An automatic poll is skipped while a refresh is in flight (no
     /// overlap: that refresh brings fresher data anyway) or before the first
     /// load. Throws on failure, after recording a non-blocking
     /// `refreshFailed` — the rows on screen stay (a 403 clears them).
+    ///
+    /// Only automatic reads are skipped while a refresh runs: the person's
+    /// own read (a tab choice, coming back to the screen) always runs, even
+    /// behind an event-driven area refresh.
     func pollSentView(background: Bool) async throws {
-        guard !refreshFlight.isRunning, updatedAt != nil else { return }
+        guard updatedAt != nil else { return }
+        if background, refreshFlight.isRunning { return }
         let view = sentView
         let stamp = generation
         let page: SentShiftsPage
@@ -343,6 +529,14 @@ final class VenueManagerStore: ObservableObject {
         let report = try await repository.report(shiftId, options: background ? .backgroundPoll : nil)
         guard report.shiftId == shiftId else { throw VenueManagerError.reportMismatch }
         return report
+    }
+
+    /// One page of Reports (`current`) or History (`history`). `background`
+    /// marks the automatic re-read after the shared refresh (S9 / F1); the
+    /// screen's first page, pull-to-refresh, Retry, "load more" and the
+    /// reload on coming back from a report are the person's own reads.
+    func reportList(bucket: VMReportBucket, page: Int = 1, background: Bool = false) async throws -> ReportListPage {
+        try await repository.reports(bucket: bucket.rawValue, page: page, options: background ? .backgroundPoll : nil)
     }
 
     /// Confirmed seats of ONE shift: the report rows with `report.view`,

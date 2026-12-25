@@ -1,6 +1,7 @@
 import { Global, Module } from '@nestjs/common';
 
 import { WorkspaceHostModule } from '../workspace-host/workspace-host.module';
+import { EntityCacheModule } from '../entity-cache/entity-cache.module';
 import { AuthModule } from '../auth/auth.module';
 import { AdminInspectService } from './admin-inspect.service';
 import { OrganisationSuspensionService } from './organisation-suspension.service';
@@ -20,7 +21,7 @@ import { PlatformAdminService } from './platform-admin.service';
  */
 @Global()
 @Module({
-  imports: [AuthModule, WorkspaceHostModule],
+  imports: [AuthModule, WorkspaceHostModule, EntityCacheModule],
   providers: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService],
   exports: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService],
 })

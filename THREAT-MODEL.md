@@ -15312,6 +15312,73 @@ own; no tenant context → 0 everywhere and no ledger row readable.
     background only after 60 s without input, and an unmarked request that ends in a 304 still counts as activity (the
     guard runs before the handler).
 
+## 2026-12-22 — iPhone I1: every automatic request marked background; resume refresh only after real backgrounding (branch fix/iphone-i1-background-marking; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-iphone` only; no new routes, no new headers. Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19), audit S9 / F1 and O2.
+- **Threats and controls:**
+  - *An idle session kept alive by the app alone (platform admin 30 min, everyone else 7 days):* the refresh on returning from the background (Staff shell, Venue Manager shell, Teams, the clock screen with its team and check-in re-reads) and the Venue Manager report lists' re-read after a shared refresh now send `X-Crewflow-Background: 1`, like the timers, push arrivals and realtime traffic already did. Pull-to-refresh, taps and opening a screen stay unmarked. The server side is `platform-admin-idle-30min.integration.spec.ts` (Swift header set); the client side is `CrewflowTests/Polling/BackgroundMarkingTests.swift`, which runs every automatic call site against a recording server and fails on any unmarked request.
+  - *S9 / F1 — hidden report lists reading in the background:* Reports / History re-read after a store refresh only while on screen (selected tab, not covered by a pushed report, app not in the background); a refresh missed while hidden is read once when the list is shown again.
+  - *O2 — refreshes on `inactive → active`* (notification shade, Control Centre, a system alert): resume refreshes run only after a real `.background` (`ResumeGate`).
+- **Platform admin on iPhone:** there is no admin surface; a platform administrator gets the console entry screen, which loads no mobile data, so no poll or resume refresh runs for one.
+- **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. This is the owner's I1 rule; becoming visible on a tab is still treated as the person's own read.
+
+## 2026-12-22 — Android F3: resume refresh only after real backgrounding, marked background (branch fix/android-f3-resume-coordinator; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only; no new routes, no new headers. Audit F3 (section 8), owner I1 and M1 (OWNER-ANSWERS-AUDIT-2026-12-19), owner queue H18; matches iPhone #457 (`ResumeGate.swift`).
+- **Threats and controls:**
+  - *An idle session kept alive by the app alone (platform admin 30 min, everyone else 7 days):* every refresh on returning from the background now sends `X-Crewflow-Background: 1`, like the timers already did: the staff shell reconcile and the unread badge (`PollTrigger.resume`), the clock screen's offers / active attendance / history / team / Check In re-reads, the shift status control's offers reload, the Venue Manager shell's full refresh, the Teams poll's resume run and the Reports list's re-read after a shared refresh. Pull-to-refresh, taps and opening a screen or tab stay unmarked. The server side is `platform-admin-idle-30min.integration.spec.ts` (Flutter header set, unchanged); the client side is `test/resume_gate_test.dart` and the `F3 resume coordinator` group in `test/schedule_clock_screen_test.dart`, plus the resume assertions in `c1_polling_test.dart`, `venue_teams_test.dart` and `venue_manager_test.dart`.
+  - *Extra reads on `inactive → resumed`* (the location prompt during clock-in, a permission sheet, the notification shade): every resume refresh goes through `lib/core/polling/resume_gate.dart` and runs only after a real `hidden` / `paused` / `detached`. The clock screen and the shift status control used to refresh on every `resumed`.
+- **One switch:** `resumeRefreshIsBackground` in `resume_gate.dart` (H18 a). Setting it to `false` restores "resume counts as activity" everywhere at once; tab and screen switches are never marked either way (H18 b).
+- **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. Same rule and wording as iPhone #457.
+
+## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
+
+- **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
+  `workspace_schema_resolution`) gains its invalidation callers. Every caller clears AFTER its own commit and awaits the
+  clear before returning, so the next request on every replica reads the new state; a Redis failure is logged (warning,
+  after the shared mechanism's three INCR attempts) and never fails the state change.
+  - Organisation suspension (`OrganisationSuspensionService.suspend`): `invalidateAll()`, a new global routing epoch
+    (`crewflow:{env}:entitycache:workspace_schema_map:all:epoch`). Every cached resolution carries the routing epoch it was
+    read under; a value with another stamp (or none: an older image) is dropped and decided from PostgreSQL. Chosen over
+    per-workspace clears because listing an organisation's workspaces would be a new SQL statement.
+  - Provisioning READY / FAILED (`WorkspaceProvisioningService`): `invalidate(workspaceId)`.
+  - Upgrade-step block / unblock and the HWS cutover (block, lift, activation): already cleared by the migrate-on-start
+    child's environment-wide `entitycache` epoch bump (`bumpEntityCacheAfterUpgrade`, the cutover's `flushBlockCache`),
+    which covers this kind; while a block changed or is in force a failed bump refuses to serve (exit 68). Unchanged.
+- **Actor → action → consequence closed:** a platform admin suspends an organisation, a failed upgrade step blocks a
+  workspace, or the HWS cutover starts copying a workspace → with the routing cache ON, another API or Worker replica
+  keeps routing that workspace's requests to its schema from a resolution cached before the change, for up to the 300 s
+  TTL (a blocked or half-copied schema served; a stale route kept for a tenant an admin just shut off). Now every replica
+  re-reads the registry on its next request: blocked and cut-over workspaces are refused 503 `upgrading` there, and a
+  suspended organisation's sessions are refused 401 by the live security snapshot (`OrganisationSuspendedGuard`), which
+  never depended on this cache.
+- **Why the stamp, not a key epoch:** an unreadable routing epoch (Redis blip) reads as `0`; folded into the key it could
+  route a clear to the wrong key and miss it. Stamped into the value, a mismatch in either direction only causes a
+  PostgreSQL re-read, never a stale hit (fail closed). A fill that read the old routing epoch before a suspension and
+  writes after it is stamped with the old epoch and is never served (unit test). If dropping a mismatched entry fails,
+  the PostgreSQL answer is returned uncached.
+- **Not hooked, with reason:** reactivation and an unblock (the cache holds only READY resolutions; lifting a refusal
+  cannot make one wrong, and the runner's bump covers the unblock anyway); Initial Manager replacement
+  (`mark_workspace_schema_superseded` refuses READY / MIGRATING workspaces, so a superseded workspace was never cached);
+  `migrate-workspace-schemas` (CLI) and per-module migrator failures (they only raise `module_version` or write a
+  non-blocking `migration_error`; neither makes a cached READY route refusable, and the resolver re-checks the floors on
+  every hit); workspace rename (routing is keyed by the workspace id; the host-label cache already clears on rename);
+  workspace deletion / suspension (no code path changes `manager_workspace.status` or deletes a workspace today; one added
+  later MUST call `invalidate(workspaceId)` after its commit); the Worker (it writes none of these states; it reads the
+  same keys through the same class).
+- **Residual:** (1) between the runner's block commit and its bump (seconds, during a start) a replica can still serve a
+  cached route (pre-existing, reviewed in Part C3 L-4 / P2). (2) A failed clear on suspension (Redis down for all three
+  attempts) leaves cached routes for up to 300 s; suspension itself is still enforced on the next request by the live
+  security snapshot, so this is routing hygiene, not access. (3) With the flag ON each lookup costs one more Redis GET
+  (the routing epoch); with it OFF nothing touches Redis (unit test).
+- **Tests:** `workspace-metadata-cache.service.spec.ts` (flag off: no Redis call; cross-replica invalidate; invalidateAll;
+  unstamped / foreign-stamped values refused; INCR failing; the fill race; Redis down; a throwing mechanism logged),
+  `organisation-suspension.routing-cache.spec.ts` (cleared once after commit, not on rollback / inspect refusal, Redis
+  down does not fail the suspension, reactivation clears nothing), `workspace-provisioning.routing-cache.spec.ts`
+  (READY / FAILED clear after commit; ALREADY_READY, DEFERRED, 404 do not), and the real-PostgreSQL, real-Redis
+  `workspace-routing-every-replica.integration.spec.ts` (two replicas with their own Redis connections: block, cut-over and
+  suspension each refused on the next request on both; the hazard shown before each clear). The integration suite also
+  runs as the restricted `crewflow` Redis user (ci-worker `restricted-redis-acl`).
 ## 2026-12-22 — Realtime R1: streams close when the gateway loses its Redis link, and nothing re-attaches after recovery (audit 2026-12-19 §4 R1, owner M4; branch fix/realtime-r1-redis-link-loss; no SQL)
 
 - **What:** `RealtimeSubscriber` (the ONE shared Pub/Sub connection per API instance) now tracks its link: `up` only
@@ -15356,6 +15423,7 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   receives), and the worker's `realtime-outbox-publisher.integration.spec.ts` test 11 now asserts the new contract (a
   re-subscription after the reconnect receives, the old handler never does). Both real-Redis suites run in ci-worker's
   restricted-redis-acl job too, as the `crewflow` user; their CLIENT KILL goes through the CI-only `citest` user.
+
 ## 2026-12-22 — BUG-006: the web Offers page's venue requests are date-filtered and paged by the API (owner decision B1 2026-12-19, P2; branch fix/bug-006-offers-server-paging; SQL pending owner review)
 
 - **Before:** the Offers page fetched only the first page (server default 50) of `GET /rest/v1/shifts/requests` and
@@ -15379,3 +15447,173 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
   never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
   `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
+
+## 2026-12-22 — W4: long payroll tables draw only the rows in view (owner task "make the web app fast", branch perf/w4-virtual-rows; client only, no SQL, no server change)
+- **What changed:** `rab-front` Payroll → Records (a month of attendance joined with payroll records, all loaded at once
+  from `GET /payroll/period`) and the payroll run's staff table draw only the rows in view plus 12 rows of overscan
+  above and below (`features/payroll/useVirtualTableRows.tsx`, `@tanstack/react-virtual`, MIT). Lists of 100 rows or
+  fewer render every row as before. If there is no page scroller, or the page is being printed, every row is rendered.
+- **Actor -> action -> consequence considered:** a manager selects all records and approves -> if the selection or the
+  bulk call were built from the drawn rows, records off-screen would silently be left out of (or, after a scroll, wrongly
+  added to) the approval. Here the selection is a Set of attendance ids in React state. Select-all selects every
+  filtered record (`visibleIds`, from the whole `visible` array), and bulk approve sends `selected ∩ visible`. Neither
+  reads the DOM. The 2,000-row tests show select-all sending every eligible
+  id and a selection surviving scroll-out and scroll-back. The server still decides eligibility per record
+  (`/payroll/records/bulk-approve`). Nothing here changes which records a person may see: the rows come from the same
+  response, and permissions, filters, sorting, CSV export and statement links are unchanged.
+- **Idle sign-out (CF-20):** the activity tracker counts `pointerdown`, `keydown`, `wheel` and `touchstart` on `window`
+  in the capture phase, so it sees every input before any element does. The virtualizer adds only passive listeners on
+  the scroller (`scroll`, `scrollend`, `touchstart`/`touchend`/`touchcancel`, and `wheel` in Safari). It never calls
+  `preventDefault`/`stopPropagation` and never calls `noteUserActivity`. Its own `scrollTop` corrections (scroll
+  anchoring after rows are measured) are not input events. Wheel-scrolling therefore counts as activity exactly as
+  before, and drawing rows makes no request and records no activity (security review, 2026-12-22).
+- **Not changed:** money formatting and `@rab/shared` money/duration code, the approve/reject flows, the Approved Shift
+  Statement watcher, and the payroll lock. Residual (info): the browser's own find-in-page (Ctrl+F) cannot reach rows
+  that are not drawn in a 100+ row list. The page's search box filters the whole month, as before.
+- **Tests:** `features/payroll/PayrollRecordsView.virtual.spec.tsx` (DOM bounded to viewport + overscan for 2,000 rows;
+  `aria-rowcount`/`aria-rowindex`; spacer rows aria-hidden; scrolling draws the right rows; select-all approves all
+  2,000; selection and focus survive scrolling; ≤100 rows unchanged; fail-open without a scroller; printing draws every
+  row), `PayrollRunsView.spec.tsx` (600-staff run), e2e `web/payroll-virtual-rows.spec.ts` (real-browser layout and
+  scrolling, mocked API).
+
+## 2026-12-22 — Web I1: every automatic request marked background, whatever the input timing (branch fix/web-i1-background-marking; client only, no SQL, no server behaviour change)
+
+- **Surface:** `packages/rab-front` only; no new routes, no new header (`X-Crewflow-Background: 1`, as before and as on
+  iPhone #457 / Android #463). Owner I1 (OWNER-ANSWERS-AUDIT-2026-12-19, audit §16 Idle). The server-side replay
+  `platform-admin-idle-30min.integration.spec.ts` keeps the web header set; its web token refresh now carries the marker,
+  as the client's automatic refresh does (the refresh route is unguarded, so the marker changes nothing there).
+- **What changed:** before, the web marked a request only after 60 s without input (CF-20), so a poll, a tab-visible
+  catch-up or the visibility `/auth/me` re-check sent within a minute of any click slid the idle window, and the raw
+  `/auth/me` re-check was never marked. Now (`shared/lib/user-activity.ts`, `shared/lib/automatic-queries.ts`):
+  - every TanStack interval tick (the shared polling policy and the raw `refetchInterval`s: Offers, Reports, Up Next),
+    the tab-visible and back-online refetches, and every later request of such a fetch (the next page of an infinite
+    list, a retry) are marked;
+  - realtime-event and reconnect refreshes (`RealtimeProvider`), the Up Next clock's day rollover, the AI suggestion
+    expiry re-read, the AI stream reconnects, the visibility `/auth/me` re-check, a boot retry after an unreachable API,
+    and the identity re-check (`/auth/me`, `/auth/refresh`) behind a marked request's 401 are marked at the call site;
+  - the 60 s CF-20 rule stays as a safety net.
+  The person's own navigation and actions (a screen opening, a filter, a button, the refresh after their own action,
+  the page load) stay unmarked: real input closes every automatic window at once.
+- **Tests:** `automatic-requests.spec.tsx` drives every trigger through the real `api` client and real TanStack Query
+  against a recording adapter (and the person's own requests stay unmarked, even with a poll in flight);
+  `automatic-requests.sweep.spec.ts` fails the build on any new poll, interval, page listener, raw transport or
+  request-file timer that is not classified; `PlatformAdminIdle30Min.spec.tsx` keeps a platform administrator's Health
+  tab open for 30 minutes without input (with tab switches) and requires every request to be marked, then the next real
+  action unmarked.
+- **Threats and controls:**
+  - *A tab left open keeps a session alive (platform admin 30 min, everyone else their own idle limit):* closed for the
+    automatic traffic above; reading without interacting no longer extends the idle window.
+  - *Forged marker:* it can only shorten the sender's own session (unchanged, CF-20).
+- **Security trade-off (vetoable):** a person who only reads (a dashboard left on screen, no click or key) no longer
+  extends their idle window, even when the screen keeps refreshing; their next real action does. This is the owner's I1
+  rule, the same trade-off as #457 / #463. In the other direction, a request the person's own action sends after waiting
+  on the network, while an automatic refresh that started after their last input is still running, is also marked; that
+  can only shorten the window, never extend it, and their next input-driven request slides it again.
+- **Residual:** a browser back/forward navigation is not DOM input; a read it sends while an automatic refresh is in
+  flight is marked (fails toward a shorter session). Static assets (lazy route chunks) are not API requests and never
+  touch the session.
+
+## 2026-12-25 — Realtime R3: on shutdown the SSE streams end in staggered batches, with a final `: reconnect` (REFERENCES.md topic 2 (a)1, owner-approved Phase B; branch fix/realtime-r3-staggered-close; server only, no SQL)
+
+- **Why it is here:** it changes how long an authenticated live stream stays open during a shutdown, and adds one refusal
+  path to the gateway. Authentication, authorisation and expiry enforcement are unchanged.
+- **Before:** the HTTP-first shutdown (XR-09) ended every SSE stream on the instance in one instant
+  (`closeAllConnections()`), so every client reconnected inside its 0.5–1 s first-retry window and each ran a reconcile
+  re-fetch: a reconnect storm on every deploy (availability, not disclosure).
+- **Control:** on SIGTERM/SIGINT the registry is marked draining (synchronously, as the listener closes) and its open
+  streams end in ten batches of ⌈N/10⌉, one every 500 ms (about 4.5 s), inside the existing 15 s drain, the 35 s
+  backstop and the 40 s grace (`staggered-stream-close.ts`, `RealtimeConnectionRegistryService.drainStreams`). Each
+  planned close writes the SSE comment `: reconnect` and then completes the stream through the normal teardown
+  (unsubscribe, timers cleared, registry entry removed). Then `closeAllConnections()` ends whatever is left, as before.
+- **Actor → action → consequence considered:**
+  - a client whose session is revoked, idles out or whose mobile JWT expires while its stream waits for its batch → in
+    the common case (nothing else in flight) a stream now lives up to about 4.5 s after the signal instead of ending at
+    once, and never past the same 15 s drain deadline as before (then the socket is cut). That is still far inside the
+    normal revalidation window (the heartbeat, 30 s by default), which keeps running meanwhile (session liveness,
+    security vector, JWT `exp`), and the database stays up until `app.close()`. Not a weakening; recorded so it can be
+    vetoed.
+  - a stream ended on purpose cannot ask for `Connection: close` (its headers are long sent), so its kept-alive socket
+    would carry the client's reconnect back to the draining instance (review of #480, F1). The in-flight tracker ends
+    the socket of every event stream that finishes during the drain, after the final `: reconnect` and the chunked
+    terminator, so the reconnect needs a new connection and meets the closed listener.
+  - a client (or attacker) opening a new stream on a draining instance (a request on some other kept-alive connection
+    during the drain) → refused with 503 `REALTIME_SHUTTING_DOWN` + `Retry-After: 5` before any stream opens (after the
+    guard: an unauthenticated caller still gets 401), re-checked at subscribe time; nothing is registered or
+    subscribed. A brand-new connection meets the closed listener as before.
+  - a fault in the batch closer → fail closed: every remaining stream is closed at once and the error is logged
+    (message only); the HTTP shutdown stops waiting for it and `closeAllConnections()` runs as before. A closer that
+    hangs is bounded by the drain deadline.
+- **Not changed:** the guard, caps, per-stream re-checks, R1 link-loss handling (a loss during the drain still closes
+  every stream at once), the envelope scope check, and every client. The `: reconnect` comment is ignored by all three
+  clients' SSE parsers today (comment lines), so they treat it like any other end of stream.
+- **Residual:** the clients still retry 0.5–1 s after the end of a stream, so each batch's clients come back together
+  (a tenth of the fleet per 500 ms instead of all of it). Client-side full jitter on the first retry, honouring
+  `Retry-After` on 503 and using `: reconnect` as a planned-close signal is the follow-up client PR (REFERENCES.md (a)2).
+  Streams of an AI answer are still ended by `closeAllConnections()` (they resume from `Last-Event-ID`).
+- **SQL:** none.
+- **Tests:** `staggered-stream-close.spec.ts` (fake clock: batch sizes and times, oldest first, early stop, budget
+  shrink, a stream that ended on its own is skipped, three fail-closed cases), `http-first-shutdown.spec.ts` (+8: real
+  SSE responses end staggered with `: reconnect`; a kept-alive socket closes with its planned close and the reconnect
+  is refused at the listener; the drain waits for the closer; a closer that rejects or throws ends
+  everything at once and the shutdown completes; a hung closer is bounded by the deadline; the closer starts
+  synchronously with the margin), `realtime-gateway.controller.spec.ts` (+7: 503 before and at subscribe during the
+  drain, the planned close, 25 streams over 4 s, JWT expiry still closes a waiting stream, no double close, R1 during
+  the drain), `realtime-gateway.shutdown-drain.spec.ts` (Nest's real SSE pipeline, no DB: the comment reaches the
+  socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
+  four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
+  the signal is re-raised).
+
+## 2026-12-25 — Faster PR checks: live e2e in Chrome only on PRs; Firefox and Safari on main, nightly, before release and on labelled PRs (plan §6g, owner decision 2026-12-24; branch ci/e2e-chrome-only-prs; CI only, no SQL)
+
+- **Why it is here:** it loosens what the required `ci-e2e gate` proves on a PR. The owner approved exactly this
+  loosening on 2026-12-24 and nothing else; every other check keeps its scope.
+- **Before:** every PR's `web-live` job ran the single (one-address, BUG-001) stack's journey in Chromium, Firefox,
+  WebKit and Firefox with third-party cookies blocked, and installed all three browsers.
+- **After:**
+  - PRs (`ci-e2e.yaml` → `e2e-web-live.yaml`, `browsers: chromium`): every live spec file still runs; the single stack
+    runs only its Chromium project (`live/live-specs.json` `singleProjects.chromium`) and only Chromium is installed.
+    The console and qa stacks were Chromium already. `web-mocked`, `web-isolated`, `web-ai-visual`, `spec-coverage`,
+    the `changed` filter, every `if:` and the `ci-e2e gate` (name and logic) are unchanged; the gate still reports on
+    every PR.
+  - push to `main` (`ci-e2e.yaml`), every night at 02:17 UTC and by hand (`ci-e2e-cross-browser.yaml`), and any PR
+    labelled `e2e-all-browsers` (at once when the label is added, and on every later push): all four browser projects.
+    A nightly that does not succeed (failure, timeout, cancellation) opens, or comments on, one issue labelled `e2e-cross-browser` with the failed spec names and the
+    run link; that job holds only `issues: write`, checks nothing out and never opens a PR or changes code.
+  - `publish-image.yaml` (new job `cross-browser-e2e`, required by `publish`): refuses to publish unless a successful
+    `web-live (chromium, firefox, webkit)` job ran on the exact commit, in this repository's own push-to-main,
+    nightly or manual run. Pull-request runs never count (their workflow file comes from the PR); an unreadable API
+    answer fails closed.
+  - `check-spec-coverage.mjs` (spec-coverage job) now also fails when `singleProjects.all` is not exactly the config's
+    single-* projects, when the PR mode loses its Chromium project, or when the runner or the workflows stop taking
+    the modes from that list.
+- **Actor → action → consequence considered:**
+  - a PR that breaks sign-in, cookies or the edge Worker in Firefox or Safari only → passes its required gate and
+    merges; caught by the push-to-main run (minutes), or the nightly at the latest, and a release of that commit is
+    refused. The label exists for PRs that touch those areas.
+  - a PR author who edits `e2e-web-live.yaml` or `ci-e2e.yaml` to make its own run look three-browser → only changes
+    its own PR run, which `publish-image` never accepts; main's push run uses main's reviewed files. `.github/` is
+    CODEOWNED.
+  - a fork PR labelled `e2e-all-browsers` → `pull_request` (not `pull_request_target`): read-only token, no secrets.
+  - adding some other label → its run is skipped and, having its own concurrency group, cancels nothing.
+
+```
+SECURITY TRADE-OFF
+Decision:   Chrome-only live e2e on PRs (the single stack's Chromium project; every live spec file still runs).
+Reason:     owner decision 2026-12-24, like Twenty (its .github/workflows/ci-e2e-main.yaml and ci-main.yaml run
+            the full e2e mostly after merge): faster PR checks; Firefox and WebKit install and run on every PR cost
+            minutes on every change, most of which touch no browser-specific path.
+Risk:       a Firefox- or Safari-only break (e.g. a cookie, reload or third-party-cookie behaviour like BUG-001/BUG-013)
+            can reach main and is caught within one push or one night.
+Mitigation: three browsers on every push to main, nightly (issue labelled e2e-cross-browser on failure) and before every
+            release (publish-image refuses without a green three-browser run on that commit), plus the
+            e2e-all-browsers label for PRs touching sign-in, cookies, the edge Worker, file downloads, PDFs or the
+            realtime client.
+Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yaml pass `browsers: all` to
+            e2e-web-live.yaml for every event (one line); nothing else depends on the PR mode.
+```
+
+- **Not changed:** the five required checks' names and logic; real throttles; the seeded-users and loopback-only
+  rules; artifact retention (3 days).
+- **SQL:** none.
+- **Tests:** `check-spec-coverage.mjs` (the spec-coverage job) with the browser-mode assertions above; the
+  three-browser path itself is exercised by every push to main and the nightly.

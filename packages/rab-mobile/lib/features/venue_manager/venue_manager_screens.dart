@@ -22,10 +22,12 @@ import 'package:provider/provider.dart';
 import '../../core/auth/auth_provider.dart';
 import '../../core/api/api_client.dart';
 import '../../core/motion/shift_motion.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/polling/stale_refresh_notice.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
 import '../../core/widgets/schedule_home_components.dart';
+import '../../navigation/lazy_indexed_stack.dart';
 import '../../navigation/moving_tab_bar.dart';
 import '../home/widgets/upcoming_shift_deck.dart';
 import '../home/widgets/shift_routes.dart';
@@ -228,17 +230,17 @@ class _VenueManagerShellState extends State<VenueManagerShell>
 
   /// The full refresh on resume runs only after the app was really in the
   /// background (hidden/paused), not after a notification shade or a system
-  /// dialog (`inactive` only) — it reads every list.
-  bool _wasBackgrounded = false;
+  /// dialog (`inactive` only) — it reads every list. It is automatic, so it is
+  /// marked background (owner I1).
+  final _resume = ResumeGate();
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.paused) {
-      _wasBackgrounded = true;
-    } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
-      _wasBackgrounded = false;
-      context.read<VenueManagerProvider>().refresh(silent: true);
+    if (_resume.shouldRefresh(state)) {
+      context.read<VenueManagerProvider>().refresh(
+        silent: true,
+        background: resumeRefreshIsBackground,
+      );
     }
   }
 
@@ -261,42 +263,44 @@ class _VenueManagerShellState extends State<VenueManagerShell>
                   ? const Color(0xFF202023)
                   : CalendarTokens.background)
             : HomeAppearance.base(context),
-        body: IndexedStack(
+        // Audit F1: a tab is built, and so loads its data, only when it is
+        // first opened. The History tab's full report walk (every page of
+        // both buckets plus each shift's report detail) no longer runs at
+        // sign-in for a Venue Manager who never opens it.
+        body: LazyIndexedStack(
           index: _tab,
-          children: List.generate(
-            4,
-            // A hidden tab keeps its state but not its tickers: TickerMode
-            // off is how a screen's poller knows it is not visible (the
-            // IndexedStack alone keeps TickerMode on for every child).
-            (i) => TickerMode(
+          length: 4,
+          // A hidden tab keeps its state but not its tickers: TickerMode
+          // off is how a screen's poller knows it is not visible (the
+          // IndexedStack alone keeps TickerMode on for every child).
+          builder: (context, i) => TickerMode(
+            enabled: i == _tab,
+            child: NavigatorPopHandler(
               enabled: i == _tab,
-              child: NavigatorPopHandler(
-                enabled: i == _tab,
-                onPopWithResult: (_) {
-                  // A cancelled system pop notifies every registered PopScope,
-                  // including handlers belonging to inactive IndexedStack tabs.
-                  final navigator = _navigators[i].currentState;
-                  if (i == _tab && navigator != null && navigator.canPop()) {
-                    navigator.pop();
-                  }
-                },
-                child: Navigator(
-                  key: _navigators[i],
-                  observers: [_observers[i]],
-                  onGenerateRoute: (_) => MaterialPageRoute<void>(
-                    builder: (_) => switch (i) {
-                      0 => VenueManagerHome(
-                        onProfile: () => setState(() => _tab = 3),
-                      ),
-                      1 => VenueCalendarScreen(
-                        onProfile: () => setState(() => _tab = 3),
-                      ),
-                      2 => const VenueHistoryScreen(),
-                      _ => ProfileScreen(
-                        onHistory: () => setState(() => _tab = 2),
-                      ),
-                    },
-                  ),
+              onPopWithResult: (_) {
+                // A cancelled system pop notifies every registered PopScope,
+                // including handlers belonging to inactive IndexedStack tabs.
+                final navigator = _navigators[i].currentState;
+                if (i == _tab && navigator != null && navigator.canPop()) {
+                  navigator.pop();
+                }
+              },
+              child: Navigator(
+                key: _navigators[i],
+                observers: [_observers[i]],
+                onGenerateRoute: (_) => MaterialPageRoute<void>(
+                  builder: (_) => switch (i) {
+                    0 => VenueManagerHome(
+                      onProfile: () => setState(() => _tab = 3),
+                    ),
+                    1 => VenueCalendarScreen(
+                      onProfile: () => setState(() => _tab = 3),
+                    ),
+                    2 => const VenueHistoryScreen(),
+                    _ => ProfileScreen(
+                      onHistory: () => setState(() => _tab = 2),
+                    ),
+                  },
                 ),
               ),
             ),

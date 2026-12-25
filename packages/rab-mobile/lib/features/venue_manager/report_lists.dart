@@ -89,7 +89,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
     _reload();
   }
 
-  Future<void> _reload() async {
+  /// [background]: the re-read after a provider refresh (resume, realtime),
+  /// automatic traffic, as in [_HistoryContentState].
+  Future<void> _reload({bool background = false}) async {
     setState(() {
       _loading = true;
       _error = null;
@@ -98,6 +100,7 @@ class _ReportBucketListState extends State<ReportBucketList> {
       final r = await context.read<VenueManagerProvider>().loadReports(
         widget.bucket,
         limit: _pageSize,
+        background: background,
       );
       if (!mounted) return;
       setState(() {
@@ -170,7 +173,7 @@ class _ReportBucketListState extends State<ReportBucketList> {
     } else if (refreshed != _seenRefresh) {
       _seenRefresh = refreshed;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _reload();
+        if (mounted) _reload(background: true);
       });
     }
     if (_loading && _rows.isEmpty) {
