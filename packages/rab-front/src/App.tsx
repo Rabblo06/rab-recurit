@@ -468,9 +468,9 @@ export default function App() {
                 <Route path="objects/:objectKey" element={<ObjectPermissionsStep />} />
               </Route>
               <Route path="workspace/team" element={<CeoRoute><InitialManagerPage /></CeoRoute>} />
-              {/* AI Phase 1: the organisation's CEO chooses the AI model per tier (server: ai.settings + CEO + step-up). */}
               {/* Apps: every list, count and function is filtered on the server by role, permission and owner. */}
               <Route path="apps/*" element={<AppsPage />} />
+              {/* AI Phase 1: the organisation's CEO chooses the AI model per tier (server: ai.settings + CEO + step-up). */}
               <Route path="ai" element={<CeoRoute><AiSettingsPage /></CeoRoute>} />
               <Route path="admin" element={<PlatformAdminRoute><AdminPanelPage /></PlatformAdminRoute>} />
             </Route>
