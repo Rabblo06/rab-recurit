@@ -2,6 +2,7 @@ import 'sent_shift.dart';
 import 'package:flutter/foundation.dart';
 import '../../core/api/api_client.dart';
 import '../../core/models/offer.dart';
+import '../../core/polling/recent_read.dart';
 import '../../core/polling/single_flight.dart';
 import '../../core/theme/shift_visual_style.dart';
 import '../../core/theme/display_labels.dart';
@@ -144,8 +145,23 @@ bool isLastListPage(Map<dynamic, dynamic> response, int loaded) {
 /// Consumes the existing scoped APIs using the authenticated session client.
 /// No venue, organisation or workspace selectors are sent by this provider.
 class VenueManagerProvider extends ChangeNotifier {
-  VenueManagerProvider(this.api, this.userId);
+  /// [clock]: the monotonic clock of the M2 reuse window (tests only).
+  VenueManagerProvider(this.api, this.userId, {Duration Function()? clock})
+    : _clock = clock;
   final ApiClient api;
+  final Duration Function()? _clock;
+
+  /// Owner M2: when each Sent Shifts tab's rows were just loaded (memory only,
+  /// gone with this provider at sign-out or a user switch).
+  final Map<String, RecentRead> _recentSent = {};
+  RecentRead _recentSentView(String view) =>
+      _recentSent.putIfAbsent(view, () => RecentRead(api, clock: _clock));
+  void _forgetRecentSent() {
+    for (final recent in _recentSent.values) {
+      recent.invalidate();
+    }
+  }
+
   final String userId;
   bool loading = true;
   String? error;
@@ -185,27 +201,32 @@ class VenueManagerProvider extends ChangeNotifier {
 
   /// Selects a Sent Shifts tab (a user action: no background header). A tab
   /// that has never loaded is read in full; one already loaded re-reads its
-  /// first page, as every tab used to re-query when it was selected.
+  /// first page, as every tab used to re-query when it was selected, unless
+  /// it was just loaded (owner M2: under 10 s ago, nothing written since).
   Future<void> selectSentView(String view) async {
     sentView = view;
     notifyListeners();
     if (view == 'all') return;
     if (_sentViewRows.containsKey(view)) {
       try {
-        await pollSentView(background: false);
+        await pollSentView(background: false, reuseRecent: true);
       } catch (_) {
         // Kept rows + the non-blocking refreshFailed notice.
       }
       return;
     }
     final generation = _generation;
+    final recent = _recentSentView(view);
+    final ticket = recent.begin();
     try {
       final rows = await loadSentView(view);
       if (_disposed || generation != _generation) return;
       _sentViewRows[view] = rows;
       sentViewErrors.remove(view);
+      recent.loaded(ticket);
     } catch (e) {
       if (_disposed || generation != _generation) return;
+      recent.invalidate();
       sentViewErrors[view] = _message(e);
     }
     notifyListeners();
@@ -217,9 +238,23 @@ class VenueManagerProvider extends ChangeNotifier {
   /// `counts`. Skipped while a full refresh is in flight (no overlap: that
   /// refresh brings fresher data anyway). Throws on failure, after recording a
   /// non-blocking [refreshFailed] — the rows on screen stay.
-  Future<void> pollSentView({bool background = true}) async {
+  ///
+  /// [reuseRecent] (owner M2: coming back to the screen, re-selecting a tab):
+  /// rows of that tab loaded less than 10 s ago, with nothing written since,
+  /// are kept without a request (see [RecentRead]). The timer always reads.
+  Future<void> pollSentView({
+    bool background = true,
+    bool reuseRecent = false,
+  }) async {
     if (_disposed || _refreshFlight.isRunning || updatedAt == null) return;
     final view = sentView;
+    final recent = _recentSentView(view);
+    if (reuseRecent) {
+      if (recent.isFresh) return;
+    } else {
+      recent.invalidate();
+    }
+    final ticket = recent.begin();
     final generation = _generation;
     final Map<String, dynamic> response;
     try {
@@ -232,6 +267,7 @@ class VenueManagerProvider extends ChangeNotifier {
       );
     } catch (e) {
       if (_disposed || generation != _generation) rethrow;
+      recent.invalidate();
       _backgroundFailure(e);
       notifyListeners();
       rethrow;
@@ -253,6 +289,7 @@ class VenueManagerProvider extends ChangeNotifier {
     final counts = response['counts'];
     if (counts is Map) sentCounts = _counts(counts);
     refreshFailed = false;
+    recent.loaded(ticket);
     notifyListeners();
   }
 
@@ -305,6 +342,7 @@ class VenueManagerProvider extends ChangeNotifier {
   }
 
   void _clear(String message) {
+    _forgetRecentSent();
     error = message;
     refreshFailed = false;
     events = [];
@@ -478,7 +516,11 @@ class VenueManagerProvider extends ChangeNotifier {
   ///
   /// [background]: realtime-driven (`X-Crewflow-Background`); a queued run is
   /// foreground if any caller waiting for it was.
+  ///
+  /// Owner M2: every call (resume, pull, after the manager's own action, a
+  /// realtime event) stops the Sent Shifts reuse until its own read is in.
   Future<void> refresh({bool silent = false, bool background = false}) {
+    _forgetRecentSent();
     _pendingLoud |= !silent;
     _pendingForeground |= !background;
     return _refreshFlight.run(_refresh);
@@ -504,6 +546,8 @@ class VenueManagerProvider extends ChangeNotifier {
       }
       Map<String, dynamic>? sentMeta;
       final view = sentView;
+      final allTicket = _recentSentView('all').begin();
+      final viewTicket = view == 'all' ? null : _recentSentView(view).begin();
       final results = await Future.wait([
         all('/shifts', background: bg),
         // Wave 5: `GET /venues` hides archived venues unless asked. Historical
@@ -596,8 +640,11 @@ class VenueManagerProvider extends ChangeNotifier {
       error = null;
       refreshFailed = false;
       updatedAt = DateTime.now();
+      _recentSentView('all').loaded(allTicket);
+      if (viewTicket != null) _recentSentView(view).loaded(viewTicket);
     } catch (e) {
       if (!_disposed && generation == _generation) {
+        _forgetRecentSent();
         if (updatedAt == null) {
           _clear(_message(e));
         } else {

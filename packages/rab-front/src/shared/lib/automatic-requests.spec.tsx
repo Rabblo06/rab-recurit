@@ -7,7 +7,7 @@ import { flushSync } from 'react-dom';
 import { api, bootstrapSession } from '../api';
 import { installAutomaticQueryMarking } from './automatic-queries';
 import { pollingOptions, refreshQuery } from './polling';
-import { EVENT_INVALIDATION_DEBOUNCE_MS, RealtimeProvider } from './RealtimeProvider';
+import { EVENT_INVALIDATION_DEBOUNCE_MS, RECONCILE_DEBOUNCE_MS, RECONCILE_JITTER_MS, RealtimeProvider } from './RealtimeProvider';
 import { startRealtimeClient } from './realtime-client';
 import { useSessionStatus } from './SessionProvider';
 import { hasBackgroundMarker, noteUserActivity, resetAutomaticWindowsForTests, runAutomatic } from './user-activity';
@@ -276,7 +276,8 @@ describe('realtime-driven refreshes (RealtimeProvider)', () => {
       opts!.onStatusChange('connected');
       opts!.onStatusChange('reconnecting');
       opts!.onStatusChange('connected');
-      await jest.advanceTimersByTimeAsync(1_000);
+      // The reconcile waits its debounce plus up to RECONCILE_JITTER_MS of jitter (R3 follow-up).
+      await jest.advanceTimersByTimeAsync(RECONCILE_DEBOUNCE_MS + RECONCILE_JITTER_MS + 10);
     });
     view.unmount();
     expect(sent.map((r) => r.background)).toEqual([false, true, true]);

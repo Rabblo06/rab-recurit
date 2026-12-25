@@ -74,8 +74,12 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
       identity: () => provider.api.sessionGeneration,
       // VenueManagerShell already runs the full refresh on resume.
       refreshOnResume: false,
-      task: (trigger) =>
-          provider.pollSentView(background: trigger.isBackground),
+      // Owner M2: coming back to this screen keeps rows loaded under 10 s
+      // ago; the timer always reads.
+      task: (trigger) => provider.pollSentView(
+        background: trigger.isBackground,
+        reuseRecent: trigger == PollTrigger.visible,
+      ),
     )..start();
     _realtime = context.read<RealtimeConnectionService?>()
       ?..addListener(_realtimeChanged);
