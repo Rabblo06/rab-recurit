@@ -249,6 +249,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         row: row,
       );
     }
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     final fresh = await showScheduleSheet<ShiftReportDetail>(
       context: context,
       builder: (_) => ChangeNotifierProvider.value(
@@ -261,7 +263,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         ),
       ),
     );
-    if (!mounted) return;
+    // BUG-022: closed by a 403 → no re-read behind the denial.
+    if (!mounted || provider.permissionLosses != losses) return;
     if (fresh != null && fresh.shiftId == widget.event.id) {
       setState(() => _apply(fresh));
     } else {
@@ -279,6 +282,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
   }) async {
     final report = _report;
     final openReport = row != null && report != null;
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     final open = await showScheduleSheet<bool>(
       context: context,
       builder: (sheet) => Column(
@@ -313,7 +318,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
           .where((m) => m.staffProfileId == row.staffProfileId)
           .firstOrNull;
       if (member != null && await openSeatAttendance(context, roster, member)) {
-        if (mounted) _load(silent: true);
+        // BUG-022: closed by a 403 → no re-read behind the denial.
+        if (mounted && provider.permissionLosses == losses) _load(silent: true);
       }
     }
   }

@@ -228,7 +228,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
     setState(() => _saving = false);
     // Owner decision: no success toast in the mobile app; the report shows
     // the saved review.
-    if (ok == true) Navigator.of(context).pop(true);
+    // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+    if (ok == true && (ModalRoute.of(context)?.isCurrent ?? false)) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   /// Why "Mark reviewed" is unavailable, from the server row (null = available, already reviewed or finalised).
@@ -716,7 +719,12 @@ class _AttendanceTabState extends State<_AttendanceTab> {
         if (warning == null) rethrow;
         if (!mounted) return null;
         final confirmed = await confirmUnusualClockIn(context, warning);
-        if (!confirmed) return null;
+        // Never send after a 403 closed this screen under the dialog.
+        if (!confirmed ||
+            !mounted ||
+            !(ModalRoute.of(context)?.isCurrent ?? false)) {
+          return null;
+        }
         await provider.correctAttendance(
           id,
           field: field,

@@ -217,10 +217,13 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
   }
 
   Future<void> _push(Widget page) async {
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     await Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => page));
-    if (mounted) await _load();
+    // BUG-022: closed by a 403 → no re-read behind the denial.
+    if (mounted && provider.permissionLosses == losses) await _load();
   }
 
   @override

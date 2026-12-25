@@ -514,10 +514,14 @@ void main() {
       await mount(tester, p, const VenueHistoryScreen());
       expect(find.byType(VmError), findsNothing);
       expect(find.text('Bartender report-a'), findsWidgets);
-      server.forbidden.add('/attendance/report/shifts');
-      // A provider refresh (resume, realtime) re-reads History; only the
-      // report read is refused, so the refresh itself succeeds first.
+      // History's own full read (limit 100); the refresh's count reads
+      // (limit 1) still answer, so the refresh itself succeeds first.
+      server.forbidden.add('bucket=history&page=1&limit=100');
+      // A provider refresh (resume, realtime) re-reads History.
+      final losses = p.permissionLosses;
       await tester.runAsync(p.refresh);
+      expect(p.error, isNull, reason: 'the refresh itself succeeded');
+      expect(p.permissionLosses, losses);
       // The frame that sees the new refresh arms History's 600 ms debounce.
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
@@ -757,6 +761,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Show shifts'), findsNothing);
       expect(find.byType(VenueSentShiftsScreen), findsNothing);
+      expect(find.byType(VmError), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a dialog open on the root navigator when the 403 lands is '
+        'closed too', (tester) async {
+      final (p, server) = await shell(tester);
+      unawaited(
+        showDialog<void>(
+          context: tester.element(find.byType(VenueManagerHome)),
+          builder: (_) => const AlertDialog(content: Text('Root dialog')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Root dialog'), findsOneWidget);
+      await refuseElsewhere(tester, p, server);
+      await tester.pumpAndSettle();
+      expect(find.text('Root dialog'), findsNothing);
       expect(find.byType(VmError), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });

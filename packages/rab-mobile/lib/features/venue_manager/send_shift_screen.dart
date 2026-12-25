@@ -1071,7 +1071,10 @@ class _SendShiftScreenState extends State<SendShiftScreen> {
             ],
           ),
         );
-        if (mounted) Navigator.pop(context, createdId);
+        // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+        if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+          Navigator.pop(context, createdId);
+        }
         return;
       } else {
         mutationStarted = true;

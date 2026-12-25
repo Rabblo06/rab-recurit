@@ -244,6 +244,12 @@ class _VenueManagerShellState extends State<VenueManagerShell>
     // After the frame the notify scheduled: never while a navigator is busy.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      // Dialogs open on the root navigator, above every tab (showDialog's
+      // default): closed too, back to the page under them.
+      Navigator.of(
+        context,
+        rootNavigator: true,
+      ).popUntil((route) => route is! PopupRoute);
       for (final navigator in _navigators) {
         navigator.currentState?.popUntil((route) => route.isFirst);
       }
@@ -1313,6 +1319,8 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
                           key: const ValueKey('event-clock-in-out'),
                           label: 'Clock-In/Out',
                           onPressed: () async {
+                            final vm = context.read<VenueManagerProvider>();
+                            final losses = vm.permissionLosses;
                             await Navigator.of(context).push(
                               MaterialPageRoute<void>(
                                 builder: (_) => VenueTeamsScreen(
@@ -1324,8 +1332,11 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
                                 ),
                               ),
                             );
-                            // Punches made there change the staffing counts.
-                            if (mounted) _load();
+                            // Punches made there change the staffing counts
+                            // (BUG-022: not behind a denial).
+                            if (mounted && vm.permissionLosses == losses) {
+                              _load();
+                            }
                           },
                         ),
                       ),

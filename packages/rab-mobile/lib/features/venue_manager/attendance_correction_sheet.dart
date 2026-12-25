@@ -223,7 +223,12 @@ class _AttendanceEntrySheetState extends State<AttendanceEntrySheet> {
         if (warning == null) rethrow;
         if (!mounted) return;
         final confirmed = await confirmUnusualClockIn(context, warning);
-        if (!confirmed) return;
+        // Never send after a 403 closed this sheet under the dialog.
+        if (!confirmed ||
+            !mounted ||
+            !(ModalRoute.of(context)?.isCurrent ?? false)) {
+          return;
+        }
         fresh = await send(confirmUnusualClockIn: true);
       }
       // Owner decision: no success toast — the review screen shows the saved attendance itself.
