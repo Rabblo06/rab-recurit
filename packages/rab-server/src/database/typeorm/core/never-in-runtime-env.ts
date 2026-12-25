@@ -55,8 +55,6 @@ const ONE_URL =
 const ROLE_PASSWORD = 'Role passwords never belong in application configuration: the runtime connects only as the PG_DATABASE_URL owner login. Remove it.';
 const RETIRED_HWS_SWITCH =
   'It is the retired HWS runtime switch (Part C4, owner decision 2026-12-11): one schema per workspace is the only mode, there is no off path, and no value is accepted, not even "true". Remove it.';
-const RETIRED_PROVISIONER_INTERVAL =
-  'It is the retired Worker provisioning sweep interval (Part C4, owner decision 2026-12-11): a workspace schema is built only on the server, in its owner\'s own create request, and nothing in the Worker provisions or sweeps any more. No value is accepted. Remove it.';
 /** Names added by the owner-login architecture: enforced by api-prestart.sh and the in-process guards. */
 const OWNER_LOGIN = { allowedIn: ['provisioner'] as const };
 
@@ -101,10 +99,6 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   // that no longer exists (the off path served the core copies), so it refuses to start instead of silently ignoring it, in
   // the API, the Worker and the provisioner role alike.
   { name: 'HWS_RUNTIME_ENABLED', why: RETIRED_HWS_SWITCH },
-  // Part C4 (owner decision 2026-12-11): workspace schemas are built only on the server; the Worker's provisioning cycle and
-  // its safety sweep are gone. Its interval is refused (not silently ignored) in the API, the Worker and the provisioner
-  // role alike, the same as the retired HWS switch.
-  { name: 'WORKSPACE_PROVISIONER_INTERVAL_SECONDS', why: RETIRED_PROVISIONER_INTERVAL },
   // Owner-login architecture (PERMANENT-OWNER-LOGIN-ADDENDUM): one PG_DATABASE_URL. Legacy and second database URLs and role
   // passwords are refused in the API and Worker. (The removed CREWFLOW_DB_MODE is refused by runtime-db-config.ts, which the
   // runtime guard also runs, with its own actionable message.) `allowedIn: ['provisioner']` leaves the
@@ -160,28 +154,52 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
 ]);
 
 /**
- * Owner-login architecture: whole NAME PREFIXES the API refuses (any variable whose name starts with one). The separate
- * workspace provisioner's settings (CREWFLOW_PROVISIONER_*) never belong on the API or the Worker (which provisions
- * in-process, always — T4). The superseded provisioner child legitimately receives CREWFLOW_PROVISIONER_ENABLED. The jobs-only
- * health check sets CREWFLOW_PROVISIONER_ENABLED=false on its own check command, never in the Worker's environment.
+ * Stream 2 of the one-URL plan (§3.4, owner decision 2026-12-23; lead decision 2026-12-25 pending owner H43): the retired
+ * provisioner SWITCHES and TIMINGS are no longer refused. A value left in someone's environment is ignored, and the API and
+ * the Worker log ONE warning line that names every such variable (names only, never a value). Nothing reads them.
+ *   - by name: WORKSPACE_PROVISIONER_INTERVAL_SECONDS (the retired sweep interval, refused since Part C4) and
+ *     WORKER_PROVISIONER_CONNECTIONS (never a setting; a former connection-budget constant);
+ *   - by prefix: CREWFLOW_PROVISIONER_* (CREWFLOW_PROVISIONER_ENABLED and any other switch).
+ * NOT here, on purpose: CREWFLOW_PROVISIONER_DATABASE_URL. It is a database CREDENTIAL, so it stays in NEVER_IN_RUNTIME_ENV
+ * (refused: Phase B P7, no unused credential in a long-running process's environment) until the owner answers H43. The image
+ * entrypoints also refuse any other variable that holds a postgres:// URL, whatever its name.
  */
-export interface NeverInRuntimeEnvPrefix {
-  prefix: string;
-  why: string;
-  processes: readonly RuntimeProcessName[];
+export const RETIRED_RUNTIME_ENV_NAMES: readonly string[] = Object.freeze(['WORKSPACE_PROVISIONER_INTERVAL_SECONDS', 'WORKER_PROVISIONER_CONNECTIONS']);
+export const RETIRED_RUNTIME_ENV_PREFIXES: readonly string[] = Object.freeze(['CREWFLOW_PROVISIONER_']);
+
+/**
+ * Security review of PR #484 (LOW): a retired-prefix name that LOOKS like a credential (…PASS…, …SECRET…, …TOKEN…, …KEY…,
+ * …URL…, …URI…, …DSN…, …CRED…, …CERT…) is still REFUSED, not ignored: the old prefix refusal kept any unused credential out
+ * of a long-running process, and the warning-only change must not let one back in. Matched on the NAME only, never the
+ * value; deliberately broad (fail closed: a switch that happens to match is refused, never a credential that is ignored).
+ * api-prestart.sh carries the same pattern (its `case` below the refusal loops); never-in-runtime-env.spec.ts checks both.
+ */
+export const RETIRED_CREDENTIAL_SHAPED_NAME = /^CREWFLOW_PROVISIONER_[A-Z0-9_]*(PASS|SECRET|TOKEN|KEY|URL|URI|DSN|CRED|CERT)/i;
+
+const RETIRED_CREDENTIAL_WHY =
+  'It is a retired workspace-provisioner variable whose name marks it as a credential (password, secret, token, key, URL, DSN or certificate). Nothing reads it, and no unused credential may sit in a long-running process. Remove it. Value not shown.';
+
+function retiredCredentialShaped(key: string): boolean {
+  return RETIRED_RUNTIME_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) && RETIRED_CREDENTIAL_SHAPED_NAME.test(key);
 }
 
-export const NEVER_IN_RUNTIME_ENV_PREFIXES: readonly NeverInRuntimeEnvPrefix[] = Object.freeze([
-  {
-    prefix: 'CREWFLOW_PROVISIONER_',
-    why: 'Workspace provisioning runs inside the Worker on the one owner login; there is no separate provisioner credential or switch. Remove it.',
-    processes: ['api', 'worker'] as const,
-  },
-]);
+/**
+ * The retired variables present (non-blank) in this environment, sorted; a name the refusal list holds is never listed here
+ * (it is refused instead). Names only: a value is never read beyond "is it blank".
+ */
+export function retiredRuntimeEnvNames(env: Record<string, string | undefined>): string[] {
+  const refused = new Set(NEVER_IN_RUNTIME_ENV.map((e) => e.name));
+  return Object.keys(env)
+    .filter((key) => !refused.has(key) && !retiredCredentialShaped(key) && (env[key]?.trim() ?? '') !== '')
+    .filter((key) => RETIRED_RUNTIME_ENV_NAMES.includes(key) || RETIRED_RUNTIME_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)))
+    .sort();
+}
 
-/** Prefixes the given runtime process refuses (api-prestart.sh keeps a literal copy for the API; parity-tested). */
-export function forbiddenRuntimeEnvPrefixes(processName: RuntimeProcessName): string[] {
-  return NEVER_IN_RUNTIME_ENV_PREFIXES.filter((p) => p.processes.includes(processName)).map((p) => p.prefix);
+/** The ONE warning line for the retired variables, or null when there is none. Names only. */
+export function retiredRuntimeEnvWarning(env: Record<string, string | undefined>, processName: RuntimeProcessName): string | null {
+  const names = retiredRuntimeEnvNames(env);
+  if (names.length === 0) return null;
+  return `the ${processName} process ignores ${names.join(', ')}: retired workspace-provisioner setting(s) (the Worker no longer provisions; workspaces are built in their owner's own request). Nothing reads them; remove them when convenient.`;
 }
 
 /**
@@ -214,14 +232,11 @@ export function runtimeEnvRefusal(env: Record<string, string | undefined>, proce
     if (!production && (entry.toleratedOutsideProduction ?? []).includes(value)) continue;
     return entry;
   }
-  // Prefix rules (owner-login architecture), names sorted so the refusal is deterministic. Blank counts as absent.
-  for (const rule of NEVER_IN_RUNTIME_ENV_PREFIXES) {
-    if (!rule.processes.includes(processName)) continue;
-    const name = Object.keys(env)
-      .filter((key) => key.startsWith(rule.prefix) && (env[key]?.trim() ?? '') !== '')
-      .sort()[0];
-    if (name !== undefined) return { name, why: rule.why };
-  }
+  // A retired-prefix name shaped like a credential (see RETIRED_CREDENTIAL_SHAPED_NAME) is refused in every process.
+  const credential = Object.keys(env)
+    .filter((key) => retiredCredentialShaped(key) && (env[key]?.trim() ?? '') !== '')
+    .sort()[0];
+  if (credential) return { name: credential, why: RETIRED_CREDENTIAL_WHY };
   return null;
 }
 
