@@ -239,3 +239,5 @@
 @media (prefers-reduced-motion: reduce) {
   .ai-switch, .ai-switch i { transition: none; }
 }
+/* New Tool (links to the Apps function editor): a link styled as a button, never underlined in any state. */
+a.ai-new-tool, a.ai-new-tool:hover, a.ai-new-tool:focus-visible, a.ai-new-tool:active { text-decoration: none; }

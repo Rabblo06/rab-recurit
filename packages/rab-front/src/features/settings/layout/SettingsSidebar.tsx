@@ -4,7 +4,7 @@ import NavigationIndicator, { NavigationIndicatorScope } from '../../../shared/c
 import { useLeadershipCapabilities } from '../members/leadershipCapabilities';
 import {
   IconUserCircle, IconAdjustmentsHorizontal, IconKey,
-  IconBuilding, IconUsersGroup, IconShieldLock, IconMail, IconCalendar, IconLogout, IconSparkles,
+  IconBuilding, IconUsersGroup, IconShieldLock, IconMail, IconCalendar, IconLogout, IconSparkles, IconApps,
 } from '@tabler/icons-react';
 
 const userNav = [
@@ -75,6 +75,7 @@ export default function SettingsSidebar({
               // own, so General stays selected there (its breadcrumb is "Workspace / General / Subdomain").
               <SettingsLink key={to} to={isPlatformAdminOnly ? `${to}?tab=add` : to} label={label} Icon={Icon} />
             ))}
+            {!isPlatformAdminOnly && <SettingsLink to="/settings/apps" label="Apps" Icon={IconApps} />}
             {showAi && !isPlatformAdminOnly && <SettingsLink to="/settings/ai" label="AI" Icon={IconSparkles} />}
           </nav>
         </div>

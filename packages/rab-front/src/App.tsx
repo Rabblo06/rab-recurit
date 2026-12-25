@@ -83,6 +83,8 @@ const CreateProfileScreen = lazyWithPreload(() => import('./features/onboarding/
 const WorkspacePreparationScreen = lazyWithPreload(() => import('./features/onboarding/WorkspacePreparationScreen'));
 // W2 (web speed): the 404 page is lazy too (every page is); only Login and the shell stay in the first download.
 const NotFound = lazyWithPreload(() => import('./features/errors/NotFound'));
+// Settings → Apps (Installed / Standard / Custom, logic functions): its own chunk, loaded on first visit.
+const AppsPage = lazyWithPreload(() => import('./features/settings/apps/AppsPage'));
 
 /**
  * `meta.errorFeedback` for a mutation that shows its own failure WITHOUT a hook-level `onError` (an inline message read
@@ -467,6 +469,8 @@ export default function App() {
               </Route>
               <Route path="workspace/team" element={<CeoRoute><InitialManagerPage /></CeoRoute>} />
               {/* AI Phase 1: the organisation's CEO chooses the AI model per tier (server: ai.settings + CEO + step-up). */}
+              {/* Apps: every list, count and function is filtered on the server by role, permission and owner. */}
+              <Route path="apps/*" element={<AppsPage />} />
               <Route path="ai" element={<CeoRoute><AiSettingsPage /></CeoRoute>} />
               <Route path="admin" element={<PlatformAdminRoute><AdminPanelPage /></PlatformAdminRoute>} />
             </Route>
