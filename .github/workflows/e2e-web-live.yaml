@@ -1,0 +1,137 @@
+name: e2e-web-live
+
+# The live-backend web e2e job, called by:
+#   ci-e2e.yaml                  every PR (Chromium only, unless the PR carries the `e2e-all-browsers` label) and every
+#                                push to main (Chromium, Firefox and WebKit). Its result feeds the required `ci-e2e gate`.
+#   ci-e2e-cross-browser.yaml    every night on main, by hand ("Run workflow", any branch or tag), and when a PR is given
+#                                the `e2e-all-browsers` label: always all three browsers. Never a required check.
+# publish-image.yaml refuses to publish a commit that has no successful three-browser run of this job (a push to main,
+# the nightly or a manual run on that exact commit). It finds it by the job name below, so keep the two in step.
+#
+# Owner decision 2026-12-24 (plan §6g, SECURITY TRADE-OFF in THREAT-MODEL.md and CLAUDE.md "Required checks"): PRs run
+# the live suite in Chromium only; Firefox and WebKit run on main, nightly, before every release and on labelled PRs.
+# `browsers` only chooses which browser projects of the single (one-address, BUG-001) stack run and which browsers are
+# installed: the console and qa stacks are Chromium in every mode, and every live spec runs in every mode.
+
+on:
+  workflow_call:
+    inputs:
+      browsers:
+        description: "chromium: the single stack's Chromium project only. all: Chromium, Firefox, WebKit and Firefox with third-party cookies blocked."
+        type: string
+        required: true
+    outputs:
+      failed-specs:
+        description: The live spec files (and browser projects) that failed, as run-live.sh names them; empty when none did
+        value: ${{ jobs.live.outputs.failed-specs }}
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    # publish-image.yaml looks for "... / web-live (chromium, firefox, webkit)": change both together.
+    name: ${{ inputs.browsers == 'all' && 'web-live (chromium, firefox, webkit)' || 'web-live (chromium)' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      failed-specs: ${{ steps.failed.outputs.specs }}
+    # Redis: a service container on loopback (no volume mount, so nothing to collide with checkout). PostgreSQL: started
+    # after checkout by the disposable-postgres action (random, masked credentials) and built by the M2 harness's
+    # restricted-migrator fresh install, exactly as ci-server/ci-security do. The API processes connect as crewflow_app
+    # (restricted, NOBYPASSRLS) and never receive a privileged URL; only the seed uses the cluster's bootstrap superuser.
+    services:
+      redis:
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Required by the command/migration target guard (database-target.ts). The test cluster is loopback: DB_TARGET=local.
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      # live/run-live.sh reads it: which browser projects of the single stack run (live/live-specs.json "singleProjects").
+      E2E_LIVE_BROWSERS: ${{ inputs.browsers }}
+    steps:
+      - name: Browser set is known (fail closed on anything else)
+        run: |
+          case "$E2E_LIVE_BROWSERS" in
+            chromium) echo "live e2e browsers: Chromium only (PR default; Firefox and WebKit run on main, nightly and before release)" ;;
+            all) echo "live e2e browsers: Chromium, Firefox and WebKit" ;;
+            *) echo "::error::unknown browsers input '$E2E_LIVE_BROWSERS' (expected chromium or all)"; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries
+        run: npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+      - name: Build the API (the live stack runs dist/main.js, as deployed)
+        run: npx nx build rab-server
+      # BUG-001: the one-address journey runs in Chromium, Firefox and WebKit on main, nightly, before release and on
+      # labelled PRs (live/run-live.sh, single stack); in Chromium on every other PR.
+      - name: Install the browsers this mode runs
+        working-directory: packages/rab-e2e-testing
+        run: |
+          if [ "$E2E_LIVE_BROWSERS" = all ]; then
+            yarn playwright install --with-deps chromium firefox webkit
+          else
+            yarn playwright install --with-deps chromium
+          fi
+      # Chromium and Firefox resolve *.localhost to loopback themselves; WebKit asks the system resolver.
+      - name: Resolve issac.localhost to loopback (the single stack's web host)
+        run: echo '127.0.0.1 issac.localhost' | sudo tee -a /etc/hosts
+      - uses: ./.github/actions/disposable-postgres
+      # Owner-login architecture: the live API (dist/main.js) accepts only crewflow_owner, so the database is built the
+      # owner-login way (provider SQL + migrate child + head-state checks), as a real install is.
+      - name: Build the database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/e2e-live-database.env
+      - name: Live web specs (seed, API :3000, :3999 and :3997, Vite :5173 and :5174, the edge Worker on issac.localhost:5175, real throttles)
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/e2e-live-database.env"; set +a
+          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"  # a helper refusal fails the step here, not later
+          eval "$test_env"
+          # The owner password is inside TEST_DATABASE_URL now; the raw value never reaches a test process or the live API.
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          # devices-sessions-live reads session counts read-only from the same database, inside the disposable container.
+          export E2E_DB_CONTAINER=disposable-postgres E2E_DB_USER=ci_bootstrap E2E_DB_NAME="$OWNER_DB"
+          export E2E_LIVE_WORK="${RUNNER_TEMP}/e2e-live"
+          # The runner's own console output, kept so the next step can name the failed specs (spec names only).
+          bash packages/rab-e2e-testing/live/run-live.sh 2>&1 | tee "${RUNNER_TEMP}/e2e-live-runner.log"
+      - name: Name the failed specs (for the nightly issue)
+        id: failed
+        if: always()
+        run: |
+          line="$(grep -h '^\[e2e-live\] FAILED: ' "${RUNNER_TEMP}/e2e-live-runner.log" 2> /dev/null | tail -n 1 || true)"
+          # Spec file and project names only: keep letters, digits and - _ ( ) , space.
+          specs="$(printf '%s' "${line#\[e2e-live\] FAILED: }" | tr -cd 'A-Za-z0-9_(), -' | cut -c1-2000)"
+          echo "specs=${specs}" >> "$GITHUB_OUTPUT"
+      - name: Collect the live stack logs (never the seeded identities file)
+        if: always()
+        run: |
+          mkdir -p test-results/e2e-live/logs
+          cp "${RUNNER_TEMP}"/e2e-live/*.log test-results/e2e-live/logs/ 2> /dev/null || true
+          cp -r .audit/p1a-baseline test-results/e2e-live/perf-baseline 2> /dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          # One name per mode: a nightly and a labelled run never clash with each other inside one workflow run.
+          name: playwright-results-live-${{ inputs.browsers }}
+          path: test-results/e2e-live/
+          # Owner Q12 (2026-12-22): 3 days. A failed run's trace records the run's random E2E password (CI masks it in
+          # logs only); the stack it opens is torn down with the job.
+          retention-days: 3
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true

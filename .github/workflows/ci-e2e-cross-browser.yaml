@@ -1,0 +1,74 @@
+name: ci-e2e-cross-browser
+
+# The three-browser live e2e (Chromium, Firefox, WebKit) outside the required PR gate. Owner decision 2026-12-24
+# (plan §6g; SECURITY TRADE-OFF in THREAT-MODEL.md and CLAUDE.md "Required checks"): PRs run the live suite in Chromium
+# only (ci-e2e.yaml); Firefox and WebKit run on every push to main (ci-e2e.yaml), every night and before every release
+# (publish-image.yaml checks for a green three-browser run on the exact commit), and here:
+#
+#   schedule            every night at 02:17 UTC on main. A failure opens one issue labelled `e2e-cross-browser`, or
+#                       comments on the one already open, with the failed specs and a link to the run. Nothing else:
+#                       no PR, no code change.
+#   pull_request        when a PR is given the `e2e-all-browsers` label (use it for PRs that touch sign-in, cookies, the
+#                       edge Worker, file downloads, PDFs or the realtime client). Later pushes to that PR run all three
+#                       browsers in ci-e2e.yaml itself, because the label is still on it.
+#   workflow_dispatch   "Run workflow" on any branch or tag, e.g. on a release tag whose main push run was superseded.
+#
+# Not a required check: it never blocks a merge. It is a `pull_request` (not `pull_request_target`) trigger: a fork's PR
+# gets a read-only token and no secrets, and this workflow needs neither for the tests.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+concurrency:
+  # A label run is superseded only by a newer run for the SAME label on the same PR (the label name is in the group, so
+  # adding some other label never cancels it); the nightly and manual runs are never cancelled.
+  group: ci-e2e-cross-browser-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'run' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  web-live:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'e2e-all-browsers'
+    uses: ./.github/workflows/e2e-web-live.yaml
+    with:
+      browsers: all
+
+  # Nightly only. The issue is the whole output: it may not open a PR or change code. The token can write issues and
+  # nothing else (contents: read for the checkout-free gh calls; no checkout at all).
+  nightly-issue:
+    needs: web-live
+    if: always() && github.event_name == 'schedule' && needs.web-live.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FAILED_SPECS: ${{ needs.web-live.outputs.failed-specs }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      LABEL: e2e-cross-browser
+    steps:
+      - name: Open or update the one e2e-cross-browser issue
+        run: |
+          set -euo pipefail
+          # The label is created on first use (colour and description only); an existing label is left as it is.
+          gh label list --search "$LABEL" --json name --jq '.[].name' | grep -qx "$LABEL" \
+            || gh label create "$LABEL" --color B60205 --description "Nightly three-browser live e2e failed on main"
+          specs="${FAILED_SPECS:-(none named: the stack or a build step failed before or between specs; see the run)}"
+          body="$(printf 'The nightly three-browser live e2e (Chromium, Firefox, WebKit) failed on main at %s.\n\n- Run: %s\n- Failed specs: %s\n\nOpened by ci-e2e-cross-browser.yaml (owner decision 2026-12-24, plan section 6g). Close it when main is green again in all three browsers.\n' "$GITHUB_SHA" "$RUN_URL" "$specs")"
+          existing="$(gh issue list --state open --label "$LABEL" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+            echo "commented on issue #$existing" >> "$GITHUB_STEP_SUMMARY"
+          else
+            url="$(gh issue create --title "Nightly cross-browser live e2e failed on main" --label "$LABEL" --body "$body")"
+            echo "opened $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
