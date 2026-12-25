@@ -17,6 +17,13 @@ export type { Program, ParameterSpec, ParameterType } from './ast';
 
 export const LOGIC_RUNNER_CONTRACT_VERSION = '1.0.0';
 
+/**
+ * The DI token the execution module injects the runner under (`execution/services/logic-function-runner.port.ts`
+ * re-exports it). Bound once, in LogicFunctionRunnerModule, to LogicFunctionRunnerService; lives here so the runner
+ * never imports from execution.
+ */
+export const LOGIC_FUNCTION_RUNNER = Symbol('LOGIC_FUNCTION_RUNNER');
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------------------------------------------------

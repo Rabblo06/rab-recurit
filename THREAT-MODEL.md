@@ -15563,58 +15563,99 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
 
-## 2026-12-25 — Apps / New function, lane be-runner: the logic-function runner parses and interprets, it never executes code (branch feat/apps-be-runner; server only, no SQL, no DB, no new route)
+## 2026-12-25 — Faster PR checks: live e2e in Chrome only on PRs; Firefox and Safari on main, nightly, before release and on labelled PRs (plan §6g, owner decision 2026-12-24; branch ci/e2e-chrome-only-prs; CI only, no SQL)
 
-- **What:** `packages/rab-server/src/modules/logic-function/runner/**` is a tokenizer, a recursive-descent parser and
-  an allow-list tree-walking interpreter for the demo's expression language. The language has typed JSON inputs,
-  `const` bindings with destructuring, templates, arithmetic, comparisons, `?:`, `&&`/`||`/`??`, and at most one
-  `crewflow.read("<lookup>", arg)` call. Lane be-exec uses it through one Nest provider
-  (`LogicFunctionRunnerService`, exported by `LogicFunctionRunnerModule`). The contract is `runner/runner.contract.ts`.
-  Its only data access is the `ReadPort` that be-exec implements per run, bound to the verified actor and organisation.
+- **Why it is here:** it loosens what the required `ci-e2e gate` proves on a PR. The owner approved exactly this
+  loosening on 2026-12-24 and nothing else; every other check keeps its scope.
+- **Before:** every PR's `web-live` job ran the single (one-address, BUG-001) stack's journey in Chromium, Firefox,
+  WebKit and Firefox with third-party cookies blocked, and installed all three browsers.
+- **After:**
+  - PRs (`ci-e2e.yaml` → `e2e-web-live.yaml`, `browsers: chromium`): every live spec file still runs; the single stack
+    runs only its Chromium project (`live/live-specs.json` `singleProjects.chromium`) and only Chromium is installed.
+    The console and qa stacks were Chromium already. `web-mocked`, `web-isolated`, `web-ai-visual`, `spec-coverage`,
+    the `changed` filter, every `if:` and the `ci-e2e gate` (name and logic) are unchanged; the gate still reports on
+    every PR.
+  - push to `main` (`ci-e2e.yaml`), every night at 02:17 UTC and by hand (`ci-e2e-cross-browser.yaml`), and any PR
+    labelled `e2e-all-browsers` (at once when the label is added, and on every later push): all four browser projects.
+    A nightly that does not succeed (failure, timeout, cancellation) opens, or comments on, one issue labelled `e2e-cross-browser` with the failed spec names and the
+    run link; that job holds only `issues: write`, checks nothing out and never opens a PR or changes code.
+  - `publish-image.yaml` (new job `cross-browser-e2e`, required by `publish`): refuses to publish unless a successful
+    `web-live (chromium, firefox, webkit)` job ran on the exact commit, in this repository's own push-to-main,
+    nightly or manual run. Pull-request runs never count (their workflow file comes from the PR); an unreadable API
+    answer fails closed.
+  - `check-spec-coverage.mjs` (spec-coverage job) now also fails when `singleProjects.all` is not exactly the config's
+    single-* projects, when the PR mode loses its Chromium project, or when the runner or the workflows stop taking
+    the modes from that list.
 - **Actor → action → consequence considered:**
-  - A function owner (or a prompt-injected model filling tool arguments) writes source that tries to run code, such as
-    `eval`, `Function`, `import()`, `require`, `process.env`, `globalThis`, `new`, method calls, inner functions or
-    loops. → It is refused at parse time. Names it does not declare are unknown variables, and every other construct
-    is refused with a message that names it. The interpreter has no node for any of these, and a source-scan test
-    keeps eval, Function, vm, child_process, workers, fs, network and process out of the runner sources.
-  - The owner tries prototype pollution or prototype reads, such as `p.__proto__`, `p["constructor"]`, a dynamic key
-    from the input, `{"__proto__":…}` in the input JSON, `{ __proto__: x }` literals, or destructuring. → Static
-    forms are refused at parse time. A dynamic key is refused at run time with FORBIDDEN_PROPERTY. Input keys are
-    refused, and lookup-result keys are dropped. Values are null-prototype records the runner built, and only own data
-    properties are read, so accessors are refused and never invoked. Tests assert `Object.prototype` stays clean.
-  - The owner submits resource-exhaustion input: huge source, huge or deep JSON, string or structure doubling, long
-    expressions, or a lookup that never answers. → Each is bounded and gets its own code: SOURCE_TOO_LARGE (8,000 B),
-    INPUT_TOO_LARGE (8,000 B), INPUT_TOO_DEEP (16, scanned before JSON.parse), TOO_COMPLEX (220 nodes),
-    TOO_DEEP (64), STEP_LIMIT, VALUE_TOO_LARGE / OUTPUT_TOO_LARGE (32,000 B), and TIMEOUT / ABORTED (internal wall
-    time plus the caller's AbortSignal, checked on every step and raced against pending lookups; evaluation yields to
-    the event loop every 500 steps so a caller's timer fires even during pure computation). Overrides are
-    clamped to `HARD_LIMITS`, so a caller cannot loosen them.
-  - A member uses a function to read data their role does not allow. → The runner trusts no saved state: `describe`
-    and `read` are called on every run, and be-exec must re-check current permissions in both. "Unknown" and
-    "forbidden" both return READ_NOT_PERMITTED, so existence is not disclosed. Arguments must be declared parameters
-    and are type-checked. A result must be an object or a list of objects, and is projected to the lookup's declared
-    field allow-list at any depth before the
-    function sees it. A malformed spec or outcome fails closed (READ_FAILED).
-  - A read-port error or a bug leaks internals (stack, paths, connection strings) to the owner. → Any non-runner
-    error becomes INTERNAL with fixed text. A port's error message is never used. Runner messages are additionally
-    masked (paths, credential URLs, JWT, bearer and long tokens) and capped at 300 characters. `auditSummary` carries
-    counters and the error code only, never input, output, messages or lookup data.
-  - The owner silently mixes money and plain numbers, or forces rounding. → Lookup fields declared as pence become
-    integer-pence money values (`@rab/shared` money.ts). Only money ± money, money × whole number and money-to-money
-    comparisons are allowed. Division, remainder and fractional factors are refused (MONEY_ERROR), because they need a
-    rounding rule. **Flagged assumption:** no rounding rule is invented here.
-- **Not in this lane:** authentication, permission checks, rate per actor and concurrency per organisation, audit rows
-  (be-exec), storage and ownership (be-core), and escaping on render (front end).
-- **Residual:** the runner trusts be-exec to pass plain objects. A server-side `Proxy` would run its traps during the
-  copy, but user JSON from the request body is always plain. The demo's limited language means an owner cannot write
-  loops, which is deliberate.
+  - a PR that breaks sign-in, cookies or the edge Worker in Firefox or Safari only → passes its required gate and
+    merges; caught by the push-to-main run (minutes), or the nightly at the latest, and a release of that commit is
+    refused. The label exists for PRs that touch those areas.
+  - a PR author who edits `e2e-web-live.yaml` or `ci-e2e.yaml` to make its own run look three-browser → only changes
+    its own PR run, which `publish-image` never accepts; main's push run uses main's reviewed files. `.github/` is
+    CODEOWNED.
+  - a fork PR labelled `e2e-all-browsers` → `pull_request` (not `pull_request_target`): read-only token, no secrets.
+  - adding some other label → its run is skipped and, having its own concurrency group, cancels nothing.
+
+```
+SECURITY TRADE-OFF
+Decision:   Chrome-only live e2e on PRs (the single stack's Chromium project; every live spec file still runs).
+Reason:     owner decision 2026-12-24, like Twenty (its .github/workflows/ci-e2e-main.yaml and ci-main.yaml run
+            the full e2e mostly after merge): faster PR checks; Firefox and WebKit install and run on every PR cost
+            minutes on every change, most of which touch no browser-specific path.
+Risk:       a Firefox- or Safari-only break (e.g. a cookie, reload or third-party-cookie behaviour like BUG-001/BUG-013)
+            can reach main and is caught within one push or one night.
+Mitigation: three browsers on every push to main, nightly (issue labelled e2e-cross-browser on failure) and before every
+            release (publish-image refuses without a green three-browser run on that commit), plus the
+            e2e-all-browsers label for PRs touching sign-in, cookies, the edge Worker, file downloads, PDFs or the
+            realtime client.
+Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yaml pass `browsers: all` to
+            e2e-web-live.yaml for every event (one line); nothing else depends on the PR mode.
+```
+
+- **Not changed:** the five required checks' names and logic; real throttles; the seeded-users and loopback-only
+  rules; artifact retention (3 days).
 - **SQL:** none.
-- **Tests:** `runner/__tests__/runner-parse.spec.ts` (accepted forms, each unsupported construct named, signature,
-  names, crewflow.read rules, forbidden properties, every parse limit), `runner-evaluate.spec.ts` (acceptance
-  `{"hours":8,"rate":14}` → 112, demo parity, semantics, read-port arguments, projection, refusals and malformed
-  ports, money, prototype pollution, input, value, output and step limits, wall time, caller timeout, abort while
-  pending, abort mid-run, pre-aborted), `runner-security.spec.ts` (source scan and import allow-list, seeded property
-  tests, redaction, the single Nest provider).
+- **Tests:** `check-spec-coverage.mjs` (the spec-coverage job) with the browser-mode assertions above; the
+  three-browser path itself is exercised by every push to main and the nightly.
+
+## 2026-12-25 — Settings → Apps and personal logic functions ("New function"); branch feat/apps-logic-functions; SQL with the lead for review (be-core); permission rule OWNER-PENDING
+
+- **Surface (this entry is being completed as the backend lanes merge in):**
+  - Web: `features/settings/apps/**` (Apps pages, the logic-function editor). The settings sidebar gets one Apps link.
+    Workspace AI → Tools gets a "New Tool" link to `/settings/apps/custom/functions/new?from=ai`.
+  - REST (be-core): `GET/POST /rest/v1/logic-functions`, `GET/PATCH/DELETE /rest/v1/logic-functions/:id`,
+    `GET /rest/v1/apps{,/standard,/custom}`.
+  - REST (be-exec): the draft and saved test runs.
+  - Interpreter (be-runner): a small expression language. It never uses eval, Function, vm, child_process, fs,
+    network or env.
+- **Permission rule (OWNER-PENDING, built to it meanwhile):**
+  - a function is private to its owner; nobody else lists, opens, edits, tests or runs it, and another person's id
+    answers 404;
+  - the AI gates 1–6 apply to its use as an AI tool;
+  - every run re-checks the permission flag of the read lookup it uses, server-side, at run time, never at save time;
+  - no new permission flag.
+- **Client controls (none of them is a security control; the server repeats each one):**
+  - Nothing is created on load. A draft is saved only on Save, and the create/update body maps the declared fields
+    explicitly. It never carries `organisationId`, an owner or a status. Mocked e2e asserts the exact key set.
+  - Update and delete send `expectedVersion`. Delete also sends `confirm: true`.
+  - Guided lookups are offered only from the person's current permitted read tools (`GET /ai/capabilities`). Being
+    offered one is not a grant.
+  - Runner failures and output render as plain text only. An e2e test sends `<b>` in a failure message and asserts that
+    no element is created.
+  - Demo-only query parameters (`role`, `viewAs`) are never forwarded to the API (e2e asserts it). They confer nothing
+    in the real app.
+  - A malformed function id (not a UUID, or extra path segments) shows the same "does not exist, or it is not one of
+    yours" page without a request. A server 404 shows the same page, so the two cases look the same.
+- **Tests so far:**
+  - `LogicFunctionEditor.spec.tsx`: no create on load, Cancel with and without edits, name / duplicate / timeout
+    refused before any request, only the declared fields sent, the not-available state.
+  - `AppsPage.spec.tsx`: Installed, the functions list, hidden functions, malformed paths.
+  - `AiSettingsU4.spec.tsx` (+2): New Tool only when a read tool is held.
+  - `rab-e2e-testing/web/apps/apps-logic-functions.spec.ts` (mocked API): the sidebar order, New function never
+    underlined in any state, exact body keys, Cancel, timeout, plain-text runner failure, no demo parameters sent,
+    New Tool → Guided.
+  - The server abuse cases (another owner's id → 404; a revoked flag → the run is refused; no tenant context → zero
+    rows; mass-assignment → 400) are added with the backend merges.
 
 ## 2026-12-25 — Settings → Apps and New function: private logic-function storage, CRUD and the Apps inventory (owner prompt docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md; branch feat/apps-be-core; SQL pending owner review in plan-docs/apps-fn-SQL-DRAFT.md)
 
@@ -15678,6 +15719,59 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   - the changed-field diff is key-order independent.
 
   Open (owner): retention of soft-deleted rows.
+
+## 2026-12-25 — Apps / New function, lane be-runner: the logic-function runner parses and interprets, it never executes code (branch feat/apps-be-runner; server only, no SQL, no DB, no new route)
+
+- **What:** `packages/rab-server/src/modules/logic-function/runner/**` is a tokenizer, a recursive-descent parser and
+  an allow-list tree-walking interpreter for the demo's expression language. The language has typed JSON inputs,
+  `const` bindings with destructuring, templates, arithmetic, comparisons, `?:`, `&&`/`||`/`??`, and at most one
+  `crewflow.read("<lookup>", arg)` call. Lane be-exec uses it through one Nest provider
+  (`LogicFunctionRunnerService`, exported by `LogicFunctionRunnerModule`). The contract is `runner/runner.contract.ts`.
+  Its only data access is the `ReadPort` that be-exec implements per run, bound to the verified actor and organisation.
+- **Actor → action → consequence considered:**
+  - A function owner (or a prompt-injected model filling tool arguments) writes source that tries to run code, such as
+    `eval`, `Function`, `import()`, `require`, `process.env`, `globalThis`, `new`, method calls, inner functions or
+    loops. → It is refused at parse time. Names it does not declare are unknown variables, and every other construct
+    is refused with a message that names it. The interpreter has no node for any of these, and a source-scan test
+    keeps eval, Function, vm, child_process, workers, fs, network and process out of the runner sources.
+  - The owner tries prototype pollution or prototype reads, such as `p.__proto__`, `p["constructor"]`, a dynamic key
+    from the input, `{"__proto__":…}` in the input JSON, `{ __proto__: x }` literals, or destructuring. → Static
+    forms are refused at parse time. A dynamic key is refused at run time with FORBIDDEN_PROPERTY. Input keys are
+    refused, and lookup-result keys are dropped. Values are null-prototype records the runner built, and only own data
+    properties are read, so accessors are refused and never invoked. Tests assert `Object.prototype` stays clean.
+  - The owner submits resource-exhaustion input: huge source, huge or deep JSON, string or structure doubling, long
+    expressions, or a lookup that never answers. → Each is bounded and gets its own code: SOURCE_TOO_LARGE (8,000 B),
+    INPUT_TOO_LARGE (8,000 B), INPUT_TOO_DEEP (16, scanned before JSON.parse), TOO_COMPLEX (220 nodes),
+    TOO_DEEP (64), STEP_LIMIT, VALUE_TOO_LARGE / OUTPUT_TOO_LARGE (32,000 B), and TIMEOUT / ABORTED (internal wall
+    time plus the caller's AbortSignal, checked on every step and raced against pending lookups; evaluation yields to
+    the event loop every 500 steps so a caller's timer fires even during pure computation). Overrides are
+    clamped to `HARD_LIMITS`, so a caller cannot loosen them.
+  - A member uses a function to read data their role does not allow. → The runner trusts no saved state: `describe`
+    and `read` are called on every run, and be-exec must re-check current permissions in both. "Unknown" and
+    "forbidden" both return READ_NOT_PERMITTED, so existence is not disclosed. Arguments must be declared parameters
+    and are type-checked. A result must be an object or a list of objects, and is projected to the lookup's declared
+    field allow-list at any depth before the
+    function sees it. A malformed spec or outcome fails closed (READ_FAILED).
+  - A read-port error or a bug leaks internals (stack, paths, connection strings) to the owner. → Any non-runner
+    error becomes INTERNAL with fixed text. A port's error message is never used. Runner messages are additionally
+    masked (paths, credential URLs, JWT, bearer and long tokens) and capped at 300 characters. `auditSummary` carries
+    counters and the error code only, never input, output, messages or lookup data.
+  - The owner silently mixes money and plain numbers, or forces rounding. → Lookup fields declared as pence become
+    integer-pence money values (`@rab/shared` money.ts). Only money ± money, money × whole number and money-to-money
+    comparisons are allowed. Division, remainder and fractional factors are refused (MONEY_ERROR), because they need a
+    rounding rule. **Flagged assumption:** no rounding rule is invented here.
+- **Not in this lane:** authentication, permission checks, rate per actor and concurrency per organisation, audit rows
+  (be-exec), storage and ownership (be-core), and escaping on render (front end).
+- **Residual:** the runner trusts be-exec to pass plain objects. A server-side `Proxy` would run its traps during the
+  copy, but user JSON from the request body is always plain. The demo's limited language means an owner cannot write
+  loops, which is deliberate.
+- **SQL:** none.
+- **Tests:** `runner/__tests__/runner-parse.spec.ts` (accepted forms, each unsupported construct named, signature,
+  names, crewflow.read rules, forbidden properties, every parse limit), `runner-evaluate.spec.ts` (acceptance
+  `{"hours":8,"rate":14}` → 112, demo parity, semantics, read-port arguments, projection, refusals and malformed
+  ports, money, prototype pollution, input, value, output and step limits, wall time, caller timeout, abort while
+  pending, abort mid-run, pre-aborted), `runner-security.spec.ts` (source scan and import allow-list, seeded property
+  tests, redaction, the single Nest provider).
 
 ## 2026-12-25 — Apps / New function, be-exec: Test runs, the ReadPort, throttle and concurrency, audit, and saved functions as owner-private AI tools (branch feat/apps-be-exec; no SQL; module not yet wired into AppModule / WorkerModule)
 

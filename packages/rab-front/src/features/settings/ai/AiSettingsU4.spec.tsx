@@ -264,3 +264,21 @@ describe('light and dark themes', () => {
     expect(css.match(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/gi) ?? []).toEqual([]);
   });
 });
+
+describe('Apps: New Tool entry on Tools', () => {
+  it('links to the Apps function editor (Guided, from=ai) when the person holds a read tool, and writes nothing', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New Tool' });
+    expect(link).toHaveAttribute('href', '/settings/apps/custom/functions/new?from=ai');
+    expect(writes()).toEqual([]);
+  });
+  it('is not shown when the person holds no read tool', async () => {
+    const t = toolsFixture();
+    t.tools = t.tools.map((tool) => ({ ...tool, held: false }));
+    routes['get /ai/settings/tools'] = t;
+    install();
+    renderSettings('/settings/ai?tab=tools');
+    await screen.findByRole('table', { name: 'Assistant tools' });
+    expect(screen.queryByRole('link', { name: 'New Tool' })).toBeNull();
+  });
+});
