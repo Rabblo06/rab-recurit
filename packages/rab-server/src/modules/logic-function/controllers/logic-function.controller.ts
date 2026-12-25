@@ -16,7 +16,7 @@ import { LogicFunctionAccessGuard } from './logic-function-access.guard';
  * Web console only (`@ManagerApplication`). Transport only: every rule lives in LogicFunctionService, which re-checks it
  * (layer 2). Mutations are named actions (create, update, confirmed delete); there is no status field.
  * Malformed `:id` values are refused 404 by the global UuidPathParamsInterceptor (and answered 404 again by the service).
- * The test and run routes belong to modules/logic-function/execution (be-exec).
+ * The test and run routes belong to modules/logic-function/logic-function-executor (be-exec).
  */
 @Controller('rest/v1/logic-functions')
 @ManagerApplication()

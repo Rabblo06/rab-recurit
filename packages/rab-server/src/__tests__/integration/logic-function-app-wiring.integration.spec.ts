@@ -6,8 +6,8 @@ import request from 'supertest';
 import { AppModule } from '../../app.module';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
-import { LOGIC_FUNCTION_RUNNER } from '../../modules/logic-function/execution/services/logic-function-runner.port';
-import { LogicFunctionExecutorService } from '../../modules/logic-function/execution/services/logic-function-executor.service';
+import { LOGIC_FUNCTION_RUNNER } from '../../modules/logic-function/logic-function-drivers/interfaces/logic-function-runner.port';
+import { LogicFunctionExecutorService } from '../../modules/logic-function/logic-function-executor/services/logic-function-executor.service';
 import { LogicFunctionRunnerService } from '../../modules/logic-function/runner/logic-function-runner.service';
 
 /**
