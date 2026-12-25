@@ -62,7 +62,8 @@ jobs:
           set -euo pipefail
           # The label is created on first use, or its colour and description are reset (--force: idempotent).
           gh label create "$LABEL" --force --color B60205 --description "Nightly three-browser live e2e failed on main"
-          specs="${FAILED_SPECS:-(none named: the run failed outside the spec files; see the run)}"
+          specs="${FAILED_SPECS}"
+          [ -n "$specs" ] || specs='(none named: the job failed outside the spec files; see the logs)'
           body="$(printf 'The nightly three-browser live e2e (Chromium, Firefox, WebKit) failed on main at %s.\n\n- Run: %s\n- Failed specs: %s\n\nOpened by ci-e2e-cross-browser.yaml (owner decision 2026-12-24, plan section 6g). Close it when main is green again in all three browsers.\n' "$GITHUB_SHA" "$RUN_URL" "$specs")"
           existing="$(gh issue list --state open --label "$LABEL" --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
