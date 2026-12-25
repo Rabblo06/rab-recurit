@@ -29,7 +29,7 @@ const CEO = {
   applicationTarget: 'manager_web', sessionExpiresAt: '2099-01-01T00:00:00Z',
 };
 
-async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: unknown; ceo?: boolean } = {}): Promise<Api> {
+async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: unknown; ceo?: boolean; noProvider?: boolean } = {}): Promise<Api> {
   await fixtures(page);
   if (opts.ceo) await page.route('**/rest/v1/auth/me', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(CEO) }));
   const api: Api = { writes: [], requests: [] };
@@ -46,6 +46,7 @@ async function appsApi(page: Page, opts: { functions?: unknown[]; testResult?: u
     if (p === `/logic-functions/${FN_ID}`) return send(VIEW);
     if (p === '/logic-functions/test') return send(opts.testResult ?? { ok: true, value: { a: 'Alex' }, text: '{"a":"Alex"}', outputBytes: 12, durationMs: 3 });
     if (p === '/ai/capabilities') return send(LOOKUPS);
+    if (p === '/ai/availability' && opts.noProvider) return send({ available: false, reason: 'not_configured', setup: {}, message: 'not configured', limits: { maxInputChars: 4000, userRatePerMinute: 10, orgDailyTokenBudget: 200000 }, usage: null });
     if (p === '/ai/availability') return send({ available: true, reason: null, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgDailyTokenBudget: 200000 }, usage: { day: '2026-12-25', tokensUsedOrReserved: 0 } });
     if (p === '/ai/settings') return send({ features: FEATURES, limits: { maxInputChars: 4000, userRatePerMinute: 10, orgRatePerMinute: 60, userTurnsPerDay: 100, orgDailyTokenBudget: 200000, orgDailyCostCeilingMicros: 5_000_000, userDailyCostCeilingMicros: 1_000_000 } });
     if (p === '/ai/settings/tools') return send(AI_TOOLS);
@@ -112,6 +113,34 @@ test('Save sends only the declared fields, never organisationId, and opens the s
   expect([method, p]).toEqual(['POST', '/logic-functions']);
   expect(Object.keys(body as object).sort()).toEqual(['aiTool', 'description', 'guided', 'mode', 'name', 'source', 'timeoutSeconds', 'triggers']);
   expect(JSON.stringify(body)).not.toMatch(/organisationId|ownerId|status/);
+});
+
+test('Triggers: only the AI tool is live; HTTP, Cron, Database event and Workflow action are Coming soon and never saved', async ({ page }) => {
+  const api = await appsApi(page);
+  await page.goto('/settings/apps/custom/functions/new?tab=triggers');
+  await expect(page.getByRole('switch', { name: 'AI tool' })).toBeEnabled();
+  for (const label of ['HTTP', 'Cron', 'Database event', 'Workflow action']) {
+    const toggle = page.getByRole('switch', { name: `${label} (coming soon)` });
+    await expect(toggle).toBeDisabled();
+    await toggle.click({ force: true });
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await expect(page.locator('section.lf-soon', { has: toggle })).toContainText('Coming soon');
+  }
+  await page.getByRole('navigation', { name: 'Function sections' }).getByRole('button', { name: 'Test' }).click();
+  await expect(page.getByRole('button', { name: 'Fill sample input' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /HTTP sample input|Cron sample input|Database event sample input|Workflow action sample input/ })).toHaveCount(0);
+  await page.goto('/settings/apps/custom/functions/new?tab=settings');
+  await page.getByLabel('Function name').fill('shift-gross');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page).toHaveURL(new RegExp(`/settings/apps/custom/functions/${FN_ID}`));
+  const t = (api.writes[0]!.body as { triggers: Record<string, { enabled: boolean }> }).triggers;
+  expect(Object.values(t).map((x) => x.enabled)).toEqual([false, false, false, false]);
+});
+
+test('with no AI provider set up, the editor says chat cannot use the function yet', async ({ page }) => {
+  await appsApi(page, { noProvider: true });
+  await page.goto('/settings/apps/custom/functions/new?tab=triggers');
+  await expect(page.getByRole('status').filter({ hasText: "AI isn't set up yet" })).toContainText('You can still save it and run it on the Test tab.');
 });
 
 test('Cancel on an edited new function asks, then leaves without creating anything', async ({ page }) => {

@@ -118,6 +118,11 @@
 .cfa-toggle[aria-checked='true'] { background: var(--color-brand); }
 .cfa-toggle[aria-checked='true'] span { transform: translateX(8px); }
 [dir='rtl'] .cfa-toggle[aria-checked='true'] span { transform: translateX(-8px); }
+.cfa-toggle:disabled { cursor: not-allowed; opacity: 0.5; }
+/* Owner decision 2026-12-25: workflow triggers are shown greyed out with a "Coming soon" label and do nothing. */
+.lf-soon h3, .lf-soon > p { color: var(--cfa-muted); }
+.cfa-soon { display: inline-block; margin-inline-start: 6px; padding: 1px 6px; border: 1px solid var(--cfa-line); border-radius: 4px; background: var(--cfa-control); color: var(--cfa-sub); font-size: 11px; font-weight: 500; vertical-align: middle; }
+.cfa-provider-missing { margin: 8px 0 0; font-size: 12px; color: var(--cfa-orange); }
 .cfa-toggle:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
 
 /* Editor forms. */

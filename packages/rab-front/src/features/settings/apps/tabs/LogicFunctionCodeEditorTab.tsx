@@ -20,6 +20,7 @@ export function LogicFunctionCodeEditorTab({
   name,
   update,
   setOutput,
+  providerNote,
 }: {
   draft: LogicFunctionDraft;
   mode: ReactNode;
@@ -34,6 +35,7 @@ export function LogicFunctionCodeEditorTab({
   name: string;
   update: (patch: Partial<LogicFunctionDraft>) => void;
   setOutput: (v: string) => void;
+  providerNote: ReactNode;
 }) {
   return (
     (draft.mode === 'guided' ? (
@@ -91,6 +93,7 @@ export function LogicFunctionCodeEditorTab({
             {draft.aiTool.enabled ? `After saving, ask the assistant to use “${name || 'your function'}” in chat.` : 'Use the Test tab to run this function.'} {lookup?.summary}
           </p>
           <p>Save keeps the version you last selected: saving in Guided keeps the lookup and drops the index.ts code.</p>
+          {draft.aiTool.enabled && providerNote}
         </div>
       </AppsSection>
     ) : (

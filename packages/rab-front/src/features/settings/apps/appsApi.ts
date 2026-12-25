@@ -10,6 +10,7 @@ import type {
   PermittedLookup,
 } from './types/appsTypes';
 import { GUIDED_LOOKUPS } from './constants/appsConstants';
+import { defaultTriggers } from './utils/logicFunctionDraft';
 
 /**
  * Settings → Apps REST client (`rest/v1`, the base the shared client adds). Identity, organisation and workspace come
@@ -23,9 +24,13 @@ export const appsKeys = {
   functions: () => ['apps', 'functions'] as const,
   function: (id: string) => ['apps', 'function', id] as const,
   lookups: () => ['apps', 'lookups'] as const,
+  aiAvailability: () => ['apps', 'ai-availability'] as const,
 };
 
 const enc = encodeURIComponent;
+
+/** The one field of `GET /ai/availability` the editor reads: whether chat can use a saved function right now. */
+export type AppsAiAvailability = { available: boolean; reason: string | null };
 
 /** Maps the editor draft onto exactly the create/update body fields (never a spread of client state). */
 function body(draft: LogicFunctionDraft) {
@@ -36,7 +41,9 @@ function body(draft: LogicFunctionDraft) {
     mode: draft.mode,
     source: draft.mode === 'code' ? draft.source : '',
     guided: draft.mode === 'guided' ? draft.guided : null,
-    triggers: draft.triggers,
+    // Owner decision 2026-12-25: HTTP, Cron, Database event and Workflow action are "Coming soon". Nothing about them is
+    // saved, whatever the draft holds: every manual trigger is sent switched off with its defaults.
+    triggers: defaultTriggers(),
     aiTool: draft.aiTool,
   };
 }
@@ -73,4 +80,9 @@ export const appsApi = {
    */
   lookups: async (): Promise<PermittedLookup[]> =>
     ((await api.get<{ tools: PermittedLookup[] }>('/ai/capabilities')).data.tools ?? []).filter((t) => t.name in GUIDED_LOOKUPS),
+  /** Whether the assistant can run at all (a provider key and a model). Test runs on the Test tab never need it. */
+  aiAvailability: async (): Promise<AppsAiAvailability> => {
+    const d = (await api.get<{ available?: unknown; reason?: unknown }>('/ai/availability')).data;
+    return { available: d.available === true, reason: typeof d.reason === 'string' ? d.reason : null };
+  },
 };

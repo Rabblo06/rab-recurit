@@ -11,6 +11,7 @@ export const TABS: Array<[LogicFunctionEditorTab, string, typeof IconCode]> = [
   ['test', 'Test', IconPlayerPlay],
   ['triggers', 'Triggers', IconBolt],
 ];
+/** Only the AI tool is live; the other four are "Coming soon" (owner decision 2026-12-25): no switch, nothing saved. */
 export const TRIGGER_ROWS: Array<[LogicFunctionTriggerKey, string, string]> = [
   ['http', 'HTTP', 'Run the function when a request reaches a URL.'],
   ['cron', 'Cron', 'Run the function at regular intervals.'],
@@ -18,7 +19,6 @@ export const TRIGGER_ROWS: Array<[LogicFunctionTriggerKey, string, string]> = [
   ['ai', 'AI tool', 'Let the assistant use this function in chat.'],
   ['workflow', 'Workflow action', 'Use the function as a step in a workflow.'],
 ];
-export const DATABASE_OBJECTS = ['Shifts', 'Offers', 'Venues', 'Attendance', 'Payroll'];
 
 export const STARTER = `export const main = async (params: {
   a: string;

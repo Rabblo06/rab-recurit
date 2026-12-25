@@ -35,7 +35,70 @@ beforeEach(() => {
   api.get.mockImplementation(async (url: string) => {
     if (url === '/logic-functions') return { data: { items: [{ id: 'a', name: 'new-tool' }] } };
     if (url === '/ai/capabilities') return { data: LOOKUPS };
+    if (url === '/ai/availability') return { data: { available: true, reason: null } };
     throw new Error(`unexpected GET ${url}`);
+  });
+});
+
+const notConfigured = () => {
+  const base = api.get.getMockImplementation()!;
+  api.get.mockImplementation(async (url: string) => (url === '/ai/availability' ? { data: { available: false, reason: 'not_configured' } } : base(url)));
+};
+
+describe('Triggers: AI tool live, workflow triggers "Coming soon" (owner decision 2026-12-25)', () => {
+  const SOON = ['HTTP', 'Cron', 'Database event', 'Workflow action'];
+
+  it('shows the four workflow triggers greyed out with a disabled switch that cannot be turned on', async () => {
+    mount('/settings/apps/custom/functions/new?tab=triggers');
+    for (const label of SOON) {
+      const toggle = await screen.findByRole('switch', { name: `${label} (coming soon)` });
+      expect(toggle).toBeDisabled();
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-checked', 'false');
+      expect(toggle.closest('section')).toHaveAttribute('aria-disabled', 'true');
+      expect(toggle.closest('section')).toHaveTextContent('Coming soon');
+    }
+    expect(screen.queryByLabelText('Expression')).toBeNull();
+    expect(screen.queryByText('Method')).toBeNull();
+  });
+
+  it('keeps the AI tool switch working and lists its parameters', async () => {
+    mount('/settings/apps/custom/functions/new?tab=triggers');
+    const ai = await screen.findByRole('switch', { name: 'AI tool' });
+    expect(ai).toBeEnabled();
+    expect(ai).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('a')).toBeInTheDocument();
+    expect(screen.getByText('number')).toBeInTheDocument();
+    fireEvent.click(ai);
+    expect(ai).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('saves every manual trigger switched off', async () => {
+    api.post.mockResolvedValue({ data: { id: '0b8f2f8e-8a4e-4c51-9d55-0d1d2b0c7a11', aiTool: { enabled: true } } });
+    mount();
+    fireEvent.change(await screen.findByLabelText('Function name'), { target: { value: 'shift-gross' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+    const sent = api.post.mock.calls[0]![1];
+    expect([sent.triggers.http.enabled, sent.triggers.cron.enabled, sent.triggers.database.enabled, sent.triggers.workflow.enabled]).toEqual([false, false, false, false]);
+    expect(sent.aiTool.enabled).toBe(true);
+  });
+
+  it('offers no sample-input button for a workflow trigger', async () => {
+    mount('/settings/apps/custom/functions/new?tab=test');
+    expect(await screen.findByRole('button', { name: 'Fill sample input' })).toBeInTheDocument();
+    for (const label of SOON) expect(screen.queryByRole('button', { name: `${label} sample input` })).toBeNull();
+  });
+
+  it('says so truthfully when no AI provider is set up, and not otherwise', async () => {
+    const { unmount } = mount('/settings/apps/custom/functions/new?tab=triggers');
+    await screen.findByRole('switch', { name: 'AI tool' });
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('/ai/availability'));
+    expect(screen.queryByText(/AI isn't set up yet/)).toBeNull();
+    unmount();
+    notConfigured();
+    mount('/settings/apps/custom/functions/new?tab=triggers');
+    expect(await screen.findByText(/AI isn't set up yet/)).toHaveTextContent('You can still save it and run it on the Test tab.');
   });
 });
 

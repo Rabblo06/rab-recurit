@@ -2,7 +2,7 @@ import { LOGIC_FUNCTION_LIMITS } from '../constants/appsConstants';
 import { STARTER } from '../constants/logicFunctionEditorConstants';
 import type { LogicFunctionAiParameter, LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionTriggers, LogicFunctionView } from '../types/appsTypes';
 
-/** A fresh copy of the default triggers for every new draft (all off). */
+/** The only manual-trigger state the client holds or sends: all off (they are "Coming soon"). */
 export const defaultTriggers = (): LogicFunctionTriggers => ({
   http: { enabled: false, method: 'POST', path: '/my-function', requireAuth: true },
   cron: { enabled: false, expression: '0 9 * * *' },
@@ -59,7 +59,8 @@ export function fromView(v: LogicFunctionView, lookup: string | null): LogicFunc
     mode: v.mode,
     source: v.source || STARTER,
     guided: v.guided ?? { lookup: lookup ?? '', dateFilter: 'today', nameFilter: null, limit: LOGIC_FUNCTION_LIMITS.guidedResultLimitMax },
-    triggers: v.triggers,
+    // A manual trigger saved before "Coming soon" is shown off and saved off: none of them ever runs.
+    triggers: defaultTriggers(),
     aiTool: v.aiTool,
   };
 }

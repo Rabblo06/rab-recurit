@@ -15820,3 +15820,23 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
     - static inert-trigger and fence checks;
     - the existing registry spec.
   - `logic-function-execution.integration.spec.ts`: real RLS and Redis. Cross-organisation and colleague rows never return, a flag revoked between runs, the organisation switch off on an open editor, a foreign session, and the audit row holding metadata only. It is written but not yet run, because local DB runs are not approved.
+
+## 2026-12-25 — Apps / New function, front end follow-up: owner decisions applied (permission rule OWNER-APPROVED; workflow triggers "Coming soon"; branch feat/apps-logic-functions; front end only, no SQL)
+
+Follows the front-end entry "Settings → Apps and personal logic functions" above. Two owner decisions, 2026-12-25 12:50, apply.
+
+- **Permission rule: OWNER-APPROVED.**
+  - A function is private to its owner.
+  - Create, Test and run use the existing Workspace AI access: CEO or current Initial Manager, AI on for the platform and the organisation.
+  - Every run rechecks the flag behind its lookup.
+  - No new flag.
+  - New: when the owner is removed or loses that access, their functions stop running and leave the AI tools immediately. Records are kept for audit and never deleted automatically. This is enforced on the server (be-core / be-exec entries). The client only shows what the server returns.
+- **Workflow triggers are "Coming soon".** HTTP, Cron, Database event and Workflow action render greyed out, with a disabled switch, no fields and no sample-input button.
+  - Threat: a client that still offered them could save a trigger configuration the platform never runs, or that a later server change starts running without review.
+  - Control: the client never sends one. `appsApi.body()` always sends every manual trigger switched off with its defaults, whatever the draft holds. A function loaded with a manual trigger already on is shown off and saved off.
+  - The server stays the authority: be-exec registers no route, schedule, listener or queue processor for them (`logic-function-execution-inert-triggers.spec.ts`).
+  - Tests: `LogicFunctionEditor.spec.tsx` covers the switches disabled, no sample buttons, and a save with all four off. e2e `web/apps/apps-logic-functions.spec.ts` covers the same in Chromium.
+- **Missing provider.** When `GET /ai/availability` reports `not_configured`, the editor says chat cannot use the function yet and that Test still works.
+  - Threat: promising chat use that cannot happen.
+  - The availability read carries no secret. The client reads only `available` and `reason`.
+- **Layout.** The Apps feature folder now follows Twenty's layout: components/, constants/, types/, utils/ and tabs/, as moves and renames only (commit cfa76fe1f). Import boundaries are unchanged, and no feature imports another.

@@ -7,13 +7,13 @@ import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { getApiErrorCode } from '../../../shared/lib/apiError';
 import { AppsShell, FunctionUnavailable } from './components/AppsChrome';
 import { appsApi, appsKeys } from './appsApi';
-import { GUIDED_LOOKUPS, LOGIC_FUNCTION_CRON_PATTERN, LOGIC_FUNCTION_HTTP_PATH_PATTERN, LOGIC_FUNCTION_LIMITS, LOGIC_FUNCTION_NAME_PATTERN } from './constants/appsConstants';
+import { GUIDED_LOOKUPS, LOGIC_FUNCTION_LIMITS, LOGIC_FUNCTION_NAME_PATTERN } from './constants/appsConstants';
 import { AI_TOOLS, EDITOR_LINKS, LIST, TABS, TRIGGER_ROWS } from './constants/logicFunctionEditorConstants';
 import { LogicFunctionCodeEditorTab } from './tabs/LogicFunctionCodeEditorTab';
 import { LogicFunctionSettingsTab } from './tabs/LogicFunctionSettingsTab';
 import { LogicFunctionTestTab } from './tabs/LogicFunctionTestTab';
 import { LogicFunctionTriggersTab } from './tabs/LogicFunctionTriggersTab';
-import type { LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionProblem, LogicFunctionTriggerKey, LogicFunctionTriggers, LogicFunctionView, PermittedLookup } from './types/appsTypes';
+import type { LogicFunctionDraft, LogicFunctionEditorTab, LogicFunctionProblem, LogicFunctionTriggerKey, LogicFunctionView, PermittedLookup } from './types/appsTypes';
 import { declaredParameters, emptyDraft, fromView, nextName, sampleValue, tabOf } from './utils/logicFunctionDraft';
 import { logicFunctionToolName } from './utils/logicFunctionToolName';
 import { useUnsavedGuard } from './utils/useUnsavedGuard';
@@ -111,7 +111,7 @@ function Editor({
     setError('');
     setProblems([]);
   };
-  const updateTriggers = (patch: Partial<LogicFunctionTriggers>) => update({ triggers: { ...draft.triggers, ...patch } });
+  const aiAvailability = useQuery({ queryKey: appsKeys.aiAvailability(), queryFn: appsApi.aiAvailability, staleTime: 60_000, retry: false, meta: { silent: true } });
   const lookup = lookups.find((l) => l.name === draft.guided?.lookup);
   const lookupSpec = lookup ? GUIDED_LOOKUPS[lookup.name] : undefined;
   const name = draft.name.trim();
@@ -138,14 +138,6 @@ function Editor({
     if (!Number.isInteger(t) || t < LOGIC_FUNCTION_LIMITS.timeoutMinSeconds || t > LOGIC_FUNCTION_LIMITS.timeoutMaxSeconds) {
       setError('Set the timeout to a whole number between 1 and 900 seconds.');
       return 'settings';
-    }
-    if (draft.triggers.http.enabled && !LOGIC_FUNCTION_HTTP_PATH_PATTERN.test(draft.triggers.http.path)) {
-      setError('Enter a path such as /my-function.');
-      return 'triggers';
-    }
-    if (draft.triggers.cron.enabled && !LOGIC_FUNCTION_CRON_PATTERN.test(draft.triggers.cron.expression.trim())) {
-      setError('Use a five-field cron expression.');
-      return 'triggers';
     }
     if (draft.mode === 'guided' && !lookup) {
       setError('Choose a lookup available to your role.');
@@ -247,8 +239,9 @@ function Editor({
     else baseline.current = JSON.stringify(draft);
   };
 
-  const enabledTriggers = TRIGGER_ROWS.filter(([k]) => (k === 'ai' ? draft.aiTool.enabled : draft.triggers[k].enabled));
-  function sample(key: LogicFunctionTriggerKey | 'manual') {
+  // Sample buttons exist for the AI tool only: the "Coming soon" triggers have none (owner decision 2026-12-25).
+  const enabledTriggers = TRIGGER_ROWS.filter(([k]) => k === 'ai' && draft.aiTool.enabled);
+  function sample(_key: LogicFunctionTriggerKey | 'manual') {
     if (draft.mode === 'guided') {
       // A guided run takes only `date` and `name` (strings) for this run; nothing else.
       setInput(JSON.stringify({ date: draft.guided?.dateFilter ?? 'today' }, null, 2));
@@ -257,13 +250,6 @@ function Editor({
       return;
     }
     const data: Record<string, unknown> = Object.fromEntries(parameters.map((p) => [p.name, sampleValue(p)]));
-    if (key === 'http') Object.assign(data, { method: draft.triggers.http.method, path: draft.triggers.http.path, body: {} });
-    if (key === 'cron') data.scheduledAt = new Date().toISOString();
-    if (key === 'database') {
-      const ev = draft.triggers.database.event;
-      Object.assign(data, { object: draft.triggers.database.object, event: ev, before: ev === 'created' ? null : {}, after: ev === 'deleted' ? null : {} });
-    }
-    if (key === 'workflow') data.step = 'Manual test';
     setInput(JSON.stringify(data, null, 2));
     setError('');
     setOutput('');
@@ -324,6 +310,12 @@ function Editor({
   const guided = draft.guided!;
   const setGuided = (patch: Partial<typeof guided>) => update({ guided: { ...guided, ...patch } });
   const toolName = logicFunctionToolName(LOGIC_FUNCTION_NAME_PATTERN.test(name) ? name : 'my-function');
+  // Truthful about the provider: without one the assistant cannot run, so chat use is not promised (Test still works).
+  const providerNote = aiAvailability.data?.available === false && aiAvailability.data.reason === 'not_configured' && (
+    <p className="cfa-provider-missing" role="status">
+      AI isn't set up yet: a platform admin needs to add a provider key before the assistant can use this function in chat. You can still save it and run it on the Test tab.
+    </p>
+  );
 
   return (
     <AppsShell title={title} Icon={IconCode} links={EDITOR_LINKS} actions={actions} tabs={tabs}>
@@ -342,11 +334,11 @@ function Editor({
         )}
 
         {tab === 'editor' && (
-          <LogicFunctionCodeEditorTab draft={draft} mode={mode} testButton={testButton} nameInput={nameInput} lookup={lookup} lookupSpec={lookupSpec} lookups={lookups} lookupsFailed={lookupsFailed} guided={guided} setGuided={setGuided} name={name} update={update} setOutput={setOutput} />
+          <LogicFunctionCodeEditorTab draft={draft} mode={mode} testButton={testButton} nameInput={nameInput} lookup={lookup} lookupSpec={lookupSpec} lookups={lookups} lookupsFailed={lookupsFailed} guided={guided} setGuided={setGuided} name={name} update={update} setOutput={setOutput} providerNote={providerNote} />
         )}
         {tab === 'settings' && <LogicFunctionSettingsTab nameInput={nameInput} draft={draft} update={update} timeoutText={timeoutText} setTimeoutText={setTimeoutText} saved={saved} busy={busy} setConfirmDelete={setConfirmDelete} />}
         {tab === 'test' && <LogicFunctionTestTab enabledTriggers={enabledTriggers} sample={sample} input={input} setInput={setInput} setError={setError} setOutput={setOutput} run={run} output={output} />}
-        {tab === 'triggers' && <LogicFunctionTriggersTab draft={draft} update={update} updateTriggers={updateTriggers} parameters={parameters} toolName={toolName} />}
+        {tab === 'triggers' && <LogicFunctionTriggersTab draft={draft} update={update} parameters={parameters} toolName={toolName} providerNote={providerNote} />}
       </div>
       <ConfirmDialog
         open={confirmDelete}
