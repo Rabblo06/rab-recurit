@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { forbiddenRuntimeEnvNames, forbiddenRuntimeEnvPrefixes, NEVER_IN_RUNTIME_ENV, runtimeEnvRefusal } from './never-in-runtime-env';
+import { forbiddenRuntimeEnvNames, NEVER_IN_RUNTIME_ENV, retiredRuntimeEnvNames, retiredRuntimeEnvWarning, runtimeEnvRefusal } from './never-in-runtime-env';
 import { resolveRuntimeDatabase, RuntimeDbError } from './runtime-database-guard';
 
 /**
@@ -78,23 +78,23 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     expect(prestartNames()).toContain('HWS_RUNTIME_ENABLED');
   });
 
-  it('Part C4: the retired WORKSPACE_PROVISIONER_INTERVAL_SECONDS refuses to start the API, the Worker and the provisioner, whatever its value, naming the variable only; api-prestart.sh refuses it too', () => {
+  it('one-URL plan §3.4: the retired WORKSPACE_PROVISIONER_INTERVAL_SECONDS no longer refuses a start; it is ignored and named in ONE warning (never its value); api-prestart.sh no longer refuses it', () => {
     for (const processName of ['api', 'worker', 'provisioner'] as const) {
-      expect(forbiddenRuntimeEnvNames(processName)).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+      expect(forbiddenRuntimeEnvNames(processName)).not.toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
       for (const value of ['300', '5', '3600', 'S3cret']) {
         for (const env of [{ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }]) {
-          const refusal = runtimeEnvRefusal(env, processName);
-          expect(refusal?.name).toBe('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
-          expect(refusal?.why).toMatch(/retired Worker provisioning sweep interval.*built only on the server.*Remove it/);
-          expect(refusal?.why).not.toContain(value);
+          expect(runtimeEnvRefusal(env, processName)).toBeNull();
+          const warning = retiredRuntimeEnvWarning(env, processName);
+          expect(warning).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+          expect(warning).not.toContain(value);
         }
       }
-      expect(runtimeEnvRefusal({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '' }, processName)).toBeNull();
+      expect(retiredRuntimeEnvWarning({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: ' ' }, processName)).toBeNull();
     }
-    expect(() =>
-      resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: 'S3cret' }, dotenvValues: {} }),
-    ).toThrow(/WORKSPACE_PROVISIONER_INTERVAL_SECONDS is present in the worker process's environment\. It is the retired Worker provisioning sweep interval.*Refusing to start\./);
-    expect(prestartNames()).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+    expect(
+      resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: 'S3cret' }, dotenvValues: {} }).classification,
+    ).toBe('LOCAL');
+    expect(prestartNames()).not.toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
   });
 
   it('first platform admin at boot (2026-11-19): BOOTSTRAP_ADMIN_PASSWORD is refused in every runtime process by both enforcers; the five inputs rab-api reads are not', () => {
@@ -245,17 +245,34 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     }
   });
 
-  it('owner-login architecture: CREWFLOW_PROVISIONER_* is refused on the API and the Worker by prefix (deterministic, blank = absent), and api-prestart.sh has the same prefixes', () => {
-    expect(forbiddenRuntimeEnvPrefixes('api')).toEqual(['CREWFLOW_PROVISIONER_']);
-    expect(sorted(prestartPrefixes())).toEqual(sorted(forbiddenRuntimeEnvPrefixes('api')));
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'false', CREWFLOW_PROVISIONER_A: 'x' }, 'api')?.name).toBe('CREWFLOW_PROVISIONER_A');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true' }, 'api')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: ' ' }, 'api')).toBeNull();
-    // T4: the Worker provisions in-process, always, so it refuses every CREWFLOW_PROVISIONER_* name too; the superseded
-    // provisioner child legitimately receives its switch.
-    expect(forbiddenRuntimeEnvPrefixes('worker')).toEqual(['CREWFLOW_PROVISIONER_']);
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'false' }, 'worker')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true' }, 'provisioner')).toBeNull();
+  it('one-URL plan §3.4: CREWFLOW_PROVISIONER_* switches are ignored with ONE sorted warning line (names only), never a refusal; api-prestart.sh has no prefix loop any more', () => {
+    expect(prestartPrefixes()).toEqual([]);
+    for (const processName of ['api', 'worker'] as const) {
+      const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_A: 'S3cret-value', WORKER_PROVISIONER_CONNECTIONS: '2' };
+      expect(runtimeEnvRefusal(env, processName)).toBeNull();
+      const warning = retiredRuntimeEnvWarning(env, processName)!;
+      expect(warning).toContain(`the ${processName} process ignores CREWFLOW_PROVISIONER_A, CREWFLOW_PROVISIONER_ENABLED, WORKER_PROVISIONER_CONNECTIONS:`);
+      expect(warning).not.toContain('S3cret-value');
+      expect(warning).not.toContain('true');
+      expect(retiredRuntimeEnvWarning({ CREWFLOW_PROVISIONER_ENABLED: ' ' }, processName)).toBeNull();
+      expect(retiredRuntimeEnvWarning({}, processName)).toBeNull();
+    }
+    expect(retiredRuntimeEnvNames({ CREWFLOW_PROVISIONER_ENABLED: 'false', OTHER: 'x' })).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+  });
+
+  it('DENIAL (H43 pending, lead decision 2026-12-25): the provisioner CREDENTIAL is still refused, never downgraded to a warning, and never named in the warning', () => {
+    const url = 'postgres://crewflow:S3cret-PW-do-not-print@db:5432/crewflow';
+    for (const processName of ['api', 'worker'] as const) {
+      const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_DATABASE_URL: url, CREWFLOW_PROVISIONER_ENABLED: 'true' };
+      const refusal = runtimeEnvRefusal(env, processName);
+      expect(refusal?.name).toBe('CREWFLOW_PROVISIONER_DATABASE_URL');
+      expect(refusal?.why).not.toContain('S3cret-PW-do-not-print');
+      expect(retiredRuntimeEnvNames(env)).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+      expect(() => resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_DATABASE_URL: url }, dotenvValues: {} })).toThrow(
+        /^CREWFLOW_PROVISIONER_DATABASE_URL is present in the .* process's environment\. .*Refusing to start\.$/,
+      );
+    }
+    expect(prestartNames()).toContain('CREWFLOW_PROVISIONER_DATABASE_URL');
   });
 
   it('L-4 follow-up: the image enforcer stays strict BY NAME (DB_TARGET included); it never sees a developer .env', () => {

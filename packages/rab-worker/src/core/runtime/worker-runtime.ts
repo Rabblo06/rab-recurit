@@ -77,10 +77,10 @@ export interface WorkerRuntimeOptions {
    */
   statsWrite?: 'whole' | 'fields';
   /**
-   * Mirror ONLY each loop's own lastRunAt/failures fields (never `startedAt`) into this second hash. The provisioner uses it
-   * to keep writing `lastWorkspaceProvisioningAt` & co. into `rab:worker:stats` for existing readers (E2E 5.3, Admin queue
-   * health) while its own full stats — including ITS `startedAt` — live in its own hash (owner-approved fix: the provisioner
-   * no longer overwrites the jobs process's `startedAt`).
+   * Mirror ONLY each loop's own lastRunAt/failures fields (never `startedAt`) into this second hash. The daily workspace
+   * checks use it to keep their loop fields in `rab:worker:stats` for existing readers (E2E 5.3, Admin queue health) while
+   * their own full stats — including THEIR `startedAt` — live in their own hash (owner-approved fix from the retired
+   * provisioner: never overwrite the jobs process's `startedAt`).
    */
   mirrorKey?: string;
   /** Hash the per-loop duration summary is written to (M1). Unset → metrics are kept and logged, never written. */
@@ -104,7 +104,7 @@ export interface WorkerRuntimeOptions {
    * (ran, idle, failed, skipped because still running or locked elsewhere) — HSETs field `<metricKey>` = epoch ms on this
    * hash (7-day TTL, refreshed). Unlike `last<Loop>At` (stamped only when a cycle did real work), a stale field here means
    * the TRIGGER stopped (a lost scheduler, a stuck timer, no live Worker), which an alert can detect. Best-effort, never
-   * blocks a cycle, never written in shutdown. Unset (default, and the provisioner) → nothing is written.
+   * blocks a cycle, never written in shutdown. Unset (default, and the daily workspace checks) → nothing is written.
    */
   ticksKey?: string;
   /** TTL of `ticksKey` (refreshed on each write). Default 7 days. */

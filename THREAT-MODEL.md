@@ -15562,3 +15562,43 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   socket before the response ends, a clean end of stream, about 500 ms apart, each keep-alive socket closed with it), `realtime-shutdown-drain.integration.spec.ts` (whole app, real PostgreSQL and Redis, main.ts wiring:
   four streams end about 500 ms apart, each with `: reconnect` last; a late connection is refused; the app closes and
   the signal is re-raised).
+
+## 2026-12-25 — One-URL plan, Stream 2 PR 2: provisioner leftovers removed (code only); retired provisioner switches are ignored with one warning (branch s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the Worker has not provisioned since Part C4 (2026-12-11); this removes what was left of it in code.
+  - `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`, `CREWFLOW_PROVISIONER_ENABLED` and any other `CREWFLOW_PROVISIONER_*` switch
+    no longer refuse an API or Worker start (`never-in-runtime-env.ts`, `api-prestart.sh`). Nothing reads them; the API
+    and the Worker log ONE warning line naming them, once per process, names only (`retiredRuntimeEnvWarning`,
+    `runtime-database-guard.ts`). Owner plan §3.4.
+  - The Redis keys `rab:workspace-provisioner:{heartbeat,stats,cycle-durations}` are renamed
+    `rab:workspace-daily-checks:*` (their only writer is the drift / core-orphan daily-check runtime). The Admin health
+    card keeps its API key `provisioner` until rab-front renames it.
+  - The Worker health check is jobs-only; `CREWFLOW_PROVISIONER_ENABLED` is ignored by it. The compose files keep the
+    `env CREWFLOW_PROVISIONER_ENABLED=false` prefix on the check command for now: the pinned older image's copy of the
+    script still needs it.
+  - `WORKER_PROVISIONER_CONNECTIONS` (a code constant) is renamed `WORKER_DAILY_CHECK_CONNECTIONS`, value unchanged (2):
+    the drift and core-orphan clients are real connections and can overlap, so the connection budget does not shrink.
+- **SECURITY TRADE-OFF (owner plan §3.4; H43 pending):**
+  ```
+  Decision:   Retired provisioner SWITCHES and TIMINGS are ignored with one warning instead of refusing the start.
+  Reason:     Owner decision 2026-12-23: an old setting left in someone's environment must never crash a deploy.
+  Risk:       A start no longer fails closed on a stale provisioner switch. Nothing reads these names, so no code path
+              changes; the only loss is the "configured for a mode that no longer exists" signal, now a warning line.
+  Kept:       CREWFLOW_PROVISIONER_DATABASE_URL (a database CREDENTIAL) is still REFUSED in-process and by api-prestart.sh
+              (Phase B P7: no unused credential in a long-running process). Lead decision 2026-12-25 until the owner
+              answers H43. The image entrypoints also still refuse any other variable holding a postgres:// URL.
+              HWS_RUNTIME_ENABLED is unchanged (still refused).
+  Reversal:   Put WORKSPACE_PROVISIONER_INTERVAL_SECONDS back in NEVER_IN_RUNTIME_ENV and the CREWFLOW_PROVISIONER_ prefix
+              back in the refusal list and the api-prestart.sh loops.
+  ```
+- **Actor → action → consequence considered:** an operator who left `CREWFLOW_PROVISIONER_ENABLED=true` in OpenShip →
+  the API and the Worker start and log one warning naming it (before: exit 64). Someone who sets
+  `CREWFLOW_PROVISIONER_DATABASE_URL` → still refused (64), value never shown. A warning line never carries a value
+  (tested with a secret-looking value).
+- **SQL:** none.
+- **Tests:** `never-in-runtime-env.spec.ts` (warn, not refuse, for the interval and every `CREWFLOW_PROVISIONER_*`
+  switch in production and development; one sorted line, no value; DENIAL: the credential is still refused, in-process
+  and by api-prestart.sh), `runtime-database-guard.spec.ts`, `workspace-daily-checks.loops.spec.ts` (Worker side, plus
+  the credential denial), `run-prestart-shell-tests.cjs` (case 3r: the image entrypoint starts with the retired
+  switches set; the credential stays in the refused list), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
+  `worker-runtime.spec.ts`.

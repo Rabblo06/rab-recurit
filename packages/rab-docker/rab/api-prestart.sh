@@ -237,11 +237,9 @@ for name in HWS_RUNTIME_ENABLED; do
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired HWS runtime switch (one schema per workspace is the only mode; any value, true included, is refused). Remove it."; fi
 done
-# Part C4: the retired Worker provisioning sweep interval. Workspace schemas are built only on the server; any value is refused.
-for name in WORKSPACE_PROVISIONER_INTERVAL_SECONDS; do
-  eval "value=\${$name:-}"
-  if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired Worker provisioning sweep interval (workspace schemas are built only on the server). Remove it."; fi
-done
+# One-URL plan §3.4 (Stream 2): the retired provisioner switches and timings (WORKSPACE_PROVISIONER_INTERVAL_SECONDS,
+# CREWFLOW_PROVISIONER_* except the credential CREWFLOW_PROVISIONER_DATABASE_URL, which the first loop still refuses) are
+# no longer refused here. main.js ignores them and logs one warning (never-in-runtime-env.ts retiredRuntimeEnvWarning).
 # Owner-login architecture: ONE database URL (PG_DATABASE_URL). Legacy and second database URLs and role passwords never
 # belong here. (The removed CREWFLOW_DB_MODE is refused above by the runtime-db-config copy, with its own message.)
 for name in DATABASE_URL DATABASE_DIRECT_URL PG_DATABASE_REPLICA_URL PG_WORKER_DATABASE_URL CREWFLOW_WORKER_BOOTSTRAP_PASSWORD \
@@ -270,12 +268,6 @@ done
 # only; the value is never printed.
 for forbidden in $(crewflow_db_url_names); do
   refuse "$forbidden holds a PostgreSQL URL or a libpq password DSN: no database credential ever reaches the api service (the api service holds exactly one, PG_DATABASE_URL, the crewflow_owner URL; an admin URL belongs to db-setup's PG_ADMIN_URL only). Value not shown."
-done
-# Name prefixes — a literal copy of forbiddenRuntimeEnvPrefixes('api'): the separate provisioner's settings never belong here.
-for prefix in CREWFLOW_PROVISIONER_; do
-  for forbidden in $(env | sed -n "s/^\(${prefix}[A-Za-z0-9_]*\)=..*/\1/p" | sort); do
-    refuse "$forbidden must never be set on the api service: workspace provisioning runs inside the Worker on the one owner login."
-  done
 done
 
 # Docker hardening H6: the container isolation this process actually received, compared with what
