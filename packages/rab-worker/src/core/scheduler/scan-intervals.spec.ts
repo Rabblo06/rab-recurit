@@ -41,7 +41,7 @@ describe('Phase A scan interval settings', () => {
     // Phase B P8 (owner decision C): the one constant is the daily counts-only provisioning health alert. Making it an env
     // setting needs a WORKER_*_INTERVAL_SECONDS key in the environment layer (coordinator-owned; flagged, not done here).
     expect(SCAN_JOBS.filter((d) => d.interval.kind === 'constant').map((d) => [d.jobName, d.interval])).toEqual([
-      ['workspace-provisioning-health', { kind: 'constant', ms: 86_400_000 }],
+      ['workspace-setup-health', { kind: 'constant', ms: 86_400_000 }],
     ]);
     const keys = secondsDefs.map((d) => (d.interval as { key: string }).key);
     expect(new Set(keys).size).toBe(19);
@@ -146,7 +146,7 @@ describe('interval-mode registration (registerIntervalScans)', () => {
     expect(new Set(calls.map((c) => c.name)).size).toBe(19);
     calls.forEach((c, i) => expect(c.intervalMs).toBe(resolveIntervalMs(expected[i]!, env)));
     // Phase D (D3): only the three daily scans start one interval late.
-    expect(calls.filter((c) => c.firstRunAfterInterval).map((c) => c.metricKey)).toEqual(['storage-cleanup', 'workspace-provisioning-health', 'daily-retention']);
+    expect(calls.filter((c) => c.firstRunAfterInterval).map((c) => c.metricKey)).toEqual(['storage-cleanup', 'workspace-setup-health', 'daily-retention']);
   });
 
   it('re-enabled (PUSH_ENABLED / REALTIME_ENABLED true, Phase D: retention switches on): all 22 (every scan but the combined one), in the historical order', () => {

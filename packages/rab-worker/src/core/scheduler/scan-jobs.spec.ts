@@ -69,7 +69,7 @@ describe('scan job registry (BullMQ migration M2/M4)', () => {
 
   it('Phase B P8 (owner decision C): ONE provisioning scan is appended last — the counts-only health alert, constant 24 h', () => {
     expect(SCAN_JOBS.slice(17, 18).map((d) => [d.jobName, d.queue, d.interval, d.statKeys.lastRunAt, d.statKeys.failures, d.mayReturnFalse])).toEqual([
-      ['workspace-provisioning-health', 'crewflow-scan-maintenance', { kind: 'constant', ms: 24 * 60 * MIN }, 'lastWorkspaceProvisioningHealthAt', 'workspaceProvisioningHealthFailures', false],
+      ['workspace-setup-health', 'crewflow-scan-maintenance', { kind: 'constant', ms: 24 * 60 * MIN }, 'lastWorkspaceProvisioningHealthAt', 'workspaceProvisioningHealthFailures', false],
     ]);
     expect(resolveIntervalMs(SCAN_JOBS[17]!, env)).toBe(86_400_000);
     // The runtime drift scan is deferred (HWS prerequisite): not registered.

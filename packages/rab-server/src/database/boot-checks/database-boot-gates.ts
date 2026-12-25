@@ -5,8 +5,8 @@
  *   API        packages/rab-server/src/main.ts           runDatabaseBootGates('api')
  *   Worker     packages/rab-worker/src/main.ts (jobs)    runDatabaseBootGates('worker')
  *   CLI        packages/rab-server/src/command/main.ts   runDatabaseBootGates('cli', { cliCommand: <argv command> })
- *   Provisioner runDatabaseBootGates('provisioner') — the role the separate provisioner process used (that process,
- *              workspace-provisioner.main.ts, was removed in X5.1; the role and its guards stay until the legacy names go)
+ *   (The 'provisioner' role of the separate provisioner process, removed in X5.1, was retired with its guards in the
+ *   one-URL plan, Stream 2: there is no such process role any more.)
  *
  * Gates, in order (each refusal names the gate and an action, never a URL, user name or password):
  *   1. role      (owner-login architecture, owner's final decision 2026-11-04) current_user AND session_user are the owner
@@ -36,9 +36,8 @@
  *   7. pending / schema-compatibility   no pending migrations, and the schema is compatible with this process
  *                (assert-no-pending-migrations.ts → schema-compatibility.ts, same rule as the API prestart): unknown ledger
  *                names interleaved with the code's refuse everywhere; a ledger AHEAD (image rollback) warns for
- *                API/Worker/CLI and refuses the provisioner; the core.provision_workspace body is checked against the code's
- *                workspace module (API/Worker: unknown refuses in production, behind refuses, ahead warns; provisioner:
- *                anything but equal refuses) and the provisioner also refuses a READY workspace above its module.
+ *                API/Worker/CLI; the core.provision_workspace body is checked against the code's workspace module
+ *                (API/Worker: unknown refuses in production, behind refuses, ahead warns).
  *                OWNER-DB-ULTIMATE Part B3: no relaxation: any pending migration refuses every process (the C3
  *                CREWFLOW_UPGRADE_INCOMPLETE / partly-upgraded-Worker path is retired).
  *   1c. dispatch-notify  (Phase D wave 3) no PERSISTENT crewflow.dispatch_notify in pg_db_role_setting (this database or
@@ -54,7 +53,7 @@
  *                on every start (BC-08, DBA-01 lost — accepted by the owner 2026-11-05), not a refusal.
  *
  * Connection: a short-lived DataSource from the connection factory (src/database/postgres: createPgDataSource for the
- * process's primary endpoint (the provisioner: its privileged endpoint), one session, the process's own role, pool max 1, application_name `crewflow-<process>-boot-gates`), so
+ * process's primary endpoint, one session, the process's own role, pool max 1, application_name `crewflow-<process>-boot-gates`), so
  * the URL policy, TLS and timeouts are the runtime's own; the migrations list and ledger name are coreDataSourceOptions'.
  * Nothing here reads a URL variable. When the database is unreachable the whole
  * gate run is retried with bounded exponential backoff (default 10 attempts, 1 s doubling to 15 s, ~1.5 min) and then
@@ -97,10 +96,7 @@ export interface RunBootGatesOptions {
   /** Migrations the pending-migration gate compares with the ledger (default: coreDataSourceOptions.migrations). */
   migrations?: DataSourceOptions['migrations'];
   cliCommand?: string;
-  /**
-   * Which of the process's endpoints the gate connects to (default: 'primary'; the provisioner: its privileged
-   * provisioning endpoint — 'elevated' when one is configured, else 'primary').
-   */
+  /** Which of the process's endpoints the gate connects to (default: 'primary'). */
   endpoint?: 'primary' | 'elevated';
   retry?: RetryOptions;
   log?: (line: string) => void;
@@ -139,7 +135,7 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
     if (error instanceof PgConfigError) throw new DatabaseBootGateError('connect', `${label}: ${error.message}`);
     throw error;
   }
-  const endpoint = options.endpoint ?? (processName === 'provisioner' && pg.elevated ? 'elevated' : 'primary');
+  const endpoint = options.endpoint ?? 'primary';
   const endpointTarget = endpoint === 'elevated' ? pg.elevated : pg.primary;
   if (!endpointTarget) throw new DatabaseBootGateError('connect', `${label}: the ${endpoint} database endpoint is not configured.`);
 
@@ -161,7 +157,7 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
         },
       );
       await dataSource.initialize();
-      // ONE session for every gate query: the provisioner's workspace scan binds its organisation per short transaction.
+      // ONE session for every gate query.
       const session = dataSource.createQueryRunner();
       try {
         await session.connect();
@@ -182,7 +178,6 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
               production,
               expected: expectedMigrations,
               label,
-              workspaces: processName === 'provisioner',
             });
           },
         });

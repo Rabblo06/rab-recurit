@@ -15697,6 +15697,64 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   server through someone else's action when no realtime event reached the phone (realtime is off in production today).
   This is the owner's M2 decision; the person's own actions are never affected.
 
+## 2026-12-25 — Realtime R2 + R3 client follow-up, iPhone: refresh ahead of `exp`, make-before-break, spread first retry (REFERENCES.md topic 2 (a)2–3; branch feat/realtime-r2-iphone; client only, no SQL, no server change)
+- **What changed (iPhone `RealtimeClient` / `APIClient` only):** at a jittered 60–120 s before the stream's access
+  token `exp`, the client refreshes the token through the EXISTING single-flight refresh (`SessionGate`: same
+  `/auth/refresh`, same rotation, never a second rotation of one refresh token), opens a second stream with the new
+  token, and closes the first once the second has sent its first line. After a clean server end, a `: reconnect` or a
+  5xx, the first retry is full jitter over 0–10 s; a 503 `Retry-After` is honoured (clamped to 1 s … 5 min, then
+  +0–20 %, so at most 6 min, and never shorter than the backoff already reached); the reconnect reconcile waits 0–2 s.
+- **How long an authenticated stream stays open:** unchanged per stream. The server still verifies each stream's own
+  Bearer token at connect and closes it within one 30 s heartbeat of THAT token's `exp`; revocation, idle/absolute
+  expiry and security-vector changes still close it within one heartbeat. The only new window is the overlap: for at
+  most one keepalive interval (25 s) two streams of the same client are open, both fully authenticated and both
+  re-checked. The overlap also holds one of the user's per-user cap slots (3, counted per API instance), so another
+  client of the same user reconnecting in that moment may get a 429, which every client already handles. The new
+  stream lives under the token it was opened with: normally the new one; if the stored token was not rotated (for
+  example the refresh failed on the network) the server still closes it at that token's `exp`, and the ordinary
+  reconnect follows.
+- **Abuse cases considered:**
+  - refresh rejected (revoked / expired session) → the session ends through the usual expiry path (tokens wiped) and
+    the client stops: signed out stays signed out (test `testRejectedRefreshAheadEndsSignedOut`, `APIClient`
+    `testRejectedRefreshAheadEndsTheSession`);
+  - the per-user cap: never more than two of this client's streams at once (cap 3); a 429 on the second stream leaves
+    the first as it is, with no retry loop;
+  - a device clock far off: the token `exp` is read unverified for scheduling only (never an authorisation input); no
+    handover sooner than 30 s after a stream opened, at most one refresh-ahead per half token lifetime, so a wrong
+    clock cannot make a refresh loop; the server's close at `exp` and the ordinary reconnect cover everything else;
+  - a server or proxy writing `: reconnect` on every stream: it resets the backoff only on a stream up at least one
+    keepalive (25 s).
+- **Idle window:** the refresh-ahead is the same `/auth/refresh` request the 401-after-`exp` reconnect already sent
+  every ~15 minutes while a stream is open. With a correct clock the number is unchanged; with a device clock far
+  ahead it is at most one per half token lifetime. Whether to refresh is decided by comparing two server-issued `exp`
+  values (the stored token's and the stream's), never the device clock.
+- **SQL:** none.
+
+## 2026-12-25 — One-URL plan, Stream 2 PR 2b: the 'provisioner' process role and its exemptions are retired; workspace-provisioning-health is renamed workspace-setup-health (branch s2/provisioner-role, stacked on s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the runtime guards no longer know a `provisioner` process (the separate process was removed in X5.1;
+  nothing passed the role since). Removed with it: the `allowedIn: ['provisioner']` exemption in
+  `never-in-runtime-env.ts` (`DATABASE_URL_UNPOOLED`, the legacy / second database URLs and the role passwords), the
+  skipped runtime-login rule and retired-settings warning in `runtime-database-guard.ts`, the elevated-endpoint default and
+  the workspace scan in `database-boot-gates.ts`, the strict `provisioner` schema-compatibility policy, and the role in
+  `pg-config.ts`. The type (`RuntimeProcessName = 'api' | 'worker'`, `BootProcess`, `CompatibilityProcess`,
+  `PgProcessRole`) now rejects the name at compile time, which replaces the structural caller scan
+  (`provisioner-process-role-callers.spec.ts`, deleted). The daily read-only stuck-workspace scan is renamed
+  `workspace-setup-health` (scheduler id `crewflow:crewflow-scan-maintenance:workspace-setup-health`); the SQL function
+  `core.worker_workspace_provisioning_health()` and the Redis stat fields keep their names.
+- **Direction:** stricter only. Every runtime process now refuses the full list; no runtime process can resolve the
+  elevated (`DATABASE_URL_UNPOOLED`) or a second (`DATABASE_DIRECT_URL`) endpoint.
+- **Actor → action → consequence considered:** a caller (job, script, future code) that forces the old role name past the
+  type → it gets the owner-login rule and the full refusal list like any process (DENIAL test in
+  `runtime-login.spec.ts`). A deployment that still has the old scheduler → the first Worker boot removes the stale
+  Crewflow scheduler id; a job of the old name already waiting runs into no handler and is refused (`UnrecoverableError`,
+  fail closed, not run).
+- **SQL:** none.
+- **Tests:** DENIAL rewrites in `runtime-database-guard.spec.ts` (cases 8, 8e/9, 17-22: every legacy URL shape refused by
+  name in the API and the Worker), `never-in-runtime-env.spec.ts` (every process refuses the same full list),
+  `runtime-login.spec.ts`, the boot-gate rule specs, `schema-compatibility.spec.ts` (the strict cases now use
+  `migrate-apply`), `pg-config.spec.ts`, `dispatch-notify-session.spec.ts`, `ops-run.spec.ts`, the worker scheduler specs.
+
 ## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list and closes every screen opened over a tab on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-mobile/lib/features/venue_manager/` only: the provider, the shell, the Reports/History lists and the read paths of the screens opened over a tab. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
