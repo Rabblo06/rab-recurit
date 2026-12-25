@@ -71,6 +71,7 @@ class NotificationsProvider extends ChangeNotifier {
       unreadCount = notifications.where((n) => n.isUnread).length;
       _recent.loaded(ticket);
     } catch (_) {
+      // Overtaken by a newer read: that one decides (and reports) the outcome.
       if (sequence != _loadSequence) return;
       _recent.invalidate();
       rethrow;

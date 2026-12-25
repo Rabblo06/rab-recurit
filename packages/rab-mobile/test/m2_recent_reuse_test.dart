@@ -221,6 +221,19 @@ void main() {
       gate.complete();
       await write;
       expect(recent.isFresh, isFalse);
+
+      // Two writes in flight at once (a geofence report and the person's own
+      // POST): a read inside both is still never fresh.
+      final g1 = server.gates['/attendance/geofence-exit'] = Completer<void>();
+      final g2 = server.gates['/offers/o-2/accept'] = Completer<void>();
+      final w1 = server.api.post('/attendance/geofence-exit');
+      final w2 = server.api.post('/offers/o-2/accept');
+      recent.loaded(recent.begin());
+      expect(server.api.writeGeneration.isEven, isTrue);
+      expect(recent.isFresh, isFalse);
+      g1.complete();
+      g2.complete();
+      await Future.wait([w1, w2]);
     });
 
     test('the wall clock ends it too (a phone asleep; a device clock moved '

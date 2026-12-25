@@ -230,17 +230,23 @@ class ApiClient {
   /// (and stop) when it changed, so nothing loaded under one identity is ever applied under another.
   int get sessionGeneration => _tokenGeneration;
 
-  /// Owner M2: bumped when every write (POST/PATCH/PUT) starts and again when it ends, success or not (odd while a
-  /// single write is in flight). A list read that started before the latest bump may never be reused as "just loaded"
+  /// Owner M2: bumped when every write (POST/PATCH/PUT) starts and again when it ends, success or not. A list read
+  /// that started before the latest bump, or while [writesInFlight] is not 0, may never be reused as "just loaded"
   /// (`RecentRead`): the person's own action always gets a fresh read.
   int get writeGeneration => _writeGeneration;
   int _writeGeneration = 0;
 
+  /// Writes sent and not yet answered (or failed).
+  int get writesInFlight => _writesInFlight;
+  int _writesInFlight = 0;
+
   Future<dynamic> _write(Future<dynamic> Function() send) async {
     _writeGeneration++;
+    _writesInFlight++;
     try {
       return await send();
     } finally {
+      _writesInFlight--;
       _writeGeneration++;
     }
   }

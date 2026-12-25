@@ -89,7 +89,7 @@ class RecentRead {
         stamp.epoch == _epoch &&
         stamp.session == _api.sessionGeneration &&
         stamp.writes == writes &&
-        writes.isEven && // no write in flight
+        _api.writesInFlight == 0 &&
         !age.isNegative &&
         age < window &&
         !wallAge.isNegative &&
