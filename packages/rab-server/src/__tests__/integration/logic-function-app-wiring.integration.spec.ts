@@ -7,7 +7,7 @@ import { AppModule } from '../../app.module';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { LOGIC_FUNCTION_RUNNER } from '../../modules/logic-function/execution/services/logic-function-runner.port';
-import { LogicFunctionRunService } from '../../modules/logic-function/execution/services/logic-function-run.service';
+import { LogicFunctionExecutorService } from '../../modules/logic-function/execution/services/logic-function-executor.service';
 import { LogicFunctionRunnerService } from '../../modules/logic-function/runner/logic-function-runner.service';
 
 /**
@@ -38,12 +38,13 @@ describeIfDb('logic-function wiring in AppModule (integration)', () => {
     const bound = app.get(LOGIC_FUNCTION_RUNNER, { strict: false });
     expect(bound).toBeInstanceOf(LogicFunctionRunnerService);
     expect(bound).toBe(app.get(LogicFunctionRunnerService, { strict: false }));
-    expect(app.get(LogicFunctionRunService, { strict: false })).toBeInstanceOf(LogicFunctionRunService);
+    expect(app.get(LogicFunctionExecutorService, { strict: false })).toBeInstanceOf(LogicFunctionExecutorService);
   });
 
   it('mounts the Test routes and refuses an anonymous caller', async () => {
     const http = request(app.getHttpServer());
     await http.post('/rest/v1/logic-functions/test').send({}).expect(401);
     await http.post('/rest/v1/logic-functions/00000000-0000-4000-8000-000000000000/test').send({}).expect(401);
+    await http.get('/rest/v1/logic-function-lookups').expect(401);
   });
 });
