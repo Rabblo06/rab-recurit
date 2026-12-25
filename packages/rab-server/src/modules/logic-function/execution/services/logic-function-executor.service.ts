@@ -1,9 +1,10 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 
-import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
-import { AiAccessService } from '../../../ai/services/ai-access.service';
 import type { LogicFunctionGuidedSpec, LogicFunctionMode } from '../../contract/logic-function.contract';
+import { sanitizeFailure } from '../../runner/redaction';
 import { DEFAULT_LIMITS, JsonValue, Limits, ReadOutcome, RUNNER_ERROR_MESSAGES, RunnerErrorCode, RunnerFailure } from '../../runner/runner.contract';
+import { LogicFunctionDriverService } from '../drivers/logic-function-driver.service';
+import type { LogicFunctionDriver } from '../drivers/logic-function-driver.interface';
 import {
   LOGIC_FUNCTION_MAX_INPUT_BYTES,
   LOGIC_FUNCTION_MAX_INPUT_DEPTH,
@@ -17,25 +18,10 @@ import { LOGIC_FUNCTION_LOOKUP_BY_NAME } from '../constants/lookup-catalogue';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
 import { LogicFunctionAuditService } from './logic-function-audit.service';
 import { LogicFunctionReadPortFactory, LogicFunctionRunActor } from './logic-function-read-port.service';
-import { LOGIC_FUNCTION_RUNNER, LogicFunctionRunner } from './logic-function-runner.port';
-import { LogicFunctionThrottleService } from './logic-function-throttle.service';
+import { LogicFunctionPermissionService, LogicFunctionRunGate, LogicFunctionRunIds } from './logic-function-permission.service';
+import { LogicFunctionExecutionThrottleService } from './logic-function-execution-throttle.service';
 
-/** The verified ids of the caller (session + TenantContextService), never a body value. */
-export interface LogicFunctionRunIds {
-  organisationId: string;
-  workspaceId: string;
-  userId: string;
-  sessionId: string;
-}
-
-/** The chat provider state, reported truthfully; a manual Test never needs a model. */
-export type LogicFunctionProviderState = 'available' | 'not_configured' | 'demo_data_only';
-
-/** The gate a run passed (re-read from PostgreSQL for THIS run). */
-export interface LogicFunctionRunGate {
-  actor: LogicFunctionRunActor;
-  provider: LogicFunctionProviderState;
-}
+export type { LogicFunctionProviderState, LogicFunctionRunGate, LogicFunctionRunIds } from './logic-function-permission.service';
 
 /** What is run: a draft's or a saved record's program, never trusted beyond its shape (re-parsed on every run). */
 export interface LogicFunctionProgram {
@@ -71,24 +57,18 @@ const GUIDED_INPUT_KEYS = new Set(['date', 'name']);
  * A UUID or a saved trigger grants nothing: callers load a saved function as the owner (404 otherwise) AFTER the gate.
  */
 @Injectable()
-export class LogicFunctionRunService {
+export class LogicFunctionExecutorService {
   constructor(
-    private readonly access: AiAccessService,
-    private readonly throttle: LogicFunctionThrottleService,
+    private readonly permission: LogicFunctionPermissionService,
+    private readonly throttle: LogicFunctionExecutionThrottleService,
     private readonly readPorts: LogicFunctionReadPortFactory,
     private readonly audit: LogicFunctionAuditService,
-    @Inject(LOGIC_FUNCTION_RUNNER) private readonly runner: LogicFunctionRunner,
+    private readonly drivers: LogicFunctionDriverService,
   ) {}
 
-  async gate(ids: LogicFunctionRunIds): Promise<LogicFunctionRunGate> {
-    if (!ids.organisationId || !ids.workspaceId || !ids.userId || !ids.sessionId) throw new LogicFunctionNotAvailableException();
-    try {
-      const { timezone, provider } = await this.access.assertFunctionRunAllowed(ids);
-      return { actor: { organisationId: ids.organisationId, workspaceId: ids.workspaceId, userId: ids.userId, sessionId: ids.sessionId, timezone }, provider };
-    } catch (error) {
-      if (error instanceof AiAccessRevokedError) throw new LogicFunctionNotAvailableException();
-      throw error;
-    }
+  /** The permission check of this run (LogicFunctionPermissionService.assertCanRun): every caller runs it first. */
+  gate(ids: LogicFunctionRunIds): Promise<LogicFunctionRunGate> {
+    return this.permission.assertCanRun(ids);
   }
 
   /**
@@ -97,6 +77,9 @@ export class LogicFunctionRunService {
    * every other failure is the `{ ok: false }` answer.
    */
   async execute(gate: LogicFunctionRunGate, program: LogicFunctionProgram, input: { text: string } | { value: unknown }, meta: LogicFunctionRunMeta, external?: AbortSignal): Promise<LogicFunctionRunView> {
+    // The driver for this run: the disabled driver (platform AI off) refuses with the uniform 404 before any slot is taken.
+    const driver = this.drivers.driver();
+    if (driver.kind === 'disabled') throw new LogicFunctionNotAvailableException();
     const lease = await this.throttle.admit(gate.actor);
     const wallMs = effectiveWallMs(program.timeoutSeconds);
     const controller = new AbortController();
@@ -111,7 +94,7 @@ export class LogicFunctionRunService {
     const started = Date.now();
     let outcome: Outcome;
     try {
-      outcome = await this.evaluate(gate.actor, program, input, runLimits(wallMs), controller.signal);
+      outcome = await this.evaluate(driver, gate.actor, program, input, runLimits(wallMs), controller.signal);
     } catch {
       outcome = failure('INTERNAL');
     } finally {
@@ -120,7 +103,9 @@ export class LogicFunctionRunService {
       await lease.release();
     }
     // Stopped by our own wall-time limit: always TIMEOUT, whichever node the runner was at.
-    if (!outcome.ok && timedOut && (outcome.error.code === 'ABORTED' || outcome.error.code === 'READ_FAILED' || outcome.error.code === 'TIMEOUT')) outcome = failure('TIMEOUT');
+    if (!outcome.ok && timedOut && (outcome.error.code === 'ABORTED' || outcome.error.code === 'READ_FAILED' || outcome.error.code === 'TIMEOUT')) outcome = { ok: false, error: timeoutFailure(program.timeoutSeconds, wallMs) };
+    // Redaction (Twenty's executor redacts errors too; ours are fixed codes): no stack, path, URL or record text leaves.
+    if (!outcome.ok && outcome.error.code !== 'TIMEOUT') outcome = { ok: false, error: sanitizeFailure(outcome.error) };
     const durationMs = Date.now() - started;
     const audited = await this.audit.record(gate.actor, { ...meta, outcome: outcome.ok ? 'ok' : outcome.error.code, durationMs });
     // No unaudited data release: a successful result whose audit row failed is withheld.
@@ -130,10 +115,10 @@ export class LogicFunctionRunService {
       : { ok: false, error: outcome.error, durationMs, provider: gate.provider };
   }
 
-  private async evaluate(actor: LogicFunctionRunActor, program: LogicFunctionProgram, input: { text: string } | { value: unknown }, limits: Limits, signal: AbortSignal): Promise<Outcome> {
+  private async evaluate(driver: LogicFunctionDriver, actor: LogicFunctionRunActor, program: LogicFunctionProgram, input: { text: string } | { value: unknown }, limits: Limits, signal: AbortSignal): Promise<Outcome> {
     let value: unknown;
     if ('text' in input) {
-      const parsed = this.runner.parseInput(input.text, limits);
+      const parsed = driver.parseInput(input.text, limits);
       if (!parsed.ok) return { ok: false, error: parsed.error };
       value = parsed.value;
     } else {
@@ -142,10 +127,10 @@ export class LogicFunctionRunService {
       value = input.value;
     }
     if (program.mode === 'guided') return this.evaluateGuided(actor, program.guided, value, limits, signal);
-    const parsed = this.runner.parse(program.source, limits);
+    const parsed = driver.parse(program.source, limits);
     if (!parsed.ok) return { ok: false, error: parsed.errors[0] ?? safeFailure('SYNTAX_ERROR') };
     const port = this.readPorts.create(actor, parsed.program.readLookup);
-    const result = await this.runner.evaluate(parsed.program, value, port, limits, signal);
+    const result = await driver.evaluate(parsed.program, value, port, limits, signal);
     if (!result.ok) return { ok: false, error: result.error };
     if (result.outputBytes > limits.maxOutputBytes) return failure('OUTPUT_TOO_LARGE');
     return { ok: true, value: result.value, text: result.text, outputBytes: result.outputBytes };
@@ -197,6 +182,19 @@ export function runLimits(wallMs: number): Limits {
 export function effectiveWallMs(timeoutSeconds: number): number {
   const seconds = Number.isInteger(timeoutSeconds) ? Math.min(Math.max(timeoutSeconds, LOGIC_FUNCTION_TIMEOUT_MIN_SECONDS), LOGIC_FUNCTION_TIMEOUT_MAX_SECONDS) : LOGIC_FUNCTION_TIMEOUT_MIN_SECONDS;
   return Math.min(seconds * 1000, LOGIC_FUNCTION_SERVER_MAX_WALL_MS);
+}
+
+/**
+ * TIMEOUT with the EFFECTIVE limit in its text: the function's own timeout, or the server cap when that is lower
+ * (owner-pending: the cap narrows the 1..900 s spec, LOGIC_FUNCTION_SERVER_MAX_WALL_MS).
+ */
+export function timeoutFailure(timeoutSeconds: number, wallMs: number): RunnerFailure {
+  const seconds = Math.round(wallMs / 1000);
+  const capped = Number.isInteger(timeoutSeconds) && timeoutSeconds * 1000 > wallMs;
+  const message = capped
+    ? `Stopped after ${seconds} seconds: the server runs a function for at most ${seconds} seconds (this function's timeout is ${timeoutSeconds} seconds).`
+    : `Stopped after ${seconds} seconds: this function's timeout.`;
+  return { code: 'TIMEOUT', message };
 }
 
 function failure(code: RunnerErrorCode): { ok: false; error: RunnerFailure } {

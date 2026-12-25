@@ -2,7 +2,7 @@ import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 
 import { LOGIC_FUNCTION_CONCURRENCY, LOGIC_FUNCTION_LEASE_TTL_MS, LOGIC_FUNCTION_RATE_ACTION } from '../constants/execution.constants';
 import { LogicFunctionConcurrencyException, LogicFunctionLimiterUnavailableException } from '../exceptions/execution.exceptions';
-import { LOGIC_FUNCTION_LEASE_SCRIPT, LogicFunctionThrottleService } from '../services/logic-function-throttle.service';
+import { LOGIC_FUNCTION_LEASE_SCRIPT, LogicFunctionExecutionThrottleService } from '../services/logic-function-execution-throttle.service';
 
 const actor = { userId: 'user-1', organisationId: 'org-1' };
 
@@ -10,11 +10,11 @@ function make(evalImpl: (...args: unknown[]) => Promise<unknown>, rateImpl: () =
   const evalMock = jest.fn(evalImpl);
   const zrem = jest.fn(async () => 1);
   const rate = { admit: jest.fn(rateImpl) };
-  const service = new LogicFunctionThrottleService(rate as never, { client: { eval: evalMock, zrem } } as never, { get: () => 'test' } as never);
+  const service = new LogicFunctionExecutionThrottleService(rate as never, { client: { eval: evalMock, zrem } } as never, { get: () => 'test' } as never);
   return { service, evalMock, zrem, rate };
 }
 
-describe('LogicFunctionThrottleService (rate + concurrency, fail closed)', () => {
+describe('LogicFunctionExecutionThrottleService (rate + concurrency, fail closed)', () => {
   it('debits the shared EXPENSIVE buckets first, then takes ONE lease in the actor and organisation sets (hashed keys)', async () => {
     const { service, evalMock, rate } = make(async () => [1, 0]);
     const lease = await service.admit(actor);

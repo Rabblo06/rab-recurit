@@ -15841,3 +15841,24 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   - The availability read carries no secret. The client reads only `available` and `reason`.
 - **Layout.** The Apps feature folder now follows Twenty's layout: components/, constants/, types/, utils/ and tabs/, as moves and renames only (commit cfa76fe1f). Import boundaries are unchanged, and no feature imports another.
 
+## 2026-12-25 — Apps / New function, be-exec follow-up: Twenty-shaped execution (permission, drivers, executor, tool provider), permitted-lookups route, Worker wiring (owner decision 12:50; branch feat/apps-be-exec; no SQL)
+
+- **What changed:**
+  - `LogicFunctionPermissionService` now holds every run check:
+    - Workspace AI access, re-read from PostgreSQL;
+    - the function is the caller's own and still live;
+    - the permission flag behind the lookup, re-read in its own READ ONLY transaction.
+  - Drivers: `DisabledLogicFunctionDriver` is picked **per run** while the platform AI switch is off. The executor then refuses with the uniform 404 before it takes a rate or concurrency slot, reads anything or writes an audit row. Otherwise `ExpressionLogicFunctionDriver` delegates to be-runner. No user code is ever executed.
+  - The executor redacts every runner failure with `sanitizeFailure`, so no path, URL, stack or record text leaves. A TIMEOUT message states the effective limit; the 30 s server cap is still pending the owner.
+  - The tool provider checks permission before **every listing** and every call.
+  - The Worker imports `LogicFunctionExecutionModule.register({ imports: [LogicFunctionModule, LogicFunctionRunnerModule], http: false })`, so it has no controller.
+- **Actor → action → consequence:**
+  - The owner is removed, their session ends, or they lose `ai.use`, eligibility or an AI switch: their functions are refused on the next run and leave the AI tool list at once. The turn's listing calls the gate first, and an error lists nothing. Records are not touched or deleted.
+  - The platform AI switch goes off between the gate and the run: the disabled driver refuses (`denied` in chat, 404 on HTTP).
+  - A caller lists lookups through `GET rest/v1/logic-function-lookups`:
+    - the same layer 1 as Test applies, and a missing model does not refuse;
+    - only lookups whose flag is held now are returned, and never payroll;
+    - a refusal is the uniform 404;
+    - the route has its own path, so be-core's `GET logic-functions/:id` can never shadow it.
+  - Only the AI tool trigger works. HTTP, Cron, Database and Workflow are Coming soon, and no execution source reads them (static spec).
+- **Residual:** no change. The integration spec is still waiting for a database.

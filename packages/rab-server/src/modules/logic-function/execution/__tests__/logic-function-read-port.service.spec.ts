@@ -3,6 +3,7 @@ import { ForbiddenException } from '@nestjs/common';
 
 import { buildRegistry } from '../../../../__tests__/support/ai/tool-fakes';
 import { LOGIC_FUNCTION_LOOKUPS, LOGIC_FUNCTION_LOOKUP_BY_NAME } from '../constants/lookup-catalogue';
+import { LogicFunctionPermissionService } from '../services/logic-function-permission.service';
 import { buildToolInput, LogicFunctionReadPortFactory, LogicFunctionRunActor, shapeResult } from '../services/logic-function-read-port.service';
 
 const actor: LogicFunctionRunActor = {
@@ -19,7 +20,7 @@ function make(held: (flag: string) => boolean = () => true) {
   const contexts: unknown[] = [];
   const tenant = { runInTenantContext: jest.fn(async (ctx: unknown, fn: (m: unknown) => Promise<unknown>, opts?: unknown) => (contexts.push({ ctx, opts }), fn({}))) };
   const permissions = { userHasPermissionTx: jest.fn(async (_m: unknown, _c: unknown, flag: string) => held(flag)) };
-  const factory = new LogicFunctionReadPortFactory(built.registry, tenant as never, permissions as never);
+  const factory = new LogicFunctionReadPortFactory(built.registry, new LogicFunctionPermissionService({} as never, tenant as never, permissions as never));
   return { factory, permissions, contexts, svc: built.svc };
 }
 

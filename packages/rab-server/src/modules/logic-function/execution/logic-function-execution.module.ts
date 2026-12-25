@@ -3,39 +3,49 @@ import { DynamicModule, Module, ModuleMetadata } from '@nestjs/common';
 import { AuthModule } from '../../../engine/core-modules/auth/auth.module';
 import { RateLimitModule } from '../../../engine/core-modules/rate-limit/rate-limit.module';
 import { AiCoreModule } from '../../ai/ai-core.module';
+import { LogicFunctionLookupsController } from './controllers/logic-function-lookups.controller';
 import { LogicFunctionRunGuard } from './controllers/logic-function-run.guard';
 import { LogicFunctionTestController } from './controllers/logic-function-test.controller';
+import { LogicFunctionDriverService } from './drivers/logic-function-driver.service';
 import { LogicFunctionAuditService } from './services/logic-function-audit.service';
+import { LogicFunctionExecutionThrottleService } from './services/logic-function-execution-throttle.service';
+import { LogicFunctionExecutorService } from './services/logic-function-executor.service';
+import { LogicFunctionLookupsService } from './services/logic-function-lookups.service';
+import { LogicFunctionPermissionService } from './services/logic-function-permission.service';
 import { LogicFunctionReadPortFactory } from './services/logic-function-read-port.service';
-import { LogicFunctionRunService } from './services/logic-function-run.service';
 import { LogicFunctionTestRunService } from './services/logic-function-test-run.service';
-import { LogicFunctionThrottleService } from './services/logic-function-throttle.service';
-import { LogicFunctionToolSource } from './services/logic-function-tool-source.service';
+import { LogicFunctionToolProvider } from './services/logic-function-tool.provider';
 
 const PROVIDERS = [
-  LogicFunctionThrottleService,
+  LogicFunctionPermissionService,
+  LogicFunctionExecutionThrottleService,
+  LogicFunctionDriverService,
   LogicFunctionReadPortFactory,
   LogicFunctionAuditService,
-  LogicFunctionRunService,
+  LogicFunctionExecutorService,
   LogicFunctionTestRunService,
-  LogicFunctionToolSource,
+  LogicFunctionLookupsService,
+  LogicFunctionToolProvider,
   LogicFunctionRunGuard,
 ];
 
 /**
- * Logic-function execution (apps-fn be-exec): Test runs, the ReadPort, throttle + concurrency, audit, and saved functions
- * as owner-private AI tools. Two tokens come from the sibling lanes and are passed in by the composing module, so this
- * module never imports their implementation files:
- *   LOGIC_FUNCTION_REPOSITORY (be-core, `contract/logic-function.contract.ts`) — the owner-scoped repository port;
- *   LOGIC_FUNCTION_RUNNER     (be-runner, `services/logic-function-runner.port.ts`) — parse / parseInput / evaluate.
+ * Logic-function execution (apps-fn be-exec), in Twenty's shape (reference only, our own code):
+ *   permission  — LogicFunctionPermissionService: Workspace AI access, own live function, the lookup's flag; every run;
+ *   throttle    — LogicFunctionExecutionThrottleService: per-actor / per-organisation rate + in-flight lease;
+ *   drivers     — LogicFunctionDriverService: DisabledLogicFunctionDriver while the platform AI switch is off, else the
+ *                 safe ExpressionLogicFunctionDriver over be-runner (no user code is ever executed);
+ *   executor    — LogicFunctionExecutorService: run flow, timeout + abort, result / error redaction, audit;
+ *   tool        — LogicFunctionToolProvider: a saved function → an owner-private AI tool (name, description, schema),
+ *                 permission checked before every listing and every call. Only the AI tool trigger is live.
+ * The composing module passes the two sibling-lane modules in, so this file imports neither implementation:
+ *   LOGIC_FUNCTION_REPOSITORY (be-core LogicFunctionModule) and LOGIC_FUNCTION_RUNNER (be-runner LogicFunctionRunnerModule,
+ *   which binds it ONCE — never bound again here).
  *
- *   API    (AppModule):    LogicFunctionExecutionModule.register({ imports: [LogicFunctionModule, LogicFunctionRunnerModule] })
- *                          — the two Test routes; the tool source also registers (harmless: the API never runs a turn).
- *   Worker (WorkerModule): LogicFunctionExecutionModule.register({ imports: [...], http: false })
- *                          — no controller; the tool source registers with the Worker's AiToolRegistry, so a chat turn sees
- *                          the owner's enabled functions.
- * Manual triggers (HTTP, cron, database, workflow) are inert: this module registers no other route, no schedule, no listener
- * and no queue processor (`__tests__/static/logic-function-execution-inert-triggers.spec.ts`).
+ *   API    (AppModule):    register({ imports: [LogicFunctionModule, LogicFunctionRunnerModule] }) — the Test routes and
+ *                          GET rest/v1/logic-function-lookups.
+ *   Worker (WorkerModule): register({ imports: [...same], http: false }) — no controller; the tool provider registers with
+ *                          the Worker's AiToolRegistry so a chat turn offers the owner's enabled functions.
  */
 @Module({})
 export class LogicFunctionExecutionModule {
@@ -43,9 +53,9 @@ export class LogicFunctionExecutionModule {
     return {
       module: LogicFunctionExecutionModule,
       imports: [AuthModule, RateLimitModule, AiCoreModule, ...opts.imports],
-      controllers: opts.http === false ? [] : [LogicFunctionTestController],
+      controllers: opts.http === false ? [] : [LogicFunctionTestController, LogicFunctionLookupsController],
       providers: PROVIDERS,
-      exports: [LogicFunctionRunService],
+      exports: [LogicFunctionExecutorService, LogicFunctionPermissionService],
     };
   }
 }

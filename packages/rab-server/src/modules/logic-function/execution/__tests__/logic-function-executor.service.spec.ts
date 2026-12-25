@@ -4,8 +4,11 @@ import { AiAccessRevokedError } from '../../../ai/exceptions/ai.exceptions';
 import type { Program, ReadPort, RunResult } from '../../runner/runner.contract';
 import { LOGIC_FUNCTION_SERVER_MAX_WALL_MS } from '../constants/execution.constants';
 import { LogicFunctionNotAvailableException } from '../exceptions/execution.exceptions';
-import { effectiveWallMs, LogicFunctionProgram, LogicFunctionRunService } from '../services/logic-function-run.service';
+import { effectiveWallMs, LogicFunctionExecutorService, LogicFunctionProgram, timeoutFailure } from '../services/logic-function-executor.service';
+import { LogicFunctionPermissionService } from '../services/logic-function-permission.service';
 import type { LogicFunctionRunner } from '../services/logic-function-runner.port';
+import { DisabledLogicFunctionDriver } from '../drivers/disabled.driver';
+import { ExpressionLogicFunctionDriver } from '../drivers/expression.driver';
 
 const ids = {
   organisationId: '11111111-1111-4111-8111-111111111111',
@@ -18,7 +21,7 @@ const PROGRAM: Program = { type: 'Program', paramName: 'params', parameters: [],
 const stats = { steps: 1, durationMs: 1, readCalls: 0 };
 const meta = { action: 'tested' as const, trigger: 'test' as const, functionId: null, version: null };
 
-function make(opts: { evaluate?: LogicFunctionRunner['evaluate']; audited?: boolean; admit?: () => Promise<{ release: () => Promise<void> }>; describe?: ReadPort['describe']; read?: ReadPort['read'] } = {}) {
+function make(opts: { evaluate?: LogicFunctionRunner['evaluate']; audited?: boolean; disabled?: boolean; admit?: () => Promise<{ release: () => Promise<void> }>; describe?: ReadPort['describe']; read?: ReadPort['read'] } = {}) {
   const access = { assertFunctionRunAllowed: jest.fn(async () => ({ timezone: 'Europe/London', provider: 'not_configured' as const })) };
   const release = jest.fn(async () => undefined);
   const throttle = { admit: jest.fn(opts.admit ?? (async () => ({ release }))) };
@@ -30,11 +33,13 @@ function make(opts: { evaluate?: LogicFunctionRunner['evaluate']; audited?: bool
     parseInput: jest.fn((text: string) => ({ ok: true as const, value: JSON.parse(text) as unknown })),
     evaluate: jest.fn(opts.evaluate ?? (async (): Promise<RunResult> => ({ ok: true, value: { gross: 112 }, text: '{\n  "gross": 112\n}', outputBytes: 13, stats }))),
   };
-  const service = new LogicFunctionRunService(access as never, throttle as never, readPorts as never, audit as never, runner);
-  return { service, access, throttle, release, readPorts, port, audit, runner };
+  const permission = new LogicFunctionPermissionService(access as never, {} as never, {} as never);
+  const drivers = { driver: jest.fn(() => (opts.disabled ? new DisabledLogicFunctionDriver() : new ExpressionLogicFunctionDriver(runner))) };
+  const service = new LogicFunctionExecutorService(permission, throttle as never, readPorts as never, audit as never, drivers as never);
+  return { service, access, throttle, release, readPorts, port, audit, runner, drivers };
 }
 
-describe('LogicFunctionRunService (one run: gate, limits, runner, audit)', () => {
+describe('LogicFunctionExecutorService (one run: gate, limits, runner, audit)', () => {
   describe('gate (re-read for every run)', () => {
     it('passes the verified ids to the AI gate and returns the org timezone and the TRUTHFUL provider state', async () => {
       const { service, access } = make();
@@ -66,6 +71,32 @@ describe('LogicFunctionRunService (one run: gate, limits, runner, audit)', () =>
 
   describe('execute', () => {
     const gate = { actor: { ...ids, timezone: 'Europe/London' }, provider: 'available' as const };
+
+    it('the disabled driver (platform AI off) refuses with the uniform 404 before any slot, read, runner call or audit', async () => {
+      const { service, throttle, runner, audit, readPorts } = make({ disabled: true });
+      await expect(service.execute(gate, program(), { text: '{}' }, meta)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      expect(throttle.admit).not.toHaveBeenCalled();
+      expect(readPorts.create).not.toHaveBeenCalled();
+      expect(runner.parse).not.toHaveBeenCalled();
+      expect(audit.record).not.toHaveBeenCalled();
+    });
+
+    it('the driver is picked per run (an AI switch flipped off between two runs applies on the second)', async () => {
+      const { service, drivers } = make();
+      await service.execute(gate, program(), { text: '{}' }, meta);
+      drivers.driver.mockReturnValueOnce(new DisabledLogicFunctionDriver());
+      await expect(service.execute(gate, program(), { text: '{}' }, meta)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      expect(drivers.driver).toHaveBeenCalledTimes(2);
+    });
+
+    it('redaction: a runner failure message carrying a path, URL or stack never leaves; READ_FAILED / INTERNAL get the fixed text', async () => {
+      const { service } = make({ evaluate: async () => ({ ok: false, error: { code: 'TYPE_ERROR', message: 'bad at /srv/app/x.ts https://u:p@host/ \n    at foo (/srv/a.js:1:1)' } }) });
+      const out = await service.execute(gate, program(), { text: '{}' }, meta);
+      expect(out.ok).toBe(false);
+      expect(JSON.stringify(out)).not.toMatch(/srv|u:p@|at foo/);
+      const failed = make({ evaluate: async () => ({ ok: false, error: { code: 'READ_FAILED', message: 'row 42 belongs to Jane' } }) });
+      expect(JSON.stringify(await failed.service.execute(gate, program(), { text: '{}' }, meta))).not.toContain('Jane');
+    });
 
     it('runs the REAL runner output (never simulated), releases the lease, audits ids + outcome only', async () => {
       const { service, release, audit, runner, readPorts } = make();
@@ -184,6 +215,11 @@ describe('LogicFunctionRunService (one run: gate, limits, runner, audit)', () =>
         expect(port.read).not.toHaveBeenCalled();
       });
     });
+  });
+
+  it('TIMEOUT text shows the EFFECTIVE limit: the server cap when it is lower than the function timeout', () => {
+    expect(timeoutFailure(300, effectiveWallMs(300))).toEqual({ code: 'TIMEOUT', message: "Stopped after 30 seconds: the server runs a function for at most 30 seconds (this function's timeout is 300 seconds)." });
+    expect(timeoutFailure(5, effectiveWallMs(5))).toEqual({ code: 'TIMEOUT', message: "Stopped after 5 seconds: this function's timeout." });
   });
 
   it('effective wall time: the function timeout (1..900 s), capped by the server', () => {
