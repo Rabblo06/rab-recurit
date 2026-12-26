@@ -202,6 +202,10 @@ export class RealtimeGatewayController {
         }
       }
     }
+    // PR 7 (#509 review L4): with the platform-admin identity proxy on, the stream also ends when the request's verified
+    // assertion expires (set by JwtAuthGuard only); the heartbeat below closes it, as it does for an expired token.
+    const assertionExpiresAtMs = ctx.adminIdentityAssertionExpiresAtMs;
+    if (assertionExpiresAtMs !== undefined) jwtExpiresAtMs = Math.min(jwtExpiresAtMs ?? Infinity, assertionExpiresAtMs);
 
     return new Observable<MessageEvent>((subscriber) => {
       let heartbeatTimer: NodeJS.Timeout | undefined;

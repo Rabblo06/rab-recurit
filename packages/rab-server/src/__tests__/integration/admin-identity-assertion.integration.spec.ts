@@ -151,4 +151,80 @@ describeIfDb('platform-admin identity proxy (PR 7, integration)', () => {
     expect(res.status).toBe(503);
     expect(res.body).toMatchObject({ code: 'AUTH_UNAVAILABLE' });
   });
+
+  describe('#509 review fixes', () => {
+    const ORIGIN = 'http://localhost:5173';
+    const cookie = (session: string) => ({ Cookie: `crewflow_session=${session}`, Origin: ORIGIN });
+
+    it('M1: an admin refused by the proxy can still sign out (bearer + refresh); afterwards the same bearer and refresh get 401, while /auth/me stays 403', async () => {
+      turnOn();
+      const { accessToken, refreshToken } = await factory.loginTokens(admin);
+      expect((await get(ORDINARY_ROUTE, accessToken)).status).toBe(403); // refused without an assertion…
+      const out = await http().post('/rest/v1/auth/logout').set('Authorization', `Bearer ${accessToken}`).set('X-Client-Platform', 'mobile').send({ refreshToken });
+      expect(out.status).toBe(204); // …but logout works
+      expect((await get(ORDINARY_ROUTE, accessToken, assertion({ email: admin.email }))).status).toBe(401);
+      expect((await http().post('/rest/v1/auth/refresh').set('X-Client-Platform', 'mobile').send({ refreshToken })).status).toBe(401);
+      // The exemption is logout only: another live session of the same admin is still refused on /auth/me.
+      expect((await get(ORDINARY_ROUTE, adminToken)).status).toBe(403);
+    });
+
+    it('M1: the same for a web cookie session: logout 204 and clears the cookies, then the cookie is 401', async () => {
+      turnOn();
+      const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: admin.email, password: admin.password, applicationTarget: 'manager_web' });
+      expect(login.status).toBe(200);
+      const session = ([] as string[]).concat(login.headers['set-cookie'] ?? []).find((c) => c.startsWith('crewflow_session='))!.split(';')[0]!.split('=')[1]!;
+      expect((await http().get(ORDINARY_ROUTE).set(cookie(session))).status).toBe(403);
+      const out = await http().post('/rest/v1/auth/logout').set(cookie(session)).send({});
+      expect(out.status).toBe(204);
+      expect(([] as string[]).concat(out.headers['set-cookie'] ?? []).some((c) => c.startsWith('crewflow_session=;'))).toBe(true);
+      expect((await http().get(ORDINARY_ROUTE).set(cookie(session)).set(HEADER, assertion({ email: admin.email }))).status).toBe(401);
+    });
+
+    it('Admin Inspect: starting one and using one are both refused without an assertion (checked before inspect runs)', async () => {
+      turnOn();
+      const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'pr7-inspect' });
+      const start = await http().post(`/rest/v1/admin/inspect/${managers[0]!.userId}`).set('Authorization', `Bearer ${adminToken}`).send({});
+      expect(start.status).toBe(403);
+      expect(start.body).toMatchObject({ code: 'ADMIN_IDENTITY_ASSERTION_REQUIRED' });
+      const use = await get(ORDINARY_ROUTE, adminToken).set('x-inspect-session-id', '00000000-0000-4000-8000-000000000000');
+      expect(use.status).toBe(403);
+      expect(use.body).toMatchObject({ code: 'ADMIN_IDENTITY_ASSERTION_REQUIRED' });
+      // With the assertion the same requests get past the proxy check (start then meets its own step-up rule; an unknown
+      // inspect id is ignored and the admin's own /auth/me answers).
+      const started = await http().post(`/rest/v1/admin/inspect/${managers[0]!.userId}`).set('Authorization', `Bearer ${adminToken}`).set(HEADER, assertion({ email: admin.email })).send({});
+      expect(started.body?.code).not.toBe('ADMIN_IDENTITY_ASSERTION_REQUIRED');
+      expect((await get(ORDINARY_ROUTE, adminToken, assertion({ email: admin.email })).set('x-inspect-session-id', '00000000-0000-4000-8000-000000000000')).status).toBe(200);
+    });
+
+    it('realtime: connecting to the stream is refused without an assertion, before any stream opens', async () => {
+      turnOn();
+      Object.assign(overrides, { REALTIME_ENABLED: false }); // a passing request then gets the plain 204, never a held-open stream
+      const refused = await http().get('/rest/v1/realtime/stream').set('Authorization', `Bearer ${adminToken}`);
+      expect(refused.status).toBe(403);
+      expect(refused.body).toMatchObject({ code: 'ADMIN_IDENTITY_ASSERTION_REQUIRED' });
+      expect((await http().get('/rest/v1/realtime/stream').set('Authorization', `Bearer ${adminToken}`).set(HEADER, assertion({ email: admin.email }))).status).toBe(204);
+    });
+
+    it('L5: a refusal writes a real audit_log row in PostgreSQL: the reason code and the admin’s id, no token and no email', async () => {
+      turnOn();
+      const token = assertion({ email: 'audit-probe-other@example.test' });
+      expect((await get(ORDINARY_ROUTE, adminToken, token)).status).toBe(403);
+      const rows = await owner.query<Array<{ actor_user_id: string; organisation_id: string; metadata: Record<string, unknown>; row: string }>>(
+        `SELECT actor_user_id, organisation_id, metadata, row_to_json(a)::text AS row
+           FROM core.audit_log a
+          WHERE action = 'admin.identity_assertion_refused' AND actor_user_id = $1
+          ORDER BY created_at DESC`,
+        [admin.userId],
+      );
+      const mismatch = rows.find((r) => r.metadata?.reason === 'EMAIL_MISMATCH');
+      expect(mismatch).toBeDefined();
+      expect(mismatch!.organisation_id).toBe(admin.organisationId);
+      expect(mismatch!.metadata).toEqual({ reason: 'EMAIL_MISMATCH' });
+      for (const r of rows) {
+        expect(r.row).not.toContain(token);
+        expect(r.row).not.toContain('audit-probe-other');
+        expect(r.row.toLowerCase()).not.toContain(admin.email.toLowerCase());
+      }
+    });
+  });
 });

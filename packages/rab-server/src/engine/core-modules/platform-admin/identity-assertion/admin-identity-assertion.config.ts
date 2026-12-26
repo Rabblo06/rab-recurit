@@ -9,6 +9,9 @@
  *
  * Pure functions only, so env.validation.ts (boot) and AdminIdentityAssertionService (runtime) read the same rules.
  */
+import ipaddr from 'ipaddr.js';
+
+import { EDGE_PROXY_SECRET_HEADER } from '../../../utils/edge-proxy.util';
 
 export const ADMIN_IDENTITY_ASSERTION_VARIABLES = [
   'SERVER_ADMIN_IDENTITY_ASSERTION_HEADER',
@@ -27,14 +30,24 @@ export interface AdminIdentityAssertionConfig {
   audience: string;
 }
 
-/** Header names the API already gives another meaning, or that a client fully controls for other reasons. */
-const RESERVED_HEADERS = new Set([
+/**
+ * Header names the API already gives another meaning, or that a client fully controls for other reasons (standard request
+ * headers, the client-IP headers a proxy sets, and the edge Worker's shared-secret header, #509 review item 6).
+ */
+export const RESERVED_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
   'cookie',
   'host',
   'origin',
   'referer',
   'user-agent',
+  'accept',
+  'content-type',
+  'if-none-match',
+  'last-event-id',
+  'cf-connecting-ip',
+  'x-real-ip',
+  EDGE_PROXY_SECRET_HEADER,
   'x-application-target',
   'x-client-platform',
   'x-client-capabilities',
@@ -53,9 +66,17 @@ function valueOf(env: Partial<Record<AdminIdentityAssertionVariable, unknown>>, 
   return trimmed === '' ? undefined : trimmed;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost');
+/**
+ * True for every spelling of "this machine" (#509 review item 8): `localhost` and `*.localhost` with or without the
+ * trailing dot, all of 127.0.0.0/8, 0.0.0.0, `::1`, `::` and IPv4-mapped forms of those. `URL` has already normalised the
+ * IPv4 spellings (`127.1`, `0x7f.1`, decimal) to dotted quads.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (!ipaddr.isValid(host)) return false;
+  const range = ipaddr.process(host).range();
+  return range === 'loopback' || range === 'unspecified';
 }
 
 /**

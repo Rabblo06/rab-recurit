@@ -2,11 +2,16 @@ import { ForbiddenException, HttpException, ServiceUnavailableException } from '
 import { JwtService } from '@nestjs/jwt';
 import { createHmac, generateKeyPairSync, type KeyObject } from 'node:crypto';
 
+import type { AuditService } from '../../audit/audit.service';
 import type { EnvironmentService } from '../../environment/environment.service';
 import type { TenantContextService } from '../../tenant/tenant-context.service';
 import {
+  ADMIN_ASSERTION_KEYS_FETCH_TIMEOUT_MS,
   ADMIN_ASSERTION_KEYS_MAX_AGE_MS,
+  ADMIN_ASSERTION_KEYS_MAX_BYTES,
   ADMIN_ASSERTION_KEYS_MIN_REFETCH_MS,
+  ADMIN_ASSERTION_REFUSAL_AUDIT_INTERVAL_MS,
+  ADMIN_ASSERTION_REFUSAL_AUDIT_TIMEOUT_MS,
   ADMIN_IDENTITY_ASSERTION_REQUIRED_BODY,
   AdminIdentityAssertionService,
   parseSigningKeys,
@@ -58,26 +63,31 @@ const ON = {
   SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
 };
 
-function harness(values: Record<string, string | undefined> = ON, opts: { keys?: unknown[]; email?: string | null; dbFails?: boolean } = {}) {
+function harness(values: Record<string, string | undefined> = ON, opts: { keys?: unknown[]; email?: string | null; dbFails?: boolean; auditFails?: 'throw' | 'hang' } = {}) {
   const env = { get: jest.fn((name: string) => values[name]) } as unknown as EnvironmentService;
   const query = jest.fn(async () => {
     if (opts.dbFails) throw new Error('connection terminated');
     return opts.email === null ? [] : [{ email: opts.email ?? ADMIN_EMAIL }];
   });
   const tenantContext = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => fn({ query })) } as unknown as TenantContextService;
-  const service = new AdminIdentityAssertionService(env, tenantContext);
+  const record = jest.fn(async (..._args: unknown[]) => {
+    if (opts.auditFails === 'throw') throw new Error('audit insert failed');
+    if (opts.auditFails === 'hang') await new Promise(() => undefined);
+  });
+  const audit = { record } as unknown as AuditService;
+  const service = new AdminIdentityAssertionService(env, tenantContext, audit);
   let document: unknown = { keys: opts.keys ?? [jwk(rsa.publicKey, 'rsa-1'), jwk(ec.publicKey, 'ec-1')] };
   const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(JSON.stringify(document), { status: 200 }));
   const check = (headers: Record<string, string | string[] | undefined>, actor = ADMIN) => service.check(headers, actor);
   const outcome = async (headers: Record<string, string | string[] | undefined>, actor = ADMIN): Promise<number | 'verified' | 'not_required'> => {
     try {
-      return await check(headers, actor);
+      return (await check(headers, actor)).verdict;
     } catch (error) {
       if (error instanceof HttpException) return error.getStatus();
       throw error;
     }
   };
-  return { service, check, outcome, fetchMock, query, tenantContext, setDocument: (d: unknown) => (document = d) };
+  return { service, check, outcome, fetchMock, query, tenantContext, record, setDocument: (d: unknown) => (document = d) };
 }
 
 const valid = () => sign({ email: 'admin.one@example.test' });
@@ -91,8 +101,8 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     it('nothing changes: no header needed, no key fetch, no database read', async () => {
       const h = harness({});
       expect(h.service.enabled).toBe(false);
-      await expect(h.check({})).resolves.toBe('not_required');
-      await expect(h.check({ [HEADER]: 'garbage' })).resolves.toBe('not_required');
+      await expect(h.check({})).resolves.toEqual({ verdict: 'not_required' });
+      await expect(h.check({ [HEADER]: 'garbage' })).resolves.toEqual({ verdict: 'not_required' });
       expect(h.fetchMock).not.toHaveBeenCalled();
       expect(h.query).not.toHaveBeenCalled();
     });
@@ -100,7 +110,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     it('empty values (compose `${X:-}`) count as unset', async () => {
       const h = harness({ SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: '', SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: '  ' });
       expect(h.service.enabled).toBe(false);
-      await expect(h.check({})).resolves.toBe('not_required');
+      await expect(h.check({})).resolves.toEqual({ verdict: 'not_required' });
     });
   });
 
@@ -108,7 +118,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     it('the right assertion is accepted (email compared case-insensitively, read from the database)', async () => {
       const h = harness();
       expect(h.service.enabled).toBe(true);
-      await expect(h.check({ [HEADER]: valid() })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: valid() })).resolves.toMatchObject({ verdict: 'verified' });
       expect(h.fetchMock).toHaveBeenCalledTimes(1);
       expect(h.fetchMock.mock.calls[0]![0]).toBe(JWKS_URL);
       expect(h.fetchMock.mock.calls[0]![1]).toMatchObject({ redirect: 'error' });
@@ -117,12 +127,12 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
 
     it('an ES256 assertion from a P-256 key is accepted too', async () => {
       const h = harness();
-      await expect(h.check({ [HEADER]: sign({ email: ADMIN_EMAIL }, { key: ec.privateKey, kid: 'ec-1', algorithm: 'ES256' }) })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: sign({ email: ADMIN_EMAIL }, { key: ec.privateKey, kid: 'ec-1', algorithm: 'ES256' }) })).resolves.toMatchObject({ verdict: 'verified' });
     });
 
     it('a user who is not a platform admin is never asked for one (no fetch, no read)', async () => {
       const h = harness();
-      await expect(h.check({}, { ...ADMIN, isPlatformAdmin: false })).resolves.toBe('not_required');
+      await expect(h.check({}, { ...ADMIN, isPlatformAdmin: false })).resolves.toEqual({ verdict: 'not_required' });
       expect(h.fetchMock).not.toHaveBeenCalled();
       expect(h.query).not.toHaveBeenCalled();
     });
@@ -182,6 +192,171 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     });
   });
 
+  describe('#509 review fixes', () => {
+    it('the verified result carries the assertion’s exp (a stream ends by then)', async () => {
+      const h = harness();
+      const token = sign({ email: ADMIN_EMAIL }, { expiresIn: 120 });
+      const exp = (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as { exp: number }).exp;
+      await expect(h.check({ [HEADER]: token })).resolves.toEqual({ verdict: 'verified', expiresAtMs: exp * 1000 });
+    });
+
+    it('L3: U+212A KELVIN SIGN in place of k is refused (only A-Z fold; Unicode folding would turn it into k)', async () => {
+      expect('\u212A'.toLowerCase()).toBe('k'); // the trap the old comparison fell into
+      const h = harness(ON, { email: 'kelvin@example.test' });
+      expect(await h.outcome({ [HEADER]: sign({ email: '\u212Aelvin@example.test' }) })).toBe(403);
+      expect(await harness(ON, { email: 'kelvin@example.test' }).outcome({ [HEADER]: sign({ email: 'Kelvin@Example.test' }) })).toBe('verified');
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['L3: a padded email (no trim)', { email: ' admin.one@example.test ' }],
+      ['L3: email_verified false', { email: ADMIN_EMAIL, email_verified: false }],
+      ['L3: email_verified as a string', { email: ADMIN_EMAIL, email_verified: 'true' }],
+    ])('%s → 403', async (_name, claims) => {
+      const h = harness();
+      expect(await h.outcome({ [HEADER]: sign(claims) })).toBe(403);
+    });
+
+    it('L3: email_verified true is accepted; ASCII case still folds', async () => {
+      const h = harness();
+      await expect(h.check({ [HEADER]: sign({ email: 'ADMIN.ONE@EXAMPLE.TEST', email_verified: true }) })).resolves.toMatchObject({ verdict: 'verified' });
+    });
+
+    it('item 8: a header naming a `crit` extension is refused before any key is fetched', async () => {
+      const h = harness();
+      const signed = sign({ email: ADMIN_EMAIL });
+      const [, body, sig] = signed.split('.');
+      const withCrit = `${b64({ alg: 'RS256', typ: 'JWT', kid: 'rsa-1', crit: ['exp'], exp: 1 })}.${body}.${sig}`;
+      expect(await h.outcome({ [HEADER]: withCrit })).toBe(403);
+      expect(h.fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('item 8: a key set with a duplicate kid is unusable → 503', async () => {
+      const h = harness(ON, { keys: [jwk(rsa.publicKey, 'rsa-1'), jwk(otherRsa.publicKey, 'rsa-1')] });
+      expect(await h.outcome({ [HEADER]: valid() })).toBe(503);
+    });
+
+    it('item 7: an unknown kid while the refetch fails → 503 (could not check), not 403', async () => {
+      const h = harness();
+      await expect(h.check({ [HEADER]: valid() })).resolves.toMatchObject({ verdict: 'verified' });
+      h.fetchMock.mockImplementation(async () => {
+        throw new TypeError('fetch failed');
+      });
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ADMIN_ASSERTION_KEYS_MIN_REFETCH_MS + 1);
+      const unknown = sign({ email: ADMIN_EMAIL }, { key: otherRsa.privateKey, kid: 'rotated-2' });
+      expect(await h.outcome({ [HEADER]: unknown })).toBe(503);
+      // Inside the refetch floor the latest attempt is still the failed one: still 503. A known kid keeps working.
+      expect(await h.outcome({ [HEADER]: unknown })).toBe(503);
+      expect(await h.outcome({ [HEADER]: valid() })).toBe('verified');
+    });
+
+    it('L2: a key set larger than the cap is refused by BYTES (multi-byte text), and an endless stream is cancelled → 503', async () => {
+      // 1) Under the cap in UTF-16 units but over it in bytes: three-byte characters.
+      const h1 = harness();
+      const big = JSON.stringify({ keys: [jwk(rsa.publicKey, 'rsa-1')], pad: '\u20ac'.repeat(Math.ceil(ADMIN_ASSERTION_KEYS_MAX_BYTES / 3) + 10) });
+      expect(big.length).toBeLessThan(ADMIN_ASSERTION_KEYS_MAX_BYTES);
+      h1.fetchMock.mockImplementation(async () => new Response(big, { status: 200 }));
+      expect(await h1.outcome({ [HEADER]: valid() })).toBe(503);
+
+      // 2) A body that never ends: read chunk by chunk and cancelled once past the cap.
+      const h2 = harness();
+      let pulled = 0;
+      let cancelled = false;
+      h2.fetchMock.mockImplementation(async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulled += 1;
+              controller.enqueue(new Uint8Array(16 * 1024).fill(32));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+      expect(await h2.outcome({ [HEADER]: valid() })).toBe(503);
+      expect(cancelled).toBe(true);
+      expect(pulled).toBeLessThanOrEqual(ADMIN_ASSERTION_KEYS_MAX_BYTES / (16 * 1024) + 2);
+
+      // 3) A declared Content-Length over the cap is refused before reading.
+      const h3 = harness();
+      h3.fetchMock.mockImplementation(async () => new Response('{}', { status: 200, headers: { 'content-length': String(ADMIN_ASSERTION_KEYS_MAX_BYTES + 1) } }));
+      expect(await h3.outcome({ [HEADER]: valid() })).toBe(503);
+    });
+
+    it('item 7: the fetch is bounded by a 5 s timeout signal; a fetch that times out → 503', async () => {
+      const controller = new AbortController();
+      const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+      const h = harness();
+      h.fetchMock.mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            (init as RequestInit).signal!.addEventListener('abort', () => reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError')));
+          }),
+      );
+      const run = h.outcome({ [HEADER]: valid() });
+      await Promise.resolve();
+      expect(timeout).toHaveBeenCalledWith(ADMIN_ASSERTION_KEYS_FETCH_TIMEOUT_MS);
+      expect(ADMIN_ASSERTION_KEYS_FETCH_TIMEOUT_MS).toBe(5_000);
+      controller.abort();
+      expect(await run).toBe(503);
+    });
+
+    describe('L5: every refusal is audited (reason code and user id only), at most once per admin and reason per minute', () => {
+      it('one refusal → one audit row with the reason, no token and no email; repeats inside the interval add none', async () => {
+        const h = harness();
+        const token = sign({ email: 'someone.else@example.test' });
+        expect(await h.outcome({ [HEADER]: token })).toBe(403);
+        expect(h.record).toHaveBeenCalledTimes(1);
+        const [, ctx, action, opts] = h.record.mock.calls[0]!;
+        expect(ctx).toEqual({ organisationId: ADMIN.organisationId, userId: ADMIN.userId });
+        expect(action).toBe('admin.identity_assertion_refused');
+        expect(opts).toEqual({ metadata: { reason: 'EMAIL_MISMATCH' } });
+        const written = JSON.stringify(h.record.mock.calls[0]!.slice(1));
+        expect(written).not.toContain(token);
+        expect(written).not.toContain('someone.else');
+        expect(written).not.toContain(ADMIN_EMAIL.toLowerCase());
+
+        expect(await h.outcome({ [HEADER]: token })).toBe(403);
+        expect(h.record).toHaveBeenCalledTimes(1);
+        // Another reason is its own row; after the interval the same reason is recorded again.
+        expect(await h.outcome({})).toBe(403);
+        expect(h.record).toHaveBeenCalledTimes(2);
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ADMIN_ASSERTION_REFUSAL_AUDIT_INTERVAL_MS + 1);
+        expect(await h.outcome({ [HEADER]: token })).toBe(403);
+        expect(h.record).toHaveBeenCalledTimes(3);
+      });
+
+      it('a failed audit write still refuses with the same 403 (and is retried on the next refusal)', async () => {
+        const h = harness(ON, { auditFails: 'throw' });
+        const run = h.check({});
+        await expect(run).rejects.toBeInstanceOf(ForbiddenException);
+        await run.catch((error: ForbiddenException) => expect(error.getResponse()).toEqual(ADMIN_IDENTITY_ASSERTION_REQUIRED_BODY));
+        expect(await h.outcome({})).toBe(403);
+        expect(h.record).toHaveBeenCalledTimes(2);
+      });
+
+      it('an audit write that hangs is bounded: still the same 403 after the timeout', async () => {
+        jest.useFakeTimers();
+        try {
+          const h = harness(ON, { auditFails: 'hang' });
+          const run = h.outcome({});
+          await jest.advanceTimersByTimeAsync(ADMIN_ASSERTION_REFUSAL_AUDIT_TIMEOUT_MS + 1);
+          expect(await run).toBe(403);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('a non-admin is never audited (never checked at all)', async () => {
+        const h = harness();
+        await h.check({}, { ...ADMIN, isPlatformAdmin: false });
+        expect(h.record).not.toHaveBeenCalled();
+      });
+    });
+  });
+
   describe('signing keys: fail closed', () => {
     it('keys cannot be fetched (network error, HTTP 500, not JSON, no usable key) → 503, never verified', async () => {
       for (const failure of [
@@ -201,7 +376,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
 
     it('an unknown key id refetches once (key rotation), then 403; no second fetch inside the refetch floor', async () => {
       const h = harness();
-      await expect(h.check({ [HEADER]: valid() })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: valid() })).resolves.toMatchObject({ verdict: 'verified' });
       const unknown = sign({ email: ADMIN_EMAIL }, { key: otherRsa.privateKey, kid: 'rotated-2' });
       jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ADMIN_ASSERTION_KEYS_MIN_REFETCH_MS + 1);
       expect(await h.outcome({ [HEADER]: unknown })).toBe(403);
@@ -212,16 +387,16 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
 
     it('a rotated key published at the URL is picked up on the refetch', async () => {
       const h = harness();
-      await expect(h.check({ [HEADER]: valid() })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: valid() })).resolves.toMatchObject({ verdict: 'verified' });
       h.setDocument({ keys: [jwk(otherRsa.publicKey, 'rotated-2')] });
       jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ADMIN_ASSERTION_KEYS_MIN_REFETCH_MS + 1);
-      await expect(h.check({ [HEADER]: sign({ email: ADMIN_EMAIL }, { key: otherRsa.privateKey, kid: 'rotated-2' }) })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: sign({ email: ADMIN_EMAIL }, { key: otherRsa.privateKey, kid: 'rotated-2' }) })).resolves.toMatchObject({ verdict: 'verified' });
     });
 
     it('keys older than the maximum age are not used: refetch fails → 503', async () => {
       const h = harness();
       const start = Date.now();
-      await expect(h.check({ [HEADER]: valid() })).resolves.toBe('verified');
+      await expect(h.check({ [HEADER]: valid() })).resolves.toMatchObject({ verdict: 'verified' });
       jest.spyOn(Date, 'now').mockReturnValue(start + ADMIN_ASSERTION_KEYS_MAX_AGE_MS + 60_000);
       h.fetchMock.mockImplementation(async () => {
         throw new TypeError('fetch failed');
@@ -232,7 +407,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     it('concurrent requests share one fetch', async () => {
       const h = harness();
       const results = await Promise.all(Array.from({ length: 5 }, () => h.check({ [HEADER]: valid() })));
-      expect(results).toEqual(Array(5).fill('verified'));
+      expect(results.map((r) => r.verdict)).toEqual(Array(5).fill('verified'));
       expect(h.fetchMock).toHaveBeenCalledTimes(1);
     });
   });
@@ -242,7 +417,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
       const h = harness({ SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion' });
       expect(h.service.enabled).toBe(true);
       expect(await h.outcome({ [HEADER]: valid() })).toBe(403);
-      await expect(h.check({}, { ...ADMIN, isPlatformAdmin: false })).resolves.toBe('not_required');
+      await expect(h.check({}, { ...ADMIN, isPlatformAdmin: false })).resolves.toEqual({ verdict: 'not_required' });
       expect(h.fetchMock).not.toHaveBeenCalled();
     });
   });
@@ -278,6 +453,11 @@ describe('parseSigningKeys', () => {
     expect([...keys.keys()].sort()).toEqual(['ec-1', 'rsa-1']);
     expect(keys.get('rsa-1')?.algorithm).toBe('RS256');
     expect(keys.get('ec-1')?.algorithm).toBe('ES256');
+  });
+
+  it('two entries with the same kid make the whole set unusable (throws), even when one of them would be skipped', () => {
+    expect(() => parseSigningKeys({ keys: [jwk(rsa.publicKey, 'k'), jwk(otherRsa.publicKey, 'k')] })).toThrow('duplicate key id');
+    expect(() => parseSigningKeys({ keys: [jwk(rsa.publicKey, 'k'), { kty: 'oct', k: 'c2VjcmV0', kid: 'k' }] })).toThrow('duplicate key id');
   });
 
   it('anything that is not a key set gives no keys', () => {

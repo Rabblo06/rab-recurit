@@ -15852,7 +15852,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     shared-secret algorithm, so the public key can never be used to sign;
   - the issuer is exactly the configured one, and the audience includes the configured one;
   - `exp` is present and in the future, and any `nbf` is not in the future;
-  - its `email` is the admin's own email, compared case-insensitively and read from `core."user"`, never from the client.
+  - its `email` is the admin's own email, read from `core."user"`, never from the client. The comparison folds A–Z only:
+    no trim and no Unicode folding, so U+212A KELVIN SIGN never matches `k` (#509 review L3);
+  - an `email_verified` claim, when present, is `true` (#509 review L3);
+  - its header names no `crit` extension (the JWT library would ignore one, so it is refused; #509 review item 8).
   The check runs in `JwtAuthGuard` for the real actor, before Admin Inspect rebuilds the context. It therefore covers
   the Admin Panel, ordinary routes, the realtime stream, and starting or using an inspect session.
   `PlatformAdminGuard` requires the same verdict again on every Admin Panel route.
@@ -15861,16 +15864,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - "Could not check" gets 503 `AUTH_UNAVAILABLE`: keys that cannot be fetched, keys older than 1 h whose refetch failed,
     or a database error. It is never a pass, and clients keep the session on 503.
   - The log line carries the reason and the user id only, never the assertion, an email or a key.
+  - Every refusal is also audited (#509 review L5): `admin.identity_assertion_refused`, with `metadata.reason` (the refusal
+    code) and the admin as actor, in the admin's own organisation. It never holds a token, an email or a header value. At
+    most one row per admin and reason per minute per API process (an in-process dedupe, the same as `admin.health_viewed`;
+    no Redis). The write is bounded at 2 s, and a failed or slow write still refuses with the same 403. The row is shipped
+    off-host like every platform-admin action.
+  - **Logout is the one exemption (#509 review M1).** `POST /auth/logout` carries `@AllowWithoutAdminIdentityAssertion()`,
+    so an admin refused by the proxy can still end their own session: the session and its refresh family are revoked and
+    the cookies cleared. Every other check on that route stays, including the Origin check for cookies, and nothing is
+    marked verified there. A spec fails if the decorator appears on any other route.
+  - **The realtime stream ends when the assertion does (#509 review L4).** `JwtAuthGuard` records the verified
+    assertion's `exp` on the request's AuthContext, and the stream's heartbeat closes the stream at the first beat after
+    it, the same way it closes one at an access token's expiry.
 - **Keys.**
-  - Fetched with a 5 s timeout and no redirects, at most 256 KB, by one shared fetch.
+  - Fetched with a 5 s timeout and no redirects, by one shared fetch. The body is read as a stream and counted in bytes:
+    past 256 KB the stream is cancelled and the fetch fails, and a declared Content-Length over 256 KB fails before any
+    read (#509 review L2; corrected from "at most 256 KB", which measured UTF-16 units after buffering the whole body).
+  - A key set with two entries for the same `kid` is unusable, so the fetch fails (503; #509 review item 8).
+  - An unknown key id while the latest fetch attempt failed is 503 ("could not check"), not 403: the key may be a rotated
+    one that could not be loaded (#509 review item 7). After a successful fetch an unknown key id is 403.
   - An unknown key id triggers a refetch (key rotation). At most one fetch attempt per 10 s, so garbage key ids cannot
     cause a fetch storm.
   - Keys are used for at most 1 h after a successful fetch.
   - Private keys, symmetric keys, other curves, short RSA keys, `use` other than `sig`, and a mismatched `alg` are skipped.
 - **Boot.** All four settings or none, in every environment; a partial set refuses to start. The header must be a plain
-  name the API does not already use (not `Authorization`, `Cookie`, `X-Forwarded-*`, `X-Client-*`,
-  `X-Inspect-Session-Id`, and so on). The key URL must be https with no credentials in it. In any production signal it
-  must also not be localhost; outside production a localhost http mock is allowed. Error messages name variables only.
+  name the API does not already use (not `Authorization`, `Cookie`, `Accept`, `Content-Type`, `If-None-Match`,
+  `Last-Event-ID`, `X-Forwarded-*`, `CF-Connecting-IP`, `X-Real-IP`, the edge Worker's `X-Crewflow-Proxy-Secret`,
+  `X-Client-*`, `X-Inspect-Session-Id`, and so on). The key URL must be https with no credentials in it. In any production
+  signal it must also not be a loopback host: `localhost` and `*.localhost` (with or without a trailing dot), all of
+  127.0.0.0/8, `0.0.0.0`, `::1`, `::` and their IPv4-mapped forms. Outside production a localhost http mock is allowed.
+  The clock tolerance stays 0: `exp` and `nbf` are checked exactly. Error messages name variables only.
 - **Twenty (read, not copied).**
   - `auth/identity-assertion/services/server-admin-identity-assertion.service.ts:41-171`: the check and its refusal reasons.
   - Same file, `:173-279`: the key cache.
@@ -15906,21 +15929,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     - the right assertion passes on an Admin Panel route and an ordinary route;
     - a missing assertion, the wrong email, an expired token, the wrong audience and a bad signature each get 403 on both;
     - a non-admin is never asked, and an assertion never makes them an admin;
-    - keys that cannot be fetched give 503.
+    - keys that cannot be fetched give 503;
+    - #509 review: logout works without an assertion, by bearer and refresh and by cookie, and the same credentials then get
+      401 while `/auth/me` stays 403; starting and using Admin Inspect are refused without one; connecting to the realtime
+      stream is refused without one; a refusal writes a real `admin.identity_assertion_refused` row (reason and id only).
+  - #509 review unit tests: the KELVIN SIGN, padded and `email_verified` cases; `crit`; a duplicate `kid` → 503; an unknown
+    `kid` while the refetch fails → 503; the byte cap (multi-byte body, an endless stream cancelled, Content-Length); the
+    5 s timeout signal → 503; the refusal audit row, its dedupe, and a failed or hanging write still giving 403; the
+    loopback spellings and reserved headers; `allow-without-admin-identity-assertion.decorator.spec.ts` (logout only);
+    `realtime-gateway.controller.spec.ts` (the stream closes at the assertion's `exp`).
 
 ```
 SECURITY TRADE-OFF (PR7-1): the identity proxy is checked on HTTP requests only
 Decision:   the assertion is required on every authenticated HTTP request by a platform admin (JwtAuthGuard, then
             PlatformAdminGuard on Admin Panel routes). The service-layer platform-admin checks (assertActivePlatformAdmin
             and the like) do not require it, because jobs and CLIs have no request and no proxy in front of them. The
-            sign-in route and refresh are not gated either, as in Twenty: a session obtained outside the proxy can do
-            nothing, because every use of it goes through JwtAuthGuard. The realtime stream is checked when it connects.
+            sign-in route and refresh are not gated either, as in Twenty: a session obtained outside the proxy can be
+            refreshed, but can do nothing else, because every other use of it goes through JwtAuthGuard. The one route
+            that skips the check is logout (an admin refused by the proxy must still be able to end their session). The
+            realtime stream is checked when it connects and closes when the assertion expires.
 Reason:     the assertion is a property of the HTTP request; Twenty checks it at the same point
             (access-token.service.ts:195-203).
 Risk:       (1) someone with shell access to run a CLI as an admin bypasses the proxy. That is server access, outside
-            this control's scope. (2) A realtime stream opened with a valid assertion stays open after the proxy session
-            ends. It carries read-only events, and the next connection is checked again. (3) A stolen admin password still mints a
-            session outside the proxy, but that session cannot be used.
+            this control's scope. (2) A realtime stream opened with a valid assertion stays open until that assertion's
+            `exp`, even if the proxy session ends sooner. It carries read-only events, and the next connection is checked
+            again. (3) A stolen admin password still mints a session outside the proxy, and that session can be
+            refreshed, but it cannot be used for anything but logout. (4) Existing behaviour, listed here as a risk:
+            where admin two-factor is required and the admin has not yet enrolled, a stolen password lets the thief
+            complete enrolment through the public sign-in challenge routes (`/auth/mfa/challenge/enrolment` and
+            `/confirm`), which are pre-auth and outside the proxy. The resulting session is still refused by the proxy,
+            but the thief now holds the second factor too.
 Mitigation: every authenticated route and the realtime connect go through JwtAuthGuard. PlatformAdminGuard re-checks
             the verdict, which only JwtAuthGuard sets and which is never read from a token, header value, body or
             Redis. Sign-in limits and audit are unchanged.
@@ -15933,9 +15971,13 @@ Decision:   an assertion is accepted for whoever its `email` claim names, if tha
             does not check how the proxy authenticated that person.
 Reason:     that is what an identity-aware proxy is for (Twenty and Cloudflare's guidance do the same); the operator
             chooses the proxy's identity provider and policy.
-Risk:       a weak proxy policy (for example an identity provider that lets anyone claim any email) weakens this second
-            check to the strength of that policy. It never weakens Crewflow's own sign-in, which still applies.
+Risk:       (1) a weak proxy policy (for example an identity provider that lets anyone claim any email) weakens this second
+            check to the strength of that policy. It never weakens Crewflow's own sign-in, which still applies. (2) The
+            assertion is not bound to the Crewflow session: a captured assertion can be replayed straight to the origin,
+            with a stolen session, until its `exp`, unless the origin accepts traffic from the proxy only.
 Mitigation: issuer and audience are pinned to one proxy application. Keys come only from the configured https URL.
             The option is an extra layer on top of the session, password and optional two-factor, never a replacement.
+            Deploy guide: put the origin behind the proxy only (Cloudflare Tunnel, or a firewall that admits only the
+            proxy's addresses), so a replayed assertion cannot reach it directly.
 Reversal:   unset the four variables.
 ```

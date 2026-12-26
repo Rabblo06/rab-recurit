@@ -70,6 +70,11 @@ export interface AuthContext {
    */
   adminIdentityAssertion?: 'verified';
   /**
+   * #509 review L4: the verified assertion's `exp`, in epoch ms. Set by `JwtAuthGuard` only, together with
+   * `adminIdentityAssertion`. A long-lived response (the realtime stream) must end by then.
+   */
+  adminIdentityAssertionExpiresAtMs?: number;
+  /**
    * Set ONLY by trusted server code for a system worker scan (see the worker's workspace discovery). Never derived from a JWT, a request
    * body, a queue payload or Redis. Bound as rab.actor_type, which the staff_profile_worker_scan policy checks. Human contexts leave it
    * unset, so they never receive the worker read path.
