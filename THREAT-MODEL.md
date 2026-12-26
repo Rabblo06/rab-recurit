@@ -15788,3 +15788,20 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet or a root dialog open at the refusal is closed, History's own reload 403 with rows on screen clears (the refresh itself succeeding), the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
   - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
   - The reuse-window test needs the new test hook.
+
+## 2026-12-26 — "Require two-factor" switch on the web: Settings → Workspace → Security (CEO or platform admin) and Admin Panel → Organisation (platform admin) (owner decision 2026-12-26, same as Twenty; branch tw-fe/org-require-two-factor; client only, no SQL, no server change; needs tw-be PR 4)
+
+- **Surface:** `packages/rab-front/src/features/settings/workspace/SecurityAuthenticationPage.tsx` and `features/settings/admin-panel/OrganisationSettingsSection.tsx`. Calls only the routes in tw-be's contract §7 C5: `GET /workspace/security` (`twoFactorRequired`, `canChangeTwoFactorRequirement`), `PATCH /workspace/security/two-factor {twoFactorRequired}`, and the existing `PATCH /admin/organisations/:id/settings/security`. No new stored data, header or token.
+- **Twenty reference:** `twenty-front/src/modules/settings/security/components/TwoFactorAuthenticationSwitch.tsx:14-70`; the server checks the field's permission in `workspace/services/workspace.service.ts:173`.
+- **Authority stays on the server:**
+  - `canChangeTwoFactorRequirement` only decides whether a control is drawn. The server re-checks the CEO role (or the active platform admin) on every write, takes the organisation from the session and audits the change. The page never sends an `organisationId`; a test asserts it.
+  - Without the flag the row is a read-only On/Off badge. A server that does not send `twoFactorRequired` shows no row at all, so this can merge before tw-be PR 4 without showing a dead control.
+- **Actor → action → consequence considered:**
+  - *A manager who is not the CEO forces the request (devtools):* the server answers 403. The switch stays on the server's value, the page re-reads it, and one toast says "You can't change this setting." A 404 gets the same words, so no answer implies whether anything else exists.
+  - *A slow or failed save:* the switch never moves before the server answers. This is stricter than Twenty, which flips first and reverts on error. A 5xx keeps the old value and shows the failure copy.
+  - *Two people change it at once:* each save re-reads the server's value afterwards, so the page shows what was stored last. Both changes are audited server-side.
+  - *Turning it on by accident:* a confirm dialog says what happens. Everyone without two-factor must set it up at their next sign-in; no one is signed out now (Twenty's behaviour, forced at sign-in only). Turning it off has no dialog.
+  - *The CEO turns it on without two-factor themself:* allowed, as in Twenty. The page refreshes `GET /auth/mfa`, so the CEO's own Security card at once says the organisation requires it.
+- **Not changed:** the sign-in methods stay read-only on the organisation's page (W6-E2E-04); this one setting is the owner-approved exception (owner 2026-12-26). The sign-in screens are unchanged. The mobile workforce exemption stays until H67 (O2).
+- **SQL:** none in this PR (the column is tw-be's TW-2).
+- **Tests:** `SecurityAuthenticationPage.spec.tsx`: read-only badge without the flag; no row on an older server; on only after the confirm and only on the server's answer; cancel sends nothing; off without a dialog; 403 and 404 keep the value with one message and a re-read; 5xx keeps the value. `OrganisationTwoFactorRequirement.spec.tsx`: the same for the admin panel, including 404.
