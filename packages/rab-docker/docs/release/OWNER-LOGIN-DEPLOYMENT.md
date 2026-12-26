@@ -331,9 +331,10 @@ this drifts.
 > ([`OWNER-LOGIN-RECOVERY.md`](OWNER-LOGIN-RECOVERY.md)). That is why the backup (3.3) is **MANDATORY, before every
 > upgrade**. The declared deployment id (optional, BC-11) still refuses a database bound to another deployment.
 
-**Security audit sink (BC-07): REQUIRED configuration.** In production, rab-api and rab-worker refuse to start without an
-external security audit sink (`security-audit-sink.ts`): `core.audit_log` alone is not tamper-evident under the owner
-login. Set it explicitly in `runtime.env`; it is never committed in a compose file, and the gate refuses it there.
+**Security audit sink (BC-07): REQUIRED configuration.** In production, rab-api and rab-worker need an external security
+audit sink (`security-audit-sink.ts`): `core.audit_log` alone is not tamper-evident under the owner login. An explicit
+`none` or `file` refuses to start; an UNSET value falls back to `stdout` with a boot warning (owner A12, 2026-12-26), which
+is compliant only with the shipper below. Set it explicitly in `runtime.env` (the gate requires the line); it is never committed in a compose file, and the gate refuses it there.
 - `CREWFLOW_AUDIT_SINK=stdout` is the only value production accepts (`none` and `file` are refused). The gate requires it.
 - **`stdout` is compliant ONLY with an off-host, append-only log shipper** that collects rab-api's and rab-worker's
   stdout (for example the Docker log driver or a host agent shipping to a write-once store), or with a reviewed adapter.

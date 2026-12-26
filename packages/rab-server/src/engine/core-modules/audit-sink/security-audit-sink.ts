@@ -85,6 +85,8 @@ export interface AuditSinkConfig {
   file: string | null;
   failure: AuditSinkFailurePolicy;
   production: boolean;
+  /** A12: true when production took the stdout default because CREWFLOW_AUDIT_SINK was unset or empty (a boot warning). */
+  defaulted?: boolean;
 }
 
 const isProduction = (env: Record<string, string | undefined>) => env.NODE_ENV === 'production' || env.RAB_RUNTIME_ENV?.trim() === 'production';
@@ -110,7 +112,7 @@ export function securityAuditSinkConfig(env: Record<string, string | undefined> 
   const failure = rawFailure === undefined || rawFailure === '' ? (production ? 'refuse' : 'log') : rawFailure;
   if (failure !== 'refuse' && failure !== 'log') throw new AuditSinkConfigError('CREWFLOW_AUDIT_SINK_FAILURE must be exactly refuse or log.');
   if (production && failure === 'log') throw new AuditSinkConfigError('production requires CREWFLOW_AUDIT_SINK_FAILURE=refuse (a security event that cannot be recorded must fail closed).');
-  return { mode, file, failure, production };
+  return { mode, file, failure, production, defaulted: production && (rawMode === undefined || rawMode === '') };
 }
 
 /**
@@ -337,6 +339,10 @@ export function createSecurityAuditSink(
   deps: { stdout?: (line: string) => Promise<void>; appendFile?: (path: string, line: string) => Promise<void>; log?: (line: string) => void } = {},
 ): SecurityAuditSink {
   const log = deps.log ?? ((line: string) => console.error(line)); // eslint-disable-line no-console
+  if (config.defaulted) {
+    // A12 (security review of #502, L3): the default is never silent. Names only, no value.
+    log('[audit-sink] WARNING CREWFLOW_AUDIT_SINK is unset in production: using the stdout default. stdout is compliant only when an off-host, append-only log shipper collects this process\'s output (BC-07); set CREWFLOW_AUDIT_SINK=stdout explicitly once it does.');
+  }
   if (config.mode === 'none') return new NoSink();
   if (config.mode === 'stdout') {
     const out = deps.stdout ?? ((line: string) => new Promise<void>((resolve, reject) => process.stdout.write(`${line}\n`, (e) => (e ? reject(e) : resolve()))));
