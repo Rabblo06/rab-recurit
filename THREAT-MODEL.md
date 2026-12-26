@@ -16155,7 +16155,7 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
     owner text in its audit identity, is caught: the registry withholds the result or does not offer the tool. A
     single-word or hyphenated name would still pass the shape check (see "shape only" below).
   - **Redaction stays fail-closed without a source:**
-    - While no source is registered in a process (the Worker until the H58 wiring lands, and test registries),
+    - While no source is registered in a process (a process graph without LogicFunctionWorkerModule, and test registries),
       `AI_CUSTOM_TOOL_REDACTION_FALLBACK` (`fn_` / `custom_function`) still replaces any `fn_*` name in audit rows and
       call summaries: `execute_tool`, `learn_tools` and a direct SDK call (`recordUnknownToolCall`, which before this
       change wrote the raw name).
@@ -16180,3 +16180,35 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   - **Consequence:** availability only. No data crosses tenants or owners, and the per-minute token buckets
     (10 / member, 30 / organisation) still bound the total.
   - Kept as is. We will revisit it (a per-member share of the organisation cap) if it shows up in use.
+
+## 2026-12-26 — Apps: saved functions as AI tools in Worker chat (owner A4 / H58; PR #494)
+
+- **What changed:** rab-worker's WorkerModule imports `LogicFunctionWorkerModule` (the one approved deep import,
+  worker-deep-import 18 → 19). Its `LogicFunctionToolProvider` registers as the custom tool source of the Worker's one
+  `AiToolRegistry`, the instance `AiTurnRunnerService` calls `forTurn` on. A chat turn in the Worker therefore offers,
+  and can run, the turn owner's enabled AI-tool functions. Before this, only the API process offered them.
+- **New data flow:** the owner's function name, description, parameter schema and (redacted) results now reach the
+  model provider from the Worker, in that owner's own turns only. This is the same flow the API path had, and the one
+  the owner approved for "use it in chat" (12-25 12:50).
+- **Controls, unchanged and the same code as the API path:**
+  - the actor is rebuilt from the database by `AiAccessService.rebuildForWorker` (the job carries ids only; they must
+    match the session's membership). organisationId never comes from a client;
+  - listing: `canRun` → tenant context → the owner-scoped repository query → FORCE RLS with the owner predicate;
+  - every call: the registry's session re-check, then `assertCanRun`, a reload by id as owner, the throttle (fails
+    closed with 503 on any Redis error) and the bounded runner;
+  - the custom-tool list is per turn (no cache across turns); a listing error offers no tools;
+  - audit rows carry ids, version, trigger, outcome, duration and error code only; results go through `redactForModel`.
+- **Actor → action → consequence:** a member whose `ai.use` is revoked, who is removed, or whose organisation or the
+  platform turns AI off while a turn is queued has the turn refused at `rebuildForWorker`, or the call refused at the
+  per-call re-check. Another member (same workspace or another organisation) never sees or runs the function.
+- **Worker graph and HTTP:** `http: false` leaves out the Test and lookups controllers. `LogicFunctionModule`'s CRUD
+  and Apps inventory controllers are in the graph, as AuthModule's and others' already were, but serve nothing: the
+  Worker is a Nest application context with no HTTP adapter. The worker-module-boot spec pins that, the single
+  registry instance shared by the provider and the turn runner, and the absence of the two execution controllers.
+- **Database role:** the Worker reads through `TenantContextService` on its runtime DataSource (the restricted runtime
+  login, no BYPASSRLS, asserted by the Worker's existing ai-worker spec). No other DataSource is opened.
+- **Tests:** rab-worker worker-module-boot.integration.spec.ts (registration, one registry, no execution controllers,
+  no HTTP adapter); rab-server apps-abuse-boundaries.integration.spec.ts (the Worker imports exactly the wrapper; with no
+  source registered nothing is offered or run; owner / B / C isolation through `rebuildForWorker` → `forTurn`, the
+  Worker's path). Known gap: no test runs an `fn_` tool inside the booted WorkerModule itself; that path is the same
+  classes as the abuse spec's, joined by the registration the boot spec proves.

@@ -161,8 +161,8 @@ export const WORKER_PROCESSORS = [
     // the Worker-only model side: gateway, model factory, turn runner, title service. Only this process can call a model.
     AiWorkerCoreModule,
     // Apps (#494, owner A4 / H58): the one-file wrapper that registers LogicFunctionToolProvider with this process's
-    // AiToolRegistry (no controller), so a chat turn offers the owner's AI-tool functions. The registry still applies its
-    // own generic checks to every listing and call (owner A5 / H59).
+    // AiToolRegistry, so a chat turn offers the owner's AI-tool functions. The registry still applies its own generic
+    // checks to every listing and call (owner A5 / H59). No Apps route is served: this graph has no HTTP adapter.
     LogicFunctionWorkerModule,
     // BullMQ migration: processor discovery (built into @nestjs/core — no new dependency).
     DiscoveryModule,
