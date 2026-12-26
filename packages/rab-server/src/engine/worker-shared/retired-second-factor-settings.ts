@@ -1,5 +1,5 @@
 /**
- * Owner rules R.1 (26 Dec 21:00, docs/ADMIN-SIGNIN-LIKE-TWENTY.md §R): two-factor is optional for everyone, platform
+ * Owner rules R.1 (26 Dec 21:00): two-factor is optional for everyone, platform
  * administrators included, like Twenty; the only requirement is an organisation's own "Require two-factor" switch.
  * These server-wide settings are therefore RETIRED: nothing reads them, and the production boot refusal that required
  * AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true (with its break-glass override) is gone.
@@ -7,6 +7,9 @@
  * A deployment that still sets one is not refused (that would turn a harmless leftover into an outage): the API and the
  * Worker log one warning per start naming the variables, never their values. Read from the RAW configuration, because
  * the names are no longer schema properties. A blank value counts as unset.
+ *
+ * It lives in worker-shared/ because the Worker logs the same warning, and worker-shared/ is the only rab-server folder
+ * Worker code may import (tools/check-import-boundaries.cjs, worker-deep-import). It reads only its argument.
  */
 export const RETIRED_SECOND_FACTOR_SETTINGS = [
   'AUTH_MFA_ENFORCE_PLATFORM_ADMIN',

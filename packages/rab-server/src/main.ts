@@ -20,7 +20,7 @@ import { assertRuntimeDatabaseIdentity, RuntimeDbError } from './database/typeor
 import { runDatabaseBootGates } from './database/boot-checks/database-boot-gates';
 import { installSessionRoleResetOnDataSource } from './database/postgres/session-role-reset';
 import { startSecurityPostureMonitoring } from './engine/core-modules/health/security-readiness';
-import { retiredSecondFactorSettingsWarning } from './engine/core-modules/environment/retired-second-factor-settings';
+import { retiredSecondFactorSettingsWarning } from './engine/worker-shared/retired-second-factor-settings';
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
 import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';

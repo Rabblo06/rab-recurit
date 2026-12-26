@@ -1,5 +1,5 @@
 import { validate } from '../../environment/env.validation';
-import { RETIRED_SECOND_FACTOR_SETTINGS } from '../../environment/retired-second-factor-settings';
+import { RETIRED_SECOND_FACTOR_SETTINGS } from '../../../worker-shared/retired-second-factor-settings';
 
 const validEnv = {
   DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab',

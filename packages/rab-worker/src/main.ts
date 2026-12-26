@@ -48,7 +48,7 @@ import {
 import { SHIFT_STATEMENT_QUEUE_NAME, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { boundedPublish, createQueueProducerConnection, QUEUE_PRODUCER_REDIS_OPTIONS } from '@rab/server/engine/worker-shared/queue-producer-connection';
 import { maskRedisSecrets, QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl, redisProductionWarnings } from '@rab/server/engine/worker-shared/redis-connection-profiles';
-import { retiredSecondFactorSettingsWarning } from '@rab/server/engine/core-modules/environment/retired-second-factor-settings';
+import { retiredSecondFactorSettingsWarning } from '@rab/server/engine/worker-shared/retired-second-factor-settings';
 import { parseWorkerShutdownTimeoutMs, WORKER_SHUTDOWN_HARD_EXIT_MARGIN_MS } from '@rab/server/engine/worker-shared/worker-shutdown-timeout.contract';
 import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';

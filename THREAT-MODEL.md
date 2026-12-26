@@ -16278,7 +16278,7 @@ entry above.
   `AUTH_MFA_MOBILE_POLICY` are no longer schema properties. The production boot refusal that required
   `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (and its break-glass override) is deleted. A leftover value only logs one
   start-up warning in the API and the Worker, naming the variables and never their values
-  (`environment/retired-second-factor-settings.ts`). `LoginSecondFactorPolicyService.requirementFor`: an enrolled
+  (`worker-shared/retired-second-factor-settings.ts`). `LoginSecondFactorPolicyService.requirementFor`: an enrolled
   account is always challenged; otherwise set-up is forced only while the organisation's own "Require two-factor"
   switch is on; otherwise nothing. Mobile sign-ins follow the same rule (the "exempt" policy is gone). The admin
   bootstrap no longer refuses to create the first administrator when the enforcement flag is off. The admin panel no
