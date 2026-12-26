@@ -17,13 +17,33 @@ export interface PersistRule {
   project?: (data: unknown) => unknown;
 }
 
-function pick(fields: readonly string[]) {
+/** The type a kept field must have; a field of any other type drops the whole entry (a planted or changed answer). */
+type FieldType = 'string' | 'string?' | 'boolean' | 'string[]';
+
+function hasType(value: unknown, type: FieldType): boolean {
+  switch (type) {
+    case 'string':
+      return typeof value === 'string';
+    case 'string?':
+      return value === null || typeof value === 'string';
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'string[]':
+      return Array.isArray(value) && value.every((item) => typeof item === 'string');
+  }
+}
+
+function pick(fields: Readonly<Record<string, FieldType>>) {
   return (data: unknown): unknown => {
     if (data === null) return null; // an answer of "none" (e.g. no workspace yet) is kept as it is
     if (typeof data !== 'object' || Array.isArray(data)) return undefined; // an unexpected shape is not written
     const source = data as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const field of fields) if (Object.hasOwn(source, field)) out[field] = source[field];
+    for (const [field, type] of Object.entries(fields)) {
+      if (!Object.hasOwn(source, field) || source[field] === undefined) continue;
+      if (!hasType(source[field], type)) return undefined;
+      out[field] = source[field];
+    }
     return out;
   };
 }
@@ -36,12 +56,12 @@ function booleanFlags(data: unknown): unknown {
   return out;
 }
 
-const workspaceFields = pick(['id', 'name', 'subdomain', 'logoKey', 'status', 'schemaStatus', 'schemaRequired', 'onboardingCompletedAt', 'createdAt']);
+const workspaceFields = pick({ id: 'string', name: 'string', subdomain: 'string', logoKey: 'string?', status: 'string', schemaStatus: 'string?', schemaRequired: 'boolean', onboardingCompletedAt: 'string?', createdAt: 'string' });
 const UNSETTLED_SCHEMA = new Set(['CREATING', 'FAILED', 'MIGRATING']);
 
 export const PERSIST_ALLOW_LIST: readonly PersistRule[] = [
   // "the signed-in user's own role and permission list" (no name, email, session id or expiry)
-  { pattern: ['me'], why: "the signed-in user's own roles", project: pick(['id', 'roles', 'isPlatformAdmin', 'organisationId', 'workspaceId']) },
+  { pattern: ['me'], why: "the signed-in user's own roles", project: pick({ id: 'string', roles: 'string[]', isPlatformAdmin: 'boolean', organisationId: 'string', workspaceId: 'string?' }) },
   { pattern: ['auth', 'capabilities'], why: "the signed-in user's own permission list", project: booleanFlags },
   // "feature switches": the AI switches are not saved. Their key carries the session id (features/ai/aiApi.ts aiKeys:
   // scope = generation:session:workspace), and session data is never written. The other switches ride on the permission
@@ -50,7 +70,7 @@ export const PERSIST_ALLOW_LIST: readonly PersistRule[] = [
   {
     pattern: ['profile', 'preferences'],
     why: 'theme, navigation style, time zone and date/time formats',
-    project: pick(['theme', 'accent', 'navPreference', 'timezone', 'dateFormat', 'timeFormat', 'firstDayOfWeek']),
+    project: pick({ theme: 'string', accent: 'string?', navPreference: 'string', timezone: 'string', dateFormat: 'string', timeFormat: 'string', firstDayOfWeek: 'string' }),
   },
   // "workspace name and logo". Only a settled answer: a saved "renamed" or "not found" would redirect or block the page
   // on an old answer before the server is asked again.
@@ -60,12 +80,12 @@ export const PERSIST_ALLOW_LIST: readonly PersistRule[] = [
     project: (data) => {
       if (typeof data !== 'object' || data === null) return undefined;
       const host = data as { state?: unknown; workspace?: { subdomain?: unknown; displayName?: unknown } };
-      if (host.state === 'default') return pick(['state', 'defaultUrl', 'workspaceBaseDomain'])(data);
+      if (host.state === 'default') return pick({ state: 'string', defaultUrl: 'string?', workspaceBaseDomain: 'string?' })(data);
       if (host.state !== 'workspace' || typeof host.workspace !== 'object' || host.workspace === null) return undefined;
-      return {
-        ...(pick(['state', 'defaultUrl', 'workspaceBaseDomain', 'canonicalUrl'])(data) as object),
-        workspace: { subdomain: host.workspace.subdomain, displayName: host.workspace.displayName ?? null },
-      };
+      const top = pick({ state: 'string', defaultUrl: 'string?', workspaceBaseDomain: 'string?', canonicalUrl: 'string?' })(data);
+      const workspace = pick({ subdomain: 'string', displayName: 'string?' })(host.workspace) as { subdomain?: string; displayName?: string | null } | undefined;
+      if (!top || !workspace || typeof workspace.subdomain !== 'string') return undefined;
+      return { ...(top as object), workspace: { subdomain: workspace.subdomain, displayName: workspace.displayName ?? null } };
     },
   },
   // Only a finished workspace: the onboarding gate redirects on what it reads, and an old "not set up yet" answer would

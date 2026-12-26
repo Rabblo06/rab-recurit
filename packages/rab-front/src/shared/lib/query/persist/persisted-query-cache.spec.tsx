@@ -1,10 +1,12 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { dehydrate, hydrate, QueryClient, useQuery } from '@tanstack/react-query';
+import { dehydrate, hashKey, hydrate, QueryClient, useQuery } from '@tanstack/react-query';
+import { freshAnswer } from '../fresh-answer';
 import { persistQueryClientSave } from '@tanstack/react-query-persist-client';
 import type { SessionStatus } from '../../auth-session';
 import axios from 'axios';
 import { applyIdentityFromServer, getSessionStatus, markUnauthenticated } from '../../auth-session';
 import { startRealtimeClient } from '../../realtime-client';
+import { resolveIdentityViaCookie } from '../../../api';
 import { AppQueryClientProvider, liveSessionSource, setUpPersistedQueryCache } from './AppQueryClientProvider';
 import { createMemoryStore, isIndexedDbAvailable, openIndexedDbStore, type KeyValueStore } from './indexeddb-store';
 import { mayPersist, NEVER_PERSIST, PERSIST_ALLOW_LIST } from './persist-allow-list';
@@ -79,7 +81,14 @@ function fillCache(qc: QueryClient) {
 /** The "emptied" note in memory, so tests never share the page's localStorage. */
 function memoryNote(): EmptiedNote & { isSet: () => boolean } {
   let present = false;
-  return { set: () => { present = true; }, present: () => present, remove: () => { present = false; }, isSet: () => present };
+  let stamp = 0;
+  return {
+    set: () => { present = true; stamp += 1; },
+    present: () => present,
+    remove: () => { present = false; },
+    stamp: () => String(stamp),
+    isSet: () => present,
+  };
 }
 
 function setUp(opts: { store?: KeyValueStore; status?: SessionStatus; userId?: string | null; org?: string | null; appVersion?: string; now?: () => number; note?: EmptiedNote } = {}) {
@@ -545,6 +554,116 @@ describe('security review follow-ups (2026-12-26)', () => {
   });
 });
 
+describe('security review of #527 (2026-12-26)', () => {
+  const state = (data: unknown, extra: Record<string, unknown> = {}) => ({
+    data, dataUpdateCount: 3, dataUpdatedAt: Date.now() - 1_000, error: null, errorUpdateCount: 0, errorUpdatedAt: 0,
+    fetchFailureCount: 0, fetchFailureReason: null, fetchMeta: null, isInvalidated: false, status: 'success', fetchStatus: 'idle', ...extra,
+  });
+  async function plant(store: KeyValueStore, queries: unknown[], savedAt = Date.now()) {
+    const key = recordKey(A, VERSION);
+    await store.set(key, JSON.stringify({ owner: A, appVersion: VERSION, savedAt, client: { timestamp: savedAt, buster: VERSION, clientState: { mutations: [], queries } } }));
+    await store.set(POINTER_KEY, key);
+  }
+
+  it('saves no error or fetch counters: the state written is a fixed field list', async () => {
+    const { store, qc, cache } = track(setUp());
+    let fail = true;
+    const queryFn = async () => { if (fail) throw new Error('down'); return { canApprovePayroll: true }; };
+    await qc.fetchQuery({ queryKey: ['auth', 'capabilities'], queryFn }).catch(() => undefined);
+    fail = false;
+    await qc.fetchQuery({ queryKey: ['auth', 'capabilities'], queryFn, staleTime: 0 });
+    expect(qc.getQueryState(['auth', 'capabilities'])?.errorUpdateCount).toBe(1);
+    await save(qc, cache);
+    const saved = (await savedRecord(store))!.record.client.clientState.queries.find((q: { queryKey: unknown[] }) => q.queryKey[0] === 'auth');
+    expect(saved.state).toEqual({
+      data: { canApprovePayroll: true }, dataUpdatedAt: expect.any(Number), dataUpdateCount: 0, error: null, errorUpdateCount: 0, errorUpdatedAt: 0,
+      fetchFailureCount: 0, fetchFailureReason: null, fetchMeta: null, isInvalidated: true, status: 'success', fetchStatus: 'idle',
+    });
+  });
+
+  it('a restored permission list (even a planted errorUpdateCount) is never a fresh answer until the server answers', async () => {
+    const disk = createMemoryStore();
+    await plant(disk, [{ queryKey: ['auth', 'capabilities'], queryHash: '["auth","capabilities"]', state: state({ canApprovePayroll: true }, { errorUpdateCount: 5, errorUpdatedAt: 1 }) }]);
+    let releaseRead: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const store: KeyValueStore = { ...disk, get: async (key) => { await held; return disk.get(key); } };
+    const { qc, cache } = track(setUp({ store }));
+    let answer: (value: unknown) => void = () => undefined;
+    const queryFn = () => new Promise((resolve) => { answer = resolve; });
+    function Approve() {
+      const result = useQuery({ queryKey: ['auth', 'capabilities'], queryFn });
+      const fresh = freshAnswer(result) as { canApprovePayroll?: boolean } | undefined;
+      return <p>{`shown:${(result.data as { canApprovePayroll?: boolean } | undefined)?.canApprovePayroll ?? '-'} fresh:${fresh?.canApprovePayroll ?? '-'}`}</p>;
+    }
+    render(<AppQueryClientProvider client={qc} persisted={cache}><Approve /></AppQueryClientProvider>);
+    expect(screen.getByText('shown:- fresh:-')).toBeInTheDocument(); // mounted before the restore resolves
+    await act(async () => { releaseRead(); });
+    await screen.findByText('shown:true fresh:-'); // restored: shown, never fresh
+    await act(async () => { answer({ canApprovePayroll: false }); });
+    await screen.findByText('shown:false fresh:false'); // only the server's answer is fresh
+  });
+
+  it('derives the hash from the key: a planted hash never puts data under another key', async () => {
+    const store = createMemoryStore();
+    await plant(store, [{ queryKey: ['profile', 'preferences'], queryHash: '["payroll","runs"]', state: state({ theme: 'dark' }) }]);
+    const { cache } = track(setUp({ store }));
+    const client = await cache.persistOptions.persister.restoreClient();
+    expect(client?.clientState.queries.map((q) => q.queryHash)).toEqual([hashKey(['profile', 'preferences'])]);
+    const qc = new QueryClient();
+    hydrate(qc, client!.clientState);
+    expect(qc.getQueryCache().find({ queryKey: ['payroll', 'runs'] })).toBeUndefined();
+    expect(qc.getQueryData(['profile', 'preferences'])).toEqual({ theme: 'dark' });
+  });
+
+  it('another tab signing out stops a pending and an in-flight write in this tab (shared stamp)', async () => {
+    const note = memoryNote();
+    const store = createMemoryStore();
+    const tabA = track(setUp({ store, note }));
+    const tabB = track(setUp({ store, note }));
+    // Pending in B, then A signs out (or empties the store any other way): B's save is dropped.
+    tabB.qc.setQueryData(['profile', 'preferences'], { theme: 'dark' });
+    await persistQueryClientSave({ queryClient: tabB.qc, ...tabB.cache.persistOptions });
+    await tabA.cache.discard();
+    await tabB.cache.flush();
+    expect(await store.keys()).toEqual([]);
+    // In flight in B: the store answers slowly, A empties it in the middle.
+    let releaseGet: () => void = () => undefined;
+    const slow: KeyValueStore = { ...store, get: async (key) => { await new Promise<void>((resolve) => { releaseGet = resolve; }); return store.get(key); } };
+    const tabC = track(setUp({ store: slow, note }));
+    tabC.qc.setQueryData(['profile', 'preferences'], { theme: 'light' });
+    await persistQueryClientSave({ queryClient: tabC.qc, ...tabC.cache.persistOptions });
+    const writing = tabC.cache.flush();
+    await Promise.resolve();
+    await tabA.cache.discard();
+    releaseGet();
+    await writing;
+    expect(await store.keys()).toEqual([]);
+  });
+
+  it('does not restore a record saved in the future, and clamps an answer time to now', async () => {
+    const store = createMemoryStore();
+    await plant(store, [{ queryKey: ['profile', 'preferences'], queryHash: 'x', state: state({ theme: 'dark' }) }], Date.now() + 60 * 60_000);
+    const { cache } = track(setUp({ store }));
+    expect(await cache.persistOptions.persister.restoreClient()).toBeUndefined();
+    const clamped = sanitizeClient({ timestamp: 0, buster: VERSION, clientState: { mutations: [], queries: [
+      { queryKey: ['profile', 'preferences'], queryHash: 'x', state: state({ theme: 'dark' }, { dataUpdatedAt: 5_000 }) as never },
+    ] } }, 1_000);
+    expect(clamped.clientState.queries[0].state.dataUpdatedAt).toBe(1_000);
+  });
+
+  it('drops a restored entry whose kept fields have the wrong type', async () => {
+    const store = createMemoryStore();
+    await plant(store, [
+      { queryKey: ['me'], queryHash: 'x', state: state({ id: A.userId, organisationId: A.organisationId, roles: [{ evil: true }], isPlatformAdmin: 'yes' }) },
+      { queryKey: ['profile', 'preferences'], queryHash: 'y', state: state({ theme: { nested: 1 } }) },
+      { queryKey: ['auth', 'capabilities'], queryHash: 'z', state: state({ canApprovePayroll: true }) },
+    ]);
+    const { cache } = track(setUp({ store }));
+    const client = await cache.persistOptions.persister.restoreClient();
+    expect(client?.clientState.queries.map((q) => q.queryKey)).toEqual([['auth', 'capabilities']]);
+  });
+});
+
 describe('its two timers send no request (automatic-requests manifest: no-request)', () => {
   it('neither the restore timeout nor the write throttle fetches anything', async () => {
     const fetchSpy = jest.fn();
@@ -584,7 +703,7 @@ describe('liveSessionSource', () => {
     const source = liveSessionSource(qc);
     const restored = sanitizeClient({ timestamp: 1, buster: VERSION, clientState: { mutations: [], queries: [
       { queryKey: ['me'], queryHash: '["me"]', state: { data: { id: 'user-a', organisationId: 'org-old', roles: [] }, dataUpdateCount: 3, dataUpdatedAt: 1, error: null, errorUpdateCount: 0, errorUpdatedAt: 0, fetchFailureCount: 0, fetchFailureReason: null, fetchMeta: null, isInvalidated: false, status: 'success', fetchStatus: 'idle' } },
-    ] } });
+    ] } }, 2);
     hydrate(qc, restored.clientState);
     expect(qc.getQueryData(['me'])).toEqual({ id: 'user-a', organisationId: 'org-old', roles: [] });
     expect(source.getConfirmedOrganisationId()).toBeNull();
@@ -592,6 +711,29 @@ describe('liveSessionSource', () => {
     expect(source.getConfirmedOrganisationId()).toBe('org-new');
     qc.setQueryData(['me'], { id: 'user-b', organisationId: 'org-new', roles: [] });
     expect(source.getConfirmedOrganisationId()).toBeNull(); // someone else's answer
+  });
+
+  it("prefers the api layer's /auth/me answer when it is newer than the ['me'] query (organisation switch, M2 lag)", async () => {
+    const qc = new QueryClient();
+    applyIdentityFromServer({ userId: 'user-a', sessionId: 's-1' });
+    let time = 1_000;
+    const source = liveSessionSource(qc, () => time);
+    const unsubscribe = source.subscribe(() => undefined);
+    qc.setQueryData(['me'], { id: 'user-a', organisationId: 'org-1', roles: [] }, { updatedAt: 2_000 });
+    expect(source.getConfirmedOrganisationId()).toBe('org-1');
+    time = 3_000;
+    const getSpy = jest.spyOn(axios, 'get').mockResolvedValue({ data: { id: 'user-a', sessionId: 's-2', organisationId: 'org-2', roles: [] } });
+    try {
+      await resolveIdentityViaCookie();
+      await Promise.resolve();
+      expect(source.getConfirmedOrganisationId()).toBe('org-2');
+      time = 4_000;
+      qc.setQueryData(['me'], { id: 'user-a', organisationId: 'org-2', roles: [] }, { updatedAt: 5_000 });
+      expect(source.getConfirmedOrganisationId()).toBe('org-2');
+    } finally {
+      getSpy.mockRestore();
+      unsubscribe();
+    }
   });
 });
 

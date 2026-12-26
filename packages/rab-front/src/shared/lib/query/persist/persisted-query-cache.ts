@@ -1,4 +1,4 @@
-import type { DehydrateOptions, Query, QueryClient } from '@tanstack/react-query';
+import { hashKey, type DehydrateOptions, type Query, type QueryClient } from '@tanstack/react-query';
 import type { PersistedClient, Persister } from '@tanstack/react-query-persist-client';
 import type { SessionStatus } from '../../auth-session';
 import type { KeyValueStore } from './indexeddb-store';
@@ -29,6 +29,8 @@ export const MAX_AGE_MS = 24 * 60 * 60_000;
 export const WRITE_THROTTLE_MS = 1_000;
 export const RESTORE_TIMEOUT_MS = 500;
 export const POINTER_KEY = 'current';
+/** A record saved further in the future than this (a wrong clock, or a planted record) is not restored. */
+export const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 
 export interface PersistOwner {
   userId: string;
@@ -64,23 +66,42 @@ function byteLength(text: string): number {
 }
 
 /**
- * Keeps only allow-listed, successful queries, each projected to its rule's fields; never any mutation. With `now`, an
- * answer the server gave more than MAX_AGE_MS ago is dropped too, so re-saving an entry never extends its life.
+ * Keeps only allow-listed, successful queries, each projected to its rule's fields; never any mutation. An answer the
+ * server gave more than MAX_AGE_MS before `now` is dropped, so re-saving an entry never extends its life.
+ *
+ * The state is rebuilt from a fixed field list, never copied: a restored answer must never look fetched in this page
+ * load. `isFetchedAfterMount` counts both `dataUpdateCount` and `errorUpdateCount`, so both start at 0 (an observer
+ * mounted before the restore would otherwise see a saved error count as "fetched" and `freshAnswer()` would hand out a
+ * restored permission). The hash is derived from the key here, never read from the record.
  */
-export function sanitizeClient(client: PersistedClient, now?: number): PersistedClient {
+export function sanitizeClient(client: PersistedClient, now: number): PersistedClient {
   const queries = [];
   for (const query of client.clientState.queries) {
+    if (!Array.isArray(query.queryKey)) continue;
     const rule = persistRuleFor(query.queryKey);
-    if (!rule || query.state.status !== 'success') continue;
-    if (now !== undefined && now - query.state.dataUpdatedAt > MAX_AGE_MS) continue;
+    if (!rule || query.state?.status !== 'success') continue;
+    const answeredAt = query.state.dataUpdatedAt;
+    if (typeof answeredAt !== 'number' || !Number.isFinite(answeredAt) || now - answeredAt > MAX_AGE_MS) continue;
     const data = rule.project ? rule.project(query.state.data) : query.state.data;
     if (data === undefined) continue;
-    // Only the fields hydrate needs: no promise, no error, no meta.
     queries.push({
       queryKey: query.queryKey,
-      queryHash: query.queryHash,
-      // dataUpdateCount 0 marks a restored answer: anything read from the server in this page load counts up from 1.
-      state: { ...query.state, data, dataUpdateCount: 0, error: null, fetchFailureReason: null, fetchStatus: 'idle' as const },
+      queryHash: hashKey(query.queryKey),
+      state: {
+        data,
+        dataUpdatedAt: Math.min(answeredAt, now),
+        // 0 marks a restored answer: anything read from the server in this page load counts up from 1.
+        dataUpdateCount: 0,
+        error: null,
+        errorUpdateCount: 0,
+        errorUpdatedAt: 0,
+        fetchFailureCount: 0,
+        fetchFailureReason: null,
+        fetchMeta: null,
+        isInvalidated: true,
+        status: 'success' as const,
+        fetchStatus: 'idle' as const,
+      },
     });
   }
   return { ...client, clientState: { queries, mutations: [] } };
@@ -138,7 +159,9 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
   const restoredHashes = new Set<string>();
   /** Bumps on every discard: a save scheduled before it is dropped. */
   let epoch = 0;
-  let pending: { client: PersistedClient; owner: PersistOwner; epoch: number } | null = null;
+  /** A save carries the epoch of this tab and the emptied stamp shared by every tab of this origin. */
+  type SaveJob = { client: PersistedClient; owner: PersistOwner; epoch: number; stamp: string | null };
+  let pending: SaveJob | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let writing: Promise<void> = Promise.resolve();
   /** The person:organisation of the last confirmed session or write in this page load. */
@@ -185,9 +208,12 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
     queryClient.getMutationCache().clear();
   };
 
-  const write = async (job: { client: PersistedClient; owner: PersistOwner; epoch: number }): Promise<void> => {
+  /** Emptied since the save was asked for, in this tab (epoch) or in another (the shared stamp). */
+  const stale = (job: SaveJob): boolean => job.epoch !== epoch || emptiedNote.stamp() !== job.stamp;
+
+  const write = async (job: SaveJob): Promise<void> => {
     // The person or the organisation changed since this save was asked for, or the store was emptied: drop it.
-    if (job.epoch !== epoch || !sameOwner(job.owner, confirmedOwner())) return;
+    if (stale(job) || !sameOwner(job.owner, confirmedOwner())) return;
     const key = recordKey(job.owner, appVersion);
     const savedAt = now();
     const record: SavedRecord = { owner: job.owner, appVersion, savedAt, client: sanitizeClient(job.client, savedAt) };
@@ -198,15 +224,16 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
     }
     const current = await store.get(POINTER_KEY).catch(() => undefined);
     if (current !== key) await store.clear(); // another user, organisation or version: delete it first
-    if (job.epoch !== epoch) return;
+    if (stale(job)) return;
     await store.set(key, json);
-    // Emptied (signed out, another person) while the record was being written: leave nothing, not even the pointer.
-    if (job.epoch !== epoch) {
+    // Emptied (signed out, another person, another tab signed out) while the record was being written: leave nothing,
+    // not even the pointer.
+    if (stale(job)) {
       await store.clear();
       return;
     }
     await store.set(POINTER_KEY, key);
-    if (job.epoch !== epoch) {
+    if (stale(job)) {
       await store.clear();
       return;
     }
@@ -227,7 +254,7 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
     persistClient: async (client) => {
       const owner = confirmedOwner();
       if (!owner || probation) return; // nothing is written for an unconfirmed person
-      pending = { client, owner, epoch };
+      pending = { client, owner, epoch, stamp: emptiedNote.stamp() };
       timer ??= setTimeout(() => void flush(), throttleMs);
     },
     restoreClient: async () => {
@@ -251,7 +278,7 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
           record = undefined;
         }
         if (abandoned) return undefined;
-        if (!isSavedRecord(record) || record.appVersion !== appVersion || now() - record.savedAt > MAX_AGE_MS || key !== recordKey(record.owner, appVersion)) {
+        if (!isSavedRecord(record) || record.appVersion !== appVersion || now() - record.savedAt > MAX_AGE_MS || record.savedAt > now() + MAX_CLOCK_SKEW_MS || key !== recordKey(record.owner, appVersion)) {
           await discard();
           return undefined;
         }
@@ -365,12 +392,16 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
 
 /** A synchronous "the store was emptied" note that survives a page unload (sign-out reloads the page at once). */
 export interface EmptiedNote {
+  /** Marks the store as being emptied, and gives it a new stamp (seen by every tab of this origin). */
   set(): void;
   present(): boolean;
   remove(): void;
+  /** Changes on every `set()`, in any tab: a save asked for under an older stamp is dropped. */
+  stamp(): string | null;
 }
 
 export const EMPTIED_NOTE_KEY = 'crewflow-query-cache-emptied';
+export const EMPTIED_STAMP_KEY = 'crewflow-query-cache-emptied-at';
 
 export function localStorageEmptiedNote(): EmptiedNote {
   const storage = (): Storage | null => {
@@ -384,6 +415,7 @@ export function localStorageEmptiedNote(): EmptiedNote {
     set: () => {
       try {
         storage()?.setItem(EMPTIED_NOTE_KEY, '1');
+        storage()?.setItem(EMPTIED_STAMP_KEY, `${Date.now()}-${Math.random().toString(36).slice(2)}`);
       } catch {
         // Storage blocked: the next load's server check still empties the store.
       }
@@ -400,6 +432,13 @@ export function localStorageEmptiedNote(): EmptiedNote {
         storage()?.removeItem(EMPTIED_NOTE_KEY);
       } catch {
         // as above
+      }
+    },
+    stamp: () => {
+      try {
+        return storage()?.getItem(EMPTIED_STAMP_KEY) ?? null;
+      } catch {
+        return null;
       }
     },
   };
