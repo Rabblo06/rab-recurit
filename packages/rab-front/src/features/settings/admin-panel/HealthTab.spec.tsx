@@ -233,3 +233,54 @@ describe('X2.4 health indicators (Twenty admin-panel/indicators)', () => {
     await waitFor(() => expect(get).toHaveBeenCalledWith('/admin/health/report', { params: { refresh: '1' } }));
   });
 });
+
+describe('BUG-033: a card key or status the client does not list never crashes the tab', () => {
+  const at = new Date().toISOString();
+
+  it('the server upgrade card renders with its label, icon, status and detail', async () => {
+    routeGet(get, {
+      '/admin/health/report': { checkedAt: at, attention: 1, cards: [{ key: 'upgrade', status: 'warning', detail: 'Upgrade 2.4.0 → 2.5.0 · step 3 of 7', latencyMs: null }] },
+      '/admin/queues': queues,
+    });
+    renderWithQuery(<HealthTab />);
+    expect(await screen.findByText('Upgrade 2.4.0 → 2.5.0 · step 3 of 7')).toBeTruthy();
+    const summary = screen.getByText('Upgrade', { selector: 'summary > span' }).closest('summary')!;
+    expect(summary.querySelector('svg')).toBeTruthy();
+    expect(within(summary).getByText('Warning')).toBeTruthy();
+  });
+
+  it('an unknown key renders a neutral icon and label, an unknown status a warning pill, with the card data', async () => {
+    routeGet(get, {
+      '/admin/health/report': {
+        checkedAt: at,
+        attention: 1,
+        cards: [
+          { key: 'database', status: 'healthy', detail: 'PostgreSQL · 4 ms', latencyMs: 4 },
+          { key: 'futureCheck', status: 'paused', detail: 'A check this bundle predates · 7 ms', latencyMs: 7, facts: [{ label: 'Runs', value: '3' }] },
+        ],
+      },
+      '/admin/queues': queues,
+    });
+    renderWithQuery(<HealthTab />);
+    expect(await screen.findByText('A check this bundle predates · 7 ms')).toBeTruthy();
+    expect(screen.getByText('PostgreSQL · 4 ms')).toBeTruthy();
+    const summary = screen.getByText('Other check', { selector: 'summary > span' }).closest('summary')!;
+    expect(summary.querySelector('svg')).toBeTruthy();
+    const pill = within(summary).getByText('Unknown');
+    expect(pill.className.split(/\s+/).sort()).toEqual(['ap-pill', 'ap-warn']);
+    expect(screen.getByText('7 ms')).toBeTruthy();
+    expect(within(screen.getByLabelText('Other check details')).getByText('3')).toBeTruthy();
+  });
+
+  it('a key or status named like an inherited property (toString / constructor) falls back too', async () => {
+    routeGet(get, {
+      '/admin/health/report': { checkedAt: at, attention: 1, cards: [{ key: 'toString', status: 'constructor', detail: 'Prototype-named card · 2 ms', latencyMs: 2 }] },
+      '/admin/queues': queues,
+    });
+    renderWithQuery(<HealthTab />);
+    expect(await screen.findByText('Prototype-named card · 2 ms')).toBeTruthy();
+    const summary = screen.getByText('Other check', { selector: 'summary > span' }).closest('summary')!;
+    expect(summary.querySelector('svg')).toBeTruthy();
+    expect(within(summary).getByText('Unknown').className.split(/\s+/).sort()).toEqual(['ap-pill', 'ap-warn']);
+  });
+});
