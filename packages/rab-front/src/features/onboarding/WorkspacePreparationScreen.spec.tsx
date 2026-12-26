@@ -8,6 +8,7 @@ import WorkspacePreparationScreen, { MIN_ANIMATION_MS, READY_BEAT_MS } from './W
 const LONG_WAIT_MS = 30_000;
 import { api } from '../../shared/api';
 import { markUnauthenticated } from '../../shared/lib/auth-session';
+import { pageNavigation } from '../../shared/lib/sign-out';
 import {
   markPendingManagerWelcome,
   markSelfServiceWorkspace,
@@ -364,10 +365,13 @@ describe('a SUPERSEDED workspace — terminal, never a success or a bypass', () 
   it('offers only Sign out, which actually runs the real logout flow', async () => {
     mockServer('SUPERSEDED');
     await mount();
+    const assign = jest.spyOn(pageNavigation, 'assign').mockImplementation(() => {});
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
     await advance(0);
-    expect(screen.getByText('LOGIN')).toBeInTheDocument();
+    // WB2: a full page load to Login, never a client-side route change; this tab's sessionStorage is cleared.
+    expect(assign).toHaveBeenCalledWith('/login');
     expect(sessionStorage.getItem(PENDING_MANAGER_WELCOME_KEY)).toBeNull();
+    assign.mockRestore();
   });
 });
 
@@ -399,11 +403,14 @@ describe('a FAILED workspace', () => {
   it('"Sign out" runs the real logout flow and never lands on the dashboard', async () => {
     mockServer('FAILED');
     await mount();
+    const assign = jest.spyOn(pageNavigation, 'assign').mockImplementation(() => {});
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
     await advance(0);
-    expect(screen.getByText('LOGIN')).toBeInTheDocument();
+    expect(assign).toHaveBeenCalledWith('/login');
+    expect(screen.queryByText('DASHBOARD')).toBeNull();
     expect(post).toHaveBeenCalledWith('/auth/logout');
     expect(markUnauthenticated).toHaveBeenCalled();
+    assign.mockRestore();
   });
 });
 
