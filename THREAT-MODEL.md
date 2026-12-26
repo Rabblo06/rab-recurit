@@ -15331,6 +15331,88 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **One switch:** `resumeRefreshIsBackground` in `resume_gate.dart` (H18 a). Setting it to `false` restores "resume counts as activity" everywhere at once; tab and screen switches are never marked either way (H18 b).
 - **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. Same rule and wording as iPhone #457.
 
+## 2026-12-22 — Web WB3: cache headers (owner H24, corrected 23 Dec 2026 11:05); WB2 full reload on sign-out; WB1 Offers poll 30 s
+
+Owner answers WB1-WB3 (OWNER-ANSWERS-AUDIT-2026-12-19), then H24 as corrected on 23 Dec 2026 at 11:05 (verbatim):
+"no-store (never cached) applies to: sign-in, sign-out, refresh, MFA and password-reset endpoints; account, security and
+admin settings; payroll, timesheets, attendance and invoices; staff personal details; every response that sets a
+cookie; error responses. All other API responses (shift lists, offers, notifications, dashboards and other polled data)
+get `private, no-cache` plus an ETag. The browser has to check with the server before reusing them, and an unchanged
+response gets a 304, as #439 does today. Keep #439's 304 behaviour working on web and mobile. Pages and files stay as
+before: hashed static files are cached long-term, and index.html is no-cache."
+
+- **Threat (WB3):** a person signs out on a shared computer, and the next person reads the earlier person's payroll,
+  timesheets, staff details, identity or tokens from the browser's HTTP cache (back button, disk cache, devtools), or a
+  shared cache between the browser and the API keeps a copy of an authenticated answer; or a stale `index.html` keeps
+  an old build (and its old security fixes) running.
+- **Control, API (`engine/core-modules/http-cache/cache-control-policy.ts`):** only two values ever leave the API.
+  `no-store` on every route under `NO_STORE_ROUTES` (each prefix and every path below it): `/auth` (sign-in, sign-out,
+  refresh, identity, MFA and step-up, set / forgot / reset password, OAuth, login handoff), `/invitations` and
+  `/member-invitations` (first password), `/profile`, `/email-change`, `/push/devices` (account settings),
+  `/workspace` (workspace settings, including `/workspace/security`), `/roles`, `/ai/settings`, `/audit-logs`, `/admin`
+  (admin settings and the platform admin panel), `/payroll`, `/timeline/payroll-records`, `/reports` (timesheet,
+  attendance and payroll exports), `/attendance`, `/timeline/attendance`, `/staff`,
+  `/timeline/staff`, `/staff-documents`, `/files`, `/time-off`, `/me/time-off`, `/managers`, `/venue-managers`,
+  `/org-admin/venue-managers`, `/members` (personal details); any path with a `role-rates` (pay rates),
+  `reset-password` or `mfa` segment under any prefix; the class is decided on the lower-cased path, because Express
+  matches routes case-insensitively (`/rest/v1/Payroll` reaches the payroll handler); also on every response that sets a cookie, every status
+  400 and above (guards, Nest's 404 for an unknown route, the exception filter, a body the JSON parser refuses) and any
+  path outside `/rest/v1`. Everything else is `private, no-cache`, with Express's ETag on every JSON body (and the
+  notification routes' own tag, #439), so a browser or app revalidates and an unchanged answer is a 304. There is no
+  invoice endpoint yet; one must be added to the list.
+  `enforceCacheControl` wraps `res.writeHead`, so the value is decided when the status line is written, with the final
+  status and `Set-Cookie` known: a handler, an `@Header()`, a library or a header object handed straight to `writeHead`
+  cannot make an answer looser (it may make it `no-store`; the event stream keeps `private, no-cache, no-transform`).
+  Installed twice (idempotent): `app.use` first in main.ts (ahead of the body parsers) and `CacheControlMiddleware` for
+  every route in `AppModule.configure` (test bootstraps never run main.ts). Inline file previews were
+  `private, max-age=3600`; they are `no-store` now, and a signed S3 download asks the store for `no-store`.
+- **Control, edge Worker (`packages/rab-edge/src/worker.mjs`, second layer):** the API's `private, no-cache` (with its
+  ETag, so 304s keep working) or `no-store` passes through; a cookie, an error, a missing value or any other value
+  leaves as `no-store`. The edge's own 404/502 stay `no-store`.
+- **Control, web app files (`packages/rab-front/public/_headers`, applied by Cloudflare static assets; also emulated by
+  `packages/rab-edge/dev/serve-local.mjs` for the live e2e):** `/assets/*` (Vite's content-hashed JS, CSS, fonts,
+  images) `public, max-age=31536000, immutable`; every other path `no-cache` (index.html, the SPA fallback, unhashed
+  `public/` files); `no-store` on the page routes `/login`, `/oauth`, `/auth`, `/forgot-password`, `/reset-password`,
+  `/set-password`, `/activate-account`, `/accept-invitation`, `/confirm-email-change`, `/settings`, `/payroll`,
+  `/reports`, `/users`, and in advance `/timesheets`, `/attendance`, `/invoices`, `/staff`, each path and everything
+  below it. Rules match the request path, so a page route served as index.html gets its own rule.
+- **Unchanged:** sign-out (`POST /auth/logout`) still sends `Clear-Site-Data: "cache"`, so what `private, no-cache`
+  let the browser keep is dropped at sign-out; the server-side revoke, cookies, CSRF, MFA, idle sign-out and
+  one-address sign-in are untouched.
+- **Control (WB2):** every web sign-out (settings Log out, the onboarding sign-out, the wrong-workspace gate, the
+  onboarding route guard, and a sign-out broadcast from another tab) clears this tab's `sessionStorage` and does a full
+  page load of `/login`, so no React state, query cache or in-memory token survives into the next session. If the
+  server revoke fails, the warning toast is kept in `sessionStorage` across the reload and shown once on the login page.
+- **WB1:** the Offers venue-request poll (now BUG-006's server-paged infinite query) runs every 30 s (was 10 s) on the
+  shared polling policy (jitter, paused when the tab is hidden).
+- **Tests:** `cache-control.middleware.spec.ts` (the policy table for every no-store class and the polled routes;
+  errors, cookies and looser handler values; a polled route's 304 with Express's tag and the #439 tag; 401 / 404 /
+  unknown-route 404 / 500 / parser 400; a cookie on a polled route; `writeHead` header objects and arrays; HEAD and
+  OPTIONS; both bootstraps; a static check that no rab-server source sets a Cache-Control other than the two classes);
+  `cache-control-headers.integration.spec.ts` (real API on a migrated database: authenticated no-store endpoints, the
+  304 of polled lists and notifications, 401/404/400, sign-in with `Set-Cookie`, refresh and sign-out, and a sweep of
+  EVERY registered route, unauthenticated for every method and authenticated for every GET, asserting the class and
+  that no `private, no-cache` answer carries a cookie); `storage-s3-driver.integration.spec.ts`;
+  `packages/rab-edge/test/worker.test.mjs` and `static-cache-headers.test.mjs` (immutable / no-cache / no-store per
+  path through Cloudflare's rule semantics, one Cache-Control value per response, security headers kept, Cloudflare
+  limits, no unhashed file under `/assets/`, and a static check that every route in `rab-front/src/App.tsx` is
+  classified); `sign-out.spec.ts`, `LogoutDialog.spec.tsx`, `WorkspacePreparationScreen.spec.tsx`,
+  `Offers.venuePoll.spec.tsx`.
+- **Residual:** (1) the API no-store list is by route prefix: a new route with personal data outside it gets
+  `private, no-cache` until a prefix is added (the browser may keep it until sign-out clears it). Lists that show
+  names but are not on the owner's list (shifts, offers, venue offers, search, AI conversations) are
+  `private, no-cache`.
+  (2) The page-route rules are case-sensitive while React Router matches case-insensitively, so `/Payroll` gets
+  `no-cache` (the same static shell; no data is in it). (3) The Vercel config (`packages/rab-front/vercel.json`, the
+  temporary deploy, out of scope) and the Vite dev server set no H24 headers. (4) A Cloudflare zone setting (Browser
+  Cache TTL, a Cache Rule) could override what `_headers` sends; the owner's deploy steps check it. (5) `Clear-Site-Data`
+  is not honoured by every browser (older Safari). (6) The `/assets/*` rule matches the request path: a request for a
+  MISSING hashed file (an old chunk after a deploy) gets the SPA index.html with `immutable`, kept under that dead URL; a
+  new build never reuses a missing name and Cloudflare uploads all assets before a version goes live. A 404 for missing
+  assets would need the Worker to run first for `/assets/*` (every asset request billed as a Worker request), left to
+  the owner. (7) A malformed request line, 431 or socket timeout answered by Node itself carries no API header; through
+  the edge it gets `no-store`.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
