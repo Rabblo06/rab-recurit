@@ -147,8 +147,8 @@ async function step(id, title, fn) {
   // the runtime it ran on now hosts the daily workspace checks with the same keys, and its startedAt must stay separate.
   await step('B3', 'Daily-checks runtime stats identity (former provisioning runtime): jobs startedAt not overwritten', async () => {
     const jobs = await redis.hgetall('rab:worker:stats');
-    const prov = await redis.hgetall('rab:workspace-provisioner:stats');
-    write(`rab:worker:stats startedAt=${jobs.startedAt}\nrab:workspace-provisioner:stats ${JSON.stringify(prov)}`);
+    const prov = await redis.hgetall('rab:workspace-daily-checks:stats');
+    write(`rab:worker:stats startedAt=${jobs.startedAt}\nrab:workspace-daily-checks:stats ${JSON.stringify(prov)}`);
     assert(prov.startedAt && jobs.startedAt, 'missing fields');
     // The provisioner's startedAt never lands in the jobs hash: sample it 6 times over 30 s (provisioner writes every 5 s).
     const seen = new Set();

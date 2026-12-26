@@ -30,8 +30,10 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * a platform administrator's 30-minute idle limit (session-policy.ts PLATFORM_ADMIN_IDLE_TIMEOUT_MS, any target) on each
  * client, with the exact headers that client sends:
  *   - web (rab-front): cookie session, `X-Application-Target: manager_web`, `X-Crewflow-Expected-Session-Id`, Origin;
- *     polls after 60 s without input and every SSE connect carry `X-Crewflow-Background: 1` (shared/lib/user-activity.ts,
- *     shared/lib/realtime-client.ts); the browser's HTTP cache sends `If-None-Match` (the 304 path);
+ *     every automatic request (owner I1: polls whatever the input timing, catch-ups, the automatic identity re-check and
+ *     token refresh) and every SSE connect carry `X-Crewflow-Background: 1` (shared/lib/user-activity.ts,
+ *     shared/lib/automatic-queries.ts, shared/lib/realtime-client.ts); the browser's HTTP cache sends `If-None-Match`
+ *     (the 304 path);
  *   - Flutter (rab-mobile): Bearer, `X-Client-Platform: mobile`, `X-Client-Capabilities: mfa-verify`, body refresh token;
  *     timer polls and the stream carry the marker (core/api/api_client.dart);
  *   - Swift (rab-iphone): the same mobile headers plus `Accept: application/json`; `.backgroundPoll` and the stream carry
@@ -143,8 +145,14 @@ describeIfDb('platform admin 30-minute idle: polls, 304s, SSE heartbeats and tok
         headers: (background) => ({ ...base(), ...(background ? { 'X-Crewflow-Background': '1' } : {}) }),
         streamHeaders: () => ({ ...base(), Accept: 'text/event-stream', 'X-Crewflow-Background': '1' }),
         refresh: async () => {
-          // shared/api.ts refreshAccessToken: the refresh cookie only, withCredentials, X-Application-Target.
-          const r = await http_().post('/rest/v1/auth/refresh').set('Origin', ORIGIN).set('X-Application-Target', 'manager_web').set('Cookie', [`${refreshCookie}=${refreshToken}`]);
+          // shared/api.ts refreshAccessToken: the refresh cookie only, withCredentials, X-Application-Target, and (I1) the
+          // background marker when the refresh is automatic (behind a marked request's 401).
+          const r = await http_()
+            .post('/rest/v1/auth/refresh')
+            .set('Origin', ORIGIN)
+            .set('X-Application-Target', 'manager_web')
+            .set('X-Crewflow-Background', '1')
+            .set('Cookie', [`${refreshCookie}=${refreshToken}`]);
           refreshToken = setCookieValue(r, refreshCookie) ?? refreshToken;
           session = setCookieValue(r, sessionCookie) || session;
           return r.status;

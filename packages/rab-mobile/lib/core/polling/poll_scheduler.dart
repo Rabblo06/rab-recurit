@@ -4,11 +4,13 @@ import 'dart:math';
 import 'package:flutter/widgets.dart';
 
 import '../api/api_client.dart';
+import 'resume_gate.dart';
 import 'single_flight.dart';
 
-/// Why a poll task is running. Only [timer] is background traffic: it is the one trigger that must send
-/// `X-Crewflow-Background: 1` (see [PollTriggerX.isBackground]). Coming back to the app or to a screen is the user's
-/// own activity, exactly like iOS (`reconcile(background: false)` on resume).
+/// Why a poll task is running. [timer] and [resume] are automatic traffic and send `X-Crewflow-Background: 1` (see
+/// [PollTriggerX.isBackground]): a refresh on returning from the background is not the person's own action (owner I1,
+/// H18 a; [resumeRefreshIsBackground] is the one switch), exactly like iOS #457. Coming back to a screen or tab
+/// ([visible]) and [manual] refreshes are the person's own activity and stay unmarked (H18 b).
 enum PollTrigger { timer, resume, visible, manual }
 
 /// While the realtime stream is live (Phase C1b), the polls it covers (Sent
@@ -17,7 +19,9 @@ enum PollTrigger { timer, resume, visible, manual }
 const realtimeFallbackPollInterval = Duration(seconds: 120);
 
 extension PollTriggerX on PollTrigger {
-  bool get isBackground => this == PollTrigger.timer;
+  bool get isBackground =>
+      this == PollTrigger.timer ||
+      (this == PollTrigger.resume && resumeRefreshIsBackground);
 }
 
 /// The Phase C1 client polling policy, once, for every Flutter timer:
@@ -26,7 +30,8 @@ extension PollTriggerX on PollTrigger {
 /// - at most one run in flight ([SingleFlight]); the next delay starts after a run ends, so runs never overlap;
 /// - runs only while the app is in the foreground (`AppLifecycleState`) AND the owner says the screen is visible
 ///   ([visible]); a hidden screen or a backgrounded app has no timer at all;
-/// - one immediate run on returning to the foreground ([refreshOnResume]) or on becoming visible again;
+/// - one immediate run on returning to the foreground ([refreshOnResume]; only after a real hidden/paused, never after
+///   `inactive` alone, see [ResumeGate]) or on becoming visible again;
 /// - HTTP 429: waits the server's `Retry-After` (default [defaultRetryAfter]) plus up to +[jitter], never less;
 /// - any other failure: exponential backoff (×2 per consecutive failure, capped at [maxBackoff]), jittered, reset
 ///   by the first success;
@@ -142,7 +147,7 @@ class PollScheduler with WidgetsBindingObserver {
 
   /// `inactive` (notification shade, permission dialog) is still the foreground; only hidden/paused/detached stop.
   static bool _isForeground(AppLifecycleState state) =>
-      state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+      !ResumeGate.isBackgrounded(state);
 
   bool get _active => _started && !_stopped && _foreground && _visible;
 

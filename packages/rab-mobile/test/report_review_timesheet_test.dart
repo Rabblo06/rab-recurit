@@ -228,7 +228,12 @@ class Fake {
           : jsonDecode(r.body) as Map<String, dynamic>;
       requests.add((r.method, path, body));
       if (path == '/auth/capabilities') {
-        return _json({'report.view': true, 'report.export': true});
+        // `review.create` guards the staff review read and save (server).
+        return _json({
+          'report.view': true,
+          'report.export': true,
+          'review.create': true,
+        });
       }
       if (path.contains('/reviews/') && r.method == 'GET') {
         return _json({'review': review, 'editable': reviewEditable});
@@ -390,7 +395,11 @@ Future<VenueManagerProvider> mount(
   tester.view.devicePixelRatio = ratio;
   addTearDown(tester.view.reset);
   final p = VenueManagerProvider(f.api, 'user-1')
-    ..capabilities = {'report.view': true, 'report.export': true};
+    ..capabilities = {
+      'report.view': true,
+      'report.export': true,
+      'review.create': true,
+    };
   await tester.pumpWidget(
     ChangeNotifierProvider.value(
       value: p,

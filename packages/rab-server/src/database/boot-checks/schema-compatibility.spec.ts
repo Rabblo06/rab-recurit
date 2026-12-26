@@ -32,7 +32,7 @@ import {
 const CODE = ['Alpha1786000000000', 'Beta1786000000100', 'Gamma1786000000200'];
 const NEWER = ['Future1786000000300', 'Future1786000000400'];
 const INTERLEAVED = 'OtherBranch1786000000150';
-const PROCESSES: CompatibilityProcess[] = ['api', 'worker', 'cli', 'provisioner', 'migrate-check', 'migrate-apply'];
+const PROCESSES: CompatibilityProcess[] = ['api', 'worker', 'cli', 'migrate-check', 'migrate-apply'];
 
 const CURRENT_FN: ProvisionFunctionState = {
   state: 'known',
@@ -84,32 +84,32 @@ describe('compatibility matrix per process type', () => {
   };
 
   it('current schema: every process runs, no warning', () => {
-    table({ api: 'ok', worker: 'ok', cli: 'ok', provisioner: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'ok' }, { provisionFunction: CURRENT_FN, workspaces: [] });
+    table({ api: 'ok', worker: 'ok', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'ok' }, { provisionFunction: CURRENT_FN, workspaces: [] });
   });
 
-  it('(a) pending migrations: API, Worker, CLI and provisioner refuse; rab-migrate applies them (not a compatibility finding)', () => {
+  it('(a) pending migrations: API, Worker and CLI refuse; rab-migrate applies them (not a compatibility finding)', () => {
     // C3 (owner decision 2026-11-05): the API (named failed migration) and the Worker relax ONLY with physical upgrade
     // evidence (CHAIN-PARTIAL, not a fresh install) on an in-order pending tail — not given here, so both refuse as before.
     // The relaxed cases are in schema-compatibility.c3.spec.ts.
     table(
-      { api: 'refuse', worker: 'refuse', cli: 'refuse', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'ok' },
+      { api: 'refuse', worker: 'refuse', cli: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'ok' },
       { applied: CODE.slice(0, 2) },
     );
     expect(findings('api', { applied: CODE.slice(0, 2) })).toEqual(['pending']);
   });
 
-  it('(b1) pure image rollback (every unknown name newer): API/Worker/CLI/migrate-check warn; provisioner and migrate-apply refuse', () => {
+  it('(b1) pure image rollback (every unknown name newer): API/Worker/CLI/migrate-check warn; migrate-apply refuses', () => {
     table(
-      { api: 'warn', worker: 'warn', cli: 'warn', provisioner: 'refuse', 'migrate-check': 'warn', 'migrate-apply': 'refuse' },
+      { api: 'warn', worker: 'warn', cli: 'warn', 'migrate-check': 'warn', 'migrate-apply': 'refuse' },
       { applied: [...CODE, ...NEWER] },
     );
     const a = assessSchemaCompatibility('api', { expected: CODE, applied: [...CODE, ...NEWER] }, { production: true });
     expect(a.warnings.join()).toMatch(/AHEAD of this code by 2 migration\(s\): Future1786000000300, Future1786000000400/);
-    expect(findings('provisioner', { applied: [...CODE, ...NEWER] })).toEqual(['ledger-ahead']);
+    expect(findings('migrate-apply', { applied: [...CODE, ...NEWER] })).toEqual(['ledger-ahead']);
   });
 
   it('(b2) interleaved unknown name (another branch / wrong database): every process refuses, production or not', () => {
-    const all = { api: 'refuse', worker: 'refuse', cli: 'refuse', provisioner: 'refuse', 'migrate-check': 'refuse', 'migrate-apply': 'refuse' } as const;
+    const all = { api: 'refuse', worker: 'refuse', cli: 'refuse', 'migrate-check': 'refuse', 'migrate-apply': 'refuse' } as const;
     table(all, { applied: [...CODE, INTERLEAVED] });
     table(all, { applied: [...CODE, INTERLEAVED] }, true);
     table(all, { applied: [...CODE, ...NEWER, INTERLEAVED] });
@@ -120,45 +120,45 @@ describe('compatibility matrix per process type', () => {
     for (const p of PROCESSES) expect(outcome(p, { applied: [...CODE, INTERLEAVED] }, false, [INTERLEAVED])).toBe('ok');
   });
 
-  it('(d1) unknown provision function body: API/Worker refuse in production and warn elsewhere; provisioner and migrate-apply refuse; CLI and migrate-check do not check', () => {
+  it('(d1) unknown provision function body: API/Worker refuse in production and warn elsewhere; migrate-apply refuses; CLI and migrate-check do not check', () => {
     for (const fn of [{ state: 'unknown', literal: 'db:provision_workspace@Tampered1786000000999' }, { state: 'missing' }] as ProvisionFunctionState[]) {
-      table({ api: 'warn', worker: 'warn', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn });
-      table({ api: 'refuse', worker: 'refuse', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn }, true);
+      table({ api: 'warn', worker: 'warn', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn });
+      table({ api: 'refuse', worker: 'refuse', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn }, true);
     }
     expect(findings('worker', { provisionFunction: { state: 'missing' } }, true)).toEqual(['provision-function-unknown']);
   });
 
-  it('(d2) known body behind the code (or the pre-ledger body): API, Worker, provisioner and migrate-apply refuse', () => {
+  it('(d2) known body behind the code (or the pre-ledger body): API, Worker and migrate-apply refuse', () => {
     for (const fn of [
       { state: 'known', literal: 'db:provision_workspace@ArchiveAndSearchSchema1786719920000', moduleVersion: 17 },
       { state: 'known', literal: 'db:provision_workspace@AttendanceMoneyChecks1786719810000', moduleVersion: 15 },
       { state: 'legacy' },
     ] as ProvisionFunctionState[]) {
-      table({ api: 'refuse', worker: 'refuse', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn });
+      table({ api: 'refuse', worker: 'refuse', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: fn });
     }
     expect(findings('api', { provisionFunction: { state: 'legacy' } })).toEqual(['provision-function-behind']);
   });
 
-  it('(d3) known body ahead of the code (image rollback): API/Worker warn; provisioner and migrate-apply refuse', () => {
+  it('(d3) known body ahead of the code (image rollback): API/Worker warn; migrate-apply refuses', () => {
     const ahead: ProvisionFunctionState = { state: 'known', literal: 'db:provision_workspace@Next', moduleVersion: CODE_LEVEL + 1 };
-    table({ api: 'warn', worker: 'warn', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: ahead });
-    table({ api: 'warn', worker: 'warn', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: ahead }, true);
+    table({ api: 'warn', worker: 'warn', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: ahead });
+    table({ api: 'warn', worker: 'warn', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { provisionFunction: ahead }, true);
     // Same through the frozen map with an older code level (what a rolled-back image sees).
     const a = assessSchemaCompatibility('api', { expected: CODE, applied: CODE, provisionFunction: CURRENT_FN }, { production: true, latestModuleVersion: 17 });
     expect(a.refusals).toEqual([]);
     expect(a.warnings.join()).toMatch(/above this code's workspace module 17/);
   });
 
-  it('(c1) a READY workspace below LATEST: rab-migrate apply refuses (post-check); the provisioner leaves it to the migrator', () => {
+  it('(c1) a READY workspace below LATEST: rab-migrate apply refuses (post-check); the API/Worker check it per request instead', () => {
     const behind = [{ workspaceId: 'w-behind', moduleVersion: CODE_LEVEL - 1 }];
-    table({ api: 'ok', worker: 'ok', cli: 'ok', provisioner: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { workspaces: behind });
+    table({ api: 'ok', worker: 'ok', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { workspaces: behind });
     expect(findings('migrate-apply', { workspaces: behind })).toEqual(['workspace-behind']);
   });
 
-  it('(c2) a READY workspace above LATEST: the provisioner and migrate-apply refuse; the API/Worker check it per request instead', () => {
+  it('(c2) a READY workspace above LATEST: migrate-apply refuses; the API/Worker check it per request instead', () => {
     const ahead = [{ workspaceId: 'w-ahead', moduleVersion: CODE_LEVEL + 1 }];
-    table({ api: 'ok', worker: 'ok', cli: 'ok', provisioner: 'refuse', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { workspaces: ahead });
-    expect(findings('provisioner', { workspaces: ahead })).toEqual(['workspace-ahead']);
+    table({ api: 'ok', worker: 'ok', cli: 'ok', 'migrate-check': 'ok', 'migrate-apply': 'refuse' }, { workspaces: ahead });
+    expect(findings('migrate-apply', { workspaces: ahead })).toEqual(['workspace-ahead']);
   });
 });
 
@@ -176,8 +176,8 @@ describe('assertSchemaCompatible', () => {
       expect(e.message).toMatch(/^Refusing to start the api process: 2 migration\(s\) are not applied: Beta1786000000100, Gamma1786000000200\./);
       expect(e.message).toMatch(/OtherBranch1786000000150/);
     }
-    const b = assessSchemaCompatibility('provisioner', { expected: CODE, applied: [...CODE, ...NEWER] }, { production: false });
-    expect(() => assertSchemaCompatible(b, 'provisioner process')).toThrow(expect.objectContaining({ gate: 'schema-compatibility', findings: ['ledger-ahead'] }));
+    const b = assessSchemaCompatibility('migrate-apply', { expected: CODE, applied: [...CODE, ...NEWER] }, { production: false });
+    expect(() => assertSchemaCompatible(b, 'rab-migrate')).toThrow(expect.objectContaining({ gate: 'schema-compatibility', findings: ['ledger-ahead'] }));
   });
 
   it('returns the warnings when nothing refuses', () => {
@@ -237,7 +237,7 @@ describe('checkSchemaCompatibility (reads over an injected query)', () => {
     };
     return { query, seen };
   }
-  // The current (module 20) body; older bodies are now "behind" for the API/Worker and refused for the provisioner.
+  // The current (module 20) body; older bodies are now "behind" for the API/Worker and refused by rab-migrate apply.
   const guards = `... '${CODE_PROVISION_LITERAL}' ...`;
 
   it('an unreadable ledger and an empty migration list refuse (gate pending-migrations), never pass', async () => {
@@ -251,7 +251,7 @@ describe('checkSchemaCompatibility (reads over an injected query)', () => {
 
   it('pending refuses before the function or the workspaces are read', async () => {
     const f = fakeQuery({ ledger: CODE.slice(0, 1), prosrc: guards });
-    await expect(checkSchemaCompatibility(f.query, { process: 'provisioner', production: false, expected: CODE, label: 'provisioner process', workspaces: true })).rejects.toMatchObject({
+    await expect(checkSchemaCompatibility(f.query, { process: 'worker', production: false, expected: CODE, label: 'worker process', workspaces: true })).rejects.toMatchObject({
       gate: 'pending-migrations',
     });
     expect(f.seen).toEqual(['SELECT name FROM core.migrations']);
@@ -275,7 +275,7 @@ describe('checkSchemaCompatibility (reads over an injected query)', () => {
     expect(a.warnings.join()).toMatch(/does not exist/);
   });
 
-  it('provisioner: scans READY workspaces (one org-bound transaction each) and refuses one above LATEST', async () => {
+  it('rab-migrate apply: scans READY workspaces (one org-bound transaction each) and refuses one above LATEST', async () => {
     const f = fakeQuery({
       prosrc: guards,
       workspaces: [
@@ -285,7 +285,7 @@ describe('checkSchemaCompatibility (reads over an injected query)', () => {
       ],
     });
     await expect(
-      checkSchemaCompatibility(f.query, { process: 'provisioner', production: false, expected: CODE, label: 'provisioner process', workspaces: true }),
+      checkSchemaCompatibility(f.query, { process: 'migrate-apply', production: false, expected: CODE, label: 'rab-migrate', workspaces: true }),
     ).rejects.toMatchObject({ gate: 'schema-compatibility', findings: ['workspace-ahead'], message: expect.stringMatching(new RegExp(`w3@${CODE_LEVEL + 1}`)) });
     expect(f.seen.filter((s) => s === 'BEGIN')).toHaveLength(3);
     expect(f.seen.filter((s) => s === 'COMMIT')).toHaveLength(3);

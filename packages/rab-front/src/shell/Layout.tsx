@@ -6,7 +6,7 @@ import { motion, useReducedMotion } from 'framer-motion';
 import { api } from '../shared/api';
 import { capabilitiesQuery } from '../shared/queries/navQueries';
 import { PageSlotsProvider } from '../shared/page-slots';
-import { DelayedFallback, PageSkeleton } from '../shared/components/RouteFallback';
+import { DashboardPageSkeleton, DelayedFallback, PageSkeleton } from '../shared/components/RouteFallback';
 import { preloadMainPages, preloadNavTarget, whenIdle } from './consolePages';
 import { spring, usePrefersReducedMotion } from '../shared/motion';
 import NavigationIndicator, { NavigationIndicatorScope } from '../shared/components/NavigationIndicator';
@@ -419,7 +419,7 @@ function LayoutContent() {
             className="workspace-route-content"
             style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
           >
-            <Suspense key={contentSection(location.pathname)} fallback={<DelayedFallback><PageSkeleton/></DelayedFallback>}>
+            <Suspense key={contentSection(location.pathname)} fallback={<DelayedFallback>{contentSection(location.pathname) === '' ? <DashboardPageSkeleton/> : <PageSkeleton/>}</DelayedFallback>}>
               <Outlet context={{ openSearch }}/>
             </Suspense>
           </div>

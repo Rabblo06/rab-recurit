@@ -7,18 +7,16 @@ import { MutationCache, QueryClient, QueryClientProvider, useQuery, useQueryClie
 import { api } from './shared/api';
 import { signOut } from './shared/lib/sign-out';
 import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
+import { installAutomaticQueryMarking } from './shared/lib/automatic-queries';
 import { useMyWorkspace } from './shared/hooks/useMyWorkspace';
 import { SessionBootstrap, useSessionStatus } from './shared/lib/SessionProvider';
 import { RealtimeProvider } from './shared/lib/RealtimeProvider';
 import Login from './features/auth/Login';
 import Layout from './shell/Layout';
 import ToastHost from './shell/ToastHost';
-import Dashboard from './features/dashboard/Dashboard';
-import UpNextRoute from './shell/UpNextRoute';
 import PlatformAdminRoute from './features/settings/PlatformAdminRoute';
 import CeoRoute from './features/settings/CeoRoute';
 import AppErrorBoundary from './shared/components/AppErrorBoundary';
-import NotFound from './features/errors/NotFound';
 import WorkspaceHostGate from './features/workspace-host/WorkspaceHostGate';
 import StepUpHost from './features/auth/stepup/StepUpHost';
 import { purgeLegacyNotes } from './features/users/legacyNotes';
@@ -28,6 +26,8 @@ import { isSilentError, notifyApiError } from './shared/lib/mutationFeedback';
 // hover/focus). The auth and onboarding pages below stay here; every lazy page retries a failed chunk once and recovers
 // from a chunk a newer deploy removed (lazyWithPreload).
 import {
+  Dashboard,
+  UpNextRoute,
   AiChatPage,
   Users,
   Shifts,
@@ -60,18 +60,16 @@ import {
   ObjectPermissionsStep,
   InitialManagerPage,
   AdminPanelPage,
+  preloadNavTarget,
+  whenIdle,
 } from './shell/consolePages';
+import { DelayedFallback, StandalonePageSkeleton } from './shared/components/RouteFallback';
 
-// P2.0 (bundle-size finding: a single 1.3MB production chunk, `vite build`'s own warning) — every
-// route below this point is reachable only after a route change, never on first paint, so there is
-// no reason its code needs to be IN the first paint's bundle. `Login`, `Layout`, `Dashboard` stay
-// eager above: they're what the very first screen (unauthenticated or freshly authenticated) always
-// renders, so lazy-loading them would only move the same unavoidable fetch to a later waterfall
-// step and add a visible Suspense flicker for no benefit — exactly what made this a "focused
-// improvement", not a blanket one. Same reasoning excludes `PlatformAdminRoute` (a guard wrapper,
-// not a page — splitting it would only add a chunk boundary with no payload worth deferring) and
-// `NotFound` (already tiny). See the measured before/after at this change's own commit for the
-// actual chunk-size result; this comment does not claim a number so it can't drift from one.
+// P2.0 (bundle-size finding: a single 1.3MB production chunk) split the routes below out of the first download; W2 (web
+// speed, 2026-12-22) finished the job: every page is lazy now, the Dashboard, Up next and the 404 page included. Only
+// `Login` and the shell (`Layout`, the auth gates in this file, `WorkspaceHostGate`, `SessionBootstrap`) stay eager:
+// they are what the very first screen renders. `PlatformAdminRoute` / `CeoRoute` are guard wrappers, not pages.
+// Measured before/after: packages/rab-front/perf/BASELINE.md.
 const ForgotPassword = lazyWithPreload(() => import('./features/auth/ForgotPassword'));
 const ResetPassword = lazyWithPreload(() => import('./features/auth/ResetPassword'));
 const ConfirmEmailChange = lazyWithPreload(() => import('./features/auth/ConfirmEmailChange'));
@@ -83,6 +81,8 @@ const LoginHandoffLanding = lazyWithPreload(() => import('./features/auth/LoginH
 const CreateWorkspaceScreen = lazyWithPreload(() => import('./features/onboarding/CreateWorkspaceScreen'));
 const CreateProfileScreen = lazyWithPreload(() => import('./features/onboarding/CreateProfileScreen'));
 const WorkspacePreparationScreen = lazyWithPreload(() => import('./features/onboarding/WorkspacePreparationScreen'));
+// W2 (web speed): the 404 page is lazy too (every page is); only Login and the shell stay in the first download.
+const NotFound = lazyWithPreload(() => import('./features/errors/NotFound'));
 
 /**
  * `meta.errorFeedback` for a mutation that shows its own failure WITHOUT a hook-level `onError` (an inline message read
@@ -165,6 +165,8 @@ const qc = new QueryClient({
 // Step 9: the cache belongs to one signed-in identity (the workspace is the host, so one per page load). Any identity
 // change, on any path, empties it before the next render (shared/lib/query-cache-scope.ts).
 bindQueryCacheToSession(qc);
+// Owner I1: every fetch the query layer starts on its own (interval, tab visible, back online) is marked background.
+installAutomaticQueryMarking(qc);
 
 /**
  * Gates on the shared session store (`auth-session.ts`/`SessionBootstrap`),
@@ -370,6 +372,9 @@ function OnboardingRouteGuard({ children }: { children: JSX.Element }) {
 export default function App() {
   // CF-23: delete notes an older build left in localStorage (user-notes-*), whatever page this browser opens first.
   useEffect(() => { purgeLegacyNotes(); }, []);
+  // W2 (web speed): the Dashboard is no longer in the first download. Fetch its code (code only, no API call) once the
+  // browser is idle, so the page after sign-in does not wait for it. Skipped with data saver (whenIdle).
+  useEffect(() => whenIdle(() => preloadNavTarget('/')), []);
   return (
     <QueryClientProvider client={qc}>
       {/* App-wide motion policy: with OS "reduce motion", Framer Motion drops transforms everywhere (opacity only). */}
@@ -381,10 +386,10 @@ export default function App() {
         <SessionBootstrap>
         <RealtimeProvider>
         <BrowserRouter>
-          {/* fallback={null}: same "render nothing while loading" convention RequireAuth/
-              OnboardingGate already use above — a brief blank frame beats a flashed loading
-              spinner that wasn't part of this app's design before this change. */}
-          <Suspense fallback={null}>
+          {/* The sign-in, onboarding and 404 pages outside the shell. DelayedFallback shows nothing for the first 150 ms, so
+              a page whose code is already here never flashes; a slow first load shows the skeleton instead of a blank
+              screen. Console pages have their own boundary inside Layout (the shell stays on screen). */}
+          <Suspense fallback={<DelayedFallback><StandalonePageSkeleton /></DelayedFallback>}>
           <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/oauth/callback-complete" element={<OAuthCallbackComplete />} />

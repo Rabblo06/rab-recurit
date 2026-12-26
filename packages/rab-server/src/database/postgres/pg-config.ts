@@ -25,7 +25,7 @@
  *   (the old `Number(DB_POOL_MAX) > 0 ? … : 10` silently ignored typos).
  *
  * Pooler policy (P4): a documented transaction-pooler URL shape is refused for the processes that take session
- * advisory locks (worker, provisioner, migrate) and for any connection requested with session affinity; the API and the
+ * advisory locks (worker, migrate) and for any connection requested with session affinity; the API and the
  * CLI get a warning. PG_DATABASE_URL_IS_DIRECT=true on a pooler-shaped URL is a contradiction and is refused. The flag
  * never skips the Worker's live session probe (pg-session-probe.ts).
  */
@@ -34,7 +34,7 @@ import { parsePgUrl, PgConfigError, PgTarget, sameTarget } from './pg-url-policy
 
 export { PgConfigError } from './pg-url-policy';
 
-export type PgProcessRole = 'api' | 'worker' | 'provisioner' | 'cli' | 'migrate';
+export type PgProcessRole = 'api' | 'worker' | 'cli' | 'migrate';
 
 /** Which configured connection a caller wants. */
 export type PgEndpointName = 'primary' | 'lock' | 'elevated';
@@ -130,7 +130,7 @@ export const RETIRED_OPS_ENV_NAMES = [
 export const OPS_COMMANDS_RUNBOOK = 'packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md, section 7 "Operations commands"';
 
 /**
- * Refuses any non-empty retired operations-container variable, in every process role (api, worker, provisioner, cli,
+ * Refuses any non-empty retired operations-container variable, in every process role (api, worker, cli,
  * migrate). Throws PgConfigError; the message names variables only, never values.
  */
 export function assertNoRetiredOpsEnv(env: Env, processRole: PgProcessRole): void {
@@ -143,7 +143,7 @@ export function assertNoRetiredOpsEnv(env: Env, processRole: PgProcessRole): voi
 }
 
 /** Processes that hold session advisory locks: a transaction pooler is refused for them. */
-const SESSION_LOCK_PROCESSES: ReadonlySet<PgProcessRole> = new Set(['worker', 'provisioner', 'migrate']);
+const SESSION_LOCK_PROCESSES: ReadonlySet<PgProcessRole> = new Set(['worker', 'migrate']);
 
 export interface PgEndpoint {
   /** Variable the URL came from. */
@@ -186,7 +186,7 @@ export interface ResolvedPgEnvironment {
    * Phase D (SQL review E-1): every writable API / Worker session carries `-c crewflow.dispatch_notify=on` when
    * WORKER_DISPATCH_MODE=event, so the dispatch-pointer triggers' pg_notify fires only then (default poll ⇒ the setting is
    * absent ⇒ zero NOTIFY). Set by the factory as a startup option — every pooled/direct (re)connection gets it; nothing a
-   * request sends can choose it. Other process roles (provisioner, CLI, migrate) never set it.
+   * request sends can choose it. Other process roles (CLI, migrate) never set it.
    */
   dispatchNotify: boolean;
   /** Deprecation and pooler warnings. Names only, never values. */

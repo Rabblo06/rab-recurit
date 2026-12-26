@@ -31,7 +31,8 @@ export function SessionBootstrap({ children }: { children: ReactNode }) {
     // No cancellation on cleanup: this runs once per page load (the `ran` guard also absorbs StrictMode's double
     // effect), and the retry chain must survive that double invocation.
     const attempt = (retry: number): void => {
-      bootstrapSession().then((ok) => {
+      // I1: the first attempt is the person's own page load; a retry after an unreachable API is automatic.
+      bootstrapSession({ background: retry > 0 }).then((ok) => {
         if (!ok) {
           if (getLastIdentityFailure() === 'unavailable') {
             // Audit F5: an unreachable API is not a logged-out user. Retry with backoff, then show reconnect.
@@ -71,7 +72,8 @@ export function SessionBootstrap({ children }: { children: ReactNode }) {
     function handleVisibilityChange(): void {
       if (document.visibilityState !== 'visible') return;
       if (getSessionStatus() !== 'authenticated') return;
-      bootstrapSession().then((ok) => {
+      // I1: becoming visible is not the person acting; this re-check never extends the idle window.
+      bootstrapSession({ background: true }).then((ok) => {
         // Only a confirmed rejection ends the session; an unreachable API leaves this tab as it is.
         if (!ok && getLastIdentityFailure() !== 'unavailable') clearSessionAndRedirect();
       });

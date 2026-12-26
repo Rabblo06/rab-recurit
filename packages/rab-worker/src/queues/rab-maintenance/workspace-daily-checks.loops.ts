@@ -19,7 +19,7 @@ import { runWorkspaceSchemaDriftCycle } from './workspace-schema-drift.job';
  * The start-up identity gate stays: before any loop is registered, the same session-affinity probe runs, then one
  * short-lived session runs `actAsProvisioningRole`, so a login that cannot act as crewflow is refused at start-up
  * (ProvisioningIdentityError), as the provisioning boot step did, not at the first daily run.
- * The daily, read-only stuck-workspace signal is workspace-provisioning-health.job.ts (a SCAN_JOBS entry, unchanged).
+ * The daily, read-only stuck-workspace signal is workspace-setup-health.job.ts (a SCAN_JOBS entry, unchanged).
  */
 export const WORKSPACE_SCHEMA_DRIFT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** Part D 0a: the report-only orphan check of the dropped workspace → core references, daily like the drift check. */

@@ -314,7 +314,7 @@ export const QUEUE_SETTINGS = Object.freeze({
     'account-invite-cleanup',
     'login-handoff-cleanup',
     'storage-cleanup',
-    'workspace-provisioning-health',
+    'workspace-setup-health',
     'ai-stale-turn-sweep',
     'daily-retention',
   ]),

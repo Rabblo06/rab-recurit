@@ -171,13 +171,23 @@ final class StaffStore: ObservableObject {
     }
 
     /// Silent reconcile (Flutter `AppShell._reconcileOnce`): the current
-    /// offers (`scope=current`, merged) and the active attendance. The timer
-    /// passes `background: true` (does not slide the idle window), app
-    /// resume false. Joins an offers load already in flight.
+    /// offers (`scope=current`, merged) and the active attendance. Automatic
+    /// callers (timer, resume, push arrival, realtime reconnect) pass
+    /// `background: true` (does not slide the idle window); a push the
+    /// person tapped passes false. Joins an offers load already in flight.
     func reconcile(background: Bool) async {
         async let offersLoad: Void = loadOffers(silent: true, background: background, joinInFlight: true)
         async let activeLoad: Void = refreshActive(silent: true, background: background)
         _ = await (offersLoad, activeLoad)
+    }
+
+    /// Returning to the app after it was really in the background (the
+    /// shell asks `ResumeGate`): reconcile plus the unread count, both
+    /// background-flagged. Automatic traffic, so it never slides the idle
+    /// window by itself (owner I1); the person's next real action does.
+    func refreshOnResume() async {
+        await reconcile(background: true)
+        await refreshUnreadCount(background: true)
     }
 
     /// The 30 s reconcile poll (`PollScheduler` task): reconcile, plus the
@@ -391,10 +401,10 @@ final class StaffStore: ObservableObject {
 
     /// Silent: a failure keeps whatever was known (the offer's fields apply).
     @discardableResult
-    func loadCheckIn(shiftId: String) async -> StaffCheckInState? {
+    func loadCheckIn(shiftId: String, background: Bool = false) async -> StaffCheckInState? {
         let epoch = fence.epoch
         do {
-            let state = try await repository.checkInState(shiftId: shiftId)
+            let state = try await repository.checkInState(shiftId: shiftId, background: background)
             guard fence.isCurrent(epoch) else { return nil }
             checkIns[shiftId] = state
             attendanceClock.anchor(state.serverNow, monotonicNanos: monotonic())

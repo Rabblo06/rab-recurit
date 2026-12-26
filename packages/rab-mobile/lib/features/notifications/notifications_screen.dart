@@ -30,13 +30,15 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   @override
   void initState() {
     super.initState();
-    // Deferred to after the first frame — `IndexedStack` mounts every tab
-    // eagerly, so this `initState` can run while an unrelated ancestor
-    // (e.g. another tab's Provider scope) is still mid-build; calling
+    // Deferred to after the first frame — this `initState` can run while an
+    // unrelated ancestor (e.g. a Provider scope) is still mid-build; calling
     // `load()`'s synchronous first `notifyListeners()` at that point throws
     // "setState() called during build".
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<NotificationsProvider>().load();
+      // Owner M2: an inbox loaded under 10 s ago is shown as it is.
+      if (mounted) {
+        context.read<NotificationsProvider>().load(reuseRecent: true);
+      }
     });
   }
 

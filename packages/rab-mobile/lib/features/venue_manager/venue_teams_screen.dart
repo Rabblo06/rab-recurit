@@ -100,7 +100,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
 
   /// Staff check in on their own phones: the rows are re-read every
   /// [pollInterval] ±20 % while this screen is visible and the app is in the
-  /// foreground, plus once on resume ([PollScheduler]).
+  /// foreground, plus once on resume after real backgrounding, all marked
+  /// background ([PollScheduler]).
   static const pollInterval = Duration(seconds: 30);
   late final PollScheduler _poll;
 
@@ -160,8 +161,9 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         _error = null;
       });
     }
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final report = await context.read<VenueManagerProvider>().loadReport(
+      final report = await provider.loadReport(
         widget.event.id,
         background: background,
       );
@@ -180,6 +182,11 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
       // A silent refresh never replaces good rows with an error — except a
       // permanent refusal (401/403/404/410), which drops them: the screen never
       // keeps showing a report the server has just refused.
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e)) {
+        _report = null;
+        return e;
+      }
       final refused =
           e is ApiException &&
           const {401, 403, 404, 410}.contains(e.statusCode);
@@ -242,6 +249,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         row: row,
       );
     }
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     final fresh = await showScheduleSheet<ShiftReportDetail>(
       context: context,
       builder: (_) => ChangeNotifierProvider.value(
@@ -254,7 +263,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
         ),
       ),
     );
-    if (!mounted) return;
+    // BUG-022: closed by a 403 → no re-read behind the denial.
+    if (!mounted || provider.permissionLosses != losses) return;
     if (fresh != null && fresh.shiftId == widget.event.id) {
       setState(() => _apply(fresh));
     } else {
@@ -272,6 +282,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
   }) async {
     final report = _report;
     final openReport = row != null && report != null;
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     final open = await showScheduleSheet<bool>(
       context: context,
       builder: (sheet) => Column(
@@ -306,7 +318,8 @@ class _VenueTeamsScreenState extends State<VenueTeamsScreen> {
           .where((m) => m.staffProfileId == row.staffProfileId)
           .firstOrNull;
       if (member != null && await openSeatAttendance(context, roster, member)) {
-        if (mounted) _load(silent: true);
+        // BUG-022: closed by a 403 → no re-read behind the denial.
+        if (mounted && provider.permissionLosses == losses) _load(silent: true);
       }
     }
   }
@@ -796,7 +809,10 @@ class _OnBehalfReasonSheetState extends State<OnBehalfReasonSheet> {
               reason: _reason.text,
             );
       // Owner decision: no success toast — the row shows the new state.
-      if (mounted) Navigator.of(context).pop(fresh);
+      // Not if a 403 meanwhile closed this sheet: never pop the tab's root.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.of(context).pop(fresh);
+      }
     } catch (e) {
       if (mounted) setState(() => _error = AttendanceMessages.forManager(e));
     } finally {

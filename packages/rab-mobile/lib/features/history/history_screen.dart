@@ -25,16 +25,27 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   HistoryFilter _filter = HistoryFilter.all;
   HistoryPeriod _period = HistoryPeriod.all();
+
+  /// Audit F1: the tab is built on its first open, so the history read starts
+  /// after the first frame. Until it starts, an empty list is "loading", not
+  /// "no shifts yet".
+  bool _firstReadPending = true;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<AttendanceProvider>().loadHistory();
+      if (!mounted) return;
+      // A rebuild of its own: a reused history (owner M2) sends no request and
+      // so notifies nothing.
+      setState(() => _firstReadPending = false);
+      // Owner M2: a history loaded under 10 s ago is shown as it is.
+      context.read<AttendanceProvider>().loadHistory(reuseRecent: true);
     });
   }
 
+  // Pull-to-refresh walks the whole history again (owner M5).
   Future<void> _refresh() => Future.wait([
-    context.read<AttendanceProvider>().loadHistory(),
+    context.read<AttendanceProvider>().loadHistory(full: true),
     context.read<OffersProvider>().refresh(),
   ]);
   Future<void> _dates() async {
@@ -75,7 +86,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
       HistoryFilter.needsAttention => '$n',
       HistoryFilter.completed => _hours(n),
     };
-    final loading = attendance.isLoadingHistory && attendance.history.isEmpty;
+    final loading =
+        (attendance.isLoadingHistory || _firstReadPending) &&
+        attendance.history.isEmpty;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final reduced = ShiftMotion.reduced(context);
     final months = visible

@@ -5,6 +5,7 @@ import { AI_PROPOSAL_LIMITS, type AiProposalFieldView, type AiProposalView } fro
 
 import { getApiErrorCode } from '../../shared/lib/apiError';
 import { isSilentError } from '../../shared/lib/mutationFeedback';
+import { runAutomatic } from '../../shared/lib/user-activity';
 import { aiKeys } from './aiApi';
 import { AI_CARD_ERROR_TEXT, AI_PROPOSAL_FAILURE_TEXT, AI_WRITE_TOOL_TITLE, aiCardKeys, aiCardsApi } from './aiCardsApi';
 import { useAiChat } from './AiChatProvider';
@@ -90,7 +91,8 @@ export default function AiApprovalCard({ proposal, receivedAt, assistantName }: 
     return () => clearInterval(t);
   }, [open]);
   useEffect(() => {
-    if (pending && expired) void qc.invalidateQueries({ queryKey: aiCardKeys.proposals(scope, proposal.conversationId) });
+    // I1: the re-read when the countdown runs out is automatic, not the person's action.
+    if (pending && expired) runAutomatic(() => void qc.invalidateQueries({ queryKey: aiCardKeys.proposals(scope, proposal.conversationId) }));
   }, [expired, pending, proposal.conversationId, qc, scope]);
   // One polite announcement per state change (the error itself is a role=alert line, never announced twice).
   useEffect(() => setAnnounce(`Suggestion status: ${STATUS_TEXT[proposal.status] ?? proposal.status}`), [proposal.status]);
