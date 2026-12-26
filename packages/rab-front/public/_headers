@@ -15,6 +15,19 @@
 #
 # BUG-001 (audit 2026-12-19, L1): the security headers formerly only in vercel.json live here, so the Cloudflare-served
 # front has a CSP. connect-src is 'self' only: the web app calls the API on its own address (/rest/v1).
+#
+# Cache-Control, owner decision H24 (23 Dec 2026): "Only the hashed static files (JS, CSS, fonts, images) are cached
+# long-term. index.html is no-cache", and the sign-in, MFA and password-reset pages, account / security / admin settings,
+# payroll, timesheets, attendance, invoices and staff personal details are no-store. How Cloudflare combines the rules
+# below: every matching rule applies in file order; within a rule `! Cache-Control` removes the earlier value first, so
+# each response carries exactly ONE Cache-Control value (the test packages/rab-edge/test/static-cache-headers.test.mjs
+# checks every case, and that every route in rab-front/src/App.tsx is classified).
+#   - every path: no-cache (index.html, the SPA fallback for every page route, the unhashed files in public/);
+#   - /assets/*: public, max-age=31536000, immutable (Vite's content-hashed build output; nothing in public/ lives there);
+#   - the H24 page routes, each with and without a sub-path: no-store. Rules match the request path, so a page route
+#     served as the SPA's index.html gets its own rule. /timesheets, /attendance, /invoices and /staff have no web page
+#     yet; they are listed so a future page there is no-store from the start.
+# API answers (/rest/v1/*) never use this file: they are no-store from the API and the edge Worker.
 /*
   Referrer-Policy: strict-origin-when-cross-origin
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
@@ -22,3 +35,144 @@
   X-Frame-Options: DENY
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+  Cache-Control: no-cache
+
+/assets/*
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+/login
+  ! Cache-Control
+  Cache-Control: no-store
+
+/login/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/oauth
+  ! Cache-Control
+  Cache-Control: no-store
+
+/oauth/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/auth
+  ! Cache-Control
+  Cache-Control: no-store
+
+/auth/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/forgot-password
+  ! Cache-Control
+  Cache-Control: no-store
+
+/forgot-password/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/reset-password
+  ! Cache-Control
+  Cache-Control: no-store
+
+/reset-password/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/set-password
+  ! Cache-Control
+  Cache-Control: no-store
+
+/set-password/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/activate-account
+  ! Cache-Control
+  Cache-Control: no-store
+
+/activate-account/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/accept-invitation
+  ! Cache-Control
+  Cache-Control: no-store
+
+/accept-invitation/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/confirm-email-change
+  ! Cache-Control
+  Cache-Control: no-store
+
+/confirm-email-change/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/settings
+  ! Cache-Control
+  Cache-Control: no-store
+
+/settings/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/payroll
+  ! Cache-Control
+  Cache-Control: no-store
+
+/payroll/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/reports
+  ! Cache-Control
+  Cache-Control: no-store
+
+/reports/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/timesheets
+  ! Cache-Control
+  Cache-Control: no-store
+
+/timesheets/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/attendance
+  ! Cache-Control
+  Cache-Control: no-store
+
+/attendance/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/invoices
+  ! Cache-Control
+  Cache-Control: no-store
+
+/invoices/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/users
+  ! Cache-Control
+  Cache-Control: no-store
+
+/users/*
+  ! Cache-Control
+  Cache-Control: no-store
+
+/staff
+  ! Cache-Control
+  Cache-Control: no-store
+
+/staff/*
+  ! Cache-Control
+  Cache-Control: no-store

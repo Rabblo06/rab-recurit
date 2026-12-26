@@ -9,6 +9,7 @@ import {
   type ToastDetail,
   type ToastVariant,
 } from '../shared/lib/toast';
+import { showPendingSignOutNotice } from '../shared/lib/sign-out-notice';
 import { Toaster, sileo } from 'sileo';
 import './toast.css';
 import { motion } from 'framer-motion';
@@ -82,6 +83,8 @@ export default function ToastHost() {
     };
     document.addEventListener(TOAST_EVENT, onToast);
     document.addEventListener(TOAST_DISMISS_EVENT, onDismiss);
+    // WB2: a warning the sign-out left for this page (it ends in a full page load).
+    showPendingSignOutNotice();
     return () => {
       document.removeEventListener(TOAST_EVENT, onToast);
       document.removeEventListener(TOAST_DISMISS_EVENT, onDismiss);

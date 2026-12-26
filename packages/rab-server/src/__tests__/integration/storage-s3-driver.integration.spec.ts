@@ -89,6 +89,8 @@ describeIf('S3 storage driver (real MinIO)', () => {
     expect(ok.headers.get('content-disposition')).toContain('attachment');
     expect(ok.headers.get('content-disposition')).toContain('report.pdf');
     expect(ok.headers.get('content-type')).toBe('application/pdf');
+    // Owner H24: a signed download is never kept by a cache either.
+    expect(ok.headers.get('cache-control')).toBe('no-store');
     expect(Buffer.from(await ok.arrayBuffer()).equals(body)).toBe(true);
 
     await sleep(3500);
