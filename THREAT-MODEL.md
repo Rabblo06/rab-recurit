@@ -16068,3 +16068,55 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
     - the route has its own path, so be-core's `GET logic-functions/:id` can never shadow it.
   - Only the AI tool trigger works. HTTP, Cron, Database and Workflow are Coming soon, and no execution source reads them (static spec).
 - **Residual:** no change. The integration spec is still waiting for a database.
+
+## 2026-12-26 — Apps / New function: owner answers A3, A5, A9 and Q39 (#494; branch feat/apps-logic-functions; no new SQL)
+
+- **A3 (H57), CI baselines for core.logic_function only:**
+  - security-posture.golden.txt, semantic-golden.pg16/17/18.ts and migration-security-check's reviewed-drift entry for
+    `1786724600000-LogicFunctionSchema` now hold this table's lines.
+  - They were generated with `--write` from a migrations-only owner-login PostgreSQL 16 database (crewtest, provider SQL
+    plus twenty-migrate, state EMPTY). The 8 semantic lines equal apps-fn-SQL-DRAFT.md §6 byte for byte. CI confirms
+    PostgreSQL 17 and 18.
+  - No other line changed. The semantic-posture boot gate now passes on this branch without being bypassed.
+- **A5 (H59), the custom-tool split between the AI registry and LogicFunctionToolProvider:**
+  - The provider owns its own parts:
+    - fn_ naming;
+    - the `custom_function` audit label and the function-id audit identity;
+    - wrapping the result under `result`;
+    - the learn_tools output fields;
+    - version handling, through an opaque `ref` {functionId, version} that the registry hands back unchanged and the
+      provider re-checks;
+    - mapping executor errors to the fixed codes.
+  - The registry keeps every generic check, applied to any source on every listing and call:
+    - name pattern and collisions;
+    - strict schema and forbidden keys;
+    - at most 20 tools per turn;
+    - the call budget and argument bounds;
+    - the access re-check;
+    - the output guard;
+    - the audit rows;
+    - the fixed-code → model-answer table (denied still answers `tool_failed`, 404-not-403).
+  - **Stricter than before:**
+    - the source's naming is checked once at registration (a boot error otherwise);
+    - a tool whose audit identity is not safe ids only is never offered, so no owner text can reach an audit row;
+    - a wrapped result outside the declared output fields is withheld.
+  - Actor → action → consequence: a provider bug that returns a private name in its audit identity, or extra result
+    keys, can no longer leak them: the registry refuses the tool or the result.
+  - **SECURITY TRADE-OFF (owner-approved A5):** the registry now takes the prefix and audit label from the registered
+    source instead of its own constants. With no source registered, an unbound `fn_*` name is audited as given. Today
+    the API and the Worker both register the provider at boot.
+- **A9 (H63), the workspace foreign key stays ON DELETE RESTRICT (owner 2026-12-26):**
+  - `core.logic_function` references `core.manager_workspace` and `core.user` with ON DELETE RESTRICT. Records are kept and
+    never deleted automatically (owner 12:50).
+  - No workspace or user hard-delete path exists today.
+  - **Rule for any future hard delete:** it must handle the workspace's `logic_function` rows first, in the same
+    reviewed, audited operation. Otherwise the delete fails on RESTRICT, and its error reveals that hidden functions
+    exist (a disclosure to whoever runs the delete). It must never switch the foreign key to CASCADE silently.
+- **Q39, known limit: the run caps are not fair-shared (auto-decided 12-25 22:07, accepted by the owner 12-26):**
+  - At most 2 runs in flight per member and 5 per organisation (`LOGIC_FUNCTION_CONCURRENCY`, Redis leases across every
+    API and Worker process).
+  - Three members can therefore hold all 5 organisation slots. Every other owner's Test run or chat call is then refused
+    as busy for up to 35 s (the 30 s server cap plus the 5 s lease margin).
+  - **Consequence:** availability only. No data crosses tenants or owners, and the per-minute token buckets
+    (10 / member, 30 / organisation) still bound the total.
+  - Kept as is. We will revisit it (a per-member share of the organisation cap) if it shows up in use.
