@@ -129,7 +129,7 @@ export class RoleService {
       // never passed down.
       const organisationId = ctx.organisationId;
       if (!organisationId) return [];
-      const roles = await manager.find(Role, { where: roleScope({ organisationId }, ctx.workspaceId), order: { isSystem: 'DESC', name: 'ASC' } });
+      const roles = await manager.find(Role, { where: roleScope({}, organisationId, ctx.workspaceId), order: { isSystem: 'DESC', name: 'ASC' } });
       const counts = await this.memberCountsTx(manager, ctx);
       return roles.map((role) => this.toSummary(role, ctx, counts.get(role.id) ?? 0));
     });
@@ -417,7 +417,7 @@ export class RoleService {
   private async loadRoleTx(manager: EntityManager, ctx: AuthContext, id: string, lock = false): Promise<Role> {
     const organisationId = ctx.organisationId;
     if (!UUID.test(id) || !organisationId) throw new NotFoundException('Role not found.');
-    const role = await manager.findOne(Role, { where: roleScope({ id, organisationId }, ctx.workspaceId), ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
+    const role = await manager.findOne(Role, { where: roleScope({ id }, organisationId, ctx.workspaceId), ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!role) throw new NotFoundException('Role not found.');
     return role;
   }
@@ -527,8 +527,17 @@ export class RoleService {
  * from the verified session. RLS (layer 4) is `organisation_id = current_org() AND (workspace_id IS NULL OR workspace_id =
  * current_workspace())`; this returns the same rows. With a workspace: the organisation-wide roles OR that workspace's own.
  * With none: the organisation-wide roles only (current_workspace() is NULL, so RLS shows nothing else either). `base`
- * carries the organisation (and the id, for a lookup); TypeORM drops an undefined value, so the callers check it first.
+ * carries the id, for a lookup. Fail closed in the helper itself: TypeORM drops an undefined `where` value, so an absent
+ * organisation could silently drop the organisation predicate; a missing or empty one is a 404 here, before any find
+ * option or statement is built (the callers also check first). The key order (`base`, organisationId, workspaceId) is what fixes the §114 SQL text;
+ * `role-scope-sql-pin.spec.ts` pins it.
  */
-export function roleScope(base: FindOptionsWhere<Role>, workspaceId: string | null | undefined): FindOptionsWhere<Role> | FindOptionsWhere<Role>[] {
-  return workspaceId ? [{ ...base, workspaceId: IsNull() }, { ...base, workspaceId }] : { ...base, workspaceId: IsNull() };
+export function roleScope(
+  base: Omit<FindOptionsWhere<Role>, 'organisationId' | 'workspaceId'>,
+  organisationId: string | null | undefined,
+  workspaceId: string | null | undefined,
+): FindOptionsWhere<Role> | FindOptionsWhere<Role>[] {
+  if (!organisationId) throw new NotFoundException('Role not found.');
+  const scoped = { ...base, organisationId } as FindOptionsWhere<Role>;
+  return workspaceId ? [{ ...scoped, workspaceId: IsNull() }, { ...scoped, workspaceId }] : { ...scoped, workspaceId: IsNull() };
 }
