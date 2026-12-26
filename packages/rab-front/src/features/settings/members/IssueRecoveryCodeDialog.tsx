@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { api } from '../../../shared/api';
 import {
@@ -7,7 +7,7 @@ import {
   getApiErrorStatus,
 } from '../../../shared/lib/apiError';
 import { retryAfterMs } from '../../../shared/lib/polling';
-import { Notice } from '../../auth/mfa/ui/primitives';
+import { Notice, TextField } from '../../auth/mfa/ui/primitives';
 import SecurityModal from '../../auth/mfa/ui/SecurityModal';
 import { AcsIcon } from '../../auth/mfa/ui/icons';
 
@@ -15,6 +15,36 @@ import { AcsIcon } from '../../auth/mfa/ui/icons';
 export interface IssuedRecoveryCode {
   recoveryCode: string;
   expiresAt: string;
+}
+
+/**
+ * The issuer's own `GET /auth/mfa`. The key equals `features/auth/mfa` `MFA_STATUS_KEY` (the spec asserts it), so this
+ * shares that cache entry without another import from the auth feature.
+ */
+export const OWN_MFA_STATUS_QUERY_KEY = ['auth', 'mfa'] as const;
+
+/**
+ * tw-be's contract (owner rules 26 Dec 21:00, R.3/R.4): issuing needs the issuer's own current authenticator code in
+ * the request, with no session window. The one place these codes live. All 403.
+ */
+const ISSUE_STEP_UP = {
+  /** The issuer has no two-factor of their own. */
+  enrolmentRequired: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+  /** No code in the request. */
+  codeMissing: 'STEP_UP_MFA_REQUIRED',
+  /** A wrong or replayed code. */
+  codeInvalid: 'STEP_UP_MFA_INVALID',
+  /** An older server that still wants a session window. */
+  windowRequired: 'STEP_UP_REQUIRED',
+} as const;
+
+export const SET_UP_OWN_FIRST = 'Set up two-factor on your own account first.';
+const CODE_LENGTH = 6;
+
+/** 20 characters in groups of 5 (`XXXXX-XXXXX-XXXXX-XXXXX`); anything else is shown exactly as the server sent it. */
+export function groupRecoveryCode(code: string): string {
+  const bare = code.replace(/[\s-]+/g, '').toUpperCase();
+  return /^[0-9A-Z]{20}$/.test(bare) ? bare.match(/.{5}/g)!.join('-') : code;
 }
 
 /** The one place a server error becomes words for this dialog. Every rule is the server's; this only explains it. */
@@ -38,12 +68,17 @@ export function issueRecoveryCodeErrorText(
     // MFA_RECOVERY_NOT_AVAILABLE (§7.4b); the admin route's code gets the same line, so either is harmless.
     return 'A recovery code for this account can’t be issued here. Contact platform support.';
   }
-  if (
-    status === 403 &&
-    (code === 'STEP_UP_REQUIRED' || code === 'STEP_UP_MFA_REQUIRED')
-  ) {
-    // The "Confirm it's you" prompt was cancelled or failed: nothing was issued.
-    return 'Confirm it’s you to issue a recovery code. Nothing was issued.';
+  if (status === 403 && code === ISSUE_STEP_UP.enrolmentRequired) {
+    return SET_UP_OWN_FIRST;
+  }
+  if (status === 403 && code === ISSUE_STEP_UP.codeMissing) {
+    return 'Enter the 6-digit code from your authenticator app. Nothing was issued.';
+  }
+  if (status === 403 && code === ISSUE_STEP_UP.codeInvalid) {
+    return 'That code didn’t work. Check your authenticator app and try again. Nothing was issued.';
+  }
+  if (status === 403 && code === ISSUE_STEP_UP.windowRequired) {
+    return 'For your security, sign out and sign back in, then try again. Nothing was issued.';
   }
   if (status === 409 && code === 'MFA_NOT_ENABLED') {
     return `${memberName} doesn’t have two-factor authentication turned on, so they don’t need a recovery code.`;
@@ -72,15 +107,18 @@ function formatExpiry(expiresAt: string): string | null {
 }
 
 /**
- * Contract §7.4b (lead O4): a CEO issues a one-time recovery code for a member of their own organisation who lost
- * their authenticator. Twenty has no admin-issued code: a member can only remove their OWN method
- * (`two-factor-authentication.resolver.ts:233-275`) and otherwise recovers with their own backup codes. This is the lead's
- * O4 addition: one code, typed into the normal sign-in challenge. Using it turns two-factor off for the member, signs
- * out their other devices and emails them.
+ * Owner rules 26 Dec 21:00 (R.3, like Twenty `two-factor-authentication-recovery.service.ts`): a CEO issues a one-time
+ * recovery code for a member of their own organisation who lost their phone. Using it resets the member's two-factor,
+ * so they set it up again, and emails them.
  *
- * The code comes from the 200 and is shown ONCE: it lives in this dialog's state only (the mutation is reset and
- * never cached), and closing the dialog drops it. Nothing is sent but the route: the organisation and the issuer come
- * from the session. H64 may later add the issuer's own `code`; a step-up answer goes through StepUpHost, the top layer above this dialog.
+ * Issuing needs the issuer's own current authenticator code in the same request (R.4 step-up; `{ code }`, no session
+ * window, so the request opts out of the shared "Confirm it's you" prompt). An issuer without two-factor of their own
+ * is told "Set up two-factor on your own account first." and nothing is sent. The code is spent by the server on every
+ * attempt, so the field is cleared after any error.
+ *
+ * The recovery code comes from the 200 and is shown ONCE, as 20 characters in groups of 5 with its expiry: it lives in
+ * this dialog's state only (the mutation is reset and never cached), and closing the dialog drops it. The organisation
+ * and the issuer come from the session.
  */
 export default function IssueRecoveryCodeDialog({
   userId,
@@ -97,32 +135,50 @@ export default function IssueRecoveryCodeDialog({
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>(
     'idle',
   );
-  // Re-review info 3: leaving the page while "Confirm it's you" is open must not replay the POST afterwards (a code
-  // nobody sees, and the member's earlier code revoked). The request's signal is aborted on unmount; the step-up replay
-  // (shared/lib/step-up-retry.ts) never resends an aborted request.
-  const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => abortRef.current?.abort(), []);
+  const [code, setCode] = useState('');
+  const ownMfa = useQuery({
+    queryKey: OWN_MFA_STATUS_QUERY_KEY,
+    queryFn: async () =>
+      (await api.get<{ enabled?: boolean }>('/auth/mfa')).data,
+    retry: false,
+  });
   const issue = useMutation({
+    // gcTime 0: neither the issuer's code nor the issued code stays in the MutationCache.
     gcTime: 0,
     // Offline fails at once instead of pausing and sending later, when the dialog may be gone.
     networkMode: 'always',
-    mutationFn: async () => {
-      const controller = new AbortController();
-      abortRef.current = controller;
-      return (
+    mutationFn: async (issuerCode: string) =>
+      (
         await api.post<IssuedRecoveryCode>(
           `/members/${encodeURIComponent(userId)}/two-factor/recovery-code`,
-          undefined,
-          { signal: controller.signal },
+          { code: issuerCode },
+          // The dialog collects the proof itself: never the shared "Confirm it's you" prompt on top of it.
+          { _stepUpRetried: true } as unknown as Parameters<typeof api.post>[2],
         )
-      ).data;
-    },
+      ).data,
     onError: (error) => {
+      // The server spent the code on this attempt (right or wrong): a new one is needed.
+      setCode('');
       // The member left the workspace meanwhile: the list is stale.
       if (getApiErrorStatus(error) === 404)
         void qc.invalidateQueries({ queryKey: ['members'] });
     },
   });
+  // The issuer's own status says off, or the server said so: nothing can be issued until they set it up.
+  const issuerHasNoTwoFactor =
+    ownMfa.data?.enabled === false ||
+    (issue.isError &&
+      getApiErrorCode(issue.error) === ISSUE_STEP_UP.enrolmentRequired);
+  const statusLoading = ownMfa.isPending;
+  const codeIsInvalid =
+    issue.isError &&
+    (getApiErrorCode(issue.error) === ISSUE_STEP_UP.codeInvalid ||
+      getApiErrorCode(issue.error) === ISSUE_STEP_UP.codeMissing);
+  const canIssue =
+    !issue.isPending &&
+    !statusLoading &&
+    !issuerHasNoTwoFactor &&
+    code.length === CODE_LENGTH;
 
   function close(): void {
     issue.reset();
@@ -145,6 +201,7 @@ export default function IssueRecoveryCodeDialog({
 
   if (issued) {
     const expiry = formatExpiry(issued.expiresAt);
+    const shown = groupRecoveryCode(issued.recoveryCode);
     return (
       <SecurityModal
         open
@@ -164,7 +221,7 @@ export default function IssueRecoveryCodeDialog({
         }
       >
         <ol className="acs-code-list" aria-label="Recovery code">
-          <li>{issued.recoveryCode}</li>
+          <li>{shown}</li>
         </ol>
         <div className="acs-row acs-row--wrap">
           <button
@@ -173,7 +230,7 @@ export default function IssueRecoveryCodeDialog({
             className="acs-btn acs-btn--secondary"
             onClick={async () => {
               try {
-                await navigator.clipboard.writeText(issued.recoveryCode);
+                await navigator.clipboard.writeText(shown);
                 setCopyState('copied');
               } catch {
                 setCopyState('failed');
@@ -218,7 +275,7 @@ export default function IssueRecoveryCodeDialog({
         if (!issue.isPending) close();
       }}
       onSubmit={() => {
-        if (!issue.isPending) issue.mutate();
+        if (canIssue) issue.mutate(code);
       }}
       footer={
         <>
@@ -233,7 +290,7 @@ export default function IssueRecoveryCodeDialog({
           <button
             type="submit"
             className="acs-btn acs-btn--primary"
-            disabled={issue.isPending}
+            disabled={!canIssue}
             aria-busy={issue.isPending || undefined}
           >
             {issue.isPending ? 'Issuing…' : 'Issue code'}
@@ -245,7 +302,24 @@ export default function IssueRecoveryCodeDialog({
         Using it turns two-factor authentication off for their account and signs
         out their other devices. They get an email when it’s used.
       </Notice>
-      {issue.isError && (
+      {issuerHasNoTwoFactor ? (
+        <Notice tone="warning" live>
+          {SET_UP_OWN_FIRST} You need it to issue a recovery code.
+        </Notice>
+      ) : (
+        <TextField
+          label="Your authenticator code"
+          value={code}
+          onChange={(value) => {
+            setCode(value.replace(/\D/g, '').slice(0, CODE_LENGTH));
+            if (issue.isError) issue.reset();
+          }}
+          invalid={codeIsInvalid}
+          placeholder="6-digit code"
+          disabled={issue.isPending}
+        />
+      )}
+      {issue.isError && !issuerHasNoTwoFactor && (
         <Notice tone="error" live>
           {issueRecoveryCodeErrorText(issue.error, memberName)}
         </Notice>

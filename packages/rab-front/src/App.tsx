@@ -157,6 +157,8 @@ const qc = new QueryClient({
       retry: (failureCount, error) => {
         const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
         if (typeof status === 'number' && status >= 400 && status < 500) return false;
+        // fetchAllPages' page cap (shared/table-toolbar/pagination.ts) is permanent too; a retry re-walks 200 pages.
+        if ((error as Error | undefined)?.name === 'ListTooLargeError') return false;
         return failureCount < 1;
       },
     },

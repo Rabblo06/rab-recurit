@@ -16,11 +16,17 @@ import {
 import { api } from '../../../shared/api';
 import MembersPage from './MembersPage';
 import { canOfferRecoveryCode } from './TeamMembersPanel';
-import { issueRecoveryCodeErrorText } from './IssueRecoveryCodeDialog';
+import { MFA_STATUS_KEY } from '../../auth/mfa/mfaApi';
+import {
+  groupRecoveryCode,
+  issueRecoveryCodeErrorText,
+  OWN_MFA_STATUS_QUERY_KEY,
+} from './IssueRecoveryCodeDialog';
 
 /**
- * Contract §7.4b: a CEO issues a one-time recovery code for a member. The network is mocked here only; production
- * calls the real `POST /members/:userId/two-factor/recovery-code`.
+ * Owner rules R.3/R.4: a CEO issues a one-time recovery code for a member, with their own current authenticator code in
+ * the request. The network is mocked here only; production calls the real `POST
+ * /members/:userId/two-factor/recovery-code`.
  */
 jest.mock('../../../shared/api', () => ({
   api: { get: jest.fn(), post: jest.fn(), patch: jest.fn() },
@@ -64,16 +70,23 @@ const INVITED = member({
   email: 'nia@example.test',
   status: 'invited',
 });
+const CODE = 'ABCDE-FGHJK-MNPQR-STVWX';
 const ISSUED = {
-  recoveryCode: 'ABCD-EFGH-JKLM-NPQR',
+  recoveryCode: CODE,
   expiresAt: '2026-12-27T12:00:00.000Z',
 };
 
 function mount({
   roles = ['ceo'],
   members = [SELF, member(), INVITED],
-}: { roles?: string[]; members?: unknown[] } = {}) {
+  ownMfa = { enabled: true },
+}: {
+  roles?: string[];
+  members?: unknown[];
+  ownMfa?: { enabled: boolean };
+} = {}) {
   get.mockImplementation((url: string) => {
+    if (url === '/auth/mfa') return Promise.resolve({ data: ownMfa });
     if (url === '/auth/me')
       return Promise.resolve({
         data: { id: 'user-ceo', roles, isPlatformAdmin: false },
@@ -118,6 +131,17 @@ async function openFor(name: string) {
     }),
   );
   return screen.findByRole('dialog');
+}
+
+/** The issuer types their own current authenticator code, then issues. */
+async function issueWithCode(dialog: HTMLElement, code = '123456') {
+  fireEvent.change(within(dialog).getByLabelText('Your authenticator code'), {
+    target: { value: code },
+  });
+  const button = within(dialog).getByRole('button', { name: 'Issue code' });
+  // Enabled once the issuer's own two-factor status has loaded.
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
 }
 
 const membersRequests = () =>
@@ -180,18 +204,18 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     expect(post).not.toHaveBeenCalled();
   });
 
-  it('200: shows the code once with its expiry; no body is sent; Done drops it and it is never cached', async () => {
+  it('200: sends only the issuer’s code; shows the recovery code once, grouped, with its expiry; Done drops it and it is never cached', async () => {
     post.mockResolvedValue({ data: ISSUED });
     const { qc } = mount();
     const dialog = await openFor('Sam Lee');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await issueWithCode(dialog);
 
-    expect(await screen.findByText('ABCD-EFGH-JKLM-NPQR')).toBeInTheDocument();
+    expect(await screen.findByText(CODE)).toBeInTheDocument();
     expect(post).toHaveBeenCalledTimes(1);
     expect(post.mock.calls[0]).toEqual([
       '/members/user-sam/two-factor/recovery-code',
-      undefined, // no body
-      { signal: expect.any(AbortSignal) }, // aborted on unmount (no late replay)
+      { code: '123456' }, // the issuer's own code only: organisation and issuer come from the session
+      { _stepUpRetried: true }, // never the shared "Confirm it's you" prompt
     ]);
     expect(screen.getByText('Recovery code for Sam Lee')).toBeInTheDocument();
     expect(screen.getByText(/It works once and expires/)).toBeInTheDocument();
@@ -205,7 +229,7 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
 
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     await waitFor(() =>
-      expect(screen.queryByText('ABCD-EFGH-JKLM-NPQR')).not.toBeInTheDocument(),
+      expect(screen.queryByText(CODE)).not.toBeInTheDocument(),
     );
     expect(
       JSON.stringify(
@@ -214,7 +238,7 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
           .getAll()
           .map((q) => q.state.data),
       ),
-    ).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    ).not.toContain(CODE);
     expect(
       JSON.stringify(
         qc
@@ -222,13 +246,11 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
           .getAll()
           .map((m) => m.state.data),
       ),
-    ).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    ).not.toContain(CODE);
 
     // Reopening starts again at the confirmation: the code is gone.
     const again = await openFor('Sam Lee');
-    expect(
-      within(again).queryByText('ABCD-EFGH-JKLM-NPQR'),
-    ).not.toBeInTheDocument();
+    expect(within(again).queryByText(CODE)).not.toBeInTheDocument();
     expect(
       within(again).getByRole('button', { name: 'Issue code' }),
     ).toBeInTheDocument();
@@ -242,15 +264,9 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     });
     post.mockResolvedValue({ data: ISSUED });
     mount();
-    fireEvent.click(
-      within(await openFor('Sam Lee')).getByRole('button', {
-        name: 'Issue code',
-      }),
-    );
+    await issueWithCode(await openFor('Sam Lee'));
     fireEvent.click(await screen.findByRole('button', { name: /Copy code/ }));
-    await waitFor(() =>
-      expect(writeText).toHaveBeenCalledWith('ABCD-EFGH-JKLM-NPQR'),
-    );
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(CODE));
     expect(
       await screen.findByRole('button', { name: /Copied/ }),
     ).toBeInTheDocument();
@@ -297,9 +313,19 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       'Recovery codes aren’t available yet.',
     ],
     [
-      '403 STEP_UP_REQUIRED (the prompt was cancelled)',
+      '403 STEP_UP_MFA_INVALID (a wrong or replayed code)',
+      apiError(403, { code: 'STEP_UP_MFA_INVALID' }),
+      'That code didn’t work. Check your authenticator app and try again. Nothing was issued.',
+    ],
+    [
+      '403 STEP_UP_MFA_REQUIRED',
+      apiError(403, { code: 'STEP_UP_MFA_REQUIRED' }),
+      'Enter the 6-digit code from your authenticator app. Nothing was issued.',
+    ],
+    [
+      '403 STEP_UP_REQUIRED (an older server that still wants a session window)',
       apiError(403, { code: 'STEP_UP_REQUIRED' }),
-      'Confirm it’s you to issue a recovery code. Nothing was issued.',
+      'For your security, sign out and sign back in, then try again. Nothing was issued.',
     ],
     ['500', apiError(500), 'The recovery code couldn’t be issued. Try again.'],
     [
@@ -308,31 +334,106 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       'The recovery code couldn’t be issued. Try again.',
     ],
   ])(
-    '%s: explained in the dialog, nothing shown as a code, can try again',
+    '%s: explained in the dialog, nothing shown as a code, the spent code cleared, can try again with a new one',
     async (_name, error, text) => {
       post.mockRejectedValue(error);
       mount();
       const dialog = await openFor('Sam Lee');
-      fireEvent.click(
-        within(dialog).getByRole('button', { name: 'Issue code' }),
-      );
+      await issueWithCode(dialog);
       expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
       expect(
         within(dialog).queryByRole('list', { name: 'Recovery code' }),
       ).not.toBeInTheDocument();
       expect(
+        within(dialog).getByLabelText('Your authenticator code'),
+      ).toHaveValue('');
+      expect(
+        within(dialog).getByRole('button', { name: 'Issue code' }),
+      ).toBeDisabled();
+      expect(post).toHaveBeenCalledTimes(1);
+      fireEvent.change(
+        within(dialog).getByLabelText('Your authenticator code'),
+        { target: { value: '654321' } },
+      );
+      expect(
         within(dialog).getByRole('button', { name: 'Issue code' }),
       ).toBeEnabled();
-      expect(post).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('shares the issuer’s own two-factor status cache entry (same key, no extra import in the dialog)', () => {
+    expect(OWN_MFA_STATUS_QUERY_KEY).toEqual(MFA_STATUS_KEY);
+  });
+
+  it('an issuer without two-factor of their own: "Set up two-factor on your own account first.", no code field, nothing can be sent', async () => {
+    mount({ ownMfa: { enabled: false } });
+    const dialog = await openFor('Sam Lee');
+    expect(
+      await within(dialog).findByText(
+        /Set up two-factor on your own account first\./,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByLabelText('Your authenticator code'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Issue code' }),
+    ).toBeDisabled();
+    fireEvent.submit(
+      within(dialog)
+        .getByRole('button', { name: 'Issue code' })
+        .closest('form')!,
+    );
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('the server says the issuer has no two-factor (STEP_UP_MFA_ENROLMENT_REQUIRED): the same state, the field goes away', async () => {
+    post.mockRejectedValue(
+      apiError(403, { code: 'STEP_UP_MFA_ENROLMENT_REQUIRED' }),
+    );
+    mount();
+    const dialog = await openFor('Sam Lee');
+    await issueWithCode(dialog);
+    expect(
+      await within(dialog).findByText(
+        /Set up two-factor on your own account first\./,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByLabelText('Your authenticator code'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Issue code' }),
+    ).toBeDisabled();
+  });
+
+  it('no code, or not 6 digits: Issue code stays disabled; letters never reach the field', async () => {
+    mount();
+    const dialog = await openFor('Sam Lee');
+    const field = within(dialog).getByLabelText('Your authenticator code');
+    const issue = within(dialog).getByRole('button', { name: 'Issue code' });
+    expect(issue).toBeDisabled();
+    fireEvent.change(field, { target: { value: '12ab3' } });
+    expect(field).toHaveValue('123');
+    expect(issue).toBeDisabled();
+    fireEvent.submit(issue.closest('form')!);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('a raw 20-character code is shown and copied in groups of 5', () => {
+    expect(groupRecoveryCode('abcdefghjkmnpqrstvwx')).toBe(CODE);
+    expect(groupRecoveryCode(CODE)).toBe(CODE);
+    expect(groupRecoveryCode('ABCD-EFGH-JKMN-PQRS')).toBe(
+      'ABCD-EFGH-JKMN-PQRS',
+    );
+  });
 
   it('404 also refreshes the member list', async () => {
     post.mockRejectedValue(apiError(404));
     mount();
     const dialog = await openFor('Sam Lee');
     const before = membersRequests();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await issueWithCode(dialog);
     await within(dialog).findByRole('alert');
     await waitFor(() => expect(membersRequests()).toBeGreaterThan(before));
   });
@@ -353,8 +454,8 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     post.mockResolvedValue({ data: ISSUED });
     mount();
     const dialog = await openFor('Sam Lee');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
-    await screen.findByText('ABCD-EFGH-JKLM-NPQR');
+    await issueWithCode(dialog);
+    await screen.findByText(CODE);
     const issuedDialog = screen.getByRole('dialog', {
       name: 'Recovery code for Sam Lee',
     });
@@ -383,21 +484,17 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     );
     post.mockResolvedValue({ data: ISSUED });
     mount();
-    fireEvent.click(
-      within(await openFor('Sam Lee')).getByRole('button', {
-        name: 'Issue code',
-      }),
-    );
-    await screen.findByText('ABCD-EFGH-JKLM-NPQR');
+    await issueWithCode(await openFor('Sam Lee'));
+    await screen.findByText(CODE);
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
 
     const seen = JSON.stringify([
       setItem.mock.calls,
       ...logs.map((spy) => spy.mock.calls.map((call) => call.map(asLogged))),
     ]);
-    expect(seen).not.toContain('ABCD-EFGH-JKLM-NPQR');
-    expect(window.location.href).not.toContain('ABCD-EFGH-JKLM-NPQR');
-    expect(document.title).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(seen).not.toContain(CODE);
+    expect(window.location.href).not.toContain(CODE);
+    expect(document.title).not.toContain(CODE);
     setItem.mockRestore();
     logs.forEach((spy) => spy.mockRestore());
   });
@@ -412,12 +509,10 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       mount();
       const dialog = await openFor('Sam Lee');
       onlineManager.setOnline(false);
-      fireEvent.click(
-        within(dialog).getByRole('button', { name: 'Issue code' }),
-      );
+      await issueWithCode(dialog);
       expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
       expect(post).toHaveBeenCalledTimes(1);
-      expect(screen.queryByText('ABCD-EFGH-JKLM-NPQR')).not.toBeInTheDocument();
+      expect(screen.queryByText(CODE)).not.toBeInTheDocument();
 
       await act(async () => {
         onlineManager.setOnline(true);
@@ -433,7 +528,7 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     post.mockResolvedValue({ data: { expiresAt: ISSUED.expiresAt } });
     mount();
     const dialog = await openFor('Sam Lee');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await issueWithCode(dialog);
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'The recovery code couldn’t be issued.',
     );
@@ -451,7 +546,7 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     );
     mount();
     const dialog = await openFor('Sam Lee');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await issueWithCode(dialog);
     expect(
       await within(dialog).findByRole('button', { name: 'Issuing…' }),
     ).toBeDisabled();

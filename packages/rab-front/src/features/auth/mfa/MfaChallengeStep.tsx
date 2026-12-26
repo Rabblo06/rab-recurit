@@ -6,7 +6,7 @@ import {
   EnrolmentMaterial,
   minutesLabel,
   normalizeRecoveryCode,
-  RECOVERY_CODE_LENGTH,
+  isRecoveryCodeLength,
   RECOVERY_CODE_MAX_INPUT,
   SecondFactorChallenge,
   secondFactorChallengeOf,
@@ -152,9 +152,9 @@ export default function MfaChallengeStep({
     const trimmed =
       view.kind === 'recovery' ? normalizeRecoveryCode(value) : value.trim();
     if (busyRef.current || !trimmed) return;
-    // A recovery code is exactly 16 characters once spaces and dashes are gone; anything else is never sent.
-    if (view.kind === 'recovery' && trimmed.length !== RECOVERY_CODE_LENGTH)
-      return;
+    // A recovery code is 16 characters (your own) or 20 (issued by an administrator) once spaces and dashes are gone;
+    // anything else is never sent.
+    if (view.kind === 'recovery' && !isRecoveryCodeLength(trimmed)) return;
     setBusyBoth(true);
     setError(null);
     let data: SignedInBody;
@@ -552,7 +552,7 @@ export default function MfaChallengeStep({
             disabled={
               busy ||
               (recovery
-                ? normalizeRecoveryCode(code).length !== RECOVERY_CODE_LENGTH
+                ? !isRecoveryCodeLength(normalizeRecoveryCode(code))
                 : code.length < OTP_LENGTH)
             }
             aria-busy={busy || undefined}
