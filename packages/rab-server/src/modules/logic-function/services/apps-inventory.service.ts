@@ -188,7 +188,8 @@ export class AppsInventoryService {
         if (!(await this.permissions.userHasPermissionTx(m, ctx, PermissionFlag.ROLE_VIEW))) {
           return { roles: { available: false, count: 0, items: [] }, defaultRoles: { available: false, count: 0 } };
         }
-        const roles = await m.find(Role, { order: { name: 'ASC' } });
+        // H78 / BUG-032 (SQL-REVIEW §111): layer 3 names the organisation (assertWorkspaceCaller already refused a null one).
+        const roles = await m.find(Role, { where: { organisationId: ctx.organisationId! }, order: { name: 'ASC' } });
         const counts = await this.memberCountsTx(m, ctx);
         const custom: AppsCustomRoleItem[] = roles
           .filter((r) => !r.isSystem && !r.assignableToAgents && r.workspaceId === ctx.workspaceId && isCustomRoleKey(r.key))
@@ -205,9 +206,10 @@ export class AppsInventoryService {
     const rows = await m.query<Array<{ role_id: string; count: string }>>(
       `SELECT ur.role_id, count(DISTINCT ur.user_id)::text AS count
          FROM core.user_role ur
-         JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $1 AND m.status = 'active'
+         JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $1 AND m.status = 'active' AND m.organisation_id = $2
+        WHERE ur.organisation_id = $2
         GROUP BY ur.role_id`,
-      [ctx.workspaceId],
+      [ctx.workspaceId, ctx.organisationId],
     );
     return new Map(rows.map((r) => [r.role_id, Number(r.count)]));
   }

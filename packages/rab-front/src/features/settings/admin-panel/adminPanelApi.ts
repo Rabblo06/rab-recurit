@@ -383,6 +383,9 @@ export const adminApi = {
   aiOverview: async () => (await api.get<AiAdminOverview>('/admin/ai/overview')).data,
   aiUsage: async (from: string, to: string) => (await api.get<AiAdminUsage>('/admin/ai/usage', { params: { from, to, limit: 200 } })).data,
   aiOrganisationSetting: async (organisationId: string) => (await api.get<AiOrganisationSetting>(`/admin/ai/organisations/${encodeURIComponent(organisationId)}/setting`)).data,
+  /** H80: the organisation's logic-functions admin switch (default OFF; same shape as the AI switch). */
+  logicFunctionsSetting: async (organisationId: string) =>
+    (await api.get<AiOrganisationSetting>(`/admin/ai/organisations/${encodeURIComponent(organisationId)}/logic-functions`)).data,
   audit: async (params: { action?: string; user?: string; cursor?: string }) =>
     (await api.get<Page<AuditItem>>('/admin/audit', { params: Object.fromEntries(Object.entries(params).filter(([, v]) => v)) })).data,
 
@@ -425,6 +428,9 @@ export const adminApi = {
    */
   setAiOrganisationSetting: async (organisationId: string, enabled: boolean, reason: string) =>
     (await api.put<AiOrganisationSetting>(`/admin/ai/organisations/${encodeURIComponent(organisationId)}/setting`, { enabled, reason })).data,
+  /** H80: turns logic functions on or off for one organisation. Same step-up and audit trail as the AI switch; reason required. */
+  setLogicFunctionsSetting: async (organisationId: string, enabled: boolean, reason: string) =>
+    (await api.put<AiOrganisationSetting>(`/admin/ai/organisations/${encodeURIComponent(organisationId)}/logic-functions`, { enabled, reason })).data,
   ceoInviteState: async (id: string) =>
     (await api.get<{ ceo: { invitationStatus: string; pendingInvite: { sendNumber: number } | null } | null }>(`/admin/organisations/${encodeURIComponent(id)}`)).data,
 };
@@ -504,6 +510,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'admin.test_email_sent': 'Test email sent',
   'admin.email_replay_reason': 'Email replay reason',
   'ai.organisation_setting_changed': 'AI switch changed',
+  'ai.logic_functions_setting_changed': 'Logic functions switch changed',
 };
 
 export const ROLE_FILTERS: Array<{ value: string; label: string }> = [

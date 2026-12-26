@@ -84,6 +84,15 @@ export async function bootAiKit(opts: { testModels?: readonly AiCatalogueModel[]
   };
 }
 
+/** H80: the per-organisation logic-functions admin switch (fixture, bootstrap identity). The product path is the admin route. */
+export async function setOrgLogicFunctions(kit: AiKit, organisationId: string, enabled: boolean): Promise<void> {
+  await kit.owner.query(
+    `INSERT INTO core.organisation_ai_setting (organisation_id, logic_functions_enabled) VALUES ($1, $2)
+     ON CONFLICT (organisation_id) DO UPDATE SET logic_functions_enabled = EXCLUDED.logic_functions_enabled, updated_at = now()`,
+    [organisationId, enabled],
+  );
+}
+
 /** The per-organisation AI switch, written as the bootstrap identity (fixture). The product path is the admin route. */
 export async function setOrgAi(kit: AiKit, organisationId: string, enabled: boolean): Promise<void> {
   await kit.owner.query(
@@ -94,10 +103,12 @@ export async function setOrgAi(kit: AiKit, organisationId: string, enabled: bool
 }
 
 /** An organisation with AI switched on and its CEO (production permissions, own workspace) signed in. */
-export async function aiOrganisation(kit: AiKit, label: string, opts: { aiEnabled?: boolean } = {}): Promise<{ orgId: string; ceo: TestIdentity; token: string }> {
+export async function aiOrganisation(kit: AiKit, label: string, opts: { aiEnabled?: boolean; logicFunctions?: boolean } = {}): Promise<{ orgId: string; ceo: TestIdentity; token: string }> {
   const org = await kit.factory.createOrganisation(label);
   const ceo = await kit.factory.createCeo(org, { permissions: 'production' });
   await setOrgAi(kit, org.id, opts.aiEnabled ?? true);
+  // H80: the logic-functions admin switch stays at its default (off) unless a test turns it on.
+  if (opts.logicFunctions) await setOrgLogicFunctions(kit, org.id, true);
   return { orgId: org.id, ceo, token: await kit.factory.login(ceo) };
 }
 

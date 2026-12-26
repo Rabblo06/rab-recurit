@@ -253,7 +253,7 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
     access = kit.moduleRef.get(AiAccessService);
     registry = kit.moduleRef.get(AiToolRegistry);
 
-    const org1 = await aiOrganisation(kit, 'apps-sec-a');
+    const org1 = await aiOrganisation(kit, 'apps-sec-a', { logicFunctions: true });
     A = { id: org1.ceo, token: org1.token };
     fx = await seedStaffing(kit, org1.ceo);
     // B: a second member of A's SAME workspace, made the organisation's current Initial Manager so B passes every AI gate.
@@ -271,13 +271,13 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
     R1 = await manager(kit, org1.orgId);
     // R2: a CEO whose ai.use is revoked for them (the CEO role holds the `ai` category role-wide, so a per-user revoke is
     // the way a CEO loses it), organisation AI on.
-    const org3 = await aiOrganisation(kit, 'apps-sec-r2');
+    const org3 = await aiOrganisation(kit, 'apps-sec-r2', { logicFunctions: true });
     await kit.owner.query(
       `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect) SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = 'ai.use'`,
       [org3.ceo.userId, org3.orgId],
     );
     R2 = { id: org3.ceo, token: org3.token };
-    const org2 = await aiOrganisation(kit, 'apps-sec-c');
+    const org2 = await aiOrganisation(kit, 'apps-sec-c', { logicFunctions: true });
     C = { id: org2.ceo, token: org2.token };
 
     fnA = await createFn(A);
@@ -871,7 +871,7 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
   });
 
   it('a lookup whose permission was revoked is refused on the next run with no data, and works again when restored', async () => {
-    const org = await aiOrganisation(kit, 'apps-sec-lookup');
+    const org = await aiOrganisation(kit, 'apps-sec-lookup', { logicFunctions: true });
     const L = { id: org.ceo, token: org.token };
     const lfx = await seedStaffing(kit, org.ceo);
     const a = api(L.token);
@@ -1052,7 +1052,7 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
   // ── audit: metadata only ────────────────────────────────────────────────────────────────────────────────────────────
 
   it('every logic_function audit row carries metadata only: no name, description, source, input or output', async () => {
-    const org = await aiOrganisation(kit, 'apps-sec-audit');
+    const org = await aiOrganisation(kit, 'apps-sec-audit', { logicFunctions: true });
     const W = { id: org.ceo, token: org.token };
     const a = api(W.token);
     const tag = randomUUID().slice(0, 8);

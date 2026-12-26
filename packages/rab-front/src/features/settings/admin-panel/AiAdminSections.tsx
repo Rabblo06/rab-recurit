@@ -391,4 +391,56 @@ export function OrganisationAiSwitch({ organisationId, organisationName }: { org
   );
 }
 
+/**
+ * Organisation card → the logic-functions admin switch (owner decision H80, 2026-12-26; default OFF). Only the
+ * organisation's CEO and current Initial Manager with Workspace AI access ever see logic functions, and only while this is
+ * on; managers never do. Same dialog, step-up and audit trail as the AI switch; the switch shows the SAVED value.
+ */
+export function OrganisationLogicFunctionsSwitch({ organisationId, organisationName }: { organisationId: string; organisationName: string }) {
+  const qc = useQueryClient();
+  const key = ['admin', 'ai', 'logic-functions', organisationId];
+  const setting = useQuery({ queryKey: key, queryFn: () => adminApi.logicFunctionsSetting(organisationId), staleTime: 15_000 });
+  const [target, setTarget] = useState<boolean | null>(null);
+  const enabled = setting.data?.enabled ?? false;
+  return (
+    <>
+      <div className="ap-flagrow ap-ai-flag" style={{ marginTop: 14 }}>
+        <div>
+          Logic functions {setting.isLoading ? <span className="ap-muted">· loading…</span> : setting.isError ? <span className="ap-muted">· not available</span> : <OnOff on={enabled} />}
+          <small>
+            Lets this organisation’s CEO and current Initial Manager (with the AI assistant on) create, test and use logic functions. Managers never see them. Off by default; every change needs a reason and is audited.
+            {setting.data?.updatedAt ? ` Last changed ${formatDateTime(setting.data.updatedAt)}.` : ''}
+          </small>
+        </div>
+        <label className="ap-toggle">
+          <input type="checkbox" aria-label={`Logic functions for ${organisationName}`} checked={enabled} disabled={!setting.data} onChange={(e) => setTarget(e.target.checked)} />
+          <span />
+        </label>
+      </div>
+      {target !== null && (
+        <AdminActionDialog
+          title={target ? `Turn on logic functions for ${organisationName}` : `Turn off logic functions for ${organisationName}`}
+          body={
+            target
+              ? 'The CEO and the current Initial Manager can then create, test and use logic functions, if the AI assistant is also on. No other organisation is affected.'
+              : 'Nobody in this organisation can open, test or run logic functions afterwards, and they leave the AI tools. Saved functions are kept.'
+          }
+          confirmLabel={target ? 'Turn on logic functions' : 'Turn off logic functions'}
+          tone={target ? 'primary' : 'danger'}
+          errorText={ADMIN_ERROR_TEXT}
+          failureText="Could not change the logic functions switch. Please try again."
+          onConfirm={async ({ reason, currentPassword, code }) => {
+            await adminApi.stepUpIfGiven({ currentPassword, code });
+            const saved = await adminApi.setLogicFunctionsSetting(organisationId, target, reason);
+            qc.setQueryData(key, saved);
+            toast.success(saved.enabled ? `Logic functions are on for ${organisationName}` : `Logic functions are off for ${organisationName}`);
+            setTarget(null);
+          }}
+          onClose={() => setTarget(null)}
+        />
+      )}
+    </>
+  );
+}
+
 export type { AiAdminOverview };

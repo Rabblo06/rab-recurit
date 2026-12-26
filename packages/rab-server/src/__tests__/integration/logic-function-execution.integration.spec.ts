@@ -19,7 +19,7 @@ import { LogicFunctionRunIds, LogicFunctionExecutorService } from '../../modules
 import type { LogicFunctionRunner } from '../../modules/logic-function/logic-function-drivers/interfaces/logic-function-runner.port';
 import { LogicFunctionExecutionThrottleService } from '../../modules/logic-function/logic-function-execution-throttle/services/logic-function-execution-throttle.service';
 import { seedStaffing, StaffingFixture } from './helpers/ai-fixtures';
-import { AiKit, aiOrganisation, bootAiKit, manager, setOrgAi } from './helpers/ai-test-kit';
+import { AiKit, aiOrganisation, bootAiKit, manager, setOrgAi, setOrgLogicFunctions } from './helpers/ai-test-kit';
 import { TestIdentity } from './helpers/test-identities';
 
 /**
@@ -80,11 +80,11 @@ describeIfDb('logic-function execution (integration)', () => {
     const drivers = { driver: () => new ExpressionLogicFunctionDriver(REFUSING_RUNNER) };
     runs = new LogicFunctionExecutorService(permission, throttle, ports, audit, drivers as never);
 
-    const org = await aiOrganisation(kit, 'lf-exec');
+    const org = await aiOrganisation(kit, 'lf-exec', { logicFunctions: true });
     ceo = org.ceo;
     ids = { organisationId: ceo.organisationId, workspaceId: ceo.workspaceId!, userId: ceo.userId, sessionId: sidOf(org.token) };
     fx = await seedStaffing(kit, ceo);
-    const other = await aiOrganisation(kit, 'lf-exec-other');
+    const other = await aiOrganisation(kit, 'lf-exec-other', { logicFunctions: true });
     otherFx = await seedStaffing(kit, other.ceo);
     const colleague = await manager(kit, org.orgId);
     colleagueFx = await seedStaffing(kit, colleague.id);
@@ -123,6 +123,16 @@ describeIfDb('logic-function execution (integration)', () => {
       await expect(runs.gate(ids)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
     } finally {
       await setOrgAi(kit, ceo.organisationId, true);
+    }
+    await expect(runs.gate(ids)).resolves.toMatchObject({ actor: { userId: ceo.userId } });
+  });
+
+  it('ABUSE (H80): the logic-functions admin switch turned off refuses the next run of an already-open editor (uniform 404)', async () => {
+    await setOrgLogicFunctions(kit, ceo.organisationId, false);
+    try {
+      await expect(runs.gate(ids)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    } finally {
+      await setOrgLogicFunctions(kit, ceo.organisationId, true);
     }
     await expect(runs.gate(ids)).resolves.toMatchObject({ actor: { userId: ceo.userId } });
   });

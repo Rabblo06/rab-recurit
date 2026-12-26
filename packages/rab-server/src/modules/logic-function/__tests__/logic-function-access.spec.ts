@@ -18,12 +18,16 @@ import { LogicFunctionAccessService } from '../services/logic-function-access.se
 
 const CTX: AuthContext = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a', role: '', sessionId: 'sid-a' };
 
-function access(evaluate: jest.Mock, opts: { aiUse?: boolean; eligible?: boolean } = {}) {
+function access(evaluate: jest.Mock, opts: { aiUse?: boolean; eligible?: boolean; switchOn?: boolean | null; switchError?: boolean } = {}) {
   const aiAccess = { evaluate };
   const permissions = { userHasPermissionTx: jest.fn(async () => opts.aiUse ?? true) };
-  const service = new LogicFunctionAccessService(aiAccess as never, permissions as never);
-  const manager = { query: jest.fn(async () => [{ eligible: opts.eligible ?? true }]) };
-  return { service, aiAccess, permissions, manager };
+  const switchOn = opts.switchOn === undefined ? true : opts.switchOn;
+  // The guard-time switch read runs in its own read-only tenant transaction.
+  const switchManager = { query: jest.fn(async () => (opts.switchError ? Promise.reject(new Error('db down')) : [{ enabled: switchOn }])) };
+  const tenantContext = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => Promise<unknown>) => fn(switchManager)) };
+  const service = new LogicFunctionAccessService(aiAccess as never, permissions as never, tenantContext as never);
+  const manager = { query: jest.fn(async () => [{ eligible: opts.eligible ?? true, switch_on: switchOn }]) };
+  return { service, aiAccess, permissions, manager, tenantContext, switchManager };
 }
 
 describe('LogicFunctionAccessService: the existing AI gates, uniform 404 (owner-pending assumption)', () => {
@@ -66,6 +70,44 @@ describe('LogicFunctionAccessService: the existing AI gates, uniform 404 (owner-
     await expect(revoked.service.assertStillEligibleTx(revoked.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
     const notEligible = access(jest.fn(), { eligible: false });
     await expect(notEligible.service.assertStillEligibleTx(notEligible.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+  });
+
+  describe('H80: the logic-functions admin switch (default OFF), asked last', () => {
+    it.each([
+      ['off', false],
+      ['no row / NULL', null],
+    ])('the switch %s refuses an otherwise eligible caller with the same 404', async (_label, value) => {
+      const a = access(jest.fn(async () => ({ available: true })), { switchOn: value });
+      await expect(a.service.assertAvailable(CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      await expect(a.service.isAvailable(CTX)).resolves.toBe(false);
+    });
+
+    it('an error reading the switch refuses (fail closed)', async () => {
+      const a = access(jest.fn(async () => ({ available: true })), { switchError: true });
+      await expect(a.service.assertAvailable(CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    });
+
+    it("the switch is read for the SESSION's organisation, under its tenant context, read-only", async () => {
+      const a = access(jest.fn(async () => ({ available: true })));
+      await a.service.assertAvailable(CTX);
+      expect(a.tenantContext.runInTenantContext).toHaveBeenCalledWith(expect.objectContaining({ organisationId: 'org-a' }), expect.any(Function), { readOnly: true });
+      expect(a.switchManager.query).toHaveBeenCalledWith(expect.stringContaining('logic_functions_enabled'), ['org-a']);
+    });
+
+    it('a caller refused by an earlier gate learns nothing about the switch (it is never read)', async () => {
+      const a = access(jest.fn(async () => ({ available: false, reason: AiUnavailableReason.NOT_PERMITTED })));
+      await expect(a.service.assertAvailable(CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      expect(a.tenantContext.runInTenantContext).not.toHaveBeenCalled();
+    });
+
+    it('inside the transaction: the switch is re-read with the eligibility predicate, bound to the session organisation', async () => {
+      const off = access(jest.fn(), { switchOn: false });
+      await expect(off.service.assertStillEligibleTx(off.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      const on = access(jest.fn());
+      await on.service.assertStillEligibleTx(on.manager as never, CTX);
+      expect(on.manager.query).toHaveBeenCalledWith(expect.stringMatching(/core\.ai_actor_eligible\(\)[\s\S]*logic_functions_enabled[\s\S]*organisation_id = \$1/), ['org-a']);
+      await expect(on.service.assertStillEligibleTx(on.manager as never, { ...CTX, organisationId: null })).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    });
   });
 
   const guardFor = (svc: LogicFunctionAccessService, kind: unknown) => {

@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { api } from '../../../shared/api';
 import { TOAST_EVENT } from '../../../shared/lib/toast';
 import { renderWithQuery, routeGet } from './adminPanelTestKit';
-import { AiConfigSection, AiHealthSection, AiPrivacySection, OrganisationAiSwitch } from './AiAdminSections';
+import { AiConfigSection, AiHealthSection, AiPrivacySection, OrganisationAiSwitch, OrganisationLogicFunctionsSwitch } from './AiAdminSections';
 
 jest.mock('../../../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn(), put: jest.fn() } }));
 const get = api.get as jest.Mock;
@@ -59,6 +59,7 @@ beforeEach(() => {
     '/admin/ai/overview': OVERVIEW,
     '/admin/ai/usage': () => ({ from: '2026-10-25', to: '2026-10-25', organisations: [usageRow(), usageRow({ organisationId: 'bbbbbbbb-1111-4222-8333-444455556666', organisationName: 'Org B Ltd', aiEnabled: false, inputTokens: 10, outputTokens: 5, turns: 1, failedTurns: 0 })] }),
     [`/admin/ai/organisations/${ORG}/setting`]: { organisationId: ORG, enabled: false, updatedAt: null },
+    [`/admin/ai/organisations/${ORG}/logic-functions`]: { organisationId: ORG, enabled: false, updatedAt: null },
   });
 });
 
@@ -174,6 +175,28 @@ it('Organisation card: a refused change (step-up required) stays in the dialog a
   expect(await within(dialog).findByRole('alert')).toHaveTextContent('Confirm it’s you to continue');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   expect(screen.getByRole('checkbox', { name: 'AI assistant for Org A Ltd' })).not.toBeChecked();
+});
+
+it('H80: the logic-functions switch defaults OFF, needs a reason + step-up, sends only { enabled, reason } and shows the SAVED value', async () => {
+  post.mockResolvedValue({ data: { validUntil: 'x', mfa: false } });
+  // The server saved OFF (e.g. refused by policy): the switch follows the server, never the request.
+  put.mockResolvedValue({ data: { organisationId: ORG, enabled: false, updatedAt: '2026-12-26T18:00:00.000Z' } });
+  renderWithQuery(<OrganisationLogicFunctionsSwitch organisationId={ORG} organisationName="Org A Ltd" />);
+  const toggle = await screen.findByRole('checkbox', { name: 'Logic functions for Org A Ltd' });
+  await waitFor(() => expect(toggle).not.toBeDisabled());
+  expect(toggle).not.toBeChecked();
+  expect(screen.getByText(/Managers never see them/)).toBeInTheDocument();
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on logic functions' }));
+  expect(put).not.toHaveBeenCalled(); // a reason is required first
+  fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'Pilot organisation' } });
+  fireEvent.change(within(dialog).getByLabelText('Your password'), { target: { value: 'pw' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on logic functions' }));
+  await waitFor(() => expect(put).toHaveBeenCalledWith(`/admin/ai/organisations/${ORG}/logic-functions`, { enabled: true, reason: 'Pilot organisation' }));
+  expect(post.mock.calls[0]).toEqual(['/auth/step-up', { currentPassword: 'pw' }]);
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(screen.getByRole('checkbox', { name: 'Logic functions for Org A Ltd' })).not.toBeChecked();
 });
 
 // T8-A1 (docs/ai/PHASE8_TWENTY_PLAN.md §5): no key value, prefix, suffix or LENGTH is ever rendered, whatever the server sends.

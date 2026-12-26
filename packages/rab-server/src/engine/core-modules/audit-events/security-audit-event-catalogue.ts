@@ -124,6 +124,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   /** Written by the SQL function `core.replay_failed_email` (outbox-retention-sql.ts); shipped by its caller. */
   'email.replay_requested': c('platform_admin', 'warning'),
   'ai.organisation_setting_changed': c('platform_admin', 'warning'),
+  'ai.logic_functions_setting_changed': c('platform_admin', 'warning'),
   'shift.completed_by_repair': c('platform_admin', 'warning'),
   'ops.user_session_backfill_applied': c('platform_admin', 'warning'),
   'ops.hws_backfill_applied': c('platform_admin', 'warning'),

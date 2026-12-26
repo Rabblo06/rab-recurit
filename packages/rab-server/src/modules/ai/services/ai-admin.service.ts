@@ -24,6 +24,13 @@ export interface AiOrganisationSettingView {
   updatedAt: string | null;
 }
 
+/** H80: the organisation's logic-functions admin switch as SAVED (no row = off). */
+export interface LogicFunctionsSettingView {
+  organisationId: string;
+  enabled: boolean;
+  updatedAt: string | null;
+}
+
 /**
  * Platform-administrator AI controls and METADATA (docs/ai/API_CONTRACT.md §Admin). Never returns a conversation, a
  * message, a prompt, a tool result or the provider key — only switches, configuration facts, queue counts and usage
@@ -132,6 +139,48 @@ export class AiAdminService {
       });
       return this.readSetting(m, organisationId);
     });
+  }
+
+  async getLogicFunctionsSetting(actor: AiAdminActor, organisationId: string): Promise<LogicFunctionsSettingView> {
+    return this.inTarget(actor, organisationId, false, (m) => this.readLogicFunctionsSetting(m, organisationId));
+  }
+
+  /**
+   * H80 (owner decision 2026-12-26): turns one organisation's logic-functions admin switch on or off. Platform administrator
+   * only (guard, here, again in the target transaction, and the RLS WITH CHECK), never in an Inspect session, a recent
+   * step-up (the AI switch's own action), a required reason, audited in the TARGET organisation's trail. A new row keeps the
+   * AI assistant switch at its default (off): turning logic functions on never turns the assistant on, and the existing
+   * Workspace AI access gates still decide who may use them.
+   */
+  async setLogicFunctionsSetting(actor: AiAdminActor, organisationId: string, enabled: boolean, reason: string): Promise<LogicFunctionsSettingView> {
+    if (actor.inspectedBy) throw new ForbiddenException('This action is unavailable while inspecting another user.');
+    if (typeof enabled !== 'boolean' || typeof reason !== 'string' || reason.trim().length < 3 || reason.length > 500) {
+      throw new BadRequestException('A reason of 3 to 500 characters is required.');
+    }
+    await this.assertAdmin(actor);
+    await this.stepUp.assertRecentStepUp({ organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId, sessionId: actor.sessionId }, 'organisation.ai.update');
+    return this.inTarget(actor, organisationId, true, async (m, ctx) => {
+      const before = await this.readLogicFunctionsSetting(m, organisationId);
+      await m.query(
+        `INSERT INTO core.organisation_ai_setting (organisation_id, logic_functions_enabled, updated_by, reason) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (organisation_id) DO UPDATE SET logic_functions_enabled = EXCLUDED.logic_functions_enabled, updated_by = EXCLUDED.updated_by, reason = EXCLUDED.reason, updated_at = now()`,
+        [organisationId, enabled, actor.userId, reason],
+      );
+      await this.audit.record(m, ctx, AuditAction.AI_LOGIC_FUNCTIONS_SETTING_CHANGED, {
+        entityType: 'organisation',
+        entityId: organisationId,
+        metadata: { enabled, previous: before.enabled, via: 'platform_admin', reason },
+      });
+      return this.readLogicFunctionsSetting(m, organisationId);
+    });
+  }
+
+  private async readLogicFunctionsSetting(m: EntityManager, organisationId: string): Promise<LogicFunctionsSettingView> {
+    const [row] = await m.query<Array<{ logic_functions_enabled: boolean; updated_at: Date }>>(
+      `SELECT logic_functions_enabled, updated_at FROM core.organisation_ai_setting WHERE organisation_id = $1`,
+      [organisationId],
+    );
+    return { organisationId, enabled: row?.logic_functions_enabled === true, updatedAt: row ? new Date(row.updated_at).toISOString() : null };
   }
 
   private async readSetting(m: EntityManager, organisationId: string): Promise<AiOrganisationSettingView> {

@@ -108,6 +108,15 @@ describe('AppsInventoryService: custom', () => {
     expect(view.roles).toEqual({ available: false, count: 0, items: [] });
   });
 
+  it('H78 / BUG-032 (layer 3): the role list and the holder counts name the SESSION organisation in the query', async () => {
+    const { service, manager } = setup();
+    await service.custom(CTX);
+    expect(manager.find).toHaveBeenCalledWith(Role, { where: { organisationId: 'org-a' }, order: { name: 'ASC' } });
+    const [sql, params] = manager.query.mock.calls.find(([q]) => String(q).includes('user_role')) as unknown as [string, unknown[]];
+    expect(sql).toMatch(/JOIN core\.workspace_membership m ON m\.user_id = ur\.user_id AND m\.workspace_id = \$1 AND m\.status = 'active' AND m\.organisation_id = \$2\s+WHERE ur\.organisation_id = \$2\s+GROUP BY ur\.role_id/);
+    expect(params).toEqual(['ws-a', 'org-a']);
+  });
+
   it('overview totals are sums of the visible counts only', async () => {
     const view = await setup().service.overview(CTX);
     expect(view).toEqual({ standard: { count: 1 + 1 + 1 + 1 }, custom: { count: 2 } });

@@ -123,6 +123,8 @@ describe('LogicFunctionRepository', () => {
     expect(list).toHaveLength(1);
     const [sql, params] = m.query.mock.calls[1] as unknown as [string, unknown[]];
     expect(sql).toMatch(/owner_user_id = \$3 AND deleted_at IS NULL AND is_tool\s+AND core\.ai_actor_eligible\(\)/);
+    // H80 (layer 3): the organisation's logic-functions admin switch, bound to the actor's organisation ($1).
+    expect(sql).toMatch(/AND EXISTS \(SELECT 1 FROM core\.organisation_ai_setting s WHERE s\.organisation_id = \$1 AND s\.logic_functions_enabled\)/);
     expect(params).toEqual(['org-a', 'ws-a', 'user-a', 50]);
   });
 
@@ -131,6 +133,8 @@ describe('LogicFunctionRepository', () => {
     expect(await repo.findOwned(m as never, ACTOR, ID)).toBeNull();
     const [sql, params] = m.query.mock.calls[1] as unknown as [string, unknown[]];
     expect(sql).toMatch(/owner_user_id = \$4 AND deleted_at IS NULL\s+AND core\.ai_actor_eligible\(\)/);
+    // H80 (layer 3): with the switch off no saved function loads, so none can run ($2 = the actor's organisation).
+    expect(sql).toMatch(/AND EXISTS \(SELECT 1 FROM core\.organisation_ai_setting s WHERE s\.organisation_id = \$2 AND s\.logic_functions_enabled\)/);
     expect(params).toEqual([ID, 'org-a', 'ws-a', 'user-a']);
     const bad = { query: jest.fn().mockResolvedValueOnce(bound()) };
     expect(await repo.findOwned(bad as never, ACTOR, 'not-a-uuid')).toBeNull();

@@ -55,7 +55,8 @@ export class LogicFunctionContextMismatchError extends Error {
  *   - excludes deleted rows (a deleted function is invisible everywhere).
  * Implements the read port be-exec uses (LOGIC_FUNCTION_REPOSITORY); its two queries ALSO require
  * `core.ai_actor_eligible()` (owner decision 2026-12-25: a removed owner's functions stop running and leave the AI tools
- * at once; the rows are kept, never deleted automatically).
+ * at once; the rows are kept, never deleted automatically), and the organisation's logic-functions admin switch (owner
+ * decision H80, 2026-12-26: off = no function loads for a run or as an AI tool).
  */
 /**
  * `UPDATE … RETURNING` through EntityManager.query on Postgres resolves to `[rows, rowCount]` (SELECT and INSERT resolve to
@@ -75,12 +76,14 @@ export class LogicFunctionRepository implements LogicFunctionRepositoryPort {
     await this.assertBound(manager, actor);
     if (typeof id !== 'string' || !UUID.test(id)) return null;
     // `core.ai_actor_eligible()`: a removed owner, or one who lost AI eligibility, gets null — the function stops running.
+    // The EXISTS is the H80 admin switch (layer 3): with the switch off no saved function loads, so none can run.
     const rows = await manager.query<LogicFunctionRow[]>(
       `SELECT id, organisation_id, workspace_id, owner_user_id, version, name, description, timeout_seconds, mode, source, guided,
               is_tool, tool_input_schema, created_at, updated_at, deleted_at
          FROM core.logic_function
         WHERE id = $1 AND organisation_id = $2 AND workspace_id = $3 AND owner_user_id = $4 AND deleted_at IS NULL
-          AND core.ai_actor_eligible()`,
+          AND core.ai_actor_eligible()
+          AND EXISTS (SELECT 1 FROM core.organisation_ai_setting s WHERE s.organisation_id = $2 AND s.logic_functions_enabled)`,
       [id, actor.organisationId, actor.workspaceId, actor.userId],
     );
     return rows[0] ? toRecord(rows[0]) : null;
@@ -94,6 +97,7 @@ export class LogicFunctionRepository implements LogicFunctionRepositoryPort {
          FROM core.logic_function
         WHERE organisation_id = $1 AND workspace_id = $2 AND owner_user_id = $3 AND deleted_at IS NULL AND is_tool
           AND core.ai_actor_eligible()
+          AND EXISTS (SELECT 1 FROM core.organisation_ai_setting s WHERE s.organisation_id = $1 AND s.logic_functions_enabled)
         ORDER BY name
         LIMIT $4`,
       [actor.organisationId, actor.workspaceId, actor.userId, LOGIC_FUNCTION_LIMITS.maxPerOwner],

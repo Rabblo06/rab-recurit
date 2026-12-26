@@ -18,6 +18,7 @@ import {
   bootAiKit,
   manager,
   setOrgAi,
+  setOrgLogicFunctions,
 } from '../../../../__tests__/integration/helpers/ai-test-kit';
 import { TestIdentity } from '../../../../__tests__/integration/helpers/test-identities';
 
@@ -188,7 +189,7 @@ describeIfDb('apps-sec: revocation and run limits (integration)', () => {
     restore: (who: Who) => Promise<void>;
   };
   const ceoOwner = async (k: AiKit): Promise<Who> => {
-    const org = await aiOrganisation(k, 'apps-sec-revoke');
+    const org = await aiOrganisation(k, 'apps-sec-revoke', { logicFunctions: true });
     return { id: org.ceo, token: org.token };
   };
   const scenarios: Array<[string, Scenario]> = [
@@ -196,7 +197,7 @@ describeIfDb('apps-sec: revocation and run limits (integration)', () => {
       'role change: the Initial Manager is superseded',
       {
         owner: async (k) => {
-          const org = await aiOrganisation(k, 'apps-sec-role');
+          const org = await aiOrganisation(k, 'apps-sec-role', { logicFunctions: true });
           return manager(k, org.orgId, { initial: true });
         },
         revoke: async (who) =>
@@ -233,6 +234,14 @@ describeIfDb('apps-sec: revocation and run limits (integration)', () => {
         owner: ceoOwner,
         revoke: (who) => setOrgAi(kit, who.id.organisationId, false),
         restore: (who) => setOrgAi(kit, who.id.organisationId, true),
+      },
+    ],
+    [
+      'H80: the logic-functions admin switch turned off',
+      {
+        owner: ceoOwner,
+        revoke: (who) => setOrgLogicFunctions(kit, who.id.organisationId, false),
+        restore: (who) => setOrgLogicFunctions(kit, who.id.organisationId, true),
       },
     ],
     [

@@ -74,8 +74,8 @@ describeIfDb('logic-function wiring in AppModule (integration)', () => {
     const org = await factory.createOrganisation('lf-wiring-ok');
     const ceo = await factory.createCeo(org, { permissions: 'production' });
     await admin.query(
-      `INSERT INTO core.organisation_ai_setting (organisation_id, enabled) VALUES ($1, true)
-       ON CONFLICT (organisation_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+      `INSERT INTO core.organisation_ai_setting (organisation_id, enabled, logic_functions_enabled) VALUES ($1, true, true)
+       ON CONFLICT (organisation_id) DO UPDATE SET enabled = EXCLUDED.enabled, logic_functions_enabled = EXCLUDED.logic_functions_enabled, updated_at = now()`,
       [org.id],
     );
     const token = await factory.login(ceo);
@@ -105,8 +105,8 @@ describeIfDb('logic-function wiring in AppModule (integration)', () => {
     const org = await factory.createOrganisation(label);
     const ceo = await factory.createCeo(org, { permissions: 'production' });
     await admin.query(
-      `INSERT INTO core.organisation_ai_setting (organisation_id, enabled) VALUES ($1, true)
-       ON CONFLICT (organisation_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+      `INSERT INTO core.organisation_ai_setting (organisation_id, enabled, logic_functions_enabled) VALUES ($1, true, true)
+       ON CONFLICT (organisation_id) DO UPDATE SET enabled = EXCLUDED.enabled, logic_functions_enabled = EXCLUDED.logic_functions_enabled, updated_at = now()`,
       [org.id],
     );
     const auth = { Authorization: `Bearer ${await factory.login(ceo)}`, Origin: 'http://localhost:5173' };
