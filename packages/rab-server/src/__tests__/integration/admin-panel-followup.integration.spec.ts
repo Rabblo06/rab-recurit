@@ -210,6 +210,10 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
       const missing = await grant({ reason: 'no code' });
       expect(missing.status).toBe(403);
       expect(missing.body).toMatchObject({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter your two-factor authentication code to manage platform admins.' });
+      // #529 review INFO-3: a JSON null is a missing code (no attempt spent), not a wrong one.
+      const nullCode = await grant({ reason: 'null code', code: null });
+      expect(nullCode.status).toBe(403);
+      expect(nullCode.body.code).toBe('STEP_UP_MFA_REQUIRED');
       // A recent step-up of this session is not a substitute any more (it used to be the whole check).
       await stepUp.recordSsoReauthGrant(sha256(sidOf(token)), actor.userId);
       expect((await grant({ reason: 'window only' })).body.code).toBe('STEP_UP_MFA_REQUIRED');
@@ -236,12 +240,22 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
         expect(res.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message: 'Set up two-factor authentication on your own account to manage platform admins.' });
       }
       expect(await isActiveAdmin(target.userId)).toBe(true);
-      const reasons = async (userId: string) =>
-        (await owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' ORDER BY created_at`, [userId])).map(
-          (r: { reason: string }) => r.reason,
-        );
-      expect(await reasons(actor.userId)).toEqual(['mfa_code_missing', 'mfa_code_missing', 'mfa_code', 'mfa_code']);
-      expect(await reasons(plain.userId)).toEqual(['mfa_enrolment_required', 'mfa_enrolment_required']);
+      // #529 review LOW-1: every refusal is ONE `auth.step_up_failed` row that names the action (like organisation.suspend).
+      const refusals = async (userId: string) =>
+        (
+          await owner.query(
+            `SELECT metadata->>'reason' AS reason, metadata->>'action' AS action FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' ORDER BY created_at, id`,
+            [userId],
+          )
+        ).map((r: { reason: string; action: string | null }) => `${r.reason}:${r.action}`);
+      expect(await refusals(actor.userId)).toEqual([
+        'mfa_code_missing:platform.admin.grant', // no code
+        'mfa_code_missing:platform.admin.grant', // null
+        'mfa_code_missing:platform.admin.grant', // the old window only
+        'mfa_code:platform.admin.grant', // wrong code
+        'mfa_code:platform.admin.revoke', // replayed code
+      ]);
+      expect(await refusals(plain.userId)).toEqual(['mfa_enrolment_required:platform.admin.grant', 'mfa_enrolment_required:platform.admin.revoke']);
 
       const ok = await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'Rotation ended', code: await totp.code(actor) });
       expect(ok.status).toBe(200);

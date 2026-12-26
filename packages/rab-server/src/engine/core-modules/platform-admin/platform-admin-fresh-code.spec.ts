@@ -39,6 +39,7 @@ describe('PlatformAdminService grant/revoke: the actor\'s fresh code (R.4, H100 
     expect(ctx).toMatchObject({ userId: ACTOR.userId, organisationId: ACTOR.organisationId, sessionId: 'sid-1' });
     expect(code).toBe('123456');
     expect(opts.requiredMessage).toBe('Enter your two-factor authentication code to manage platform admins.');
+    expect(opts.action).toBe(method === 'grant' ? 'platform.admin.grant' : 'platform.admin.revoke'); // #529 review LOW-1
     expect(opts.notEnabled).toBeInstanceOf(ForbiddenException);
     expect(opts.notEnabled.getResponse()).toEqual({
       code: 'STEP_UP_MFA_ENROLMENT_REQUIRED',

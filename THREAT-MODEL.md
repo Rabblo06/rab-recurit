@@ -16296,7 +16296,13 @@ entry above.
   - no code → 403 `STEP_UP_MFA_REQUIRED` ("Enter your two-factor authentication code to manage platform admins.");
   - a wrong or already-used step → 403 `STEP_UP_MFA_INVALID`;
   - only a TOTP code counts (no backup or recovery code), burned in its own transaction under the per-user factor
-    bucket; every refusal is audited `auth.step_up_failed` with its reason.
+    bucket; every refusal is ONE `auth.step_up_failed` row with its reason AND the action name
+    (`platform.admin.grant` / `platform.admin.revoke`, #529 review LOW-1), so it is never confused with a refused
+    backup-code or recovery step-up. The names are a separate audit type, not `STEP_UP_ACTIONS`, so no window grant
+    can ever satisfy them;
+  - a JSON `null` code is a missing code (403 `STEP_UP_MFA_REQUIRED`, no attempt spent), never a wrong one (#529
+    review INFO-3). The DTO does not pin the shape to six digits: that would turn the 403 `STEP_UP_MFA_INVALID` of a
+    malformed code into a 400.
   The 300 s re-authentication window ('platform.admin.grant' / 'platform.admin.revoke') no longer counts, and the two
   names left `STEP_UP_ACTIONS`. The order is: Admin Inspect refused, the actor is an active admin, a reason, never
   yourself (revoke), then the code, then the locked transaction, so the cheaper refusals spend no code. Twenty:

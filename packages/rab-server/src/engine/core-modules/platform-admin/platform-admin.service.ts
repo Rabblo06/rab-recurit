@@ -2,7 +2,7 @@ import { ConflictException, ForbiddenException, Injectable, NotFoundException } 
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
+import { FreshCodeAuditAction, StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { isUuid, refuseInspection, requireReason } from './admin-actor';
@@ -98,7 +98,7 @@ export class PlatformAdminService {
   async grant(actorCtx: PlatformAdminActor, targetUserId: string, input: PlatformAdminChangeInput): Promise<{ granted: boolean; revokedSessions: number }> {
     const reason = await this.preflight(actorCtx, input);
     if (!isUuid(targetUserId)) throw new NotFoundException('User not found.');
-    await this.assertFreshCode(actorCtx, input?.code);
+    await this.assertFreshCode(actorCtx, input?.code, 'platform.admin.grant');
     // Bound to the ACTOR's own organisation: `platform_admin`'s own policies never reference `current_org()`, but the audit
     // row must satisfy `audit_log`'s FORCEd `organisation_id = current_org()` policy in the same transaction.
     return this.tenantContext.runInTenantContext(
@@ -136,7 +136,7 @@ export class PlatformAdminService {
     if (targetUserId === actorCtx.userId) {
       throw new ConflictException({ code: 'PLATFORM_ADMIN_SELF_REMOVAL', message: 'You can’t remove yourself as a platform admin. Ask another platform admin to do it.' });
     }
-    await this.assertFreshCode(actorCtx, input?.code);
+    await this.assertFreshCode(actorCtx, input?.code, 'platform.admin.revoke');
     return this.tenantContext.runInTenantContext(
       { organisationId: actorCtx.organisationId, workspaceId: null, userId: actorCtx.userId, role: '' },
       async (manager) => {
@@ -169,10 +169,12 @@ export class PlatformAdminService {
   }
 
   /** Step 5 of grant/revoke (R.4, H100 (a)): the actor's own fresh authenticator code; two-factor required. */
-  private async assertFreshCode(actorCtx: PlatformAdminActor, code: string | undefined): Promise<void> {
+  private async assertFreshCode(actorCtx: PlatformAdminActor, code: string | null | undefined, action: FreshCodeAuditAction): Promise<void> {
+    // Every refusal's `auth.step_up_failed` row names the action (#529 review LOW-1).
     await this.stepUpReauth.assertFreshCurrentCode(stepUpCtxOf(actorCtx), code, {
       requiredMessage: ADMIN_CODE_REQUIRED_MESSAGE,
       notEnabled: new ForbiddenException(ADMIN_NOT_ENROLLED),
+      action,
     });
   }
 
@@ -190,7 +192,7 @@ export class PlatformAdminService {
   }
 }
 
-export type PlatformAdminChangeInput = { reason?: unknown; code?: string };
+export type PlatformAdminChangeInput = { reason?: unknown; code?: string | null };
 
 /** Twenty's wording (`admin-panel-server-admin.service.ts:82-83`), with Crewflow's names. */
 const ADMIN_CODE_REQUIRED_MESSAGE = 'Enter your two-factor authentication code to manage platform admins.';

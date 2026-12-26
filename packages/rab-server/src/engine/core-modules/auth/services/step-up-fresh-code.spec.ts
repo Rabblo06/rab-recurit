@@ -68,11 +68,31 @@ describe('StepUpReauthService.assertFreshCurrentCode (R.3/R.4)', () => {
     expect(h.reasons()).toEqual(['mfa_enrolment_required']);
   });
 
-  it.each([undefined, ''])('ABUSE: a missing code (%p) → 403 STEP_UP_MFA_REQUIRED with the caller’s message', async (code) => {
+  it.each([undefined, '', null])('ABUSE: a missing code (%p) → 403 STEP_UP_MFA_REQUIRED with the caller’s message, no attempt spent', async (code) => {
     const h = harness();
     expect(await status(() => h.service.assertFreshCurrentCode(ctx, code, opts))).toEqual({ status: 403, body: { code: 'STEP_UP_MFA_REQUIRED', message: 'Enter your code.' } });
     expect(h.factors.verify).not.toHaveBeenCalled();
+    expect(h.factors.admitAttempt).not.toHaveBeenCalled();
     expect(h.reasons()).toEqual(['mfa_code_missing']);
+  });
+
+  it('#529 review LOW-1: with an action, every refusal row names it (no factor, no code, wrong code); without one, none does', async () => {
+    const actions = (h: ReturnType<typeof harness>) =>
+      h.audit.record.mock.calls
+        .filter((c) => (c as unknown[])[2] === AuditAction.STEP_UP_FAILED)
+        .map((c) => ((c as unknown[])[3] as { metadata: { reason: string; action?: string } }).metadata);
+    const unenrolled = harness({ enrolled: false });
+    await status(() => unenrolled.service.assertFreshCurrentCode(ctx, '123456', { ...opts, action: 'platform.admin.grant' }));
+    expect(actions(unenrolled)).toEqual([{ reason: 'mfa_enrolment_required', action: 'platform.admin.grant' }]);
+    const h = harness();
+    await status(() => h.service.assertFreshCurrentCode(ctx, undefined, { ...opts, action: 'platform.admin.revoke' }));
+    await status(() => h.service.assertFreshCurrentCode(ctx, '000000', { ...opts, action: 'platform.admin.revoke' }));
+    await status(() => h.service.assertFreshCurrentCode(ctx, '000000', opts));
+    expect(actions(h)).toEqual([
+      { reason: 'mfa_code_missing', action: 'platform.admin.revoke' },
+      { reason: 'mfa_code', action: 'platform.admin.revoke' },
+      { reason: 'mfa_code' },
+    ]);
   });
 
   it('ABUSE: a wrong code, or the same code a second time (replay), → 403 STEP_UP_MFA_INVALID', async () => {
