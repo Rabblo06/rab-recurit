@@ -12,6 +12,7 @@ import { ConnectionBudgetError, readDeploymentShape } from '../../../database/ru
 import { parseTimerTriggerKinds } from '../../worker-shared/timer-trigger.contract';
 import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-db-config';
 import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { adminIdentityAssertionConfigProblems } from '../platform-admin/identity-assertion/admin-identity-assertion.config';
 import { platformAdminMfaProductionProblem } from './platform-admin-mfa-production';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
@@ -250,6 +251,14 @@ ${(error as Error).message}`);
   const aiProblems = aiBootProblems(validated, legacyAiEnvFacts((name) => normalised[name]));
   if (aiProblems.length > 0) {
     throw new Error(`Invalid environment configuration:\n${aiProblems.join('\n')}`);
+  }
+
+  // Admin sign-in like Twenty, PR 7: the platform-admin identity proxy is all or nothing (as Twenty's
+  // config-variables.ts:2907-2917). A partial or unusable configuration must never leave platform admins unchecked, so it
+  // refuses to boot in every environment. Names only, never values.
+  const assertionProblems = adminIdentityAssertionConfigProblems(validated, isProductionRuntime(config as Record<string, string | undefined>));
+  if (assertionProblems.length > 0) {
+    throw new Error(`Invalid environment configuration:\n${assertionProblems.join('\n')}`);
   }
 
   // Issuer overrides exist only for local mock identity providers in tests — never in production.

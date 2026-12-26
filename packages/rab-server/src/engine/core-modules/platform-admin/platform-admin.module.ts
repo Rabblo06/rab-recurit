@@ -4,6 +4,7 @@ import { WorkspaceHostModule } from '../workspace-host/workspace-host.module';
 import { EntityCacheModule } from '../entity-cache/entity-cache.module';
 import { AuthModule } from '../auth/auth.module';
 import { AdminInspectService } from './admin-inspect.service';
+import { AdminIdentityAssertionService } from './identity-assertion/admin-identity-assertion.service';
 import { OrganisationSuspensionService } from './organisation-suspension.service';
 import { PlatformAdminService } from './platform-admin.service';
 
@@ -22,7 +23,9 @@ import { PlatformAdminService } from './platform-admin.service';
 @Global()
 @Module({
   imports: [AuthModule, WorkspaceHostModule, EntityCacheModule],
-  providers: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService],
-  exports: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService],
+  // AdminIdentityAssertionService (PR 7) is here, not in AuthModule, so that it is global like PlatformAdminService:
+  // JwtAuthGuard (AuthModule) and PlatformAdminGuard (used from many modules) both inject it.
+  providers: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService, AdminIdentityAssertionService],
+  exports: [PlatformAdminService, AdminInspectService, OrganisationSuspensionService, AdminIdentityAssertionService],
 })
 export class PlatformAdminModule {}

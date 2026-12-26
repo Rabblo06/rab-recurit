@@ -64,6 +64,17 @@ export interface AuthContext {
    */
   inspectedBy?: string;
   /**
+   * Admin sign-in like Twenty, PR 7: set by `JwtAuthGuard` to 'verified' only when the platform-admin identity proxy
+   * (SERVER_ADMIN_IDENTITY_ASSERTION_*) is on and THIS request carried a valid assertion for the admin's own email.
+   * `PlatformAdminGuard` requires it while the option is on. Never derived from a token, a body, a header value or Redis.
+   */
+  adminIdentityAssertion?: 'verified';
+  /**
+   * #509 review L4: the verified assertion's `exp`, in epoch ms. Set by `JwtAuthGuard` only, together with
+   * `adminIdentityAssertion`. A long-lived response (the realtime stream) must end by then.
+   */
+  adminIdentityAssertionExpiresAtMs?: number;
+  /**
    * Set ONLY by trusted server code for a system worker scan (see the worker's workspace discovery). Never derived from a JWT, a request
    * body, a queue payload or Redis. Bound as rab.actor_type, which the staff_profile_worker_scan policy checks. Human contexts leave it
    * unset, so they never receive the worker read path.

@@ -1,6 +1,7 @@
 import { Reflector } from '@nestjs/core';
 import { MANAGER_APPLICATION } from './manager-application.decorator';
 import { MOBILE_APPLICATION, MobileApplicationTarget } from './mobile-application.decorator';
+import { ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION } from './allow-without-admin-identity-assertion.decorator';
 import { ApplicationTarget, applicationAllowed, applicationDenied, APPLICATION_TARGETS, memberWithoutWorkspace } from '../application-access';
 import { CanActivate, ExecutionContext, ForbiddenException, HttpException, Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
@@ -8,6 +9,7 @@ import { DataSource } from 'typeorm';
 import { Request } from 'express';
 
 import { AdminInspectService } from '../../platform-admin/admin-inspect.service';
+import { AdminIdentityAssertionService } from '../../platform-admin/identity-assertion/admin-identity-assertion.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { EnvironmentService } from '../../environment/environment.service';
 import { WorkspaceResolverService } from '../../tenant/workspace-resolver.service';
@@ -116,6 +118,7 @@ export class JwtAuthGuard implements CanActivate {
     private readonly dataSource: DataSource,
     private readonly env: EnvironmentService,
     private readonly userSessionCache: UserSessionCacheService,
+    private readonly identityAssertion: AdminIdentityAssertionService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -181,6 +184,14 @@ export class JwtAuthGuard implements CanActivate {
       await this.activeAccountGuard.canActivate(context);
       throw applicationDenied(target);
     }
+    // Admin sign-in like Twenty, PR 7: with the platform-admin identity proxy on, every request by a platform admin must
+    // carry a valid assertion for the admin's own email (AdminIdentityAssertionService). Checked for the REAL actor,
+    // before Admin Inspect rebuilds the context to the inspected user, so starting or using an inspect is covered too.
+    // Off (the default): 'not_required' at once, no I/O. Mirrors Twenty's access-token.service.ts:195-203.
+    // #509 review M1: skipped ONLY on the route marked @AllowWithoutAdminIdentityAssertion (logout), so a refused admin
+    // can still end their own session. Nothing is marked verified there, and every other check below still runs.
+    const assertionSkipped = this.reflector.getAllAndOverride<boolean>(ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION, [context.getHandler(), context.getClass()]) === true;
+    await applyAdminIdentityAssertion(this.identityAssertion, request, security, assertionSkipped);
     await this.applyInspectHeader(request);
 
     await timeStage('active_account', () => this.activeAccountGuard.canActivate(context));
@@ -340,4 +351,33 @@ function authUnavailable(error: unknown): ServiceUnavailableException {
   // eslint-disable-next-line no-console
   console.error('Authentication check failed unexpectedly (request refused with 503, fail-closed):', error);
   return new ServiceUnavailableException({ code: 'AUTH_UNAVAILABLE', message: 'Sign-in could not be checked right now. Try again in a moment.' });
+}
+
+/**
+ * PR 7: the platform-admin identity-proxy step of `JwtAuthGuard.canActivate`, exported so its effect on the AuthContext is
+ * pinned by a unit test (#509 re-review L2). A refusal or "could not check" throws (403 / 503; anything that is not an
+ * HttpException becomes 503). A verified assertion marks the context and records the assertion's `exp` in ms, which a
+ * long-lived response (the realtime stream) must not outlive. `skipped` (logout only) calls nothing and marks nothing.
+ */
+export async function applyAdminIdentityAssertion(
+  identityAssertion: Pick<AdminIdentityAssertionService, 'check'>,
+  request: AuthenticatedRequest,
+  security: { userId: string; organisationId: string | null; isPlatformAdmin: boolean },
+  skipped: boolean,
+): Promise<void> {
+  if (skipped) return;
+  let result: Awaited<ReturnType<AdminIdentityAssertionService['check']>>;
+  try {
+    result = await timeStage('admin_identity_assertion', () =>
+      identityAssertion.check(request.headers, { userId: security.userId, organisationId: security.organisationId, isPlatformAdmin: security.isPlatformAdmin }),
+    );
+  } catch (error) {
+    if (error instanceof HttpException) throw error;
+    throw authUnavailable(error);
+  }
+  if (result.verdict === 'verified') {
+    request.authContext.adminIdentityAssertion = 'verified';
+    // #509 review L4: a long-lived response (the realtime stream) ends when the assertion does.
+    request.authContext.adminIdentityAssertionExpiresAtMs = result.expiresAtMs;
+  }
 }
