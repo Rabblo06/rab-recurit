@@ -1461,6 +1461,38 @@ export class EnvironmentVariables {
   AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE?: string;
 
   /**
+   * Admin sign-in like Twenty, PR 7 (doc row 12): the optional platform-admin identity proxy, modelled on Twenty's
+   * SERVER_ADMIN_IDENTITY_ASSERTION_* (twenty-config/config-variables.ts:620-663). Off by default: leave all four unset.
+   * When all four are set, EVERY authenticated request by a platform admin must carry, in this header, a JWT signed by a
+   * key from the JWKS URL, with exactly this issuer and audience, unexpired, issued to the admin's own email. For
+   * Cloudflare Access: header `Cf-Access-Jwt-Assertion`, JWKS `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`,
+   * issuer `https://<team>.cloudflareaccess.com`, audience the application's AUD tag. All or nothing: setting some but
+   * not all refuses to boot (env.validation.ts, admin-identity-assertion.config.ts). An empty value counts as unset.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
+
+  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
+
+  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
+
+  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
+
+  /**
    * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile
    * apps have no second-factor screen yet. `require`: an ENROLLED user (or an enforced role) is challenged on mobile too,
    * which a mobile client without MFA support cannot complete. See WAVE4_LANE_MFA_REPORT.md (security trade-off).

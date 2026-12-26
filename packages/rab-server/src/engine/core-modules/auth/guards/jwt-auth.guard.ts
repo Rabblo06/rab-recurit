@@ -8,6 +8,7 @@ import { DataSource } from 'typeorm';
 import { Request } from 'express';
 
 import { AdminInspectService } from '../../platform-admin/admin-inspect.service';
+import { AdminIdentityAssertionService } from '../../platform-admin/identity-assertion/admin-identity-assertion.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { EnvironmentService } from '../../environment/environment.service';
 import { WorkspaceResolverService } from '../../tenant/workspace-resolver.service';
@@ -116,6 +117,7 @@ export class JwtAuthGuard implements CanActivate {
     private readonly dataSource: DataSource,
     private readonly env: EnvironmentService,
     private readonly userSessionCache: UserSessionCacheService,
+    private readonly identityAssertion: AdminIdentityAssertionService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -181,6 +183,20 @@ export class JwtAuthGuard implements CanActivate {
       await this.activeAccountGuard.canActivate(context);
       throw applicationDenied(target);
     }
+    // Admin sign-in like Twenty, PR 7: with the platform-admin identity proxy on, every request by a platform admin must
+    // carry a valid assertion for the admin's own email (AdminIdentityAssertionService). Checked for the REAL actor,
+    // before Admin Inspect rebuilds the context to the inspected user, so starting or using an inspect is covered too.
+    // Off (the default): 'not_required' at once, no I/O. Mirrors Twenty's access-token.service.ts:195-203.
+    let assertionVerdict: Awaited<ReturnType<AdminIdentityAssertionService['check']>>;
+    try {
+      assertionVerdict = await timeStage('admin_identity_assertion', () =>
+        this.identityAssertion.check(request.headers, { userId: security.userId, organisationId: security.organisationId, isPlatformAdmin: security.isPlatformAdmin }),
+      );
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw authUnavailable(error);
+    }
+    if (assertionVerdict === 'verified') request.authContext.adminIdentityAssertion = 'verified';
     await this.applyInspectHeader(request);
 
     await timeStage('active_account', () => this.activeAccountGuard.canActivate(context));
