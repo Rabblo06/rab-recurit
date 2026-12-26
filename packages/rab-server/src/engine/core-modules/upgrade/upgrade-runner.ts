@@ -557,7 +557,7 @@ export class UpgradeRun {
       p.state = 'stopped';
       this.report.phased!.between = 'stopped';
       throw new MinorReleaseResumeFailedError(
-        `${pass.failures.length} workspace(s) did not complete ${p.minor}'s workspace steps (first: ${first.workspaceId} at ${first.step ?? 'its cursor'}, ${first.errorClass ?? 'refused'}); the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. The workspace is blocked (503) meanwhile. Fix the cause of ${first.step ?? 'that step'} (its logbook row names the error class) and start ${codeVersion} again: it resumes at this step.`,
+        `${pass.failures.length} workspace(s) did not complete ${p.minor}'s workspace steps (first: ${first.workspaceId} at ${first.step ?? 'its cursor'}, ${first.errorClass ?? 'refused'}); the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. The workspace is blocked (503) meanwhile. Fix the cause of ${first.step ?? 'that step'} (its logbook row names the error class) and start ${codeVersion} again: it resumes at this step. Do not use --force to get past it.`,
         first.step ?? `${p.minor}_WorkspaceRun`,
         first.attempt ?? null,
       );

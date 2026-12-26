@@ -72,7 +72,7 @@ import type { WorkspaceUpgradeCommand } from '../../../../../engine/core-modules
 import { CREWFLOW_PREVIOUS_VERSIONS, isPatchRelease, majorMinorKey, readAppVersion } from '../../../../../engine/core-modules/upgrade/upgrade-version';
 import { dryRunOrganisationSteps, OrganisationStepReport } from '../../../../../engine/core-modules/upgrade/organisation-command-runner';
 import { PatchReleaseCommandsError } from '../../../../../engine/core-modules/upgrade/upgrade-registry-key';
-import { attributeLedger } from './release-floor';
+import { attributeLedger, type ReleaseManifest } from './release-floor';
 import { LATEST_WORKSPACE_MODULE_VERSION } from '../../../workspace-schema/workspace-schema-modules';
 
 export const RESULT_LINE_PREFIX = 'TWENTY_MIGRATE_RESULT';
@@ -293,6 +293,14 @@ export interface MigrateOnStartDeps {
     previousVersions: readonly string[];
     upgradeFrom?: Readonly<Record<string, readonly string[]>>;
     registry?: Readonly<Record<string, readonly UpgradeCommand[]>>;
+    /**
+     * H83 (phased-upgrade integration spec): the release-floor manifests and the manifest id of each never-published minor
+     * the phased start proves its boundary against (default RELEASE_MANIFESTS / UNPUBLISHED_MINOR_RELEASE_MANIFESTS), and the
+     * never-published minors when `upgradeFrom` is a test's own history.
+     */
+    unpublishedMinorReleases?: readonly string[];
+    unpublishedManifests?: Readonly<Record<string, string>>;
+    releaseManifests?: readonly ReleaseManifest[];
   };
 }
 
@@ -458,6 +466,9 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
     const run = new UpgradeRun({
       codeVersion,
       ...(tu ? { previousVersions: tu.previousVersions, ...(tu.upgradeFrom ? { upgradeFrom: tu.upgradeFrom } : {}) } : {}),
+      ...(tu?.unpublishedMinorReleases ? { unpublishedMinorReleases: tu.unpublishedMinorReleases } : {}),
+      ...(tu?.unpublishedManifests ? { unpublishedManifests: tu.unpublishedManifests } : {}),
+      ...(tu?.releaseManifests ? { releaseManifests: tu.releaseManifests } : {}),
       force: deps.upgradeForce === true,
       log,
       testFailCommand,
@@ -601,7 +612,13 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
     // migrations or the gates refuses (the C3 continue path and CREWFLOW_UPGRADE_FAILURE are removed: a failed
     // migration never serves). The logbook already holds the failed row (UpgradeRun.onApplyFailure); the next start is
     // attempt N+1. Only a failed upgrade COMMAND serves (exit 70), decided above in the success path.
-    if (error instanceof MinorReleaseResumeFailedError && error.deferred) {
+    const phasedStop = error instanceof MinorReleaseResumeFailedError && upgradeRun?.report.phased?.between === 'stopped' ? upgradeRun.report.phased : null;
+    if (phasedStop && error instanceof MinorReleaseResumeFailedError) {
+      // H83: a phased start stopped BETWEEN its migrations: the ones up to the boundary are applied, the later ones are not.
+      log(
+        `ERROR: the never-published ${phasedStop.minor}'s step ${error.step}${error.deferred ? ' was DEFERRED (not recorded)' : ` (attempt ${error.attempt ?? '?'}) failed`} after the migrations up to ${phasedStop.manifest}'s boundary were applied; the later migrations were NOT applied (${pending.length} pending); refusing to start (exit 66), also under --force. Fix the cause of ${error.step} and start this release again: it resumes at this step.`,
+      );
+    } else if (error instanceof MinorReleaseResumeFailedError && error.deferred) {
       // Release 0.7.0: the .0 step deferred (not recorded), it did not fail.
       log(
         `ERROR: the upgrade command ${error.step} was DEFERRED again (not recorded) before any migration of this start; no migration was applied (${pending.length} pending); refusing to start (exit 66). The next start runs it again.`,
