@@ -161,10 +161,17 @@ describeIfDb('lane D — mobile second factor for every tier above staff / venue
     const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'lde' });
     const who = managers[0]!;
     const before = await liveSessions(who.userId);
-    const res = await mobileLogin(who);
+    // PR 4a (contract §7 C7): an enroll challenge on mobile needs the `mfa-enrol` capability as well.
+    const res = await mobileLogin(who, undefined, 'mfa-verify,mfa-enrol');
     expect(res.status).toBe(409);
     expect(res.body.requirement).toBe('enroll');
     expect(res.body.refreshToken).toBeUndefined();
+    expect(await liveSessions(who.userId)).toBe(before);
+    // A build that can only type a code gets "update the app", never a set-up challenge it cannot finish, and no session.
+    const old = await mobileLogin(who);
+    expect(old.status).toBe(409);
+    expect(old.body.code).toBe('CLIENT_UPDATE_REQUIRED');
+    expect(old.body.challengeToken).toBeUndefined();
     expect(await liveSessions(who.userId)).toBe(before);
   });
 
