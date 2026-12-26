@@ -9,6 +9,7 @@ export * from './user-preference';
 export * from './notification-type';
 export * from './smtp-encryption';
 export * from './health-status';
+export * from './admin-health';
 export * from './email-outbox';
 export * from './replacement-request-status';
 export * from './member-invitation';
