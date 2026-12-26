@@ -7,6 +7,7 @@ import Avatar from '../../../shared/components/Avatar';
 import MembersBreadcrumb from './MembersBreadcrumb';
 import StaffSelect from '../../../shared/components/StaffSelect';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
+import IssueRecoveryCodeDialog from './IssueRecoveryCodeDialog';
 import { api } from '../../../shared/api';
 import { getApiErrorMessage } from '../../../shared/lib/apiError';
 import { toast } from '../../../shared/lib/toast';
@@ -61,12 +62,21 @@ export function isManageableMember(m: Pick<MemberListItem, 'roles' | 'isOwner' |
   return !m.isOwner && !m.isSelf && m.roles.length > 0 && m.roles.every((r) => r.isMemberRole);
 }
 
+/**
+ * Contract §7.4b: who a CEO may offer "Issue recovery code" for. Presentation only (the server decides: never oneself,
+ * own organisation only, the member must have two-factor on). Not yourself, and only a signed-up, active account.
+ */
+export function canOfferRecoveryCode(m: Pick<MemberListItem, 'isSelf' | 'status'>): boolean {
+  return !m.isSelf && m.status === 'active';
+}
+
 /** Platform-wide directory for administrators; names and emails within the current workspace for everyone else. */
-export default function TeamMembersPanel({ action, onDetailChange, platformAdmin = false, identity = "" }: { action: React.ReactNode; onDetailChange?: (open: boolean) => void; platformAdmin?: boolean; identity?: string }) {
+export default function TeamMembersPanel({ action, onDetailChange, platformAdmin = false, ceo = false, identity = "" }: { action: React.ReactNode; onDetailChange?: (open: boolean) => void; platformAdmin?: boolean; ceo?: boolean; identity?: string }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   useEffect(() => { onDetailChange?.(selectedId !== null); return () => onDetailChange?.(false); }, [selectedId, onDetailChange]);
   const [detailTab, setDetailTab] = useState<'info' | 'permissions'>('info');
   const [suspendTarget, setSuspendTarget] = useState<MemberListItem | null>(null);
+  const [recoveryTarget, setRecoveryTarget] = useState<MemberListItem | null>(null);
   const [search, setSearch] = useState('');
   const [debounced, setDebounced] = useState('');
   const [page, setPage] = useState(1);
@@ -168,7 +178,7 @@ export default function TeamMembersPanel({ action, onDetailChange, platformAdmin
     ) : members.isLoading ? <TableSkeleton columns={2} /> : (
       <div className="members-table-wrap">
         <table className="table">
-          <thead><tr><th>Name</th><th>Email</th></tr></thead>
+          <thead><tr><th>Name</th><th>Email</th>{ceo && <th><span className="visually-hidden">Two-factor</span></th>}</tr></thead>
           <tbody>
             {members.data!.data.map((m) => {
               const status = memberStatus(m);
@@ -181,15 +191,17 @@ export default function TeamMembersPanel({ action, onDetailChange, platformAdmin
                   </button>{platformAdmin && <span className="member-row-meta visually-hidden">{status.label}</span>}
                 </td>
                 <td className="cell-muted"><button type="button" className="member-email-button" disabled={!platformAdmin} aria-label={`Open ${name}`} onClick={() => { setSelectedId(m.userId); setDetailTab('info'); }}><span className="member-email-label" title={m.email}>{m.email}</span>{platformAdmin && <IconChevronRight size={13} aria-hidden="true" />}</button></td>
+                {ceo && <td>{canOfferRecoveryCode(m) && <button type="button" className="btn btn-outline" aria-label={`Issue a recovery code for ${name}`} onClick={() => setRecoveryTarget(m)}>Recovery code</button>}</td>}
 
               </tr>;
             })}
-            {!members.data!.data.length && <tr><td colSpan={2}><span className="member-empty-row">{debounced ? 'No members match your search' : 'No members yet. Invite your first teammate below.'}</span></td></tr>}
+            {!members.data!.data.length && <tr><td colSpan={ceo ? 3 : 2}><span className="member-empty-row">{debounced ? 'No members match your search' : 'No members yet. Invite your first teammate below.'}</span></td></tr>}
           </tbody>
         </table>
       </div>
     )}
     <ConfirmDialog open={!!suspendTarget} title="Suspend member?" description="They will lose access to this workspace until reinstated." confirmLabel="Suspend member" destructive loading={memberAction.isPending} onCancel={() => setSuspendTarget(null)} onConfirm={() => { if (suspendTarget) memberAction.mutate({ kind: 'suspend', userId: suspendTarget.userId }, { onSuccess: () => setSuspendTarget(null) }); }} />
+    {recoveryTarget && <IssueRecoveryCodeDialog userId={recoveryTarget.userId} memberName={memberDisplayName(recoveryTarget)} onClose={() => setRecoveryTarget(null)} />}
     {totalPages > 1 && (
       <div className="invitations-pager">
         <button className="btn btn-outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Previous</button>

@@ -15978,3 +15978,60 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## Web: a CEO issues a one-time recovery code for a member (admin sign-in like Twenty, contract §7.4b, lead O4; tw-fe, depends on tw-be PR 4)
+
+- **Feature:** in Settings → Members → Team, a CEO sees "Recovery code" on each other, active member's row. They confirm, and the client sends `POST /members/:userId/two-factor/recovery-code` with no body. On the 200, the dialog shows the code once with its expiry and a Copy button. The member types it into the normal sign-in challenge. Using it turns their two-factor off, signs out their other devices and emails them (server side, §7.4b).
+- **Authority stays on the server:** the button is presentation only. It is shown for `me.roles` containing `ceo`, and hidden for yourself and for an account that isn't active. The server enforces every rule:
+  - never yourself: 400 `MFA_RECOVERY_SELF`;
+  - your own organisation only: 404, and the organisation comes from the session, never from the client;
+  - the member must have two-factor on: 409 `MFA_NOT_ENABLED`;
+  - 10 codes per hour: 429 `MFA_RECOVERY_ISSUE_RATE_LIMITED` with `Retry-After`;
+  - a member who is a platform admin: 409 `MFA_RECOVERY_NOT_AVAILABLE` on this CEO route (contract change from tw-be #512). The dialog shows a fixed line ("can't be issued here. Contact platform support.") that never names the platform role and never says "Try again". The admin route's `MFA_RECOVERY_REQUIRES_SECOND_ADMIN` maps to the same line, so a mix-up is harmless. Since #512, `MFA_RECOVERY_NOT_AVAILABLE` also covers a target who is this organisation's CEO; the same line fits, and it names neither cause. The "Recovery code" button is still offered on such a row: the member list exposes role names and ids but no role key, and `isOwner` means the workspace owner, not the CEO role. Matching on a role name would be brittle, and no field was added for it.
+  - 503 `MFA_RECOVERY_ISSUE_UNAVAILABLE` (until the server's TW-5 migration, H68) shows "Recovery codes aren't available yet.", never "Try again".
+  - Each issue revokes the member's earlier unused code (§7.4b, server side), and the issued view says "Any earlier code stops working." A manual retry after a lost response therefore leaves only the newest code working.
+  Each answer gets its own line in the dialog; a 404 also refreshes the list.
+- **The code is a credential:** it is held only in the dialog's mutation result (`gcTime: 0`, `networkMode: 'always'`, so going offline fails at once instead of sending later) and is reset on close. It is never put in the query cache, never logged, never stored, and never in the URL or the title (tested). Copy writes only the code. Closing the dialog drops it, and reopening starts again at the confirmation. A 200 without a usable code is shown as an error, never as an empty code. When the code arrives, focus moves to Copy. The code itself is not a live region.
+- **Exposure while open (accepted):** while the dialog is open the code is in the DOM, readable by an extension or a screen recording. Once Copy is used, it is in the OS clipboard, which may keep history or sync it to other devices. It works once and expires.
+- **Threat considered:** a CEO's session is the authority to issue. A stolen CEO session could issue a code for a member, but the code alone does not sign anyone in. It is typed into the challenge that comes after the member's password, so the attacker still needs that password. This is to be confirmed against tw-be PR 4. The server-side mitigations all depend on PR 4: the audit (`mfa.issued_recovery_code_*`), the member's email on use, the hourly limit, the short expiry and single use. H64 may add the issuer's own `code`.
+- **The step-up prompt over this dialog (security review of #511, HIGH, fixed here):** if the server answers 403 `STEP_UP_REQUIRED`, the global "Confirm it's you" prompt opens while this dialog's request is in flight. It used to open UNDER the account-security modal (z-index 100 against 120), and that modal's focus trap pulled focus back from it and swallowed its Escape. With Cancel, Close and Escape all off while the request was pending, the CEO could only reload. Now:
+  - the prompt is a true top layer: portalled to `<body>`, with `.modal-overlay.step-up-layer` at z-index 1400, above every dialog layer;
+  - `useFocusTrap` keeps a module-level stack of open traps, and only the TOPMOST one handles Tab, Escape and focus that escapes, and moves initial focus. Which trap is on top never depends on where focus is: focus on `<body>` still belongs to the top one. (The first fix, yielding when focus was inside another `aria-modal`, was removed by the focused re-review: it was false for `<body>`, so Shift+Tab from the password, Tab from `<body>` and Escape from `<body>` all went to the dialog below. An SSO-only keyboard user also couldn't reach "Continue with <provider>".)
+  - StepUpHost now has its own trap (its old document Escape listener is gone). Escape cancels the prompt unless a proof is being checked, and never reaches the dialog below.
+  - On close, focus returns to the opener. While the dialog below is open, only an element inside it qualifies: "Issue code" is still disabled during the replay, so focus goes to that dialog's first control, never `<body>`.
+  - A trap closing under another open one never moves focus.
+  - **No late replay (re-review info 3):** if the CEO leaves the page while the prompt is open and then completes it, the POST is not replayed. A replay would issue a code nobody sees and revoke the member's earlier code. The dialog sends its request with an `AbortSignal` that is aborted on unmount, and `shared/lib/step-up-retry.ts` never replays an aborted request (one signal check, so the caller gets the server's 403 rather than a `CanceledError`). The proof itself is still recorded by the server, which is harmless: it only shortens the next prompt.
+  - Cancelling the prompt fails the request: "Confirm it's you to issue a recovery code. Nothing was issued."
+  - None of the existing account-security dialogs on main was affected: enrolment start, regenerate and disable opt out of the global prompt (`OWN_PROOF`, `mfaApi.ts:238`), and enrolment confirm never asks for step-up.
+- **Twenty:** Twenty has no admin-issued code. A member can only remove their own method (`two-factor-authentication/two-factor-authentication.resolver.ts:233-275`) and otherwise recovers with their own backup codes. This screen is the lead's O4 addition, built on the existing design system (`SecurityModal`, `Notice`, the codes list).
+- **Not here:** the platform-admin route (`POST /admin/users/:userId/two-factor/recovery-code`) belongs in the admin panel, which is outside this lane.
+- **SQL:** none.
+- **Tests:** `features/settings/members/IssueRecoveryCodeDialog.spec.tsx` covers:
+  - only a CEO sees the action, and only for another, active member; a manager never sees it;
+  - confirm first, and Cancel sends nothing;
+  - on the 200, the code is shown once with its expiry, no body is sent, Done drops it, it is in neither the query nor the mutation cache, and reopening starts again;
+  - Copy writes only the code;
+  - 400 `MFA_RECOVERY_SELF`, 404, 409 `MFA_NOT_ENABLED`, 429 with `Retry-After`, 500 and a network failure each get their own line, show no code and allow a retry;
+  - a 404 refreshes the list;
+  - a 200 without a code is an error;
+  - only one request at a time;
+  - `MFA_RECOVERY_NOT_AVAILABLE`, `MFA_RECOVERY_REQUIRES_SECOND_ADMIN` (the same line) and `STEP_UP_REQUIRED` each get a row, and the platform-admin line has no "Try again" and no role for either code;
+  - the issued view says "Any earlier code stops working.";
+  - focus is on Copy after the 200;
+  - the code is in no `localStorage`/`sessionStorage` write and no console call (each argument as JSON, so an object can't pass as `[object Object]`), and not in the URL or title;
+  - offline (`onlineManager.setOnline(false)`): the error shows at once, and coming back online sends no later POST.
+
+  `IssueRecoveryCodeStepUp.spec.tsx` uses the REAL api interceptors, the REAL StepUpHost and the real dialog and trap:
+  - a 403 `STEP_UP_REQUIRED` opens the prompt, its password field keeps focus, and the proof replays the POST exactly once, after which the code appears;
+  - Escape reaches the prompt, the dialog says nothing was issued, and focus comes back inside the dialog;
+  - Shift+Tab from the password field stays in the prompt;
+  - with focus on `<body>`, Tab moves into the prompt and Escape closes the prompt, not the dialog;
+  - with `hasPassword: false`, the keyboard reaches "Continue with Google";
+  - the dialog below unmounts while the prompt is open: focus stays in the prompt, Shift+Tab is still handled, and after both close Tab and Escape on the page are untouched (no trap left);
+  - leaving the page while the prompt is open, then completing it: one `/auth/step-up`, one recovery POST, no code (it fails without the signal);
+  - Escape while `/auth/step-up` is still pending: the prompt stays, and the dialog below shows nothing; the code appears once the proof completes;
+  - the Escape test focuses "Issue code" first, so the disabled-opener restore path runs on purpose;
+  - `shared/lib/step-up-retry.spec.ts`: an aborted request is never replayed after a successful proof;
+  - the prompt is portalled to `<body>`, StepUpHost imports `step-up.css` (pinned on its source, since jsdom applies no stylesheet), and its CSS layer is above the account-security and availability-conflict layers (jsdom has no layout, so the CSS values are compared).
+  - With the previous fix (the focus-based yield, 46ce10974), the Escape, Shift+Tab, `<body>` and no-password tests fail. With main's trap, the first test fails as well. The last test checks the portal and the CSS only.
+  - The existing two-factor dialogs (enrolment, regenerate, turn off) and `SecurityModal` keep their own specs unchanged: with one modal open, the stack has one entry and behaves as before.

@@ -59,6 +59,18 @@ it('cancelling the prompt fails the original request with the server’s 403 (no
   expect(seen).toEqual(['POST /roles']);
 });
 
+it('a request aborted while the prompt is open is never replayed, even when the proof succeeds', async () => {
+  const { adapter, seen } = adapterFrom((config) => (config.url === '/members/m1/two-factor/recovery-code' ? stepUpRequired(false) : { status: 200, data: {} }));
+  api.defaults.adapter = adapter;
+  const controller = new AbortController();
+  unregister = registerStepUpHandler(async () => {
+    controller.abort(); // the dialog that sent it unmounts while "Confirm it's you" is open
+    return true;
+  });
+  await expect(api.post('/members/m1/two-factor/recovery-code', undefined, { signal: controller.signal })).rejects.toMatchObject({ response: { status: 403 } });
+  expect(seen).toEqual(['POST /members/m1/two-factor/recovery-code']);
+});
+
 it('a replay that is refused again is NOT prompted a second time (no loop)', async () => {
   const { adapter, seen } = adapterFrom(() => stepUpRequired(false));
   api.defaults.adapter = adapter;
