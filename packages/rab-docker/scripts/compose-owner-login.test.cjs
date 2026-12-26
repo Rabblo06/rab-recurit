@@ -955,7 +955,7 @@ test('X3.1: strictSwitchProblems checks what each service receives (names only, 
   // PUSH_ENABLED / REALTIME_ENABLED are featureSweepProblems' job (one message, not two).
   assert.deepEqual(gate.strictSwitchProblems('rab-api', { PUSH_ENABLED: 'yes' }), []);
   // An already-strict switch from before X3.1 is checked too (the list is read from environment-variables.ts).
-  assertRefused(gate.strictSwitchProblems('rab-api', { AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'True' }), /rab-api: AUTH_MFA_ENFORCE_PLATFORM_ADMIN must be exactly true or false/);
+  assertRefused(gate.strictSwitchProblems('rab-api', { AUTH_MFA_ENROLMENT_ENABLED: 'True' }), /rab-api: AUTH_MFA_ENROLMENT_ENABLED must be exactly true or false/);
 });
 
 // Review of #169: the switch list is read from environment-variables.ts, never retyped.
@@ -967,8 +967,7 @@ test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.
   const independent = [...source.matchAll(re)].map((m) => m[1]).sort();
   assert.deepEqual([...gate.STRICT_SWITCHES], independent);
   // The switches that were strict before X3.1 are linted now as well.
-  for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER',
-    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
+  for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
     assert.ok(gate.STRICT_SWITCHES.includes(key), key);
   }
   // AI_AGENTS_ENABLED stays loose on purpose (any value but true is off, never a boot refusal): never linted.

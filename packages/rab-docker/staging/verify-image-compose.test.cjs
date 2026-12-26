@@ -452,7 +452,7 @@ const otherWeakenings = [
   ['rab-redis on the host network', (v) => { v.services['rab-redis'].network_mode = 'host'; }, /rab-redis: host namespace/],
   ['rab-redis started without noeviction and the ACL', (v) => { v.services['rab-redis'].command = ['redis-server', '--appendonly', 'yes']; }, /rab-redis: command lacks --maxmemory-policy noeviction/],
   ['rab-redis without a memory limit', (v) => { delete v.services['rab-redis'].mem_limit; }, /rab-redis: no memory limit/],
-  ['a strict switch overridden with a typo in the deployed model (X3.1)', (v) => { v.services['rab-api'].environment.AUTH_MFA_ENFORCE_PLATFORM_ADMIN = 'yes'; }, /rab-api: AUTH_MFA_ENFORCE_PLATFORM_ADMIN must be exactly true or false.* in the deployed model/],
+  ['a strict switch overridden with a typo in the deployed model (X3.1)', (v) => { v.services['rab-api'].environment.AUTH_MFA_ENROLMENT_ENABLED = 'yes'; }, /rab-api: AUTH_MFA_ENROLMENT_ENABLED must be exactly true or false.* in the deployed model/],
   ['a bogus approval mode in the deployed model', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token in the deployed model/],
   // Owner decision 2026-11-20: the operator's AI switch, exactly true or false and the same on both services.
   ['AI switched on for the API only', (v) => { v.services['rab-api'].environment.AI_ENABLED = 'true'; }, /AI_ENABLED differs between rab-api and rab-worker in the deployed model/],
