@@ -68,11 +68,23 @@ public final class SessionCoordinator: ObservableObject {
     private var unlocked = false
     private var started = false
     private var loginPending = false
+    /// Which sign-in attempt last wrote the stored pair (`finishSignIn` is the
+    /// only writer here). A failed or superseded attempt wipes the pair only
+    /// while it is still the last writer. Token VALUES are not enough: a 401
+    /// on `/auth/me` refreshes and rewrites them under the same attempt
+    /// (#505/#501 re-review item 1).
+    private var tokenWriter: UInt64 = 0
     private var logoutPending = false
     private var biometricPending = false
     private var verifyPending = false
     /// False once the server has used up or refused the current challenge.
     private var challengeUsable = false
+    /// A session the server already issued (setup confirm, or a verify that
+    /// turned two-factor off), held in MEMORY ONLY while a screen must be
+    /// read first: the recovery codes, or the turned-off notice. Stored by
+    /// `finishHeldSignIn`. Never written to the Keychain or a log; dropped by
+    /// a cancel, a logout, an expiry or a new sign-in.
+    private var heldSignIn: LoginResponse?
     /// Where "Back to sign in" returns (sign-in, or the re-auth sign-in).
     private var phaseBeforeChallenge: Phase = .unauthenticated
     private var deadlineTask: Task<Void, Never>?
@@ -227,14 +239,16 @@ public final class SessionCoordinator: ObservableObject {
     /// Shared by the password sign-in and the second-factor verification.
     private func finishSignIn(_ response: LoginResponse, captured: UInt64) async throws -> SignInOutcome {
         guard captured == epoch else { return .superseded }
-        var tokensWritten = false
+        var myWrite: UInt64?
         do {
             try api.storeTokens(accessToken: response.accessToken, refreshToken: response.refreshToken)
-            tokensWritten = true
+            tokenWriter &+= 1
+            myWrite = tokenWriter
             let current = try await api.get("/auth/me", as: CurrentUser.self)
             guard captured == epoch else {
-                // Superseded by a logout/another login while in flight.
-                await api.endSession()
+                // Superseded by a logout/another login while in flight. Wipe
+                // only OUR tokens: a newer sign-in may have stored its own.
+                await wipeIfStillOurs(myWrite)
                 return .superseded
             }
             user = current
@@ -245,30 +259,42 @@ public final class SessionCoordinator: ObservableObject {
             sessionExpiredNotice = false
             secondFactorChallenge = nil
             challengeUsable = false
+            heldSignIn = nil
             await afterFreshCredentialAuth(epoch: captured)
             return .signedIn
         } catch {
-            if tokensWritten { await api.endSession() }
+            await wipeIfStillOurs(myWrite)
             throw error
         }
+    }
+
+    /// Ends the local session only if `write` is still the last sign-in to
+    /// store tokens and something is still stored (a logout meanwhile already
+    /// wiped them; ending again could disturb a newer sign-in in flight).
+    private func wipeIfStillOurs(_ write: UInt64?) async {
+        guard let write, write == tokenWriter else { return }
+        guard tokens.accessToken() != nil || tokens.refreshToken() != nil else { return }
+        await api.endSession()
     }
 
     private func handle(_ interruption: SignInInterruption, email: String, captured: UInt64) async -> SignInOutcome {
         switch interruption {
         case .updateRequired(let notice):
             return .updateRequired(notice)
-        case .secondFactor(let requirement, let token, let expiresAt, let message):
-            guard requirement == SecondFactorContract.verifyRequirement else {
-                // An enforced role without a factor must ENROL during sign-in;
-                // this build does not offer that step, so the pending
+        case .secondFactor(let raw, let token, let expiresAt, _, let turnedOff):
+            guard let requirement = SecondFactorRequirement(server: raw) else {
+                // A step this build does not know: FAIL CLOSED. The pending
                 // challenge is discarded instead of left to expire.
                 await discardChallenge(token)
-                let lead = message ?? "Set up two-factor authentication to finish signing in."
-                return .enrolmentRequired(message: lead + " Set it up by signing in to Crewflow on the web, then sign in here with your code.")
+                return .unsupportedChallenge(message: "Unable to sign in right now. Please try again.")
             }
+            // `enroll` (owner 2026-12-26): set up right here. Whether it ever
+            // reaches the phone is the server's mobile policy and the
+            // `mfa-enrol` capability; this client completes what it is given.
             guard captured == epoch else { return .superseded }
             phaseBeforeChallenge = phase == .reauthRequired ? .reauthRequired : .unauthenticated
-            secondFactorChallenge = SecondFactorChallenge(token: token, expiresAt: expiresAt, email: email)
+            heldSignIn = nil
+            secondFactorChallenge = SecondFactorChallenge(token: token, expiresAt: expiresAt, email: email, requirement: requirement, twoFactorTurnedOff: turnedOff)
             lastSignInEmail = email
             challengeUsable = true
             setPhase(.secondFactor)
@@ -283,6 +309,7 @@ public final class SessionCoordinator: ObservableObject {
     /// uncertain outcome the person decides whether to try again.
     public func verifySecondFactor(code: String, method: SecondFactorMethod) async -> SecondFactorVerifyResult {
         guard phase == .secondFactor, let challenge = secondFactorChallenge, challengeUsable,
+              challenge.requirement == .verify, heldSignIn == nil,
               !verifyPending, !logoutPending
         else { return .ignored }
         let cleaned = Self.normalisedSecondFactorInput(code, method: method)
@@ -291,33 +318,199 @@ public final class SessionCoordinator: ObservableObject {
         defer { verifyPending = false }
         let captured = epoch
 
-        let response: LoginResponse
+        let response: SecondFactorSignInResponse
         do {
             response = try await api.post(
                 SecondFactorContract.verifyPath,
                 body: SecondFactorVerifyBody(challengeToken: challenge.token, code: cleaned),
                 options: RequestOptions(retry: .never),
-                as: LoginResponse.self
+                as: SecondFactorSignInResponse.self
             )
+        } catch {
+            guard captured == epoch, phase == .secondFactor else { return .ignored }
+            // tw-be contract §7.4b: an issued recovery code reset the factor
+            // and the organisation requires one, so the server hands over a
+            // NEW challenge that can only enrol. Nothing was issued.
+            if case .conflict(let payload)? = error as? APIError, payload.code == SecondFactorContract.challengeRequiredCode {
+                // FAIL CLOSED: anything but an `enroll` with a usable token
+                // ends this sign-in (the old challenge is spent either way).
+                guard case .secondFactor(let raw, let token, let expiresAt, _, let turnedOff)? = try? SignInInterruption.from(error),
+                      SecondFactorRequirement(server: raw) == .enrol
+                else {
+                    challengeUsable = false
+                    return .failed(.expired)
+                }
+                secondFactorChallenge = SecondFactorChallenge(token: token, expiresAt: expiresAt, email: challenge.email, requirement: .enrol, twoFactorTurnedOff: turnedOff)
+                challengeUsable = true
+                return .setupRequired
+            }
+            if case .decoding? = error as? APIError {
+                // A 2xx that carried no session: the challenge is spent.
+                challengeUsable = false
+                return .failed(.signInIncomplete(message: Self.incompleteSignInMessage))
+            }
+            let failure = SecondFactorFailure.from(error)
+            if failure.endsChallenge { challengeUsable = false }
+            return .failed(failure)
+        }
+        guard captured == epoch, phase == .secondFactor else {
+            // Landed after a cancel, a logout or another sign-in: the session
+            // it carries belongs to nobody on screen. Never kept; revoked.
+            await revokeDiscarded(response.login)
+            return .ignored
+        }
+        // The server consumed the challenge when it issued the session.
+        challengeUsable = false
+        // FAIL CLOSED: an answer without both tokens is never stored or
+        // held; whatever session it carried is revoked.
+        guard response.hasBothTokens else {
+            await revokeDiscarded(response.login)
+            return .failed(.signInIncomplete(message: Self.incompleteSignInMessage))
+        }
+        if response.twoFactorTurnedOff == true {
+            // Signed in with an issued recovery code; two-factor is now off.
+            // Say so before the sign-in finishes (never silent).
+            heldSignIn = response.login
+            return .twoFactorTurnedOff
+        }
+        do {
+            switch try await finishSignIn(response.login, captured: captured) {
+            case .signedIn: return .signedIn
+            case .secondFactorRequired, .updateRequired, .unsupportedChallenge, .superseded:
+                // A Back, a logout or another sign-in while `/auth/me` was in
+                // flight: the local copy is wiped; end it server-side too.
+                await revokeDiscarded(response.login)
+                return .ignored
+            }
+        } catch {
+            // `/auth/me` failed: the local copy is wiped; end it server-side too.
+            await revokeDiscarded(response.login)
+            guard captured == epoch else { return .ignored }
+            return .failed(.signInIncomplete(message: userMessage(for: error)))
+        }
+    }
+
+    // MARK: - Setup at sign-in (requirement `enroll`)
+
+    /// Step 1: the provisioning material for the pending `enroll` challenge
+    /// (`otpauthUri`, `manualKey`; no QR on the phone). Bound by the server to
+    /// this transport. Never stored.
+    public func startSecondFactorEnrolment() async -> SecondFactorEnrolmentStartResult {
+        guard phase == .secondFactor, let challenge = secondFactorChallenge, challengeUsable,
+              challenge.requirement == .enrol, heldSignIn == nil,
+              !verifyPending, !logoutPending
+        else { return .ignored }
+        verifyPending = true
+        defer { verifyPending = false }
+        let captured = epoch
+        do {
+            let material = try await api.post(
+                SecondFactorContract.enrolmentPath,
+                body: SecondFactorChallengeBody(challengeToken: challenge.token),
+                options: RequestOptions(retry: .never),
+                as: SecondFactorEnrolmentMaterialResponse.self
+            )
+            guard captured == epoch, phase == .secondFactor else { return .ignored }
+            guard !material.otpauthUri.isEmpty, !material.manualKey.isEmpty else {
+                return .failed(.rejected(message: "Unable to sign in right now. Please try again."))
+            }
+            return .material(otpauthUri: material.otpauthUri, manualKey: material.manualKey)
         } catch {
             guard captured == epoch, phase == .secondFactor else { return .ignored }
             let failure = SecondFactorFailure.from(error)
             if failure.endsChallenge { challengeUsable = false }
             return .failed(failure)
         }
-        guard captured == epoch, phase == .secondFactor else { return .ignored }
+    }
+
+    /// Step 2: the first code from the authenticator. On success the server
+    /// enables the factor and answers with the login body plus the recovery
+    /// codes (shown once). The session is NOT stored: it is held in memory
+    /// until the codes are saved, so the app cannot move on past them.
+    public func confirmSecondFactorEnrolment(code: String) async -> SecondFactorEnrolmentConfirmResult {
+        guard phase == .secondFactor, let challenge = secondFactorChallenge, challengeUsable,
+              challenge.requirement == .enrol, heldSignIn == nil,
+              !verifyPending, !logoutPending
+        else { return .ignored }
+        let cleaned = Self.normalisedSecondFactorInput(code, method: .authenticatorCode)
+        guard !cleaned.isEmpty else { return .failed(.invalidCode(attemptsRemaining: nil)) }
+        verifyPending = true
+        defer { verifyPending = false }
+        let captured = epoch
+        let response: SecondFactorSignInResponse
+        do {
+            response = try await api.post(
+                SecondFactorContract.enrolmentConfirmPath,
+                body: SecondFactorVerifyBody(challengeToken: challenge.token, code: cleaned),
+                options: RequestOptions(retry: .never),
+                as: SecondFactorSignInResponse.self
+            )
+        } catch {
+            guard captured == epoch, phase == .secondFactor else { return .ignored }
+            if case .decoding? = error as? APIError {
+                // A 2xx that carried no session: the challenge is spent.
+                challengeUsable = false
+                return .failed(.signInIncomplete(message: Self.incompleteSignInMessage))
+            }
+            let failure = SecondFactorFailure.from(error)
+            if failure.endsChallenge { challengeUsable = false }
+            return .failed(failure)
+        }
+        guard captured == epoch, phase == .secondFactor else {
+            await revokeDiscarded(response.login)
+            return .ignored
+        }
         // The server consumed the challenge when it issued the session.
         challengeUsable = false
+        // FAIL CLOSED: both tokens and a non-empty list of non-empty codes,
+        // or the session it carried is revoked and the sign-in starts again.
+        guard response.hasBothTokens, let codes = response.recoveryCodes, !codes.isEmpty,
+              codes.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else {
+            await revokeDiscarded(response.login)
+            return .failed(.signInIncomplete(message: Self.incompleteSignInMessage))
+        }
+        heldSignIn = response.login
+        return .recoveryCodes(codes)
+    }
+
+    /// The codes are saved, or the turned-off notice was read: the session the
+    /// server already issued becomes the stored session, exactly as a verified
+    /// sign-in does. Once; never retried here.
+    public func finishHeldSignIn() async -> SecondFactorVerifyResult {
+        guard phase == .secondFactor, let held = heldSignIn, !verifyPending, !logoutPending else { return .ignored }
+        heldSignIn = nil
+        verifyPending = true
+        defer { verifyPending = false }
+        let captured = epoch
         do {
-            switch try await finishSignIn(response, captured: captured) {
+            switch try await finishSignIn(held, captured: captured) {
             case .signedIn: return .signedIn
-            case .secondFactorRequired, .updateRequired, .enrolmentRequired, .superseded: return .ignored
+            case .secondFactorRequired, .updateRequired, .unsupportedChallenge, .superseded:
+                // Superseded meanwhile: the local copy is already wiped.
+                await revokeDiscarded(held)
+                return .ignored
             }
         } catch {
+            // `/auth/me` failed: the local copy is wiped; end it server-side too.
+            await revokeDiscarded(held)
             guard captured == epoch else { return .ignored }
             return .failed(.signInIncomplete(message: userMessage(for: error)))
         }
     }
+
+    static let incompleteSignInMessage = "We couldn’t finish signing you in. Please sign in again."
+
+    /// Best-effort revoke of a server-issued session this app will not keep
+    /// (a cancel, a logout, a late or malformed answer). Its own tokens, sent
+    /// with an explicit bearer; nothing is stored (`APIClient.revokeUnstoredSession`).
+    private func revokeDiscarded(_ held: LoginResponse?) async {
+        guard let held else { return }
+        await api.revokeUnstoredSession(accessToken: held.accessToken, refreshToken: held.refreshToken)
+    }
+
+    /// True while a server-issued session waits in memory for a screen.
+    public var secondFactorSessionHeld: Bool { heldSignIn != nil }
 
     /// "Back to sign in": discards the pending challenge (best effort, once,
     /// never retried) and returns to the sign-in screen it came from.
@@ -325,10 +518,16 @@ public final class SessionCoordinator: ObservableObject {
         guard phase == .secondFactor else { return }
         let challenge = secondFactorChallenge
         let wasUsable = challengeUsable
+        let held = heldSignIn
+        // A verify or setup answer still in flight must not land on whatever
+        // comes next (even another challenge for the same account).
+        epoch &+= 1
         secondFactorChallenge = nil
         challengeUsable = false
+        heldSignIn = nil
         setPhase(phaseBeforeChallenge)
         if wasUsable, let challenge { await discardChallenge(challenge.token) }
+        await revokeDiscarded(held)
     }
 
     private func discardChallenge(_ token: String) async {
@@ -522,11 +721,13 @@ public final class SessionCoordinator: ObservableObject {
         logoutPending = true
         defer { logoutPending = false }
         epoch &+= 1
+        let held = heldSignIn
         user = nil
         capabilities = .none
         biometricEnabledForCurrentUser = false
         secondFactorChallenge = nil
         challengeUsable = false
+        heldSignIn = nil
         setPhase(.unauthenticated)
         onSignedOut?()
         // Nothing from the old identity may complete after this point.
@@ -560,6 +761,10 @@ public final class SessionCoordinator: ObservableObject {
         user = nil
         biometricEnabledForCurrentUser = false
         setPhase(.unauthenticated)
+        // A server-issued session still held in memory (setup codes, the
+        // turned-off notice) was never stored: revoke it with its own tokens,
+        // only after the Keychain is wiped (no network wait before that).
+        await revokeDiscarded(held)
     }
 
     /// `POST /auth/logout`, never retried automatically. A server that does
@@ -612,6 +817,10 @@ public final class SessionCoordinator: ObservableObject {
     public func handleOpenURL(_ url: URL) {
         guard url.scheme?.lowercased() == "rab" else { return }
         guard url.host?.lowercased() == "login" || url.path == "/login" else { return }
+        // Never during a second-factor sign-in: it would leave the screen (the
+        // recovery codes, for one) with the challenge or a server-issued
+        // session still held. The person finishes or goes back themselves.
+        guard phase != .secondFactor else { return }
         if phase != .loading, user == nil, !tokens.hasSession {
             setPhase(.unauthenticated)
         }
