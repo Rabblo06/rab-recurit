@@ -123,6 +123,7 @@ import {
   UpgradeFromVersions,
 } from './upgrade-version';
 import { cursorHasCompleted, listReadyWorkspaces, WorkspaceCommandRunner, WorkspaceOutcome, WorkspaceRunOptions } from './workspace-command-runner';
+import { codeWorkspaceStructureLevel } from './workspace-structure-level';
 
 /**
  * A PATCH start resumed its minor .0's failed instance command before the migrations (owner decision 2026-11-18, review R1
@@ -871,7 +872,8 @@ export class UpgradeRun {
       log,
       registry: this.registry,
       workspaceRegistry: this.workspaceRegistry,
-      ...(throughVersion !== undefined ? { throughVersion, keepBlocks: true } : {}),
+      // H83: a workspace that fails in the between-phases pass is blocked (it is below the level this code serves).
+      ...(throughVersion !== undefined ? { throughVersion, keepBlocks: true, blockFailedBelow: codeWorkspaceStructureLevel(this.workspaceRegistry) } : {}),
     });
     return runner.run(session);
   }

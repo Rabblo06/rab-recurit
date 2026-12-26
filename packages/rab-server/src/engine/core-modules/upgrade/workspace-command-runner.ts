@@ -276,6 +276,12 @@ export interface WorkspaceRunOptions {
   throughVersion?: string;
   /** H83: never lift a block in this pass (the code's own pass, after the remaining migrations, lifts it). */
   keepBlocks?: boolean;
+  /**
+   * H83 (fail closed): the structure level the code actually serves at (the full registry's level, above throughVersion's).
+   * A workspace whose step FAILED in this pass and that is below it is blocked, even when its structure matches the cut
+   * registry's level (D2's data-step rule alone would leave it routable: it is below what this code serves).
+   */
+  blockFailedBelow?: number;
 }
 
 /**
@@ -490,6 +496,9 @@ export class WorkspaceCommandRunner {
       if (outcome.status === 'failed' && !report.failures.includes(outcome)) report.failures.push(outcome);
       // Review P1: a READY workspace still below this code's structure level (a data step failed before a pending structural
       // step, or any other reason the structural steps did not all complete) is never served by this code: blocked.
+      if (!outcome.needsBlock && outcome.status === 'failed' && this.options.blockFailedBelow !== undefined && ws.moduleVersion < this.options.blockFailedBelow) {
+        outcome.needsBlock = true;
+      }
       if (!outcome.needsBlock && outcome.status !== 'ahead' && outcome.status !== 'refused' && ws.moduleVersion < this.codeLevel) {
         outcome.needsBlock = true;
         if (outcome.status !== 'failed') Object.assign(outcome, { status: 'refused', step: outcome.step ?? `${codeVersion}_WorkspaceStructure`, errorClass: 'STRUCTURE_BEHIND' });
