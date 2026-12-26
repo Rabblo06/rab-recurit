@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -510,5 +511,358 @@ void main() {
         },
       );
     }
+  });
+
+  group('security review of #501 (M1, L1–L5)', () {
+    /// One backend for the review cases. `confirm` / `verify` answer those
+    /// routes; every `/auth/logout` is recorded with its bearer and body.
+    ({
+      MockClient client,
+      List<({String? bearer, Map<String, dynamic> body})> logouts,
+    })
+    backend({
+      Object login = const {},
+      Future<http.Response> Function(Map<String, dynamic> body)? confirm,
+      Future<http.Response> Function(Map<String, dynamic> body)? verify,
+    }) {
+      final logouts = <({String? bearer, Map<String, dynamic> body})>[];
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/auth/login')) {
+          return json(
+            login is Map && login.isNotEmpty ? login : enrolChallenge,
+            409,
+          );
+        }
+        if (path.endsWith('/auth/logout')) {
+          logouts.add((
+            bearer:
+                request.headers['Authorization'] ??
+                request.headers['authorization'],
+            body: jsonDecode(request.body) as Map<String, dynamic>,
+          ));
+          return http.Response('', 204);
+        }
+        if (path.endsWith('/auth/mfa/challenge/cancel')) {
+          return http.Response('', 204);
+        }
+        if (path.endsWith('/auth/mfa/challenge/enrolment')) {
+          return json(material, 200);
+        }
+        if (path.endsWith('/auth/mfa/challenge/enrolment/confirm') &&
+            confirm != null) {
+          return confirm(jsonDecode(request.body) as Map<String, dynamic>);
+        }
+        if (path.endsWith('/auth/mfa/challenge/verify') && verify != null) {
+          return verify(jsonDecode(request.body) as Map<String, dynamic>);
+        }
+        return appRoutes(path) ?? http.Response('not found', 404);
+      });
+      return (client: client, logouts: logouts);
+    }
+
+    final verifyChallenge = {
+      'code': 'SECOND_FACTOR_REQUIRED',
+      'requirement': 'verify',
+      'challengeToken': 'mfc_verify',
+    };
+    Map<String, dynamic> session(
+      String n, {
+      Object? codes,
+      bool turnedOff = false,
+    }) => {
+      'accessToken': 'access-$n',
+      'refreshToken': 'refresh-$n',
+      'mustResetPassword': false,
+      'recoveryCodes': ?codes,
+      if (turnedOff) 'twoFactorTurnedOff': true,
+    };
+
+    Future<void> flush() =>
+        Future<void>.delayed(const Duration(milliseconds: 10));
+
+    test(
+      'L1: a confirm answer that lands after a cancel is never held or stored, and its session is revoked',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final pending = Completer<http.Response>();
+        final b = backend(confirm: (_) => pending.future);
+        final auth = providerWith(b.client);
+        await expectLater(
+          auth.login('boss@example.test', 'pw'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+
+        final inFlight = auth.confirmSecondFactorEnrolment('654321');
+        await flush();
+        await auth.cancelSecondFactor();
+        pending.complete(json(session('1', codes: codes), 200));
+        await expectLater(inFlight, throwsA(isA<ApiException>()));
+        await flush();
+
+        expect(auth.secondFactorSessionHeld, isFalse);
+        expect(auth.isAuthenticated, isFalse);
+        expect(stored(), isFalse);
+        expect(b.logouts.map((l) => l.body['refreshToken']), ['refresh-1']);
+        expect(b.logouts.single.bearer, 'Bearer access-1');
+      },
+    );
+
+    for (final turnedOff in [false, true]) {
+      test(
+        'L1: a verify 200 (twoFactorTurnedOff: $turnedOff) that lands after a cancel signs nothing in, holds nothing, revokes it',
+        () async {
+          stubSecureStorageChannel(secureStore);
+          final pending = Completer<http.Response>();
+          final b = backend(
+            login: verifyChallenge,
+            verify: (_) => pending.future,
+          );
+          final auth = providerWith(b.client);
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+
+          final inFlight = auth.verifySecondFactor('654321');
+          await flush();
+          await auth.cancelSecondFactor();
+          pending.complete(json(session('2', turnedOff: turnedOff), 200));
+          await inFlight;
+          await flush();
+
+          expect(auth.secondFactorSessionHeld, isFalse);
+          expect(auth.twoFactorTurnedOff, isFalse);
+          expect(auth.isAuthenticated, isFalse);
+          expect(stored(), isFalse);
+          expect(b.logouts.map((l) => l.body['refreshToken']), ['refresh-2']);
+        },
+      );
+    }
+
+    test(
+      'L2: logout() during a held session revokes it once with its own tokens and stores nothing',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          confirm: (_) async => json(session('1', codes: codes), 200),
+        );
+        final auth = providerWith(b.client);
+        await expectLater(
+          auth.login('boss@example.test', 'pw'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        await auth.confirmSecondFactorEnrolment('654321');
+        expect(auth.secondFactorSessionHeld, isTrue);
+
+        await auth.logout();
+        await flush();
+
+        expect(auth.secondFactorSessionHeld, isFalse);
+        expect(b.logouts.length, 1);
+        expect(b.logouts.single.body, {'refreshToken': 'refresh-1'});
+        expect(b.logouts.single.bearer, 'Bearer access-1');
+        expect(stored(), isFalse);
+      },
+    );
+
+    test(
+      'L2: if loading the account fails after the codes, the held session is revoked',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final logouts = <String?>[];
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('/auth/login')) return json(enrolChallenge, 409);
+          if (path.endsWith('/auth/mfa/challenge/enrolment/confirm')) {
+            return json(session('1', codes: codes), 200);
+          }
+          if (path.endsWith('/auth/me')) return json({'message': 'down'}, 503);
+          if (path.endsWith('/auth/logout')) {
+            logouts.add(
+              (jsonDecode(request.body) as Map)['refreshToken'] as String?,
+            );
+            return http.Response('', 204);
+          }
+          return http.Response('not found', 404);
+        });
+        final auth = providerWith(client);
+        await expectLater(
+          auth.login('boss@example.test', 'pw'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        await auth.confirmSecondFactorEnrolment('654321');
+        await expectLater(auth.finishHeldSignIn(), throwsA(anything));
+        await flush();
+        expect(logouts, contains('refresh-1'));
+        expect(auth.isAuthenticated, isFalse);
+        expect(stored(), isFalse);
+      },
+    );
+
+    for (final bad in [
+      (
+        name: 'no access token',
+        body: {'refreshToken': 'refresh-1', 'recoveryCodes': codes},
+      ),
+      (name: 'empty recovery codes', body: session('1', codes: <String>[])),
+      (
+        name: 'a code that is not a string',
+        body: session('1', codes: ['AAAA-BBBB-CCCC-DDDD', 7]),
+      ),
+      (
+        name: 'an empty code',
+        body: session('1', codes: ['AAAA-BBBB-CCCC-DDDD', '']),
+      ),
+    ]) {
+      testWidgets(
+        'L5: a confirm 200 with ${bad.name} fails closed ("Let’s start again"), nothing held or stored',
+        (tester) async {
+          stubSecureStorageChannel(secureStore);
+          installFakeSecurityPlatform();
+          final b = backend(confirm: (_) async => json(bad.body, 200));
+          final auth = providerWith(b.client);
+          await reachPasswordForm(tester, auth);
+          await tapText(tester, 'Set up now');
+          await tester.enterText(find.byType(TextField).first, '654321');
+          await settle(tester);
+          await tapText(tester, 'Confirm code');
+
+          expect(find.text('Let’s start again'), findsOneWidget);
+          expect(
+            find.textContaining('We couldn’t finish signing you in'),
+            findsOneWidget,
+          );
+          expect(find.text('Save your recovery codes'), findsNothing);
+          expect(auth.secondFactorSessionHeld, isFalse);
+          expect(stored(), isFalse);
+          if (bad.body['accessToken'] != null) {
+            expect(
+              b.logouts.map((l) => l.body['refreshToken']),
+              ['refresh-1'],
+              reason: 'a session that came with a bad answer is revoked',
+            );
+          }
+        },
+      );
+    }
+
+    Future<void> useRecoveryCode(WidgetTester tester) async {
+      await tapText(tester, 'Use a recovery code');
+      await tester.enterText(
+        find.byKey(const ValueKey('recovery-code')),
+        'ISSU-EDCO-DE00-0009',
+      );
+      await settle(tester);
+      await tapText(tester, 'Verify recovery code');
+    }
+
+    for (final bad in [
+      (
+        name: 'a turned-off 200 without a token',
+        status: 200,
+        body: <String, dynamic>{
+          'refreshToken': 'refresh-3',
+          'twoFactorTurnedOff': true,
+        },
+      ),
+      (
+        name: 'a 409 that is not enroll',
+        status: 409,
+        body: <String, dynamic>{
+          'code': 'SECOND_FACTOR_REQUIRED',
+          'requirement': 'verify',
+          'challengeToken': 'mfc_again',
+        },
+      ),
+      (
+        name: 'a 409 enroll without a token',
+        status: 409,
+        body: <String, dynamic>{
+          'code': 'SECOND_FACTOR_REQUIRED',
+          'requirement': 'enroll',
+        },
+      ),
+    ]) {
+      testWidgets(
+        'L5: ${bad.name} after the recovery code fails closed, nothing held or stored',
+        (tester) async {
+          stubSecureStorageChannel(secureStore);
+          installFakeSecurityPlatform();
+          final b = backend(
+            login: verifyChallenge,
+            verify: (_) async => json(bad.body, bad.status),
+          );
+          final auth = providerWith(b.client);
+          await reachPasswordForm(tester, auth);
+          await useRecoveryCode(tester);
+
+          expect(find.text('Let’s start again'), findsOneWidget);
+          expect(find.text('Set up two-factor authentication'), findsNothing);
+          expect(find.text('Two-factor authentication is off'), findsNothing);
+          expect(auth.secondFactorPending, isFalse);
+          expect(auth.secondFactorSessionHeld, isFalse);
+          expect(stored(), isFalse);
+        },
+      );
+    }
+
+    testWidgets(
+      'L3: rab://login on the recovery codes screen is ignored; the codes stay and Continue still signs in',
+      (tester) async {
+        stubSecureStorageChannel(secureStore);
+        installFakeSecurityPlatform();
+        final b = backend(
+          confirm: (_) async => json(session('1', codes: codes), 200),
+        );
+        final auth = providerWith(b.client);
+        await reachPasswordForm(tester, auth);
+        await tapText(tester, 'Set up now');
+        await tester.enterText(find.byType(TextField).first, '654321');
+        await settle(tester);
+        await tapText(tester, 'Confirm code');
+        expect(find.text('Save your recovery codes'), findsOneWidget);
+
+        tester
+            .state<NavigatorState>(find.byType(Navigator).first)
+            .pushNamed('rab://login');
+        await settle(tester);
+        await settle(tester);
+
+        expect(find.text('Save your recovery codes'), findsOneWidget);
+        expect(auth.secondFactorSessionHeld, isTrue);
+        expect(b.logouts, isEmpty);
+        await tapText(tester, 'I’ve saved these codes somewhere safe.');
+        await tapText(tester, 'Continue');
+        expect(find.byType(AppShell), findsOneWidget);
+        expect(secureStore['rab.accessToken'], 'access-1');
+      },
+    );
+
+    testWidgets(
+      'L4: Back on "two-factor is off" never signs in: it returns to sign-in, stores nothing and revokes the held session',
+      (tester) async {
+        stubSecureStorageChannel(secureStore);
+        installFakeSecurityPlatform();
+        final b = backend(
+          login: verifyChallenge,
+          verify: (_) async => json(session('4', turnedOff: true), 200),
+        );
+        final auth = providerWith(b.client);
+        await reachPasswordForm(tester, auth);
+        await useRecoveryCode(tester);
+        expect(find.text('Two-factor authentication is off'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('security-back')));
+        await settle(tester);
+
+        expect(find.text('Sign In'), findsOneWidget);
+        expect(find.byType(AppShell), findsNothing);
+        expect(auth.isAuthenticated, isFalse);
+        expect(auth.secondFactorSessionHeld, isFalse);
+        expect(stored(), isFalse);
+        expect(b.logouts.map((l) => l.body['refreshToken']), ['refresh-4']);
+      },
+    );
   });
 }

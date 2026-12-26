@@ -357,6 +357,34 @@ class ApiClient {
   /// capabilities).
   static const allowedExtraHeaders = {'Idempotency-Key'};
 
+  /// Revokes a session the server issued but this app never stored (a sign-in
+  /// abandoned before it finished: setup closed on the recovery codes, a
+  /// cancel, a late answer). `POST /auth/logout` with that session's own
+  /// bearer and refresh token; never touches the stored session, never
+  /// refreshes, never retried. Best effort: an unrevoked session still ends
+  /// at its idle and absolute limits.
+  Future<void> revokeUnstoredSession({
+    required String accessToken,
+    required String refreshToken,
+  }) async {
+    try {
+      await _http
+          .post(
+            Uri.parse('$baseUrl/auth/logout'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $accessToken',
+              'X-Client-Platform': 'mobile',
+              kClientCapabilitiesHeader: kClientCapabilities,
+            },
+            body: jsonEncode({'refreshToken': refreshToken}),
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // Best effort.
+    }
+  }
+
   Future<dynamic> post(
     String path, {
     Map<String, dynamic>? body,

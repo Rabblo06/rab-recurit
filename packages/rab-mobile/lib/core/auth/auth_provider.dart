@@ -355,11 +355,35 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _clearPendingSecondFactor() {
+    final held = _heldSession;
     _pendingChallengeToken = null;
     _pendingChallengeRequirement = null;
     _heldSession = null;
     _twoFactorTurnedOff = false;
+    // A held session is live on the server: a dropped one is revoked.
+    _revokeDiscarded(held);
   }
+
+  /// Best-effort revoke of a server-issued session this app will not keep
+  /// (review L2). Its tokens are never stored.
+  void _revokeDiscarded(Map<String, dynamic>? session) {
+    final access = session?['accessToken'];
+    final refresh = session?['refreshToken'];
+    if (access is String &&
+        access.isNotEmpty &&
+        refresh is String &&
+        refresh.isNotEmpty) {
+      unawaited(
+        api.revokeUnstoredSession(accessToken: access, refreshToken: refresh),
+      );
+    }
+  }
+
+  static bool _usableTokens(Map<String, dynamic> map) =>
+      map['accessToken'] is String &&
+      (map['accessToken'] as String).isNotEmpty &&
+      map['refreshToken'] is String &&
+      (map['refreshToken'] as String).isNotEmpty;
 
   /// Codes that mean the server ended this challenge: drop it.
   static bool _challengeEnded(ApiException e) =>
@@ -426,18 +450,26 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
                 )
                 as Map<String, dynamic>;
       } on ApiException catch (e) {
+        // Superseded (cancel, logout, new sign-in): touch nothing.
+        if (generation != _sessionGeneration) rethrow;
         if (_challengeEnded(e)) {
           _clearPendingSecondFactor();
           notifyListeners();
         }
         rethrow;
       }
+      if (generation != _sessionGeneration) {
+        // A late answer after a cancel / logout (review L1): never held,
+        // never stored, and the session it carries is revoked.
+        _revokeDiscarded(map);
+        throw _signInExpired();
+      }
       final codes = map['recoveryCodes'];
-      if (generation != _sessionGeneration ||
-          map['accessToken'] is! String ||
-          map['refreshToken'] is! String ||
+      if (!_usableTokens(map) ||
           codes is! List ||
-          codes.isEmpty) {
+          codes.isEmpty ||
+          !codes.every((c) => c is String && c.isNotEmpty)) {
+        _revokeDiscarded(map);
         _clearPendingSecondFactor();
         notifyListeners();
         throw ApiException(
@@ -449,7 +481,7 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       _pendingChallengeRequirement = null;
       _heldSession = Map<String, dynamic>.from(map)..remove('recoveryCodes');
       notifyListeners();
-      return codes.whereType<String>().toList();
+      return codes.cast<String>().toList();
     } finally {
       _loginPending = false;
     }
@@ -467,7 +499,16 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     try {
       _heldSession = null;
       _twoFactorTurnedOff = false;
-      await _completeCredentialSession(map, generation);
+      try {
+        await _completeCredentialSession(map, generation);
+      } catch (_) {
+        // `/auth/me` failed: the local copy is wiped; revoke the server's.
+        _revokeDiscarded(map);
+        rethrow;
+      }
+      if (generation != _sessionGeneration || user == null) {
+        _revokeDiscarded(map);
+      }
     } finally {
       _loginPending = false;
     }
@@ -498,6 +539,8 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
                 )
                 as Map<String, dynamic>;
       } on ApiException catch (e) {
+        // Superseded (cancel, logout, new sign-in): touch nothing.
+        if (generation != _sessionGeneration) rethrow;
         // tw-be contract §7.4b: an issued recovery code reset the factor and the
         // organisation requires one, so the server hands over a NEW challenge
         // that can only enrol. Nothing was issued; continue as setup.
@@ -506,8 +549,7 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
           if (e.body?['requirement'] == 'enroll' &&
               next is String &&
               next.isNotEmpty &&
-              next.length <= 128 &&
-              generation == _sessionGeneration) {
+              next.length <= 128) {
             _pendingChallengeToken = next;
             _pendingChallengeRequirement = 'enroll';
             _twoFactorTurnedOff = e.body?['twoFactorTurnedOff'] == true;
@@ -533,12 +575,18 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
         }
         rethrow;
       }
+      if (generation != _sessionGeneration) {
+        // A late answer after a cancel / logout (review L1): never held or
+        // stored; the session it carries is revoked.
+        _revokeDiscarded(map);
+        return;
+      }
       _clearPendingSecondFactor();
-      if (generation != _sessionGeneration) return;
       if (map['twoFactorTurnedOff'] == true) {
         // Signed in with an issued recovery code; two-factor is now off. Hold
         // the session until the person has read that ([finishHeldSignIn]).
-        if (map['accessToken'] is! String || map['refreshToken'] is! String) {
+        if (!_usableTokens(map)) {
+          notifyListeners();
           throw ApiException(
             502,
             'We couldn’t finish signing you in. Please sign in again.',
@@ -555,9 +603,12 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// "Back" on the code step: abandons the challenge (server-side, best effort).
+  /// "Back" on the code step: abandons the challenge (server-side, best effort)
+  /// and any held session (revoked). A request still in flight for it can no
+  /// longer hold or store anything (review L1).
   Future<void> cancelSecondFactor() async {
     final token = _pendingChallengeToken;
+    ++_sessionGeneration;
     _clearPendingSecondFactor();
     notifyListeners();
     if (token == null) return;

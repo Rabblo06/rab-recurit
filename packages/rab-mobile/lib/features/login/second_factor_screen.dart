@@ -25,6 +25,10 @@ enum _View {
   enrolConnect,
   enrolCodes,
   turnedOff,
+
+  /// Shown while a held session is being stored: no secret on screen, so the
+  /// last painted frame (the login → home curtain's snapshot) holds none.
+  finishing,
 }
 
 /// tw-be contract §7.4b: two-factor is never removed silently. Same words as
@@ -335,12 +339,20 @@ class _SecondFactorScreenState extends State<SecondFactorScreen> {
     if (_view == _View.enrolCodes && !_saved) return;
     final auth = context.read<AuthProvider>();
     final navigator = Navigator.of(context);
-    setState(() => _busy = true);
+    // Review M1: take the codes (and the secure window) off screen and let
+    // that frame paint BEFORE the sign-in completes, so the home transition
+    // can never snapshot or redraw them.
+    setState(() {
+      _busy = true;
+      _codes = const [];
+      _view = _View.finishing;
+    });
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
     try {
       await auth.finishHeldSignIn();
       if (!mounted) return;
       if (auth.user != null) {
-        _codes = const [];
         navigator.pop(SecondFactorOutcome.signedIn);
         return;
       }
@@ -396,8 +408,11 @@ class _SecondFactorScreenState extends State<SecondFactorScreen> {
           setState(() => _leaveBlocked = true);
         }
       case _View.turnedOff:
-        // Already signed in server-side; the notice has been seen.
-        _finishHeld();
+        // Back never signs in (review L4): it drops and revokes the held
+        // session and returns to the password step. Only Continue signs in.
+        _backToSignIn();
+      case _View.finishing:
+        break;
       default:
         _backToSignIn();
     }
@@ -417,6 +432,7 @@ class _SecondFactorScreenState extends State<SecondFactorScreen> {
       _View.enrolConnect => _enrolConnectView(),
       _View.enrolCodes => _enrolCodesView(),
       _View.turnedOff => _turnedOffView(),
+      _View.finishing => _finishingView(),
     },
   );
 
@@ -559,6 +575,14 @@ class _SecondFactorScreenState extends State<SecondFactorScreen> {
         ),
       ],
     ),
+  );
+
+  Widget _finishingView() => const SecurityPage(
+    title: 'Verification',
+    body: [
+      SecurityEmblem(SecurityGlyph.shield),
+      SecurityHeading(title: 'Signing you in', body: 'One moment…'),
+    ],
   );
 
   Widget _turnedOffView() => SecurityPage(
