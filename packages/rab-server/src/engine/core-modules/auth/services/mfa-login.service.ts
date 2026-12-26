@@ -200,8 +200,20 @@ export class MfaLoginService {
         if (account.status !== 'active' && account.status !== 'invited') throw new IssuedCodeRedeemAborted('stale');
         // #512 review L1: the issuer must STILL be allowed to issue it (this organisation's CEO, or a live platform admin),
         // and the member must not have become a platform administrator since (H76). Otherwise the code is dead.
-        const issuerStillAllowed =
-          (await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.issuedBy })) || (await isOrganisationCeoTx(manager, found.issuedBy, login.organisationId));
+        // The CEO check reads the issuer's own manager_profile and role rows, which the member's RLS view cannot see (a
+        // member without manager.manage sees only its own profile and its workspace). So it runs bound as the issuer, in
+        // the same organisation and transaction, and the member's identity is bound again before anything is written.
+        const issuerIsPlatformAdmin = await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.issuedBy });
+        let issuerIsCeo = false;
+        if (!issuerIsPlatformAdmin) {
+          await this.tenantContext.bindCoreIdentityGucs(manager, { organisationId: login.organisationId, workspaceId: null, userId: found.issuedBy, role: '' });
+          try {
+            issuerIsCeo = await isOrganisationCeoTx(manager, found.issuedBy, login.organisationId);
+          } finally {
+            await this.tenantContext.bindCoreIdentityGucs(manager, ctx);
+          }
+        }
+        const issuerStillAllowed = issuerIsPlatformAdmin || issuerIsCeo;
         if (!issuerStillAllowed || (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId }))) throw new IssuedCodeRedeemAborted('invalid');
         const { organisationRequiresTwoFactor, enrolmentCouldFollow } = await this.policy.enrolmentCouldFollowFactorRemoval(manager, login.organisationId);
         if (enrolmentCouldFollow && clientCannotFinishSecondFactor('enroll', mobileTransport, meta.clientCapabilities)) {

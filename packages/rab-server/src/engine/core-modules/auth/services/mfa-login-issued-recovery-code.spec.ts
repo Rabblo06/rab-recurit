@@ -75,12 +75,18 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
 
 function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
+  // Who the transaction is bound as: the CEO check only sees the issuer's rows when bound as the issuer (as under RLS).
+  let boundUser: string | null = null;
   const tenantContext = {
-    runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => {
+    bindCoreIdentityGucs: jest.fn(async (_m: unknown, ctx: { userId: string }) => {
+      boundUser = ctx.userId;
+    }),
+    runInTenantContext: jest.fn(async (ctx: { userId?: string }, fn: (m: unknown) => unknown) => {
+      boundUser = ctx?.userId ?? null;
       const manager: { db: Db; query: jest.Mock } = {
         db: clone(db),
         query: jest.fn(async (sql: string) => {
-          if (sql === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: opts.issuerCeo === true }];
+          if (sql === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: opts.issuerCeo === true && boundUser === ISSUER }];
           if (sql.includes('FOR NO KEY UPDATE')) return [{ security_version: String(manager.db.securityVersion), status: opts.status ?? 'active' }];
           if (sql.includes('security_version FROM core."user"')) return [{ security_version: manager.db.securityVersion }];
           return [];
@@ -180,7 +186,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       throw error;
     }
   };
-  return { db: () => db, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
+  return { db: () => db, tenantContext, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
 }
 
 const CODE = 'ABCD-EFGH-JKMN-PQRS';
@@ -323,6 +329,9 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       await h.issue(CODE);
       expect((await h.verify(CODE)).status).toBe(200);
       expect(h.db().factorOn).toBe(false);
+      // Checked bound as the issuer, then the member's identity is bound again before the writes.
+      const binds = (h.tenantContext.bindCoreIdentityGucs as jest.Mock).mock.calls.map((call) => (call[1] as { userId: string }).userId);
+      expect(binds).toEqual([ISSUER, USER]);
     });
 
     it('ABUSE (L1, H76): a member who became a platform administrator after the issue → MFA_CODE_INVALID, code unused', async () => {

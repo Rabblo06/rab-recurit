@@ -131,7 +131,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     it('ABUSE: an archived CEO profile is refused', async () => {
       const archived = await factory.createInternalManager(orgA, { type: ManagerType.CEO, label: 'pr4-archived' });
       expect(await isCeo(archived, orgA.id)).toBe(true);
-      await admin.query(`UPDATE core.manager_profile SET archived_at = now() WHERE user_id = $1`, [archived.userId]);
+      await admin.query(`UPDATE core.manager_profile SET archived_at = now(), archived_by = user_id WHERE user_id = $1`, [archived.userId]);
       expect(await isCeo(archived, orgA.id)).toBe(false);
     });
   });
@@ -267,6 +267,25 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect(redeemed).toHaveLength(1);
       // Single use: with the factor off there is no challenge left to replay it into, and the row stays used.
       expect((await passwordLogin(member)).status).toBe(200);
+    });
+
+    it('ABUSE: a code from a CEO who is no longer the CEO is dead at redeem (401), and the factor stays on', async () => {
+      // The redeem re-checks the issuer as the issuer (the member's RLS view cannot see another user's CEO profile).
+      const issuer = await factory.createInternalManager(orgA, { type: ManagerType.CEO, label: 'pr4-exceo' });
+      const issuerToken = await factory.login(issuer);
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-exceo-member' });
+      await enrol(member);
+      const issued = await issue(issuerToken, member.userId);
+      expect(issued.status).toBe(200);
+      await admin.query(`UPDATE core.manager_profile SET archived_at = now(), archived_by = user_id WHERE user_id = $1`, [issuer.userId]);
+      const login = await passwordLogin(member);
+      expect(login.status).toBe(409);
+      const res = await http().post('/rest/v1/auth/mfa/challenge/verify').send({ challengeToken: login.body.challengeToken, code: issued.body.recoveryCode });
+      expect(res.status).toBe(401);
+      const [user] = await admin.query(`SELECT totp_enabled FROM core."user" WHERE id = $1`, [member.userId]);
+      expect(user.totp_enabled).toBe(true);
+      const [row] = await admin.query(`SELECT used_at FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND revoked_at IS NULL`, [member.userId]);
+      expect(row.used_at).toBeNull();
     });
   });
 

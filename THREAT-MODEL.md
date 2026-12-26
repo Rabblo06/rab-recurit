@@ -16151,7 +16151,11 @@ A separate read-only security review of #512 found no Critical. What changed:
   The platform-admin route may still issue for a CEO.
 - **L1, codes outliving a change.** At redeem, the issuer must still be a live platform admin or this organisation's
   CEO, and the member must not have become a platform admin. Otherwise the code is MFA_CODE_INVALID and nothing is
-  written. Enrolment confirm, at sign-in and in settings, now revokes every issued code.
+  written. Enrolment confirm, at sign-in and in settings, now revokes every issued code. Fixed after CI (26 Dec): the
+  CEO half of that check ran under the member's own RLS view, which cannot see another user's CEO profile, so every
+  CEO-issued code was refused. It now runs bound as the issuer (same organisation, same transaction, the TW-7 statement
+  unchanged), and the member's identity is bound again before anything is written. Tests: the CEO-issued code redeems;
+  a code from a CEO who was archived after issuing is refused with the factor left on and the code unused.
 - **L2, issue racing a disable.** Issue locks the member row before it reads the factor state. A code that still
   outlives a disable is dead: redeem needs the factor on, and enrolling again revokes it.
 - **L3, a masked error.** The admin issue path no longer rebinds the actor in a `finally` on an aborted transaction,
