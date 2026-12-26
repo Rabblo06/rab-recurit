@@ -48,7 +48,7 @@ function applyEnv(env: Record<string, string | undefined>): void {
 describe('LoginAttemptLimiterService (login, MFA code, admin MFA reset)', () => {
   const build = () => {
     const outage = jest.fn().mockRejectedValue(new Error('store reached'));
-    const redis = { client: { exists: outage, eval: outage } } as unknown as AuthCacheRedisClientProvider;
+    const redis = { client: { exists: outage, eval: outage, get: outage } } as unknown as AuthCacheRedisClientProvider;
     const env = { get: (name: string) => (name === 'NODE_ENV' ? 'test' : 5) } as unknown as EnvironmentService;
     // Test-only: the H75 database fold (LIMITER_EMAIL_KEY_SQL) answers with the key; the store under test is Redis.
     const dataSource = { query: async (_sql: string, params: unknown[]) => [{ email_key: String(params[0]) }] };
@@ -58,13 +58,15 @@ describe('LoginAttemptLimiterService (login, MFA code, admin MFA reset)', () => 
   it.each(CASES)('%s -> %s', async (_name, env, expected) => {
     applyEnv(env);
     const { limiter, outage } = build();
-    const calls = [
-      () => limiter.admit('person@example.test', '203.0.113.9'),
-      () => limiter.admitSecondFactor('00000000-0000-4000-8000-000000000001'),
-      () => limiter.admitAdminMfaReset('00000000-0000-4000-8000-000000000002'),
+    const calls: Array<[string, () => Promise<unknown>]> = [
+      ['admit', () => limiter.admit('person@example.test', '203.0.113.9')],
+      ['admitSecondFactor', () => limiter.admitSecondFactor('00000000-0000-4000-8000-000000000001')],
+      ['admitAdminMfaReset', () => limiter.admitAdminMfaReset('00000000-0000-4000-8000-000000000002')],
     ];
-    for (const call of calls) {
-      if (expected === 'skipped') await expect(call()).resolves.toBeUndefined();
+    for (const [name, call] of calls) {
+      // admit() returns what it charged since #503: in the skipped mode, nothing (no account charge, generation '0').
+      if (expected === 'skipped' && name === 'admit') await expect(call()).resolves.toMatchObject({ accountCharged: false, generation: '0' });
+      else if (expected === 'skipped') await expect(call()).resolves.toBeUndefined();
       // Enforced: the limiter consulted its store (here: unavailable, so the existing fail-closed 503).
       else await expect(call()).rejects.toMatchObject({ status: 503 });
     }
