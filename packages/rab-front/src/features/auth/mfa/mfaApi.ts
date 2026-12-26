@@ -14,6 +14,8 @@ export interface SecondFactorChallenge {
   challengeToken: string;
   requirement: 'verify' | 'enroll';
   challengeExpiresAt?: string;
+  /** tw-be contract §7.4b: an issued recovery code just turned the account's two-factor off. Only `true` counts. */
+  twoFactorTurnedOff?: boolean;
 }
 
 export interface EnrolmentMaterial {
@@ -76,8 +78,11 @@ export function secondFactorChallengeOf(
   error: unknown,
 ): SecondFactorChallenge | null {
   if (!axios.isAxiosError(error) || error.response?.status !== 409) return null;
-  const body = error.response.data as Partial<SecondFactorChallenge> & {
+  const body = error.response.data as Partial<
+    Omit<SecondFactorChallenge, 'twoFactorTurnedOff'>
+  > & {
     code?: string;
+    twoFactorTurnedOff?: unknown;
   };
   if (
     body?.code !== 'SECOND_FACTOR_REQUIRED' ||
@@ -88,6 +93,7 @@ export function secondFactorChallengeOf(
     challengeToken: body.challengeToken,
     requirement: body.requirement === 'enroll' ? 'enroll' : 'verify',
     challengeExpiresAt: body.challengeExpiresAt,
+    ...(body.twoFactorTurnedOff === true ? { twoFactorTurnedOff: true } : {}),
   };
 }
 

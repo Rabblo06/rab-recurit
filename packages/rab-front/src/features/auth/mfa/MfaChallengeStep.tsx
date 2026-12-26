@@ -43,7 +43,7 @@ type View =
   | { kind: 'rate-limited'; minutes: number }
   /** The code was accepted (the challenge is spent) but finishing the sign-in failed: the only way on is signing in again. */
   | { kind: 'finish-failed' }
-  /** `afterReset`: an issued recovery code just removed the old authenticator and the organisation requires a new one. */
+  /** `afterReset`: the server said (`twoFactorTurnedOff: true`) an issued recovery code just turned two-factor off. */
   | { kind: 'enrol-intro'; afterReset?: boolean }
   | { kind: 'enrol-scan'; material: EnrolmentMaterial }
   | { kind: 'enrol-codes'; codes: string[]; body: SignedInBody }
@@ -175,7 +175,11 @@ export default function MfaChallengeStep({
         setChallengeToken(next.challengeToken);
         setCode('');
         setError(null);
-        setView({ kind: 'enrol-intro', afterReset: true });
+        // The "turned off" line only on the server's word; setup continues either way.
+        setView({
+          kind: 'enrol-intro',
+          afterReset: next.twoFactorTurnedOff === true,
+        });
         setBusyBoth(false);
         return;
       }

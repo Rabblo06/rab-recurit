@@ -646,6 +646,68 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
     );
   });
 
+  it('review N2: a 409 enroll WITHOUT twoFactorTurnedOff continues as setup, without the turned-off line', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    const fresh = `mfc_${'f'.repeat(43)}`;
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: fresh,
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0005');
+    fireEvent.click(verifyButton());
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Set up two-factor authentication',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+    expect(onSignedIn).not.toHaveBeenCalled();
+    post.mockResolvedValueOnce({
+      data: {
+        otpauthUri: 'otpauth://totp/X',
+        qrDataUrl: 'data:,',
+        manualKey: 'K',
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Set up now' }));
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith('/auth/mfa/challenge/enrolment', {
+        challengeToken: fresh,
+      }),
+    );
+  });
+
+  it('review N2: only a literal true counts; a string "true" shows no line', async () => {
+    mount();
+    useRecovery();
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: `mfc_${'g'.repeat(43)}`,
+        twoFactorTurnedOff: 'true',
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0006');
+    fireEvent.click(verifyButton());
+    await screen.findByRole('heading', {
+      level: 1,
+      name: 'Set up two-factor authentication',
+    });
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+  });
+
   it('7.4b: "Back to sign in" after a reset cancels the NEW challenge, not the spent one', async () => {
     const { onRestart } = mount();
     useRecovery();
