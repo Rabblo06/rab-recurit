@@ -249,6 +249,34 @@ final class SessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(session.phase, .reauthRequired)
     }
 
+    /// H67 (2a): turning two-factor off under the organisation's policy
+    /// already revoked every session server-side. The app drops its local
+    /// session without calling /auth/logout or push deactivate (the access
+    /// token is dead, and the push row was revoked with the sessions).
+    func testSessionEndedByServerWipesLocallyWithoutCallingLogout() async throws {
+        standardBackend()
+        let (session, tokens, biometricStore) = makeSession()
+        await session.start()
+        try await session.login(email: "sam.staff@example.com", password: "pw")
+        let push = PushDeviceIdentity(store: deviceStore)
+        try push.markRegistered(userId: "6f1c1c3e-2c8e-4b4e-9d4f-0a1b2c3d4e5f")
+        let epochBefore = session.epoch
+        let requestsBefore = server.requests.count
+
+        await session.endSessionEndedByServer()
+
+        XCTAssertEqual(server.requests.count, requestsBefore, "no request at all after the server ended the session")
+        XCTAssertEqual(server.requests(to: "/auth/logout").count, 0)
+        XCTAssertNil(tokens.accessToken())
+        XCTAssertNil(tokens.refreshToken())
+        XCTAssertNil(session.user)
+        XCTAssertEqual(session.phase, .unauthenticated)
+        XCTAssertGreaterThan(session.epoch, epochBefore)
+        XCTAssertNil(push.registeredUserId())
+        XCTAssertFalse(session.sessionExpiredNotice, "a chosen sign-out is not an expiry")
+        XCTAssertEqual(biometricStore.rememberedAccount()?.email, "sam.staff@example.com")
+    }
+
     func testForcedLogoutWhenRefreshIsRejected() async throws {
         standardBackend()
         let (session, tokens, _) = makeSession()

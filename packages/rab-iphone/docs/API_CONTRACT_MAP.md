@@ -244,7 +244,7 @@ Source: `docs/account-security/STEP1_REPORT.md`; `auth/controllers/{auth,mfa}.co
 | POST | `/auth/mfa/enrolment` | both | `{currentPassword}` | `{otpauthUri, qrDataUrl, manualKey}` (iOS ignores the QR) | 403 no code = wrong password; 403 `MFA_ENROLMENT_DISABLED`; 409 `MFA_ALREADY_ENABLED` |
 | POST | `/auth/mfa/enrolment/confirm` | both | `{code}` | `{recoveryCodes: string[]}` (shown once) | `MFA_CODE_INVALID` as 401 (today) or 400 (owner-approved change); matched by `code`; no refresh, no replay |
 | POST | `/auth/mfa/recovery-codes` | both | `{currentPassword, code}` | `{recoveryCodes}` | 403 no code = wrong password; 403 `STEP_UP_MFA_INVALID`; 409 `MFA_NOT_ENABLED` |
-| POST | `/auth/mfa/disable` | both | `{currentPassword, code}` | 204 | as above + 403 `MFA_REQUIRED_BY_POLICY` |
+| POST | `/auth/mfa/disable` | both | `{currentPassword, code}` | 204 (this session stays), or 200 `{signedOut: true}` when the organisation requires two-factor (owner H67 (2a): every session of the account ended, this one included; iOS signs out at once) | as above; 403 `MFA_REQUIRED_BY_POLICY` only from an older server (shown as its refusal) |
 
 Not reachable from mobile: `POST /auth/step-up` and the SSO re-authentication (manager_web only). An account with `hasPassword:false` therefore cannot prove itself from the phone; the iOS screens say so.
 
