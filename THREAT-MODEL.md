@@ -16103,8 +16103,9 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   - Actor → action → consequence: a provider bug that returns a private name in its audit identity, or extra result
     keys, can no longer leak them: the registry refuses the tool or the result.
   - **SECURITY TRADE-OFF (owner-approved A5):** the registry now takes the prefix and audit label from the registered
-    source instead of its own constants. With no source registered, an unbound `fn_*` name is audited as given. Today
-    the API and the Worker both register the provider at boot.
+    source instead of its own constants. With no source registered, an unbound `fn_*` name is audited as given. The API
+    registers the provider at boot. The Worker registers it once its LogicFunctionWorkerModule wiring lands (A4 / H58,
+    the next commit on #494). Until then the Worker's chat offers no saved functions (fail closed).
 - **A9 (H63), the workspace foreign key stays ON DELETE RESTRICT (owner 2026-12-26):**
   - `core.logic_function` references `core.manager_workspace` and `core.user` with ON DELETE RESTRICT. Records are kept and
     never deleted automatically (owner 12:50).
