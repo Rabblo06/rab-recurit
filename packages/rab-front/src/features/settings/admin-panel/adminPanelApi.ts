@@ -1,4 +1,4 @@
-import type { AiModelView, AiProviderKeyStatus } from '@rab/shared';
+import type { AdminHealthCardKey, AdminHealthCardStatus, AiModelView, AiProviderKeyStatus } from '@rab/shared';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { api } from '../../../shared/api';
@@ -88,9 +88,10 @@ export interface AdminMigrations {
   pending: number | null;
 }
 
-export type HealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
+/** BUG-033: both unions come from @rab/shared, the server's own source, so a new server card key breaks the lookups at compile time. */
+export type HealthStatus = AdminHealthCardStatus;
 export interface HealthCard {
-  key: 'api' | 'database' | 'redis' | 'worker' | 'scheduler' | 'provisioner' | 'email' | 'storage' | 'auditEvents';
+  key: AdminHealthCardKey;
   status: HealthStatus;
   detail: string;
   latencyMs: number | null;
