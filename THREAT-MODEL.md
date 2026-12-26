@@ -15331,6 +15331,88 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **One switch:** `resumeRefreshIsBackground` in `resume_gate.dart` (H18 a). Setting it to `false` restores "resume counts as activity" everywhere at once; tab and screen switches are never marked either way (H18 b).
 - **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. Same rule and wording as iPhone #457.
 
+## 2026-12-22 — Web WB3: cache headers (owner H24, corrected 23 Dec 2026 11:05); WB2 full reload on sign-out; WB1 Offers poll 30 s
+
+Owner answers WB1-WB3 (OWNER-ANSWERS-AUDIT-2026-12-19), then H24 as corrected on 23 Dec 2026 at 11:05 (verbatim):
+"no-store (never cached) applies to: sign-in, sign-out, refresh, MFA and password-reset endpoints; account, security and
+admin settings; payroll, timesheets, attendance and invoices; staff personal details; every response that sets a
+cookie; error responses. All other API responses (shift lists, offers, notifications, dashboards and other polled data)
+get `private, no-cache` plus an ETag. The browser has to check with the server before reusing them, and an unchanged
+response gets a 304, as #439 does today. Keep #439's 304 behaviour working on web and mobile. Pages and files stay as
+before: hashed static files are cached long-term, and index.html is no-cache."
+
+- **Threat (WB3):** a person signs out on a shared computer, and the next person reads the earlier person's payroll,
+  timesheets, staff details, identity or tokens from the browser's HTTP cache (back button, disk cache, devtools), or a
+  shared cache between the browser and the API keeps a copy of an authenticated answer; or a stale `index.html` keeps
+  an old build (and its old security fixes) running.
+- **Control, API (`engine/core-modules/http-cache/cache-control-policy.ts`):** only two values ever leave the API.
+  `no-store` on every route under `NO_STORE_ROUTES` (each prefix and every path below it): `/auth` (sign-in, sign-out,
+  refresh, identity, MFA and step-up, set / forgot / reset password, OAuth, login handoff), `/invitations` and
+  `/member-invitations` (first password), `/profile`, `/email-change`, `/push/devices` (account settings),
+  `/workspace` (workspace settings, including `/workspace/security`), `/roles`, `/ai/settings`, `/audit-logs`, `/admin`
+  (admin settings and the platform admin panel), `/payroll`, `/timeline/payroll-records`, `/reports` (timesheet,
+  attendance and payroll exports), `/attendance`, `/timeline/attendance`, `/staff`,
+  `/timeline/staff`, `/staff-documents`, `/files`, `/time-off`, `/me/time-off`, `/managers`, `/venue-managers`,
+  `/org-admin/venue-managers`, `/members` (personal details); any path with a `role-rates` (pay rates),
+  `reset-password` or `mfa` segment under any prefix; the class is decided on the lower-cased path, because Express
+  matches routes case-insensitively (`/rest/v1/Payroll` reaches the payroll handler); also on every response that sets a cookie, every status
+  400 and above (guards, Nest's 404 for an unknown route, the exception filter, a body the JSON parser refuses) and any
+  path outside `/rest/v1`. Everything else is `private, no-cache`, with Express's ETag on every JSON body (and the
+  notification routes' own tag, #439), so a browser or app revalidates and an unchanged answer is a 304. There is no
+  invoice endpoint yet; one must be added to the list.
+  `enforceCacheControl` wraps `res.writeHead`, so the value is decided when the status line is written, with the final
+  status and `Set-Cookie` known: a handler, an `@Header()`, a library or a header object handed straight to `writeHead`
+  cannot make an answer looser (it may make it `no-store`; the event stream keeps `private, no-cache, no-transform`).
+  Installed twice (idempotent): `app.use` first in main.ts (ahead of the body parsers) and `CacheControlMiddleware` for
+  every route in `AppModule.configure` (test bootstraps never run main.ts). Inline file previews were
+  `private, max-age=3600`; they are `no-store` now, and a signed S3 download asks the store for `no-store`.
+- **Control, edge Worker (`packages/rab-edge/src/worker.mjs`, second layer):** the API's `private, no-cache` (with its
+  ETag, so 304s keep working) or `no-store` passes through; a cookie, an error, a missing value or any other value
+  leaves as `no-store`. The edge's own 404/502 stay `no-store`.
+- **Control, web app files (`packages/rab-front/public/_headers`, applied by Cloudflare static assets; also emulated by
+  `packages/rab-edge/dev/serve-local.mjs` for the live e2e):** `/assets/*` (Vite's content-hashed JS, CSS, fonts,
+  images) `public, max-age=31536000, immutable`; every other path `no-cache` (index.html, the SPA fallback, unhashed
+  `public/` files); `no-store` on the page routes `/login`, `/oauth`, `/auth`, `/forgot-password`, `/reset-password`,
+  `/set-password`, `/activate-account`, `/accept-invitation`, `/confirm-email-change`, `/settings`, `/payroll`,
+  `/reports`, `/users`, and in advance `/timesheets`, `/attendance`, `/invoices`, `/staff`, each path and everything
+  below it. Rules match the request path, so a page route served as index.html gets its own rule.
+- **Unchanged:** sign-out (`POST /auth/logout`) still sends `Clear-Site-Data: "cache"`, so what `private, no-cache`
+  let the browser keep is dropped at sign-out; the server-side revoke, cookies, CSRF, MFA, idle sign-out and
+  one-address sign-in are untouched.
+- **Control (WB2):** every web sign-out (settings Log out, the onboarding sign-out, the wrong-workspace gate, the
+  onboarding route guard, and a sign-out broadcast from another tab) clears this tab's `sessionStorage` and does a full
+  page load of `/login`, so no React state, query cache or in-memory token survives into the next session. If the
+  server revoke fails, the warning toast is kept in `sessionStorage` across the reload and shown once on the login page.
+- **WB1:** the Offers venue-request poll (now BUG-006's server-paged infinite query) runs every 30 s (was 10 s) on the
+  shared polling policy (jitter, paused when the tab is hidden).
+- **Tests:** `cache-control.middleware.spec.ts` (the policy table for every no-store class and the polled routes;
+  errors, cookies and looser handler values; a polled route's 304 with Express's tag and the #439 tag; 401 / 404 /
+  unknown-route 404 / 500 / parser 400; a cookie on a polled route; `writeHead` header objects and arrays; HEAD and
+  OPTIONS; both bootstraps; a static check that no rab-server source sets a Cache-Control other than the two classes);
+  `cache-control-headers.integration.spec.ts` (real API on a migrated database: authenticated no-store endpoints, the
+  304 of polled lists and notifications, 401/404/400, sign-in with `Set-Cookie`, refresh and sign-out, and a sweep of
+  EVERY registered route, unauthenticated for every method and authenticated for every GET, asserting the class and
+  that no `private, no-cache` answer carries a cookie); `storage-s3-driver.integration.spec.ts`;
+  `packages/rab-edge/test/worker.test.mjs` and `static-cache-headers.test.mjs` (immutable / no-cache / no-store per
+  path through Cloudflare's rule semantics, one Cache-Control value per response, security headers kept, Cloudflare
+  limits, no unhashed file under `/assets/`, and a static check that every route in `rab-front/src/App.tsx` is
+  classified); `sign-out.spec.ts`, `LogoutDialog.spec.tsx`, `WorkspacePreparationScreen.spec.tsx`,
+  `Offers.venuePoll.spec.tsx`.
+- **Residual:** (1) the API no-store list is by route prefix: a new route with personal data outside it gets
+  `private, no-cache` until a prefix is added (the browser may keep it until sign-out clears it). Lists that show
+  names but are not on the owner's list (shifts, offers, venue offers, search, AI conversations) are
+  `private, no-cache`.
+  (2) The page-route rules are case-sensitive while React Router matches case-insensitively, so `/Payroll` gets
+  `no-cache` (the same static shell; no data is in it). (3) The Vercel config (`packages/rab-front/vercel.json`, the
+  temporary deploy, out of scope) and the Vite dev server set no H24 headers. (4) A Cloudflare zone setting (Browser
+  Cache TTL, a Cache Rule) could override what `_headers` sends; the owner's deploy steps check it. (5) `Clear-Site-Data`
+  is not honoured by every browser (older Safari). (6) The `/assets/*` rule matches the request path: a request for a
+  MISSING hashed file (an old chunk after a deploy) gets the SPA index.html with `immutable`, kept under that dead URL; a
+  new build never reuses a missing name and Cloudflare uploads all assets before a version goes live. A 404 for missing
+  assets would need the Worker to run first for `/assets/*` (every asset request billed as a Worker request), left to
+  the owner. (7) A malformed request line, 431 or socket timeout answered by Node itself carries no API header; through
+  the edge it gets `no-store`.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15838,6 +15920,64 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## 2026-12-26 — Web sign-in follow-ups to tw-be's contract: recovery codes typed freely, an issued recovery code that resets the factor continues as setup, the new limiter answers (branch tw-fe/web-contract-followups; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-front/src/features/auth/` only: `authErrors.ts`, `mfa/mfaApi.ts`, `mfa/MfaChallengeStep.tsx`. The routes and bodies are tw-be's contract §7 (C1, C2, C3, 7.4b), plan-docs/tw-ADMIN-SIGNIN-LIKE-TWENTY.md. No new route, header or stored data. The challenge token stays in component state only.
+- **Twenty reference:** `twenty-front/src/modules/auth/sign-in-up/components/internal/SignInUpTwoFactorAuthenticationRecovery.tsx:60-101` (a recovery that returns a provisioning URI goes straight to setup, `:77-80`); `twenty-server/.../two-factor-authentication/services/two-factor-authentication-recovery.service.ts:386-437`.
+- **Actor → action → consequence considered:**
+  - *Someone redeems an issued recovery code in an organisation that requires two-factor:* the server turns the old factor off, revokes the other sessions and answers 409 `enroll` with a NEW challenge. The screen swaps to that token and shows setup. Nothing is issued until the new factor is confirmed; "Back to sign in" cancels the new challenge, never the spent one. A 409 that is not `enroll` is still shown as a failure, never as a reset. The setup screen opens with "Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in." only when the 409 body carries `twoFactorTurnedOff: true` (a literal `true`; security review 12-26, N2). Setup continues either way.
+  - *Someone redeems an issued recovery code where two-factor is not required (200 with `twoFactorTurnedOff: true`):* two-factor is never removed silently. Before the sign-in finishes, a screen says "Two-factor authentication was turned off for your account. Set it up again in Settings → Security." Focus is on "Continue", which is described by that line, and it finishes the sign-in exactly once. If finishing fails, the user is sent back to sign in, never retried on the spent challenge. The member's email (`issued_recovery_code_used`) is the server's job and depends on tw-be PR 4; no screen sends email. Until PR 4 ships, the server sends neither the field nor the email, and this screen simply never appears (review N3).
+  - *A reused or already-used code (TOTP or recovery):* the server's answer is identical to a wrong code (C2), so the screen shows the same words and the server's tries-left count. Nothing says the code was once valid.
+  - *Brute-forcing recovery codes:* the new 5-per-15-min limit (`MFA_RECOVERY_RATE_LIMITED`) ends at the same "Too many attempts" view as the code limit, with the server's minutes. The client never counts attempts itself.
+  - *Typing a recovery code with spaces, dashes or lower case:* stripped and upper-cased before the length check and the request. The button is enabled only at exactly 16 characters, and a forced submit of any other length sends nothing (review L4). Letters are never rewritten on the client; the server does its own O/0 and I/L/1 reading (C3). The field holds at most 64 characters, the server's ceiling.
+  - *The sign-in limiter's store is down:* the server refuses the sign-in (503 `RATE_LIMIT_UNAVAILABLE`, fail closed). The screen waits out the server's Retry-After and says sign-in is busy. It never says the credentials were wrong, and it never signs in.
+  - *Any of the three sign-in limits (email + IP, email, IP):* one message and the server's Retry-After (C1), so the answer never shows which limit was hit or whether the email exists. The copy is built from the Retry-After minutes only, never from the server's `message` (review L5).
+- **Not changed:** the uniform 401; challenge binding to the web transport; the 300 s challenge (C7; the copy already says "a few minutes"); step-up screens (H64 open).
+- **SQL:** none.
+- **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
+
+## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
+
+- **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
+  of the account, an admin or "sign out everywhere" revokes that session. Before this change the stream kept receiving
+  events until its next heartbeat (`REALTIME_HEARTBEAT_INTERVAL_MS`, 30 s): up to 30 s of offer, shift, attendance,
+  notification and payroll-record events (ids and types only, never payloads) after the revoke.
+- **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
+  `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
+  `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
+  transaction, discarded by any TypeORM-managed rollback on the query runner (savepoint included; a raw-SQL `ROLLBACK TO
+  SAVEPOINT` is not seen, so the follow-up registers kills outside raw savepoints: review L1), detached from the caller. The gateway
+  recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
+  this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
+  stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
+- **Fail closed / never fail the revoke:** a kill frame for this user that cannot be read, or a stream with no session id,
+  closes. A failed, slow (2 s bound; the request-path client already fails fast) or unavailable Redis PUBLISH is one warning
+  with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
+  revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
+  Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Opening race (review L2):** Pub/Sub keeps no backlog, so a kill published before a new stream's subscription is live
+  is never seen. The gateway therefore re-reads the security vector once right after SUBSCRIBE: a revoke in that window
+  (it bumps the session's `security_version`) or an unreadable vector closes the stream before its first byte.
+- **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
+  reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
+  `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
+  Worker as poison and never forwarded. The frame carries ids only (organisation, user, session selector): no reason,
+  actor, token or hash.
+- **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
+  mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
+  `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
+  service is not called and behaviour is exactly the heartbeat's. Main's rule for the follow-up: no new SQL. The
+  organisation id (and user ids) come from the caller where it already has them; where it does not
+  (`revokeAllForOrganisation`, `bumpRole`, `bumpOrganisation`, and any revoke or bump call made without the id to hand)
+  the close stays heartbeat-only (within 30 s), and the follow-up's entry names each such site.
+- **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
+  not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
+  with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
+  `realtime-gateway.controller.spec.ts` (each selector closes and frees the slot and subscription with nothing forwarded;
+  another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
+  backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
+  commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
 
 ### Admin sign-in like Twenty, PR 4a: the `mfa-enrol` capability gate at sign-in (2026-12-26, lane tw-be)
 
