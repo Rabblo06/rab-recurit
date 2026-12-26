@@ -156,9 +156,10 @@ describeIfDb('lane D — mobile second factor for every tier above staff / venue
     expect(res.body.requirement).toBe('verify');
   });
 
-  it('ABUSE: an ENFORCED higher-tier role without a factor gets requirement=enroll on mobile — no password-only session', async () => {
-    overrides.AUTH_MFA_ENFORCE_OTHER_WEB_USERS = true;
-    const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'lde' });
+  it('ABUSE: a manager without a factor in an organisation that REQUIRES two-factor gets requirement=enroll on mobile — no password-only session', async () => {
+    // Owner rules R.1: the organisation's own switch is the only requirement (AUTH_MFA_ENFORCE_* is retired).
+    const { organisation, managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'lde' });
+    await owner.query(`UPDATE core.organisation SET require_two_factor = true WHERE id = $1`, [organisation.id]);
     const who = managers[0]!;
     const before = await liveSessions(who.userId);
     // PR 4a (contract §7 C7): an enroll challenge on mobile needs the `mfa-enrol` capability as well.
@@ -175,23 +176,20 @@ describeIfDb('lane D — mobile second factor for every tier above staff / venue
     expect(await liveSessions(who.userId)).toBe(before);
   });
 
-  it('STEP 1 (abuse, was the lane-D bypass): an ENROLLED staff member / venue manager is challenged on mobile under EVERY AUTH_MFA_MOBILE_POLICY value — no password-only session', async () => {
+  it('STEP 1 (abuse, was the lane-D bypass): an ENROLLED staff member / venue manager is always challenged on mobile — no password-only session', async () => {
     const { organisation, managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'ldw' });
     const staff = await factory.createStaff(organisation, { owner: managers[0]!, label: 'ldws' });
     const vm = await factory.createVenueManager(organisation, { owner: managers[0]!, label: 'ldwv' });
     await enrolViaService(staff);
     await enrolViaService(vm);
-    for (const policy of ['exempt', 'require'] as const) {
-      overrides.AUTH_MFA_MOBILE_POLICY = policy;
-      for (const who of [staff, vm]) {
-        const before = await liveSessions(who.userId);
-        const res = await mobileLogin(who);
-        expect(res.status).toBe(409);
-        expect(res.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'verify' });
-        expect(res.body.accessToken).toBeUndefined();
-        expect(res.body.refreshToken).toBeUndefined();
-        expect(await liveSessions(who.userId)).toBe(before);
-      }
+    for (const who of [staff, vm]) {
+      const before = await liveSessions(who.userId);
+      const res = await mobileLogin(who);
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'verify' });
+      expect(res.body.accessToken).toBeUndefined();
+      expect(res.body.refreshToken).toBeUndefined();
+      expect(await liveSessions(who.userId)).toBe(before);
     }
     const success = await owner.query(`SELECT count(*)::int AS n FROM core.login_history WHERE user_id = ANY($1) AND success`, [[staff.userId, vm.userId]]);
     expect(success[0].n).toBe(0);

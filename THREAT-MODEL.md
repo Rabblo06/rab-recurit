@@ -16270,3 +16270,77 @@ entry above.
       `mfa-issued-recovery-code-sql.spec.ts`;
     - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
       out everywhere, issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
+
+## 2026-12-26 — Admin sign-in like Twenty, PR 7: two-factor is optional for everyone, platform admins included; admin rights take a fresh code (owner rules R.1 and R.4, 26 Dec 21:00; H100 built as (a), pending the owner; branch tw-be/pr7-two-factor-optional, stacked on #512; server only, no SQL)
+
+- **R.1, what changed.** The server-wide second-factor requirement is gone. `AUTH_MFA_ENFORCE_PLATFORM_ADMIN`,
+  `_ORGANISATION_OWNER`, `_INITIAL_MANAGER`, `_OTHER_WEB_USERS`, `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` and
+  `AUTH_MFA_MOBILE_POLICY` are no longer schema properties. The production boot refusal that required
+  `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (and its break-glass override) is deleted. A leftover value only logs one
+  start-up warning in the API and the Worker, naming the variables and never their values
+  (`environment/retired-second-factor-settings.ts`). `LoginSecondFactorPolicyService.requirementFor`: an enrolled
+  account is always challenged; otherwise set-up is forced only while the organisation's own "Require two-factor"
+  switch is on; otherwise nothing. Mobile sign-ins follow the same rule (the "exempt" policy is gone). The admin
+  bootstrap no longer refuses to create the first administrator when the enforcement flag is off. The admin panel no
+  longer lists the retired switches. Twenty: two-factor is optional per user, and a workspace can enforce it
+  (`isTwoFactorAuthenticationEnforced`); it has no server-wide switch either.
+- **Compose and gate (not in this PR).** The production and external-db compose files still pass the five variables,
+  and the owner-login compose gate still requires `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`. The server ignores them
+  (one warning per start). PR 7b (tw-be/pr7b-retire-mfa-enforce-env, draft, owner question H102) removes them and the
+  gate rule.
+- **R.4, platform-admin rights.** `POST`/`DELETE /admin/platform-admins/:userId` now take `{ reason, code }`.
+  `PlatformAdminService.grant`/`revoke` (layer 2, so a direct call is held to it too) call
+  `StepUpReauthService.assertFreshCurrentCode`:
+  - an actor without two-factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` ("Set up two-factor authentication on your own
+    account to manage platform admins.");
+  - no code → 403 `STEP_UP_MFA_REQUIRED` ("Enter your two-factor authentication code to manage platform admins.");
+  - a wrong or already-used step → 403 `STEP_UP_MFA_INVALID`;
+  - only a TOTP code counts (no backup or recovery code), burned in its own transaction under the per-user factor
+    bucket; every refusal is audited `auth.step_up_failed` with its reason.
+  The 300 s re-authentication window ('platform.admin.grant' / 'platform.admin.revoke') no longer counts, and the two
+  names left `STEP_UP_ACTIONS`. The order is: Admin Inspect refused, the actor is an active admin, a reason, never
+  yourself (revoke), then the code, then the locked transaction, so the cheaper refusals spend no code. Twenty:
+  `admin-panel-server-admin.service.ts:74-86` (`updateServerAdminAccess` → `assertFreshStepUpAuthenticationOrThrow`),
+  with the same two messages. Deliberate difference: Twenty skips the check when NODE_ENV is development; Crewflow never
+  does. Crewflow has no separate impersonation right (Admin Inspect is part of being a platform admin), so this one
+  check covers both "admin or impersonation rights" of R.4.
+- **Actor → action → consequence closed:** a hijacked platform-admin session (cookie or token theft) used to be able
+  to grant platform admin to an attacker-controlled account within 300 s of any re-authentication. It now also needs
+  the admin's authenticator, and an admin without one cannot grant or remove admins at all.
+
+```
+SECURITY TRADE-OFF
+Decision:   Two-factor is optional for platform administrators (owner rules R.1, 26 Dec 21:00, "like Twenty"). The
+            production boot refusal that forced AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true is removed.
+Reason:     The owner's rule: two-factor is optional for everyone, platform admins included; the only requirement is
+            an organisation's own switch. Twenty works the same way.
+Risk:       A platform administrator can sign in to the admin panel with a password (or SSO) alone. A phished or
+            reused password then opens every admin-panel read and the window-step-up actions (organisation suspension,
+            SMTP and maintenance settings, queue actions, Admin Inspect of any user) without a second factor. Before,
+            production refused to boot unless platform admins were forced to enrol.
+Mitigation: Granting or removing platform admin needs the actor's own fresh code and two-factor (R.4, H100 (a)), so
+            a password-only admin cannot create more admins; the window step-ups still need a password, SSO
+            re-authentication or a fresh sign-in, plus the code when the admin is enrolled; Twenty's sign-in limits;
+            argon2id; every admin action is audited with a reason; Admin Inspect is read-only and time-boxed; a platform
+            admin's session class is 24 h; an organisation can still require two-factor for its own members, and an
+            enrolled admin is always challenged.
+Reversal:   restore the requirement in LoginSecondFactorPolicyService.requirementFor for platform administrators (a
+            code change; the retired variables stay unread), or ask platform admins to turn on their organisation's
+            "Require two-factor" switch.
+```
+
+- **SQL:** none. No migration, no RLS or grant change.
+- **Tests:**
+  - unit: `login-second-factor-policy.service.spec.ts` (enrolled → verify; switch on → enroll; otherwise none; no env);
+    `retired-second-factor-settings.spec.ts` and `mfa-env.validation.spec.ts` (a retired name never refuses, production
+    included; the warning names variables, never values); `admin-config-mfa-tone.spec.ts`; the bootstrap spec (no
+    two-factor precondition); `platform-admin-fresh-code.spec.ts` (the fresh-code proof with Twenty's wording, no
+    window, nothing written on refusal, the cheaper refusals spend no code);
+  - integration: `admin-panel-followup` (grant and revoke with a fresh code; no code, the old window, a wrong code and a
+    replayed code are refused; an admin without two-factor is refused even after an SSO re-authentication; the service
+    refuses a direct call without a code; the two-admin race with codes), `lane-d-step-up-adoption` (a full step-up of
+    the session is no substitute for the code), `settings-abuse-cases`, `platform-admin-force-rls`,
+    `platform-admin-promotion-sessions`, `p1d-security-versions`, `admin-inspect-read-only`,
+    `audit-log-cross-organisation-identity` (all through the shared `helpers/fresh-totp.ts`); `lane-d-mobile-mfa` and
+    `mfa-totp-wave4` (the organisation switch is the only requirement, on mobile too); the bootstrap-at-boot specs (the
+    first administrator is created with two-factor off and signs in with a password).

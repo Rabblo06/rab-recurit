@@ -48,6 +48,7 @@ import {
 import { SHIFT_STATEMENT_QUEUE_NAME, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { boundedPublish, createQueueProducerConnection, QUEUE_PRODUCER_REDIS_OPTIONS } from '@rab/server/engine/worker-shared/queue-producer-connection';
 import { maskRedisSecrets, QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl, redisProductionWarnings } from '@rab/server/engine/worker-shared/redis-connection-profiles';
+import { retiredSecondFactorSettingsWarning } from '@rab/server/engine/core-modules/environment/retired-second-factor-settings';
 import { parseWorkerShutdownTimeoutMs, WORKER_SHUTDOWN_HARD_EXIT_MARGIN_MS } from '@rab/server/engine/worker-shared/worker-shutdown-timeout.contract';
 import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
@@ -349,6 +350,9 @@ async function bootstrap(): Promise<void> {
   const logger = new NestLogger('RabWorker');
   // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a short password warns.
   for (const warning of redisProductionWarnings(process.env)) logger.warn(warning);
+  // Owner rules R.1 (26 Dec): a retired server-wide second-factor switch still set is a warning, never a refusal.
+  const retiredSecondFactorWarning = retiredSecondFactorSettingsWarning(process.env);
+  if (retiredSecondFactorWarning) logger.warn(retiredSecondFactorWarning);
 
   // Trimmed like queueRedisUrl() trims, so a trailing newline in a secret file never looks like a separate queue Redis.
   const redisUrl = process.env.REDIS_URL?.trim();

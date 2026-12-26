@@ -8,7 +8,6 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
 import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
-import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
 import { MfaLoginService } from './mfa-login.service';
 import { MfaManagementService } from './mfa-management.service';
@@ -78,7 +77,6 @@ function harness(o: { switchOn?: boolean; switchOnInTx?: boolean; factorOn?: boo
     tenantContext,
     factors as unknown as MfaFactorService,
     stepUp as unknown as StepUpReauthService,
-    {} as LoginSecondFactorPolicyService,
     {} as MfaLoginService,
     audit as unknown as AuditService,
     refreshTokens as unknown as RefreshTokenService,

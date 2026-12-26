@@ -1,6 +1,5 @@
 import { HttpException, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 
-import { EnvironmentService } from '../../../../engine/core-modules/environment/environment.service';
 import {
   PlatformAdminBootstrapError,
   PlatformAdminBootstrapResult,
@@ -12,7 +11,6 @@ import {
 export type PlatformAdminBootOutcome =
   | 'NOT_CONFIGURED'
   | 'REFUSED_PASSWORD_SET'
-  | 'REFUSED_MFA_NOT_ENFORCED'
   | 'ALREADY_ATTEMPTED'
   | PlatformAdminBootstrapResult['outcome']
   | 'FAILED';
@@ -26,8 +24,6 @@ export const PLATFORM_ADMIN_BOOT_LOG = {
     'BOOTSTRAP_ADMIN_PASSWORD is set: refused. The first platform administrator is created without a password and activates through an emailed, expiring link. Remove BOOTSTRAP_ADMIN_PASSWORD; nothing was done.',
   created: (expiresAt: Date) =>
     `First platform administrator created from BOOTSTRAP_ADMIN_EMAIL, pending activation. One activation email is queued to that address only; the link expires at ${expiresAt.toISOString()}. Remove BOOTSTRAP_ADMIN_EMAIL from rab-api once the administrator has signed in.`,
-  mfaNotEnforced:
-    'BOOTSTRAP_ADMIN_EMAIL is set but AUTH_MFA_ENFORCE_PLATFORM_ADMIN is not true: refusing to create a platform admin without enforced MFA. Set AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true and redeploy. Nothing was done and no email was sent.',
   grantedExisting:
     'First platform administrator granted to the existing active, email-verified manager account matching BOOTSTRAP_ADMIN_EMAIL. No activation email was sent (that account already signs in with its own password); its existing sessions were ended. Remove BOOTSTRAP_ADMIN_EMAIL from rab-api.',
   existingUnverified:
@@ -82,8 +78,9 @@ export function platformAdminBootFailureReason(error: unknown): PlatformAdminBoo
  *   - Not set: does nothing, logs nothing.
  *   - `BOOTSTRAP_ADMIN_PASSWORD` set: refused and nothing is done (the API's in-process runtime guard and api-prestart.sh
  *     already refuse to start with it; this is the service-level copy of that rule).
- *   - AUTH_MFA_ENFORCE_PLATFORM_ADMIN not true: refused before anything runs (security review of #264, F1), so the admin this
- *     path creates is always made to enrol MFA at first sign-in.
+ *   - Owner rules R.1 (26 Dec): two-factor is optional for platform administrators too, like Twenty, so the boot no longer
+ *     requires AUTH_MFA_ENFORCE_PLATFORM_ADMIN (retired). The created administrator may set two-factor up from their
+ *     profile; nothing forces it (SECURITY TRADE-OFF in THREAT-MODEL.md, owner rules R.1).
  *   - An existing account matching the email is granted only when it is ACTIVE, email-verified and manager-tier (F2/F3);
  *     otherwise refused and rolled back. The CLI keeps its own rule.
  *   - An existing admin that never activated and whose link expired gets a distinct line (F5); nothing is re-sent.
@@ -104,10 +101,7 @@ export class PlatformAdminBootstrapOnBoot implements OnApplicationBootstrap {
   private readonly logger = new Logger('PlatformAdminBootstrap');
   private attempted = false;
 
-  constructor(
-    private readonly bootstrap: PlatformAdminBootstrapService,
-    private readonly env: EnvironmentService,
-  ) {}
+  constructor(private readonly bootstrap: PlatformAdminBootstrapService) {}
 
   async onApplicationBootstrap(): Promise<void> {
     await this.runOnce(process.env);
@@ -124,14 +118,6 @@ export class PlatformAdminBootstrapOnBoot implements OnApplicationBootstrap {
       this.logger.error(PLATFORM_ADMIN_BOOT_LOG.passwordRefused);
       return 'REFUSED_PASSWORD_SET';
     }
-    // Security review of #264, F1: the boot path only ever creates a platform admin that MUST enrol MFA at first sign-in.
-    // LoginSecondFactorPolicyService answers 'enroll' for a platform admin without a factor only when this switch is true
-    // (default false), so with it off the boot refuses before anything runs: no transaction, no write, no email.
-    if (this.env.get('AUTH_MFA_ENFORCE_PLATFORM_ADMIN') !== true) {
-      this.logger.error(PLATFORM_ADMIN_BOOT_LOG.mfaNotEnforced);
-      return 'REFUSED_MFA_NOT_ENFORCED';
-    }
-
     let result: PlatformAdminBootstrapResult;
     try {
       result = await this.bootstrap.run(input, {

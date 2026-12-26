@@ -17,6 +17,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { Organisation, Role } from '../../modules/identity/entities';
 import { RoleService } from '../../modules/identity/services/role.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -281,17 +282,18 @@ describeIfDb('P1D security versions (integration)', () => {
     it('grant then revoke each bump the TARGET\'s platformAdminVersion, and a never-granted user reads 0', async () => {
       const { managers } = await factory.createOrganisationWithManagers(2, { permissions: 'production', firstIsPlatformAdmin: true });
       const [admin, target] = managers;
-      // Admin panel follow-up (B3): grant/revoke need a reason and a fresh step-up of the actor's REAL session.
-      const actorCtx = await factory.signedInContext(admin!);
+      // Owner rules R.4 (H100 (a)): grant/revoke need a reason and the actor's own fresh authenticator code.
+      const totp = new FreshTotpCodes(app, factory);
+      const { ctx: actorCtx } = await totp.enrol(admin!);
 
       const neverGranted = await readVectorFor(target!);
       expect(neverGranted.platformAdminVersion).toBe(0);
 
-      await platformAdminService.grant(actorCtx, target!.userId, { reason: 'p1d grant test' });
+      await platformAdminService.grant(actorCtx, target!.userId, { reason: 'p1d grant test', code: await totp.code(admin!) });
       const afterGrant = await readVectorFor(target!);
       expect(afterGrant.platformAdminVersion).toBeGreaterThan(neverGranted.platformAdminVersion);
 
-      await platformAdminService.revoke(actorCtx, target!.userId, { reason: 'p1d revoke test' });
+      await platformAdminService.revoke(actorCtx, target!.userId, { reason: 'p1d revoke test', code: await totp.code(admin!) });
       const afterRevoke = await readVectorFor(target!);
       expect(afterRevoke.platformAdminVersion).toBeGreaterThan(afterGrant.platformAdminVersion);
     });

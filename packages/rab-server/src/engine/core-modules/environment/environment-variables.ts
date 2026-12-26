@@ -1411,8 +1411,7 @@ export class EnvironmentVariables {
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────
-  // Every enforcement switch defaults OFF (owner decision: nobody already signed in may be locked out by a deploy).
-  // Enrolment is available to every web user regardless; a user who HAS enrolled is always challenged on web sign-in
+  // Two-factor is optional for everyone (owner rules R.1); only an organisation's own switch requires it. Enrolment is available to every web user regardless; a user who HAS enrolled is always challenged on web sign-in
   // (no flag can downgrade an enrolled account to password-only on web).
 
   /** Whether NEW enrolments may start (`/auth/mfa/enrolment/*`). Never affects users who already enrolled: they are still challenged. */
@@ -1422,52 +1421,10 @@ export class EnvironmentVariables {
   @IsBoolean()
   AUTH_MFA_ENROLMENT_ENABLED: boolean = true;
 
-  /** Require a second factor (enrolment at next sign-in if missing) for platform administrators. */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: boolean = false;
-
-  /** Require a second factor for the organisation owner (role `ceo`). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_ORGANISATION_OWNER: boolean = false;
-
-  /** Require a second factor for the organisation's current Initial Manager (manager_profile.is_initial_manager). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_INITIAL_MANAGER: boolean = false;
-
-  /** Require a second factor for every other web-console user (managers, custom workspace roles, org admins). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_OTHER_WEB_USERS: boolean = false;
-
-  /**
-   * Break-glass only (owner decision 2 + review of #327): production refuses to boot with AUTH_MFA_ENFORCE_PLATFORM_ADMIN
-   * off unless this holds a written reason (at least 20 characters; platform-admin-mfa-production.ts). The API logs it and
-   * sends a critical audit event at every start while it is active. It does not turn enforcement off by itself.
-   */
-  @IsOptional()
-  @IsString()
-  @MaxLength(500)
-  AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE?: string;
-
-  /**
-   * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile
-   * apps have no second-factor screen yet. `require`: an ENROLLED user (or an enforced role) is challenged on mobile too,
-   * which a mobile client without MFA support cannot complete. See WAVE4_LANE_MFA_REPORT.md (security trade-off).
-   */
-  @IsOptional()
-  @IsIn(['exempt', 'require'])
-  AUTH_MFA_MOBILE_POLICY: 'exempt' | 'require' = 'exempt';
+  // Owner rules R.1 (26 Dec): AUTH_MFA_ENFORCE_PLATFORM_ADMIN, _ORGANISATION_OWNER, _INITIAL_MANAGER, _OTHER_WEB_USERS,
+  // AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE and AUTH_MFA_MOBILE_POLICY are retired (two-factor is optional for everyone;
+  // an organisation requires it with its own switch). A value still set only logs a start-up warning
+  // (retired-second-factor-settings.ts).
 
   /** Lifetime of a pending sign-in second-factor challenge (single use). */
   @IsOptional()
@@ -1513,8 +1470,8 @@ export class EnvironmentVariables {
   AUTH_STEP_UP_WINDOW_SECONDS: number = 300;
 
   /**
-   * `false` (default): the pre-existing password-only step-up actions (platform-admin grant/revoke, organisation
-   * suspend/reactivate, user deletion, email change) keep accepting the password alone, because their dialogs have no
+   * `false` (default): the pre-existing password-only step-up actions (organisation suspend/reactivate, user deletion,
+   * email change; platform-admin grant/revoke left this group with owner rules R.4 and always need a fresh code) keep accepting the password alone, because their dialogs have no
    * code field yet. `true`: an actor who has enrolled must also present a code (inline `mfaCode`, or a recent
    * `/auth/step-up`). MFA management itself ALWAYS requires password + code, independent of this flag.
    */

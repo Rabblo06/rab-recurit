@@ -19,6 +19,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { WORKER_SCHEDULER_STATUS_KEY } from '../../engine/worker-shared/heartbeat.constants';
 import { OrganisationOnboardingService } from '../../modules/manager/services/organisation-onboarding.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -27,9 +28,10 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * Admin panel follow-up release (owner-approved 2026-10-25), real PostgreSQL + Redis:
  *  - T1: maintenance mode, organisation reactivation, CEO-invite resend and HTTP email replay REQUIRE a reason
  *    (trimmed, 3–500) — 400 at the DTO and again in the service (layer 2, no DTO on a direct call);
- *  - B3: platform-admin grant/revoke need a reason, a recent step-up of THIS session (an SSO re-authentication grant
- *    works: an admin without a password can act), never yourself (409), never the last active admin (409) — and two
- *    admins revoking each other at the same moment leave one admin (advisory lock, deterministic race below);
+ *  - B3: platform-admin grant/revoke need a reason, the actor's own FRESH authenticator code in the request (owner
+ *    rules R.4, H100 (a), like Twenty: an admin without two-factor is refused, and no re-authentication window counts),
+ *    never yourself (409), never the last active admin (409) — and two admins revoking each other at the same moment
+ *    leave one admin (advisory lock, deterministic race below);
  *  - suspension moved to the same step-up pattern (no inline password);
  *  - the Health chart's metrics endpoint: bounds, "no data" honesty, real BullMQ metrics from a real Worker, no job data.
  */
@@ -53,6 +55,7 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
   let authRedis: AuthCacheRedisClientProvider;
   let stepUp: StepUpReauthService;
   let platformAdmin: PlatformAdminService;
+  let totp: FreshTotpCodes;
   const http = () => request(app.getHttpServer());
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
   const sidOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
@@ -90,6 +93,7 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
     stepUp = moduleRef.get(StepUpReauthService);
     platformAdmin = moduleRef.get(PlatformAdminService);
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: owner, tenantContext: moduleRef.get(TenantContextService), passwordHashing: moduleRef.get(PasswordHashingService) });
+    totp = new FreshTotpCodes(app, factory);
     admin = await newAdmin('apfu-admin');
     nonAdmin = await newUser('apfu-nonadmin');
   });
@@ -176,52 +180,85 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
 
   // ------------------------------------------------------------------------------------------------ B3 platform admins
   describe('B3: platform-admin grant / revoke', () => {
-    it('grant: reason + recent step-up; the target is signed out everywhere; the reason is audited; a legacy password body is a 400', async () => {
+    it('grant: reason + the actor\'s fresh code; the target is signed out everywhere; the reason is audited; a legacy password body is a 400', async () => {
+      const actor = await newAdmin('apfu-grant-actor');
+      const { token } = await totp.enrol(actor);
       const target = await newUser('apfu-grant');
       const targetToken = await freshToken(target);
-      const token = await freshToken(admin);
-      expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ currentPassword: admin.password })).status).toBe(400);
+      expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ currentPassword: actor.password })).status).toBe(400);
       expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({})).status).toBe(400);
-      expect((await http().post(`/rest/v1/admin/platform-admins/${randomUUID()}`).set(bearer(token)).send({ reason: 'unknown target' })).status).toBe(404);
+      expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'too long code', code: '1'.repeat(33) })).status).toBe(400);
+      expect((await http().post(`/rest/v1/admin/platform-admins/${randomUUID()}`).set(bearer(token)).send({ reason: 'unknown target', code: await totp.code(actor) })).status).toBe(404);
 
-      const res = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'New on-call engineer' });
+      const res = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'New on-call engineer', code: await totp.code(actor) });
       expect(res.status).toBe(201);
       expect(res.body).toMatchObject({ granted: true });
       expect(res.body.revokedSessions).toBeGreaterThanOrEqual(1);
       expect((await http().get('/rest/v1/auth/me').set(bearer(targetToken))).status).toBe(401);
       expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [target.userId]))[0].n).toBe(0);
       const [audit] = await auditOf('platform_admin.granted', target.userId);
-      expect(audit).toMatchObject({ organisation_id: admin.organisationId, actor_user_id: admin.userId });
+      expect(audit).toMatchObject({ organisation_id: actor.organisationId, actor_user_id: actor.userId });
       expect(audit.metadata).toMatchObject({ reason: 'New on-call engineer' });
     });
 
-    it('a STALE session cannot grant or revoke (403 STEP_UP_REQUIRED with the action name); an SSO-only proof (re-authentication grant) can', async () => {
-      const target = await newUser('apfu-sso');
-      const token = await staleToken(admin);
-      const grant = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'stale attempt' });
-      expect(grant.status).toBe(403);
-      expect(grant.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: false });
-      expect(await isActiveAdmin(target.userId)).toBe(false);
-      await stepUp.recordSsoReauthGrant(sha256(sidOf(token)), admin.userId);
-      expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'SSO admin grants' })).status).toBe(201);
+    it('R.4 (H100 (a)): no code, a wrong code or a replayed code is refused, and so is an admin without two-factor even with a fresh re-authentication; nothing changes', async () => {
+      const actor = await newAdmin('apfu-code-actor');
+      const { token } = await totp.enrol(actor);
+      const target = await newUser('apfu-code');
+      const grant = (body: Record<string, unknown>, as = token) => http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(as)).send(body);
+
+      const missing = await grant({ reason: 'no code' });
+      expect(missing.status).toBe(403);
+      expect(missing.body).toMatchObject({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter your two-factor authentication code to manage platform admins.' });
+      // A recent step-up of this session is not a substitute any more (it used to be the whole check).
+      await stepUp.recordSsoReauthGrant(sha256(sidOf(token)), actor.userId);
+      expect((await grant({ reason: 'window only' })).body.code).toBe('STEP_UP_MFA_REQUIRED');
+      const wrong = await grant({ reason: 'wrong code', code: '000000' });
+      expect(wrong.status).toBe(403);
+      expect(wrong.body.code).toBe('STEP_UP_MFA_INVALID');
+      expect((await grant({ reason: 'first use', code: await totp.code(actor) })).status).toBe(201);
+      expect(await isActiveAdmin(target.userId)).toBe(true);
+      // The same code again (revoke this time): refused, the target stays an admin.
+      const replay = await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'replayed code', code: totp.replayed(actor) });
+      expect(replay.status).toBe(403);
+      expect(replay.body.code).toBe('STEP_UP_MFA_INVALID');
       expect(await isActiveAdmin(target.userId)).toBe(true);
 
-      const stale = await staleToken(admin);
-      const revoke = await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(stale)).send({ reason: 'stale attempt' });
-      expect(revoke.status).toBe(403);
-      expect(revoke.body.code).toBe('STEP_UP_REQUIRED');
+      // An admin WITHOUT two-factor: refused for grant and revoke, whatever else it proved.
+      const plain = await newAdmin('apfu-code-plain');
+      const plainToken = await freshToken(plain);
+      await stepUp.recordSsoReauthGrant(sha256(sidOf(plainToken)), plain.userId);
+      for (const res of [
+        await http().post(`/rest/v1/admin/platform-admins/${(await newUser('apfu-code-v')).userId}`).set(bearer(plainToken)).send({ reason: 'not enrolled', code: '123456' }),
+        await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(plainToken)).send({ reason: 'not enrolled' }),
+      ]) {
+        expect(res.status).toBe(403);
+        expect(res.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message: 'Set up two-factor authentication on your own account to manage platform admins.' });
+      }
       expect(await isActiveAdmin(target.userId)).toBe(true);
-      const actions = await owner.query(
-        `SELECT DISTINCT metadata->>'action' AS action FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' LIKE 'platform.admin.%'`,
-        [admin.userId],
-      );
-      expect(actions.map((a: { action: string }) => a.action).sort()).toEqual(['platform.admin.grant', 'platform.admin.revoke']);
+      const reasons = async (userId: string) =>
+        (await owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' ORDER BY created_at`, [userId])).map(
+          (r: { reason: string }) => r.reason,
+        );
+      expect(await reasons(actor.userId)).toEqual(['mfa_code_missing', 'mfa_code_missing', 'mfa_code', 'mfa_code']);
+      expect(await reasons(plain.userId)).toEqual(['mfa_enrolment_required', 'mfa_enrolment_required']);
 
-      const ok = await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(await freshToken(admin))).send({ reason: 'Rotation ended' });
+      const ok = await http().delete(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(token)).send({ reason: 'Rotation ended', code: await totp.code(actor) });
       expect(ok.status).toBe(200);
       expect(ok.body).toEqual({ revoked: true });
       const [audit] = await auditOf('platform_admin.revoked', target.userId);
       expect(audit.metadata).toMatchObject({ reason: 'Rotation ended' });
+    });
+
+    it('layer 2: the service itself requires the code (a direct call with no DTO and no guard)', async () => {
+      const actor = await newAdmin('apfu-l2-code');
+      const { ctx } = await totp.enrol(actor);
+      const target = await newUser('apfu-l2-code-t');
+      await expect(platformAdmin.grant(ctx, target.userId, { reason: 'direct call' })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'STEP_UP_MFA_REQUIRED' }) });
+      expect(await isActiveAdmin(target.userId)).toBe(false);
+      expect(await platformAdmin.grant(ctx, target.userId, { reason: 'direct call', code: await totp.code(actor) })).toMatchObject({ granted: true });
+      await expect(platformAdmin.revoke(ctx, target.userId, { reason: 'direct call', code: totp.replayed(actor) })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'STEP_UP_MFA_INVALID' }) });
+      expect(await platformAdmin.revoke(ctx, target.userId, { reason: 'direct call', code: await totp.code(actor) })).toEqual({ revoked: true });
     });
 
     it('ABUSE: removing yourself is refused (409 PLATFORM_ADMIN_SELF_REMOVAL) over HTTP and in the service; nothing changes', async () => {
@@ -247,8 +284,10 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
       // on this disposable database is set aside and restored in `finally`.
       const others: Array<{ user_id: string }> = await owner.query(`SELECT user_id FROM core.platform_admin WHERE revoked_at IS NULL AND user_id <> ALL($1::uuid[])`, [[a.userId, b.userId]]);
       const ids = others.map((o) => o.user_id);
-      const tokenA = await freshToken(a);
-      const tokenB = await freshToken(b);
+      const { token: tokenA } = await totp.enrol(a);
+      const { token: tokenB } = await totp.enrol(b);
+      const codeA = await totp.code(a);
+      const codeB = await totp.code(b);
       const holder = owner.createQueryRunner();
       await holder.connect();
       try {
@@ -257,8 +296,8 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
         await holder.startTransaction();
         await holder.query('SELECT pg_advisory_xact_lock($1::bigint)', [PLATFORM_ADMIN_MEMBERSHIP_LOCK]);
         const pending = Promise.all([
-          http().delete(`/rest/v1/admin/platform-admins/${b.userId}`).set(bearer(tokenA)).send({ reason: 'race A removes B' }),
-          http().delete(`/rest/v1/admin/platform-admins/${a.userId}`).set(bearer(tokenB)).send({ reason: 'race B removes A' }),
+          http().delete(`/rest/v1/admin/platform-admins/${b.userId}`).set(bearer(tokenA)).send({ reason: 'race A removes B', code: codeA }),
+          http().delete(`/rest/v1/admin/platform-admins/${a.userId}`).set(bearer(tokenB)).send({ reason: 'race B removes A', code: codeB }),
         ]);
         const deadline = Date.now() + 30_000;
         for (;;) {

@@ -24,6 +24,7 @@ import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/ser
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -127,6 +128,15 @@ describeIfDb('settings abuse cases (integration)', () => {
     async function bootstrapAdmin(userId: string): Promise<void> {
       await adminDataSource.manager.query(`INSERT INTO core.platform_admin (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [userId]);
     }
+    /**
+     * Owner rules R.4 (H100 (a)): grant/revoke need the actor's own fresh authenticator code, so an acting admin enrols
+     * with the session it holds (which stays signed in) and sends `code` with every change.
+     */
+    let totpCodes: FreshTotpCodes | undefined;
+    const totp = () => (totpCodes ??= new FreshTotpCodes(app, factory));
+    async function enrolActing(userId: string, token: string): Promise<void> {
+      await totp().enrolSession({ userId, password: factory.testPassword }, token);
+    }
 
     it('an existing platform admin can grant another user platform_admin status; the target gains access on its next sign-in (CF-07)', async () => {
       const { userId: adminUserId, email: adminEmail } = await seedOrgWithFullyPermissionedUser();
@@ -139,11 +149,12 @@ describeIfDb('settings abuse cases (integration)', () => {
       const before = await request(app.getHttpServer()).get('/rest/v1/admin/general').set('Authorization', `Bearer ${targetToken}`);
       expect(before.status).toBe(403);
 
-      // Admin panel follow-up (B3): a reason, and a fresh step-up of this session (the fresh sign-in counts) — no password.
+      // A reason and the actor's own fresh authenticator code (R.4) — no password.
+      await enrolActing(adminUserId, adminToken);
       const grantRes = await request(app.getHttpServer())
         .post(`/rest/v1/admin/platform-admins/${target.userId}`)
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ reason: 'settings abuse grant' });
+        .send({ reason: 'settings abuse grant', code: await totp().code({ userId: adminUserId }) });
       expect(grantRes.status).toBe(201);
       expect(grantRes.body.granted).toBe(true);
 
@@ -181,10 +192,11 @@ describeIfDb('settings abuse cases (integration)', () => {
       await bootstrapAdmin(secondAdminUserId);
       const secondAdminToken = await login(secondAdminEmail);
 
+      await enrolActing(adminUserId, adminToken);
       const revokeRes = await request(app.getHttpServer())
         .delete(`/rest/v1/admin/platform-admins/${secondAdminUserId}`)
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ reason: 'settings abuse revoke' });
+        .send({ reason: 'settings abuse revoke', code: await totp().code({ userId: adminUserId }) });
       expect(revokeRes.status).toBe(200);
       expect(revokeRes.body.revoked).toBe(true);
 
@@ -205,7 +217,11 @@ describeIfDb('settings abuse cases (integration)', () => {
       const { userId: secondAdminUserId, email: secondAdminEmail } = await seedOrgWithFullyPermissionedUser();
       await bootstrapAdmin(secondAdminUserId);
       const secondAdminToken = await login(secondAdminEmail);
-      const demoted = await request(app.getHttpServer()).delete(`/rest/v1/admin/platform-admins/${adminUserId}`).set('Authorization', `Bearer ${secondAdminToken}`).send({ reason: 'demote for re-grant test' });
+      await enrolActing(secondAdminUserId, secondAdminToken);
+      const demoted = await request(app.getHttpServer())
+        .delete(`/rest/v1/admin/platform-admins/${adminUserId}`)
+        .set('Authorization', `Bearer ${secondAdminToken}`)
+        .send({ reason: 'demote for re-grant test', code: await totp().code({ userId: secondAdminUserId }) });
       expect(demoted.status).toBe(200);
       expect(demoted.body.revoked).toBe(true);
 
@@ -215,7 +231,7 @@ describeIfDb('settings abuse cases (integration)', () => {
       const regrant = await request(app.getHttpServer())
         .post(`/rest/v1/admin/platform-admins/${adminUserId}`)
         .set('Authorization', `Bearer ${secondAdminToken}`)
-        .send({ reason: 'settings abuse re-grant' });
+        .send({ reason: 'settings abuse re-grant', code: await totp().code({ userId: secondAdminUserId }) });
       expect(regrant.status).toBe(201);
       expect(regrant.body.granted).toBe(true);
 
@@ -230,40 +246,36 @@ describeIfDb('settings abuse cases (integration)', () => {
       await bootstrapAdmin(adminUserId);
       const adminToken = await login(adminEmail);
 
+      await enrolActing(adminUserId, adminToken);
       const res = await request(app.getHttpServer())
         .post(`/rest/v1/admin/platform-admins/${adminUserId}`)
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ reason: 'idempotent re-grant' });
+        .send({ reason: 'idempotent re-grant', code: await totp().code({ userId: adminUserId }) });
       expect(res.status).toBe(201);
       expect(res.body.granted).toBe(false); // already active — no row change, not an error
     });
 
-    it('P2.8 / B3 — an active admin\'s OWN valid but STALE session cannot grant platform_admin, and a wrong-password step-up earns nothing (403, target untouched)', async () => {
+    it('P2.8 / B3 / R.4 — an active admin\'s OWN valid session cannot grant platform_admin without its fresh code, stale or not, and a wrong code earns nothing (403, target untouched)', async () => {
       const { userId: adminUserId, email: adminEmail } = await seedOrgWithFullyPermissionedUser();
       await bootstrapAdmin(adminUserId);
       const adminToken = await login(adminEmail);
+      await enrolActing(adminUserId, adminToken);
       const target = await seedOrgWithFullyPermissionedUser();
-      // The session is older than the step-up window: its sign-in grant has expired (= removed).
+      const grant = (body: Record<string, unknown>) => request(app.getHttpServer()).post(`/rest/v1/admin/platform-admins/${target.userId}`).set('Authorization', `Bearer ${adminToken}`).send(body);
+
+      // Fresh session (its sign-in grant is still live): no code, refused.
+      const fresh = await grant({ reason: 'fresh session, no code' });
+      expect(fresh.status).toBe(403);
+      expect(fresh.body.code).toBe('STEP_UP_MFA_REQUIRED');
+      // The same session made stale (its sign-in grant removed): still the code that is asked for, nothing else.
       const sid = (JSON.parse(Buffer.from(adminToken.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
       await app.get(AuthCacheRedisClientProvider).client.del(`crewflow:test:step-up:${createHash('sha256').update(sid).digest('hex')}`);
-
-      const res = await request(app.getHttpServer())
-        .post(`/rest/v1/admin/platform-admins/${target.userId}`)
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send({ reason: 'stale session attempt' });
-      expect(res.status).toBe(403);
-      expect(res.body.code).toBe('STEP_UP_REQUIRED');
-      const wrong = await request(app.getHttpServer())
-        .post('/rest/v1/auth/step-up')
-        .set('Authorization', `Bearer ${adminToken}`)
-        .set('Origin', 'http://localhost:5173')
-        .send({ currentPassword: 'definitely-not-the-real-password' });
+      const stale = await grant({ reason: 'stale session attempt' });
+      expect(stale.status).toBe(403);
+      expect(stale.body.code).toBe('STEP_UP_MFA_REQUIRED');
+      const wrong = await grant({ reason: 'after a wrong code', code: '000000' });
       expect(wrong.status).toBe(403);
-      const again = await request(app.getHttpServer())
-        .post(`/rest/v1/admin/platform-admins/${target.userId}`)
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send({ reason: 'after a wrong password' });
-      expect(again.status).toBe(403);
+      expect(wrong.body.code).toBe('STEP_UP_MFA_INVALID');
 
       const targetToken = await login(target.email);
       const stillBlocked = await request(app.getHttpServer()).get('/rest/v1/admin/general').set('Authorization', `Bearer ${targetToken}`);

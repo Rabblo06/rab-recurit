@@ -7,7 +7,6 @@ import { CommandModule } from '../../command/command.module';
 import { BootstrapAdminCommand } from '../../command/bootstrap-admin.command';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { AccountLifecycleService } from '../../engine/core-modules/auth/services/account-lifecycle.service';
-import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { coreDataSourceOptions } from '../../database/typeorm/core/core.datasource';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -48,13 +47,11 @@ describeIfDb('first platform admin at API boot (integration)', () => {
   let replicaB: DataSource; // crewflow_owner, a second pool
   let schemaApp: DataSource; // the schema role crewflow_app (may not run the bootstrap)
   let deps: readonly [AuditService, AccountLifecycleService, TenantContextService];
-  let env: EnvironmentService;
-  let mfaEnforced: boolean;
   let logs: { level: string; message: string }[];
   let allOutput: string[];
 
   function bootOn(dataSource: DataSource): PlatformAdminBootstrapOnBoot {
-    return new PlatformAdminBootstrapOnBoot(new PlatformAdminBootstrapService(dataSource, ...deps), env);
+    return new PlatformAdminBootstrapOnBoot(new PlatformAdminBootstrapService(dataSource, ...deps));
   }
 
   const mail = (local: string) => `${local}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}@${DOMAIN}`;
@@ -62,8 +59,6 @@ describeIfDb('first platform admin at API boot (integration)', () => {
   beforeAll(async () => {
     moduleRef = await Test.createTestingModule({ imports: [CommandModule] }).compile();
     deps = [moduleRef.get(AuditService), moduleRef.get(AccountLifecycleService), moduleRef.get(TenantContextService)] as const;
-    const realEnv = moduleRef.get(EnvironmentService);
-    env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN' ? mfaEnforced : realEnv.get(key as never)) } as unknown as EnvironmentService;
     admin = createAdminDataSource();
     await admin.initialize();
     replicaA = createCrewflowOwnerProbeDataSource();
@@ -91,7 +86,6 @@ describeIfDb('first platform admin at API boot (integration)', () => {
   });
 
   beforeEach(async () => {
-    mfaEnforced = true;
     logs = [];
     allOutput = [];
     for (const level of ['log', 'warn', 'error'] as const) {
@@ -134,17 +128,6 @@ describeIfDb('first platform admin at API boot (integration)', () => {
       }
     });
   }
-
-  it('DENIAL (F1): AUTH_MFA_ENFORCE_PLATFORM_ADMIN not true -> refused before anything runs: no admin, no user, no email', async () => {
-    mfaEnforced = false;
-    const since = await dbNow();
-    const slug = `boot-nomfa-${Date.now()}`;
-    expect(await bootOn(replicaA).runOnce({ BOOTSTRAP_ADMIN_EMAIL: mail('nomfa'), BOOTSTRAP_ADMIN_ORG_SLUG: slug })).toBe('REFUSED_MFA_NOT_ENFORCED');
-    expect(logs).toEqual([{ level: 'error', message: PLATFORM_ADMIN_BOOT_LOG.mfaNotEnforced }]);
-    expect(await platformAdmins()).toHaveLength(0);
-    expect(await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug])).toHaveLength(0);
-    expect(await outboxSince(since)).toHaveLength(0);
-  });
 
   it('fresh database: one INVITED admin with no password, ONE activation email to the configured address only, an audit entry; the token never reaches a log line or the audit metadata', async () => {
     const since = await dbNow();

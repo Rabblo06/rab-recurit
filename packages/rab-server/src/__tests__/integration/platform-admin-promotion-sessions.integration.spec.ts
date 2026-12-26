@@ -9,6 +9,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { PlatformAdminService } from '../../engine/core-modules/platform-admin/platform-admin.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { EnrolledContext, FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -30,6 +31,9 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
   let owner: DataSource;
   let factory: TestIdentityFactory;
   let platformAdmin: PlatformAdminService;
+  let actorToken: string;
+  let actorCtx: EnrolledContext;
+  let totp: FreshTotpCodes;
   let actor: TestIdentity;
 
   const me = (token: string) => request(app.getHttpServer()).get('/rest/v1/auth/me').set('Authorization', `Bearer ${token}`);
@@ -56,6 +60,10 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
     actor = (await factory.createOrganisationWithManagers(1, { permissions: 'production', firstIsPlatformAdmin: true, workspace: true, label: 'cf07a' })).managers[0]!;
+    // Owner rules R.4 (H100 (a)): every grant needs the actor's own fresh authenticator code, so the actor enrols once and
+    // acts from the session that enrolled.
+    totp = new FreshTotpCodes(app, factory);
+    ({ token: actorToken, ctx: actorCtx } = await totp.enrol(actor));
   });
 
   afterAll(async () => {
@@ -69,8 +77,8 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
     expect((await me(dormant)).status).toBe(200);
     expect(await lifetimeOfLatestSession(target.userId)).toBeGreaterThan(DAY_MS); // the long manager session class
 
-    // Admin panel follow-up (B3): a reason + a fresh step-up of the actor's real session (no inline password).
-    const { granted } = await platformAdmin.grant(await factory.signedInContext(actor), target.userId, { reason: 'cf07 promotion test' });
+    // A reason + the actor's own fresh authenticator code (R.4).
+    const { granted } = await platformAdmin.grant(actorCtx, target.userId, { reason: 'cf07 promotion test', code: await totp.code(actor) });
     expect(granted).toBe(true);
 
     expect((await me(dormant)).status).toBe(401);
@@ -88,16 +96,15 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
     const other = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'cf07c' })).managers[0]!;
     const dormant = await factory.login(other);
     expect((await me(dormant)).status).toBe(200);
-    await platformAdmin.grant(await factory.signedInContext(actor), other.userId, { reason: 'cf07 cross-org promotion test' });
+    await platformAdmin.grant(actorCtx, other.userId, { reason: 'cf07 cross-org promotion test', code: await totp.code(actor) });
     expect((await me(dormant)).status).toBe(401);
     const open = await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [other.userId]);
     expect(open[0].n).toBe(0);
   });
 
   it('a re-grant that changes nothing (already active) does not revoke the admin’s current session', async () => {
-    const token = await factory.login(actor);
-    const { granted } = await platformAdmin.grant(await factory.signedInContext(actor), actor.userId, { reason: 'cf07 no-op re-grant' });
+    const { granted } = await platformAdmin.grant(actorCtx, actor.userId, { reason: 'cf07 no-op re-grant', code: await totp.code(actor) });
     expect(granted).toBe(false);
-    expect((await me(token)).status).toBe(200);
+    expect((await me(actorToken)).status).toBe(200);
   });
 });

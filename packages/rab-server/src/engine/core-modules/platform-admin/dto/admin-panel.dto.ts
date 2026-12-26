@@ -25,6 +25,17 @@ export class AdminReasonDto {
   reason!: string;
 }
 
+/**
+ * Owner rules R.4 (H100 (a)): granting or removing platform admin needs a reason AND the actor's own fresh
+ * authenticator code. `code` is optional here so a missing one gets the step-up's own 403, not a generic 400.
+ */
+export class PlatformAdminChangeDto extends AdminReasonDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  code?: string;
+}
+
 export const ADMIN_USER_ROLE_FILTERS = ['ceo', 'org_admin', 'manager', 'venue_manager', 'staff', 'platform_admin'] as const;
 
 /** `GET /admin/users/search?q=` — empty = the most recent users; otherwise 3–200 characters (email, name prefix or user id). */

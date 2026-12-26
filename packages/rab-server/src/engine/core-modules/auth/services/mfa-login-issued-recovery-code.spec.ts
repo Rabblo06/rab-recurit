@@ -73,7 +73,7 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
   }
 }
 
-function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; bindThrowsOn?: 1 | 2; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
+function harness(opts: { orgRequires?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; bindThrowsOn?: 1 | 2; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
   // Who the transaction is bound as: the CEO check only sees the issuer's rows when bound as the issuer (as under RLS).
   let boundUser: string | null = null;
@@ -163,8 +163,8 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
     }),
     publish: jest.fn(),
   };
-  const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS' ? opts.envFlag === true : false) } as unknown as EnvironmentService;
-  const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), readForShare: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
+  const env = { get: () => false } as unknown as EnvironmentService;
+  const policy = new LoginSecondFactorPolicyService(tenantContext, { read: jest.fn(async () => opts.orgRequires === true), readForShare: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
   const authService = {
     completeChallengedLogin: jest.fn(async () => {
       if (opts.completeThrows) throw opts.completeThrows;
@@ -246,11 +246,11 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       expect(h.db().codes[0]!.usedAt).toBeNull();
     });
 
-    it('an AUTH_MFA_ENFORCE_* flag alone also arms the gate (superset: enrolment could follow)', async () => {
-      const h = harness({ envFlag: true, mobile: true });
+    it('R.1: with the switch off nothing could follow, so an old phone build redeems (two-factor is then simply off)', async () => {
+      const h = harness({ mobile: true });
       await h.issue(CODE);
-      expect((await h.verify(CODE)).body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
-      expect(h.db().factorOn).toBe(true);
+      expect((await h.verify(CODE, ['mfa-verify'])).status).toBe(200);
+      expect(h.db().factorOn).toBe(false);
     });
   });
 

@@ -26,8 +26,8 @@ const DOMAIN = 'boot-at-boot-app.example.test';
 
 /**
  * First platform administrator at API boot, end to end through the real HTTP app (security review of #264):
- *   - F1: with AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true (the boot path refuses without it), the admin it creates activates and
- *     then gets the MFA ENROLMENT challenge at sign-in, never a session.
+ *   - Owner rules R.1 (26 Dec; replaces F1): two-factor is optional for platform administrators too, so the admin the
+ *     boot creates activates and signs in with the password alone; two-factor is offered in their profile, not forced.
  *   - F2 (defence in depth): a tenant-side manager can never resend / cancel / delete the platform admin's account (404),
  *     whether it is the pending bootstrap admin or an existing account the boot granted.
  *   - F3: an existing staff-only email gets the named refusal; nothing is granted.
@@ -43,10 +43,10 @@ describeIfDb('first platform admin at API boot, through the HTTP app (integratio
   let env: EnvironmentService;
   let factory: TestIdentityFactory;
   const grantedUserIds: string[] = [];
-  const overrides: Partial<Record<keyof EnvironmentVariables, unknown>> = { AUTH_MFA_ENFORCE_PLATFORM_ADMIN: true };
+  const overrides: Partial<Record<keyof EnvironmentVariables, unknown>> = {};
   const http = () => request(app.getHttpServer());
   const mail = (local: string) => `${local}-${randomUUID().slice(0, 8)}@${DOMAIN}`;
-  const boot = () => new PlatformAdminBootstrapOnBoot(moduleRef.get(PlatformAdminBootstrapService), env);
+  const boot = () => new PlatformAdminBootstrapOnBoot(moduleRef.get(PlatformAdminBootstrapService));
   const loginWeb = (email: string, password: string) => http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email, password });
 
   async function accessToken(who: TestIdentity): Promise<string> {
@@ -103,7 +103,7 @@ describeIfDb('first platform admin at API boot, through the HTTP app (integratio
     await app?.close();
   });
 
-  it('F1: the boot-created admin activates, then sign-in returns the MFA ENROLMENT challenge, not a session', async () => {
+  it('R.1 (replaces F1): the boot-created admin activates, then signs in with the password alone (two-factor optional, like Twenty)', async () => {
     const email = mail('mfa');
     expect(await boot().runOnce({ BOOTSTRAP_ADMIN_EMAIL: email, BOOTSTRAP_ADMIN_ORG_SLUG: `boot-app-${randomUUID().slice(0, 8)}` })).toBe('CREATED_INVITED');
     const [{ user_id: adminId }] = await owner.query(`SELECT user_id FROM core.platform_admin WHERE revoked_at IS NULL`);
@@ -112,14 +112,10 @@ describeIfDb('first platform admin at API boot, through the HTTP app (integratio
     const activate = await http().post('/rest/v1/auth/activate-account').send({ token: await activationToken(adminId), newPassword: password });
     expect(activate.status).toBe(200);
 
-    const sessionsBefore = (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [adminId]))[0].n as number;
     const res = await loginWeb(email, password);
-    expect(res.status).toBe(409);
-    expect(res.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
-    expect(res.body.challengeToken).toMatch(/^mfc_/);
-    expect(res.body.accessToken).toBeUndefined();
-    expect(res.headers['set-cookie']).toBeUndefined();
-    expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [adminId]))[0].n).toBe(sessionsBefore);
+    expect(res.status).toBe(200);
+    expect(res.body.code).toBeUndefined();
+    expect(res.body.challengeToken).toBeUndefined();
   });
 
   it('F2 DENIAL: a tenant CEO cannot resend or cancel the PENDING bootstrap admin\'s invitation (404); no new invite, no email', async () => {

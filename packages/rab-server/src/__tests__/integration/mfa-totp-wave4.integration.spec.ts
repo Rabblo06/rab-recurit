@@ -419,9 +419,11 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect((await loginWeb(ceo)).status).toBe(200);
   });
 
-  it('ABUSE: an ENFORCED role without a factor gets the enrolment-required flow (not a lockout), then turning MFA off signs the account out everywhere (H67 2a)', async () => {
-    overrides.AUTH_MFA_ENFORCE_ORGANISATION_OWNER = true;
+  it('ABUSE: a member of an organisation that REQUIRES two-factor gets the enrolment-required flow (not a lockout), cannot turn it off while required, and turning it off afterwards signs out everywhere (R.1)', async () => {
+    // Owner rules R.1: the organisation's own switch is the only requirement (AUTH_MFA_ENFORCE_* is retired).
     const { organisation } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'w4c1' });
+    const setSwitch = (on: boolean) => owner.query(`UPDATE core.organisation SET require_two_factor = $2 WHERE id = $1`, [organisation.id, on]);
+    await setSwitch(true);
     const ceo = await factory.createCeo(organisation, { permissions: 'production' });
     const res = await loginWeb(ceo);
     expect(res.status).toBe(409);
@@ -442,24 +444,30 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect((await mfaRow(ceo.userId)).totp_enabled).toBe(true);
     const status = await http().get('/rest/v1/auth/mfa').set(bearer(done.body.accessToken));
     expect(status.body).toMatchObject({ enabled: true, enforced: true });
+    const refused = await http().post('/rest/v1/auth/mfa/disable').set(bearer(done.body.accessToken)).send({ currentPassword: ceo.password, code: done.body.recoveryCodes[0] });
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe('MFA_REQUIRED_BY_ORGANISATION');
+    expect((await mfaRow(ceo.userId)).totp_enabled).toBe(true);
+    await setSwitch(false);
     const off = await http().post('/rest/v1/auth/mfa/disable').set(bearer(done.body.accessToken)).send({ currentPassword: ceo.password, code: done.body.recoveryCodes[0] });
-    // Owner rules R.1 (26 Dec): an AUTH_MFA_ENFORCE_* env class no longer refuses it (only the organisation switch does,
-    // see two-factor-requirement-and-issued-codes); EVERY session ends, this one included.
+    // R.1: EVERY session ends, this one included.
     expect(off.status).toBe(200);
     expect(off.body).toEqual({ signedOut: true });
     expect((await mfaRow(ceo.userId)).totp_enabled).toBe(false);
     expect((await http().get('/rest/v1/auth/mfa').set(bearer(done.body.accessToken))).status).toBe(401);
-    // The next sign-in is the forced set-up again, never a password-only session.
+    // Switched on again, the next sign-in is the forced set-up, never a password-only session.
+    await setSwitch(true);
     const again = await loginWeb(ceo);
     expect(again.status).toBe(409);
     expect(again.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+    await setSwitch(false);
   });
 
   // ---------------------------------------------------------------- mobile + providers
 
   // Lane D (owner decision M10-1): the mobile exemption covers ONLY the staff / venue-manager workforce. An ENROLLED
   // manager is challenged on mobile exactly as on web (this case asserted the old manager-tier bypass, 200, until then).
-  it('mobile sign-in: an enrolled MANAGER is challenged on mobile too (M10-1), also with =require; staff are never challenged by web enforcement', async () => {
+  it('mobile sign-in: an enrolled MANAGER is challenged on mobile too (M10-1); an un-enrolled staff member is not challenged (R.1: optional)', async () => {
     const who = await manager('w4m');
     const token = await accessToken(who);
     await enrol(who, token, 0);
@@ -467,12 +475,7 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect(mobile.status).toBe(409);
     expect(mobile.body.code).toBe('SECOND_FACTOR_REQUIRED');
     expect(mobile.body.refreshToken).toBeUndefined();
-    overrides.AUTH_MFA_MOBILE_POLICY = 'require';
-    const required = await http().post('/rest/v1/auth/login').set('x-client-platform', 'mobile').set('x-client-capabilities', 'mfa-verify').send({ email: who.email, password: who.password, applicationTarget: 'staff_app' });
-    expect(required.status).toBe(409);
-    delete overrides.AUTH_MFA_MOBILE_POLICY;
 
-    overrides.AUTH_MFA_ENFORCE_OTHER_WEB_USERS = true;
     const { organisation, managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'w4ms' });
     const staff = await factory.createStaff(organisation, { owner: managers[0]!, label: 'w4mss' });
     const staffLogin = await http().post('/rest/v1/auth/login').set('x-client-platform', 'mobile').send({ email: staff.email, password: staff.password });

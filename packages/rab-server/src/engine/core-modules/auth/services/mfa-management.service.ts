@@ -10,7 +10,6 @@ import { RECOVERY_CODE_COUNT } from '../mfa/recovery-codes';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
 import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
-import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
 import { EnrolmentMaterial, MfaLoginService } from './mfa-login.service';
 import { MfaSecurityNoticeService } from './mfa-security-notice.service';
@@ -86,7 +85,6 @@ export class MfaManagementService {
     private readonly tenantContext: TenantContextService,
     private readonly factors: MfaFactorService,
     private readonly stepUp: StepUpReauthService,
-    private readonly policy: LoginSecondFactorPolicyService,
     private readonly mfaLogin: MfaLoginService,
     private readonly audit: AuditService,
     private readonly refreshTokens: RefreshTokenService,
@@ -177,8 +175,7 @@ export class MfaManagementService {
   /**
    * Turns the caller's own factor off. Owner rules R.1 (26 Dec 21:00, replacing H67 (2a)):
    *  - While the caller's organisation has "Require two-factor" on, it is REFUSED: 403 MFA_REQUIRED_BY_ORGANISATION,
-   *    nothing changes, and no code is spent (the switch is read before the proof). The AUTH_MFA_ENFORCE_* env classes
-   *    no longer refuse it (R.1: the organisation switch is the only rule; the env flags are retired next).
+   *    nothing changes, and no code is spent (the switch is read before the proof). It is the only rule (R.1).
    *  - Otherwise the factor goes off and the person is signed out on EVERY device, this session included
    *    (`{ signedOut: true }`; the web route also clears the auth cookies). Every session row is revoked and the
    *    security version moves in the same transaction, so the current access token is dead at once server-side.
@@ -294,10 +291,11 @@ export class MfaManagementService {
     if (ctx.inspectedBy) throw new ForbiddenException('This is not available while inspecting another account.');
   }
 
+  /** R.1: the only requirement is the caller's organisation switch (a session without an organisation has none). */
   private async isEnforced(ctx: AuthContext): Promise<boolean> {
-    const roles = ctx.security?.roles ?? [];
-    const isPlatformAdmin = ctx.security?.isPlatformAdmin ?? (await this.platformAdmin.isPlatformAdmin(ctx));
-    return this.policy.isEnforced({ userId: ctx.userId, organisationId: ctx.organisationId!, workspaceId: ctx.workspaceId, roles, isPlatformAdmin });
+    const organisationId = ctx.organisationId;
+    if (!organisationId) return false;
+    return this.tenantContext.runInTenantContext(ctx, (manager) => this.organisationRequirement.read(manager, organisationId));
   }
 
   /** Ends every session of this account except the one making the request, and moves its security version. */

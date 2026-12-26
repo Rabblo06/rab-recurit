@@ -1,6 +1,5 @@
 import { ForbiddenException, Logger } from '@nestjs/common';
 
-import { EnvironmentService } from '../../../../engine/core-modules/environment/environment.service';
 import {
   PLATFORM_ADMIN_BOOT_LOG,
   PlatformAdminBootstrapOnBoot,
@@ -21,17 +20,14 @@ import {
 describe('PlatformAdminBootstrapOnBoot (first platform admin at API boot)', () => {
   const EMAIL = 'First.Admin@Example.TEST';
   let run: jest.Mock<Promise<PlatformAdminBootstrapResult>, Parameters<PlatformAdminBootstrapService['run']>>;
-  let mfaEnforced: boolean;
   let logs: { level: 'log' | 'warn' | 'error'; message: string }[];
 
   function provider(): PlatformAdminBootstrapOnBoot {
-    const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN' ? mfaEnforced : undefined) } as unknown as EnvironmentService;
-    return new PlatformAdminBootstrapOnBoot({ run } as unknown as PlatformAdminBootstrapService, env);
+    return new PlatformAdminBootstrapOnBoot({ run } as unknown as PlatformAdminBootstrapService);
   }
 
   beforeEach(() => {
     run = jest.fn();
-    mfaEnforced = true; // the boot path refuses without it (F1); the refusal has its own test
     logs = [];
     for (const level of ['log', 'warn', 'error'] as const) {
       jest.spyOn(Logger.prototype, level).mockImplementation((...args: unknown[]) => {
@@ -56,18 +52,11 @@ describe('PlatformAdminBootstrapOnBoot (first platform admin at API boot)', () =
     expect(JSON.stringify(logs)).not.toContain('Correct-Horse-Battery-42!');
   });
 
-  it('DENIAL (security review of #264, F1): AUTH_MFA_ENFORCE_PLATFORM_ADMIN not true -> refused before the bootstrap runs: no transaction, no write, no email', async () => {
-    for (const value of [false, undefined]) {
-      mfaEnforced = value as boolean;
-      logs = [];
-      expect(await provider().runOnce({ BOOTSTRAP_ADMIN_EMAIL: EMAIL })).toBe('REFUSED_MFA_NOT_ENFORCED');
-      expect(logs).toEqual([{ level: 'error', message: PLATFORM_ADMIN_BOOT_LOG.mfaNotEnforced }]);
-    }
-    // bootstrap.run is the only thing that opens a transaction, writes or queues the activation email: never called.
-    expect(run).not.toHaveBeenCalled();
-    expect(PLATFORM_ADMIN_BOOT_LOG.mfaNotEnforced).toBe(
-      'BOOTSTRAP_ADMIN_EMAIL is set but AUTH_MFA_ENFORCE_PLATFORM_ADMIN is not true: refusing to create a platform admin without enforced MFA. Set AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true and redeploy. Nothing was done and no email was sent.',
-    );
+  it('owner rules R.1: no two-factor precondition any more — a set BOOTSTRAP_ADMIN_EMAIL runs the bootstrap (AUTH_MFA_ENFORCE_PLATFORM_ADMIN is retired)', async () => {
+    run.mockResolvedValue({ outcome: 'ALREADY_BOOTSTRAPPED', userId: 'u1', organisationId: 'o1' });
+    expect(await provider().runOnce({ BOOTSTRAP_ADMIN_EMAIL: EMAIL })).toBe('ALREADY_BOOTSTRAPPED');
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logs)).not.toContain('AUTH_MFA_ENFORCE');
   });
 
   it('the input has no password field at all, whatever the environment holds', () => {

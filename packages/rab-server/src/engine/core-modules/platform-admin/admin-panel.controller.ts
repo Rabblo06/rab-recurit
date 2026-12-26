@@ -18,7 +18,7 @@ import { UpdateSmtpConfigDto } from './dto/update-smtp-config.dto';
 import { RateLimitRequired } from '../throttler/rab-throttler.guard';
 import { AdminConfigService } from './admin-config.service';
 import { AdminHealthService } from './admin-health.service';
-import { AdminEmptyBodyDto, AdminReasonDto, ReactivateOrganisationDto } from './dto/admin-panel.dto';
+import { AdminEmptyBodyDto, AdminReasonDto, PlatformAdminChangeDto, ReactivateOrganisationDto } from './dto/admin-panel.dto';
 
 /**
  * Every route here requires PlatformAdminGuard, never a PermissionFlag —
@@ -42,24 +42,23 @@ export class AdminPanelController {
 
   /**
    * Guarded over and over: `PlatformAdminGuard` (class-level) rejects before this handler is reached; the DTO requires a
-   * reason (400, `forbidNonWhitelisted`: no `currentPassword` any more); `PlatformAdminService.grant` re-checks admin
-   * status (layer 2), requires a recent step-up of THIS session ('platform.admin.grant' — password step-up, SSO
-   * re-authentication or a fresh sign-in, + the actor's code only when enrolled) and serialises the change under an
-   * advisory lock. The very first platform admin can never be minted here — see `grant-platform-admin.command.ts`.
+   * reason (400, `forbidNonWhitelisted`: no `currentPassword`); `PlatformAdminService.grant` re-checks admin status
+   * (layer 2), requires the actor's own fresh authenticator `code` in the body (owner rules R.4, H100 (a), like
+   * Twenty: an actor without two-factor is refused) and serialises the change under an advisory lock. The very first platform admin can never be minted here — see `grant-platform-admin.command.ts`.
    */
   @Post('platform-admins/:userId')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @RateLimitRequired()
-  grantPlatformAdmin(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: AdminReasonDto) {
-    return this.platformAdminService.grant(ctx, userId, { reason: dto.reason });
+  grantPlatformAdmin(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: PlatformAdminChangeDto) {
+    return this.platformAdminService.grant(ctx, userId, { reason: dto.reason, code: dto.code });
   }
 
   /** B3: same as grant, plus never yourself (409) and never the last active platform admin (409, race-safe). */
   @Delete('platform-admins/:userId')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @RateLimitRequired()
-  revokePlatformAdmin(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: AdminReasonDto) {
-    return this.platformAdminService.revoke(ctx, userId, { reason: dto.reason });
+  revokePlatformAdmin(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: PlatformAdminChangeDto) {
+    return this.platformAdminService.revoke(ctx, userId, { reason: dto.reason, code: dto.code });
   }
 
   /** Version + (Admin Panel) the build's git commit, or null ("Unknown") when APP_GIT_COMMIT is not set. */

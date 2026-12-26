@@ -29,7 +29,6 @@ const productionEnv = {
   TRUSTED_PROXY_CIDRS: '10.0.12.7/32',
   APP_SECRET: TEST_APP_SECRET,
   PG_DATABASE_URL: 'postgres://rab:rab@db.example.com:5432/rab?sslmode=verify-full',
-  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'true',
 };
 
 function messageOf(env: Record<string, string>): string {
@@ -82,7 +81,7 @@ describe('Step 6: production Redis URL rules (env.validation.ts)', () => {
     });
 
     it('a half-declared production (RAB_RUNTIME_ENV or DB_TARGET says production) refuses too', () => {
-      const dev = { REDIS_URL: `redis://${PUBLIC_HOST}:6379`, APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@db.example.com:5432/rab?sslmode=verify-full', NODE_ENV: 'development', AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'true' };
+      const dev = { REDIS_URL: `redis://${PUBLIC_HOST}:6379`, APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@db.example.com:5432/rab?sslmode=verify-full', NODE_ENV: 'development' };
       const signals: Array<Record<string, string>> = [{ RAB_RUNTIME_ENV: 'production' }, { DB_TARGET: 'production' }];
       for (const signal of signals) {
         const message = messageOf({ ...dev, ...signal });
