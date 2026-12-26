@@ -102,6 +102,70 @@ describeIfDb('wave 1 lane A — second-factor gate on every sign-in path (integr
     expect(await sessions(staff.userId)).toBe(before);
   });
 
+  // Admin sign-in like Twenty, PR 4a (API contract §7 C7): `enroll` on mobile needs `mfa-enrol`, as `verify` needs `mfa-verify`.
+  describe('the mfa-enrol capability gate (PR 4a)', () => {
+    const mobileLogin = (who: TestIdentity, caps: string | null) => {
+      const req = http().post('/rest/v1/auth/login').set('x-client-platform', 'mobile');
+      if (caps !== null) req.set('x-client-capabilities', caps);
+      return req.send({ email: who.email, password: who.password });
+    };
+    const auditCount = async (userId: string, action: string) =>
+      (await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE action = $2 AND target_user_id = $1`, [userId, action]))[0].n as number;
+
+    it('password, mobile, mfa-enrol present: the enroll challenge', async () => {
+      requirement = 'enroll';
+      const res = await mobileLogin(staff, 'mfa-verify,mfa-enrol');
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+      expect(res.body.challengeToken).toMatch(/^mfc_/);
+    });
+
+    it.each([
+      ['missing (an old build)', null],
+      ['mfa-verify only', 'mfa-verify'],
+    ])('password, mobile, mfa-enrol %s: 409 CLIENT_UPDATE_REQUIRED — no challenge, session, success row or token; audited', async (_name, caps) => {
+      requirement = 'enroll';
+      const before = { s: await sessions(staff.userId), h: await successRows(staff.userId), a: await auditCount(staff.userId, 'user.mfa_client_update_required') };
+      const res = await mobileLogin(staff, caps);
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
+      expect(res.body.message).toMatch(/needs two-factor set up/);
+      expect(res.body.challengeToken).toBeUndefined();
+      expect(res.body.accessToken).toBeUndefined();
+      expect(res.body.refreshToken).toBeUndefined();
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await sessions(staff.userId)).toBe(before.s);
+      expect(await successRows(staff.userId)).toBe(before.h);
+      expect(await auditCount(staff.userId, 'user.mfa_client_update_required')).toBe(before.a + 1);
+    });
+
+    it('password, web: unchanged — enrolment proceeds whatever the header says', async () => {
+      requirement = 'enroll';
+      for (const caps of [null, 'mfa-verify']) {
+        const req = http().post('/rest/v1/auth/login');
+        if (caps) req.set('x-client-capabilities', caps);
+        const res = await req.send({ email: manager.email, password: manager.password });
+        expect(res.status).toBe(409);
+        expect(res.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+      }
+    });
+
+    it.each([
+      ['present', ['mfa-verify', 'mfa-enrol']],
+      ['missing', undefined],
+      ['mfa-verify only', ['mfa-verify']],
+    ])('Google (always a web sign-in), mfa-enrol %s: the enroll challenge, never CLIENT_UPDATE_REQUIRED', async (_name, caps) => {
+      requirement = 'enroll';
+      let body: Record<string, unknown> = {};
+      try {
+        await auth.signInWithProvider('google', { subject: `w1-enrol-${randomUUID()}`, email: manager.email, emailVerified: true }, { ip: '203.0.113.41', ...(caps ? { clientCapabilities: caps } : {}) });
+      } catch (error) {
+        body = error instanceof HttpException ? (error.getResponse() as Record<string, unknown>) : {};
+      }
+      expect(body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+    });
+  });
+
   it('a WRONG password is still the uniform 401 — the gate runs only after the password is proven, so it is no oracle', async () => {
     requirement = 'verify';
     const res = await http().post('/rest/v1/auth/login').send({ email: manager.email, password: 'definitely-wrong' });
