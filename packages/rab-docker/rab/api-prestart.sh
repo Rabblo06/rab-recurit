@@ -237,10 +237,18 @@ for name in HWS_RUNTIME_ENABLED; do
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired HWS runtime switch (one schema per workspace is the only mode; any value, true included, is refused). Remove it."; fi
 done
-# Part C4: the retired Worker provisioning sweep interval. Workspace schemas are built only on the server; any value is refused.
-for name in WORKSPACE_PROVISIONER_INTERVAL_SECONDS; do
-  eval "value=\${$name:-}"
-  if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired Worker provisioning sweep interval (workspace schemas are built only on the server). Remove it."; fi
+# One-URL plan §3.4 (Stream 2): the retired provisioner switches and timings (WORKSPACE_PROVISIONER_INTERVAL_SECONDS,
+# CREWFLOW_PROVISIONER_* except the credential CREWFLOW_PROVISIONER_DATABASE_URL, which the first loop still refuses) are
+# no longer refused here. main.js ignores them and logs one warning (never-in-runtime-env.ts retiredRuntimeEnvWarning).
+# Security review of PR #484 (LOW): a CREWFLOW_PROVISIONER_* name shaped like a credential is still refused (the same pattern
+# as never-in-runtime-env.ts RETIRED_CREDENTIAL_SHAPED_NAME; names only, never a value).
+for retired in $(env | sed -n 's/^\(CREWFLOW_PROVISIONER_[A-Za-z0-9_]*\)=.*/\1/p' | sort -u); do
+  case "$(printf '%s' "$retired" | tr '[:lower:]' '[:upper:]')" in
+    *PASS*|*SECRET*|*TOKEN*|*KEY*|*URL*|*URI*|*DSN*|*CRED*|*CERT*)
+      eval "value=\${$retired:-}"
+      if [ -n "$value" ]; then refuse "$retired must never be set on the api service: a retired workspace-provisioner variable whose name marks it as a credential. Nothing reads it. Remove it. Value not shown."; fi
+      ;;
+  esac
 done
 # Owner-login architecture: ONE database URL (PG_DATABASE_URL). Legacy and second database URLs and role passwords never
 # belong here. (The removed CREWFLOW_DB_MODE is refused above by the runtime-db-config copy, with its own message.)
@@ -270,12 +278,6 @@ done
 # only; the value is never printed.
 for forbidden in $(crewflow_db_url_names); do
   refuse "$forbidden holds a PostgreSQL URL or a libpq password DSN: no database credential ever reaches the api service (the api service holds exactly one, PG_DATABASE_URL, the crewflow_owner URL; an admin URL belongs to db-setup's PG_ADMIN_URL only). Value not shown."
-done
-# Name prefixes — a literal copy of forbiddenRuntimeEnvPrefixes('api'): the separate provisioner's settings never belong here.
-for prefix in CREWFLOW_PROVISIONER_; do
-  for forbidden in $(env | sed -n "s/^\(${prefix}[A-Za-z0-9_]*\)=..*/\1/p" | sort); do
-    refuse "$forbidden must never be set on the api service: workspace provisioning runs inside the Worker on the one owner login."
-  done
 done
 
 # Docker hardening H6: the container isolation this process actually received, compared with what

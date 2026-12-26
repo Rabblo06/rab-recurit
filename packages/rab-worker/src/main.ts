@@ -36,9 +36,9 @@ import { QrImageService } from '@rab/server/modules/attendance/services/qr-image
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
 import { StorageReconcileCommand } from '@rab/server/command/storage-reconcile.command';
 import {
-  PROVISIONER_CYCLE_DURATIONS_KEY,
-  PROVISIONER_HEARTBEAT_KEY,
-  PROVISIONER_STATS_KEY,
+  WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
+  WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY,
+  WORKSPACE_DAILY_CHECKS_STATS_KEY,
   WORKER_CYCLE_DURATIONS_KEY,
   WORKER_HEARTBEAT_KEY,
   WORKER_HEARTBEAT_TTL_SECONDS,
@@ -749,17 +749,17 @@ async function bootstrap(): Promise<void> {
   }, HEARTBEAT_INTERVAL_MS);
 
   // ---- The daily workspace checks (schema drift, core orphans) on their own runtime. ----
-  // Part C4: the Worker no longer provisions. The two daily, report-only checks keep the runtime the in-process provisioner
-  // had (its stats, heartbeat and cycle-duration keys, so Admin health's "Provisioner" probe and queue page are unchanged)
-  // and its own drain on shutdown.
+  // Part C4: the Worker no longer provisions. The two daily, report-only checks have their own runtime (stats, heartbeat and
+  // cycle-duration keys, rab:workspace-daily-checks:*, read by Admin health's card and the queue page) and their own drain
+  // on shutdown.
   const provisioningRuntime = new WorkerRuntime(redis, {
-    statsKey: PROVISIONER_STATS_KEY,
+    statsKey: WORKSPACE_DAILY_CHECKS_STATS_KEY,
     mirrorKey: WORKER_STATS_KEY,
-    durationsKey: PROVISIONER_CYCLE_DURATIONS_KEY,
+    durationsKey: WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
   });
   refusalHold.onRefusal(() => provisioningRuntime.beginShutdown(), { stopsJobs: true });
   const provisioningBeat = () => {
-    redis.set(PROVISIONER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
+    redis.set(WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
   };
   provisioningBeat();
   provisioningRuntime.interval(provisioningBeat, 15_000);

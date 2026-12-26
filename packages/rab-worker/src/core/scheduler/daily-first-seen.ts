@@ -6,7 +6,7 @@ import type { ScanJobDefinition } from './scan-jobs';
  * Interval mode times the first run of each daily (`firstRunAfterInterval`) scan from its persisted `last<Loop>At` stamp
  * (`firstRunDelayFromStamp`). When that stamp is MISSING — Redis lost its data — every boot used to wait one full
  * interval again, so a Worker that restarts more often than once per interval never ran token cleanup, storage cleanup or
- * the provisioning-health alert. This module records, once, WHEN a boot first found the stamp missing, so the delay is
+ * the workspace setup-health alert. This module records, once, WHEN a boot first found the stamp missing, so the delay is
  * measured from that first boot instead of from every restart.
  *
  * - One string key per scan, `rab:worker:daily-first-seen:<statKey>`, written with `SET … NX PX <2 × interval>`, then read

@@ -25,7 +25,7 @@ const EXPECTED_IDS = [
   'crewflow:crewflow-scan-maintenance:daily-retention',
   'crewflow:crewflow-scan-maintenance:login-handoff-cleanup',
   'crewflow:crewflow-scan-maintenance:storage-cleanup',
-  'crewflow:crewflow-scan-maintenance:workspace-provisioning-health',
+  'crewflow:crewflow-scan-maintenance:workspace-setup-health',
   'crewflow:crewflow-scan-offers:manager-confirmation-timeout',
   'crewflow:crewflow-scan-offers:offer-expiry',
   'crewflow:crewflow-scan-offers:replacement-staff',
@@ -109,13 +109,13 @@ describe('scheduler plan (O3 C2: one schedule for the API registration and the W
     expect(plan.intervalOf(byJob('login-handoff-cleanup'))).toBe(1_800_000); // 15 min -> one window
     expect(plan.intervalOf(byJob('daily-retention'))).toBe(86_400_000);
     expect(plan.intervalOf(byJob('storage-cleanup'))).toBe(86_400_000);
-    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health', 'email-dispatch', 'report-export']) {
+    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-setup-health', 'email-dispatch', 'report-export']) {
       expect([name, plan.alignOf(byJob(name))]).toEqual([name, true]);
       expect(plan.intervalOf(byJob(name)) % 300_000).toBe(0);
     }
     // Business timers: unchanged by step 7 (B2's fallback tick, or their own pinned interval).
     const off = buildSchedulerPlan(envOf({ WORKER_SCHEDULER: 'bullmq', WORKER_BUSINESS_SCAN_PLANNING: 'off' }));
-    for (const def of SCAN_JOBS.filter((d) => !['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health'].includes(d.jobName))) {
+    for (const def of SCAN_JOBS.filter((d) => !['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-setup-health'].includes(d.jobName))) {
       expect([def.jobName, plan.intervalOf(def)]).toEqual([def.jobName, plannedScanJob(def.jobName) ? 1_800_000 : off.intervalOf(def)]);
     }
     expect(plan.alignOf(byJob('ai-stale-turn-sweep'))).toBe(false);

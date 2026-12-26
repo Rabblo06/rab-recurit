@@ -11,6 +11,7 @@ import '../core/theme/schedule_tokens.dart';
 
 import '../core/theme/tokens.dart';
 import '../core/motion/shift_motion.dart';
+import 'lazy_indexed_stack.dart';
 import 'moving_tab_bar.dart';
 import '../core/theme/calendar_tokens.dart';
 import '../features/calendar/calendar_screen.dart';
@@ -37,7 +38,8 @@ class AppShellState extends State<AppShell>
     with SingleTickerProviderStateMixin {
   /// Staff reconcile (offers + active attendance): every 30 s ±20 % while the
   /// app is in the foreground, background traffic, one run at a time, 429 /
-  /// backoff, and one immediate foreground refresh on resume ([PollScheduler]).
+  /// backoff, and one immediate refresh on resume after real backgrounding,
+  /// also marked background (owner I1) ([PollScheduler]).
   /// It is this screen's only timer: the unread badge rides it at the badge's
   /// own cadence (every second run at 30 s, every run once the reconcile is
   /// at least as slow as the badge), as on iOS.
@@ -95,7 +97,13 @@ class AppShellState extends State<AppShell>
     Object? badgeFailure;
     await Future.wait([
       offers.load(silent: true, background: background, joinInFlight: true),
-      attendance.refreshActive(silent: true, background: background),
+      attendance.refreshActive(
+        silent: true,
+        background: background,
+        // F4: an automatic run shares a read already in flight; a visible or
+        // manual run (the person's) sends its own, unmarked.
+        joinInFlight: background,
+      ),
       if (badge != null)
         badge
             .pollUnreadCount(background: background)
@@ -172,7 +180,7 @@ class AppShellState extends State<AppShell>
           : ScheduleTokens.homeBackground,
       extendBody: _index == 0,
       // A short crossfade + small directional shift (§46) applied on top of
-      // the same persistent `IndexedStack` — deliberately NOT an
+      // the same persistent (lazy) `IndexedStack` — deliberately NOT an
       // `AnimatedSwitcher`/keyed-child swap, which would dispose and
       // recreate each tab's screen (losing scroll position and re-firing
       // `initState` data loads) every time the user switches away and back.
@@ -183,26 +191,27 @@ class AppShellState extends State<AppShell>
             begin: const Offset(0, 0.015),
             end: Offset.zero,
           ).animate(curved),
-          child: IndexedStack(
+          // Audit F1: a tab is built, and so loads its data, only when it is
+          // first opened (History's full attendance walk and Profile's
+          // `/profile` read no longer run at sign-in for a tab nobody opens).
+          child: LazyIndexedStack(
             index: _index,
-            children: [
-              for (var i = 0; i < _screens.length; i++)
-                TickerMode(
-                  enabled: i == _index,
-                  child: widget.readOnly && i != 3
-                      ? const SafeArea(
-                          child: Center(
-                            child: Padding(
-                              padding: EdgeInsets.all(24),
-                              child: Text(
-                                'Staff app\n\nYou are signed in as Internal Manager. Personal shifts, payslips and clocking require a Staff profile and are unavailable for this account.',
-                              ),
-                            ),
+            length: _screens.length,
+            builder: (context, i) => TickerMode(
+              enabled: i == _index,
+              child: widget.readOnly && i != 3
+                  ? const SafeArea(
+                      child: Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            'Staff app\n\nYou are signed in as Internal Manager. Personal shifts, payslips and clocking require a Staff profile and are unavailable for this account.',
                           ),
-                        )
-                      : _screens[i],
-                ),
-            ],
+                        ),
+                      ),
+                    )
+                  : _screens[i],
+            ),
           ),
         ),
       ),

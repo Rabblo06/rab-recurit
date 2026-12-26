@@ -8,9 +8,11 @@ import {
   HTTP_SHUTDOWN_DRAIN_MS,
   HTTP_SHUTDOWN_HARD_EXIT_MS,
   installHttpFirstShutdown,
+  STREAM_CLOSE_DEADLINE_MARGIN_MS,
   stopHttpListener,
   trackInFlightResponses,
 } from './http-first-shutdown';
+import { closeStreamsInStaggeredBatches, StreamCloser } from './staggered-stream-close';
 
 /**
  * XR-09: the API stops its HTTP listener and drains in-flight requests BEFORE the Nest application (and with it the
@@ -345,7 +347,210 @@ describe('HTTP-first API shutdown (XR-09)', () => {
   it('stopHttpListener on a server that is not listening resolves at once (nothing to drain)', async () => {
     const server = createServer();
     const inFlight = trackInFlightResponses(server);
-    await expect(stopHttpListener(server, inFlight, 1_000)).resolves.toEqual({ drained: true, closedOpen: 0 });
+    await expect(stopHttpListener(server, inFlight, 1_000)).resolves.toEqual({ drained: true, closedOpen: 0, streams: 'none' });
+  });
+});
+
+/**
+ * R3: with `closeStreams`, the realtime streams end in staggered batches inside the drain (each with a final
+ * `: reconnect` comment) instead of all at once in `closeAllConnections()`. The gateway's own closer is the registry's
+ * `drainStreams` (realtime-connection-registry.service.spec.ts and the whole-app
+ * realtime-shutdown-drain.integration.spec.ts); here the streams are plain node:http SSE responses.
+ */
+describe('HTTP-first API shutdown: staggered stream close (R3)', () => {
+  interface ClientStream {
+    text: () => string;
+    endedAt: () => number | undefined;
+  }
+
+  /** A harness whose SSE responses register a planned-close function, as the realtime gateway does. */
+  async function streamHarness() {
+    const closers = new Map<ServerResponse, StreamCloser>();
+    const h = await startHarness((_path, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': connected\n\n');
+      closers.set(res, () => {
+        res.end(': reconnect\n\n');
+        closers.delete(res);
+      });
+      res.once('close', () => closers.delete(res));
+    });
+    const open = (count: number): Promise<ClientStream[]> =>
+      Promise.all(
+        Array.from({ length: count }, () => {
+          let text = '';
+          let endedAt: number | undefined;
+          return new Promise<ClientStream>((resolve) => {
+            httpRequest({ host: '127.0.0.1', port: h.port, path: '/rest/v1/realtime/stream', agent: false }, (res) => {
+              res.setEncoding('utf8');
+              res.on('data', (chunk: string) => {
+                text += chunk;
+                resolve({ text: () => text, endedAt: () => endedAt });
+              });
+              res.on('end', () => (endedAt ??= Date.now()));
+              res.on('close', () => (endedAt ??= Date.now()));
+            })
+              .on('error', () => (endedAt ??= Date.now()))
+              .end();
+          });
+        }),
+      );
+    return { h, closers, open };
+  }
+
+  it('ends the streams in batches spread over time, each with a final `: reconnect` comment, then closes the app', async () => {
+    const { h, closers, open } = await streamHarness();
+    const clients = await open(5);
+    await waitFor(() => closers.size === 5);
+    const budgets: number[] = [];
+    const lines: string[] = [];
+    const { shutdown } = installHttpFirstShutdown(h.app, {
+      listen: false,
+      reraise: noReraise,
+      log: (line) => lines.push(line),
+      drainMs: 3_000,
+      closeStreams: (budgetMs) => {
+        budgets.push(budgetMs);
+        return closeStreamsInStaggeredBatches(() => [...closers.values()], { budgetMs, batches: 5, intervalMs: 150 });
+      },
+    });
+
+    const t0 = Date.now();
+    await shutdown('SIGTERM');
+    await waitFor(() => clients.every((c) => c.endedAt() !== undefined));
+
+    expect(budgets).toEqual([3_000 - STREAM_CLOSE_DEADLINE_MARGIN_MS]);
+    for (const client of clients) expect(client.text()).toBe(': connected\n\n: reconnect\n\n'); // a planned close, not a cut
+    const ends = clients.map((c) => c.endedAt()! - t0).sort((a, b) => a - b);
+    expect(ends[4]! - ends[0]!).toBeGreaterThanOrEqual(500); // 4 gaps of 150 ms (timer slack only adds to it)
+    expect(ends[4]!).toBeLessThan(2_000); // not the 3 s drain: the shutdown went on as soon as the last batch was closed
+    expect(h.app.close).toHaveBeenCalledTimes(1);
+    expect(lines.join('\n')).toMatch(/realtime streams: closed in staggered batches/);
+  });
+
+  it('a stream ended by the staggered close also closes its kept-alive socket: the reconnect meets the closed listener, not this instance', async () => {
+    const { Agent } = await import('node:http');
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const { h, closers, open } = await streamHarness();
+    // Installed before the streams open, as main.ts does (before listen): the tracker must see their requests.
+    const { shutdown } = installHttpFirstShutdown(h.app, {
+      listen: false,
+      reraise: noReraise,
+      log: () => undefined,
+      drainMs: 3_000,
+      closeStreams: (budgetMs) => closeStreamsInStaggeredBatches(() => [...closers.values()], { budgetMs, batches: 2, intervalMs: 300 }),
+    });
+    try {
+      let socketClosedAt: number | undefined;
+      let text = '';
+      httpRequest({ host: '127.0.0.1', port: h.port, path: '/rest/v1/realtime/stream', agent }, (res) => {
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (text += chunk));
+      })
+        .on('socket', (socket) => socket.once('close', () => (socketClosedAt ??= Date.now())))
+        .on('error', () => undefined)
+        .end();
+      await waitFor(() => closers.size === 1);
+      await open(1); // a second, newer stream keeps the drain (and closeAllConnections) 300 ms away
+      await waitFor(() => closers.size === 2);
+      const t0 = Date.now();
+      const done = shutdown('SIGTERM');
+      await waitFor(() => socketClosedAt !== undefined, 1_000);
+      expect(text).toContain(': reconnect');
+      expect(socketClosedAt! - t0).toBeLessThan(250); // by the planned close itself, not by closeAllConnections at ~300 ms
+      // The client's reconnect on the same agent needs a new connection, and the listener is closed.
+      await expect(get(h.port, '/rest/v1/realtime/stream', agent)).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      await done;
+    } finally {
+      agent.destroy();
+    }
+  });
+
+  it('waits for the staggered close even when no other request is in flight (it used to close everything at once)', async () => {
+    const { h, closers, open } = await streamHarness();
+    await open(2);
+    await waitFor(() => closers.size === 2);
+    let appClosedWithStreamsOpen: number | undefined;
+    h.app.close.mockImplementationOnce(async () => {
+      appClosedWithStreamsOpen = closers.size;
+    });
+    const { shutdown } = installHttpFirstShutdown(h.app, {
+      listen: false,
+      reraise: noReraise,
+      log: () => undefined,
+      drainMs: 3_000,
+      closeStreams: (budgetMs) => closeStreamsInStaggeredBatches(() => [...closers.values()], { budgetMs, batches: 2, intervalMs: 200 }),
+    });
+    await shutdown('SIGTERM');
+    expect(appClosedWithStreamsOpen).toBe(0); // both were closed by the batches, before Redis/queues/DB closed
+    h.server.close();
+  });
+
+  it.each([
+    ['rejects', (closers: Map<ServerResponse, StreamCloser>) => async () => {
+      // What closeStreamsInStaggeredBatches does on a failure: close the rest at once, then re-throw.
+      for (const close of [...closers.values()]) close();
+      throw new Error('batch closer failed');
+    }],
+    ['throws synchronously', () => () => {
+      throw new Error('batch closer failed');
+    }],
+  ] as const)('fail closed: a closer that %s ends every stream at once and the shutdown completes', async (_name, makeCloser) => {
+    const { h, closers, open } = await streamHarness();
+    const clients = await open(3);
+    await waitFor(() => closers.size === 3);
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const reraise = jest.fn();
+    const exit = jest.fn();
+    const lines: string[] = [];
+    try {
+      const t0 = Date.now();
+      await installHttpFirstShutdown(h.app, { listen: false, reraise, exit, log: (line) => lines.push(line), drainMs: 5_000, closeStreams: makeCloser(closers) as never }).shutdown('SIGTERM');
+      expect(Date.now() - t0).toBeLessThan(2_000); // never the 5 s drain: a failed closer is not waited for
+      await waitFor(() => clients.every((c) => c.endedAt() !== undefined));
+      expect(errorSpy.mock.calls.flat().join(' ')).toMatch(/staggered stream close failed, closed every stream at once: batch closer failed/);
+      expect(lines.join('\n')).toMatch(/closed at once \(staggered close failed\)/);
+      expect(h.app.close).toHaveBeenCalledTimes(1);
+      expect(reraise).toHaveBeenCalledWith('SIGTERM');
+      expect(exit).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('a closer that never settles is bounded by the drain deadline; closeAllConnections ends the streams', async () => {
+    const { h, closers, open } = await streamHarness();
+    const clients = await open(2);
+    await waitFor(() => closers.size === 2);
+    const lines: string[] = [];
+    const t0 = Date.now();
+    await installHttpFirstShutdown(h.app, {
+      listen: false,
+      reraise: noReraise,
+      log: (line) => lines.push(line),
+      drainMs: 400,
+      closeStreams: () => new Promise<never>(() => undefined),
+    }).shutdown('SIGTERM');
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(350);
+    await waitFor(() => clients.every((c) => c.endedAt() !== undefined));
+    expect(clients.every((c) => !c.text().includes('reconnect'))).toBe(true); // cut at the socket, as before R3
+    expect(lines.join('\n')).toMatch(/staggered close still running after 400 ms/);
+    expect(h.app.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('the closer is started synchronously with the listener close, before the first await', () => {
+    const server = createServer();
+    const inFlight = trackInFlightResponses(server);
+    const closeStreams = jest.fn(async () => undefined);
+    void stopHttpListener(server, inFlight, 2_000, closeStreams);
+    expect(closeStreams).toHaveBeenCalledWith(2_000 - STREAM_CLOSE_DEADLINE_MARGIN_MS);
+  });
+
+  it('a drain shorter than the margin gives the closer no budget (it closes everything at once)', () => {
+    const server = createServer();
+    const closeStreams = jest.fn(async () => undefined);
+    void stopHttpListener(server, trackInFlightResponses(server), 300, closeStreams);
+    expect(closeStreams).toHaveBeenCalledWith(0);
   });
 });
 

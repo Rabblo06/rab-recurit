@@ -40,6 +40,9 @@ private struct StaffClockContent: View {
     @StateObject private var teamPoll = PollScheduler(interval: 30, refreshOnResume: false)
     @State private var onScreen = false
     @State private var resumeToken = 0
+    @State private var resume = ResumeGate()
+    /// The shift whose check-in state this screen has already read once.
+    @State private var checkInReadShift: String?
 
     init(snapshot: StaffOfferSummary?, teams: Bool, store: StaffStore) {
         self.snapshot = snapshot
@@ -206,17 +209,24 @@ private struct StaffClockContent: View {
         .task { await startTeamPolling() }
         .task(id: checkInKey(s)) {
             if checkInKey(s) != nil, let shiftId = s.selected?.shiftId {
-                await store.loadCheckIn(shiftId: shiftId)
+                // The first read for a shift is the person opening it; a
+                // re-read of the same shift (after resume, or a state a
+                // refresh or boundary changed) is automatic (owner I1).
+                let background = checkInReadShift == shiftId
+                checkInReadShift = shiftId
+                await store.loadCheckIn(shiftId: shiftId, background: background)
             }
         }
         .task(id: nextBoundary(s)) { await refreshAtBoundary(nextBoundary(s)) }
         .onChange(of: scenePhase) { phase in
             teamPoll.setForeground(phase != .background)
-            guard phase == .active else { return }
+            // Only after real backgrounding, never `inactive → active` (the
+            // notification shade, a system alert); background-flagged (I1).
+            guard resume.shouldRefresh(on: phase) else { return }
             resumeToken += 1
             Task { @MainActor in
-                await refresh()
-                if let shiftId = s.selected?.shiftId, s.canTeam { await loadTeam(shiftId) }
+                await refresh(background: true)
+                if let shiftId = s.selected?.shiftId, s.canTeam { await loadTeam(shiftId, background: true) }
             }
         }
         .sheet(item: $prompts.sheet) { sheet in
@@ -562,10 +572,10 @@ private struct StaffClockContent: View {
         await loadTeam(shiftId)
     }
 
-    /// The person's own (or resume) reload: never background-flagged. Rows
+    /// The person's own reload, or (`background`) the resume reload. Rows
     /// of the same shift stay on screen while it runs and if it fails.
-    private func loadTeam(_ shiftId: String) async {
-        try? await teamLoader.load(shiftId: shiftId, using: store)
+    private func loadTeam(_ shiftId: String, background: Bool = false) async {
+        try? await teamLoader.load(shiftId: shiftId, background: background, using: store)
     }
 
     /// Only the Teams variant polls its team list.

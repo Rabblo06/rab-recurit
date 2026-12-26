@@ -45,7 +45,7 @@ DateTime clockTestNow() {
 }
 
 class _TestAttendance extends AttendanceProvider {
-  _TestAttendance(super.api);
+  _TestAttendance(super.api, {super.clock});
   @override
   DateTime? get trustedNow => serverNow;
 }
@@ -212,6 +212,7 @@ void main() {
     bool reduced = false,
     bool teams = false,
     ShiftVisualStyle style = ShiftVisualStyle.peach,
+    Future<Position?> Function(BuildContext context)? locationResolver,
   }) async {
     stubSecureStorageChannel({
       'rab.accessToken': 'test-access',
@@ -226,7 +227,13 @@ void main() {
         providers: [
           ChangeNotifierProvider(create: (_) => OffersProvider(f.api)),
           ChangeNotifierProvider<AttendanceProvider>(
-            create: (_) => _TestAttendance(f.api),
+            // M2's 10 s reuse window follows the test's fake time.
+            create: (_) => _TestAttendance(
+              f.api,
+              clock: () => Duration(
+                microseconds: tester.binding.clock.now().microsecondsSinceEpoch,
+              ),
+            ),
           ),
         ],
         child: MaterialApp(
@@ -255,7 +262,8 @@ void main() {
                   // (location resolved → QR scanned → API called) without a
                   // real camera/GPS platform — see the test-only seams on
                   // ScheduleClockScreen.
-                  locationResolver: (_) async => _fakePosition(),
+                  locationResolver:
+                      locationResolver ?? (_) async => _fakePosition(),
                   qrScanner: (_) async => 'fake-qr-token',
                 ),
         ),
@@ -293,6 +301,21 @@ void main() {
 
   final primary = find.byKey(const ValueKey('clock-primary'));
   final expand = find.byKey(const ValueKey('clock-expand'));
+
+  /// A real trip to the background and back (home button, app switcher), as
+  /// Android reports it: the only kind of return that refreshes (audit F3).
+  void returnFromBackground(WidgetTester tester) {
+    for (final state in const [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+  }
 
   testWidgets(
     'the shift-boundary reload is timer-driven background traffic (never slides the idle window)',
@@ -618,13 +641,14 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Teams'));
       await tester.pumpAndSettle();
-      expect(f.teamReads, greaterThanOrEqualTo(2));
+      // Owner M2: the Teams screen shows the team the clock screen read just
+      // now (under 10 s ago) instead of reading it again.
+      expect(f.teamReads, 1);
       expect(find.text('Test coworker'), findsOneWidget);
       await shot(tester, 'teams-overdue');
       // Phase C1: a failed refresh keeps the rows, with a non-blocking notice.
       f.failTeam = true;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      returnFromBackground(tester);
       await tester.pumpAndSettle();
       expect(find.text('Test coworker'), findsOneWidget);
       expect(
@@ -635,16 +659,14 @@ void main() {
       // ...but a permanent refusal (no longer on this shift: 404) drops them: the
       // screen never keeps showing coworkers the server has just refused.
       f.teamFailStatus = 404;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      returnFromBackground(tester);
       await tester.pumpAndSettle();
       expect(find.text('Test coworker'), findsNothing);
       expect(find.text('Team unavailable'), findsOneWidget);
       f.teamFailStatus = 503;
       f.failTeam = false;
       f.team = [];
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      returnFromBackground(tester);
       await tester.pumpAndSettle();
       expect(find.text('No confirmed teammates yet'), findsOneWidget);
       expect(find.byKey(const ValueKey('stale-refresh-notice')), findsNothing);
@@ -756,11 +778,143 @@ void main() {
     await mount(tester, f);
     final initial = f.activeReads;
     f.active = f.attendance();
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    returnFromBackground(tester);
     await tester.pumpAndSettle();
     expect(f.activeReads, greaterThan(initial));
     expect(find.text('Clocked In'), findsOneWidget);
+  });
+
+  group('F3 resume coordinator', () {
+    /// Reads grouped by endpoint (the last path segment that names it).
+    Map<String, int> byEndpoint(Iterable<(String, String?)> reads) {
+      final counts = <String, int>{};
+      for (final (path, _) in reads) {
+        final key = const [
+          '/offers/mine',
+          '/attendance/me/active',
+          '/attendance/me/history',
+          '/team',
+          '/check-in',
+        ].firstWhere(path.endsWith, orElse: () => path);
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+      return counts;
+    }
+
+    void systemDialog(WidgetTester tester) {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
+
+    testWidgets(
+      'a system dialog or the notification shade (inactive → resumed) '
+      're-reads nothing',
+      (tester) async {
+        final f = ClockFixture()..offer['checkInRequired'] = true;
+        await mount(tester, f, selectedClock: true);
+        final before = f.reads.length;
+        for (var i = 0; i < 3; i++) {
+          systemDialog(tester);
+          await tester.pumpAndSettle();
+        }
+        expect(f.reads.sublist(before), isEmpty);
+      },
+    );
+
+    testWidgets(
+      'a real return from the background refreshes exactly once, every read '
+      'marked background',
+      (tester) async {
+        final f = ClockFixture()..offer['checkInRequired'] = true;
+        await mount(tester, f, selectedClock: true);
+        expect(
+          f.reads.where((r) => r.$2 != null),
+          isEmpty,
+          reason: 'opening the screen is the user',
+        );
+        expect(byEndpoint(f.reads), containsPair('/check-in', 1));
+        expect(byEndpoint(f.reads), containsPair('/team', 1));
+        final before = f.reads.length;
+        returnFromBackground(tester);
+        await tester.pumpAndSettle();
+        final resumed = f.reads.sublist(before);
+        expect(byEndpoint(resumed), {
+          '/offers/mine': 1,
+          '/attendance/me/active': 1,
+          '/attendance/me/history': 1,
+          '/team': 1,
+          '/check-in': 1,
+        });
+        expect(resumed.where((r) => r.$2 != '1'), isEmpty, reason: '$resumed');
+        // A dialog right after the return is still not a return.
+        final settled = f.reads.length;
+        systemDialog(tester);
+        await tester.pumpAndSettle();
+        expect(f.reads.length, settled);
+        // Each real return refreshes once more.
+        returnFromBackground(tester);
+        await tester.pumpAndSettle();
+        expect(byEndpoint(f.reads.sublist(settled)), {
+          '/offers/mine': 1,
+          '/attendance/me/active': 1,
+          '/attendance/me/history': 1,
+          '/team': 1,
+          '/check-in': 1,
+        });
+      },
+    );
+
+    testWidgets('pull-to-refresh is the person: never marked background', (
+      tester,
+    ) async {
+      final f = ClockFixture();
+      await mount(tester, f, teams: true);
+      final before = f.reads.length;
+      await tester.fling(
+        find.byType(ListView).first,
+        const Offset(0, 400),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      final pulled = f.reads.sublist(before);
+      expect(byEndpoint(pulled).keys, containsAll(['/offers/mine', '/team']));
+      expect(pulled.where((r) => r.$2 != null), isEmpty, reason: '$pulled');
+    });
+
+    testWidgets('the location prompt during clock-in causes no extra reads', (
+      tester,
+    ) async {
+      Future<List<(String, String?)>> clockIn({required bool prompt}) async {
+        final f = ClockFixture();
+        await tester.pumpWidget(const SizedBox());
+        await mount(
+          tester,
+          f,
+          locationResolver: (_) async {
+            if (prompt) {
+              // Android's permission dialog, then the location-accuracy
+              // dialog: two system dialogs, each inactive → resumed.
+              systemDialog(tester);
+              await Future<void>.delayed(Duration.zero);
+              systemDialog(tester);
+            }
+            return _fakePosition();
+          },
+        );
+        final before = f.reads.length;
+        await tester.tap(primary);
+        await tester.pumpAndSettle();
+        expect(f.ins, 1);
+        expect(find.text('LIVE SHIFT'), findsOneWidget);
+        return f.reads.sublist(before);
+      }
+
+      final withoutPrompt = await clockIn(prompt: false);
+      final withPrompt = await clockIn(prompt: true);
+      expect(withoutPrompt, isNotEmpty, reason: 'the reload after clock-in');
+      expect(byEndpoint(withPrompt), byEndpoint(withoutPrompt));
+      expect(withPrompt, withoutPrompt);
+    });
   });
 
   testWidgets(
