@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
 import nodemailer from 'nodemailer';
+import type { AdminHealthCardKey, AdminHealthCardStatus } from '@rab/shared';
 import { DataSource } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
@@ -26,11 +27,12 @@ import { HealthQueueRef, heartbeatAgeSeconds, workerIndicator } from './indicato
 import { PlatformAdminService } from './platform-admin.service';
 import { HeldBackStep, UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
-/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. */
-export type AdminHealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
+/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. Shared with the web console. */
+export type AdminHealthStatus = AdminHealthCardStatus;
 
 export interface AdminHealthCard {
-  key: 'api' | 'database' | 'redis' | 'worker' | 'scheduler' | 'provisioner' | 'email' | 'storage' | 'auditEvents' | 'upgrade';
+  /** From @rab/shared, so the web console's lookups keyed by card (icon, label) cannot miss a key the server sends. */
+  key: AdminHealthCardKey;
   status: AdminHealthStatus;
   /** Fixed, operator-facing text built here — never a raw error message, host name, URL or credential. */
   detail: string;
