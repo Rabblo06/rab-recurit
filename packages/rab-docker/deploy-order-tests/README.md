@@ -23,7 +23,7 @@ Nothing here is a deployment file.
 | `run-deploy-order-tests.cjs` | The driver. One PostgreSQL major per run. |
 | `docker-compose.deploy-order.yml` | The infrastructure overlay. Redis data lives on a tmpfs and the API publishes no host port. The app services and the bundled `db` (DB-SETUP) are not changed; the db's data and CA are the project's own named volumes. |
 | `docker-compose.deploy-order-owner.yml` | The pass-through scenarios: the db's first start runs the shipped `01-crewflow-owner.sql` (the hand-made crewflow_owner of an R254/R256 deployment), and compose.env carries the same password as `PG_DATABASE_APP_PASSWORD` (or the crewflow_owner URL as `PG_DATABASE_URL`). Owner decision 2026-11-18: db-setup, rab-api and rab-worker all receive that crewflow_owner URL; db-setup finds the password logs in and never changes it. |
-| `docker-compose.deploy-order-prev.yml` | Only while `CREWFLOW_IMAGE_TAG` is an image older than DB-SETUP: that release's own start-up (image ENTRYPOINT tini, rab-worker `node packages/rab-worker/dist/main.js` under `init: true`) and the production files' own crewflow_owner `PG_DATABASE_URL` on rab-api / rab-worker, because the old image has no `worker-start.sh`. db-setup changes the password only when it does not log in, so a rollback uses the same compose.env. |
+| `docker-compose.deploy-order-prev.yml` | Only while `CREWFLOW_IMAGE_TAG` is an image older than DB-SETUP: that release's own start-up (image ENTRYPOINT tini, rab-worker `node packages/rab-worker/dist/main.js` under `init: true`) and the production files' own crewflow_owner `PG_DATABASE_URL` on rab-api / rab-worker, because the old image has no `worker-start.sh`. db-setup and db-harden do nothing (exit 0): that release had neither service, and its image has no `db-setup.sh`. db-setup changes the password only when it does not log in, so a rollback uses the same compose.env. |
 | `docker-compose.db-setup-logging.yml` | `run-db-setup-tests.cjs` only: the db's command plus worst-case server logging (`log_statement=all`, `log_connections=on`, user and application_name in every line). |
 | `docker-compose.deploy-order-t4.yml` | For T4 only: a shorter API health-check window. The Worker's `depends_on` is unchanged. |
 
@@ -66,7 +66,7 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 
 | File | What it is |
 |---|---|
-| `run-upgrade-with-data-tests.cjs` | The driver (cases U1-U7 below). |
+| `run-upgrade-with-data-tests.cjs` | The driver (cases U1-U8 below). |
 | `upgrade-lib.cjs` | Its helpers (projects, secrets, psql as the superuser and as `crewflow_owner`, a lock holder). |
 | `seed-organisations.sql` | Two synthetic organisations: CEO, workspace, membership, roles, venues, a job role, three staff, shifts, assignments, offers, attendance, approved payroll records and a payroll run. `.invalid` addresses only. |
 | `data-facts.sql` | Read-only facts compared before and after: seeded row sets (count + md5 of ids), seeded row CONTENT (md5 of a fixed, reviewed column list per table: tenant keys, references, status, money, minutes, key timestamps), payroll pence and worked minutes, every core foreign key checked row by row, and tenant ownership on every cross-table reference. |
@@ -74,12 +74,15 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 
 | Case | What is proven |
 |---|---|
-| U1 | Fresh R254 (`cd7c7e32`), seed, then the new image: the floor admits R254, 254 → 256, the entity-cache epoch bump runs, the API is healthy before the Worker starts, the seeded data, money, foreign keys and tenant ownership are unchanged, and RLS holds for `crewflow_owner` (no context = 0 rows; organisation A sees only A; A with B's workspace = 0). Optional red control (`DOT_CONTROL_DIGEST`, an image with N1): refused with 65, Worker never started. Rollback to R254: AHEAD, serves. Then a self-check proves the comparators can fail (a rewritten value, a row moved to the other organisation, a wrong RLS expectation), and the reverted data compares equal again. |
+| U1 | Fresh R254 (`cd7c7e32`), seed, then the new image: the floor admits R254, 254 → every migration of the new image, the entity-cache epoch bump runs, the API is healthy before the Worker starts, the seeded data, money, foreign keys and tenant ownership are unchanged, and RLS holds for `crewflow_owner` (no context = 0 rows; organisation A sees only A; A with B's workspace = 0). Optional red control (`DOT_CONTROL_DIGEST`, an image with N1): refused with 65, Worker never started. Rollback to R254: AHEAD, serves. Then a self-check proves the comparators can fail (a rewritten value, a row moved to the other organisation, a wrong RLS expectation), and the reverted data compares equal again. |
 | U2 | An older history (last 4 ledger rows removed) and a holed one: refused with `UnsupportedUpgradeStartError` (65) in a restart loop, nothing applied, Worker never started. Repairing the ledger lets the same container upgrade; the Worker starts on the next `docker compose up -d` (SU-02). |
-| U3 | The API is SIGKILLed inside `OutboxClaimIndexes1786721440000` (its second index blocked by a lock holder): the Worker was not started, the first index stays without a ledger row; the documented command resumes to 256 with both indexes valid. |
-| U4 / U5 | A failed transactional / non-transactional upgrade migration (probe images): exit 70, the API serves with `upgradeFailed: true`, the Worker starts (C3), data unchanged; the new image afterwards is CURRENT. |
+| U3 | The API is SIGKILLed inside `OutboxClaimIndexes1786721440000` (its second index blocked by a lock holder): the Worker was not started, the first index stays without a ledger row; the documented command resumes to every migration of the new image with both indexes valid. |
+| U4 / U5 | A failed transactional / non-transactional upgrade migration (probe images), OWNER-DB-ULTIMATE Part B3: every attempt exits 66 (`serve: false`), the API never becomes healthy, the Worker never starts, the probe is not recorded (U5: its committed first step stays), data unchanged; the new image without the probe is CURRENT and serves. |
 | U6 | A foreign database (a table in `public`): FOREIGN, `DatabaseStateError` (67), nothing created, Worker never started. |
-| U7 | Two migrate children of the new image race for the advisory lock on a seeded R254 database: one applies 2, the other waits and finds CURRENT; no duplicate ledger rows. |
+| U7 | Two migrate children of the new image race for the advisory lock on a seeded R254 database: one applies every migration after R254, the other waits and finds CURRENT; no duplicate ledger rows. |
+| U8 | R254 -> NEW directly (owner decision H34 (c)): NEW's previous-version check refuses the seeded R254 database (`UpgradeVersionTooOldError`, "only 0.6.0 adopts a database without logbook rows", exit 65, serve:false) in a restart loop; nothing applied, the ledger unchanged name for name, data and RLS unchanged, the Worker never started. |
+
+On PostgreSQL 17 the cases that start from an R254 database (U1–U5, U7, U8) are reported `N/A` with the reason (owner decision H31, 2026-12-23): R254 refuses 17 at boot (`UnsupportedPostgresVersionError`; fingerprints for 16 and 18 only), as S7 is for R256. U6 runs on 17. A pinned older release that supports 17 is a logged follow-up.
 
 None of these cases (nor `upgrade-ledger-tests/`) starts a PATCH release (`M.m.p`, p > 0): the images under test are minor releases. A forced patch start whose `.0` command deferred is the one exit-0 start that reports `/healthz` `upgradeFailed: true` (a forced marker row, OWNER-LOGIN-DEPLOYMENT.md 3.6 (e)), so it cannot appear in these runs. A future patch-release case must expect `upgradeFailed: true` there, not treat it as a regression. That path is covered by `cross-upgrade-resume.integration.spec.ts` case 9 and `upgrade-runner-deferral.spec.ts`.
 
@@ -110,25 +113,25 @@ switch itself is covered by `rab/api-prestart-test/run-prestart-shell-tests.cjs`
 
 | Case | Block | What is proven |
 |---|---|---|
-| A1 | a | Mode (a) fresh: crewflow_owner created with `PG_DATABASE_APP_PASSWORD` (01 attributes), CREATEROLE kept and marked (COMMENT ON ROLE); the first API start accepts the marked CREATEROLE with a WARNING; API and Worker healthy; no setup volume or mount; no admin credential in any app process, `docker exec` process or definition; db-setup, rab-api and rab-worker render the SAME crewflow_owner URL; the image holds no password file. |
-| A2 | a | The next `up`: CREATEROLE removed and the mark cleared; after a restart the apps boot on the NOCREATEROLE role; the next `up`, and `down` + `up`, change nothing (snapshot identical). |
-| A3 | a | CREATEROLE re-granted by an admin (unmarked): rab-api refuses to start ("has CREATEROLE after the schema bootstrap"); the next `up` removes it and the API recovers. |
+| A1 | a | Mode (a) fresh: crewflow_owner created with `PG_DATABASE_APP_PASSWORD`, CREATEROLE kept and marked by db-setup, then removed with the mark by db-harden in the SAME deploy (M1): the 01 attributes without CREATEROLE; the API boot gate accepts the marked CREATEROLE with its WARNING when it runs before the removal, and never refuses; API and Worker healthy; no setup volume or mount; no admin credential in any app process, `docker exec` process or definition; db-setup, rab-api and rab-worker render the SAME crewflow_owner URL; the image holds no password file. |
+| A2 | a | The next `up`: db-setup and db-harden find nothing to do (CREATEROLE already removed by db-harden); after a restart the apps boot on the NOCREATEROLE role; the next `up`, and `down` + `up`, change nothing (snapshot identical). |
+| A3 | a | CREATEROLE re-granted by an admin (unmarked): rab-api refuses to start ("has CREATEROLE after the schema bootstrap"); the next `up` removes it exactly once (db-setup or db-harden, whichever reads it first) and the API recovers; a Worker held on the same refusal (idle-quiet D) comes back after the operator's restart. |
 | C1 | c | Mode (c), the real child with `PG_DATABASE_URL` only: exit 0, every statement read-only (db log), nothing changed. |
 | C2 | c | Mode (c) with a password that does not log in: 64 ("Without PG_ADMIN_URL db-setup never changes the password"), nothing changed. |
 | C3 | c | Mode (c) with an unmarked CREATEROLE on a complete schema: 64, untouched. |
 | A4 | a | A new `PG_DATABASE_APP_PASSWORD`: the superuser sets it (same oid, new verifier), the old one refused, the apps recreated and healthy. |
 | A5 | a | `PG_ADMIN_URL` forced into a rab-api one-off or rab-worker, an empty crewflow_owner password (apps and db-setup): 64 before any connection. |
 | S8 | a | No log holds a password, APP_SECRET or a SCRAM verifier. |
-| B1 | b | Mode (b), BOTH URLs set, a NON-superuser admin (CREATEROLE + the database grants WITH GRANT OPTION): created, apps healthy, the admin URL in no app container. |
-| B2 | b | The next `up`: that admin removes CREATEROLE (CREATEROLE + ADMIN OPTION). |
+| B1 | b | Mode (b), BOTH URLs set, a NON-superuser admin (CREATEROLE + the database grants WITH GRANT OPTION): created, CREATEROLE marked, then removed by db-harden as that admin in the same deploy (M1); apps healthy, the admin URL in no app container. |
+| B2 | b | The next `up`: db-setup and db-harden find nothing to do; the apps boot on the NOCREATEROLE role. |
 | B3 | b | A new password inside `PG_DATABASE_URL`: set by the admin, the old one refused. |
-| B4 | b | Refusals before any write: no ADMIN OPTION + a wrong password; two different databases; a non-crewflow_owner `PG_DATABASE_URL`; a crewflow_owner `PG_ADMIN_URL`; a BYPASSRLS / SUPERUSER crewflow_owner. |
+| B4 | b | Refusals before any write: a wrong password without the opt-in; two different databases; a non-crewflow_owner `PG_DATABASE_URL`; a crewflow_owner `PG_ADMIN_URL`; a second admin while another role (the first admin's ADMIN-only grant) is a member of crewflow_owner; then, with that membership removed by the test and restored afterwards, no ADMIN OPTION + a wrong password; a BYPASSRLS / SUPERUSER crewflow_owner. |
 | S8X | b | The log scan with a non-superuser admin (a verifier only as the db log's non-superuser residual). |
 | S11 | dep | `depends_on` ignored: the apps started before db-setup cannot log in and restart; healthy once db-setup has run. |
 | S9 | race | Two db-setup at once (advisory lock): both exit 0, exactly one creates; then two API starts at once: one migrate child applies, the other finds CURRENT. |
 | SP, H1a, H1b, N2 | ref | The admin-path refusals (search_path default; crewflow_owner owns the database, directly / inherited, with a planted operator: zero planted calls; a SET-only owner membership). |
 | N1 | ref | The transition from a separated deployment (runbook §5): the admin path refused; mode (c) with the crewflow_owner URL works and writes nothing. |
-| S7 | r256 | An R256 database upgrades with the same compose.env: the hand-made password kept (same verifier), CREATEROLE marked then removed on the next `up`; data, money, FKs, tenant ownership and RLS identical. |
+| S7 | r256 | An R256 database upgrades with the same compose.env: the hand-made password kept (same verifier), CREATEROLE marked, then removed by db-harden in the same deploy (M1); data, money, FKs, tenant ownership and RLS identical. |
 | S10C | pg15 | PostgreSQL 15: 64, nothing created. |
 | M1L | lock | One server per data volume. |
 
