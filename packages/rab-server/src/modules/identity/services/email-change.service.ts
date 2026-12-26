@@ -86,12 +86,12 @@ export class EmailChangeService {
 
   async request(
     ctx: AuthContext,
-    params: { targetUserId: string; newEmail: string; currentPassword: string | undefined; targetScope: EmailChangeTargetScope },
+    params: { targetUserId: string; newEmail: string; currentPassword: string | undefined; code?: string | undefined; targetScope: EmailChangeTargetScope },
   ): Promise<EmailChangeRequestResult> {
     // Fail closed on anything but the three scopes (e.g. through an `as never` cast): no flag, no reach.
     const requiredPermission = Object.prototype.hasOwnProperty.call(TARGET_SCOPE_FLAG, params?.targetScope) ? TARGET_SCOPE_FLAG[params.targetScope] : null;
     if (!requiredPermission) throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
-    await this.assertStepUp(ctx, params.currentPassword);
+    await this.assertStepUp(ctx, params.currentPassword, params.code);
     const newEmail = normalizeEmail(params.newEmail);
     const token = randomBytes(32).toString('hex');
     const tokenHash = createHash('sha256').update(token).digest('hex');
@@ -220,8 +220,12 @@ export class EmailChangeService {
     return { confirmed: true };
   }
 
-  /** Step-up with the ACTOR's own current password. A password-less (Google/Microsoft-only) actor cannot pass it. */
-  private async assertStepUp(ctx: AuthContext, currentPassword: string | undefined): Promise<void> {
+  /**
+   * Step-up with the ACTOR's own current password and, when the actor has two-factor on, the actor's current authenticator
+   * code in the same request (owner decision H64: changing an email is the one action that keeps the per-action code, like
+   * Twenty). A password-less (Google/Microsoft-only) actor cannot pass it.
+   */
+  private async assertStepUp(ctx: AuthContext, currentPassword: string | undefined, code: string | undefined): Promise<void> {
     if (ctx.inspectedBy) throw new ForbiddenException('Admin Inspect is read-only.');
     if (!currentPassword) {
       throw new ForbiddenException({ code: 'STEP_UP_REQUIRED', message: 'Confirm your own current password to change this email.' });
@@ -235,7 +239,7 @@ export class EmailChangeService {
         message: 'Your account signs in without a password, so it cannot confirm this change. Ask an administrator who signs in with a password.',
       });
     }
-    await this.stepUp.assertCurrentPassword(ctx, currentPassword);
+    await this.stepUp.assertPasswordAndCurrentCode(ctx, currentPassword, code);
   }
 
   private async isProtectedTx(manager: EntityManager, userId: string): Promise<boolean> {

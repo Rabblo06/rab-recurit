@@ -15989,3 +15989,29 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — Step-up scope like Twenty: email change keeps the code, backup codes do not (admin sign-in PR 6, owner decision H64; branch tw-be/pr6-step-up-scope; no SQL)
+
+- **What changed.** (1) Starting a verified email change (`EmailChangeService.request`, every route: `/managers`,
+  `/venue-managers`, `/staff`) now needs the actor's current password AND, when the actor has two-factor on, the actor's
+  current authenticator code in the same request (`StepUpReauthService.assertPasswordAndCurrentCode`). Before, only the
+  password was checked (a code only with `AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true`, which is off). A recovery code and a
+  session grant do not count; the code is replay-protected and burned in its own transaction. The existing
+  `assertRecentStepUp('user.email.change')` window in `StaffService` / `ManagerService.changeEmail` is unchanged.
+  (2) Generating new backup codes (`MfaManagementService.regenerateRecoveryCodes`) no longer needs a current code; it still
+  needs the password inline or a fresh password / SSO re-authentication grant of this session (a password account's own
+  sign-in grant never counts), and an account without an enabled factor still gets 409.
+- **Not changed (owner H64 / H87 / H86):** platform-admin grant and revoke keep their `assertRecentStepUp` window (H87);
+  issuing a member a one-time recovery code never had a step-up; no `can_impersonate`, no impersonation rule.
+- **Twenty:** `packages/twenty-server/src/engine/core-modules/user/user.resolver.ts:799-806` (fresh copy 1cfdd015):
+  `assertStepUpAuthenticationIfEnabledOrThrow` with the OTP on email change only.
+- **Abuse cases** (`step-up-scope-h64.integration.spec.ts`): actor with two-factor on: password alone → 403
+  `STEP_UP_MFA_REQUIRED` (audited `mfa_code_missing`), a wrong code or a recovery code → 403 `STEP_UP_MFA_INVALID`, a
+  right code with a wrong password → 403, nothing pending and the email unchanged; password + code → pending; the same
+  code again → 403 (replay). Actor with two-factor off: password only, as before. Backup codes: password alone → 200 and
+  the old set stops working; no password and no grant → 403 `STEP_UP_REQUIRED`, a wrong password → 403, nothing
+  generated; a fresh `/auth/step-up` grant → 200; two-factor off → 409. `mfa-totp-wave4.integration.spec.ts` follows H64.
+- **Residual:** someone holding an unlocked, enrolled session AND the password can replace the backup codes without the
+  authenticator (accepted by the owner, same as Twenty). The web dialogs must send `code` on email change for an enrolled
+  actor; until they do, such an actor gets 403 `STEP_UP_MFA_REQUIRED` (fails closed).
+- **SQL:** none.

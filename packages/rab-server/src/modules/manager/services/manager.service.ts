@@ -1293,6 +1293,7 @@ export class ManagerService {
         targetUserId: outcome.userId,
         newEmail: dto.email,
         currentPassword: dto.currentPassword,
+        code: dto.code,
         targetScope: requiredPermission === PermissionFlag.VENUE_MANAGER_CREATE ? 'venue_manager' : 'manager',
       });
     }

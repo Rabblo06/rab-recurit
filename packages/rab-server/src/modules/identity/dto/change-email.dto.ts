@@ -14,6 +14,12 @@ export class ChangeEmailDto {
   @IsString()
   @MaxLength(1024)
   currentPassword?: string;
+
+  /** The actor's current authenticator code; required when the actor has two-factor on (owner decision H64, like Twenty). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  code?: string;
 }
 
 /** CF-04: redemption of the single-use token mailed to the new address. */

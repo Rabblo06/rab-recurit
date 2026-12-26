@@ -261,7 +261,7 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect(await redis.client.exists(c4)).toBe(0);
   });
 
-  it('ABUSE: a recovery code works exactly once; regeneration needs password + a factor and invalidates the old set', async () => {
+  it('ABUSE: a recovery code works exactly once; regeneration needs the password (no code since H64) and invalidates the old set', async () => {
     const who = await manager('w4rc');
     const token = await accessToken(who);
     const { recoveryCodes } = await enrol(who, token, 0);
@@ -272,12 +272,10 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).body.recoveryCodesRemaining).toBe(9);
     expect((await auditActions(who.userId)).some((a) => a.action === 'user.mfa_recovery_code_used')).toBe(true);
 
-    const noFactor = await http().post('/rest/v1/auth/mfa/recovery-codes').set(bearer(token)).send({ currentPassword: who.password });
-    expect(noFactor.status).toBe(403);
-    expect(noFactor.body.code).toBe('STEP_UP_MFA_INVALID');
+    // Owner decision H64 (like Twenty): the password (or a fresh step-up grant) is still required, a code no longer is.
     const wrongPassword = await http().post('/rest/v1/auth/mfa/recovery-codes').set(bearer(token)).send({ currentPassword: 'nope', code: recoveryCodes[3] });
     expect(wrongPassword.status).toBe(403);
-    const regenerated = await http().post('/rest/v1/auth/mfa/recovery-codes').set(bearer(token)).send({ currentPassword: who.password, code: recoveryCodes[3] });
+    const regenerated = await http().post('/rest/v1/auth/mfa/recovery-codes').set(bearer(token)).send({ currentPassword: who.password });
     expect(regenerated.status).toBe(200);
     expect(regenerated.body.recoveryCodes).toHaveLength(10);
     // An old code (never used) no longer works; a new one does.

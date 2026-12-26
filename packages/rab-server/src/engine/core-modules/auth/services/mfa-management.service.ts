@@ -152,11 +152,17 @@ export class MfaManagementService {
 
   async regenerateRecoveryCodes(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
-    const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
-    if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+    // Owner decision H64 (like Twenty): new backup codes need "it is really you, now" (the current password inline, or a
+    // fresh password / SSO re-authentication grant of THIS session) but no longer a current two-factor code. Only an own
+    // email change keeps the per-action code. The identity proof itself is unchanged.
+    const { proof: provedWith } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: false, allowRecoveryCode: false });
     const { codes, notice } = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Re-read in the writing transaction: an account without an enabled factor gets no codes (fail closed).
+      if ((await this.factors.state(manager, ctx.userId))?.totpEnabled !== true) {
+        throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+      }
       const fresh = await this.factors.regenerateRecoveryCodes(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: method } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith } });
       return { codes: fresh, notice: await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'recovery_codes_regenerated') };
     });
     this.notices.publish(notice);
