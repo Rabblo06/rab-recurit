@@ -15994,12 +15994,16 @@ A separate read-only security review of #512 found no Critical. What changed:
 - **M1, a removal that is hidden.** A suspended or deactivated account is refused before anything is consumed. Any
   refusal after the factor was removed keeps its status and code and adds `twoFactorTurnedOff: true`. That covers a
   later sign-in gate, a lost challenge, and the challenge store failing after commit.
-- **M2, step-up.** Both writers of the "Require two-factor" switch now need a recent step-up of their own session
-  (403 `STEP_UP_REQUIRED`, new action `organisation.two_factor_requirement.update`):
-  - the CEO route, after the CEO check, so a non-CEO still gets 403 FORBIDDEN;
-  - the admin route when only the switch is sent.
-  - This matches the sign-in methods on the same admin route and the CEO's AI settings. **Stricter-direction choice,
-    flagged to the lead.**
+- **M2, step-up. Known residual, pending H64.** Changing the "Require two-factor" switch needs no recent step-up:
+  - the CEO route (`PATCH /workspace/security/two-factor`);
+  - the admin route when only the switch is sent. When it is sent with sign-in methods, their step-up covers the one
+    transaction.
+  - So a stolen CEO or admin session can turn the requirement off. Each change is audited, and turning it off revokes
+    nothing.
+  - Not built, because the owner's direction is "step-up removed" (prompt row 9), and keeping Twenty's narrow step-up
+    is H64. The lead added a sub-question to H64: if the narrow step-up is kept, require it for the switch too.
+  - The change is ready on local branch tw-be/pr4-m2-stepup-parked (commit e000989f7) and can be re-added in a small
+    follow-up.
 - **M3, issuer proof.** Issuing still needs no fresh proof from the issuer. This is H64 and is not built. The trade-off
   above stands.
 - **M4, CEO for CEO.** On the CEO route, a target who is also this organisation's CEO is refused (409
@@ -16021,7 +16025,5 @@ A separate read-only security review of #512 found no Critical. What changed:
   - The redeem spec covers a stale version, inactive status, an issuer who lost the right, a target who became an
     admin, a refusal after removal, and the challenge store failing.
   - The issue spec covers CEO for CEO, the lock order, and the 23505 surfacing.
-  - The switch spec covers the step-up on both writers, and that a non-CEO is never asked to step up.
-  - The lane-D step-up matrix covers the new action.
 - **Gap.** The revoke on disable and admin reset has no unit test (MfaManagementService has none). It becomes testable
   on real rows when TW-5 lands.

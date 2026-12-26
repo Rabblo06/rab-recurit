@@ -6,7 +6,6 @@ import { PlatformAdminService } from '../../platform-admin/platform-admin.servic
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { SecurityVersionService } from '../services/security-version.service';
-import { StepUpReauthService } from '../services/step-up-reauth.service';
 import { isOrganisationCeoTx } from './organisation-ceo';
 import { OrganisationTwoFactorRequirementStore } from './two-factor-stores';
 
@@ -16,9 +15,7 @@ export interface TwoFactorRequirementView {
   canChangeTwoFactorRequirement: boolean;
 }
 
-export type PlatformAdminTwoFactorActor = Pick<AuthContext, 'userId' | 'inspectedBy' | 'organisationId' | 'workspaceId' | 'sessionId'>;
-/** The step-up action both writers name (#512 review M2). */
-const STEP_UP_ACTION = 'organisation.two_factor_requirement.update' as const;
+export type PlatformAdminTwoFactorActor = Pick<AuthContext, 'userId' | 'inspectedBy'>;
 
 const NOT_CEO = { code: 'FORBIDDEN', message: 'Only the CEO can change whether two-factor authentication is required.' } as const;
 
@@ -39,10 +36,7 @@ const NOT_CEO = { code: 'FORBIDDEN', message: 'Only the CEO can change whether t
  * CHANGED`: previous, next, changed, via), also when the value does not change (`changed: false`); an audit failure
  * rolls the change back. A real change bumps the organisation's security version. Turning it on revokes no session:
  * members without a factor are asked to set one up at their NEXT sign-in (Twenty: PROVISION_REQUIRED at sign-in only).
- * Admin Inspect sessions are refused. Both writers need a recent step-up of their OWN session (#512 review M2; 403
- * STEP_UP_REQUIRED, `organisation.two_factor_requirement.update`), like the sign-in methods on the same admin route and
- * the CEO's other organisation-security settings (AI). When the switch is sent together with sign-in methods, the
- * step-up of `OrganisationAuthProvidersService.update` covers the one transaction.
+ * Admin Inspect sessions are refused.
  *
  * Until the TW-2 migration (H68) the store is the pending one: reads false, writes answer 503 and change nothing.
  */
@@ -54,7 +48,6 @@ export class OrganisationTwoFactorRequirementService {
     private readonly platformAdmin: PlatformAdminService,
     private readonly securityVersion: SecurityVersionService,
     private readonly store: OrganisationTwoFactorRequirementStore,
-    private readonly stepUp: StepUpReauthService,
   ) {}
 
   /** For `GET /workspace/security`, in the caller's transaction (bound to the caller's own organisation). */
@@ -75,11 +68,6 @@ export class OrganisationTwoFactorRequirementService {
     this.refuseInspection(ctx);
     const next = requireBoolean(value);
     const organisationId = requireOrganisation(ctx);
-    // CEO check first (a non-CEO is told 403 FORBIDDEN, not asked to step up), then the step-up, then the write, which
-    // re-checks the CEO in its own transaction.
-    const isCeo = await this.tenantContext.runInTenantContext(ctx, (manager) => isOrganisationCeoTx(manager, ctx.userId, organisationId));
-    if (!isCeo) throw new ForbiddenException(NOT_CEO);
-    await this.stepUp.assertRecentStepUp({ organisationId, workspaceId: ctx.workspaceId ?? null, userId: ctx.userId, sessionId: ctx.sessionId }, STEP_UP_ACTION);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       if (!(await isOrganisationCeoTx(manager, ctx.userId, organisationId))) throw new ForbiddenException(NOT_CEO);
       await this.applyTx(manager, { organisationId, userId: ctx.userId }, next, 'ceo');
@@ -90,8 +78,6 @@ export class OrganisationTwoFactorRequirementService {
   async setAsPlatformAdmin(actor: PlatformAdminTwoFactorActor, organisationId: string, value: unknown): Promise<{ twoFactorRequired: boolean }> {
     this.refuseInspection(actor);
     const next = requireBoolean(value);
-    // Checked against the administrator's OWN organisation and session, before the target is touched.
-    await this.stepUp.assertRecentStepUp({ organisationId: actor.organisationId, workspaceId: actor.workspaceId ?? null, userId: actor.userId, sessionId: actor.sessionId }, STEP_UP_ACTION);
     const ctx = { organisationId, workspaceId: null, userId: actor.userId, role: '', inspectedBy: undefined };
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.applyAsPlatformAdminTx(manager, actor, organisationId, next);
@@ -104,7 +90,7 @@ export class OrganisationTwoFactorRequirementService {
    * user (e.g. the sign-in-methods update, so both changes commit or neither does). Re-checks the administrator and the
    * organisation itself; never trusts the caller's checks.
    */
-  async applyAsPlatformAdminTx(manager: EntityManager, actor: Pick<AuthContext, 'userId' | 'inspectedBy'>, organisationId: string, value: unknown): Promise<void> {
+  async applyAsPlatformAdminTx(manager: EntityManager, actor: PlatformAdminTwoFactorActor, organisationId: string, value: unknown): Promise<void> {
     this.refuseInspection(actor);
     const next = requireBoolean(value);
     if (!(await this.platformAdmin.isPlatformAdminTx(manager, actor))) {

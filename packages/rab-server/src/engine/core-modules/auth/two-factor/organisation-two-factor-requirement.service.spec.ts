@@ -1,11 +1,10 @@
-import { ForbiddenException, HttpException } from '@nestjs/common';
+import { HttpException } from '@nestjs/common';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { SecurityVersionService } from '../services/security-version.service';
-import { StepUpReauthService } from '../services/step-up-reauth.service';
 import { ORGANISATION_CEO_CHECK_SQL } from './organisation-ceo';
 import { OrganisationTwoFactorRequirementService } from './organisation-two-factor-requirement.service';
 import { OrganisationTwoFactorRequirementStore, PendingIssuedRecoveryCodeStore, PendingOrganisationTwoFactorRequirementStore, TWO_FACTOR_SETTING_UNAVAILABLE } from './two-factor-stores';
@@ -20,7 +19,7 @@ const ORG = '00000000-0000-4000-8000-0000000c0001';
 const OTHER_ORG = '00000000-0000-4000-8000-0000000c0002';
 const CEO = '00000000-0000-4000-8000-0000000c0003';
 
-function harness(opts: { isCeo?: boolean; isAdmin?: boolean; store?: OrganisationTwoFactorRequirementStore; auditFails?: boolean; noStepUp?: boolean } = {}) {
+function harness(opts: { isCeo?: boolean; isAdmin?: boolean; store?: OrganisationTwoFactorRequirementStore; auditFails?: boolean } = {}) {
   const boundContexts: unknown[] = [];
   const manager = {
     query: jest.fn(async (sql: string) => (sql === ORGANISATION_CEO_CHECK_SQL ? [{ is_ceo: opts.isCeo === true }] : [])),
@@ -39,20 +38,14 @@ function harness(opts: { isCeo?: boolean; isAdmin?: boolean; store?: Organisatio
   const platformAdmin = { isPlatformAdminTx: jest.fn(async () => opts.isAdmin === true) };
   const securityVersion = { bumpOrganisation: jest.fn(async () => undefined) };
   const store = opts.store ?? new PendingOrganisationTwoFactorRequirementStore();
-  const stepUp = {
-    assertRecentStepUp: jest.fn(async () => {
-      if (opts.noStepUp) throw new ForbiddenException({ code: 'STEP_UP_REQUIRED', mfa: true });
-    }),
-  };
   const service = new OrganisationTwoFactorRequirementService(
     tenantContext,
     audit as unknown as AuditService,
     platformAdmin as unknown as PlatformAdminService,
     securityVersion as unknown as SecurityVersionService,
     store,
-    stepUp as unknown as StepUpReauthService,
   );
-  return { service, manager, audit, platformAdmin, securityVersion, boundContexts, stepUp };
+  return { service, manager, audit, platformAdmin, securityVersion, boundContexts };
 }
 
 function fakeStore(initial: boolean, visible = true) {
@@ -171,21 +164,6 @@ describe('OrganisationTwoFactorRequirementService', () => {
       expect((await status(() => h.service.setAsCeo(ctx(), value))).status).toBe(400);
     });
 
-    it('ABUSE (#512 review M2): the CEO without a recent step-up of THIS session → 403 STEP_UP_REQUIRED; nothing written or audited', async () => {
-      const store = fakeStore(false);
-      const h = harness({ isCeo: true, store, noStepUp: true });
-      expect(await status(() => h.service.setAsCeo(ctx({ sessionId: 'sess-1' }), false))).toMatchObject({ status: 403, body: { code: 'STEP_UP_REQUIRED' } });
-      expect(h.stepUp.assertRecentStepUp).toHaveBeenCalledWith({ organisationId: ORG, workspaceId: null, userId: CEO, sessionId: 'sess-1' }, 'organisation.two_factor_requirement.update');
-      expect(store.write).not.toHaveBeenCalled();
-      expect(h.audit.record).not.toHaveBeenCalled();
-    });
-
-    it('a non-CEO is told 403 FORBIDDEN, never asked to step up', async () => {
-      const h = harness({ isCeo: false, store: fakeStore(false) });
-      expect(await status(() => h.service.setAsCeo(ctx({ role: 'manager' }), true))).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
-      expect(h.stepUp.assertRecentStepUp).not.toHaveBeenCalled();
-    });
-
     it('a context without an organisation is refused (fail closed)', async () => {
       const h = harness({ isCeo: true, store: fakeStore(false) });
       expect((await status(() => h.service.setAsCeo(ctx({ organisationId: null }), true))).status).toBe(403);
@@ -196,33 +174,23 @@ describe('OrganisationTwoFactorRequirementService', () => {
     it('ABUSE: a CEO who is not a live platform administrator is refused; nothing written', async () => {
       const store = fakeStore(false);
       const h = harness({ isCeo: true, isAdmin: false, store });
-      expect((await status(() => h.service.setAsPlatformAdmin({ userId: CEO, organisationId: ORG, workspaceId: null }, ORG, true))).status).toBe(403);
+      expect((await status(() => h.service.setAsPlatformAdmin({ userId: CEO }, ORG, true))).status).toBe(403);
       expect(store.write).not.toHaveBeenCalled();
     });
 
     it('an unknown organisation (row not visible) is 404 and nothing is audited', async () => {
       const h = harness({ isAdmin: true, store: fakeStore(false, false) });
-      expect((await status(() => h.service.setAsPlatformAdmin({ userId: 'admin-1', organisationId: ORG, workspaceId: null }, OTHER_ORG, true))).status).toBe(404);
+      expect((await status(() => h.service.setAsPlatformAdmin({ userId: 'admin-1' }, OTHER_ORG, true))).status).toBe(404);
       expect(h.audit.record).not.toHaveBeenCalled();
     });
 
     it('a live administrator: bound to the TARGET organisation, audited via platform_admin', async () => {
       const store = fakeStore(false);
       const h = harness({ isAdmin: true, store });
-      expect(await h.service.setAsPlatformAdmin({ userId: 'admin-1', organisationId: ORG, workspaceId: null }, OTHER_ORG, true)).toEqual({ twoFactorRequired: true });
+      expect(await h.service.setAsPlatformAdmin({ userId: 'admin-1' }, OTHER_ORG, true)).toEqual({ twoFactorRequired: true });
       expect(h.boundContexts[0]).toMatchObject({ organisationId: OTHER_ORG, userId: 'admin-1' });
-      expect(h.platformAdmin.isPlatformAdminTx).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: 'admin-1' }));
+      expect(h.platformAdmin.isPlatformAdminTx).toHaveBeenCalledWith(expect.anything(), { userId: 'admin-1' });
       expect(h.audit.record).toHaveBeenCalledWith(expect.anything(), { organisationId: OTHER_ORG, userId: 'admin-1' }, AuditAction.ORGANISATION_TWO_FACTOR_REQUIREMENT_CHANGED, expect.objectContaining({ metadata: { previous: false, next: true, changed: true, via: 'platform_admin' } }));
-    });
-
-    it('ABUSE (#512 review M2): an administrator without a recent step-up of their OWN session → 403 STEP_UP_REQUIRED, before the target is touched', async () => {
-      const store = fakeStore(false);
-      const h = harness({ isAdmin: true, store, noStepUp: true });
-      const actor = { userId: 'admin-1', organisationId: ORG, workspaceId: null, sessionId: 'sess-a' };
-      expect(await status(() => h.service.setAsPlatformAdmin(actor, OTHER_ORG, false))).toMatchObject({ status: 403, body: { code: 'STEP_UP_REQUIRED' } });
-      expect(h.stepUp.assertRecentStepUp).toHaveBeenCalledWith({ organisationId: ORG, workspaceId: null, userId: 'admin-1', sessionId: 'sess-a' }, 'organisation.two_factor_requirement.update');
-      expect(h.boundContexts).toEqual([]);
-      expect(store.write).not.toHaveBeenCalled();
     });
 
     it('the in-transaction form re-checks the administrator itself', async () => {
@@ -232,7 +200,7 @@ describe('OrganisationTwoFactorRequirementService', () => {
 
     it('an inspecting administrator is refused', async () => {
       const h = harness({ isAdmin: true, store: fakeStore(false) });
-      expect((await status(() => h.service.setAsPlatformAdmin({ userId: 'admin-1', organisationId: ORG, workspaceId: null, inspectedBy: 'admin-1' }, ORG, true))).status).toBe(403);
+      expect((await status(() => h.service.setAsPlatformAdmin({ userId: 'admin-1', inspectedBy: 'admin-1' }, ORG, true))).status).toBe(403);
     });
   });
 
