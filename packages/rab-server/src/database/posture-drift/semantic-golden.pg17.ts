@@ -822,7 +822,7 @@ export const SEMANTIC_GOLDEN_PG17: readonly string[] = Object.freeze([
   "trigger|organisation_ai_model_policy|_organisation_ai_model_policy_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()|def=033da0cf3f5d9ecad7b878c8c59666d9",
   "trigger|organisation_ai_model_preference|_organisation_ai_model_preference_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()|def=c57842e286bad00d264b91d6eb8832e5",
   "trigger|organisation_ai_setting|_organisation_ai_setting_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()|def=4d5b1e343ae5e9db331a17d5115ca1e7",
-  "trigger|organisation_ai_setting|_organisation_ai_setting_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()|def=4f17321f1dcba71060738ed846feff9a",
+  "trigger|organisation_ai_setting|_organisation_ai_setting_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()|def=a6dbd8d96fbe77080800b8218b058141",
   "trigger|organisation_payroll_setting|_organisation_payroll_setting_grant_parity_delete|enabled=O|core.owner_login_grant_parity_guard()|def=4d5b1e343ae5e9db331a17d5115ca1e7",
   "trigger|organisation_payroll_setting|_organisation_payroll_setting_grant_parity_truncate|enabled=O|core.owner_login_grant_parity_guard()|def=0be8c43eadd64a41d76c54566871a3ce",
   "trigger|organisation_payroll_setting|_organisation_payroll_setting_grant_parity_update|enabled=O|core.owner_login_grant_parity_guard()|def=2042de3cdc73d253f67d0c01fb507a63",
