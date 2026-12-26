@@ -464,6 +464,15 @@ public final class APIClient: @unchecked Sendable {
         return bare == SecondFactorContract.verifyPath || bare == SecondFactorContract.enrolmentConfirmPath
     }
 
+    /// Every pre-session second-factor route (`/auth/mfa/challenge/*`: verify,
+    /// enrolment, enrolment/confirm, cancel). None carries the stored account's
+    /// bearer: the challenge token is its only credential (#505 review I-1).
+    /// Only the two session-issuing answers above also use `sessionlessSession`.
+    static func omitsBearer(_ path: String) -> Bool {
+        let bare = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        return bare.hasPrefix("/auth/mfa/challenge/")
+    }
+
     /// A 401 answered by a route HANDLER (a wrong 2FA code, a lapsed
     /// challenge) rather than by the auth guard: the session is fine, so it
     /// must never trigger a refresh, and the request is never replayed (the
@@ -501,10 +510,10 @@ public final class APIClient: @unchecked Sendable {
     ) async throws -> Data {
         // `generation` is captured once per call; the 401 replay reuses it so
         // it can never run under an identity that replaced this one meanwhile.
-        // The two pre-session answers carry their challenge token, never the
-        // stored account's bearer (#505 re-review item 2).
+        // The pre-session challenge routes carry their challenge token, never
+        // the stored account's bearer (#505 re-review item 2, review I-1).
         let sessionless = Self.isSessionlessAnswer(path)
-        let bearer = sessionless ? nil : tokens.accessToken()
+        let bearer = Self.omitsBearer(path) ? nil : tokens.accessToken()
         if let required = options.requiredSessionUserId, tokens.sessionUserId() != required {
             throw APIError.sessionChanged
         }

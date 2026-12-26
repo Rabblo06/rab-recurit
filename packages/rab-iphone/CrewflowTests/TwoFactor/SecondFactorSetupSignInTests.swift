@@ -965,3 +965,57 @@ final class SecondFactorSetupViewModelTests: XCTestCase {
         XCTAssertEqual(TwoFactorTurnedOffText.setupNow, "Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in.")
     }
 }
+
+// MARK: Review of #505 @8311c9d6b, I-1: no stored bearer on any challenge route
+
+@MainActor
+final class SecondFactorChallengeBearerTests: XCTestCase {
+    private var server: StubServer { URLProtocolStub.server }
+
+    override func setUp() async throws {
+        server.reset()
+    }
+
+    func testEveryChallengeRouteOmitsTheStoredBearer() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        server.setHandler { request in
+            request.url!.path == "/rest/v1/auth/mfa" ? .json(200, "{}") : .empty(204)
+        }
+        let paths = [
+            SecondFactorContract.enrolmentPath,
+            SecondFactorContract.enrolmentConfirmPath,
+            SecondFactorContract.verifyPath,
+            SecondFactorContract.cancelPath,
+        ]
+        for path in paths {
+            try await client.requestVoid(.post, path, body: ["challengeToken": "challenge-enrol-1"])
+        }
+        for path in paths {
+            let sent = try XCTUnwrap(server.requests(to: path).first, path)
+            XCTAssertNil(sent.bearer, "\(path) carries only its challenge token")
+            XCTAssertEqual(sent.jsonBody?["challengeToken"] as? String, "challenge-enrol-1", path)
+        }
+        XCTAssertEqual(tokens.accessToken(), "stored-access", "the stored session is untouched")
+
+        // A signed-in route still sends the stored bearer.
+        _ = try await client.request(.get, "/auth/mfa", as: EmptyJSON.self)
+        XCTAssertEqual(server.requests(to: "/auth/mfa").first?.bearer, "Bearer stored-access")
+    }
+
+    func testOnlyTheChallengeRoutesOmitTheBearer() {
+        XCTAssertTrue(APIClient.omitsBearer("/auth/mfa/challenge/enrolment"))
+        XCTAssertTrue(APIClient.omitsBearer("/auth/mfa/challenge/cancel"))
+        XCTAssertTrue(APIClient.omitsBearer("/auth/mfa/challenge/verify?x=1"))
+        XCTAssertFalse(APIClient.omitsBearer("/auth/mfa"))
+        XCTAssertFalse(APIClient.omitsBearer("/auth/mfa/disable"))
+        XCTAssertFalse(APIClient.omitsBearer("/auth/logout"))
+        // The separate URLSession stays for the two session-issuing answers only.
+        XCTAssertTrue(APIClient.isSessionlessAnswer(SecondFactorContract.verifyPath))
+        XCTAssertTrue(APIClient.isSessionlessAnswer(SecondFactorContract.enrolmentConfirmPath))
+        XCTAssertFalse(APIClient.isSessionlessAnswer(SecondFactorContract.enrolmentPath))
+        XCTAssertFalse(APIClient.isSessionlessAnswer(SecondFactorContract.cancelPath))
+    }
+}
+
+private struct EmptyJSON: Decodable {}
