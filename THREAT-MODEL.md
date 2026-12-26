@@ -15838,3 +15838,38 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
+
+- **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
+  of the account, an admin or "sign out everywhere" revokes that session. Before this change the stream kept receiving
+  events until its next heartbeat (`REALTIME_HEARTBEAT_INTERVAL_MS`, 30 s): up to 30 s of offer, shift, attendance,
+  notification and payroll-record events (ids and types only, never payloads) after the revoke.
+- **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
+  `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
+  `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
+  transaction, discarded by any rollback on the query runner (savepoint included), detached from the caller. The gateway
+  recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
+  this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
+  stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
+- **Fail closed / never fail the revoke:** a kill frame for this user that cannot be read, or a stream with no session id,
+  closes. A failed, slow (2 s bound; the request-path client already fails fast) or unavailable Redis PUBLISH is one warning
+  with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
+  revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
+  Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
+  reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
+  `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
+  Worker as poison and never forwarded. The frame carries ids only (organisation, user, session selector): no reason,
+  actor, token or hash.
+- **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
+  mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
+  `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
+  service is not called and behaviour is exactly the heartbeat's.
+- **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
+  not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
+  with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
+  `realtime-gateway.controller.spec.ts` (each selector closes and frees the slot and subscription with nothing forwarded;
+  another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
+  backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
+  commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
