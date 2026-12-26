@@ -25,12 +25,15 @@ export default function CodeProofField({
   error,
   errorId,
   disabled,
+  allowRecovery = true,
 }: {
   proof: CodeProof;
   onChange: (proof: CodeProof) => void;
   error?: string;
   errorId: string;
   disabled?: boolean;
+  /** False where only the authenticator counts (new backup codes, owner rules R.2): no "Use a recovery code instead". */
+  allowRecovery?: boolean;
 }) {
   return (
     <>
@@ -60,22 +63,24 @@ export default function CodeProofField({
           autoFocus
         />
       )}
-      <button
-        type="button"
-        className="acs-link acs-link--start"
-        // Switching mid-request would clear the code being checked and change what the answer refers to.
-        disabled={disabled}
-        onClick={() =>
-          onChange({
-            mode: proof.mode === 'totp' ? 'recovery' : 'totp',
-            value: '',
-          })
-        }
-      >
-        {proof.mode === 'totp'
-          ? 'Use a recovery code instead'
-          : 'Use an authenticator code instead'}
-      </button>
+      {allowRecovery && (
+        <button
+          type="button"
+          className="acs-link acs-link--start"
+          // Switching mid-request would clear the code being checked and change what the answer refers to.
+          disabled={disabled}
+          onClick={() =>
+            onChange({
+              mode: proof.mode === 'totp' ? 'recovery' : 'totp',
+              value: '',
+            })
+          }
+        >
+          {proof.mode === 'totp'
+            ? 'Use a recovery code instead'
+            : 'Use an authenticator code instead'}
+        </button>
+      )}
     </>
   );
 }

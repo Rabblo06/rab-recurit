@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../shared/api';
 import ModalFrame from '../../shared/components/ModalFrame';
-import { getApiErrorCode, getApiErrorMessage } from '../../shared/lib/apiError';
+import { getApiErrorCode, getApiErrorMessage, getApiErrorStatus } from '../../shared/lib/apiError';
+import { retryAfterMs } from '../../shared/lib/polling';
 
 /**
  * The signed-in person's own `GET /auth/mfa`. The key is the same as `features/auth/mfa` `MFA_STATUS_KEY` (the spec
@@ -17,18 +18,46 @@ export interface EmailChangeProof {
 }
 
 const CODE_LENGTH = 6;
+
+/**
+ * The server's answers this dialog explains (tw-be's contract for #525, owner rules 26 Dec 21:00): the one place the
+ * error codes live. 403 unless marked. A wrong password has no code, only the server's message.
+ */
+const EMAIL_STEP_UP = {
+  /** Two-factor on and no code. */
+  codeMissing: 'STEP_UP_MFA_REQUIRED',
+  /** A wrong, replayed or backup code. */
+  codeInvalid: 'STEP_UP_MFA_INVALID',
+  /** No password in the request; after a submit (which always sends one) only an older server's window says this. */
+  passwordMissing: 'STEP_UP_REQUIRED',
+  /** The actor signs in without a password, so cannot confirm the change. */
+  unavailable: 'STEP_UP_UNAVAILABLE',
+  /** 429, with `retryAfter` (seconds): too many password attempts. */
+  rateLimited: 'STEP_UP_RATE_LIMITED',
+  /** rab-server step-up-reauth.service.ts `PASSWORD_MESSAGE`. */
+  wrongPasswordMessage: 'Re-enter your current password to continue.',
+} as const;
+
 const CODE_MISSING = 'Enter the 6-digit code from your authenticator app to confirm this change.';
 const CODE_INVALID = 'That code didn’t work. Check your authenticator app and try again.';
 const WRONG_PASSWORD = 'That password didn’t work. Check it and try again.';
 /** A leftover session-window refusal (an older server): never a silent dead end. */
 const SIGN_IN_AGAIN = 'For your security, sign out and sign back in, then try this change again.';
-/** rab-server step-up-reauth.service.ts `PASSWORD_MESSAGE` (a wrong current password). */
-const SERVER_WRONG_PASSWORD = 'Re-enter your current password to continue.';
+const UNAVAILABLE =
+  'Your account signs in without a password, so it can’t confirm this change. Ask an administrator who signs in with a password.';
+
+function rateLimitedText(err: unknown): string {
+  // The body's `retryAfter` (seconds) first, then the Retry-After header.
+  const body = (err as { response?: { data?: { retryAfter?: unknown } } } | null)?.response?.data?.retryAfter;
+  const ms = typeof body === 'number' && Number.isFinite(body) && body > 0 ? body * 1000 : retryAfterMs(err);
+  const minutes = Math.max(1, Math.ceil((ms ?? 60_000) / 60_000));
+  return `Too many attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+}
 
 function isWrongPassword(err: unknown, errorCode: string | null): boolean {
-  if (errorCode === 'STEP_UP_PASSWORD_INVALID') return true;
+  if (errorCode) return false;
   const data = (err as { response?: { status?: number; data?: { message?: unknown } } } | null)?.response;
-  return data?.status === 403 && data.data?.message === SERVER_WRONG_PASSWORD;
+  return data?.status === 403 && data.data?.message === EMAIL_STEP_UP.wrongPasswordMessage;
 }
 
 /**
@@ -99,17 +128,21 @@ export default function EmailChangeStepUpDialog({
       // The server spends a presented code before it checks the target (404/400/409), so it never works twice.
       if (sentCode) setCode('');
       const errorCode = getApiErrorCode(err);
-      if (errorCode === 'STEP_UP_MFA_REQUIRED') {
+      if (errorCode === EMAIL_STEP_UP.codeMissing) {
         setServerAskedForCode(true);
         setCodeError(CODE_MISSING);
         requestAnimationFrame(() => codeInput.current?.focus());
-      } else if (errorCode === 'STEP_UP_MFA_INVALID') {
+      } else if (errorCode === EMAIL_STEP_UP.codeInvalid) {
         setCodeError(CODE_INVALID);
         requestAnimationFrame(() => codeInput.current?.focus());
       } else if (isWrongPassword(err, errorCode)) {
         setPasswordError(WRONG_PASSWORD);
-      } else if (errorCode === 'STEP_UP_REQUIRED') {
+      } else if (errorCode === EMAIL_STEP_UP.passwordMissing) {
         setError(SIGN_IN_AGAIN);
+      } else if (errorCode === EMAIL_STEP_UP.unavailable) {
+        setError(UNAVAILABLE);
+      } else if (errorCode === EMAIL_STEP_UP.rateLimited || getApiErrorStatus(err) === 429) {
+        setError(rateLimitedText(err));
       } else {
         setError(getApiErrorMessage(err, 'The email could not be changed.'));
       }

@@ -150,3 +150,18 @@ it('an invited target: the same proof, with copy that says the invitation’s ad
   fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
   await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ currentPassword: 'my-own-password', code: '123456' }));
 });
+
+it('a password-less actor (STEP_UP_UNAVAILABLE) is told why; too many password attempts (429 STEP_UP_RATE_LIMITED) says when to retry', async () => {
+  const onSubmit = jest
+    .fn()
+    .mockRejectedValueOnce(refusal('STEP_UP_UNAVAILABLE'))
+    .mockRejectedValueOnce({ isAxiosError: true, response: { status: 429, data: { code: 'STEP_UP_RATE_LIMITED', retryAfter: 120 } } });
+  mount(onSubmit);
+  typePassword();
+  await waitFor(() => expect(send()).toBeEnabled());
+  fireEvent.click(send());
+  expect(await screen.findByRole('alert')).toHaveTextContent('Your account signs in without a password, so it can’t confirm this change.');
+  fireEvent.click(send());
+  await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Too many attempts. Try again in 2 minutes.'));
+  expect(screen.getByRole('dialog')).toBeInTheDocument();
+});

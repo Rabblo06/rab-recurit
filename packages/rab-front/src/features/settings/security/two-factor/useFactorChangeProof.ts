@@ -12,6 +12,8 @@ import { codeReady, EMPTY_CODE, type CodeProof } from './CodeProofField';
 import { usesPassword } from './ConfirmIdentityFields';
 
 const WRONG_PASSWORD = 'That password didn’t work. Check it and try again.';
+const SIGN_IN_AGAIN =
+  'For your security, sign out and sign back in, then try again.';
 
 /**
  * An expired session is the one failure these dialogs cannot show usefully inline: the persistent "Sign in again" toast
@@ -24,11 +26,11 @@ export function reportExpiredSession(err: unknown, fallback: string): boolean {
 }
 
 /**
- * The proof a change to an ENROLLED factor needs: identity (password inline, or a fresh SSO re-auth / sign-in grant for
- * an account without one) and, when `requiresCode` (the default; turning two-factor off), a current code or recovery
- * code too — rab-server `assertIdentityProof(…, { requireFactor: true, allowRecoveryCode: true })`. New recovery codes
- * pass `requiresCode: false` (owner decision H64, like Twenty: identity only, no code; rab-server
- * `regenerateRecoveryCodes` → `requireFactor: false`), and then no code is ever sent. One request in flight at a time; on any
+ * The proof a change to an ENROLLED factor needs. Turning off: identity (password inline, or a fresh SSO re-auth /
+ * sign-in grant for an account without one) AND a current code or recovery code — rab-server
+ * `assertIdentityProof(…, { requireFactor: true, allowRecoveryCode: true })`. New backup codes pass `identity: false`
+ * (owner rules 26 Dec 21:00, R.2, like Twenty `generateTwoFactorAuthenticationBackupCodes`): a fresh current
+ * authenticator code only, no password, and the caller offers no recovery code. One request in flight at a time; on any
  * failure the typed values are kept and the error is shown ONCE, inside the dialog: under its field (password, code) or
  * as the dialog's alert. No toast on top of it (one announcement per error); only an expired session gets the
  * persistent "Sign in again" toast instead.
@@ -39,9 +41,9 @@ export function reportExpiredSession(err: unknown, fallback: string): boolean {
 export function useFactorChangeProof(
   status: MfaStatus,
   fallbackMessage: string,
-  { requiresCode = true }: { requiresCode?: boolean } = {},
+  { identity = true }: { identity?: boolean } = {},
 ) {
-  const withPassword = usesPassword(status);
+  const withPassword = identity && usesPassword(status);
   const [password, setPasswordRaw] = useState('');
   const [passwordError, setPasswordError] = useState<string>();
   const [proof, setProofRaw] = useState<CodeProof>(EMPTY_CODE);
@@ -52,9 +54,7 @@ export function useFactorChangeProof(
   const inFlight = useRef(false);
 
   const canSubmit =
-    !busy &&
-    (!requiresCode || codeReady(proof)) &&
-    (!withPassword || password.length > 0);
+    !busy && codeReady(proof) && (!withPassword || password.length > 0);
 
   function setPassword(value: string): void {
     setPasswordRaw(value);
@@ -80,17 +80,16 @@ export function useFactorChangeProof(
     try {
       value = await call({
         currentPassword: withPassword ? password : undefined,
-        code: requiresCode ? proof.value.trim() : undefined,
+        code: proof.value.trim(),
       });
     } catch (err) {
       const failure = proofFailureOf(err, proof.mode === 'recovery');
       if (failure.kind === 'wrong-password') setPasswordError(WRONG_PASSWORD);
-      else if (failure.kind === 'needs-reauth') setNeedsReauth(true);
-      else if (failure.kind === 'bad-code') {
-        // With no code field on screen (requiresCode false), a code refusal (an older server) is the dialog's alert.
-        if (requiresCode) setCodeError(failure.message);
-        else setFormError(failure.message);
-      }
+      else if (failure.kind === 'needs-reauth') {
+        // With no identity fields on screen (identity: false), an older server's re-auth refusal is the dialog's alert.
+        if (identity) setNeedsReauth(true);
+        else setFormError(SIGN_IN_AGAIN);
+      } else if (failure.kind === 'bad-code') setCodeError(failure.message);
       else if (!reportExpiredSession(err, fallbackMessage))
         setFormError(mfaErrorMessage(err, fallbackMessage));
       inFlight.current = false;

@@ -15990,13 +15990,14 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
 
-## 2026-12-26 — Web: an email change carries the actor's authenticator code; new recovery codes need identity only (owner H64, "like Twenty"; branch tw-fe/h64-step-up-scope; client only, no SQL; merges with tw-be #525)
+## 2026-12-26 — Web: an email change carries the actor's authenticator code; new backup codes need a fresh authenticator code only (owner H64/H99 and rules 26 Dec 21:00 R.2/R.4, "like Twenty"; branch tw-fe/h64-step-up-scope; client only, no SQL; merges with tw-be #525)
 
 - **Surface:** `packages/rab-front/src/features/users/EmailChangeStepUpDialog.tsx` (an "Authenticator code" field next to
   the actor's own password when the actor has two-factor on), `features/users/UserDetailPanel.tsx` (the `changeEmail`
   mutation sends `code` and opts out of the shared step-up prompt), and
-  `features/settings/security/two-factor/{RegenerateCodesDialog.tsx,useFactorChangeProof.ts}` (the code field is gone
-  from "Get new recovery codes"; the password stays required). The server rules are tw-be's #525
+  `features/settings/security/two-factor/{RegenerateCodesDialog.tsx,useFactorChangeProof.ts,CodeProofField.tsx}` ("Get
+  new recovery codes" asks for a current authenticator code only: no password, no recovery-code option). The server
+  rules are tw-be's #525
   (`StepUpReauthService.assertPasswordAndCurrentCode`, `MfaManagementService.regenerateRecoveryCodes`).
 - **Twenty reference:** `twenty-server/src/engine/core-modules/user/user.resolver.ts:799-806` (updateEmail takes the
   authenticator code), as cited by #525. Behaviour re-implemented, nothing copied.
@@ -16022,15 +16023,21 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *A presented code after any refusal:* the server spends the code before its target checks (404/400/409), so the
     dialog clears the code field after every error that followed a submit carrying one. The mutation has `gcTime: 0`,
     so the typed password and code do not stay in React Query's MutationCache.
-  - *New recovery codes without a code:* an unlocked browser could replace the codes with the password alone (or the
-    SSO / sign-in grant for a password-less account). Accepted by the owner (H64, like Twenty): every previous code stops
-    working, the change is audited and the owner is emailed by the server. If an older server still answers
-    `STEP_UP_MFA_REQUIRED`, its message is the dialog's alert (no hidden field error) and nothing is created.
+  - *Someone at an unlocked browser replaces the backup codes:* needs a fresh current authenticator code (owner R.2, like
+    Twenty `generateTwoFactorAuthenticationBackupCodes`); a password, a session grant or a backup code does not count
+    (a replayed or backup code is 403 `STEP_UP_MFA_INVALID`, shown under the field). No password is asked for, so a
+    password-less (SSO) account uses the same code. Every previous code stops working, the change is audited and the
+    owner is emailed by the server. An older server's re-auth refusal (`STEP_UP_REQUIRED`) is the dialog's alert ("sign
+    out and sign back in"), never a hidden state; 429 `MFA_RATE_LIMITED` says when to retry.
+  - *Error codes:* the email dialog keeps tw-be's codes in one constants map (`EMAIL_STEP_UP`), including
+    `STEP_UP_UNAVAILABLE` (an actor who signs in without a password is told why) and 429 `STEP_UP_RATE_LIMITED` (the
+    body's `retryAfter`).
 - **Tests:** `EmailChangeStepUpDialog.spec.tsx` (cache key equals `MFA_STATUS_KEY`; off → password only; loading →
   cannot submit; on → 6 digits required, letters dropped, both sent; `STEP_UP_MFA_REQUIRED` reveals the field;
   `STEP_UP_MFA_INVALID` under the field; a wrong password under its field; a leftover `STEP_UP_REQUIRED` says sign in
   again; a 409 after a submit leaves an empty code field; an invited target gets the same proof and its own copy).
   `UserDetailPanel.spec.tsx` (a mock of an old session with no grant: password + code inline → success, every PATCH
   carries `_stepUpRetried`; an INVITED target opens the same dialog; a submit answered `STEP_UP_REQUIRED` is not a
-  dead end). `SecurityPage.spec.tsx` (no code field; password only sent;
-  wrong password under its field; an older server's code refusal is the alert). Locally the users suites pass 30/30 and `SecurityPage.spec.tsx` passes.
+  dead end). `SecurityPage.spec.tsx` (code only, no password field, no recovery-code option; a wrong code under the field; an
+  SSO account needs the same code; an older server's re-auth refusal is the alert). `EmailChangeStepUpDialog.spec.tsx`
+  also covers `STEP_UP_UNAVAILABLE` and 429 `STEP_UP_RATE_LIMITED`. Locally 4 suites, 55 tests pass.

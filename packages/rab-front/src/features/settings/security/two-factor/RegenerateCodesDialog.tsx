@@ -8,28 +8,27 @@ import {
 import { Notice } from '../../../auth/mfa/ui/primitives';
 import RecoveryCodesPanel from '../../../auth/mfa/ui/RecoveryCodesPanel';
 import SecurityModal from '../../../auth/mfa/ui/SecurityModal';
-import ConfirmIdentityFields, {
-  type ReauthResult,
-} from './ConfirmIdentityFields';
+import CodeProofField from './CodeProofField';
+import { type ReauthResult } from './ConfirmIdentityFields';
 import { useFactorChangeProof } from './useFactorChangeProof';
 
 /**
- * "Get new recovery codes" (design state `regenerate`): identity only (the current password, or a fresh SSO re-auth /
- * sign-in grant for an account without one) → `POST /auth/mfa/recovery-codes`. Owner decision H64, like Twenty: no
- * authenticator code is asked for here any more; only changing your own email keeps the per-action code. The
+ * "Get new recovery codes" (design state `regenerate`): a fresh current authenticator code only → `POST
+ * /auth/mfa/recovery-codes` (owner rules 26 Dec 21:00, R.2, like Twenty `generateTwoFactorAuthenticationBackupCodes`:
+ * no password, and a recovery code doesn't count, so the field offers none). The
  * server replaces the whole set (every previous code stops working) and answers the new codes, shown once with the same
  * acknowledgement gate as setup. The page's count is refreshed from the server only after it confirmed.
  */
 export default function RegenerateCodesDialog({
   status,
   email,
-  reauthResult,
   onRegenerated,
   onClose,
   returnFocus,
 }: {
   status: MfaStatus;
   email?: string;
+  /** Unused since owner rules R.2 (no identity step); kept so the page passes the same props to every dialog. */
   reauthResult?: ReauthResult;
   onRegenerated: () => Promise<unknown> | void;
   onClose: () => void;
@@ -38,7 +37,7 @@ export default function RegenerateCodesDialog({
   const proof = useFactorChangeProof(
     status,
     'Couldn’t create new recovery codes. Try again.',
-    { requiresCode: false },
+    { identity: false },
   );
   const [codes, setCodes] = useState<string[] | null>(null);
   const [saved, setSaved] = useState(false);
@@ -94,7 +93,7 @@ export default function RegenerateCodesDialog({
       open
       icon="key"
       title="Get new recovery codes"
-      description="Confirm your identity to replace your current recovery codes."
+      description="Enter a code from your authenticator app to replace your current recovery codes."
       onClose={() => {
         if (!proof.busy) onClose();
       }}
@@ -120,14 +119,12 @@ export default function RegenerateCodesDialog({
         </>
       }
     >
-      <ConfirmIdentityFields
-        status={status}
-        intent="regenerate"
-        password={proof.password}
-        onPasswordChange={proof.setPassword}
-        passwordError={proof.passwordError}
-        needsReauth={proof.needsReauth}
-        reauthResult={reauthResult}
+      <CodeProofField
+        allowRecovery={false}
+        proof={proof.proof}
+        onChange={proof.setProof}
+        error={proof.codeError}
+        errorId="acs-regenerate-code-error"
         disabled={proof.busy}
       />
       {proof.formError && (
