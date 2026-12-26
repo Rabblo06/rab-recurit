@@ -90,6 +90,27 @@ class _SecurityScreenState extends State<SecurityScreen> {
     if (mounted) await _load(announceChange: true);
   }
 
+  /// Turn off (M12). On [TurnOffOutcome.signedOut] the server has already ended
+  /// every session of the account (owner H67 (2a)): no status re-read (it would
+  /// only 401), the app signs out at once and the next sign-in asks for set-up.
+  Future<void> _turnOff(TwoFactorStatus status) async {
+    final auth = context.read<AuthProvider>();
+    final outcome = await Navigator.of(context).push<TurnOffOutcome>(
+      MaterialPageRoute<TurnOffOutcome>(
+        builder: (_) => TurnOffTwoFactorScreen(
+          api: _api,
+          hasPassword: status.hasPassword,
+          enforced: status.enforced,
+        ),
+      ),
+    );
+    if (outcome == TurnOffOutcome.signedOut) {
+      await auth.logout();
+      return;
+    }
+    if (mounted) await _load(announceChange: true);
+  }
+
   Future<void> _toggleBiometric(bool value) async {
     setState(() => _biometricBusy = true);
     final auth = context.read<AuthProvider>();
@@ -153,14 +174,7 @@ class _SecurityScreenState extends State<SecurityScreen> {
                     hasPassword: status.hasPassword,
                   ),
                 ),
-          onTurnOff: status == null
-              ? null
-              : () => _open(
-                  TurnOffTwoFactorScreen(
-                    api: _api,
-                    hasPassword: status.hasPassword,
-                  ),
-                ),
+          onTurnOff: status == null ? null : () => _turnOff(status),
         ),
         FutureBuilder<BiometricCapability>(
           future: _capabilityFuture,
@@ -365,29 +379,24 @@ class _TwoFactorCard extends StatelessWidget {
                 ? '${status.recoveryCodesRemaining} of ${status.recoveryCodesTotal} left'
                 : '${status.recoveryCodesRemaining} left',
           ),
-          if (status.enforced) ...[
-            SecurityButton(
-              label: 'Get new recovery codes',
-              kind: SecurityButtonKind.secondary,
-              onPressed: onRegenerate,
-            ),
+          // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
+          if (status.enforced)
             const SecurityNotice(
-              'Two-factor authentication is required for your account, so it can’t be turned off.',
+              'Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.',
             ),
-          ] else
-            // One section: the link's 48px hit area already holds the gap.
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SecurityButton(
-                  label: 'Get new recovery codes',
-                  kind: SecurityButtonKind.secondary,
-                  onPressed: onRegenerate,
-                ),
-                const SizedBox(height: 4),
-                SecurityLink(label: 'Turn off 2FA', onPressed: onTurnOff),
-              ],
-            ),
+          // One section: the link's 48px hit area already holds the gap.
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SecurityButton(
+                label: 'Get new recovery codes',
+                kind: SecurityButtonKind.secondary,
+                onPressed: onRegenerate,
+              ),
+              const SizedBox(height: 4),
+              SecurityLink(label: 'Turn off 2FA', onPressed: onTurnOff),
+            ],
+          ),
         ] else if (status != null) ...[
           if (!status.enrolmentAvailable)
             const SecurityNotice('Two-factor setup isn’t available right now.'),
