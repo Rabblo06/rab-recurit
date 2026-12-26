@@ -17,6 +17,8 @@ import {
   ReleaseManifest,
   RELEASE_0_7_0_NEW_MIGRATIONS,
   RELEASE_MANIFESTS,
+  releaseBoundaryOf,
+  releaseBoundaryProblems,
   SUPPORTED_UPGRADE_FROM,
   supportedListProblems,
   UnsupportedUpgradeStartError,
@@ -67,12 +69,12 @@ describe('the frozen release manifests', () => {
     const r258: ReleaseManifest = { ...byId('R256'), id: 'R258' };
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], SUPPORTED_UPGRADE_FROM)).toEqual(['R258 is newer than the floor but not supported']);
     expect(supportedListProblems([...RELEASE_MANIFESTS, r258], [...SUPPORTED_UPGRADE_FROM, 'R258'])).toEqual([]);
-    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256', 'R276', 'R284'])).toEqual([]); // moving the floor up (owner decision) stays consistent
+    expect(supportedListProblems(RELEASE_MANIFESTS, ['R256', 'R264', 'R276', 'R284'])).toEqual([]); // moving the floor up (owner decision) stays consistent
     expect(supportedListProblems(RELEASE_MANIFESTS, ['R999'])).toEqual(['the floor R999 is not a recorded release']);
   });
 
   it('the supported upgrade window is R254 and later (owner decision P1-2) and names only recorded releases', () => {
-    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256', 'R276', 'R284']);
+    expect(SUPPORTED_UPGRADE_FROM).toEqual(['R254', 'R256', 'R264', 'R276', 'R284']);
     for (const id of SUPPORTED_UPGRADE_FROM) expect(byId(id)).toBeDefined();
   });
 
@@ -252,6 +254,94 @@ describe('release 0.7.0: a main-head database upgrades on production (lead decis
 
   it('an R256 database (no main migrations) still upgrades straight to 0.7.0', () => {
     expect(assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied: R256 })).toMatchObject({ allowed: true, release: 'R256' });
+  });
+});
+
+describe('H83: release 0.6.0 (R264, the rab/v0.6.0 set) and the published 0.6.0 image', () => {
+  const R264 = byId('R264');
+  // The tag's migration set, regenerated with (needs the tag; the shallow CI checkout has none, so CI relies on the pinned
+  // sha256, which manifestProblems checks against the names):
+  //   git ls-tree --name-only rab/v0.6.0 -- packages/rab-server/src/database/typeorm/core/migrations/
+  // then the codeMigrationNames rule (13-digit file prefix moved to the end of the class name), in filename order.
+  const TAG_SHA256 = '24b6221825c228450135a5780f6559fefea1a20717348bf5b2d466224a9569cd';
+  const PUBLISHED_EXTRA = 'MetadataVersionBumpOwnTransaction1786721570000';
+
+  it('R264 = R256 + the eight 0.6.0 migrations, pinned to the tag (count, last name, sha256)', () => {
+    expect(manifestProblems(R264)).toEqual([]);
+    expect(R264).toMatchObject({ count: 264, last: 'MetadataVersionState1786721560000', sha256: TAG_SHA256 });
+    expect(R264.names.slice(0, 256)).toEqual([...R256]);
+    // An ordered prefix of this chain (the next manifest's prefix too): TypeORM's run order, so the remainder is contiguous.
+    expect(CODE.slice(0, 264)).toEqual([...R264.names]);
+    expect(byId('R276').names.slice(0, 264)).toEqual([...R264.names]);
+    expect(RELEASE_MANIFESTS.map((m) => m.id)).toEqual(['R254', 'R256', 'R264', 'R276', 'R284']);
+  });
+
+  it('R264 equals the rab/v0.6.0 tree when the tag is available (local check; CI has the pinned sha256 above)', () => {
+    let listing: string | null = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      listing = (require('node:child_process') as typeof import('node:child_process'))
+        .execFileSync('git', ['ls-tree', '--name-only', 'rab/v0.6.0', '--', './'], {
+          // ls-tree paths are relative to the working directory: the migrations directory itself.
+          cwd: MIGRATIONS_DIR,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+    } catch {
+      listing = null;
+    }
+    if (listing === null) return; // no tag in this checkout: the sha256 pin above is the check
+    const names = listing
+      .split('\n')
+      .map((l) => l.trim().split('/').pop() ?? '')
+      .filter((f) => /^[0-9]{13}-[^.]+[.](ts|js)$/.test(f))
+      .sort()
+      .map((f) => `${f.slice(14).replace(/[.](ts|js)$/, '')}${f.slice(0, 13)}`);
+    expect(names).toEqual([...R264.names]);
+    expect(manifestDigest(names)).toBe(TAG_SHA256);
+  });
+
+  it('a 0.6.0 ledger (the tag set) is allowed on production: R264, every later migration to apply', () => {
+    const d = assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied: [...R264.names].reverse() });
+    expect(d).toMatchObject({ allowed: true, release: 'R264' });
+    expect(d.reason).toContain(`contains R264; ${CODE.length - 264} migration(s) to apply`);
+  });
+
+  it('the PUBLISHED 0.6.0 image (main 0afc7651, 265 migrations) attributes to R264 with one contiguous migration beyond', () => {
+    expect(CODE[264]).toBe(PUBLISHED_EXTRA);
+    const published = [...R264.names, PUBLISHED_EXTRA];
+    expect(attributeLedger(published, CODE)).toEqual({ kind: 'release', release: 'R264', beyond: [PUBLISHED_EXTRA], remaining: CODE.length - 265 });
+    expect(assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied: published }).reason).toMatch(/contains R264 plus 1 later migration\(s\) \(resuming a partial upgrade\)/);
+  });
+
+  it('a phased 0.8.0 start interrupted anywhere up to R284 resumes (R264 plus a contiguous run, in run order)', () => {
+    const upTo284 = CODE.filter((n) => byId('R284').names.includes(n) && !R264.names.includes(n));
+    expect(upTo284.length).toBe(289 - 264);
+    for (let k = 1; k <= upTo284.length; k += 1) {
+      const applied = [...R264.names, ...upTo284.slice(0, k)];
+      const d = assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied });
+      // Once every R276 name is in, the newest contained manifest is R276 (then R284): still a supported start.
+      expect(['R264', 'R276', 'R284']).toContain(d.release);
+    }
+    // A hole refuses (the contiguity rule is unchanged).
+    expect(() => assertSupportedUpgradeStart({ ...prod, state: 'CHAIN-PARTIAL', applied: [...R264.names, upTo284[1]!] })).toThrow(UnsupportedUpgradeStartError);
+  });
+
+  it("this code's chain up to R284's newest migration is exactly R284's set (the phased start's boundary)", () => {
+    const r284 = byId('R284');
+    const boundary = Math.max(...r284.names.map((n) => Number(n.slice(-13))));
+    expect(boundary).toBe(1786723510000);
+    const below = CODE.filter((n) => Number(n.slice(-13)) <= boundary);
+    expect([...below].sort()).toEqual([...r284.names].sort());
+    expect(releaseBoundaryProblems('R284', CODE)).toEqual([]);
+    expect(releaseBoundaryOf('R284', CODE)).toEqual({ upToTimestamp: 1786723510000, last: 'WorkspacePayrollRunTransitionGuard1786723510000' });
+  });
+
+  it('a boundary that is not exactly the manifest refuses (fail closed): an older-timestamp migration added later, or a missing one', () => {
+    expect(releaseBoundaryProblems('R284', [...CODE, 'Sneaky1786723505000'])).toEqual([expect.stringMatching(/Sneaky1786723505000 is at or below R284's boundary but not in R284/)]);
+    expect(releaseBoundaryProblems('R284', CODE.filter((n) => n !== 'RoleKeyNoComma1786721598000'))).toEqual([expect.stringMatching(/RoleKeyNoComma1786721598000.*not in this code/)]);
+    expect(releaseBoundaryProblems('R999', CODE)).toEqual(['R999 is not a recorded release']);
+    expect(() => releaseBoundaryOf('R999', CODE)).toThrow(/R999 is not a recorded release/);
   });
 });
 

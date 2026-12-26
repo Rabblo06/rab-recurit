@@ -17,6 +17,9 @@
  *         WorkspaceGrantParityGuards1786721430000. One set, three commits: a ledger cannot tell them apart and need not.
  *   R256  0e0a6edd (Phase D, published sha256:d7750043…) = main at 3df7855c: R254 + OutboxClaimIndexes1786721440000 +
  *         RefreshTokenReplacedByIndex1786721450000.
+ *   R264  release 0.6.0 (rab/v0.6.0, 6564e74d; H83): R256 + the eight 0.6.0 migrations. The published 0.6.0 image (main
+ *         0afc7651) adds the next one of the chain, MetadataVersionBumpOwnTransaction1786721570000 (a contiguous remainder).
+ *         Inserted between R256 and R276 by H83 (release order); no existing entry changed.
  *   R276  main as it stands when the 0.7.0 chain merges (lead decision 100, fix (b) of review round 4 step 6). Built from
  *         main 7c50d0dcf's core/migrations directory (filename order, the codeMigrationNames rule), not by hand.
  *   R284  release 0.7.0 = R276 + RELEASE_0_7_0_NEW_MIGRATIONS (appended in that order).
@@ -168,6 +171,21 @@ const R254_NAMES: readonly string[] = Object.freeze([
 const R256_NAMES: readonly string[] = Object.freeze([...R254_NAMES, 'OutboxClaimIndexes1786721440000', 'RefreshTokenReplacedByIndex1786721450000']);
 
 /**
+ * R264 (H83, owner decision 2026-12-26): the migration set of the rab/v0.6.0 tag (6564e74d), generated with
+ * `git ls-tree --name-only rab/v0.6.0 -- packages/rab-server/src/database/typeorm/core/migrations/` and the codeMigrationNames
+ * rule (filename order; it is also TypeORM's run order, and an ordered prefix of R276 and of this code's chain). The
+ * published 0.6.0 image (adolphus@sha256:1a561e4b…, built from main 0afc7651) ships these 264 plus
+ * MetadataVersionBumpOwnTransaction1786721570000, the next migration of this code's chain: its ledger attributes to R264
+ * with that one migration as the contiguous remainder (release-floor.spec.ts pins both).
+ */
+const R264_NAMES: readonly string[] = Object.freeze([
+  ...R256_NAMES,
+  'TokenCleanupRotationOrder1786721460000', 'UpgradeMigrationLedger1786721470000', 'WorkspaceStaffMemberSelect1786721480000',
+  'InviteCleanupSkipsSoftDeleted1786721520000', 'WorkspaceCoreForeignKeyRemoval1786721530000', 'HwsCutoverCopyFunctions1786721540000',
+  'MetadataEngineTables1786721550000', 'MetadataVersionState1786721560000',
+]);
+
+/**
  * R276: main 7c50d0dcf's migration set (generated from its core/migrations directory). REGENERATE FROM CURRENT MAIN
  * IMMEDIATELY BEFORE THE 0.7.0 CHAIN MERGES (see the header).
  */
@@ -221,6 +239,15 @@ export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
     names: R256_NAMES,
   },
   {
+    // H83: inserted in release order (0.6.0 between 0.5.0 and main / 0.7.0); every existing entry is unchanged.
+    id: 'R264',
+    refs: ['rab/v0.6.0 (6564e74d, release 0.6.0)', 'published 0.6.0 = main 0afc7651 (adolphus@sha256:1a561e4b…) = R264 + MetadataVersionBumpOwnTransaction1786721570000'],
+    count: 264,
+    last: 'MetadataVersionState1786721560000',
+    sha256: '24b6221825c228450135a5780f6559fefea1a20717348bf5b2d466224a9569cd',
+    names: R264_NAMES,
+  },
+  {
     id: 'R276',
     refs: ['main 7c50d0dcf (REGENERATE from current main immediately before the 0.7.0 chain merges)'],
     count: 281,
@@ -242,7 +269,7 @@ export const RELEASE_MANIFESTS: readonly ReleaseManifest[] = Object.freeze([
  * Owner decision P1-2 (2026-11-11): upgrades are supported from R254 and later. The first entry is the floor (moved only by
  * owner decision); every newer manifest MUST also be listed here (release-floor.spec.ts enforces it).
  */
-export const SUPPORTED_UPGRADE_FROM: readonly string[] = Object.freeze(['R254', 'R256', 'R276', 'R284']);
+export const SUPPORTED_UPGRADE_FROM: readonly string[] = Object.freeze(['R254', 'R256', 'R264', 'R276', 'R284']);
 
 /**
  * Pure: the problems with a supported list (empty = consistent). Its first entry is the floor; every manifest from the
@@ -337,6 +364,33 @@ export function attributeLedger(
   }
   const foreign = oldest ? applied.filter((name) => !oldest.names.includes(name)) : [...applied];
   return { kind: 'unknown', detail: `the ledger contains no known release; ${foreign.length} name(s) outside ${oldest?.id ?? 'every release'}: ${foreign.slice(0, 5).join(', ')}` };
+}
+
+/**
+ * H83, pure: the problems with using a manifest as a phased start's boundary (empty = usable). The boundary is the newest
+ * timestamp in the manifest; this code's chain at or below it must be EXACTLY the manifest's set, so "apply up to the
+ * boundary" builds the schema that release's steps were written for (an out-of-order migration added later below the
+ * boundary, or a manifest name the code lacks, would not).
+ */
+export function releaseBoundaryProblems(id: string, code: readonly string[], manifests: readonly ReleaseManifest[] = RELEASE_MANIFESTS): string[] {
+  const manifest = manifests.find((m) => m.id === id);
+  if (!manifest) return [`${id} is not a recorded release`];
+  const problems = manifestProblems(manifest);
+  const boundary = Math.max(...manifest.names.map(timestampOf));
+  const inManifest = new Set(manifest.names);
+  const codeSet = new Set(code);
+  for (const name of manifest.names) if (!codeSet.has(name)) problems.push(`${name} (in ${id}) is not in this code's chain`);
+  for (const name of code) if (timestampOf(name) <= boundary && !inManifest.has(name)) problems.push(`${name} is at or below ${id}'s boundary but not in ${id}`);
+  return problems;
+}
+
+/** H83: the phased start's boundary of a manifest (its newest migration). Throws when releaseBoundaryProblems is not empty. */
+export function releaseBoundaryOf(id: string, code: readonly string[], manifests: readonly ReleaseManifest[] = RELEASE_MANIFESTS): { upToTimestamp: number; last: string } {
+  const problems = releaseBoundaryProblems(id, code, manifests);
+  if (problems.length) throw new Error(`release boundary ${id}: ${problems.join('; ')}. Refusing.`);
+  const manifest = manifests.find((m) => m.id === id)!;
+  const last = [...manifest.names].sort((a, b) => timestampOf(a) - timestampOf(b))[manifest.names.length - 1]!;
+  return { upToTimestamp: timestampOf(last), last };
 }
 
 export interface UpgradeStartInput {
