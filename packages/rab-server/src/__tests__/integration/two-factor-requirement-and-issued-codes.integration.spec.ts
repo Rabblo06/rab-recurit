@@ -479,7 +479,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     });
 
     it('R.3: soft delete cancels ALL of the user’s codes — the live issued code is revoked and every backup code is gone', async () => {
-      const member = await factory.createInternalManager(orgA, { label: 'pr4-del-enrolled' });
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-del-enrolled', workspace: false }); // a workspace owner can't be deleted (409 MANAGER_OWNS_WORKSPACE)
       await enrol(member);
       const backups = await admin.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [member.userId]);
       expect(backups[0].n).toBe(10);

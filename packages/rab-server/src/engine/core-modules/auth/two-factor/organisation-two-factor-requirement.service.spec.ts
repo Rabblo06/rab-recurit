@@ -52,6 +52,7 @@ function fakeStore(initial: boolean, visible = true) {
   let value = initial;
   return {
     read: jest.fn(async () => value),
+    readForShare: jest.fn(async () => value),
     write: jest.fn(async (_m: unknown, _org: string, next: boolean) => {
       if (!visible) return null;
       const previous = value;
