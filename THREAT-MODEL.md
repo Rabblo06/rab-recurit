@@ -15920,6 +15920,7 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
 ## 2026-12-26 — Web sign-in follow-ups to tw-be's contract: recovery codes typed freely, an issued recovery code that resets the factor continues as setup, the new limiter answers (branch tw-fe/web-contract-followups; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-front/src/features/auth/` only: `authErrors.ts`, `mfa/mfaApi.ts`, `mfa/MfaChallengeStep.tsx`. The routes and bodies are tw-be's contract §7 (C1, C2, C3, 7.4b), plan-docs/tw-ADMIN-SIGNIN-LIKE-TWENTY.md. No new route, header or stored data. The challenge token stays in component state only.
@@ -15935,3 +15936,45 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the uniform 401; challenge binding to the web transport; the 300 s challenge (C7; the copy already says "a few minutes"); step-up screens (H64 open).
 - **SQL:** none.
 - **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
+
+## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
+
+- **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
+  of the account, an admin or "sign out everywhere" revokes that session. Before this change the stream kept receiving
+  events until its next heartbeat (`REALTIME_HEARTBEAT_INTERVAL_MS`, 30 s): up to 30 s of offer, shift, attendance,
+  notification and payroll-record events (ids and types only, never payloads) after the revoke.
+- **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
+  `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
+  `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
+  transaction, discarded by any TypeORM-managed rollback on the query runner (savepoint included; a raw-SQL `ROLLBACK TO
+  SAVEPOINT` is not seen, so the follow-up registers kills outside raw savepoints: review L1), detached from the caller. The gateway
+  recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
+  this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
+  stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
+- **Fail closed / never fail the revoke:** a kill frame for this user that cannot be read, or a stream with no session id,
+  closes. A failed, slow (2 s bound; the request-path client already fails fast) or unavailable Redis PUBLISH is one warning
+  with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
+  revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
+  Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Opening race (review L2):** Pub/Sub keeps no backlog, so a kill published before a new stream's subscription is live
+  is never seen. The gateway therefore re-reads the security vector once right after SUBSCRIBE: a revoke in that window
+  (it bumps the session's `security_version`) or an unreadable vector closes the stream before its first byte.
+- **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
+  reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
+  `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
+  Worker as poison and never forwarded. The frame carries ids only (organisation, user, session selector): no reason,
+  actor, token or hash.
+- **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
+  mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
+  `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
+  service is not called and behaviour is exactly the heartbeat's. Main's rule for the follow-up: no new SQL. The
+  organisation id (and user ids) come from the caller where it already has them; where it does not
+  (`revokeAllForOrganisation`, `bumpRole`, `bumpOrganisation`, and any revoke or bump call made without the id to hand)
+  the close stays heartbeat-only (within 30 s), and the follow-up's entry names each such site.
+- **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
+  not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
+  with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
+  `realtime-gateway.controller.spec.ts` (each selector closes and frees the slot and subscription with nothing forwarded;
+  another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
+  backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
+  commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
