@@ -94,7 +94,10 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     await registry.recordUnknownToolCall(run, 'fn_private_name');
     expect(JSON.stringify(audits)).not.toContain('private_name');
     expect(JSON.stringify(run.calls)).not.toContain('private_name');
-    expect(audits.filter((a) => a.action === 'ai.tool_denied').every((a) => (a.metadata as { tool: string }).tool === 'custom_function')).toBe(true);
+    const denied = audits.filter((a) => a.action === 'ai.tool_denied');
+    // execute_tool and the direct SDK call each write one denied row; learn_tools writes its called row with `unknown`.
+    expect(denied.map((a) => (a.metadata as { tool: string }).tool)).toEqual(['custom_function', 'custom_function']);
+    expect(audits.find((a) => (a.metadata as { tool: string }).tool === 'learn_tools')).toMatchObject({ metadata: { unknown: ['custom_function:not_offered'] } });
   });
 
   it("a direct SDK call to a custom name is recorded under the source's fixed label, never the name", async () => {
@@ -108,7 +111,8 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
 
   it('a tool whose schema cannot be published is not offered; the turn still binds the built-ins and the other tools', async () => {
     const { registry } = buildRegistry();
-    const bad = descriptor({ name: 'fn_bad', input: z.strictObject({ when: z.date() }) });
+    // publishedInputSchema maps unrepresentable types to {}, so only a schema whose conversion really throws is used here.
+    const bad = descriptor({ name: 'fn_bad', input: z.strictObject({ when: z.lazy((): z.ZodType => { throw new Error('boom'); }) }) });
     registry.registerCustomToolSource(source([bad, descriptor()]));
     const binding = await registry.forTurn(runContext(), fakeChecker([PermissionFlag.SCHEDULE_VIEW]));
     expect(binding.permitted.has('find_shifts')).toBe(true);

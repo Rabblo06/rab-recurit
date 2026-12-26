@@ -16100,8 +16100,9 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
     - the source's naming is checked once at registration (a boot error otherwise);
     - a tool whose audit identity is not safe ids only is never offered, so multi-word owner text or a `fn_` name cannot reach an audit row;
     - a wrapped result outside the declared output fields is withheld.
-  - Actor → action → consequence: a provider bug that returns a private name in its audit identity, or extra result
-    keys, can no longer leak them: the registry refuses the tool or the result.
+  - Actor → action → consequence: a provider bug that returns extra result keys, or a multi-word name, a `fn_` name or
+    owner text in its audit identity, is caught: the registry withholds the result or does not offer the tool. A
+    single-word or hyphenated name would still pass the shape check (see "shape only" below).
   - **Redaction stays fail-closed without a source:**
     - While no source is registered in a process (the Worker until the H58 wiring lands, and test registries),
       `AI_CUSTOM_TOOL_REDACTION_FALLBACK` (`fn_` / `custom_function`) still replaces any `fn_*` name in audit rows and
