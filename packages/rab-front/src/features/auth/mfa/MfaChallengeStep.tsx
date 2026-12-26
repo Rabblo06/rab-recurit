@@ -72,8 +72,9 @@ const SUPPORT_CAPTION = (
  * `MFA_RATE_LIMITED` → too many attempts with the server's retry time. The session cookies are set by the server only
  * when this step succeeds.
  *
- * `enroll` (an enforced role with no factor yet — dormant while every AUTH_MFA_ENFORCE_* flag is off): set it up right
- * here — QR + manual key, confirm with the first code, save the recovery codes — and the sign-in finishes.
+ * `enroll` (the organisation's "Require two-factor" switch is on and the member has no factor yet, owner rules R.1; also
+ * after an issued recovery code reset it there): set it up right here — QR + manual key, confirm with the first code,
+ * save the recovery codes — and the sign-in finishes.
  */
 export default function MfaChallengeStep({
   challenge,
