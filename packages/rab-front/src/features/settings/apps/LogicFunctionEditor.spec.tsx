@@ -197,8 +197,13 @@ describe('New function editor', () => {
     const message = 'You can have AI tool turned on for at most 20 functions. Turn it off for another function first.';
     api.post.mockRejectedValue(Object.assign(new Error('conflict'), { isAxiosError: true, response: { status: 409, data: { statusCode: 409, code: 'LOGIC_FUNCTION_TOOL_LIMIT', message } } }));
     mount();
-    fireEvent.change(await screen.findByLabelText('Function name'), { target: { value: 'shift-gross' } });
+    // Wait for the loaded editor (the proposed name and an enabled Save), so the click is never on a half-loaded form.
+    const field = await screen.findByLabelText('Function name');
+    await waitFor(() => expect(field).toHaveValue('new-tool-2'));
+    fireEvent.change(field, { target: { value: 'shift-gross' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(await screen.findByRole('switch', { name: 'AI tool' })).toBeInTheDocument();
     expect(screen.queryByText('The function could not be saved. Check your connection and try again.')).toBeNull();
