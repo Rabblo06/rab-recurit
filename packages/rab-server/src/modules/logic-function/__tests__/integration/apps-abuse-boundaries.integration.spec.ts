@@ -1013,7 +1013,8 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
       ),
       'utf8',
     );
-    const logicFunctionImports = workerModule.match(/from '[^']*modules\/logic-function[^']*'/g) ?? [];
+    const logicFunctionImports =
+      workerModule.match(/from '[^']*modules\/logic-function[^']*'/g) ?? [];
     expect(logicFunctionImports).toEqual([
       "from '@rab/server/modules/logic-function/logic-function-executor/logic-function-worker.module'",
     ]);
