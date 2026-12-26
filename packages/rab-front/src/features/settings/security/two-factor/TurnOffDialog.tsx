@@ -74,7 +74,7 @@ export default function TurnOffDialog({
       title="Turn off two-factor authentication?"
       description={
         status.enforced
-          ? 'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.'
+          ? 'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.'
           : usesPassword(status)
           ? 'Your password will be the only step needed to sign in. You can turn 2FA on again at any time.'
           : `Signing in with ${providers.length ? providers.join(' or ') : 'your provider'} will be the only step needed. You can turn 2FA on again at any time.`
@@ -128,7 +128,7 @@ export default function TurnOffDialog({
       )}
       <Notice tone="warning">
         {status.enforced
-          ? 'Your existing authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.'
+          ? 'Your existing authenticator and recovery codes will stop working. You’ll be signed out on all devices.'
           : 'Your existing authenticator and recovery codes will stop working.'}
       </Notice>
     </SecurityModal>

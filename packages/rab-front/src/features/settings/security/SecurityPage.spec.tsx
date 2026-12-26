@@ -685,11 +685,11 @@ describe('turn off', () => {
         }),
       );
       expect(dialog()).toHaveAccessibleDescription(
-        'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.',
+        'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.',
       );
       expect(
         within(dialog()).getByText(
-          /you’ll be signed out on every device, this one included\./,
+          'Your existing authenticator and recovery codes will stop working. You’ll be signed out on all devices.',
         ),
       ).toBeInTheDocument();
       expect(post).not.toHaveBeenCalled();
