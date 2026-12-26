@@ -314,6 +314,21 @@ export class RealtimeGatewayController {
           subscriber.complete();
           return;
         }
+        // A11 review L2: Pub/Sub keeps no backlog, so a kill published between the guard and a live subscription is never
+        // seen. Re-read the security vector once now (a revoke bumps the session's security_version): changed, or
+        // unreadable, closes the stream before its first byte (fail closed), as the heartbeat would.
+        let vectorUnchanged = false;
+        try {
+          vectorUnchanged = vectorsEqual(initialVector, await this.readSecurityVector(ctx));
+        } catch {
+          vectorUnchanged = false;
+        }
+        if (closed) return;
+        if (!vectorUnchanged) {
+          this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: security vector changed while the stream was opening`);
+          subscriber.complete();
+          return;
+        }
         // C1b: the first bytes on the wire once the subscription is live, then a keepalive comment on its own timer.
         subscriber.next({ comment: 'connected' });
         keepaliveTimer = setInterval(() => {

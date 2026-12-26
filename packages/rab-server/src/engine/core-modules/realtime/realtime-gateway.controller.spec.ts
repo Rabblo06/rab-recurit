@@ -594,6 +594,28 @@ describe('RealtimeGatewayController.stream', () => {
       kept.sub.unsubscribe();
     });
 
+    it('review L2: a revoke that lands before the subscription is live (its kill unseen) closes the stream before `connected`', async () => {
+      const { controller } = controllerWith(ENABLED);
+      const readVector = (controller as unknown as { securityVersion: { readVector: jest.Mock } }).securityVersion.readVector;
+      readVector.mockResolvedValueOnce(VECTOR).mockResolvedValueOnce({ ...VECTOR, sessionVersion: 2 });
+      const s = open(controller);
+      await flush();
+      expect(s.state.completed).toBe(true);
+      expect(s.seen).toEqual([]);
+      s.sub.unsubscribe();
+    });
+
+    it('review L2: an unreadable vector at that re-check also closes (fail closed)', async () => {
+      const { controller } = controllerWith(ENABLED);
+      const readVector = (controller as unknown as { securityVersion: { readVector: jest.Mock } }).securityVersion.readVector;
+      readVector.mockResolvedValueOnce(VECTOR).mockRejectedValueOnce(new Error('db down'));
+      const s = open(controller);
+      await flush();
+      expect(s.state.completed).toBe(true);
+      expect(s.seen).toEqual([]);
+      s.sub.unsubscribe();
+    });
+
     it('the heartbeat backstop is unchanged: with no kill frame, a revoked session still closes at the next heartbeat', async () => {
       jest.useFakeTimers();
       const { controller, sessionValidity } = controllerWith(ENABLED);

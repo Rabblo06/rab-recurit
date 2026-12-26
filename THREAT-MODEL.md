@@ -15848,7 +15848,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
   `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
   `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
-  transaction, discarded by any rollback on the query runner (savepoint included), detached from the caller. The gateway
+  transaction, discarded by any TypeORM-managed rollback on the query runner (savepoint included; a raw-SQL `ROLLBACK TO
+  SAVEPOINT` is not seen, so the follow-up registers kills outside raw savepoints: review L1), detached from the caller. The gateway
   recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
   this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
   stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
@@ -15857,6 +15858,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
   revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
   Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Opening race (review L2):** Pub/Sub keeps no backlog, so a kill published before a new stream's subscription is live
+  is never seen. The gateway therefore re-reads the security vector once right after SUBSCRIBE: a revoke in that window
+  (it bumps the session's `security_version`) or an unreadable vector closes the stream before its first byte.
 - **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
   reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
   `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
