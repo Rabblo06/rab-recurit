@@ -29,8 +29,13 @@ export function issueRecoveryCodeErrorText(
   }
   if (status === 404)
     return `${memberName} is no longer a member of this workspace.`;
-  if (status === 409 && code === 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN') {
-    // Fixed words: never says why (that would disclose the member's platform role).
+  if (
+    status === 409 &&
+    (code === 'MFA_RECOVERY_NOT_AVAILABLE' ||
+      code === 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN')
+  ) {
+    // Fixed words: never says why (that would disclose the member's platform role). The CEO route answers
+    // MFA_RECOVERY_NOT_AVAILABLE (§7.4b); the admin route's code gets the same line, so either is harmless.
     return 'A recovery code for this account can’t be issued here. Contact platform support.';
   }
   if (
@@ -178,10 +183,10 @@ export default function IssueRecoveryCodeDialog({
           </p>
         )}
         <Notice tone="warning">
-          It works once{expiry ? ` and expires ${expiry}` : ''}. When they use
-          it, two-factor authentication is turned off for their account and
-          their other devices are signed out. They should set it up again in
-          Settings → Security.
+          It works once{expiry ? ` and expires ${expiry}` : ''}. Any earlier
+          code stops working. When they use it, two-factor authentication is
+          turned off for their account and their other devices are signed out.
+          They should set it up again in Settings → Security.
         </Notice>
       </SecurityModal>
     );

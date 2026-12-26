@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { api, registerStepUpHandler } from '../../../shared/api';
 import ModalFrame from '../../../shared/components/ModalFrame';
 import { getApiErrorMessage } from '../../../shared/lib/apiError';
+import { useFocusTrap } from '../mfa/ui/useFocusTrap';
 import './step-up.css';
 
 interface Pending {
@@ -60,6 +61,9 @@ export default function StepUpHost() {
   const pendingRef = useRef<Pending | null>(null);
   const inFlight = useRef(false);
   const redirectingRef = useRef(false);
+  const trapRef = useRef<HTMLDivElement | null>(null);
+  /** Focused when the prompt was asked for (e.g. the button whose request needs the proof); focus returns there. */
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(
     () =>
@@ -70,6 +74,10 @@ export default function StepUpHost() {
             pendingRef.current?.resolve(false);
             const next: Pending = action ? { mfa, action, resolve } : { mfa, resolve };
             pendingRef.current = next;
+            openerRef.current =
+              document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+                ? document.activeElement
+                : null;
             setPassword('');
             setCode('');
             setError('');
@@ -115,14 +123,16 @@ export default function StepUpHost() {
     setCode('');
   }
 
-  useEffect(() => {
-    if (!pending) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) finish(false);
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [pending, busy]);
+  // Security review of #511: the prompt is the topmost focus trap while it is open (Tab, Shift+Tab and focus on <body>
+  // stay in it; Escape cancels it unless a proof is being checked, and never reaches a dialog below it); on close,
+  // focus returns to the opener, or into the dialog below when the opener is still disabled.
+  useFocusTrap(trapRef, {
+    active: !!pending,
+    onEscape: () => {
+      if (!busy) finish(false);
+    },
+    opener: openerRef.current,
+  });
 
   const usesPassword = proof?.hasPassword !== false;
 
@@ -177,6 +187,8 @@ export default function StepUpHost() {
       }}
       dialogProps={{ role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'step-up-title' }}
     >
+      {/* The focus trap's container; `display: contents` keeps the layout exactly as it was. */}
+      <div ref={trapRef} style={{ display: 'contents' }}>
       <form onSubmit={(e) => void submit(e)}>
         <h3 id="step-up-title">Confirm it’s you</h3>
         <p style={{ fontSize: 13, color: 'var(--font-secondary)' }}>
@@ -253,6 +265,7 @@ export default function StepUpHost() {
           </button>
         </form>
       ))}
+      </div>
     </ModalFrame>,
     document.body,
   );

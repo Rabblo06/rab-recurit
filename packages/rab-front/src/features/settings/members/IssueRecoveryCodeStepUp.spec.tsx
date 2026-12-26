@@ -48,6 +48,7 @@ const MEMBERS = [
 
 let sent: Array<{ method: string; path: string; body: unknown }> = [];
 let recoveryAnswers: Array<{ status: number; data: unknown }> = [];
+let mfaAnswer: unknown = { hasPassword: true, ssoReauthProviders: [] };
 
 const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
   const path = String(config.url)
@@ -72,11 +73,7 @@ const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
     answer = { status: 200, data: { data: MEMBERS, total: 1 } };
   else if (path === '/leadership/capabilities')
     answer = { status: 200, data: {} };
-  else if (path === '/auth/mfa')
-    answer = {
-      status: 200,
-      data: { hasPassword: true, ssoReauthProviders: [] },
-    };
+  else if (path === '/auth/mfa') answer = { status: 200, data: mfaAnswer };
   else if (path === '/auth/step-up')
     answer = { status: 200, data: { ok: true } };
   else if (path === ROUTE)
@@ -136,6 +133,7 @@ const recoveryPosts = () =>
 beforeEach(() => {
   sent = [];
   recoveryAnswers = [];
+  mfaAnswer = { hasPassword: true, ssoReauthProviders: [] };
   api.defaults.adapter = adapter;
   axios.defaults.adapter = adapter;
   markUnauthenticated();
@@ -164,7 +162,18 @@ async function issueAndReachStepUp() {
   return { dialog, prompt };
 }
 
+/** A prompt left open stays shared inside the api module and would swallow the next test's 403: cancel it. */
+async function cancelPrompt() {
+  const prompt = screen.queryByRole('dialog', { name: 'Confirm it’s you' });
+  if (prompt)
+    fireEvent.click(within(prompt).getByRole('button', { name: 'Cancel' }));
+  await settle();
+}
+
 describe('the recovery-code dialog and the "Confirm it\'s you" prompt', () => {
+  // Inner hooks run before the setup file's unmount, so the prompt is still mounted here.
+  afterEach(cancelPrompt);
+
   it('403 STEP_UP_REQUIRED: the prompt keeps focus, typing works, submit replays the POST once, and the code appears', async () => {
     recoveryAnswers = [STEP_UP_403, { status: 200, data: ISSUED }];
     const { prompt } = await issueAndReachStepUp();
@@ -215,9 +224,82 @@ describe('the recovery-code dialog and the "Confirm it\'s you" prompt', () => {
     expect(
       within(dialog).getByRole('button', { name: 'Cancel' }),
     ).toBeEnabled();
+    // Re-review B: focus comes back into the recovery dialog (its "Issue code" opener was disabled), never <body>.
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+  });
+
+  // Re-review A: only the TOPMOST trap acts, wherever focus is (jsdom moves no focus on Tab by itself, so a Tab the
+  // browser would have carried out of the prompt shows here as a key press nobody handled).
+  it('Shift+Tab from the password field stays in the prompt', async () => {
+    recoveryAnswers = [STEP_UP_403];
+    const { prompt } = await issueAndReachStepUp();
+    const password = within(prompt).getByLabelText('Your current password');
+    expect(document.activeElement).toBe(password);
+
+    const handled = !fireEvent.keyDown(password, {
+      key: 'Tab',
+      shiftKey: true,
+    });
+
+    expect(handled).toBe(true);
+    expect(prompt.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(
+      within(prompt).getByRole('button', { name: 'Cancel' }),
+    );
+  });
+
+  it('with focus on <body>: Tab moves into the prompt, and Escape closes the prompt (never the dialog below)', async () => {
+    recoveryAnswers = [STEP_UP_403];
+    const { dialog, prompt } = await issueAndReachStepUp();
+
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document.body, { key: 'Tab' });
+    expect(document.activeElement).toBe(
+      within(prompt).getByLabelText('Your current password'),
+    );
+
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Confirm it’s you' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(dialog).toBeInTheDocument();
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Confirm it’s you to issue a recovery code. Nothing was issued.',
+    );
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+  });
+
+  it('an account with no password (hasPassword: false): the keyboard reaches "Continue with Google"', async () => {
+    recoveryAnswers = [STEP_UP_403];
+    mfaAnswer = { hasPassword: false, ssoReauthProviders: ['google'] };
+    const { prompt } = await issueAndReachStepUp();
+    const provider = await within(prompt).findByRole('button', {
+      name: 'Continue with Google',
+    });
+
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(document.body, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(provider);
+    fireEvent.keyDown(provider, { key: 'Tab' });
+    expect(prompt.contains(document.activeElement)).toBe(true);
   });
 
   it('the prompt is a top layer: portalled to <body>, its overlay class stacked above the account-security modals', async () => {
+    // jsdom applies no stylesheet: pin that StepUpHost imports the rule this test reads (re-review C).
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const source = (
+      require('node:fs') as typeof import('node:fs')
+    ).readFileSync(require.resolve('../../auth/stepup/StepUpHost.tsx'), 'utf8');
+    expect(source).toMatch(/^import '\.\/step-up\.css';$/m);
+
     recoveryAnswers = [STEP_UP_403];
     const { prompt } = await issueAndReachStepUp();
     const overlay = prompt.closest('.modal-overlay')!;

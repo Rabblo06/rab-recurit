@@ -7,7 +7,11 @@ import {
   within,
 } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
 
 import { api } from '../../../shared/api';
 import MembersPage from './MembersPage';
@@ -189,6 +193,10 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     ]);
     expect(screen.getByText('Recovery code for Sam Lee')).toBeInTheDocument();
     expect(screen.getByText(/It works once and expires/)).toBeInTheDocument();
+    // §7.4b: each issue revokes the member's earlier unused code.
+    expect(
+      screen.getByText(/Any earlier code stops working\./),
+    ).toBeInTheDocument();
     expect(
       screen.getByText(/You won’t see this code again/),
     ).toBeInTheDocument();
@@ -272,7 +280,12 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       'Try again in 30 minutes.',
     ],
     [
-      '409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN',
+      '409 MFA_RECOVERY_NOT_AVAILABLE (a platform-admin member, CEO route)',
+      apiError(409, { code: 'MFA_RECOVERY_NOT_AVAILABLE' }),
+      'A recovery code for this account can’t be issued here. Contact platform support.',
+    ],
+    [
+      '409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN (the admin route’s code, same line)',
       apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
       'A recovery code for this account can’t be issued here. Contact platform support.',
     ],
@@ -317,14 +330,17 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     await waitFor(() => expect(membersRequests()).toBeGreaterThan(before));
   });
 
-  it('the second-admin refusal never says "Try again" and never names a platform role', () => {
-    const text = issueRecoveryCodeErrorText(
-      apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
-      'Sam Lee',
-    );
-    expect(text).not.toMatch(/try again/i);
-    expect(text).not.toMatch(/admin/i);
-  });
+  it.each(['MFA_RECOVERY_NOT_AVAILABLE', 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN'])(
+    'the platform-admin refusal (%s) never says "Try again" and never names a platform role',
+    (code) => {
+      const text = issueRecoveryCodeErrorText(
+        apiError(409, { code }),
+        'Sam Lee',
+      );
+      expect(text).not.toMatch(/try again/i);
+      expect(text).not.toMatch(/admin/i);
+    },
+  );
 
   it('after the 200, focus is inside the dialog, on Copy code', async () => {
     post.mockResolvedValue({ data: ISSUED });
@@ -344,6 +360,16 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
   });
 
   it('the code is never stored, logged, or put in the URL or title', async () => {
+    // Each argument as JSON (an object logged with the code inside must not pass as "[object Object]").
+    const asLogged = (arg: unknown): string => {
+      if (arg instanceof Error)
+        return `${arg.name}: ${arg.message} ${JSON.stringify(arg)}`;
+      try {
+        return JSON.stringify(arg) ?? String(arg);
+      } catch {
+        return String(arg);
+      }
+    };
     const setItem = jest.spyOn(Storage.prototype, 'setItem');
     const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
       (level) => jest.spyOn(console, level).mockImplementation(() => undefined),
@@ -360,13 +386,40 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
 
     const seen = JSON.stringify([
       setItem.mock.calls,
-      ...logs.map((spy) => spy.mock.calls.map((call) => call.map(String))),
+      ...logs.map((spy) => spy.mock.calls.map((call) => call.map(asLogged))),
     ]);
     expect(seen).not.toContain('ABCD-EFGH-JKLM-NPQR');
     expect(window.location.href).not.toContain('ABCD-EFGH-JKLM-NPQR');
     expect(document.title).not.toContain('ABCD-EFGH-JKLM-NPQR');
     setItem.mockRestore();
     logs.forEach((spy) => spy.mockRestore());
+  });
+
+  it('offline: the request is never held back to be sent later; the error shows at once', async () => {
+    const offline = Object.assign(new Error('Network Error'), {
+      isAxiosError: true,
+      code: 'ERR_NETWORK',
+    });
+    post.mockRejectedValue(offline);
+    try {
+      mount();
+      const dialog = await openFor('Sam Lee');
+      onlineManager.setOnline(false);
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Issue code' }),
+      );
+      expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('ABCD-EFGH-JKLM-NPQR')).not.toBeInTheDocument();
+
+      await act(async () => {
+        onlineManager.setOnline(true);
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(post).toHaveBeenCalledTimes(1); // never resumed when the connection comes back
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 
   it('a 200 without a usable code shows an error, never an empty code', async () => {
