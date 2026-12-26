@@ -375,3 +375,25 @@ describe('UserDetailPanel — organisation Managers list follows the effective m
     expect(screen.getByText('Email')).toBeInTheDocument();
   });
 });
+
+describe('email change step-up (owner H64; BUG-036)', () => {
+  it('both email requests opt out of the shared "Confirm it’s you" prompt; the dialog sends the password and the actor’s authenticator code', async () => {
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : url === '/auth/mfa' ? { enabled: true } : [] }),
+    );
+    mockApi.patch
+      .mockRejectedValueOnce({ response: { status: 403, data: { code: 'STEP_UP_REQUIRED' } } })
+      .mockResolvedValueOnce({ data: { status: 'pending_verification' } });
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    const value = screen.getByRole('button', { name: 'Edit Email value' }); value.focus(); await userEvent.keyboard('{Enter}');
+    const input = screen.getByRole('textbox', { name: 'Email' }); await userEvent.clear(input); await userEvent.type(input, 'new@example.test{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm it’s you' });
+    await userEvent.type(within(dialog).getByLabelText('Your current password'), 'my-own-password');
+    await userEvent.type(await within(dialog).findByLabelText('Authenticator code'), '123456');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Send confirmation link' }));
+    await waitFor(() => expect(mockApi.patch).toHaveBeenCalledTimes(2));
+    expect(mockApi.patch).toHaveBeenNthCalledWith(1, '/staff/staff-1/email', { email: 'new@example.test' }, { _stepUpRetried: true });
+    expect(mockApi.patch).toHaveBeenNthCalledWith(2, '/staff/staff-1/email', { email: 'new@example.test', currentPassword: 'my-own-password', code: '123456' }, { _stepUpRetried: true });
+    expect(await screen.findByText(/Confirmation link sent to new@example.test/)).toBeInTheDocument();
+  });
+});

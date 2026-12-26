@@ -485,7 +485,7 @@ describe('accounts without a password (SSO-only confirm)', () => {
 });
 
 describe('get new recovery codes', () => {
-  it('needs password AND a code; the new set replaces the old one (shown once, gated) and the count is re-read from the server', async () => {
+  it('needs the password only (owner H64, like Twenty: no code field); the new set replaces the old one (shown once, gated) and the count is re-read from the server', async () => {
     status = { ...ON, recoveryCodesRemaining: 2 };
     mount();
     const c = await card();
@@ -494,33 +494,40 @@ describe('get new recovery codes', () => {
       within(c).getByRole('button', { name: 'Get new recovery codes' }),
     );
     expect(dialog()).toHaveAccessibleName('Get new recovery codes');
+    expect(
+      within(dialog()).queryByLabelText('6-digit authentication code'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog()).queryByRole('button', { name: /recovery code instead/i }),
+    ).not.toBeInTheDocument();
     const generate = within(dialog()).getByRole('button', {
       name: 'Generate new codes',
     });
-    fireEvent.change(within(dialog()).getByLabelText('Current password'), {
-      target: { value: 'pw' },
-    });
-    expect(generate).toBeDisabled(); // no code yet
+    expect(generate).toBeDisabled(); // no password yet
 
-    post.mockRejectedValueOnce(httpError(403, { code: 'STEP_UP_MFA_INVALID' }));
-    fireEvent.change(
-      within(dialog()).getByLabelText('6-digit authentication code'),
-      { target: { value: '999999' } },
+    post.mockRejectedValueOnce(
+      httpError(403, { message: 'Re-enter your current password to continue.' }),
     );
+    fireEvent.change(within(dialog()).getByLabelText('Current password'), {
+      target: { value: 'wrong' },
+    });
     fireEvent.click(generate);
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-      'That code didn’t work.',
-    );
-    expect(within(dialog()).getByLabelText('Current password')).toHaveValue(
-      'pw',
+    expect(
+      await within(dialog()).findByText(
+        'That password didn’t work. Check it and try again.',
+      ),
+    ).toBeInTheDocument();
+    expect(post).toHaveBeenLastCalledWith(
+      '/auth/mfa/recovery-codes',
+      { currentPassword: 'wrong' },
+      { _stepUpRetried: true },
     );
 
     status = { ...ON, recoveryCodesRemaining: 10 };
     post.mockResolvedValueOnce({ data: { recoveryCodes: CODES } });
-    fireEvent.change(
-      within(dialog()).getByLabelText('6-digit authentication code'),
-      { target: { value: '123456' } },
-    );
+    fireEvent.change(within(dialog()).getByLabelText('Current password'), {
+      target: { value: 'pw' },
+    });
     fireEvent.click(
       within(dialog()).getByRole('button', { name: 'Generate new codes' }),
     );
@@ -529,7 +536,7 @@ describe('get new recovery codes', () => {
     );
     expect(post).toHaveBeenLastCalledWith(
       '/auth/mfa/recovery-codes',
-      { currentPassword: 'pw', code: '123456' },
+      { currentPassword: 'pw' },
       { _stepUpRetried: true },
     );
     expect(toastSuccess).toHaveBeenCalledWith(
@@ -544,6 +551,28 @@ describe('get new recovery codes', () => {
     await waitFor(() =>
       expect(within(c).getByText('10 of 10')).toBeInTheDocument(),
     );
+  });
+
+  it('an older server that still asks for a code: its refusal is the dialog alert (no hidden field error), nothing is created', async () => {
+    status = ON;
+    mount();
+    fireEvent.click(
+      within(await card()).getByRole('button', {
+        name: 'Get new recovery codes',
+      }),
+    );
+    post.mockRejectedValueOnce(httpError(403, { code: 'STEP_UP_MFA_REQUIRED' }));
+    fireEvent.change(within(dialog()).getByLabelText('Current password'), {
+      target: { value: 'pw' },
+    });
+    fireEvent.click(
+      within(dialog()).getByRole('button', { name: 'Generate new codes' }),
+    );
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter the code from your authenticator app to continue.',
+    );
+    expect(dialog()).toHaveAccessibleName('Get new recovery codes');
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });
 

@@ -8,14 +8,15 @@ import {
 import { Notice } from '../../../auth/mfa/ui/primitives';
 import RecoveryCodesPanel from '../../../auth/mfa/ui/RecoveryCodesPanel';
 import SecurityModal from '../../../auth/mfa/ui/SecurityModal';
-import CodeProofField from './CodeProofField';
 import ConfirmIdentityFields, {
   type ReauthResult,
 } from './ConfirmIdentityFields';
 import { useFactorChangeProof } from './useFactorChangeProof';
 
 /**
- * "Get new recovery codes" (design state `regenerate`): identity + a current code → `POST /auth/mfa/recovery-codes`. The
+ * "Get new recovery codes" (design state `regenerate`): identity only (the current password, or a fresh SSO re-auth /
+ * sign-in grant for an account without one) → `POST /auth/mfa/recovery-codes`. Owner decision H64, like Twenty: no
+ * authenticator code is asked for here any more; only changing your own email keeps the per-action code. The
  * server replaces the whole set (every previous code stops working) and answers the new codes, shown once with the same
  * acknowledgement gate as setup. The page's count is refreshed from the server only after it confirmed.
  */
@@ -37,6 +38,7 @@ export default function RegenerateCodesDialog({
   const proof = useFactorChangeProof(
     status,
     'Couldn’t create new recovery codes. Try again.',
+    { requiresCode: false },
   );
   const [codes, setCodes] = useState<string[] | null>(null);
   const [saved, setSaved] = useState(false);
@@ -126,13 +128,6 @@ export default function RegenerateCodesDialog({
         passwordError={proof.passwordError}
         needsReauth={proof.needsReauth}
         reauthResult={reauthResult}
-        disabled={proof.busy}
-      />
-      <CodeProofField
-        proof={proof.proof}
-        onChange={proof.setProof}
-        error={proof.codeError}
-        errorId="acs-regenerate-code-error"
         disabled={proof.busy}
       />
       {proof.formError && (

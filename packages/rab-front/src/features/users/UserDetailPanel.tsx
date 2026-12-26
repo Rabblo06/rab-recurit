@@ -596,9 +596,13 @@ export default function UserDetailPanel() {
   });
 
   // CF-04: for an account that can already sign in, the server answers STEP_UP_REQUIRED; the change then needs the
-  // administrator's own password and only applies once the new address confirms it (`pending_verification`).
+  // administrator's own password (and, with two-factor on, their current authenticator code: owner H64) and only applies
+  // once the new address confirms it (`pending_verification`). BUG-036: EmailChangeStepUpDialog collects that proof
+  // itself, so these requests opt out of the shared "Confirm it's you" prompt (`_stepUpRetried`, as in mfaApi.ts); a
+  // session step-up grant never counts for an email change, so that prompt could only ask a second time.
   const changeEmail = useMutation({
-    mutationFn: (body: { email: string; currentPassword?: string }) => api.patch(`/${endpoint}/${id}/email`, body),
+    mutationFn: (body: { email: string; currentPassword?: string; code?: string }) =>
+      api.patch(`/${endpoint}/${id}/email`, body, { _stepUpRetried: true } as unknown as Parameters<typeof api.patch>[2]),
     onSuccess: (res) => {
       invalidateRecord();
       if (res?.data?.status === 'pending_verification') setEmailStepUp(null);
@@ -785,9 +789,9 @@ export default function UserDetailPanel() {
           <EmailChangeStepUpDialog
             newEmail={emailStepUp}
             onCancel={() => setEmailStepUp(null)}
-            onSubmit={async (currentPassword) => {
+            onSubmit={async (proof) => {
               const pending = emailStepUp;
-              await changeEmail.mutateAsync({ email: pending, currentPassword });
+              await changeEmail.mutateAsync({ email: pending, ...proof });
               setEmailPending(pending);
               setEmailStepUp(null);
             }}

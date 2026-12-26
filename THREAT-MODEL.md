@@ -15989,3 +15989,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — Web: an email change carries the actor's authenticator code; new recovery codes need identity only (owner H64, "like Twenty"; branch tw-fe/h64-step-up-scope; client only, no SQL; merges with tw-be #525)
+
+- **Surface:** `packages/rab-front/src/features/users/EmailChangeStepUpDialog.tsx` (an "Authenticator code" field next to
+  the actor's own password when the actor has two-factor on), `features/users/UserDetailPanel.tsx` (the `changeEmail`
+  mutation sends `code` and opts out of the shared step-up prompt), and
+  `features/settings/security/two-factor/{RegenerateCodesDialog.tsx,useFactorChangeProof.ts}` (the code field is gone
+  from "Get new recovery codes"; the password stays required). The server rules are tw-be's #525
+  (`StepUpReauthService.assertPasswordAndCurrentCode`, `MfaManagementService.regenerateRecoveryCodes`).
+- **Twenty reference:** `twenty-server/src/engine/core-modules/user/user.resolver.ts:799-806` (updateEmail takes the
+  authenticator code), as cited by #525. Behaviour re-implemented, nothing copied.
+- **Actor → action → consequence considered:**
+  - *Someone at an administrator's unlocked browser changes a staff or manager's sign-in email to take the account
+    over:* now needs the administrator's password AND a current authenticator code in the same request. A session
+    step-up grant never stands in, and a recovery code is refused; the dialog says "A recovery code won’t work here."
+  - *A stale or unreadable status (two-factor turned on elsewhere, `GET /auth/mfa` failed):* the field follows the
+    server. 403 `STEP_UP_MFA_REQUIRED` reveals it with "Enter the 6-digit code from your authenticator app to confirm
+    this change."; nothing was changed. While the status is still loading the dialog cannot submit, so no request goes
+    out that the server would only refuse (and audit as `mfa_code_missing`).
+  - *A wrong code (403 `STEP_UP_MFA_INVALID`):* shown under the field, the code cleared; the typed password is kept;
+    never retried automatically.
+  - *BUG-036, the double prompt:* both email PATCHes carry the existing per-request opt-out (`_stepUpRetried`), so the
+    shared "Confirm it's you" prompt no longer opens before or on top of this dialog. That prompt's grant never counted
+    for an email change, so it could only ask again. The server still enforces every rule.
+  - *New recovery codes without a code:* an unlocked browser could replace the codes with the password alone (or the
+    SSO / sign-in grant for a password-less account). Accepted by the owner (H64, like Twenty): every previous code stops
+    working, the change is audited and the owner is emailed by the server. If an older server still answers
+    `STEP_UP_MFA_REQUIRED`, its message is the dialog's alert (no hidden field error) and nothing is created.
+- **Tests:** `EmailChangeStepUpDialog.spec.tsx` (cache key equals `MFA_STATUS_KEY`; off → password only; loading →
+  cannot submit; on → 6 digits required, letters dropped, both sent; `STEP_UP_MFA_REQUIRED` reveals the field;
+  `STEP_UP_MFA_INVALID` under the field; other refusals stay open). `UserDetailPanel.spec.tsx` (both PATCHes carry
+  `_stepUpRetried`, the second sends password + code). `SecurityPage.spec.tsx` (no code field; password only sent;
+  wrong password under its field; an older server's code refusal is the alert). Locally 3 suites, 42 tests pass.
