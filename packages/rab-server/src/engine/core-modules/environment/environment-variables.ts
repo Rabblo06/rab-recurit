@@ -1541,6 +1541,9 @@ export class EnvironmentVariables {
    * Cross-host login handoff (wave 3 joint step): a web sign-in completed on a host that is not the user's own
    * canonical workspace host issues NO session there; instead a single-use, short-lived handoff bound to that workspace
    * host is returned and exchanged on the workspace host for a host-only session. Requires WORKSPACE_HOST_ROUTING_ENABLED.
+   * Its lifetime (AUTH_LOGIN_HANDOFF_TTL_SECONDS below): 15 minutes by default, one use, like Twenty's login token
+   * (`LOGIN_TOKEN_EXPIRES_IN = '15m'`, twenty-config/config-variables.ts:440; one use: login-token.service.ts:92-110). Owner
+   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724640000).
    */
   @IsOptional()
   @Type(() => String)
@@ -1552,8 +1555,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(10)
-  @Max(60)
-  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 30;
+  @Max(900)
+  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 900;
 
   @IsOptional()
   @Type(() => String)

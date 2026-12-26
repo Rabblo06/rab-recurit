@@ -45,7 +45,7 @@ const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
   'GET /rest/v1/auth/config': 'sign-in page bootstrap (enabled providers, base domain); an unknown org slug answers like no slug',
   'GET /rest/v1/public/workspace-host': 'resolves which workspace a host name belongs to before sign-in; throttled, no tenant data',
   'POST /rest/v1/auth/login': `password sign-in (${PRE_AUTH}; trusted Origin via CredentialRequestProvenanceGuard)`,
-  'POST /rest/v1/auth/refresh': `rotates a session from the refresh credential itself (${PRE_AUTH})`,
+  'POST /rest/v1/auth/refresh': `renews a session from the refresh credential itself (${PRE_AUTH})`,
   'POST /rest/v1/auth/forgot-password': `uniform 204 for every address (${PRE_AUTH})`,
   'POST /rest/v1/auth/reset-password': `the only credential is the single-use hashed reset token in the body (${PRE_AUTH})`,
   'POST /rest/v1/auth/activate-account': `the only credential is the single-use hashed setup token in the body (${PRE_AUTH})`,

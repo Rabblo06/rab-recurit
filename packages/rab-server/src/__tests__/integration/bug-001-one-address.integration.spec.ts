@@ -225,7 +225,7 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, `http://${labelB}.rab.test`).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
     });
 
-    it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing rotated', async () => {
+    it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing renewed', async () => {
       const login = await signInDefault(a);
       const rt = cookiePair(login, REFRESH)!;
       expect(rt).toBeTruthy();
@@ -235,7 +235,7 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
         expect(cookiePair(res, REFRESH)).toBeUndefined();
       }
       expect((await http().post('/rest/v1/auth/refresh').set('Cookie', rt)).status).toBe(403);
-      // The real one still rotates (it was never consumed by the refused attempts).
+      // The real one still renews (the refused attempts never reached it).
       expect((await http().post('/rest/v1/auth/refresh').set('Origin', DEFAULT_ORIGIN).set('Cookie', rt)).status).toBe(200);
     });
   });

@@ -229,12 +229,14 @@ export class AdminUsersService {
       try {
         const [exists] = await manager.query<Array<{ id: string }>>('SELECT id FROM core."user" WHERE id = $1 AND deleted_at IS NULL', [targetUserId]);
         if (!exists) return null;
+        // Lock order (TW-1b rev 2): refresh_token first, then user_session — the order RefreshTokenService.renew() locks them
+        // in. The other order deadlocked against a concurrent refresh (40P01), aborting this revoke or the refresh.
+        const [, tokens] = await manager.query<[unknown[], number]>('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
         const [, sessions] = await manager.query<[unknown[], number]>(
           `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'admin_signed_out_everywhere', security_version = security_version + 1
             WHERE user_id = $1 AND revoked_at IS NULL`,
           [targetUserId],
         );
-        const [, tokens] = await manager.query<[unknown[], number]>('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
         revokedSessions = sessions ?? 0;
         revokedRefreshTokens = tokens ?? 0;
         // C1b push (D5): signed out everywhere → no device keeps receiving this account's pushes (target org binding).
