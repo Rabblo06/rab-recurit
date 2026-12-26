@@ -15906,3 +15906,20 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     (L2).
   - `auth.service.single-connection.spec.ts`: the refill runs once, after the reset transaction, with the email and IP;
     a refused reset refills nothing. `env.validation.spec.ts`: the new defaults and validation.
+
+## 2026-12-26 — Sign-in limits (#503): the email key is folded by the database (owner H75 (a), TW-6)
+
+- **Control.** Every limiter key's email part is `SELECT lower($1::citext)::text AS email_key` on `normalizeEmail(submitted)`,
+  the same string `AuthService.login` passes to the citext account lookup, so two addresses share buckets exactly when
+  the lookup treats them as one address, on any PostgreSQL major and collation. Pre-auth, on the unbound runtime
+  connection: no table read, same cost for every address (no enumeration oracle). Runs before any Redis call.
+- **Fail closed.** A database error refuses the attempt with the limiter's own 503 `RATE_LIMIT_UNAVAILABLE`; it never
+  falls back to the JS fold. After a committed password reset the refill retries once and otherwise only warns.
+- **Correction to the H75 premise (recorded in tw-be-SQL-DRAFT.md TW-6).** Because `normalizeEmail` (JS lower-casing)
+  runs before both the limiter and the lookup, `admİn@` never reached `admin@`'s account (JS gives `i̇`, which
+  PostgreSQL keeps). Scan of every cased code point up to U+2FFFF on PG 16/17/18 alpine: PostgreSQL's `lower()` changes
+  none of them after JS lower-casing. On the CI images the old JS key was already exact; this makes it exact by
+  construction elsewhere (glibc/ICU collations, not checked), at one database round trip per sign-in attempt.
+- **Tests:** `login-attempt-limiter.service.spec.ts` (the approved statement, before Redis; keys follow the database
+  answer; 503 with no bucket touched; refill never throws); `login-attempt-limiter.integration.spec.ts` (citext equality
+  on the normalised input ⇔ equal keys, five pairs; a case-only variant drains the real account's bucket).

@@ -3,6 +3,7 @@ import { normalizeEmail } from '@rab/shared';
 import ipaddr from 'ipaddr.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { DataSource } from 'typeorm';
 
 import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from '../../rate-limit/token-bucket';
@@ -31,7 +32,7 @@ export const ADMIN_MFA_RESET_LIMIT = { capacity: 5, windowMs: 60 * 60 * 1000 } a
  * refunds the address that paid, never the one that verified the code. Identifiers only: no secret, nothing a client sets.
  */
 export interface LoginAttemptCharge {
-  /** `limiterEmailIdentifier` of the submitted address. */
+  /** The submitted address folded by the database (`LIMITER_EMAIL_KEY_SQL`, owner H75). */
   email: string;
   /** `limiterIpIdentifier` of the client address that was charged. */
   ip: string;
@@ -64,9 +65,9 @@ export interface LoginAttemptCharge {
  *     2026-12-26): it lets no attacker through, because an attacker's own IP is never a known IP for someone else's
  *     address — see THREAT-MODEL.md.
  *
- * Keys: the email is `normalizeEmail`'d (trimmed, case-folded in JS). The account lookup folds through citext instead,
- * and for some non-ASCII letters the JS fold is finer (KNOWN GAP pending owner decision H75; see
- * `limiterEmailIdentifier`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
+ * Keys: the email is trimmed and then folded by the database, `lower($1::citext)::text` (owner H75, TW-6), exactly as the
+ * account lookup's citext column folds it, so two addresses share buckets exactly when they reach the same account (see
+ * `LIMITER_EMAIL_KEY_SQL`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
  * different account from `admin@corp.test`, and folding them let a reset on an attacker's own look-alike account refill
  * the victim's buckets. The client address is parsed with ipaddr.js `process()` (every IPv4-mapped IPv6 spelling becomes
  * its IPv4 address, every IPv4 spelling its dotted form); any other IPv6 address counts by its /64 (one host usually owns
@@ -104,16 +105,35 @@ export class LoginAttemptLimiterService {
   constructor(
     private readonly redis: AuthCacheRedisClientProvider,
     private readonly env: EnvironmentService,
+    private readonly dataSource: DataSource,
   ) {}
+
+  /**
+   * Owner decision H75 (a), SQL draft TW-6 (SQL-REVIEW §108): the email part of every limiter key is folded by the
+   * DATABASE, `lower($1::citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
+   * (`a::citext = b::citext` ⇔ equal keys). Pre-auth, on the unbound runtime connection: no table, no tenant context,
+   * the same cost for every address. Fails closed with the limiter's own 503: it never falls back to the JS fold.
+   */
+  private async emailKey(email: string): Promise<string> {
+    let rows: Array<{ email_key: string }>;
+    try {
+      rows = await this.dataSource.query<Array<{ email_key: string }>>(LIMITER_EMAIL_KEY_SQL, [limiterEmailIdentifier(email)]);
+    } catch (error) {
+      throw this.unavailable(error, 'database');
+    }
+    const key = rows?.[0]?.email_key;
+    if (typeof key !== 'string') throw this.unavailable(new Error('no email key returned'), 'database');
+    return key;
+  }
 
   /**
    * Throws 429 (slowed down) or 503 (limiter unavailable). Call BEFORE any account lookup or password verification.
    * Returns what it charged; pass that to `recordSuccess` once a session is issued.
    */
   async admit(email: string, clientIp: string | undefined): Promise<LoginAttemptCharge> {
-    const account = limiterEmailIdentifier(email);
     const ip = limiterIpIdentifier(clientIp);
-    if (this.skipped()) return { email: account, ip, accountCharged: false, generation: '0' };
+    if (this.skipped()) return { email: limiterEmailIdentifier(email), ip, accountCharged: false, generation: '0' };
+    const account = await this.emailKey(email);
     const pair = pairIdentifier(account, ip);
     let known: boolean;
     let generation: string;
@@ -261,7 +281,16 @@ export class LoginAttemptLimiterService {
    */
   async refillAfterPasswordReset(email: string, clientIp: string | undefined): Promise<void> {
     if (this.skipped()) return;
-    const account = limiterEmailIdentifier(email);
+    // H75: the same database fold as admit(). Never throws (the reset has committed): one retry, then a warning.
+    let account: string | undefined;
+    for (let attempt = 1; attempt <= 2 && account === undefined; attempt += 1) {
+      try {
+        account = await this.emailKey(email);
+      } catch {
+        this.logger.warn(`login limiter: could not fold the email key after a password reset (attempt ${attempt} of 2)`);
+      }
+    }
+    if (account === undefined) return;
     // #503 re-review L2: the generation first, in its own command, retried once — so a failed DEL can never hide a failed
     // SET, and the security half of this (ending every known-address exemption) gets a second chance. Never throws: the
     // reset has already committed.
@@ -324,8 +353,10 @@ export class LoginAttemptLimiterService {
     return { admitted: false, scope: buckets[shortIndex - 1]?.scope ?? 'unknown', retryAfterMs: Math.max(1000, retryAfterMs) };
   }
 
-  private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`login limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; sign-in refused with 503`);
+  private unavailable(error: unknown, store: 'Redis' | 'database' = 'Redis'): ServiceUnavailableException {
+    // Database errors are not echoed (they could carry the submitted address); Redis messages are masked as before.
+    const detail = store === 'Redis' ? maskRedisSecrets((error as Error)?.message ?? 'unknown error') : ((error as { code?: string })?.code ?? 'error');
+    this.logger.warn(`login limiter unavailable (${store}): ${detail}; sign-in refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'RATE_LIMIT_UNAVAILABLE',
@@ -346,16 +377,21 @@ function knownIdentifier(pair: string, generation: string): string {
 }
 
 /**
- * The email as the limiter keys it: `normalizeEmail` (trimmed, then case-folded in JS with `toLowerCase`). NOT Twenty's
- * diacritic folding (#503 review M1): `josé@` and `jose@` are different accounts, and must never share, refill or clear
- * each other's buckets.
- *
- * KNOWN GAP, pending owner decision H75 (#503 re-review M): the account lookup folds through PostgreSQL citext, and for
- * some non-ASCII letters the JS fold is FINER than citext's. `'İ'.toLowerCase()` is `'i̇'` (with U+0307) and `'Σ'` becomes
- * `'ς'` at a word end, while PostgreSQL `lower()` gives `'i'` and `'σ'`. So `admİn@corp.test` reaches the same account as
- * `admin@corp.test` but gets its own buckets, and the account-wide cap becomes 100·2^k for an address with k such
- * letters. The proposed fix (tw-be-SQL-DRAFT.md TW-6) folds through the database instead; it is not wired in yet.
+ * Owner H75 (a), TW-6 (SQL-REVIEW §108), wired: the statement that folds the email part of every limiter key. Its input
+ * is `limiterEmailIdentifier` (= `normalizeEmail`), the SAME string `AuthService.login` passes to the citext account
+ * lookup, so for any two submitted addresses the keys are equal exactly when the lookup treats them as one address,
+ * on any major version and collation. Before, the key was the JS fold alone, which is right only where PostgreSQL's
+ * `lower()` changes nothing more on an already JS-lowered string. Checked on PostgreSQL 16, 17 and 18
+ * (tw-be-SQL-DRAFT.md TW-6 results).
  */
+export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::citext)::text AS email_key';
+
+/**
+ * The JS step before the database fold: `normalizeEmail` (trim, then `toLowerCase`). NOT Twenty's diacritic folding
+ * (#503 review M1): `josé@` and `jose@` are different accounts, and must never share, refill or clear each other's
+ * buckets (citext does not fold diacritics either). Used alone only where nothing is keyed (the bypass path).
+ */
+
 export function limiterEmailIdentifier(email: string): string {
   return normalizeEmail(email);
 }

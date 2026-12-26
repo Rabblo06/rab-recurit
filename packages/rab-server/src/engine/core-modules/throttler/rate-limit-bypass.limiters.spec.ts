@@ -50,7 +50,9 @@ describe('LoginAttemptLimiterService (login, MFA code, admin MFA reset)', () => 
     const outage = jest.fn().mockRejectedValue(new Error('store reached'));
     const redis = { client: { exists: outage, eval: outage } } as unknown as AuthCacheRedisClientProvider;
     const env = { get: (name: string) => (name === 'NODE_ENV' ? 'test' : 5) } as unknown as EnvironmentService;
-    return { limiter: new LoginAttemptLimiterService(redis, env), outage };
+    // Test-only: the H75 database fold (LIMITER_EMAIL_KEY_SQL) answers with the key; the store under test is Redis.
+    const dataSource = { query: async (_sql: string, params: unknown[]) => [{ email_key: String(params[0]) }] };
+    return { limiter: new LoginAttemptLimiterService(redis, env, dataSource as never), outage };
   };
 
   it.each(CASES)('%s -> %s', async (_name, env, expected) => {

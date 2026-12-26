@@ -36,7 +36,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { AuthService } from '../../engine/core-modules/auth/services/auth.service';
-import { LoginAttemptLimiterService, limiterIpIdentifier } from '../../engine/core-modules/auth/services/login-attempt-limiter.service';
+import { LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from '../../engine/core-modules/auth/services/login-attempt-limiter.service';
 import { MfaLoginService } from '../../engine/core-modules/auth/services/mfa-login.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TOKEN_BUCKET_SCRIPT } from '../../engine/core-modules/rate-limit/token-bucket';
@@ -483,6 +483,30 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
   });
 
   // Last: takes the limiter's Redis away for the rest of this file.
+  it('H75 (a), TW-6: the limiter key is the database fold, so two addresses share buckets exactly when the citext lookup treats them as one', async () => {
+    const pairs: Array<[string, string]> = [
+      ['Person@Example.test', 'person@example.test'],
+      ['admİn@corp.test', 'admin@corp.test'],
+      ['ΟΔΥΣΣΕΥΣ@corp.test', 'οδυσσευσ@corp.test'],
+      ['josé@corp.test', 'jose@corp.test'],
+      ['ÅNGSTRÖM@corp.test', 'ångström@corp.test'],
+    ];
+    const emailKey = (email: string) => (limiter as unknown as { emailKey(e: string): Promise<string> }).emailKey(email);
+    for (const [a, b] of pairs) {
+      // The lookup's own comparison, on the same normalised strings AuthService.login passes to it.
+      const [{ same }] = await owner.query('SELECT $1::citext = $2::citext AS same', [limiterEmailIdentifier(a), limiterEmailIdentifier(b)]);
+      expect({ a, b, keysEqual: (await emailKey(a)) === (await emailKey(b)) }).toEqual({ a, b, keysEqual: same });
+    }
+  });
+
+  it('H75: an address that differs from a real account only in case drains that account\'s (email, IP) bucket', async () => {
+    const user = freshManager();
+    const ip = '203.0.113.75';
+    const shouted = user.email.toUpperCase();
+    for (let i = 0; i < EMAIL_IP_BURST; i++) expect((await attempt(shouted, 'wrong-password', ip)).status).toBe(401);
+    expect((await attempt(user.email, user.password, ip)).status).toBe(429);
+  });
+
   it('Redis unavailable: sign-in fails closed with 503 RATE_LIMIT_UNAVAILABLE within bounded time, for a real or unknown email, with no login_history row', async () => {
     await clearThrottleState(throttlerRedis);
     const user = freshManager();

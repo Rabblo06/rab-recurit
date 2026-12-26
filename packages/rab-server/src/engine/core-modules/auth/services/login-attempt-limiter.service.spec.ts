@@ -2,7 +2,7 @@ import { HttpException, Logger } from '@nestjs/common';
 
 import { EnvironmentVariables } from '../../environment/environment-variables';
 import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
-import { LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from './login-attempt-limiter.service';
+import { LIMITER_EMAIL_KEY_SQL, LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from './login-attempt-limiter.service';
 
 /**
  * ADMIN-SIGNIN-LIKE-TWENTY.md row 6 (owner decision 2026-12-26): Twenty's three password sign-in buckets, each per
@@ -30,7 +30,11 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
   const env = { get: (key: string) => (key === 'NODE_ENV' ? 'test' : defaults[key]) };
 
   type Spec = { capacity: number; windowMs: number; cost: number };
-  const make = (opts: { known?: boolean; generation?: string | null; evalImpl?: () => Promise<unknown> } = {}) => {
+  /** Stands in for the database fold; the integration spec uses the real one. `fold` lets a test decide what it returns. */
+  const pgFold = (value: string) => value;
+  const make = (
+    opts: { known?: boolean; generation?: string | null; evalImpl?: () => Promise<unknown>; databaseDown?: boolean; fold?: (value: string) => string } = {},
+  ) => {
     const exec = jest.fn(async (): Promise<Array<[Error | null, unknown]> | null> => []);
     const chain = { del: jest.fn(), set: jest.fn(), exec };
     chain.del.mockReturnValue(chain);
@@ -43,8 +47,14 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       del: jest.fn(async () => 1),
       multi: jest.fn(() => chain),
     };
-    const limiter = new LoginAttemptLimiterService({ client } as never, env as never);
-    return { limiter, client, chain };
+    const dataSource = {
+      query: jest.fn(async (_sql: string, params: unknown[]) => {
+        if (opts.databaseDown) throw Object.assign(new Error('connection refused for person@example.test'), { code: 'ECONNREFUSED' });
+        return [{ email_key: (opts.fold ?? pgFold)(String(params[0])) }];
+      }),
+    };
+    const limiter = new LoginAttemptLimiterService({ client } as never, env as never, dataSource as never);
+    return { limiter, client, chain, dataSource };
   };
   const evalCall = (client: ReturnType<typeof make>['client'], n = 0) => {
     const args = client.eval.mock.calls[n] as unknown as [string, number, ...string[]];
@@ -314,6 +324,56 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     it('look-alike addresses (separate accounts) never share a key', () => {
       expect(limiterEmailIdentifier('ädmin@corp.test')).not.toBe(limiterEmailIdentifier('admin@corp.test'));
       expect(limiterEmailIdentifier('admin@cörp.test')).not.toBe(limiterEmailIdentifier('admin@corp.test'));
+    });
+  });
+
+  describe('H75 (a): the email key is folded by the database (TW-6)', () => {
+    it('runs the approved statement on the trimmed, JS-lowered address, before any Redis call', async () => {
+      const { limiter, client, dataSource } = make();
+      await limiter.admit('  Person@Example.TEST ', '203.0.113.9');
+      expect(dataSource.query).toHaveBeenCalledWith(LIMITER_EMAIL_KEY_SQL, ['person@example.test']);
+      expect(LIMITER_EMAIL_KEY_SQL).toBe('SELECT lower($1::citext)::text AS email_key');
+      expect(dataSource.query.mock.invocationCallOrder[0]!).toBeLessThan(client.get.mock.invocationCallOrder[0]!);
+    });
+
+    it('the key is what the database returns, not the JS fold: the charge and every Redis key follow it', async () => {
+      const { limiter, client } = make({ fold: (value) => `db:${value}` });
+      const charged = await limiter.admit('Person@Example.test', '203.0.113.9');
+      expect(charged.email).toBe('db:person@example.test');
+      expect(client.get).toHaveBeenCalledWith(limiter.keyFor('known-generation', 'db:person@example.test'));
+      expect(evalCall(client).keys).toContain(limiter.keyFor('account', 'db:person@example.test'));
+    });
+
+    it('ABUSE: two submitted addresses the database folds alike share every bucket, whatever the JS fold says', async () => {
+      const fold = (value: string) => (value === 'b@corp.test' ? 'a@corp.test' : value);
+      const first = make({ fold });
+      const second = make({ fold });
+      await first.limiter.admit('a@corp.test', '203.0.113.9');
+      await second.limiter.admit('b@corp.test', '203.0.113.9');
+      expect(evalCall(first.client).keys).toEqual(evalCall(second.client).keys);
+    });
+
+    it('addresses the database keeps apart (look-alikes) get separate buckets', async () => {
+      const accented = make();
+      const plain = make();
+      await accented.limiter.admit('ädmin@corp.test', '203.0.113.9');
+      await plain.limiter.admit('admin@corp.test', '203.0.113.9');
+      expect(evalCall(accented.client).keys).not.toEqual(evalCall(plain.client).keys);
+    });
+
+    it('fails closed: a database error refuses the attempt with 503, touches no bucket, and never falls back to the JS fold', async () => {
+      const down = make({ databaseDown: true });
+      expect(await outcome(down.limiter.admit('p@example.test', '203.0.113.9'))).toMatchObject({ status: 503, body: { code: 'RATE_LIMIT_UNAVAILABLE' } });
+      expect(down.client.get).not.toHaveBeenCalled();
+      expect(down.client.eval).not.toHaveBeenCalled();
+    });
+
+    it('refill after a reset never throws when the database is down (the reset has committed), and writes nothing', async () => {
+      const down = make({ databaseDown: true });
+      await expect(down.limiter.refillAfterPasswordReset('p@example.test', '203.0.113.9')).resolves.toBeUndefined();
+      expect(down.dataSource.query).toHaveBeenCalledTimes(2);
+      expect(down.client.set).not.toHaveBeenCalled();
+      expect(down.client.multi).not.toHaveBeenCalled();
     });
   });
 
