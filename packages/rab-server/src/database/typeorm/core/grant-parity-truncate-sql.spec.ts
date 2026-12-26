@@ -118,5 +118,17 @@ describe('BUG-023 grant-parity TRUNCATE guards and the statement-level report_ex
       const other = good().map((r) => (r.tbl === 'ai_skill' ? { ...r, fn: 'core.something_else()' } : r));
       expect(bug023SelfCheckProblems(other).join()).toMatch(/_ai_skill_grant_parity_truncate .*fn=core\.something_else\(\)/);
     });
+
+    it('refuses a duplicated trigger, a trigger with arguments, one on the wrong table, and an extra row', () => {
+      const all = good();
+      const dup = [...all, all.find((r) => r.tbl === 'ai_usage')!];
+      expect(bug023SelfCheckProblems(dup).join()).toMatch(/_ai_usage_grant_parity_truncate found 2 time/);
+      const withArgs = all.map((r) => (r.tbl === 'shift_staff_review' ? { ...r, nargs: 1 } : r));
+      expect(bug023SelfCheckProblems(withArgs).join()).toMatch(/_shift_staff_review_grant_parity_truncate .*nargs=1/);
+      const wrongTable = all.map((r) => (r.tbl === 'ai_message' ? { ...r, tbl: 'ai_conversation' } : r));
+      expect(bug023SelfCheckProblems(wrongTable).join()).toMatch(/_ai_message_grant_parity_truncate tbl=ai_conversation/);
+      const extra = [...all, { ...all[1]!, trg: '_stray_grant_parity_truncate' }];
+      expect(bug023SelfCheckProblems(extra)).toEqual(['expected 30 triggers, found 31']);
+    });
   });
 });
