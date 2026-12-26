@@ -211,8 +211,9 @@ describeIfDb('Settings → AI model choice (integration)', () => {
         expect({ sql, code: await sqlStateAsSchemaRole(kit.owner, 'crewflow_app', org.ceo, [{ sql, params: [org.orgId] }]) }).toEqual({ sql, code: '42501' });
         expect({ sql, code: pgCode(await asTenant(org.ceo, sql, [org.orgId]).catch((e) => e)) }).toEqual({ sql, code: '42501' });
       }
-      // TRUNCATE: schema role refused (42501); the runtime login holds TRUNCATE through the owner (catalogue AI-1, NEEDS
-      // OWNER APPROVAL): asserted from the catalog, never executed (it ignores RLS).
+      // TRUNCATE: schema role refused (42501); the runtime login holds the TRUNCATE privilege through the owner (catalogue
+      // AI-1): asserted from the catalog, never executed here (it ignores RLS); since BUG-023 (1786724420000) the
+      // grant-parity guard refuses it (42501, owner-login-guards.integration.spec.ts).
       expect(await sqlStateAsSchemaRole(kit.owner, 'crewflow_app', org.ceo, [{ sql: `TRUNCATE core.organisation_ai_model_preference` }])).toBe('42501');
       const [{ t }] = await kit.owner.query(`SELECT has_table_privilege('crewflow_owner', 'core.organisation_ai_model_preference', 'TRUNCATE') AS t`);
       expect(t).toBe(true);

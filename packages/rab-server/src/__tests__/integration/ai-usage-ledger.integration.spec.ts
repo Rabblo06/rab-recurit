@@ -186,8 +186,8 @@ describeIfDb('AI usage ledger + M7-1 columns (integration)', () => {
     // P-class (owner-login architecture): the schema role crewflow_app is refused UPDATE / DELETE / TRUNCATE (42501). The
     // runtime login is refused UPDATE and DELETE too: since PAY-1b (Agent 3, 4caaef2a) the grant-parity guard refuses every
     // operation crewflow_app lacked entirely PER STATEMENT (42501, measured on #72 run 41948025136), and no row changes.
-    // TRUNCATE ignores RLS: the runtime login holds it through the owner (catalogue AI-1, ACCEPTED (owner, 2026-11-05)), asserted
-    // from the catalog, never executed.
+    // TRUNCATE ignores RLS: the runtime login holds the privilege through the owner (catalogue AI-1), asserted from the catalog,
+    // never executed here; since BUG-023 (1786724420000) the grant-parity guard refuses it (42501, owner-login-guards spec).
     it('insert-only: the schema role crewflow_app is refused UPDATE / DELETE / TRUNCATE (42501); the runtime login is refused UPDATE / DELETE per statement (42501), no row changes', async () => {
       for (const sql of [`UPDATE core.ai_usage SET cost_usd_micros = 0`, `DELETE FROM core.ai_usage`, `TRUNCATE core.ai_usage`]) {
         expect({ sql, code: await sqlStateAsSchemaRole(kit.owner, 'crewflow_app', a.ceo, [{ sql }]) }).toEqual({ sql, code: '42501' });

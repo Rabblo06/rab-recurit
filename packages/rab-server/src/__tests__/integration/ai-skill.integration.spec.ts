@@ -411,7 +411,8 @@ describeIfDb('AI skills (integration)', () => {
         expect({ sql, code: pgCode(await asTenant(org.ceo, sql, [org.orgId]).catch((e) => e)) }).toEqual({ sql, code: '42501' });
       }
       // P-class (owner-login architecture): the schema role crewflow_app is refused TRUNCATE (42501). The runtime login holds
-      // TRUNCATE through the owner (no TRUNCATE parity guard on ai_skill; TRUNCATE ignores RLS, so it would empty EVERY tenant):
+      // the TRUNCATE privilege through the owner (TRUNCATE ignores RLS); since BUG-023 (1786724420000) the statement-level
+      // grant-parity guard refuses it (42501, owner-login-guards.integration.spec.ts). The privilege itself is unchanged:
       // OWNER-LOGIN DIFFERENCE AI-1 (ACCEPTED (owner, 2026-11-05)). Asserted from the catalog, never executed: a real TRUNCATE takes
       // ACCESS EXCLUSIVE on the shared CI database (Agent 3 review note).
       expect(await sqlStateAsSchemaRole(kit.owner, 'crewflow_app', { organisationId: org.ceo.organisationId, workspaceId: org.ceo.workspaceId, userId: org.ceo.userId }, [{ sql: `TRUNCATE core.ai_skill` }])).toBe('42501');
