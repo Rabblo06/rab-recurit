@@ -146,6 +146,26 @@ test('empty queues: one request each, and each section says it is empty', async 
   expect(calls('/offers')).toHaveLength(1);
 });
 
+test('fail closed: a failed page 2 shows retry, never a partial or "nothing to do" queue', async () => {
+  serve(
+    {
+      '/shifts': [...Array.from({ length: 200 }, (_, i) => filledShift(i)), gapShift],
+      '/offers': [...Array.from({ length: 200 }, (_, i) => expiredOffer(i)), urgentOffer],
+    },
+    schedule,
+  );
+  const ok = get.getMockImplementation()!;
+  get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) =>
+    config?.params?.page === 2 ? Promise.reject({ response: { status: 500 }, message: 'Unavailable' }) : ok(path, config),
+  );
+  render(view(client()));
+  await waitFor(() => expect(screen.getAllByText(/retry/i).length).toBeGreaterThan(0));
+  expect(screen.queryByText(/Nothing needs immediate attention/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/You're up to date/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/No upcoming shifts to show/)).not.toBeInTheDocument();
+  expect(screen.queryByText('Filled venue 0')).not.toBeInTheDocument();
+});
+
 const payrollCaps = { 'payroll.view': true, 'payroll.approve': true };
 const readyRow = {
   attendanceId: 'att-1',
