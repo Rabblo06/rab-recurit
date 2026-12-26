@@ -216,7 +216,7 @@ private struct TwoFactorProofScreen: View {
                 turnOff ? "Turn off two-factor authentication?" : "Get new recovery codes",
                 message: turnOff
                     ? (enforced
-                        ? "Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in."
+                        ? "Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in."
                         : "Your password will be the only step needed to sign in.")
                     : "Confirm your identity to replace your current recovery codes."
             )
@@ -237,7 +237,7 @@ private struct TwoFactorProofScreen: View {
             SecurityNotice(
                 turnOff
                     ? (enforced
-                        ? "Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included."
+                        ? "Your authenticator and recovery codes will stop working. You’ll be signed out on all devices."
                         : "Your authenticator and recovery codes will stop working.")
                     : "All previous recovery codes will stop working. Save your new set.",
                 kind: .warning

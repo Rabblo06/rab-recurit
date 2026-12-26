@@ -15984,7 +15984,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Surface:** `packages/rab-iphone/Crewflow/Features/Authentication/TwoFactor/TwoFactorAPI.swift` (`disable` returns the
   server's `signedOut`, decoded leniently), `TwoFactorProofFlow.swift` (warning; new `.signedOut` outcome) and
   `AccountSecurityScreen.swift` ("Turn off 2FA" no longer hidden while enforced; on `.signedOut` it calls
-  `SessionCoordinator.logout()` and skips the status re-read). The server side is tw-be's. Same contract and reasoning as
+  the new `SessionCoordinator.endSessionEndedByServer()` and skips the status re-read; the enforced caption and the
+  warning say "You’ll be signed out on all devices." before the member confirms). The server side is tw-be's. Same contract and reasoning as
   the web (tw-fe/h67-turn-off-web) and Android (tw-fe/h67-turn-off-android) entries.
 - **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
   `:103-110`. Crewflow's server, not only the client, ends every session.
@@ -15994,11 +15995,14 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *A stale cached status, or a malformed body:* only a literal `true` signs out; anything else is the 204 case, and a
     server that already turned two-factor off is never reported as a failure. A revoked session the app failed to
     notice still ends on its next 401 (refresh refused → `handleSessionExpired`).
-  - *`logout()` after the server already revoked:* it wipes the Keychain session, cancels in-flight requests and makes
-    a best-effort `/auth/logout` and push deactivate with credentials the server already refused (harmless). Nothing is
-    kept.
+  - *Signing out after the server already revoked:* `endSessionEndedByServer()` sends nothing (no `/auth/logout`, no
+    push deactivate: the server already ended every session). It moves the session epoch on, so late responses are
+    dropped, then wipes the Keychain session, cancels in-flight requests and clears the local push registration. The
+    remembered account stays, as after a normal sign-out; it is not shown as an expired session. Nothing else is kept.
   - *An older server's 403 `MFA_REQUIRED_BY_POLICY`, a wrong code or a wrong password:* shown on the screen, never resent,
     never a sign-out.
 - **Tests:** `CrewflowTests/TwoFactor/TwoFactorTurnOffPolicyTests.swift` (new): `{signedOut: true}` → `.signedOut`, sent
   once, nothing typed kept; 204 → `.turnedOff`; `"true"`, 1, false, null and `{}` → `.turnedOff` with no error; the
-  lenient decoder; a wrong code and the older refusal never sign out. XCTest runs in CI only (no macOS here).
+  lenient decoder; a wrong code and the older refusal never sign out. `CrewflowTests/SessionTests.swift`
+  `testSessionEndedByServerWipesLocallyWithoutCallingLogout`: no request at all, tokens, user and push registration
+  cleared, epoch moved on, no expiry notice. XCTest runs in CI only (no macOS here).

@@ -598,6 +598,35 @@ public final class SessionCoordinator: ObservableObject {
         onSignedOut?()
     }
 
+    /// The server already ended EVERY session of this account (owner H67 (2a):
+    /// two-factor turned off while the organisation requires it; tw-be's 200
+    /// `{signedOut: true}`). Signs out locally only: the Keychain session is
+    /// wiped and in-flight requests cancelled, but nothing is sent (no
+    /// `/auth/logout`, no push deactivate), which the server would only refuse
+    /// for the revoked tokens. The local push registration is forgotten, as on
+    /// a normal logout. No "session expired" notice: the person chose this.
+    public func endSessionEndedByServer() async {
+        guard !logoutPending else { return }
+        logoutPending = true
+        defer { logoutPending = false }
+        epoch &+= 1
+        user = nil
+        capabilities = .none
+        biometricEnabledForCurrentUser = false
+        secondFactorChallenge = nil
+        challengeUsable = false
+        setPhase(.unauthenticated)
+        onSignedOut?()
+        await api.cancelAllRequests()
+        if let pushDevice, pushDevice.registeredUserId() != nil {
+            pushDevice.clearRegistration()
+        }
+        await api.endSession()
+        user = nil
+        biometricEnabledForCurrentUser = false
+        setPhase(.unauthenticated)
+    }
+
     // MARK: - App lifecycle & deep links
 
     /// Call when the scene becomes active (deadline may have passed while

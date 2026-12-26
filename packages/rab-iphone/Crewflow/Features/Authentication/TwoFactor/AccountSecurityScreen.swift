@@ -132,7 +132,7 @@ private struct AccountSecurityContent: View {
                     // sign out now; the next sign-in asks for set-up again.
                     signedOutEverywhere = true
                     self.flow = nil
-                    Task { @MainActor in await session.logout() }
+                    Task { @MainActor in await session.endSessionEndedByServer() }
                 }
             ) { self.flow = nil }
         case .regenerate:
@@ -211,7 +211,7 @@ private struct AccountSecurityContent: View {
             .accessibilityIdentifier("security.twoFactor.newCodes")
         // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
         if status.enforced {
-            Text("Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.")
+            Text("Your organisation requires two-factor authentication for your account. If you turn it off, you’ll be signed out on all devices.")
                 .scheduleType(SecurityType.caption)
         }
         SecurityLinkButton("Turn off 2FA") { flow = .turnOff }
