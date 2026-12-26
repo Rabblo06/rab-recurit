@@ -1,19 +1,21 @@
 // Local stand-in for Cloudflare running the edge Worker (BUG-001), for the live e2e (packages/rab-e2e-testing/live/run-live.sh
 // `single` stack). It runs the REAL src/worker.mjs handler; only the platform around it is emulated:
-//   - ASSETS: the built web app directory, with the same single-page-application fallback Cloudflare applies;
+//   - ASSETS: the built web app directory, with the same single-page-application fallback Cloudflare applies, and the
+//     build's `_headers` rules applied the way Cloudflare applies them (static-headers.mjs; the file itself is not served);
 //   - CF-Connecting-IP: the socket's peer address (any client-sent CF-Connecting-IP is dropped first, as Cloudflare does).
 // Never used in production. Loopback only.
 //
 //   node packages/rab-edge/dev/serve-local.mjs --port 5175 --assets <dist dir> --api http://127.0.0.1:3997
 // and PROXY_SECRET in the environment (never on the command line, so it stays out of process listings).
 import { createServer } from 'node:http';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { parseArgs } from 'node:util';
 
 import { handleRequest } from '../src/worker.mjs';
+import { applyHeaderRules, CLOUDFLARE_DEFAULT_CACHE_CONTROL, parseHeadersFile } from './static-headers.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -32,6 +34,8 @@ if (!process.env.PROXY_SECRET) {
   process.exit(2);
 }
 const ROOT = resolve(values.assets);
+const HEADERS_FILE = join(ROOT, '_headers');
+const HEADER_RULES = existsSync(HEADERS_FILE) ? parseHeadersFile(readFileSync(HEADERS_FILE, 'utf8')) : [];
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -71,7 +75,11 @@ const ASSETS = {
     }
     const candidate = normalize(join(ROOT, decoded));
     if (candidate !== ROOT && !candidate.startsWith(ROOT + sep)) return new Response('Not Found', { status: 404 });
-    return (await fileResponse(candidate)) ?? (await fileResponse(join(ROOT, 'index.html'))) ?? new Response('Not Found', { status: 404 });
+    const served = (candidate !== HEADERS_FILE ? await fileResponse(candidate) : null) ?? (await fileResponse(join(ROOT, 'index.html')));
+    if (!served) return new Response('Not Found', { status: 404 });
+    if (!request.headers.has('authorization')) served.headers.set('cache-control', CLOUDFLARE_DEFAULT_CACHE_CONTROL);
+    applyHeaderRules(HEADER_RULES, pathname, served.headers);
+    return served;
   },
 };
 
