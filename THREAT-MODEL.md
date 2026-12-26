@@ -15990,7 +15990,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
 
-## 2026-12-26 — Sign-in limits like Twenty: (email, IP) 10, IP 50, email 100 per 15 minutes; refund on success; refill on reset (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; owner decision 2026-12-26; lane tw-be PR 3; no SQL)
+## 2026-12-26 — Sign-in limits like Twenty: (email, IP) 10, IP 50, email 100 per 15 minutes; refund on success; refill on reset (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; owner decision 2026-12-26; lane tw-be PR 3; SQL: only the TW-6 email fold, see the H75 entry below)
 
 - **What changed** (`auth/services/login-attempt-limiter.service.ts`, `rate-limit/token-bucket.ts`, `AuthService.resetPassword`):
   - The password sign-in limiter now has Twenty's three buckets, each refilling over 15 minutes: per (email, client IP)
@@ -16003,23 +16003,23 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - A committed password reset refills the email's account-wide bucket and the resetting address's (email, IP) bucket
     (Twenty `auth.resolver.ts:1395` → `refillEmailBuckets`). It runs after the transaction, so a refused or rolled-back
     reset refills nothing.
-  - Keys: the email is case-folded in JS (`normalizeEmail`: trimmed, `toLowerCase`), without Twenty's diacritic
-    stripping, a deliberate difference (see "#503 review fixes" below). **Known gap, pending owner decision H75:** the
-    account lookup folds through PostgreSQL citext, and for some non-ASCII letters the JS fold is finer. For example,
-    `'İ'` becomes `'i̇'` (with U+0307) in JS but `'i'` in PostgreSQL, and a final `'Σ'` becomes `'ς'` instead of `'σ'`.
-    So `admİn@corp.test` reaches the same account as `admin@corp.test` but gets its own buckets, and the account-wide
-    cap becomes 100·2^k for an address with k such letters. The proposed fix (tw-be-SQL-DRAFT.md TW-6) folds the key
-    through the database; it is not built yet. The client address is parsed with ipaddr.js `process()`: every IPv4-mapped IPv6 spelling counts as its IPv4
-    address, and any other IPv6 address counts by its /64.
+  - Keys: the email is trimmed and case-folded with `normalizeEmail`, without Twenty's diacritic stripping, a deliberate
+    difference (see "#503 review fixes" below), and then folded by the database (`lower($1::citext)::text`, owner H75
+    (a), TW-6), so the key matches the citext account lookup by construction. That fold is built in this PR; the H75
+    entry below has the details. (An earlier draft of this entry called it a gap with `İ`/`Σ` examples. That premise
+    was wrong: `normalizeEmail` runs before both the limiter and the lookup, so those addresses never reached another
+    account; the H75 entry records the correction.) The client address is parsed with ipaddr.js `process()`: every
+    IPv4-mapped IPv6 spelling counts as its IPv4 address, and any other IPv6 address counts by its /64.
   - `token-bucket.ts`: a negative cost is a refund, capped at capacity. Every existing caller uses positive costs, for
     which the cap is a no-op.
 - **Unchanged:** the limiter still runs before any account lookup (`AuthService.login`, `:192-199`), so unknown and real
   emails are limited identically; deny-all atomic EVAL (a refused attempt writes nothing); fail closed with 503
-  `RATE_LIMIT_UNAVAILABLE` on any Redis error; no refund or clearing after a refusal that follows a correct password
+  `RATE_LIMIT_UNAVAILABLE` on any Redis error (and, since TW-6, on any error of the database email fold); no refund or clearing after a refusal that follows a correct password
   (password sign-in disabled, second factor pending, application denied); the route throttles (5/min per IP); the MFA
   code bucket and the admin MFA-reset bucket; the one bypass switch (never in production). No new Redis client, module,
   ACL or config: the same auth-cache client and the same script.
-- **Five layers:** this is a pre-auth control with no tenant data and no SQL. It is enforced in the service (layer 2),
+- **Five layers:** this is a pre-auth control with no tenant data and no table read (its only SQL is the TW-6 fold of
+  the submitted string). It is enforced in the service (layer 2),
   which every transport reaches; the guard-level route throttle stays as a second, coarser layer.
 
 ```
@@ -16032,6 +16032,13 @@ Risk:       More password guesses per account per window. One address can now tr
             (about 960 a day, was at most 30 a day); a distributed attack can try 100 per 15 min against one account
             from addresses that never signed in to it (about 9,600 a day, was about 4,800). A password-spraying address
             is newly capped at 50 attempts per 15 min across all accounts (it had no cross-account cap before).
+            Residual of that per-IP cap (#503 review L1): it is per address and the known-address exemption below
+            does not cover it, so one person behind a shared address (office or cafe NAT, carrier-grade NAT, one IPv6
+            /64) who spends the 50 tokens, for example by spraying made-up accounts, blocks PASSWORD sign-in for
+            everyone on that address, owners of known (email, IP) pairs with the right password included, until it
+            refills (about 18 s a token; 15 min for the full 50). Other addresses, and sign-in methods that do not go
+            through the password limiter (SSO), are unaffected. Twenty has the same per-IP bucket and the same
+            residual. Pinned by the integration test "#503 review L1".
 Mitigation: argon2id on every attempt; the password strength rules and common-password list; optional TOTP second
             factor (still challenged after a correct password, with its own per-user bucket); the per-IP cap; the
             route throttle (5/min per IP); 429 with Retry-After and no account lookup before the limiter; login_history
@@ -16063,6 +16070,11 @@ Risk:       Small. An address becomes "known" for an account only after a correc
               to boot without it.
             - Fixed by the #503 review: an exemption used to survive a password reset (L3), and look-alike addresses
               used to share buckets (M1). See below.
+            - After a password reset (#503 review I2): the reset refills the account bucket but also ends every
+              exemption (L3), so the owner's usual address is unknown again until their next full sign-in. In that gap
+              a distributed attacker with 10 or more addresses (10 guesses each per (email, IP) bucket) can spend the
+              100 account tokens, and the owner's next sign-in, from any address, gets 429 until the bucket refills
+              (one token every 9 s, full after 15 min). It slows the owner; it gives the attacker no extra guesses.
 Mitigation: the exemption changes only which bucket the owner's own address is charged, and an unknown email can never
             have a known address, so from a different network unknown and real emails stay indistinguishable (denial
             test below). A completed password reset ends every exemption for that email.
@@ -16074,8 +16086,7 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     the account lookup (`normalizeEmail` on a citext column). So a reset of an attacker's own `ädmin@corp.test` account
     refilled the victim `admin@corp.test`'s account-wide and (email, IP) buckets, and repeating it bypassed the
     account-wide cap on distributed guessing. Fix: every bucket is keyed with `normalizeEmail`, a deliberate difference
-    from Twenty. It is case-folded in JS, which can be finer than citext for some non-ASCII letters (the H75 gap above,
-    pending the owner). The cost: `josé@` and `jose@` (two accounts) no longer share a bucket, which is correct, because they
+    from Twenty, and since H75 (a) folded by the database as well (see the H75 entry below). The cost: `josé@` and `jose@` (two accounts) no longer share a bucket, which is correct, because they
     are guessed separately.
   - **L2, refund to the wrong address.** A sign-in finished after a second-factor challenge refunded the address that
     verified the code, not the one that paid. Fix: `admit()` returns what it charged (email and IP identifiers, whether
@@ -16089,7 +16100,8 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     bucket.
   - **I6b:** the bursts have `@Max` at Twenty's values (10, 50, 100) in every environment. Production refuses to boot if
     a window is shorter than Twenty's 900 s.
-- **SQL:** none.
+- **SQL:** none in the changes listed in this entry. The one statement added later in the same PR (TW-6,
+  `SELECT lower($1::citext)::text AS email_key`, no table, owner-approved as written) is described in the H75 entry below.
 - **Tests:**
   - `login-attempt-limiter.service.spec.ts` (new, unit): the defaults read from `EnvironmentVariables` (10/50/100 per
     900 s, no daily key); the three buckets in one script call; a known pair skips only the account bucket; unknown vs
@@ -16124,3 +16136,14 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
 - **Tests:** `login-attempt-limiter.service.spec.ts` (the approved statement, before Redis; keys follow the database
   answer; 503 with no bucket touched; refill never throws); `login-attempt-limiter.integration.spec.ts` (citext equality
   on the normalised input ⇔ equal keys, five pairs; a case-only variant drains the real account's bucket).
+- **Lead review of 803988d67 (tests and records only; no code or SQL change):**
+  - L1: the per-IP bucket residual on shared addresses is named in "Looser password sign-in limits" above and pinned
+    by an integration test (IP_BURST sprayed failures from one address, then the known pair with the right password →
+    429; another address → 200).
+  - L2: the integration test compares with `$1::public.citext OPERATOR(public.=) $2::public.citext`, so it is citext's
+    operator whatever the search_path, with a control pair that differs only in ASCII case on the raw strings → true.
+  - I2: the post-reset residual is named in the known-address trade-off above.
+  - I3: the first 2026-12-26 sign-in entry no longer calls the fold a gap or says "no SQL" without qualification.
+  - I4: a sign-in-level integration test makes the runtime `DataSource.query` reject for `LIMITER_EMAIL_KEY_SQL`: for a
+    real and an unknown email the answer is 503 `RATE_LIMIT_UNAVAILABLE`, with no `auth_find_users_by_email` call, no
+    argon2 verify and no `login_history` row; once the fold works again the same sign-in succeeds.

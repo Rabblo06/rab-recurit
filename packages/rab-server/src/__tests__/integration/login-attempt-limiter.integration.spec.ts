@@ -36,7 +36,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { AuthService } from '../../engine/core-modules/auth/services/auth.service';
-import { LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from '../../engine/core-modules/auth/services/login-attempt-limiter.service';
+import { LIMITER_EMAIL_KEY_SQL, LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from '../../engine/core-modules/auth/services/login-attempt-limiter.service';
 import { MfaLoginService } from '../../engine/core-modules/auth/services/mfa-login.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TOKEN_BUCKET_SCRIPT } from '../../engine/core-modules/rate-limit/token-bucket';
@@ -151,7 +151,7 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
       tenantContext,
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
-    const seeded = await factory.createOrganisationWithManagers(24, { permissions: 'production', workspace: true, label: 'w1lim' });
+    const seeded = await factory.createOrganisationWithManagers(26, { permissions: 'production', workspace: true, label: 'w1lim' });
     organisationId = seeded.organisation.id;
     managers.push(...seeded.managers);
   });
@@ -482,7 +482,6 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     await authRedis.client.del(key);
   });
 
-  // Last: takes the limiter's Redis away for the rest of this file.
   it('H75 (a), TW-6: the limiter key is the database fold, so two addresses share buckets exactly when the citext lookup treats them as one', async () => {
     const pairs: Array<[string, string]> = [
       ['Person@Example.test', 'person@example.test'],
@@ -492,9 +491,14 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
       ['ÅNGSTRÖM@corp.test', 'ångström@corp.test'],
     ];
     const emailKey = (email: string) => (limiter as unknown as { emailKey(e: string): Promise<string> }).emailKey(email);
+    // #503 review L2: the operator is schema-qualified so the comparison is citext's own `=` whatever the search_path,
+    // never text equality on the cast values. Control: two raw strings that differ only in ASCII case are equal under it.
+    const CITEXT_EQUAL_SQL = 'SELECT $1::public.citext OPERATOR(public.=) $2::public.citext AS same';
+    const [{ same: control }] = await owner.query(CITEXT_EQUAL_SQL, ['Person.Name@Example.TEST', 'person.name@example.test']);
+    expect(control).toBe(true);
     for (const [a, b] of pairs) {
       // The lookup's own comparison, on the same normalised strings AuthService.login passes to it.
-      const [{ same }] = await owner.query('SELECT $1::public.citext = $2::public.citext AS same', [limiterEmailIdentifier(a), limiterEmailIdentifier(b)]);
+      const [{ same }] = await owner.query(CITEXT_EQUAL_SQL, [limiterEmailIdentifier(a), limiterEmailIdentifier(b)]);
       expect({ a, b, keysEqual: (await emailKey(a)) === (await emailKey(b)) }).toEqual({ a, b, keysEqual: same });
     }
   });
@@ -507,6 +511,57 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     expect((await attempt(user.email, user.password, ip)).status).toBe(429);
   });
 
+  it('#503 review L1 (residual, documented in THREAT-MODEL): a full per-IP bucket refuses even a KNOWN (email, IP) pair with the correct password — the known-address exemption covers only the account-wide bucket', async () => {
+    const user = freshManager();
+    const sharedIp = '203.0.113.152'; // one NAT / CGNAT address (or IPv6 /64) used by the account owner and a stranger
+    // The owner signs in from it: the pair becomes known, and the success refunds its IP token (the bucket is full again).
+    expect((await attempt(user.email, user.password, sharedIp)).status).toBe(200);
+    // A stranger behind the same address sprays IP_BURST different, made-up accounts: each one guess, all 401.
+    for (let i = 0; i < IP_BURST; i++) expect((await attempt(`nat-${i}-${randomUUID()}@example.test`, 'guess', sharedIp)).status).toBe(401);
+    // The owner's known pair with the right password is now refused too, until the IP bucket refills.
+    const refused = await attempt(user.email, user.password, sharedIp);
+    expect(refused.status).toBe(429);
+    expect(refused.body).toMatchObject({ code: 'LOGIN_RATE_LIMITED' });
+    // From any other address the owner signs in at once: only that one address is held up.
+    expect((await attempt(user.email, user.password, '203.0.113.153')).status).toBe(200);
+  });
+
+  it('#503 review I4: the database email fold failing refuses sign-in with 503 RATE_LIMIT_UNAVAILABLE, before any account lookup, password check or login_history row, for a real or unknown email', async () => {
+    const user = freshManager();
+    const unknownEmail = `nobody-fold-${randomUUID()}@example.test`;
+    const runtime = app.get(DataSource);
+    const passThrough = runtime.query.bind(runtime) as (sql: string, ...rest: unknown[]) => Promise<unknown>;
+    const seen: string[] = [];
+    const querySpy = jest.spyOn(runtime, 'query').mockImplementation(((sql: string, ...rest: unknown[]) => {
+      seen.push(sql);
+      if (sql === LIMITER_EMAIL_KEY_SQL) return Promise.reject(Object.assign(new Error('terminating connection'), { code: '57P01' }));
+      return passThrough(sql, ...rest);
+    }) as never);
+    const verifySpy = jest.spyOn(app.get(PasswordHashingService), 'verify');
+    const countHistory = async (email: string) =>
+      (await owner.query(`SELECT count(*)::int AS n FROM core.login_history WHERE email = $1`, [email]))[0].n as number;
+    const before = [await countHistory(user.email), await countHistory(unknownEmail)];
+    const outcomes: Outcome[] = [];
+    try {
+      outcomes.push(await attempt(user.email, user.password, '203.0.113.154'));
+      outcomes.push(await attempt(unknownEmail, 'x', '203.0.113.154'));
+    } finally {
+      querySpy.mockRestore();
+      verifySpy.mockRestore();
+    }
+    for (const outcome of outcomes) {
+      expect(outcome.status).toBe(503);
+      expect(outcome.body).toMatchObject({ code: 'RATE_LIMIT_UNAVAILABLE' });
+    }
+    expect(seen.filter((sql) => sql === LIMITER_EMAIL_KEY_SQL)).toHaveLength(2);
+    expect(seen.filter((sql) => sql.includes('auth_find_users_by_email'))).toEqual([]); // no candidate lookup
+    expect(verifySpy).not.toHaveBeenCalled(); // no argon2 verify (not even the dummy hash)
+    expect([await countHistory(user.email), await countHistory(unknownEmail)]).toEqual(before);
+    // The fold is back: the same real sign-in now succeeds (the failure charged and recorded nothing).
+    expect((await attempt(user.email, user.password, '203.0.113.154')).status).toBe(200);
+  });
+
+  // Last: takes the limiter's Redis away for the rest of this file.
   it('Redis unavailable: sign-in fails closed with 503 RATE_LIMIT_UNAVAILABLE within bounded time, for a real or unknown email, with no login_history row', async () => {
     await clearThrottleState(throttlerRedis);
     const user = freshManager();
