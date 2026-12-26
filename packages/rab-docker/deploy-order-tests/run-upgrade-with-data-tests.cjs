@@ -616,7 +616,7 @@ async function main() {
     await L.waitFor('a second refusal (restart loop)', () => (u8.logs('rab-api').match(/UpgradeVersionTooOldError/g) || []).length >= 4, 240_000, 5000);
     const al = u8.logs('rab-api');
     evidence('U8-api.log', al);
-    const esc = CODE_VERSION.replace(/\./g, '\\.');
+    const esc = CODE_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     check(
       new RegExp(`UpgradeVersionTooOldError: refusing to upgrade this database to ${esc}: only 0\\.6\\.0 adopts a database without logbook rows`).test(al),
       `refused by the previous-version check: "refusing to upgrade this database to ${CODE_VERSION}: only 0.6.0 adopts a database without logbook rows"`,
