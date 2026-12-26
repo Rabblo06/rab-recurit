@@ -276,7 +276,14 @@ void main() {
 
     Future<void> mount(WidgetTester tester) async {
       server = _Server();
-      provider = VenueManagerProvider(server.api, 'user-1');
+      // M2's 10 s reuse window follows the test's fake time.
+      provider = VenueManagerProvider(
+        server.api,
+        'user-1',
+        clock: () => Duration(
+          microseconds: tester.binding.clock.now().microsecondsSinceEpoch,
+        ),
+      );
       tickers = ValueNotifier(true);
       addTearDown(provider.dispose);
       unawaited(provider.refresh());

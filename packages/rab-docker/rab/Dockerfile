@@ -41,7 +41,18 @@ COPY packages/rab-utils/package.json packages/rab-utils/package.json
 RUN yarn install --immutable
 
 FROM deps AS build
-COPY . .
+# §6f: only what `nx run-many -t build -p rab-server,rab-worker,rab-shared` reads, not the whole build context, so an edit
+# to the web app, the docs or any other package never re-runs this stage. The root manifests are already here from
+# `deps`; the Nx workspace configuration and the base tsconfig every package extends come next, then the four packages the
+# build compiles: rab-shared and rab-emails (built first, through Nx's ^build edges from rab-server's and rab-worker's
+# workspace dependencies), rab-server and rab-worker. Least often changed first, so a rab-worker edit keeps the earlier
+# layers. The other workspaces are package.json only (from `deps`): Nx sees them as projects and builds none of them.
+# The `runtime-fingerprint` lines printed below prove the result: they must equal the previous build's.
+COPY nx.json tsconfig.base.json ./
+COPY packages/rab-shared packages/rab-shared
+COPY packages/rab-emails packages/rab-emails
+COPY packages/rab-server packages/rab-server
+COPY packages/rab-worker packages/rab-worker
 # rab-worker depends on rab-server/rab-shared via `workspace:*` — Nx's own
 # dependency graph builds those first automatically, no explicit ordering
 # needed here (verified: rab-worker's package.json declares the dependency,
@@ -82,6 +93,28 @@ RUN set -eu; \
     if [ "$rc" -gt 1 ]; then echo "FATAL: the import scan itself failed (grep exit $rc)"; exit 1; fi; \
     if [ -n "$refs" ]; then echo "FATAL: runtime code imports a removed test file:"; echo "$refs"; exit 1; fi; \
     find $dists ! -type l -perm /022 -exec chmod go-w {} +
+# §6f: the build's runtime fingerprint, printed to the build log (nothing is written to any layer): one sha256 over the
+# content, and one over the mode, of every file the final stage copies from this stage (the four dist folders after the
+# clean-up above, and the five package.json files). Two builds with the same fingerprint ship the same compiled code,
+# whatever else changed in the build context: this is how a change to the build inputs (e.g. narrower COPYs) is proved
+# not to change the runtime.
+# Every value is computed into a variable under pipefail first (a failing find/sha256sum/stat fails the build instead of
+# printing a hash of partial input); names are passed NUL-separated; symbolic links are hashed as `path -> target`.
+RUN set -euo pipefail; \
+    roots="packages/rab-server/dist packages/rab-worker/dist packages/rab-shared/dist-cjs packages/rab-emails/dist"; \
+    pkgs="package.json packages/rab-server/package.json packages/rab-worker/package.json packages/rab-shared/package.json packages/rab-emails/package.json"; \
+    files() { { find "$@" -type f; } | LC_ALL=C sort; }; \
+    content() { tr '\n' '\0' | xargs -0 sha256sum; }; \
+    links() { find "$@" -type l | LC_ALL=C sort | while read -r l; do printf '%s -> %s\n' "$l" "$(readlink "$l")"; done; }; \
+    for r in $roots; do \
+      n="$(files "$r" | wc -l)"; nl="$(links "$r" | wc -l)"; h="$( { files "$r" | content; links "$r"; } | sha256sum | cut -c1-64)"; \
+      echo "runtime-fingerprint $r: $n files, $nl links, $h"; \
+    done; \
+    all="$( { files $roots; printf '%s\n' $pkgs; } | LC_ALL=C sort)"; \
+    c="$( { printf '%s\n' "$all" | content; links $roots; } | sha256sum | cut -c1-64)"; \
+    m="$(printf '%s\n' "$all" | tr '\n' '\0' | xargs -0 stat -c '%a %n' | sha256sum | cut -c1-64)"; \
+    echo "runtime-fingerprint content: $c"; \
+    echo "runtime-fingerprint modes: $m"
 
 # H3: the runtime node_modules is the PRODUCTION dependency closure of @rab/server alone, not the deps stage's whole
 # workspace install (which also holds the front end's, the e2e suite's and every test and build package: Nx, TypeScript,
@@ -147,6 +180,14 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
     node /tmp/runtime-deps.cjs worker-delta /api/node_modules /app/node_modules /worker-delta; \
     test -d /worker-delta/node_modules; \
     find /worker-delta ! -type l -perm /022 -exec chmod go-w {} +
+# §6f: size report, printed to the build log (nothing is written): the runtime node_modules (the API tree plus the Worker
+# delta, exactly what the final stage copies) in total and its ten largest top-level packages, nested dependencies included.
+RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/node_modules \
+    set -eu; \
+    echo "node-modules-size total: $(du -sck /api/node_modules /worker-delta/node_modules | tail -n 1 | cut -f1) KiB"; \
+    for t in /api/node_modules /worker-delta/node_modules; do \
+      cd "$t"; for p in * @*/*; do case "$p" in @*/*|[!@]*) if [ -d "$p" ]; then echo "$(du -sk "$p" | cut -f1) $p"; fi;; esac; done; \
+    done | awk '{s[$2]+=$1} END {for (k in s) print s[k], k}' | sort -rn | head -n 10 | sed 's/^/node-modules-top10 KiB /'
 
 # Final stage = THE image (O1, owner decision "exactly like Twenty"): ONE image runs every Crewflow process, chosen by
 # command: rab-api (the default CMD, ./api-prestart.sh), rab-worker (`node packages/rab-worker/dist/main.js`), and the
@@ -208,7 +249,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # O1: the API and the Worker share this one tree. The Worker-only packages (the native PDF renderer's closure) are the
 # worker-modules DELTA, copied on top of the API's production tree; they are present in the API's filesystem but never
 # imported by the API process (the import-graph checks of the image gate are the guard).
-# Host umask independence: the package.json files come from the build context (`COPY . .` keeps the checkout's modes, so
+# Host umask independence: the package.json files come from the build context (a COPY keeps the checkout's modes, so
 # a checkout made with umask 0002 has them 0664) and are therefore copied with an explicit --chmod=0644. Everything else
 # copied here was already normalised in its own stage (`find ... -perm /022 -exec chmod go-w`: the dist folders in
 # `build`, node_modules in `runtime-modules` and `worker-modules`). The gate below stays unchanged and strict;

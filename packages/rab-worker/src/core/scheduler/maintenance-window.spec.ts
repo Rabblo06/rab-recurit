@@ -15,7 +15,7 @@ describe('perf step 7: the maintenance window', () => {
       'daily-retention',
       'login-handoff-cleanup',
       'storage-cleanup',
-      'workspace-provisioning-health',
+      'workspace-setup-health',
     ]);
     const names = new Set(SCAN_JOBS.map((d) => d.jobName));
     for (const name of MAINTENANCE_WINDOW_SCAN_JOB_NAMES) expect(names.has(name)).toBe(true);
