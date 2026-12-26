@@ -511,7 +511,11 @@ class ApiClient {
     // under user A that reaches its retry decision AFTER a logout (whether or not a different user
     // has since logged back in) must never be replayed with whatever token is current by then.
     final generation = dispatchGeneration ?? _tokenGeneration;
-    final token = await getAccessToken();
+    // The pre-session second-factor routes never carry a stored bearer
+    // (#501/#505 review I-1): the challenge token is their only credential, and
+    // an earlier account's access token must not travel with another sign-in.
+    final sessionless = path.startsWith('/auth/mfa/challenge/');
+    final token = sessionless ? null : await getAccessToken();
     final uri = Uri.parse('$baseUrl$path');
     final headers = {
       ...?extraHeaders,

@@ -102,6 +102,14 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
   Map<String, dynamic>? _heldSession;
   bool get secondFactorSessionHeld => _heldSession != null;
 
+  /// True while a credential sign-in is being finished: tokens stored and
+  /// `/auth/me` in flight ([_completeCredentialSession]). By then the pending
+  /// challenge and any held session are already cleared, so without this the
+  /// `rab://login` guard (app.dart `_ReturnToLogin`) would see nothing in
+  /// progress and sign the person out mid-sign-in (#501 security review L-A).
+  bool _finishingSignIn = false;
+  bool get signInFinishing => _finishingSignIn;
+
   /// tw-be contract §7.4b: the server said an issued recovery code turned
   /// this account's two-factor off (`twoFactorTurnedOff: true`, on the 200 or
   /// on the 409 `enroll` that follows it). The screen says so; never silent.
@@ -526,6 +534,9 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (token == null) {
       throw ApiException(401, 'Your sign-in expired. Please sign in again.');
     }
+    // An `enroll` challenge has no factor to verify yet (#501 review I-2): never
+    // send its token to /verify.
+    if (_pendingChallengeRequirement != 'verify') throw _signInExpired();
     if (_loginPending || _logoutPending) return;
     _loginPending = true;
     final generation = ++_sessionGeneration;
@@ -654,6 +665,7 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
   ) async {
     bool tokensWritten = false;
     bool completed = false;
+    _finishingSignIn = true;
     try {
       await api.storeTokens(
         map['accessToken'] as String,
@@ -673,6 +685,7 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       completed = generation == _sessionGeneration;
       return completed;
     } finally {
+      _finishingSignIn = false;
       if (tokensWritten && !completed) await api.clearTokens();
     }
   }

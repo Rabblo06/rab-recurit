@@ -392,9 +392,12 @@ class _ReturnToLoginState extends State<_ReturnToLogin> {
       final auth = context.read<AuthProvider>();
       await auth.initialized;
       if (!mounted) return;
-      // A sign-in mid-way through its second step (a code, setup, the recovery codes on screen) is not interrupted
-      // either: the link is ignored and the screen underneath stays.
-      if (auth.secondFactorPending || auth.secondFactorSessionHeld) {
+      // A sign-in mid-way through its second step (a code, setup, the recovery codes on screen), or one whose account
+      // is still loading after the last step (#501 review L-A), is not interrupted either: the link is ignored and the
+      // screen underneath stays.
+      if (auth.secondFactorPending ||
+          auth.secondFactorSessionHeld ||
+          auth.signInFinishing) {
         final navigator = Navigator.of(context);
         if (navigator.canPop()) {
           navigator.pop();

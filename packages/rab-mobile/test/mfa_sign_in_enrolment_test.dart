@@ -866,6 +866,227 @@ void main() {
     );
   });
 
+  group('security review of #501 @829bc20ff (L-A, I-1, I-2)', () {
+    /// `/auth/me` waits on [me] once; every request's path and bearer is kept.
+    ({MockClient client, List<({String path, String? bearer})> log}) backend({
+      required Map<String, dynamic> loginChallenge,
+      Completer<void>? me,
+      Map<String, dynamic>? confirmed,
+      Map<String, dynamic>? verified,
+    }) {
+      final log = <({String path, String? bearer})>[];
+      var meHeld = false;
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        log.add((
+          path: path,
+          bearer:
+              request.headers['Authorization'] ??
+              request.headers['authorization'],
+        ));
+        if (path.endsWith('/auth/login')) return json(loginChallenge, 409);
+        if (path.endsWith('/auth/logout')) return http.Response('', 204);
+        if (path.endsWith('/auth/mfa/challenge/cancel')) {
+          return http.Response('', 204);
+        }
+        if (path.endsWith('/auth/mfa/challenge/enrolment')) {
+          return json(material, 200);
+        }
+        if (path.endsWith('/auth/mfa/challenge/enrolment/confirm')) {
+          return json(confirmed ?? const {}, confirmed == null ? 404 : 200);
+        }
+        if (path.endsWith('/auth/mfa/challenge/verify')) {
+          return json(verified ?? const {}, verified == null ? 404 : 200);
+        }
+        if (path.endsWith('/auth/me') && me != null && !meHeld) {
+          meHeld = true;
+          await me.future;
+        }
+        return appRoutes(path) ?? http.Response('not found', 404);
+      });
+      return (client: client, log: log);
+    }
+
+    final verifyChallenge = {
+      'code': 'SECOND_FACTOR_REQUIRED',
+      'requirement': 'verify',
+      'challengeToken': 'mfc_verify',
+    };
+    Map<String, dynamic> session(String n, {Object? codes}) => {
+      'accessToken': 'access-$n',
+      'refreshToken': 'refresh-$n',
+      'mustResetPassword': false,
+      'recoveryCodes': ?codes,
+    };
+    bool isLogout(({String path, String? bearer}) r) =>
+        r.path.endsWith('/auth/logout');
+
+    Future<void> pushLoginLink(WidgetTester tester) async {
+      tester
+          .state<NavigatorState>(find.byType(Navigator).first)
+          .pushNamed('rab://login');
+      await settle(tester);
+      await settle(tester);
+    }
+
+    testWidgets(
+      'L-A: rab://login while Continue waits for /auth/me is ignored; the sign-in finishes, no /auth/logout, tokens stored',
+      (tester) async {
+        stubSecureStorageChannel(secureStore);
+        installFakeSecurityPlatform();
+        final me = Completer<void>();
+        final b = backend(
+          loginChallenge: enrolChallenge,
+          me: me,
+          confirmed: session('A', codes: codes),
+        );
+        final auth = providerWith(b.client);
+        await reachPasswordForm(tester, auth);
+        await tapText(tester, 'Set up now');
+        await tester.enterText(find.byType(TextField).first, '654321');
+        await settle(tester);
+        await tapText(tester, 'Confirm code');
+        await tapText(tester, 'I’ve saved these codes somewhere safe.');
+        await tapText(tester, 'Continue');
+        expect(auth.signInFinishing, isTrue, reason: '/auth/me is held');
+        expect(auth.secondFactorSessionHeld, isFalse);
+
+        await pushLoginLink(tester);
+        me.complete();
+        await settle(tester);
+
+        expect(b.log.where(isLogout), isEmpty);
+        expect(auth.isAuthenticated, isTrue);
+        expect(auth.signInFinishing, isFalse);
+        expect(secureStore['rab.accessToken'], 'access-A');
+        expect(secureStore['rab.refreshToken'], 'refresh-A');
+        expect(find.byType(AppShell), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'L-A: rab://login while a direct verify 200 waits for /auth/me is ignored; signed in, no /auth/logout, tokens stored',
+      (tester) async {
+        stubSecureStorageChannel(secureStore);
+        installFakeSecurityPlatform();
+        final me = Completer<void>();
+        final b = backend(
+          loginChallenge: verifyChallenge,
+          me: me,
+          verified: session('B'),
+        );
+        final auth = providerWith(b.client);
+        await reachPasswordForm(tester, auth);
+        await tapText(tester, 'Use a recovery code');
+        await tester.enterText(
+          find.byKey(const ValueKey('recovery-code')),
+          'AAAA-BBBB-CCCC-DDDD',
+        );
+        await settle(tester);
+        await tapText(tester, 'Verify recovery code');
+        expect(auth.signInFinishing, isTrue, reason: '/auth/me is held');
+        expect(auth.secondFactorPending, isFalse);
+
+        await pushLoginLink(tester);
+        me.complete();
+        await settle(tester);
+
+        expect(b.log.where(isLogout), isEmpty);
+        expect(auth.isAuthenticated, isTrue);
+        expect(secureStore['rab.accessToken'], 'access-B');
+        expect(secureStore['rab.refreshToken'], 'refresh-B');
+        expect(find.byType(AppShell), findsOneWidget);
+      },
+    );
+
+    test(
+      'I-1: with a stored session, every /auth/mfa/challenge/* request (enrolment, confirm, verify, cancel) carries no Authorization',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          loginChallenge: enrolChallenge,
+          confirmed: session('C', codes: codes),
+          verified: session('D'),
+        );
+        final auth = providerWith(b.client);
+        await auth.initialized;
+        await auth.api.storeTokens('access-old', 'refresh-old');
+
+        await expectLater(
+          auth.login('boss@example.test', 'password123'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        await auth.startSecondFactorEnrolment();
+        await auth.confirmSecondFactorEnrolment('654321');
+        // A fresh challenge, abandoned with Back: /cancel.
+        await expectLater(
+          auth.login('boss@example.test', 'password123'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        await auth.cancelSecondFactor();
+        expect(secureStore['rab.accessToken'], 'access-old');
+
+        // A verify challenge too, sent while the old pair is still stored.
+        final v = backend(
+          loginChallenge: verifyChallenge,
+          verified: session('D'),
+        );
+        final auth2 = providerWith(v.client);
+        await auth2.initialized;
+        await auth2.api.storeTokens('access-old', 'refresh-old');
+        await expectLater(
+          auth2.login('boss@example.test', 'password123'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        await auth2.verifySecondFactor('123456');
+
+        final challenge = [
+          ...b.log,
+          ...v.log,
+        ].where((r) => r.path.contains('/auth/mfa/challenge/'));
+        expect(
+          challenge
+              .map((r) => r.path.split('/auth/mfa/challenge/').last)
+              .toSet(),
+          containsAll(['enrolment', 'enrolment/confirm', 'cancel', 'verify']),
+        );
+        for (final r in challenge) {
+          expect(r.bearer, isNull, reason: r.path);
+        }
+      },
+    );
+
+    test(
+      'I-2: with an enroll challenge pending, verifySecondFactor throws and sends no /verify',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          loginChallenge: enrolChallenge,
+          verified: session('E'),
+        );
+        final auth = providerWith(b.client);
+        await auth.initialized;
+        await expectLater(
+          auth.login('boss@example.test', 'password123'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+        expect(auth.secondFactorRequirement, 'enroll');
+
+        await expectLater(
+          auth.verifySecondFactor('123456'),
+          throwsA(
+            isA<ApiException>().having((e) => e.statusCode, 'status', 401),
+          ),
+        );
+        expect(
+          b.log.where((r) => r.path.endsWith('/auth/mfa/challenge/verify')),
+          isEmpty,
+        );
+        expect(auth.secondFactorPending, isTrue, reason: 'setup can go on');
+      },
+    );
+  });
+
   group('re-review of #501 (N1, N3): revoking a session that was never stored', () {
     /// `logout` answers each `/auth/logout` in turn (the last one repeats);
     /// every logout and refresh is recorded with its bearer and body.
