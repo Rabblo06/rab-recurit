@@ -791,7 +791,10 @@ export class AuthService {
       if ((requestedTarget && requestedTarget !== target) || !applicationAllowed(roleKeys, target, platformAdmin) || memberWithoutWorkspace(roleKeys, workspaceId, platformAdmin)) throw applicationDenied(requestedTarget ?? target);
     });
 
-    const renewed = await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokenService.renew(manager, refreshToken));
+    // A missing session row is refused once the UserSession cutover is on — the same rule SessionValidityService applies to
+    // every request (session-validity.service.ts, `cutover && !session_exists`).
+    const requireSessionRow = this.env.get('USER_SESSION_ENFORCEMENT_CUTOVER') === true;
+    const renewed = await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokenService.renew(manager, refreshToken, { requireSessionRow }));
 
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const roleRows = await manager

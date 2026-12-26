@@ -4,7 +4,7 @@ import { Request } from 'express';
 import { EnvironmentService } from '../../environment/environment.service';
 import { EnvironmentVariables } from '../../environment/environment-variables';
 import { WorkspaceOriginTrustRegistry } from '../../environment/workspace-origin-trust.registry';
-import { assertCredentialIssuingRequestProvenance, assertTrustedOriginForCookieRequest, isUnsafeMethod } from './cookie-csrf.util';
+import { assertCredentialIssuingRequestProvenance, assertRefreshRequestProvenance, assertTrustedOriginForCookieRequest, isUnsafeMethod } from './cookie-csrf.util';
 
 /**
  * Wave 1 lane A (finding D-C1): the cookie CSRF checks delegate to the REAL `EnvironmentService.isTrustedOrigin`
@@ -84,6 +84,36 @@ describe('cookie-csrf.util (wave 1 lane A)', () => {
 
     it('refuses the opaque "null" Origin', () => {
       expect(() => assertCredentialIssuingRequestProvenance(req({ origin: 'null' }), flagOn)).toThrow(ForbiddenException);
+    });
+  });
+
+  describe('assertRefreshRequestProvenance (/auth/refresh, BUG-028 login CSRF)', () => {
+    const form = { 'content-type': 'application/x-www-form-urlencoded', 'content-length': '40' };
+    it('refuses a cross-site HTML form (urlencoded, multipart, text/plain) with 415, with or without an Origin', () => {
+      for (const contentType of ['application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', 'text/plain']) {
+        for (const origin of [{ origin: 'https://evil.example' }, {}] as Array<Record<string, string>>) {
+          expect(() => assertRefreshRequestProvenance(req({ ...form, 'content-type': contentType, ...origin }, false), flagOff)).toThrow(UnsupportedMediaTypeException);
+        }
+      }
+    });
+    it('refuses a body with no Content-Type at all (a body is never accepted unless it is JSON)', () => {
+      expect(() => assertRefreshRequestProvenance(req({ 'content-length': '20' }, false), flagOff)).toThrow(UnsupportedMediaTypeException);
+      expect(() => assertRefreshRequestProvenance(req({ 'transfer-encoding': 'chunked' }, false), flagOff)).toThrow(UnsupportedMediaTypeException);
+    });
+    it('refuses JSON from an untrusted or opaque Origin with 403', () => {
+      for (const origin of ['https://evil.example', 'null', 'https://app.rab.com.evil.com']) {
+        expect(() => assertRefreshRequestProvenance(req({ 'content-type': 'application/json', 'content-length': '2', origin }), flagOff)).toThrow(ForbiddenException);
+      }
+    });
+    it('keeps the web client working: a body-less POST (no Content-Type, Content-Length 0 or absent) from the trusted origin', () => {
+      expect(() => assertRefreshRequestProvenance(req({ origin: 'https://app.rab.com', 'content-length': '0' }, false), flagOff)).not.toThrow();
+      expect(() => assertRefreshRequestProvenance(req({ origin: 'https://app.rab.com' }, false), flagOff)).not.toThrow();
+    });
+    it('keeps the phones working: JSON with no Origin (not a browser page)', () => {
+      expect(() => assertRefreshRequestProvenance(req({ 'content-type': 'application/json', 'content-length': '60' }), flagOff)).not.toThrow();
+    });
+    it('a body-less request from an untrusted Origin is still refused here (the cookie check would refuse it too)', () => {
+      expect(() => assertRefreshRequestProvenance(req({ origin: 'https://evil.example' }, false), flagOff)).toThrow(ForbiddenException);
     });
   });
 });

@@ -171,15 +171,21 @@ export class RefreshTokenService {
   /**
    * Checks the presented token and its session, and returns who it belongs to. Nothing is written: the caller signs a new
    * access token and hands the SAME refresh token back (owner A10, Twenty parity). Throws `UnauthorizedException` for an
-   * unknown, revoked, expired, idle-expired or past-its-absolute-deadline token, and for a suspended organisation.
+   * unknown, revoked, expired, idle-expired or past-its-absolute-deadline token, for a missing session row once
+   * `requireSessionRow` is set (the `USER_SESSION_ENFORCEMENT_CUTOVER` rule `SessionValidityService` applies), and for a
+   * suspended organisation. Every expiry is decided by the database clock (`now()`), never the API's.
    *
-   * Locking (tw-be-SQL-DRAFT.md TW-1a/1b): the token row, then its session row, both `FOR SHARE`, in the same order every
-   * revoke path writes them (`revokeFamily` and the `revokeAll*` methods update `refresh_token` first, then
-   * `user_session`). Two renewals of the same token share the locks and both succeed — the same token is meant to be
-   * presented again. A revoke takes `FOR UPDATE`-strength row locks, so it waits for an in-flight renewal to commit, and a
-   * renewal that started after the revoke waits for it and then re-reads the committed row (PostgreSQL re-checks a locked
-   * row's latest version), so it sees `revoked_at` and refuses. Twenty's equivalent is a shared advisory lock per user
-   * (renew-token.service.ts:37-45); the row locks give the same guarantee without a second lock namespace.
+   * Locking (tw-be-SQL-DRAFT.md TW-1a/1b, revision 2): the token row, then its session row, both `FOR SHARE`. EVERY revoke
+   * path writes in the same order — `refresh_token` first, then `user_session` (`revokeFamily`, the `revokeAll*` methods,
+   * `revokeSessionsForPrivilegedGrant`, admin "sign out everywhere", admin MFA reset, and the password-sign-in-disabled
+   * revocation, which no longer locks the session rows first; `session-revoke-lock-order.arch.spec.ts` pins it). With one
+   * order there is no lock cycle: a revoke's first write waits for an in-flight renewal's share lock on the token row
+   * while holding nothing the renewal needs, the renewal takes the session lock and commits, then the revoke proceeds.
+   * A renewal that starts after a revoke's first write waits for it and re-reads the committed row (PostgreSQL re-checks
+   * a locked row's latest version), so it sees `revoked_at` and refuses. Two renewals of the same token share the locks
+   * and both succeed. Twenty serialises the same race with a per-user advisory lock taken before the row read
+   * (renew-token.service.ts:30-107, lock at :68-85); one row-lock order gives the same guarantee here without an extra
+   * lock per renewal or one advisory lock per user on organisation-wide revokes.
    *
    * PostgreSQL is the authoritative concurrency boundary — no in-process mutex or Redis lock would be safe across API
    * instances. Rule kept from load-test §4.3: a method handed a `manager` never opens its own transaction.
@@ -187,40 +193,60 @@ export class RefreshTokenService {
   async renew(
     manager: EntityManager,
     presentedToken: string,
+    options: { requireSessionRow?: boolean } = {},
   ): Promise<{ userId: string; organisationId: string; familyId: string; applicationTarget?: ApplicationTarget; expiresAt: Date; familyExpiresAt: Date }> {
+    // Fail closed by default: only a caller that knows the cutover is off may accept a token with no session row.
+    const requireSessionRow = options.requireSessionRow ?? true;
     const tokenHash = this.hash(presentedToken);
-    const existing = await manager.findOne(RefreshToken, { where: { tokenHash }, lock: { mode: 'pessimistic_read' } });
+    const [existing] = await manager.query<
+      Array<{
+        id: string;
+        family_id: string;
+        user_id: string;
+        organisation_id: string;
+        application_target: ApplicationTarget | null;
+        revoked_at: Date | null;
+        replaced_by: string | null;
+        expires_at: Date;
+        family_expires_at: Date;
+        expired: boolean;
+      }>
+    >(
+      `SELECT id, family_id, user_id, organisation_id, application_target, revoked_at, replaced_by, expires_at, family_expires_at,
+              (expires_at <= now() OR family_expires_at <= now()) AS expired
+         FROM core.refresh_token WHERE token_hash = $1 FOR SHARE`,
+      [tokenHash],
+    );
 
     if (!existing) {
       throw new UnauthorizedException('Invalid refresh token');
     }
     // A revoked token (signed out, password changed, admin revoke, or a pre-A10 row that was rotated away) is refused
     // plainly. No family revoke: without rotation a second presentation is normal, not a theft signal.
-    if (existing.revokedAt || existing.replacedBy) {
+    if (existing.revoked_at || existing.replaced_by) {
       throw new UnauthorizedException('Please sign in again.');
     }
 
-    // The session aggregate: revoked, idle past its deadline, or past its absolute deadline → refused. Checked under the
-    // same lock order as the revoke paths so a concurrent revoke can't race past this read (P2/P3 idle-bypass fix, kept).
-    // Database time decides, never the API clock.
+    // The session aggregate: revoked, idle past its deadline, past its absolute deadline, or (after the cutover) missing →
+    // refused. Taken after the token row, the one order every revoke path uses (see above).
     const [session] = await manager.query<Array<{ revoked_at: string | null; idle_expired: boolean; absolute_expired: boolean }>>(
       `SELECT revoked_at,
               (idle_expires_at IS NOT NULL AND idle_expires_at <= now()) AS idle_expired,
               (absolute_expires_at IS NOT NULL AND absolute_expires_at <= now()) AS absolute_expired
          FROM core.user_session WHERE id = $1 FOR SHARE`,
-      [existing.familyId],
+      [existing.family_id],
     );
-    if (session && (session.revoked_at || session.idle_expired || session.absolute_expired)) {
+    if (session ? session.revoked_at || session.idle_expired || session.absolute_expired : requireSessionRow) {
       throw new UnauthorizedException('Please sign in again.');
     }
 
     // P2.8 — the same organisation-suspension gate `AuthService.completeLogin()` applies at sign-in. Platform admin exempt,
     // same reasoning as sign-in. Asked on THIS transaction's connection (load-test §4.3 pool deadlock: never a second
     // connection while this one holds a row lock).
-    if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: existing.userId }))) {
+    if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: existing.user_id }))) {
       const [org] = await manager.query<Array<{ suspended_at: string | null }>>(
         `SELECT suspended_at FROM core.organisation WHERE id = $1`,
-        [existing.organisationId],
+        [existing.organisation_id],
       );
       if (org?.suspended_at) {
         throw new UnauthorizedException('This organisation has been suspended. Contact your administrator.');
@@ -228,19 +254,18 @@ export class RefreshTokenService {
     }
 
     // The row's own expiry (equal to the family deadline for rows issued since A10; possibly sooner for an older row,
-    // which is then simply signed in again) and the family's absolute deadline, both checked explicitly.
-    const now = Date.now();
-    if (existing.expiresAt.getTime() <= now || existing.familyExpiresAt.getTime() <= now) {
+    // which is then simply signed in again) and the family's absolute deadline — both decided in SQL above.
+    if (existing.expired) {
       throw new UnauthorizedException('Refresh token expired');
     }
 
     return {
-      userId: existing.userId,
-      organisationId: existing.organisationId,
-      familyId: existing.familyId,
-      applicationTarget: existing.applicationTarget,
-      expiresAt: existing.expiresAt,
-      familyExpiresAt: existing.familyExpiresAt,
+      userId: existing.user_id,
+      organisationId: existing.organisation_id,
+      familyId: existing.family_id,
+      applicationTarget: existing.application_target ?? undefined,
+      expiresAt: new Date(existing.expires_at),
+      familyExpiresAt: new Date(existing.family_expires_at),
     };
   }
 
@@ -256,19 +281,23 @@ export class RefreshTokenService {
    * stamped; a row already revoked (rotated, or revoked earlier) keeps its FIRST revocation time. Rewriting it would restart
    * the 181-day retention clock (core.worker_cleanup_auth_tokens) and erase when the token actually stopped being valid.
    */
-  async revokeFamily(manager: EntityManager, familyId: string, reason = 'unspecified'): Promise<void> {
+  async revokeFamily(manager: EntityManager, familyId: string, reason = 'unspecified'): Promise<boolean> {
+    // Lock order (TW-1b rev 2): refresh_token first, then user_session — the order `renew()` locks them in.
     await manager.update(RefreshToken, { familyId, revokedAt: IsNull() }, { revokedAt: new Date() });
-    await manager.query(
+    const sessionUpdate = await manager.query<[unknown[], number] | unknown[]>(
       `UPDATE core.user_session
           SET revoked_at = now(), revoked_reason = $2, security_version = security_version + 1
         WHERE id = $1 AND revoked_at IS NULL`,
       [familyId, reason],
     );
+    // TypeORM's postgres driver returns [rows, affectedCount] for an UPDATE; true = THIS call ended the session.
+    const revokedSession = Array.isArray(sessionUpdate) && typeof sessionUpdate[1] === 'number' && sessionUpdate[1] > 0;
     // C1b push (D5): same transaction. No session → device link yet, so a device goes only once no live session is left.
     const [session] = await manager.query<Array<{ user_id: string }>>(`SELECT user_id FROM core.user_session WHERE id = $1`, [familyId]);
     if (session) await deactivatePushDevicesIfNoLiveSession(manager, session.user_id, `session_revoked:${reason}`);
     // C1 (C2 (b)): the session's cached cookie lookups go right after this transaction commits (by session id, no SQL).
     invalidateUserSessionCacheAfterCommit(manager, { kind: 'session', sessionId: familyId }, reason);
+    return revokedSession;
   }
 
   /**

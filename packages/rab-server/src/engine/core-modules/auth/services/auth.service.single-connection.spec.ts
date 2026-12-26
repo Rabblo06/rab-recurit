@@ -63,6 +63,22 @@ function harness(
       if (sql.includes('core."user"')) return [{ '?column?': 1 }];
       if (sql.includes('application_target FROM core.refresh_token'))
         return [{ application_target: 'staff_app' }];
+      // RefreshTokenService.renew()'s token row (TW-1a: raw SELECT … FOR SHARE, expiry decided by the database clock).
+      if (sql.includes('FROM core.refresh_token WHERE token_hash'))
+        return [
+          {
+            id: 'rt-1',
+            family_id: 'fam-1',
+            user_id: USER,
+            organisation_id: ORG,
+            application_target: 'staff_app',
+            revoked_at: null,
+            replaced_by: null,
+            expires_at: new Date(Date.now() + 3_600_000),
+            family_expires_at: new Date(Date.now() + 3_600_000),
+            expired: false,
+          },
+        ];
       if (sql.includes('user_role')) return roles.map((key) => ({ key }));
       if (sql.includes('FROM core.user_session'))
         return [{ revoked_at: null, idle_expired: false, absolute_expired: false }];

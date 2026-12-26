@@ -1,5 +1,5 @@
 import { APPLICATION_TARGETS, ApplicationTarget } from '../application-access';
-import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
+import { CredentialRequestProvenanceGuard, RefreshRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { Logger, Body, Controller, HttpException, ForbiddenException, Get, HttpCode, HttpStatus, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { PermissionFlag } from '@rab/shared';
@@ -371,13 +371,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
+  @UseGuards(RefreshRequestProvenanceGuard)
   async refresh(
     @Body() dto: RefreshDto,
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<Omit<AuthTokens, 'refreshToken'> | AuthTokens> {
-    // Not the CF-05 JSON rule: the web client refreshes with an empty body (no Content-Type). Refresh is already closed to
-    // CSRF: a cookie refresh requires a trusted Origin below, and a body token cannot be supplied by a cross-site page.
+    // BUG-028: RefreshRequestProvenanceGuard (above) is the CF-05 rule adapted to refresh — any body must be JSON and a present
+    // Origin must be trusted, so a cross-site form can no longer plant its own token (login CSRF); the web client's
+    // body-less cookie refresh is unchanged. A cookie refresh additionally requires a present, trusted Origin (below).
     const { token: presentedToken, fromCookie, duplicateLegacy } = this.resolvePresentedRefreshToken(request, dto);
     this.assertTrustedOriginForCookieAuth(request, fromCookie);
     if (duplicateLegacy) {
