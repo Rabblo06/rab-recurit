@@ -148,6 +148,7 @@ export function mfaErrorMessage(
     case 'MFA_NOT_ENABLED':
       return 'Two-factor authentication is already off for your account.';
     case 'MFA_REQUIRED_BY_POLICY':
+      // Only an older server still refuses this (before H67 (2a)); today's answers 200 { signedOut: true } instead.
       return 'Your organisation requires two-factor authentication for your account, so it can’t be turned off.';
     default:
       // A 5xx carries nothing safe to show, so "what failed" (the caller's fallback) says more than the generic text:
@@ -312,8 +313,23 @@ export async function regenerateRecoveryCodes(
   ).data.recoveryCodes;
 }
 
-export async function disableTwoFactor(proof: OptionalProof): Promise<void> {
-  await api.post('/auth/mfa/disable', proofBody(proof), OWN_PROOF);
+/**
+ * `POST /auth/mfa/disable`. Two answers (owner H67 (2a), "same as Twenty"):
+ * - 204: two-factor is off and this session stays; the server ended the account's other sessions.
+ * - 200 `{ signedOut: true }`: the organisation requires two-factor, so the server ended EVERY session of the account,
+ *   this one included, and the next sign-in asks for set-up again. The caller must leave the signed-in app at once.
+ * Only a literal `true` counts as signed out; anything else is the 204 case (the server's next 401 still ends a session
+ * it revoked, so a malformed body can never keep a revoked session usable).
+ */
+export async function disableTwoFactor(
+  proof: OptionalProof,
+): Promise<{ signedOut: boolean }> {
+  const response = await api.post<{ signedOut?: unknown } | undefined>(
+    '/auth/mfa/disable',
+    proofBody(proof),
+    OWN_PROOF,
+  );
+  return { signedOut: response?.data?.signedOut === true };
 }
 
 /** Issuer and account name from the server's `otpauth://totp/<issuer>:<account>?…` URI (display only). */
