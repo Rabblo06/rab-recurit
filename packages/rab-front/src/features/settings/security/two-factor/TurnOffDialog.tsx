@@ -20,11 +20,12 @@ import { useFactorChangeProof } from './useFactorChangeProof';
  * `POST /auth/mfa/disable`. Only after the server's 204 is the page's status re-read and the dialog closed with a
  * success toast; the server ends the account's other sessions and leaves no secret or recovery code behind.
  *
- * When the organisation requires two-factor (`status.enforced`), turning it off is allowed, like Twenty (owner H67
- * (2a); Twenty `DeleteTwoFactorAuthenticationMethod.tsx:76-81`): the dialog warns first that it signs the person out
- * everywhere, and on the server's 200 `{ signedOut: true }` (every session of the account revoked, this one included)
- * it leaves the app for the sign-in page at once, where set-up is asked for again. The decision is the server's answer,
- * never `status.enforced` alone: a stale status can't keep a revoked session on screen, or sign out a kept one.
+ * Owner rules 26 Dec 21:00 (R.1): turning off your own two-factor signs you out on all devices, and the dialog warns
+ * first ("You’ll be signed out on all devices."). On the server's 200 `{ signedOut: true }` (every session of the
+ * account revoked, this one included) it leaves the app for the sign-in page at once, with no `/logout` call (the same
+ * answer already cleared the cookies). While the organisation's "Require two-factor" switch is on, the card offers no
+ * "Turn off" at all, and a stale page gets the server's 403 `MFA_REQUIRED_BY_POLICY` inside this dialog. The decision is
+ * the server's answer, never the cached status: a malformed body can't keep a revoked session on screen.
  */
 export default function TurnOffDialog({
   status,
@@ -73,9 +74,7 @@ export default function TurnOffDialog({
       icon="lock"
       title="Turn off two-factor authentication?"
       description={
-        status.enforced
-          ? 'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.'
-          : usesPassword(status)
+        usesPassword(status)
           ? 'Your password will be the only step needed to sign in. You can turn 2FA on again at any time.'
           : `Signing in with ${providers.length ? providers.join(' or ') : 'your provider'} will be the only step needed. You can turn 2FA on again at any time.`
       }
@@ -127,9 +126,8 @@ export default function TurnOffDialog({
         </Notice>
       )}
       <Notice tone="warning">
-        {status.enforced
-          ? 'Your existing authenticator and recovery codes will stop working. You’ll be signed out on all devices.'
-          : 'Your existing authenticator and recovery codes will stop working.'}
+        Your existing authenticator and recovery codes will stop working.
+        You’ll be signed out on all devices.
       </Notice>
     </SecurityModal>
   );

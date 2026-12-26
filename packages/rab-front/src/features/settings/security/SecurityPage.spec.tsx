@@ -182,18 +182,18 @@ describe('page states (server values only)', () => {
     expect(within(c).queryByText(/of 10/)).not.toBeInTheDocument();
   });
 
-  it('enforced account: says the organisation requires it, and still offers Turn off (owner H67 (2a), like Twenty)', async () => {
+  it('enforced account: no Turn off, and the card says why (owner rules R.1: the switch is on, so it can’t be turned off)', async () => {
     status = { ...ON, enforced: true };
     mount();
     const c = await card();
     expect(
-      within(c).getByText(/Your organisation requires it for your account\./),
+      within(c).getByText(
+        /Your organisation requires it for your account, so it can’t be turned off\./,
+      ),
     ).toBeInTheDocument();
     expect(
-      within(c).getByRole('button', {
-        name: 'Turn off two-factor authentication',
-      }),
-    ).toBeInTheDocument();
+      within(c).queryByRole('button', { name: /Turn off/ }),
+    ).not.toBeInTheDocument();
   });
 
   it('enrolment unavailable: Turn on 2FA is disabled and says why', async () => {
@@ -654,8 +654,7 @@ describe('turn off', () => {
     );
   });
 
-  describe('while the organisation requires two-factor (owner H67 (2a))', () => {
-    const ENFORCED: MfaStatus = { ...ON, enforced: true };
+  describe('signs out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1)', () => {
     async function openAndSubmit(): Promise<void> {
       fireEvent.click(
         within(await card()).getByRole('button', {
@@ -676,16 +675,13 @@ describe('turn off', () => {
     const mfaReads = () =>
       get.mock.calls.filter(([url]) => url === '/auth/mfa').length;
 
-    it('warns before: signed out everywhere, set up again at the next sign-in', async () => {
-      status = ENFORCED;
+    it('warns before any request: "You’ll be signed out on all devices."', async () => {
+      status = ON;
       mount();
       fireEvent.click(
         within(await card()).getByRole('button', {
           name: 'Turn off two-factor authentication',
         }),
-      );
-      expect(dialog()).toHaveAccessibleDescription(
-        'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.',
       );
       expect(
         within(dialog()).getByText(
@@ -696,7 +692,7 @@ describe('turn off', () => {
     });
 
     it('200 { signedOut: true }: leaves for the sign-in page at once; no status re-read, no success toast', async () => {
-      status = ENFORCED;
+      status = ON;
       mount();
       await card();
       const readsBefore = mfaReads();
@@ -712,34 +708,24 @@ describe('turn off', () => {
       expect(toastSuccess).not.toHaveBeenCalled();
     });
 
-    it('the server decides, not the cached status: a 204 keeps the session even while enforced', async () => {
-      status = ENFORCED;
-      mount();
-      await card();
-      post.mockResolvedValueOnce({ status: 204, data: undefined });
-      status = OFF;
-      await openAndSubmit();
-      await waitFor(() =>
-        expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
-      );
-      expect(signOut).not.toHaveBeenCalled();
-      expect(toastSuccess).toHaveBeenCalledWith(
-        'Two-factor authentication is off.',
-      );
-    });
-
-    it('a 200 { signedOut: true } signs out even if the cached status said not enforced', async () => {
+    it('a stale page (the switch went on after it loaded): the server’s MFA_REQUIRED_BY_POLICY is shown in the dialog and never signs out', async () => {
       status = ON;
       mount();
       await card();
-      post.mockResolvedValueOnce({ status: 200, data: { signedOut: true } });
+      post.mockRejectedValueOnce(
+        httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' }),
+      );
       await openAndSubmit();
-      await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
+      expect(
+        await within(dialog()).findByText(/so it can’t be turned off\./),
+      ).toBeInTheDocument();
+      expect(signOut).not.toHaveBeenCalled();
       expect(toastSuccess).not.toHaveBeenCalled();
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
 
-    it('denials never sign out: a wrong code stays in the dialog; an older server’s MFA_REQUIRED_BY_POLICY is shown as its refusal', async () => {
-      status = ENFORCED;
+    it('a wrong code never signs out', async () => {
+      status = ON;
       mount();
       await card();
       post.mockRejectedValueOnce(
@@ -749,22 +735,7 @@ describe('turn off', () => {
       expect(
         await within(dialog()).findByText(/That code didn’t work/),
       ).toBeInTheDocument();
-      post.mockRejectedValueOnce(
-        httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' }),
-      );
-      fireEvent.change(
-        within(dialog()).getByLabelText('6-digit authentication code'),
-        { target: { value: '654321' } },
-      );
-      fireEvent.click(
-        within(dialog()).getByRole('button', { name: 'Turn off 2FA' }),
-      );
-      expect(
-        await within(dialog()).findByText(/so it can’t be turned off\./),
-      ).toBeInTheDocument();
       expect(signOut).not.toHaveBeenCalled();
-      expect(toastSuccess).not.toHaveBeenCalled();
-      expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
   });
 

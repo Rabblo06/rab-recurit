@@ -142,8 +142,8 @@ it('the three self-service calls opt out of the global step-up prompt (the dialo
   ]);
 });
 
-describe('disableTwoFactor (owner H67 (2a): the server says whether this session ended)', () => {
-  it('204 (no body) → still signed in', async () => {
+describe('disableTwoFactor (owner rules R.1: the server says whether this session ended)', () => {
+  it('204 (an older server, no body) → still signed in', async () => {
     post.mockResolvedValueOnce({ status: 204, data: undefined });
     await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
       signedOut: false,
@@ -170,7 +170,7 @@ describe('disableTwoFactor (owner H67 (2a): the server says whether this session
     }
   });
 
-  it('an older server’s refusal (403 MFA_REQUIRED_BY_POLICY) still rejects, with its own copy', async () => {
+  it('while the organisation requires it (403 MFA_REQUIRED_BY_POLICY) it rejects, with its own copy', async () => {
     const refusal = httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' });
     post.mockRejectedValueOnce(refusal);
     await expect(disableTwoFactor({ code: '123456' })).rejects.toBe(refusal);

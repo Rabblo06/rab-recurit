@@ -15979,32 +15979,43 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
 
-## 2026-12-26 — Web: turning off your own two-factor while the organisation requires it signs you out everywhere (owner H67 (2a), "same as Twenty"; branch tw-fe/h67-turn-off-web; client only, no SQL)
+## 2026-12-26 — BUG-007 + WB4: Up next reads every row of its queues, and the payroll month once per open (owner B1 2026-12-19, P3; WB4 "fetch on open now"; branch fix/web-bug007-up-next)
+- **What changed (web only, `features/up-next/UpNext.tsx`):** the shifts, accepted-offers, venue-request and venue reads walk every page (`fetchAllPages`, pages of 200 until `total`) instead of one 100-row call. The payroll-month read (`GET /payroll/period`) no longer polls every 60 s; it is read each time Up next opens (`refetchOnMount: 'always'`, so also inside the app-wide 30 s cache window) and when the London month changes.
+- **Threats considered:**
+  - *Seeing more than one may see:* none. The same endpoints, filters and capability gates as before; every row still comes through the server's guard, service check, org-scoped query and RLS. Only the page count changed. Without `payroll.view` the payroll month is never requested (test).
+  - *Silent truncation hiding work (the bug):* an unfilled shift, an urgent offer or a pending venue request past row 100 was dropped, so the page said "Nothing needs immediate attention" or "You're up to date". Now every row is read; a failed page (including a 429 from the API's per-IP limit on a very large queue) or a list beyond the helper's 200-page cap fails the whole read and shows the section's retry, never a partial or empty queue (test).
+  - *Load:* a queue under 200 rows is still one request per poll; larger queues cost one request per 200 rows per poll (shifts and requests 60 s, offers 30 s, hidden tabs paused, ticks marked background, I1). The payroll month drops from one download a minute to one per open.
+  - *A 200 that is not the list (proxy HTML page, `{}`, `null`) or a list that moves between pages:* `fetchAllPages` (shared by Up next, Dashboard, Calendar, Reports and the scheduling pickers) now rejects the read (`ListUnreadableError`) instead of returning an empty or partial list, so no screen says "You're up to date" on a broken answer; a row id repeated across pages is the move signal, rows without an id are not checked (kept as before), and a short page while fewer than `total` rows are in hand is accepted (deletes mid-walk must not make the screen flap). `ListTooLargeError` is not retried (it would re-walk 200 pages): `App.tsx`'s default retry and `useRetryUnlessPermanent`.
+- **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
+- **SQL:** none.
+- **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
 - **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
-  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (warning, then sign-out) and `TwoFactorCard.tsx`
-  ("Turn off" no longer hidden while enforced). The server side (revoke every session, this one included, and answer
-  200 `{ signedOut: true }`) is tw-be's; this entry covers the screens only.
-- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`
-  (enforced → `signOut()`), `:103-110` (the warning copy). Twenty's sign-out there is client-side only; Crewflow's
-  server revokes every session of the account, so it is stricter (a second device or a copied token is also ended).
+  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (the warning, then sign-out) and
+  `TwoFactorCard.tsx` (no "Turn off" while the "Require two-factor" switch is on, and the card says why). The server side
+  (refuse while the switch is on; otherwise revoke every session, this one included, and answer 200
+  `{ signedOut: true }`) is tw-be's; this entry covers the screens only. It replaces this branch's earlier H67 (2a)
+  design (turning it off allowed under the switch), which the owner withdrew at 21:00.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
+  `:103-110` (warning copy). Crewflow is stricter on both points (owner rule): Twenty lets a member delete the method
+  under enforcement and does not end other sessions; Crewflow refuses under the switch and the server ends every session.
 - **Actor → action → consequence considered:**
-  - *A member of an organisation that requires two-factor turns it off to dodge the rule:* allowed (owner H67 (2a)). The
-    server ends every session, this one included; the next sign-in answers 409 `enroll`, so the member cannot use the app
-    again without setting two-factor up. The dialog says so before the request, in the owner's words: "You’ll be signed
-    out on all devices." (26 Dec 18:20).
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no "Turn off" ("Your organisation
+    requires it for your account, so it can’t be turned off."), and the server refuses anyway (403
+    `MFA_REQUIRED_BY_POLICY`, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
   - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
-    recovery code; step-up unchanged until H64), and the result is a sign-out, not continued access.
-  - *A stale page status (enforcement switched on or off after the page loaded):* the screen follows the server's answer
-    only. Only a literal `signedOut: true` leaves the app; a 204 keeps the session. A revoked session the client failed
-    to notice still gets 401 on its next request (the existing `clearSessionAndRedirect` path), so a malformed body can
-    never keep a revoked session usable.
-  - *An older server that still refuses (403 `MFA_REQUIRED_BY_POLICY`):* shown as the refusal inside the dialog; no
-    sign-out, nothing changes.
+    recovery code), the dialog says "You’ll be signed out on all devices." before the request, and the result is a
+    sign-out everywhere, not continued access.
+  - *A stale page status or a malformed body:* only a literal `signedOut: true` leaves the app; a 204 (an older server)
+    keeps the session. A revoked session the client failed to notice still gets 401 on its next request (the existing
+    `clearSessionAndRedirect` path).
 - **Fail closed:** on `signedOut: true` the page does not re-read its status (that would only 401); it marks the session
-  unauthenticated and goes to `/login` at once, without calling `/logout` (the same 200 already cleared the auth cookies). Errors (wrong code, wrong password, rate limit) never sign out.
+  unauthenticated and goes to `/login` at once, without calling `/logout` (the same 200 already cleared the auth cookies).
+  Errors (wrong code, wrong password, rate limit, the policy refusal) never sign out.
 - **Tests:** `mfaApi.spec.ts` (204 and no body → not signed out; 200 `{ signedOut: true }` → signed out; `"true"`, 1,
-  false, null → not signed out; the older refusal still rejects). `SecurityPage.spec.tsx` (enforced card offers "Turn
-  off"; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no status re-read, no success
-  toast; a 204 while enforced keeps the session; `signedOut: true` with a non-enforced cached status still signs out; a
-  wrong code and the older refusal never sign out).
+  false, null → not signed out; the policy refusal rejects with its own copy). `SecurityPage.spec.tsx` (the enforced card
+  has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
+  status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
+  never signs out; a wrong code never signs out).
