@@ -41,6 +41,16 @@ const TARGET_SCOPE_FLAG: Readonly<Record<EmailChangeTargetScope, PermissionFlagT
   staff: PermissionFlag.STAFF_EDIT,
 };
 
+/**
+ * #525 review / H99 proposal: what `assertActorProof` hands back after the actor's password (and current code) passed in
+ * THIS request. Opaque, minted only here, bound to the actor and single use; `request` accepts it in place of checking the
+ * proof again, so a caller that already proved (for the INVITED direct correction or before choosing the path) never burns
+ * the one-time code twice. Anything else in `proof` is ignored and the proof is checked.
+ */
+export interface EmailChangeProof {
+  readonly __emailChangeProof: unique symbol;
+}
+
 export interface EmailChangeRequestResult {
   status: 'pending_verification';
   /** The current (still authoritative) email. The new address is never echoed back. */
@@ -71,6 +81,9 @@ export class EmailChangeService {
   @Inject(CoreEntityCacheService)
   private readonly entityCache!: CoreEntityCacheService;
 
+  /** Proofs minted by `assertActorProof` and not used yet, with the actor they belong to. */
+  private readonly liveProofs = new WeakMap<object, string>();
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly tenantContext: TenantContextService,
@@ -86,12 +99,12 @@ export class EmailChangeService {
 
   async request(
     ctx: AuthContext,
-    params: { targetUserId: string; newEmail: string; currentPassword: string | undefined; code?: string | undefined; targetScope: EmailChangeTargetScope },
+    params: { targetUserId: string; newEmail: string; currentPassword: string | undefined; code?: string | undefined; proof?: EmailChangeProof; targetScope: EmailChangeTargetScope },
   ): Promise<EmailChangeRequestResult> {
     // Fail closed on anything but the three scopes (e.g. through an `as never` cast): no flag, no reach.
     const requiredPermission = Object.prototype.hasOwnProperty.call(TARGET_SCOPE_FLAG, params?.targetScope) ? TARGET_SCOPE_FLAG[params.targetScope] : null;
     if (!requiredPermission) throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
-    await this.assertStepUp(ctx, params.currentPassword, params.code);
+    if (!this.consumeProof(ctx, params.proof)) await this.assertStepUp(ctx, params.currentPassword, params.code);
     const newEmail = normalizeEmail(params.newEmail);
     const token = randomBytes(32).toString('hex');
     const tokenHash = createHash('sha256').update(token).digest('hex');
@@ -225,6 +238,28 @@ export class EmailChangeService {
    * code in the same request (owner decision H64: changing an email is the one action that keeps the per-action code, like
    * Twenty). A password-less (Google/Microsoft-only) actor cannot pass it.
    */
+  /**
+   * The actor's proof for any email change of another account (the verified change and the INVITED direct correction,
+   * H99 proposal): the actor's own current password AND, when the actor has two-factor on, the current authenticator code
+   * in this request (H64, like Twenty). No session grant, no recovery code; the code is replay-protected. 403
+   * STEP_UP_REQUIRED without a password, STEP_UP_UNAVAILABLE for an actor without a password, STEP_UP_MFA_REQUIRED /
+   * STEP_UP_MFA_INVALID for the code; a wrong password is 403 too. Call it BEFORE any write.
+   */
+  async assertActorProof(ctx: AuthContext, currentPassword: string | undefined, code: string | undefined): Promise<EmailChangeProof> {
+    await this.assertStepUp(ctx, currentPassword, code);
+    const proof = Object.freeze({}) as unknown as EmailChangeProof;
+    this.liveProofs.set(proof, ctx.userId);
+    return proof;
+  }
+
+  /** True only for a proof minted by `assertActorProof` for this same actor and not used before; it is used up here. */
+  private consumeProof(ctx: AuthContext, proof: EmailChangeProof | undefined): boolean {
+    if (!proof || typeof proof !== 'object') return false;
+    const owner = this.liveProofs.get(proof);
+    this.liveProofs.delete(proof);
+    return owner !== undefined && owner === ctx.userId && !ctx.inspectedBy;
+  }
+
   private async assertStepUp(ctx: AuthContext, currentPassword: string | undefined, code: string | undefined): Promise<void> {
     if (ctx.inspectedBy) throw new ForbiddenException('Admin Inspect is read-only.');
     if (!currentPassword) {

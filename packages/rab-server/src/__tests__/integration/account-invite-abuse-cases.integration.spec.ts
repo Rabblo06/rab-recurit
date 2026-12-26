@@ -792,7 +792,7 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       const changeEmail = await request(app.getHttpServer())
         .patch(`/rest/v1/staff/${profileId}/pending-email`)
         .set('Authorization', `Bearer ${ownerBToken}`)
-        .send({ email: `other-${randomUUID()}@example.test` });
+        .send({ email: `other-${randomUUID()}@example.test`, currentPassword: ownerPassword });
       expect(changeEmail.status).toBe(404);
     });
   });
@@ -821,7 +821,7 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       const change = await request(app.getHttpServer())
         .patch(`/rest/v1/staff/${profileId}/pending-email`)
         .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: newEmail });
+        .send({ email: newEmail, currentPassword: ownerPassword });
       expect(change.status).toBe(200);
       expect(change.body.sendNumber).toBe(3); // cumulative: 1 (create) + 1 (the direct issue() above) + 1 (this change)
 
@@ -844,7 +844,7 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       const change = await request(app.getHttpServer())
         .patch(`/rest/v1/staff/${profileId}/pending-email`)
         .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: ownerEmail });
+        .send({ email: ownerEmail, currentPassword: ownerPassword });
       expect(change.status).toBe(409);
     });
   });

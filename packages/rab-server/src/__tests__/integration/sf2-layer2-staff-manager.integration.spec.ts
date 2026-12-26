@@ -184,8 +184,8 @@ describeIfDb('SF-2 layer-2 re-checks: staff, manager, venue manager (integration
         await expectRefusedAndInert(() => staff.update(ctxA, staffMember.profileId!, { firstName: 'Changed' } as never));
         await expectRefusedAndInert(() => staff.uploadAvatar(ctxA, staffMember.profileId!, Buffer.from('not-an-image')));
         await expectRefusedAndInert(() => staff.removeAvatar(ctxA, staffMember.profileId!));
-        const signedIn = await factory.signedInContext(a); // change-email is step-up gated: a real grant, so only the flag refuses
-        await expectRefusedAndInert(() => staff.changeEmail(signedIn, pendingStaff.profileId!, { email: `sf2-moved-${randomUUID()}@example.test` } as never));
+        const signedIn = await factory.signedInContext(a); // change-email takes the actor's password inline (H99 proposal): a right one, so only the flag refuses
+        await expectRefusedAndInert(() => staff.changeEmail(signedIn, pendingStaff.profileId!, { email: `sf2-moved-${randomUUID()}@example.test`, currentPassword: a.password } as never));
       });
     });
 
@@ -202,7 +202,7 @@ describeIfDb('SF-2 layer-2 re-checks: staff, manager, venue manager (integration
         const signedIn = await factory.signedInContext(a);
         await expectRefusedAndInert(() => staff.resetPassword(signedIn, staffMember.profileId!));
         await expectRefusedAndInert(() => staff.resendInvite(signedIn, pendingStaff.profileId!));
-        await expectRefusedAndInert(() => staff.changePendingEmail(signedIn, pendingStaff.profileId!, { email: `sf2-pending-${randomUUID()}@example.test` }));
+        await expectRefusedAndInert(() => staff.changePendingEmail(signedIn, pendingStaff.profileId!, { email: `sf2-pending-${randomUUID()}@example.test`, currentPassword: a.password }));
         await expectRefusedAndInert(() => staff.cancelInvite(signedIn, pendingStaff.profileId!));
       });
     });
@@ -243,8 +243,8 @@ describeIfDb('SF-2 layer-2 re-checks: staff, manager, venue manager (integration
         const signedIn = await factory.signedInContext(ceo);
         await expectRefusedAndInert(() => managers.setActive(signedIn, otherManager.profileId!, false));
         await expectRefusedAndInert(() => managers.resetPassword(signedIn, otherManager.profileId!));
-        await expectRefusedAndInert(() => managers.changePendingEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm-${randomUUID()}@example.test` }));
-        await expectRefusedAndInert(() => managers.changeEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm2-${randomUUID()}@example.test` } as never));
+        await expectRefusedAndInert(() => managers.changePendingEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm-${randomUUID()}@example.test`, currentPassword: ceo.password }));
+        await expectRefusedAndInert(() => managers.changeEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm2-${randomUUID()}@example.test`, currentPassword: ceo.password } as never));
       });
     });
 
@@ -252,7 +252,7 @@ describeIfDb('SF-2 layer-2 re-checks: staff, manager, venue manager (integration
       await withRevoked(ceo, PermissionFlag.USER_RESET_PASSWORD, async () => {
         const signedIn = await factory.signedInContext(ceo);
         await expectRefusedAndInert(() => managers.resetPassword(signedIn, otherManager.profileId!));
-        await expectRefusedAndInert(() => managers.changePendingEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm3-${randomUUID()}@example.test` }));
+        await expectRefusedAndInert(() => managers.changePendingEmail(signedIn, pendingManager.profileId!, { email: `sf2-pm3-${randomUUID()}@example.test`, currentPassword: ceo.password }));
       });
     });
 

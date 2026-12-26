@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { ForbiddenException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
+import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
@@ -51,6 +52,16 @@ interface StepUpGrant {
 const PASSWORD_MESSAGE = 'Re-enter your current password to continue.';
 
 /**
+ * #525 review (LOW): per USER, how many step-up password checks may be attempted (every entry point here that checks a
+ * password: POST /auth/step-up, the inline proofs, the legacy password-only sites). A code constant like
+ * ADMIN_MFA_RESET_LIMIT: 10, refilling over 15 minutes (one more every 90 s). A correct password empties the account's
+ * count, so normal use never reaches it; someone holding a live session but not the password is slowed to ten guesses,
+ * then one per 90 s, across every route and session. Fail closed: Redis unavailable → 503, never "allow".
+ * The same atomic token bucket the sign-in limiter uses; key `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}`.
+ */
+export const STEP_UP_PASSWORD_LIMIT = { capacity: 10, windowMs: 15 * 60 * 1000 } as const;
+
+/**
  * Lane D (M10-2): the sensitive operations gated by `assertRecentStepUp` (recorded on the refusal audit row). Adding an
  * operation = calling `assertRecentStepUp(ctx, '<action>')` in its service before any write, plus an abuse-case test.
  */
@@ -70,8 +81,8 @@ export const STEP_UP_ACTIONS = [
   'user.deactivate',
   'user.reactivate',
   'user.password_reset',
-  'user.email.change',
-  'user.pending_email.change',
+  // 'user.email.change' and 'user.pending_email.change' are no longer window actions (#525 review / H99 proposal): every
+  // email change of another account takes the actor's password and current code inline (EmailChangeService.assertActorProof).
   // Account security step 1 (P4): a platform administrator resetting ANOTHER user's second factor.
   'user.mfa.reset',
   // Admin panel follow-up (B3 / P7): platform-admin membership, organisation suspension, "Sign out everywhere", queue
@@ -118,7 +129,7 @@ export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
 export const ACTION_BOUND_STEP_UP_ACTIONS = ['payroll.record.approve', 'payroll.run.finalise', 'payroll.adjustment.approve', 'payroll.holiday_pay.update'] as const satisfies readonly StepUpAction[];
 export type ActionBoundStepUpAction = (typeof ACTION_BOUND_STEP_UP_ACTIONS)[number];
 
-type FailureReason = 'password' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';
+type FailureReason = 'password' | 'password_rate_limited' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';
 
 const ENROLMENT_MESSAGE = 'Set up two-step sign-in (an authenticator app) in your account settings before you approve pay.';
 
@@ -137,7 +148,8 @@ const ENROLMENT_MESSAGE = 'Set up two-step sign-in (an authenticator app) in you
  *    AUTH_STEP_UP_WINDOW_SECONDS, default 5 min; keyed by a hash of the session id); any service can then require a recent
  *    password+MFA proof without its own password field. Fail closed: Redis unavailable ⇒ 503.
  *  - `assertCurrentPassword(ctx, password, mfaCode?)`: the pre-existing password-only call sites (platform-admin
- *    grant/revoke, organisation suspend/reactivate, user deletion, email change). With
+ *    grant/revoke, organisation suspend/reactivate, user deletion). Email change no longer uses it: since owner H64 it is
+ *    `assertPasswordAndCurrentCode` (password AND the current code when the actor has two-factor on). With
  *    AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true an enrolled actor must ALSO present `mfaCode` or hold a recent step-up.
  *    Default false until those dialogs gain a code field (see the security trade-off in WAVE4_LANE_MFA_REPORT.md).
  *
@@ -206,6 +218,27 @@ export class StepUpReauthService {
     if (code === undefined || code === '') {
       await this.recordFailure(ctx, 'mfa_code_missing');
       throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter the code from your authenticator app to continue.' });
+    }
+    await this.verifySecondFactor(ctx, code, false);
+  }
+
+  /**
+   * Owner rules 26 Dec 21:00, R.2 / R.4 (like Twenty's `assertFreshStepUpAuthenticationOrThrow`, two-factor-authentication
+   * .service.ts:338-374, used by generateTwoFactorAuthenticationBackupCodes): a fresh CURRENT authenticator code in this
+   * request. TOTP only: no backup or recovery code, no password, and a session grant never stands in for it. The account
+   * must have two-factor on (`notEnabled` is thrown otherwise, checked first so no attempt is spent). A missing code is 403
+   * STEP_UP_MFA_REQUIRED, a wrong or replayed one 403 STEP_UP_MFA_INVALID (the step is burned in its own transaction, the
+   * per-user code bucket is debited); all audited.
+   */
+  async assertFreshCurrentCode(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) {
+      await this.recordFailure(ctx, 'mfa_enrolment_required');
+      throw opts.notEnabled;
+    }
+    if (code === undefined || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing');
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
     }
     await this.verifySecondFactor(ctx, code, false);
   }
@@ -482,6 +515,8 @@ export class StepUpReauthService {
   }
 
   private async verifyPassword(ctx: StepUpCtx, currentPassword: string): Promise<void> {
+    // Debited BEFORE the hash is checked, so a wrong guess always costs; a refused attempt checks nothing.
+    await this.admitPasswordAttempt(ctx);
     const hash = await this.readPasswordHash(ctx);
     const valid = hash
       ? await this.passwordHashing.verify(hash, currentPassword)
@@ -490,6 +525,44 @@ export class StepUpReauthService {
       await this.recordFailure(ctx, 'password');
       throw new ForbiddenException(PASSWORD_MESSAGE);
     }
+    await this.clearPasswordAttempts(ctx.userId);
+  }
+
+  /** STEP_UP_PASSWORD_LIMIT: 429 STEP_UP_RATE_LIMITED (Retry-After seconds in `retryAfter`), or 503 when Redis fails. */
+  private async admitPasswordAttempt(ctx: StepUpCtx): Promise<void> {
+    let reply: unknown;
+    try {
+      reply = await this.redis.client.eval(TOKEN_BUCKET_SCRIPT, 1, this.passwordBucketKey(ctx.userId), JSON.stringify([{ capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 }]));
+    } catch (error) {
+      throw this.unavailable(error);
+    }
+    if (!Array.isArray(reply) || reply.length !== 3) throw this.unavailable(new Error('unexpected token-bucket reply'));
+    if (Number(reply[0]) === 1) return;
+    const retryAfter = Math.max(1, Math.ceil(Math.max(1000, Number(reply[2])) / 1000));
+    const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+    await this.recordFailure(ctx, 'password_rate_limited');
+    throw new HttpException(
+      {
+        statusCode: HttpStatus.TOO_MANY_REQUESTS,
+        code: 'STEP_UP_RATE_LIMITED',
+        message: `Too many password attempts. Please try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+        retryAfter,
+      },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** After a correct password. Best effort: a Redis failure only leaves the count to refill on its own. */
+  private async clearPasswordAttempts(userId: string): Promise<void> {
+    try {
+      await this.redis.client.del(this.passwordBucketKey(userId));
+    } catch (error) {
+      this.logger.warn(`step-up password count not cleared: ${maskRedisSecrets((error as Error).message)}`);
+    }
+  }
+
+  private passwordBucketKey(userId: string): string {
+    return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
   }
 
   private async hasMfa(ctx: StepUpCtx): Promise<boolean> {

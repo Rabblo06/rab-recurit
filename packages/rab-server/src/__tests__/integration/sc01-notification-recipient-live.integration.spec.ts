@@ -197,7 +197,7 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
       await makeInvited(staff.userId);
       const before = await epochOf(staff.userId);
       const target = freshEmail('sc01-pending-new');
-      expect((await http().patch(`/rest/v1/staff/${staff.profileId}/pending-email`).set(as(managerToken)).send({ email: target })).status).toBe(200);
+      expect((await http().patch(`/rest/v1/staff/${staff.profileId}/pending-email`).set(as(managerToken)).send({ email: target , currentPassword: manager.password })).status).toBe(200);
       expect(await epochOf(staff.userId)).toBe(before + 1);
       expect((await cachedDisplay(staff.userId))?.email).toBe(target);
     });
@@ -236,7 +236,7 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
       await makeInvited(vm.userId);
       const before = await epochOf(vm.userId);
       const target = freshEmail('sc01-vm-pending-new');
-      expect((await http().patch(`/rest/v1/venue-managers/${vm.profileId}/pending-email`).set(as(managerToken)).send({ email: target })).status).toBe(200);
+      expect((await http().patch(`/rest/v1/venue-managers/${vm.profileId}/pending-email`).set(as(managerToken)).send({ email: target , currentPassword: manager.password })).status).toBe(200);
       expect(await epochOf(vm.userId)).toBe(before + 1);
     });
 

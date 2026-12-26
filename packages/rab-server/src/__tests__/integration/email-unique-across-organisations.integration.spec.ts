@@ -201,10 +201,10 @@ describeIfDb('email addresses are unique across organisations for new accounts (
     it('changing a Manager’s or a Staff member’s email to an address used elsewhere: refused, unchanged', async () => {
       const pending = await http().post('/rest/v1/managers').set(bearer(ceoAToken)).send({ email: fresh('pending-mgr'), firstName: 'P', lastName: 'M', type: ManagerType.INTERNAL });
       expect(pending.status).toBe(201);
-      expectGenericRefusal(await http().patch(`/rest/v1/managers/${pending.body.id}/email`).set(bearer(ceoAToken)).send({ email: activeB }));
+      expectGenericRefusal(await http().patch(`/rest/v1/managers/${pending.body.id}/email`).set(bearer(ceoAToken)).send({ email: activeB, currentPassword: ceoA.password }));
       const staff = await http().post('/rest/v1/staff').set(bearer(managerAToken)).send({ email: fresh('pending-staff'), firstName: 'P', lastName: 'S' });
       expect(staff.status).toBe(201);
-      expectGenericRefusal(await http().patch(`/rest/v1/staff/${staff.body.id}/email`).set(bearer(managerAToken)).send({ email: activeB }));
+      expectGenericRefusal(await http().patch(`/rest/v1/staff/${staff.body.id}/email`).set(bearer(managerAToken)).send({ email: activeB, currentPassword: managerA.password }));
       expect(await usersWith(activeB)).toEqual([{ organisation_id: orgB.id }]);
     });
   });

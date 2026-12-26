@@ -1004,7 +1004,9 @@ export class ManagerService {
    * every currently-active token is revoked before the email changes.
    */
   async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.pending_email.change');
+    // #525 review / H99 proposal: the same proof as every email change (password + the actor's current code when two-factor
+    // is on, in this request), not a session step-up window. Before any read or write.
+    await this.emailChange.assertActorProof(ctx, dto.currentPassword, dto.code);
     const newEmail = normalizeEmail(dto.email);
     let emailChangedFor: string | null = null;
     const invite = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -1256,7 +1258,9 @@ export class ManagerService {
     dto: ChangeEmailDto,
     requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE,
   ): Promise<{ email: string } | EmailChangeRequestResult> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.email.change');
+    // #525 review (HIGH) / H99 proposal: one inline proof for BOTH paths (see StaffService.changeEmail), checked once,
+    // before anything is read or written; the verified path hands it on so the code is not burned twice.
+    const proof = await this.emailChange.assertActorProof(ctx, dto.currentPassword, dto.code);
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: also for the direct (INVITED) correction; the verified path re-checks it in EmailChangeService.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
@@ -1294,6 +1298,7 @@ export class ManagerService {
         newEmail: dto.email,
         currentPassword: dto.currentPassword,
         code: dto.code,
+        proof,
         targetScope: requiredPermission === PermissionFlag.VENUE_MANAGER_CREATE ? 'venue_manager' : 'manager',
       });
     }

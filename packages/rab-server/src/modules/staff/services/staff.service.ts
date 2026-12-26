@@ -1149,7 +1149,9 @@ export class StaffService {
 
   /** Corrects a wrong pending email before activation — see `ManagerService.changePendingEmail`'s own doc comment for the count-reset trade-off (identical decision, mirrored here). */
   async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.pending_email.change');
+    // #525 review / H99 proposal: the same proof as every email change (password + the actor's current code when two-factor
+    // is on, in this request), not a session step-up window. Before any read or write.
+    await this.emailChange.assertActorProof(ctx, dto.currentPassword, dto.code);
     const newEmail = normalizeEmail(dto.email);
     let emailChangedFor: string | null = null;
     const invite = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
@@ -1242,7 +1244,10 @@ export class StaffService {
    * the admin's own next action, not indefinite.
    */
   async changeEmail(ctx: AuthContext, id: string, dto: ChangeEmailDto): Promise<{ email: string } | EmailChangeRequestResult> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.email.change');
+    // #525 review (HIGH) / H99 proposal: one inline proof for BOTH paths, checked once, before anything is read or written:
+    // the actor's password and, with two-factor on, the current code (no session window, which dead-ended the dialog for
+    // a session older than the window). The verified path hands the proof on, so the code is not burned twice.
+    const proof = await this.emailChange.assertActorProof(ctx, dto.currentPassword, dto.code);
     const outcome = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // SF-2 layer 2: staff.edit for the direct (INVITED) correction too; the verified path re-checks it in EmailChangeService.
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.STAFF_EDIT, 'Editing staff is not permitted.');
@@ -1273,7 +1278,7 @@ export class StaffService {
     });
     if (outcome.verify) {
       // The verified path changes nothing yet; EmailChangeService.confirm() clears the entry when it does.
-      return this.emailChange.request(ctx, { targetUserId: outcome.userId, newEmail: dto.email, currentPassword: dto.currentPassword, code: dto.code, targetScope: 'staff' });
+      return this.emailChange.request(ctx, { targetUserId: outcome.userId, newEmail: dto.email, currentPassword: dto.currentPassword, code: dto.code, proof, targetScope: 'staff' });
     }
     await this.invalidateUserDisplay(outcome.userId);
     return { email: outcome.email };

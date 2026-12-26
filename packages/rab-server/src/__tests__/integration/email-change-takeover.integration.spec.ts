@@ -226,7 +226,11 @@ describeIfDb('CF-04 email change cannot take over an account (integration)', () 
     const created = await http().post('/rest/v1/staff').set(as(managerToken)).send({ email: pendingEmail, firstName: 'Pending', lastName: 'Person' });
     expect(created.status).toBe(201);
     const corrected = freshEmail('corrected');
-    const res = await http().patch(`/rest/v1/staff/${created.body.id}/email`).set(as(managerToken)).send({ email: corrected });
+    // #525 review / H99 proposal: the direct correction needs the actor's own password too (and the code with two-factor on).
+    const noProof = await http().patch(`/rest/v1/staff/${created.body.id}/email`).set(as(managerToken)).send({ email: corrected });
+    expect(noProof.status).toBe(403);
+    expect(noProof.body.code).toBe('STEP_UP_REQUIRED');
+    const res = await http().patch(`/rest/v1/staff/${created.body.id}/email`).set(as(managerToken)).send({ email: corrected, currentPassword: manager.password });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ email: corrected });
 

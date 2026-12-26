@@ -152,17 +152,20 @@ export class MfaManagementService {
 
   async regenerateRecoveryCodes(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
-    // Owner decision H64 (like Twenty): new backup codes need "it is really you, now" (the current password inline, or a
-    // fresh password / SSO re-authentication grant of THIS session) but no longer a current two-factor code. Only an own
-    // email change keeps the per-action code. The identity proof itself is unchanged.
-    const { proof: provedWith } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: false, allowRecoveryCode: false });
+    // Owner rules 26 Dec 21:00, R.2 (like Twenty, two-factor-authentication.resolver.ts:325-350): new backup codes need a
+    // fresh CURRENT authenticator code, and nothing else: no password, no backup or recovery code, no session grant (so
+    // "grant → new codes → disable with one of them" cannot remove the factor). Two-factor must be on (409 otherwise).
+    await this.stepUp.assertFreshCurrentCode(ctx, proof.code, {
+      requiredMessage: 'Enter your two-factor authentication code to generate new backup codes.',
+      notEnabled: new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Set up two-factor authentication before generating backup codes.' }),
+    });
     const { codes, notice } = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Re-read in the writing transaction: an account without an enabled factor gets no codes (fail closed).
       if ((await this.factors.state(manager, ctx.userId))?.totpEnabled !== true) {
         throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
       }
       const fresh = await this.factors.regenerateRecoveryCodes(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: 'totp' } });
       return { codes: fresh, notice: await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'recovery_codes_regenerated') };
     });
     this.notices.publish(notice);
