@@ -136,12 +136,12 @@ describe('WorkerRuntime (BullMQ migration M1/M5)', () => {
   it('provisioner identity: full stats to its own key; only its loop fields (never startedAt) mirrored to rab:worker:stats', async () => {
     const { redis, hashes } = fakeRedis();
     hashes.set(WORKER_STATS_KEY, { startedAt: '111' }); // the jobs process's own start time
-    const runtime = new WorkerRuntime(redis, { statsKey: 'rab:workspace-provisioner:stats', mirrorKey: WORKER_STATS_KEY, metricsLogMs: 0 });
+    const runtime = new WorkerRuntime(redis, { statsKey: 'rab:workspace-daily-checks:stats', mirrorKey: WORKER_STATS_KEY, metricsLogMs: 0 });
     await runtime.runOnce(loop({ name: 'workspace provisioning', statKeys: { lastRunAt: 'lastWorkspaceProvisioningAt', failures: 'workspaceProvisioningFailures' } }));
     await flush();
     expect(hashes.get(WORKER_STATS_KEY)!.startedAt).toBe('111');
     expect(Number(hashes.get(WORKER_STATS_KEY)!.lastWorkspaceProvisioningAt)).toBeGreaterThan(0);
-    expect(hashes.get('rab:workspace-provisioner:stats')!.startedAt).toBe(String(runtime.stats.startedAt));
+    expect(hashes.get('rab:workspace-daily-checks:stats')!.startedAt).toBe(String(runtime.stats.startedAt));
   });
 
   it('M1: records per-loop durations and computes nearest-rank p50/p95/p99/max; flushes them to the durations hash', async () => {

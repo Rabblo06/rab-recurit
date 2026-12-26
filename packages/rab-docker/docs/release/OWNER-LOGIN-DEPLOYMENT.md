@@ -193,6 +193,7 @@ Helm chart, with the Crewflow controls kept where Twenty has none:
 | `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` | rab-api | 0–300 | 15 | The first wait before a refused start exits; each consecutive refusal doubles it (15 s, 30 s, 60 s … at most 30 min; 5 min when Redis cannot count; counted in Redis, reset by a successful start; 0 = no wait), so a restart loop does not hammer the database, even on a platform that ignores restart delays. |
 | `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` | rab-worker | 30–900 | 120 | An event loop silent this long is a stall; the watchdog kills the process and Docker restarts it. |
 | `CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS` | rab-worker | 0–3600 | **0, committed** (O3) | The Worker starts after a healthy API, so it does not wait for the schema itself. Not settable in `runtime.env`. |
+| `CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS` | rab-worker | 0–600 | 600 (unset) | BUG-020: a Worker that starts before rab-api has created the schema (no migration ledger; the database is EMPTY or bootstrap-only) waits for it, at most this long in total, then refuses with one line naming the limit. Only shortens the wait (0 = refuse at once); any other schema state is refused at once. |
 
 **Notification delivery (owner decision 2026-11-06): committed configuration.** These values are part of the compose files
 (`docker-compose.image.yml` and `docker-compose.production.yml`), on rab-api AND rab-worker, with the same value on both.

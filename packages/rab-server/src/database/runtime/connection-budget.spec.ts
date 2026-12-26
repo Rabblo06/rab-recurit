@@ -34,7 +34,7 @@ describe('connection budget (B5)', () => {
       ['Worker runtime pool', 12],
       ['Worker direct/lock pool', 6],
       ['Worker scan-lock + storage-lock clients', 2],
-      ['Worker in-process provisioner (provisioning + drift clients)', 2],
+      ['Worker daily workspace checks (drift + orphan clients)', 2],
       ['API migrate-on-start child', 5],
       ['boot probes + operator session', 3],
     ]);

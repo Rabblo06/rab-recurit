@@ -30,7 +30,7 @@ export const MAINTENANCE_WINDOW_SCAN_JOB_NAMES: readonly string[] = Object.freez
   'account-invite-cleanup',
   'login-handoff-cleanup',
   'storage-cleanup',
-  'workspace-provisioning-health',
+  'workspace-setup-health',
   'daily-retention',
 ]);
 

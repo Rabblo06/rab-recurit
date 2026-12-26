@@ -1,18 +1,19 @@
 import Foundation
 import SwiftUI
 
-/// Why a poll run is happening. Only `.timer` is background traffic: it is
-/// the one trigger that sends `X-Crewflow-Background: 1`. Coming back to the
-/// app or to a screen, pull-to-refresh and the user's own actions are the
-/// person's activity and never carry the header (Phase C1 polling policy,
-/// same rule as the Flutter `PollTrigger`).
+/// Why a poll run is happening. `.timer` and `.resume` are automatic
+/// traffic and send `X-Crewflow-Background: 1` (owner I1, 2026-12-19: every
+/// automatic request is marked, so coming back to the app never slides the
+/// idle window by itself). Coming back to a screen (`.visible`, the person
+/// navigated there), pull-to-refresh and the user's own actions are the
+/// person's activity and never carry the header (Phase C1 polling policy).
 enum PollTrigger: Equatable, Sendable {
     case timer
     case resume
     case visible
     case manual
 
-    var isBackground: Bool { self == .timer }
+    var isBackground: Bool { self == .timer || self == .resume }
 }
 
 /// Suspends for `seconds`; throws `CancellationError` when the waiting task
@@ -179,7 +180,7 @@ final class PollTimerHandle: @unchecked Sendable {
 ///   `APIError.sessionChanged` from the task stops it too.
 ///
 /// The task throws on failure; it is responsible for keeping its last good
-/// data on screen. Only `.timer` runs are background traffic.
+/// data on screen. `.timer` and `.resume` runs are background traffic.
 @MainActor
 final class PollScheduler: ObservableObject {
     /// The nominal interval; `setInterval` changes it (e.g. the slower

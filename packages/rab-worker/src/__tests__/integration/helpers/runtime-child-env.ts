@@ -2,8 +2,8 @@ import { forbiddenRuntimeEnvNames, RuntimeProcessName } from '@rab/server/databa
 import { TEST_DATABASE_ADMIN_URL_NAMES } from '@rab/server/database/typeorm/core/test-database-guard';
 
 /**
- * Test-harness credentials a spawned runtime child never inherits, on top of never-in-runtime-env.ts (which deliberately
- * lets the provisioner keep some of them, e.g. DATABASE_URL_UNPOOLED and the owner-login role passwords). X3.5-S7 review
+ * Test-harness credentials a spawned runtime child never inherits, on top of never-in-runtime-env.ts (which, before
+ * the provisioner process role was retired, let that role keep some of them, e.g. DATABASE_URL_UNPOOLED). X3.5-S7 review
  * A-2: Jest's setupFiles writes the test cluster's SUPERUSER URL under both admin names and under DATABASE_URL_UNPOOLED, and
  * CI exports the harness admin URL and every role bootstrap password job-wide.
  */
@@ -45,13 +45,13 @@ function adminPasswords(env: NodeJS.ProcessEnv): string[] {
  * The parent (Jest) environment minus every name a runtime process refuses to start with (security review L-4,
  * never-in-runtime-env.ts), minus RUNTIME_CHILD_STRIPPED_NAMES and every TEST_DATABASE_* name, and minus any other variable
  * whose value holds an admin URL's password (raw or percent-decoded, 8+ characters). CI exports DB_TARGET and the role
- * bootstrap passwords job-wide for the harness and the fixtures; a spawned API / Worker / provisioner must not inherit
- * them, exactly as a deployment never forwards them. A test that sets one of these names on purpose (the provisioner's
- * DATABASE_URL_UNPOOLED, or a name the spec proves is refused) spreads it AFTER this base.
+ * bootstrap passwords job-wide for the harness and the fixtures; a spawned API / Worker must not inherit
+ * them, exactly as a deployment never forwards them. A test that sets one of these names on purpose (a name the spec proves is refused)
+ * spreads it AFTER this base.
  */
 export function runtimeChildBaseEnv(
   env: NodeJS.ProcessEnv = process.env,
-  processName: RuntimeProcessName = 'provisioner',
+  processName: RuntimeProcessName = 'worker',
 ): Record<string, string | undefined> {
   const passwords = adminPasswords(env);
   const base: Record<string, string | undefined> = { ...env };

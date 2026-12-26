@@ -41,7 +41,7 @@ export interface ReconnectingPgClientOptions {
   /** Test seam: builds the underlying client (defaults to `new Client(config)`). */
   createClient?: (config: ClientConfig) => Client;
   /**
-   * Runs on every NEW connection, before it is handed out (owner-login architecture: the in-process provisioner's session
+   * Runs on every NEW connection, before it is handed out (owner-login architecture: the daily workspace checks' session
    * identity, see workspace-daily-checks.loops.ts). A failure counts exactly like a failed connect: the client is closed,
    * the backoff applies and the error is rethrown — a connection whose setup failed is never used.
    */

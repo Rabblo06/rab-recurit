@@ -18,6 +18,7 @@ import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/current_user.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/notifications/notifications_provider.dart';
+import 'package:rab_staff/features/profile/profile_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
 import 'package:rab_staff/features/venue_manager/shift_report_screen.dart';
@@ -41,6 +42,16 @@ class VenueFixture {
   String? firstShiftStatus;
   bool historical = false;
   final paths = <String>[];
+
+  /// `limit` of each `/attendance/report/shifts` read, in order.
+  final reportLimits = <String?>[];
+
+  /// An expired session on the report lists: they and `/auth/refresh`
+  /// answer 401.
+  bool reportsUnauthorized = false;
+
+  /// `X-Crewflow-Background` of each request in [paths] (null = unmarked).
+  final marks = <String?>[];
   final posted = <String>[];
   int staffCount = 3;
   // Directory query strings, tag PATCH bodies and any call to the removed
@@ -181,7 +192,12 @@ class VenueFixture {
     httpClient: MockClient((r) async {
       final path = r.url.path.replaceFirst('/rest/v1', '');
       paths.add(path);
+      marks.add(r.headers[kBackgroundRequestHeader]);
       dynamic body;
+      if (reportsUnauthorized &&
+          (path == '/attendance/report/shifts' || path == '/auth/refresh')) {
+        return http.Response('{"message":"Unauthorized"}', 401);
+      }
       if (path == '/auth/login') {
         expect(
           (jsonDecode(r.body) as Map).keys,
@@ -207,6 +223,7 @@ class VenueFixture {
           'staffing_request.create': sendAllowed,
         };
       } else if (path == '/attendance/report/shifts') {
+        reportLimits.add(r.url.queryParameters['limit']);
         if (fail) {
           return http.Response('{"message":"Reports unavailable"}', 503);
         }
@@ -576,6 +593,111 @@ void main() {
       ]);
     },
   );
+
+  // Audit F1 (owner M1): hidden tabs are built only when first opened.
+  group('F1 lazy tabs', () {
+    Future<void> openTab(WidgetTester tester, String label) async {
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MovingTabBar),
+          matching: find.byTooltip(label),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'sign-in builds Home only: no History report walk, no report details',
+      (tester) async {
+        final f = VenueFixture()..historical = true;
+        await mount(tester, f);
+        expect(
+          find.byType(VenueHistoryScreen, skipOffstage: false),
+          findsNothing,
+        );
+        expect(
+          find.byType(VenueCalendarScreen, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byType(ProfileScreen, skipOffstage: false), findsNothing);
+        // Only Home's two count probes (limit=1), never a History page.
+        expect(f.reportLimits, ['1', '1']);
+        expect(f.reportRequests, isEmpty);
+      },
+    );
+
+    testWidgets(
+      "History's first open reads once, unmarked (the person's action); "
+      'switching back neither rebuilds nor re-reads',
+      (tester) async {
+        final f = VenueFixture()..historical = true;
+        await mount(tester, f);
+        final from = f.paths.length;
+        final before = f.reportLimits.length;
+        await openTab(tester, 'History');
+        // Both buckets' first (and here only) page, read on the open itself.
+        expect(f.reportLimits.skip(before), ['100', '100']);
+        expect(f.marks.skip(from).every((m) => m == null), isTrue);
+        final history = tester.element(find.byType(VenueHistoryScreen));
+        final reads = f.paths.length;
+        for (final label in ['Calendar', 'Home', 'Profile', 'History']) {
+          await openTab(tester, label);
+        }
+        expect(
+          f.paths.skip(reads).where((p) => p.startsWith('/attendance/report')),
+          isEmpty,
+        );
+        expect(
+          tester.element(find.byType(VenueHistoryScreen)),
+          same(history),
+          reason: 'an opened tab stays alive',
+        );
+      },
+    );
+
+    testWidgets('a refresh after History was opened still re-reads it as '
+        'background, as before', (tester) async {
+      final f = VenueFixture()..historical = true;
+      final p = await mount(tester, f);
+      await openTab(tester, 'History');
+      final from = f.paths.length;
+      await p.refresh(silent: true, background: true);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      final reports = [
+        for (var i = from; i < f.paths.length; i++)
+          if (f.paths[i] == '/attendance/report/shifts') f.marks[i],
+      ];
+      expect(reports, isNotEmpty);
+      expect(reports.every((m) => m == '1'), isTrue);
+    });
+
+    testWidgets('a 401 on the lazily opened History ends the session as it '
+        'did at sign-in', (tester) async {
+      final f = VenueFixture()..historical = true;
+      final auth = AuthProvider(
+        apiClient: f.api,
+        biometricAuthenticator: FakeBiometricAuthenticator(),
+      );
+      addTearDown(auth.dispose);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(value: auth, child: const RabApp()),
+      );
+      await tester.pumpAndSettle();
+      await auth.login('alice@example.test', 'test-password');
+      await auth.completeBiometricSetup(enable: false);
+      await tester.pumpAndSettle();
+      expect(find.byType(VenueManagerShell), findsOneWidget);
+      expect(f.reportLimits.where((l) => l != '1'), isEmpty);
+      f.reportsUnauthorized = true;
+      await openTab(tester, 'History');
+      expect(f.paths, contains('/auth/refresh'));
+      expect(auth.user, isNull);
+      expect(auth.phase, AuthPhase.unauthenticated);
+      expect(await auth.api.getAccessToken(), isNull);
+      expect(find.byType(VenueManagerShell), findsNothing);
+    });
+  });
 
   testWidgets(
     'History owns the third tab, preserves detail state and system Back',
@@ -1768,6 +1890,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before);
+      final from = f.paths.length;
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.hidden,
@@ -1780,6 +1903,13 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before + 1);
+      // Owner I1: the resume refresh is automatic, so every read it causes
+      // (and every list's re-read after it) is marked background.
+      final resumed = [
+        for (var i = from; i < f.paths.length; i++) (f.paths[i], f.marks[i]),
+      ];
+      expect(resumed, isNotEmpty);
+      expect(resumed.where((r) => r.$2 != '1'), isEmpty, reason: '$resumed');
       await tester.pumpWidget(const SizedBox());
     },
   );

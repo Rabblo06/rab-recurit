@@ -210,7 +210,7 @@ describe('runtime-login rule in the in-process runtime guard (API, Worker; also 
     expect(refuse('api', { NODE_ENV: 'production', PG_DATABASE_URL: ADMIN_URL })).toMatch(/requires RAB_RUNTIME_ENV=production/);
     // Forbidden names (never-in-runtime-env), including the new PG_DATABASE_PASSWORD.
     expect(refuse('worker', PROD_ENV(ADMIN_URL, { PG_DATABASE_PASSWORD: SECRET }))).toMatch(/^PG_DATABASE_PASSWORD is present in the worker process's environment/);
-    expect(refuse('api', PROD_ENV(ADMIN_URL, { DATABASE_URL_UNPOOLED: ADMIN_URL }))).toMatch(/only the provisioner process may hold it/);
+    expect(refuse('api', PROD_ENV(ADMIN_URL, { DATABASE_URL_UNPOOLED: ADMIN_URL }))).toMatch(/^DATABASE_URL_UNPOOLED is present in the api process's environment\. .*which no runtime process may hold/);
     // URL policy and TLS.
     expect(refuse('api', PROD_ENV(ADMIN_URL.replace('verify-full', 'disable')))).toMatch(/must set sslmode=require, verify-ca or verify-full in production/);
     // Worker: transaction pooler refused (session locks), even for crewflow_owner.
@@ -229,9 +229,15 @@ describe('runtime-login rule in the in-process runtime guard (API, Worker; also 
     expect(resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: local }, dotenvValues: {} }).classification).toBe('LOCAL');
   });
 
-  it('the superseded provisioner process is left as it was (its own credential still resolves in production)', () => {
+  it('DENIAL (one-URL plan Stream 2): the retired provisioner process role has no exemption left — a caller that still names it (forced past the type) gets the owner-login rule and the full refusal list', () => {
     const provisioner = `postgres://crewflow:${SECRET}@${HOST}/crewflow?sslmode=verify-full`;
-    expect(resolveRuntimeDatabase({ processName: 'provisioner', env: PROD_ENV(provisioner), dotenvValues: {} }).classification).toBe('PRODUCTION');
+    const retiredRole = 'provisioner' as unknown as 'api';
+    const message = refusalOf(() => resolveRuntimeDatabase({ processName: retiredRole, env: PROD_ENV(provisioner), dotenvValues: {} }));
+    expect(message).toMatch(/PG_DATABASE_URL does not log in as crewflow_owner/);
+    expect(message).not.toContain(SECRET);
+    expect(refusalOf(() => resolveRuntimeDatabase({ processName: retiredRole, env: PROD_ENV(OWNER_URL, { DATABASE_URL_UNPOOLED: OWNER_URL }), dotenvValues: {} }))).toMatch(
+      /^DATABASE_URL_UNPOOLED is present in the provisioner process's environment/,
+    );
   });
 });
 

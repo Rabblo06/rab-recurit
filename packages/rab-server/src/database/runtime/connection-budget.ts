@@ -22,9 +22,9 @@
  *
  * Per Worker container, from the code (Phase B audit; file:line in the A3/A4 report):
  *   runtime pool PG_EXPECTED_WORKER_POOL_MAX + direct/lock pool 6 (5 lock-holding scans + 1) + BullMQ scan-lock client 1
- *   + storage-reconcile lock client 1 + in-process provisioner 2 (provisioning client + drift client,
- *   workspace-provisioning.loops.ts; owner-login T4 moved it from a child process into the Worker, on the Worker's login;
- *   Part C4 removed the provisioning client, so this row now over-counts by one per Worker: kept, a safe upper bound).
+ *   + storage-reconcile lock client 1 + daily workspace checks 2 (the drift client and the core-orphan client, each a
+ *   dedicated pg.Client: workspace-schema-drift.job.ts, workspace-core-orphans.job.ts; two separate leased loops that may
+ *   overlap, so both are counted. The row was the in-process provisioner's until Part C4 retired provisioning in the Worker).
  * Boot probes are short-lived and sequential (runtime guard, boot gates, session probe); BOOT_PROBE_ALLOWANCE covers
  * the probes of one starting process plus one operator session.
  *
@@ -49,7 +49,7 @@
 export const WORKER_DIRECT_POOL_MAX_BUDGET = 6;
 export const WORKER_SCAN_LOCK_CONNECTIONS = 1;
 export const WORKER_STORAGE_LOCK_CONNECTIONS = 1;
-export const WORKER_PROVISIONER_CONNECTIONS = 2;
+export const WORKER_DAILY_CHECK_CONNECTIONS = 2;
 export const BOOT_PROBE_ALLOWANCE = 3;
 /** The /readyz fresh-login probe of one API instance: single flight, so never more than one connection at once. */
 export const API_HEALTH_LOGIN_PROBE_CONNECTIONS = 1;
@@ -208,10 +208,10 @@ export function planConnectionBudget(shape: DeploymentShape): BudgetPlan {
         ]
       : []),
     {
-      item: 'Worker in-process provisioner (provisioning + drift clients)',
-      each: WORKER_PROVISIONER_CONNECTIONS,
+      item: 'Worker daily workspace checks (drift + orphan clients)',
+      each: WORKER_DAILY_CHECK_CONNECTIONS,
       count: shape.workerInstances,
-      total: WORKER_PROVISIONER_CONNECTIONS * shape.workerInstances,
+      total: WORKER_DAILY_CHECK_CONNECTIONS * shape.workerInstances,
       runtimeRole: true,
       workerLogin: true,
     },

@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
 import nodemailer from 'nodemailer';
+import type { AdminHealthCardKey, AdminHealthCardStatus } from '@rab/shared';
 import { DataSource } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
@@ -12,7 +13,7 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import { AUDIT_PREAUTH_BACKLOG_LIMIT } from '../../worker-shared/audit-event.contract';
-import { PROVISIONER_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
+import { WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, SCAN_QUEUE_NAMES, resolveScanPrefix } from '../../worker-shared/queue-registry';
 import { QUEUE_PRODUCER_REDIS_OPTIONS } from '../../worker-shared/queue-producer-connection';
 import { isQueueRedisSplit } from '../../worker-shared/redis-connection-profiles';
@@ -26,11 +27,12 @@ import { HealthQueueRef, heartbeatAgeSeconds, workerIndicator } from './indicato
 import { PlatformAdminService } from './platform-admin.service';
 import { HeldBackStep, UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
-/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. */
-export type AdminHealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
+/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. Shared with the web console. */
+export type AdminHealthStatus = AdminHealthCardStatus;
 
 export interface AdminHealthCard {
-  key: 'api' | 'database' | 'redis' | 'worker' | 'scheduler' | 'provisioner' | 'email' | 'storage' | 'auditEvents' | 'upgrade';
+  /** From @rab/shared, so the web console's lookups keyed by card (icon, label) cannot miss a key the server sends. */
+  key: AdminHealthCardKey;
   status: AdminHealthStatus;
   /** Fixed, operator-facing text built here — never a raw error message, host name, URL or credential. */
   detail: string;
@@ -149,7 +151,7 @@ export class AdminHealthService implements OnModuleDestroy {
       this.probe('scheduler', () =>
         schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES, queueClient: this.queueReader() }),
       ),
-      this.probe('provisioner', () => this.heartbeat('provisioner', PROVISIONER_HEARTBEAT_KEY, 'Provisioner')),
+      this.probe('provisioner', () => this.heartbeat('provisioner', WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, 'Workspace daily checks')),
       this.probe('email', () => this.email()),
       this.probe('storage', () => this.storage()),
       this.probe('auditEvents', () => this.auditEventsCard()),

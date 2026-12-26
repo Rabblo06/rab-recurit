@@ -179,8 +179,14 @@ read -r -a QA_SPECS <<< "$(live_specs qa)"
 read -r -a SINGLE_SPECS <<< "$(live_specs single)"
 [ "${#CONSOLE_SPECS[@]}" -gt 0 ] && [ "${#QA_SPECS[@]}" -gt 0 ] && [ "${#SINGLE_SPECS[@]}" -gt 0 ] || { echo "[e2e-live] could not read live/live-specs.json"; exit 2; }
 # BUG-001: the single stack runs its specs once per browser project (one invocation each, so the auth pacing restarts with
-# the throttle window).
-SINGLE_PROJECTS=(single-chromium single-firefox single-webkit single-firefox-third-party-cookies-blocked)
+# the throttle window). Which projects: live/live-specs.json "singleProjects"[E2E_LIVE_BROWSERS]. all (the default):
+# Chromium, Firefox, WebKit and Firefox with third-party cookies blocked (main, nightly, before release, labelled PRs).
+# chromium: the Chromium project only (every other PR; owner decision 2026-12-24, plan section 6g). Anything else refuses.
+BROWSERS="${E2E_LIVE_BROWSERS:-all}"
+case "$BROWSERS" in chromium|all) ;; *) echo "[e2e-live] E2E_LIVE_BROWSERS must be chromium or all"; exit 2 ;; esac
+read -r -a SINGLE_PROJECTS <<< "$(node -e 'process.stdout.write(require(process.argv[1]).singleProjects[process.argv[2]].join(" "))' "$(win "$HERE")/live-specs.json" "$BROWSERS")"
+[ "${#SINGLE_PROJECTS[@]}" -gt 0 ] || { echo "[e2e-live] live/live-specs.json has no singleProjects.$BROWSERS"; exit 2; }
+echo "[e2e-live] browsers: $BROWSERS (single stack projects: ${SINGLE_PROJECTS[*]})"
 if [ "$#" -gt 0 ]; then # a subset, e.g. `run-live.sh smoke ui-corrections-live`
   want=" $* "; c=(); q=(); g=()
   for x in "${CONSOLE_SPECS[@]}"; do [[ "$want" == *" $x "* ]] && c+=("$x"); done

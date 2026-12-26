@@ -111,8 +111,13 @@ Rules built in (do not re-implement in a feature):
   push deactivate). On `error.isUncertainOutcome` (timeout, offline, 5xx)
   after clock-in/clock-out/accept/decline/`/shifts/request`: **reload the
   state, never resend.**
-- Use `options: .backgroundPoll` for automatic polling (sends
-  `X-Crewflow-Background: 1`, so polling does not keep an idle session alive).
+- Use `options: .backgroundPoll` for every automatic request (sends
+  `X-Crewflow-Background: 1`, so it does not keep an idle session alive):
+  timers, the refresh on returning from the background, push arrivals,
+  realtime events and reconnects, and re-reads those trigger (owner I1).
+  Pull-to-refresh, taps and opening a screen are the person's own reads and
+  are never marked. Refresh on resume only through `ResumeGate` (after a
+  real `.background`, never on `inactive → active`).
 - A response that arrives after sign-out/account switch throws
   `APIError.sessionChanged`; ignore it (the toast centre already does).
 - Date-times decode from ISO-8601 with or without fractional seconds. Payroll
@@ -302,6 +307,47 @@ shapes into `CrewflowTests/Fixtures/`).
 Server time: any running timer renders `serverNow − clockInAt` with
 `serverNow` from the API anchored to a monotonic clock — never device time
 (CLAUDE.md). Worked minutes are never computed on the client.
+
+## Venue Manager refresh cadence (owner M7, audit O1 + O3)
+
+One `VenueManagerStore` per identity. The **full refresh** (capabilities,
+shifts, venues, roles, offers, Sent Shifts with counts, directory total,
+report totals: 9+ requests) runs only on the first load, resume after real
+backgrounding, a push arrival or tap, a realtime reconnect after a drop,
+pull-to-refresh / Retry and after the Venue Manager's own changes.
+
+A **realtime event** refreshes only the areas it names
+(`VMRealtimeRefresh.areas`, `Core/Realtime/RealtimeClient.swift`), through
+`VenueManagerStore.applyRealtime` → `VMEventRefreshGate` (per area: the
+first refresh at once, then at most one more every 5 s, the trailing one
+never dropped) → `refresh(areas:)`. Area runs share the full refresh's
+single-flight queue (never overlap it, never dropped behind it) and are
+always background-flagged (owner I1). The person's own actions never pass
+through the gate.
+
+| Event type | Areas re-read |
+|---|---|
+| `offer.sent` / `accepted` / `declined` / `expired` / `rejected` | offers, Sent Shifts |
+| `offer.confirmed` / `offer.withdrawn` (a seat moves) | offers, Sent Shifts, shifts, reports |
+| `shift.updated` | shifts, Sent Shifts, reports |
+| `shift.cancelled` | shifts, Sent Shifts, reports, offers |
+| `shift_request.created` / `declined` / `approved` (a request is a shift row) | Sent Shifts, shifts |
+| `attendance.changed` (first clock-in sets `in_progress`) | reports, shifts |
+| unknown `offer.*` / `shift.*` / `shift_request.*` / `attendance.*` | every area (fail safe) |
+| `notification.created`, `payroll.record_changed`, others | nothing |
+
+Areas: **shifts** = `/shifts` (venue/role names re-read only when a shift
+names an id not seen yet); **offers** = `/offers`; **Sent Shifts** = first
+page (`limit=50`) of All with the tab counts, plus the first page of the
+tab on screen; **reports** = the two report totals, and `reportsRefreshedAt`
+makes a report list that is on screen re-read (background). Capabilities and
+the directory total are never event-driven.
+
+Polls: Sent Shifts reads the first page of its tab every 30 s ±20 % while on
+screen, **120 s while the realtime stream is connected** (`store.liveUpdates`,
+fed from `RealtimeClient.$status`; 204 / `REALTIME_ENABLED=false` keeps
+30 s). Teams (`VMTeamsView`) keeps 30 s: it reads its own shift report and no
+event re-reads it yet, so its event is not wired.
 
 ## Not implemented in this build (seams exist)
 

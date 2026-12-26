@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 
 import { secretFromOtpauth, totp, waitNextStep } from '../system/lib/totp';
 import { observeAuthCalls, paceAuth, paceSignedOutPageLoad, paceSignIn } from './support/live-pacing';
@@ -35,13 +35,37 @@ const SESSION_COOKIE = /^(__Host-)?crewflow_session$/;
 test.setTimeout(300_000);
 test.beforeEach(({ context }) => observeAuthCalls(context));
 
+/**
+ * BUG-018: each sign-in step (welcome, email, password) fades in (Login.tsx `stepVariants`, 200 ms, AnimatePresence
+ * mode="wait"). In Firefox, a click that landed while the email step was still fading in was lost now and then: four CI
+ * runs (51115810022, 51114173040, 51392453261 attempts 1 and 2) show Playwright reporting the Continue click done at about
+ * 25-40 % opacity, after which the page never reacted (no DOM change, no exit, the Password field never came). A Firefox
+ * diagnostic (40 fresh-context sign-ins, PR #477) saw every click that lands on a settled or later step reach the page as
+ * mousedown -> click -> submit, handled by the app; clicking 600 ms after the fill (no form-history dropdown in the way)
+ * never lost one. So act on a step the way a person does: once it is fully shown. `control` is the field or button the
+ * test is about to use; its step is the card's child that holds it. Shown = no animation left on the step and opacity 1.
+ * Waits on the real condition, never a fixed time; the assertions that follow are unchanged.
+ */
+async function stepShown(control: Locator): Promise<void> {
+  const step = control.locator('xpath=ancestor::div[parent::div[contains(concat(" ", normalize-space(@class), " "), " auth-form-card ")]]');
+  await expect
+    .poll(() => step.evaluate((el) => el.getAnimations().length === 0 && getComputedStyle(el).opacity === '1'), { timeout: 15_000 })
+    .toBe(true);
+}
+
 async function passwordStep(page: Page, email: string, password: string): Promise<void> {
   await paceSignedOutPageLoad();
   await page.goto('/login');
-  await page.getByRole('button', { name: 'Continue with email' }).click();
-  await page.getByLabel('Email').fill(email);
+  const start = page.getByRole('button', { name: 'Continue with email' });
+  await stepShown(start);
+  await start.click();
+  const emailField = page.getByLabel('Email');
+  await stepShown(emailField);
+  await emailField.fill(email);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
-  await page.getByLabel('Password', { exact: true }).fill(password);
+  const passwordField = page.getByLabel('Password', { exact: true });
+  await stepShown(passwordField);
+  await passwordField.fill(password);
   await paceSignIn();
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 }

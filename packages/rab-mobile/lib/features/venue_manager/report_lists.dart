@@ -89,15 +89,19 @@ class _ReportBucketListState extends State<ReportBucketList> {
     _reload();
   }
 
-  Future<void> _reload() async {
+  /// [background]: the re-read after a provider refresh (resume, realtime),
+  /// automatic traffic, as in [_HistoryContentState].
+  Future<void> _reload({bool background = false}) async {
     setState(() {
       _loading = true;
       _error = null;
     });
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReports(
+      final r = await provider.loadReports(
         widget.bucket,
         limit: _pageSize,
+        background: background,
       );
       if (!mounted) return;
       setState(() {
@@ -108,11 +112,12 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page = 1;
       });
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(e, fallback: 'Could not load reports.'),
-        );
-      }
+      // BUG-022: a revoked permission clears every Venue Manager list (and
+      // so this one), never only this list's own error line.
+      if (provider.permissionLost(e) || !mounted) return;
+      setState(
+        () => _error = userMessageFor(e, fallback: 'Could not load reports.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -121,8 +126,9 @@ class _ReportBucketListState extends State<ReportBucketList> {
   Future<void> _more() async {
     if (_loadingMore || _rows.length >= _total) return;
     setState(() => _loadingMore = true);
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReports(
+      final r = await provider.loadReports(
         widget.bucket,
         page: _page + 1,
         limit: _pageSize,
@@ -135,14 +141,14 @@ class _ReportBucketListState extends State<ReportBucketList> {
         _page++;
       });
     } catch (e) {
+      // BUG-022: a 403 is not a "load more" failure: every list goes.
+      if (provider.permissionLost(e) || !mounted) return;
       // The loaded rows stay usable; only "load more" failed.
-      if (mounted) {
-        ScheduleToast.showError(
-          context,
-          e,
-          fallback: 'Could not load more reports.',
-        );
-      }
+      ScheduleToast.showError(
+        context,
+        e,
+        fallback: 'Could not load more reports.',
+      );
     } finally {
       if (mounted) setState(() => _loadingMore = false);
     }
@@ -170,7 +176,7 @@ class _ReportBucketListState extends State<ReportBucketList> {
     } else if (refreshed != _seenRefresh) {
       _seenRefresh = refreshed;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _reload();
+        if (mounted) _reload(background: true);
       });
     }
     if (_loading && _rows.isEmpty) {
@@ -363,6 +369,10 @@ class _HistoryContentState extends State<_HistoryContent> {
         _loading = false;
       });
     } catch (e) {
+      // BUG-022: a revoked permission clears every Venue Manager list, even
+      // when a newer reload overtook this one or the screen was left (fail
+      // closed) and even with rows on screen (never kept after a 403).
+      if (provider.permissionLost(e)) return;
       if (!mounted || generation != _generation) return;
       final message = userMessageFor(
         e,

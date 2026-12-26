@@ -136,9 +136,14 @@ class SseFrame {
 ///     the buffer is dropped and parsing resumes clean — a single pathological
 ///     or malicious unbounded line can never grow memory without limit.
 class SseStreamParser {
-  SseStreamParser({this.maxBufferBytes = 64 * 1024});
+  SseStreamParser({this.maxBufferBytes = 64 * 1024, this.onComment});
 
   final int maxBufferBytes;
+
+  /// Called with the text of each comment line (`: reconnect` → `reconnect`),
+  /// trimmed. Comments are never frames; this only lets the caller notice the
+  /// server's planned-close marker (R3).
+  final void Function(String comment)? onComment;
   String _buffer = '';
 
   /// Returns every complete frame contained in [chunk], in order. Never
@@ -168,7 +173,11 @@ class SseStreamParser {
     String? event;
     String? id;
     for (final line in raw.split('\n')) {
-      if (line.isEmpty || line.startsWith(':')) continue; // blank/comment — ignore
+      if (line.isEmpty) continue;
+      if (line.startsWith(':')) {
+        onComment?.call(line.substring(1).trim()); // a comment is never an event
+        continue;
+      }
       if (line.startsWith('data:')) {
         dataLines.add(line.length > 5 && line[5] == ' ' ? line.substring(6) : line.substring(5));
       } else if (line.startsWith('event:')) {

@@ -24,9 +24,11 @@ import { reportPlatformAdminMfaOverride } from './engine/core-modules/environmen
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
 import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
+import { RealtimeConnectionRegistryService } from './engine/core-modules/realtime/realtime-connection-registry.service';
 import { assertOneAddressProduction, OneAddressInputs, sameSiteNoneOverrideActive } from './engine/core-modules/environment/one-address';
 import { authCookieSameSiteStartupWarning } from './engine/core-modules/auth/constants/cookie-attributes';
 import { clearBootRefusals, waitAfterBootRefusal } from './engine/utils/boot-refusal-backoff';
+import { cacheControlMiddleware } from './engine/core-modules/http-cache/cache-control.middleware';
 
 /** What a refusal must close before it waits (perf step 7: the back-off wait holds no database or Redis connection). */
 const opened: { app?: INestApplication; stopMonitoring?: () => void } = {};
@@ -136,7 +138,9 @@ async function bootstrap(): Promise<void> {
   // (each provider's onModuleDestroy). Without this Node exits immediately and drops in-flight requests and connections.
   // XR-09: in THAT order. Nest's own enableShutdownHooks() quits the Redis/queue clients first and closes HTTP last, so the
   // throttler answered 503 to every credential request during the stop window (engine/utils/http-first-shutdown.ts).
-  installHttpFirstShutdown(app);
+  // R3: the realtime streams end in staggered batches inside the drain, not all in one instant (no reconnect storm).
+  const realtimeRegistry = app.get(RealtimeConnectionRegistryService);
+  installHttpFirstShutdown(app, { closeStreams: (budgetMs) => realtimeRegistry.drainStreams(budgetMs) });
   releaseEarlyBootSignalGuard(); // the HTTP-first SIGTERM/SIGINT handling is now installed
 
   // SEC-03 / PHASE 11 EDGE-01: without `trust proxy`, Express ignores
@@ -161,6 +165,11 @@ async function bootstrap(): Promise<void> {
   // `login_history`'s IP column) additionally prefers Cloudflare's own
   // `CF-Connecting-IP` header over this resolution, but ONLY for a peer
   // this SAME predicate already trusts — never unconditionally.
+  // Owner H24: the Cache-Control of every response this API writes (no-store for the sensitive routes, errors and cookie
+  // responses; private, no-cache otherwise). Registered first, so it also covers what runs before AppModule's middleware
+  // (Nest's body parsers refusing a body, the CORS preflight answer below).
+  app.use(cacheControlMiddleware);
+
   app
     .getHttpAdapter()
     .getInstance()

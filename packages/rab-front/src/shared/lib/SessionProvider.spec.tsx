@@ -80,6 +80,8 @@ describe('SessionBootstrap', () => {
 
     setVisibility('visible');
     await waitFor(() => expect(mockBootstrapSession).toHaveBeenCalledTimes(2));
+    // Owner I1: the page load is the person's own; the visibility re-check is automatic (marked background).
+    expect(mockBootstrapSession.mock.calls).toEqual([[{ background: false }], [{ background: true }]]);
   });
 
   it('clears the session and redirects when a visibility-triggered revalidation finds the session has actually ended', async () => {

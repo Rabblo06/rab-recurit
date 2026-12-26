@@ -9,7 +9,7 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import {
-  PROVISIONER_CYCLE_DURATIONS_KEY,
+  WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
   WORKER_CYCLE_DURATIONS_KEY,
   WORKER_HEARTBEAT_KEY,
   WORKER_HEARTBEAT_TTL_SECONDS,
@@ -279,7 +279,7 @@ export class AdminQueuesService implements OnModuleDestroy {
           this.redis.client.get(WORKER_HEARTBEAT_KEY),
           this.redis.client.hgetall(WORKER_STATS_KEY),
           this.redis.client.hgetall(WORKER_CYCLE_DURATIONS_KEY),
-          this.redis.client.hgetall(PROVISIONER_CYCLE_DURATIONS_KEY),
+          this.redis.client.hgetall(WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY),
         ]),
         2_000,
       );

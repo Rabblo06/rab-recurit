@@ -35,15 +35,14 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * It WRITES fixture rows to `core.migrations` (as the bootstrap superuser) and always deletes them again in `finally`; its two
  * workspace fixtures are deleted completely in afterAll (and any leftover in beforeAll — removeCompatWorkspaces), so it
  * must run in band (CI does) — and is meant to run against a throwaway copy of the harness database (the Phase B
- * verification does). The provisioner cases need TEST_DATABASE_CREWFLOW_URL (the `crewflow` login; set by ci-worker and
- * the AI environments), and are skipped without it.
+ * verification does). (One-URL plan Stream 2: the provisioner process role and its cases were retired.) The
+ * crewflow-login read checks still use TEST_DATABASE_CREWFLOW_URL when it is set.
  */
 jest.setTimeout(180_000);
 
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const CREWFLOW_URL = process.env.TEST_DATABASE_CREWFLOW_URL?.trim();
-const itIfCrewflow = CREWFLOW_URL ? it : it.skip;
 
 const FUTURE = 'CompatFutureRollback9999999999999';
 /** Subdomain prefixes of this suite's workspace fixtures (c1 / c2). Every one of them is deleted again (see removeCompatWorkspaces). */
@@ -161,12 +160,6 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
     await expect(migrateRun('check')).resolves.toMatchObject({ pendingBefore: [] });
   });
 
-  itIfCrewflow('a current database: the provisioner gate passes as crewflow (and refuses crewflow_app)', async () => {
-    await expect(runDatabaseBootGates('provisioner', gateOptions(CREWFLOW_URL!))).resolves.toMatchObject({ role: 'crewflow', processName: 'provisioner' });
-    const wrongRole = await refusal(runDatabaseBootGates('provisioner', gateOptions(appUrl)));
-    expect(wrongRole.gate).toBe('role');
-  });
-
   it('(b1) a FUTURE ledger row (image rollback): API, Worker and CLI start with a warning; rab-migrate apply refuses, check warns', async () => {
     await withLedgerRow(FUTURE, 9999999999999, async () => {
       for (const [p, extra] of [
@@ -196,14 +189,6 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
     });
   });
 
-  itIfCrewflow('(b1) a FUTURE ledger row: the provisioner refuses to start', async () => {
-    await withLedgerRow(FUTURE, 9999999999999, async () => {
-      const error = await refusal(runDatabaseBootGates('provisioner', gateOptions(CREWFLOW_URL!)));
-      expect(error.gate).toBe('schema-compatibility');
-      expect(error.message).toMatch(new RegExp(`AHEAD of this code by 1 migration\\(s\\): ${FUTURE}`));
-    });
-  });
-
   it('(b2) an INTERLEAVED unknown ledger row: API, Worker, CLI and rab-migrate (both modes) refuse; a retired name is accepted', async () => {
     await withLedgerRow(INTERLEAVED, 1786000000001, async () => {
       for (const [p, extra] of [
@@ -230,12 +215,6 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
       } finally {
         await app.end();
       }
-    });
-  });
-
-  itIfCrewflow('(b2) an INTERLEAVED unknown ledger row: the provisioner refuses too', async () => {
-    await withLedgerRow(INTERLEAVED, 1786000000001, async () => {
-      expect((await refusal(runDatabaseBootGates('provisioner', gateOptions(CREWFLOW_URL!)))).gate).toBe('schema-compatibility');
     });
   });
 
@@ -411,7 +390,7 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
       expect(await postCheck()).toEqual(before);
     });
 
-    it('(c2) a READY workspace one module AHEAD: the API routes it (and does not scan the fleet at boot); the provisioner refuses to start', async () => {
+    it('(c2) a READY workspace one module AHEAD: the API routes it (and does not scan the fleet at boot); the rab-migrate post-check lists it', async () => {
       const before = await postCheck();
       await setModule(current, CODE_LEVEL + 1);
       try {
@@ -422,11 +401,6 @@ describeIfDb('schema-version compatibility gates (integration, disposable test d
         expect(aheadNow.count).toBe(finding(before, 'workspace-ahead').count + 1);
         expectListed(aheadNow, `${current.id}@${CODE_LEVEL + 1}`);
         expect(without(problems, 'workspace-ahead')).toEqual(without(before, 'workspace-ahead'));
-        if (CREWFLOW_URL) {
-          const error = await refusal(runDatabaseBootGates('provisioner', gateOptions(CREWFLOW_URL)));
-          expect(error.gate).toBe('schema-compatibility');
-          expect(error.message).toMatch(new RegExp(`above this code's module ${CODE_LEVEL}: ${current.id}@${CODE_LEVEL + 1}`));
-        }
       } finally {
         await restoreModule(current);
       }
