@@ -893,6 +893,7 @@ owner|table|index_field_metadata|crewflow
 owner|table|index_metadata|crewflow
 owner|table|job_offer|crewflow
 owner|table|job_role|crewflow
+owner|table|logic_function|crewflow
 owner|table|login_handoff|rab_secure_owner
 owner|table|login_history|rab_secure_owner
 owner|table|manager_profile|crewflow
@@ -1010,6 +1011,7 @@ rls|index_field_metadata|enable=true|force=true
 rls|index_metadata|enable=true|force=true
 rls|job_offer|enable=true|force=true
 rls|job_role|enable=true|force=true
+rls|logic_function|enable=true|force=true
 rls|login_handoff|enable=true|force=true
 rls|login_history|enable=true|force=true
 rls|manager_profile|enable=true|force=true
@@ -1165,6 +1167,8 @@ table|job_offer|crewflow_app|S,I,U,D
 table|job_offer|crewflow|S,I,U,D,T,R,G
 table|job_role|crewflow_app|S,I,U,D
 table|job_role|crewflow|S,I,U,D,T,R,G
+table|logic_function|crewflow_app|S
+table|logic_function|crewflow|S,I,U,D,T,R,G
 table|login_handoff|crewflow_app|
 table|login_handoff|crewflow|
 table|login_history|crewflow_app|S,I,U,D
