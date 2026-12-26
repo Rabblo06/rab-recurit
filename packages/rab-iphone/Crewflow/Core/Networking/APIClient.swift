@@ -501,7 +501,10 @@ public final class APIClient: @unchecked Sendable {
     ) async throws -> Data {
         // `generation` is captured once per call; the 401 replay reuses it so
         // it can never run under an identity that replaced this one meanwhile.
-        let bearer = tokens.accessToken()
+        // The two pre-session answers carry their challenge token, never the
+        // stored account's bearer (#505 re-review item 2).
+        let sessionless = Self.isSessionlessAnswer(path)
+        let bearer = sessionless ? nil : tokens.accessToken()
         if let required = options.requiredSessionUserId, tokens.sessionUserId() != required {
             throw APIError.sessionChanged
         }
@@ -514,7 +517,6 @@ public final class APIClient: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: name)
         }
         let started = Date()
-        let sessionless = Self.isSessionlessAnswer(path)
         let result = try await transport(request, timeout: options.timeout, via: sessionless ? sessionlessSession : nil)
         let status = result.response.statusCode
         let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)

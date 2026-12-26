@@ -68,6 +68,12 @@ public final class SessionCoordinator: ObservableObject {
     private var unlocked = false
     private var started = false
     private var loginPending = false
+    /// Which sign-in attempt last wrote the stored pair (`finishSignIn` is the
+    /// only writer here). A failed or superseded attempt wipes the pair only
+    /// while it is still the last writer. Token VALUES are not enough: a 401
+    /// on `/auth/me` refreshes and rewrites them under the same attempt
+    /// (#505/#501 re-review item 1).
+    private var tokenWriter: UInt64 = 0
     private var logoutPending = false
     private var biometricPending = false
     private var verifyPending = false
@@ -233,15 +239,16 @@ public final class SessionCoordinator: ObservableObject {
     /// Shared by the password sign-in and the second-factor verification.
     private func finishSignIn(_ response: LoginResponse, captured: UInt64) async throws -> SignInOutcome {
         guard captured == epoch else { return .superseded }
-        var tokensWritten = false
+        var myWrite: UInt64?
         do {
             try api.storeTokens(accessToken: response.accessToken, refreshToken: response.refreshToken)
-            tokensWritten = true
+            tokenWriter &+= 1
+            myWrite = tokenWriter
             let current = try await api.get("/auth/me", as: CurrentUser.self)
             guard captured == epoch else {
                 // Superseded by a logout/another login while in flight. Wipe
                 // only OUR tokens: a newer sign-in may have stored its own.
-                if tokens.accessToken() == response.accessToken { await api.endSession() }
+                await wipeIfStillOurs(myWrite)
                 return .superseded
             }
             user = current
@@ -256,9 +263,18 @@ public final class SessionCoordinator: ObservableObject {
             await afterFreshCredentialAuth(epoch: captured)
             return .signedIn
         } catch {
-            if tokensWritten, tokens.accessToken() == response.accessToken { await api.endSession() }
+            await wipeIfStillOurs(myWrite)
             throw error
         }
+    }
+
+    /// Ends the local session only if `write` is still the last sign-in to
+    /// store tokens and something is still stored (a logout meanwhile already
+    /// wiped them; ending again could disturb a newer sign-in in flight).
+    private func wipeIfStillOurs(_ write: UInt64?) async {
+        guard let write, write == tokenWriter else { return }
+        guard tokens.accessToken() != nil || tokens.refreshToken() != nil else { return }
+        await api.endSession()
     }
 
     private func handle(_ interruption: SignInInterruption, email: String, captured: UInt64) async -> SignInOutcome {

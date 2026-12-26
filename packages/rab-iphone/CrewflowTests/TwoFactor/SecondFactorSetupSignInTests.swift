@@ -463,7 +463,8 @@ final class SecondFactorSetupSignInTests: XCTestCase {
         verify: @escaping () -> StubResponse = { .fixture("auth_login") },
         me: @escaping (Int) -> StubResponse = { _ in .fixture("auth_me_staff") },
         meArrived: XCTestExpectation? = nil,
-        release: DispatchSemaphore? = nil
+        release: DispatchSemaphore? = nil,
+        refresh: @escaping () -> StubResponse = { .json(401, #"{"statusCode":401}"#) }
     ) {
         let loginCount = SetupCallCounter()
         let meCount = SetupCallCounter()
@@ -475,7 +476,7 @@ final class SecondFactorSetupSignInTests: XCTestCase {
             case "/rest/v1/auth/mfa/challenge/verify": return verify()
             case "/rest/v1/auth/mfa/challenge/cancel": return .empty(204)
             case "/rest/v1/auth/logout": return .empty(204)
-            case "/rest/v1/auth/refresh": return .json(401, #"{"statusCode":401}"#)
+            case "/rest/v1/auth/refresh": return refresh()
             case "/rest/v1/auth/me":
                 let n = meCount.next()
                 if n == 1, let release {
@@ -547,6 +548,103 @@ final class SecondFactorSetupSignInTests: XCTestCase {
         XCTAssertEqual(tokens.refreshToken(), "refresh-token-B")
         XCTAssertEqual(session.phase, .authenticated)
         XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"], "only the dropped session is revoked")
+    }
+
+    // MARK: Focused re-review of #505/#501
+
+    /// Item 1: a 401 on `/auth/me` refreshes and rewrites the pair under the
+    /// same attempt, so comparing token values would keep the new, live pair.
+    func testARefreshDuringTheAccountLoadNeverLeavesTokensAfterAFailedSignIn() async throws {
+        directBackend(
+            logins: [.json(409, verifyChallenge)],
+            me: { n in n == 1 ? .json(401, #"{"statusCode":401}"#) : .json(500, #"{"message":"Internal server error"}"#) },
+            refresh: { .fixture("auth_refresh") }
+        )
+        let (session, tokens, biometricStore) = makeSession()
+        try await signIn(session)
+
+        let result = await session.verifySecondFactor(code: "123456", method: .authenticatorCode)
+
+        guard case .failed = result else { return XCTFail("expected a failure, got \(result)") }
+        XCTAssertEqual(server.requests(to: "/auth/refresh").count, 1, "the pair really was rewritten")
+        XCTAssertEqual(server.requests(to: "/auth/me").count, 2)
+        assertNothingStored(tokens, biometricStore)
+        XCTAssertFalse(logouts.isEmpty, "the dropped session is revoked")
+    }
+
+    /// Item 3: the catch-branch guard. A late OLD `/auth/me` that fails after
+    /// a newer sign-in stored its own tokens leaves those tokens alone.
+    func testALateFailedAccountLoadNeverWipesANewerSignInsTokens() async throws {
+        let arrived = expectation(description: "the first /auth/me reached the server")
+        let release = DispatchSemaphore(value: 0)
+        let newer = #"{"accessToken":"access-token-B","refreshToken":"refresh-token-B","mustResetPassword":false}"#
+        directBackend(
+            logins: [.json(409, verifyChallenge), .json(200, newer)],
+            me: { n in n == 1 ? .json(500, #"{"message":"Internal server error"}"#) : .fixture("auth_me_staff") },
+            meArrived: arrived,
+            release: release
+        )
+        let (session, tokens, _) = makeSession()
+        try await signIn(session)
+
+        let old = Task { await session.verifySecondFactor(code: "123456", method: .authenticatorCode) }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.cancelSecondFactor()
+        let again = try await session.login(email: "sam.staff@example.com", password: "correct horse")
+        XCTAssertEqual(again, .signedIn)
+        release.signal()
+        _ = await old.value
+
+        XCTAssertEqual(tokens.accessToken(), "access-token-B", "the newer sign-in's tokens survive")
+        XCTAssertEqual(tokens.refreshToken(), "refresh-token-B")
+        XCTAssertEqual(session.phase, .authenticated)
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"], "only the dropped session is revoked")
+    }
+
+    /// Item 3: the old-expiry case on verify. An earlier stored session ending
+    /// in the background while a code is with the server never drops the answer.
+    func testAnOldSessionsExpiryDuringVerifyStillSignsIn() async throws {
+        let arrived = expectation(description: "verify reached the server")
+        let release = DispatchSemaphore(value: 0)
+        backend(login: verifyChallenge, verify: { _ in
+            arrived.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return .fixture("auth_login")
+        })
+        let (session, tokens, _) = makeSession()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        try await signIn(session)
+
+        let inFlight = Task { await session.verifySecondFactor(code: "123456", method: .authenticatorCode) }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.api.endSession() // e.g. the OLD session's refresh was rejected in the background
+        release.signal()
+        let result = await inFlight.value
+
+        XCTAssertEqual(result, .signedIn, "never silence: the answer is kept")
+        XCTAssertEqual(tokens.accessToken(), "access-token-1")
+        XCTAssertEqual(session.phase, .authenticated)
+    }
+
+    /// Item 2: the two pre-session answers carry the challenge token only,
+    /// never the stored account's bearer.
+    func testVerifyAndConfirmNeverCarryTheStoredBearer() async throws {
+        backend(login: verifyChallenge)
+        let (session, tokens, _) = makeSession()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        try await signIn(session)
+        _ = await session.verifySecondFactor(code: "123456", method: .authenticatorCode)
+        let verify = try XCTUnwrap(server.requests(to: "/auth/mfa/challenge/verify").first)
+        XCTAssertNil(verify.bearer)
+
+        server.reset()
+        sessionStore = InMemorySecureStore()
+        backend()
+        let (setup, setupTokens, _) = makeSession()
+        try setupTokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        try await toHeldCodes(setup)
+        let confirm = try XCTUnwrap(server.requests(to: "/auth/mfa/challenge/enrolment/confirm").first)
+        XCTAssertNil(confirm.bearer)
     }
 
     // MARK: #505 review L2: an old session's expiry never loses a new answer
