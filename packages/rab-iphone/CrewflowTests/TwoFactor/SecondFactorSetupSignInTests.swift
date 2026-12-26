@@ -56,7 +56,7 @@ final class SecondFactorSetupSignInTests: XCTestCase {
         logout: @escaping (Int) -> StubResponse = { _ in .empty(204) },
         refresh: @escaping () -> StubResponse = { .json(401, #"{"statusCode":401}"#) }
     ) {
-        let logoutCount = Counter()
+        let logoutCount = SetupCallCounter()
         server.setHandler { request in
             switch request.url!.path {
             case "/rest/v1/auth/login": return .json(409, login)
@@ -134,7 +134,7 @@ final class SecondFactorSetupSignInTests: XCTestCase {
     }
 
     func testAWrongFirstCodeKeepsTheStep() async throws {
-        let confirms = Counter()
+        let confirms = SetupCallCounter()
         backend(confirm: { _ in confirms.next() == 1 ? .json(401, codeInvalid) : .json(200, confirmed) })
         let (session, tokens, biometricStore) = makeSession()
         try await signIn(session)
@@ -456,7 +456,7 @@ final class SecondFactorSetupSignInTests: XCTestCase {
 }
 
 /// Thread-safe call counter for the stub handler (it runs off the main actor).
-private final class Counter: @unchecked Sendable {
+private final class SetupCallCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
     func next() -> Int {
