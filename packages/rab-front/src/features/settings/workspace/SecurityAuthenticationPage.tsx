@@ -6,6 +6,7 @@ import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { FormSkeleton } from '../../../shared/components/LoadingState';
 import { useFeedbackMutation } from '../../../shared/hooks/useFeedbackMutation';
 import { MFA_STATUS_KEY } from '../../auth/mfa/mfaApi';
+import { openOrganisationDetailDrawer } from '../admin-panel/OrganisationDetailHost';
 import ManagedByPlatformAdminNotice from './ManagedByPlatformAdminNotice';
 
 interface ProviderState {
@@ -79,7 +80,11 @@ export default function SecurityAuthenticationPage() {
   const { data: me } = useQuery({
     queryKey: ['me'],
     queryFn: async () =>
-      (await api.get<{ isPlatformAdmin?: boolean }>('/auth/me')).data,
+      (
+        await api.get<{ isPlatformAdmin?: boolean; organisationId?: string }>(
+          '/auth/me',
+        )
+      ).data,
     staleTime: 5 * 60 * 1000,
     enabled: typeof data?.twoFactorRequired === 'boolean' && !canChange,
   });
@@ -131,6 +136,11 @@ export default function SecurityAuthenticationPage() {
   const hasRequirement = typeof data.twoFactorRequired === 'boolean';
   const required = data.twoFactorRequired === true;
   const isPlatformAdmin = me?.isPlatformAdmin === true;
+  // The organisation this session is signed in to (from the server); used only to open its admin page.
+  const adminOrganisationId =
+    typeof me?.organisationId === 'string' && me.organisationId
+      ? me.organisationId
+      : null;
   const busy = saveRequirement.busy;
 
   return (
@@ -207,7 +217,15 @@ export default function SecurityAuthenticationPage() {
                   {isPlatformAdmin && (
                     <>
                       {' '}
-                      <Link to="/settings/admin">
+                      {/* Admin Panel, then this organisation's page (the drawer the shell hosts). The admin panel's own
+                          guard and the server still decide; this only saves the search. */}
+                      <Link
+                        to="/settings/admin"
+                        onClick={() => {
+                          if (adminOrganisationId)
+                            openOrganisationDetailDrawer(adminOrganisationId);
+                        }}
+                      >
                         Change this in the admin panel
                       </Link>
                     </>

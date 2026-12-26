@@ -101,14 +101,14 @@ describe('Require two-factor authentication (owner 2026-12-26, like Twenty)', ()
   });
 
   /** C5 (12-26): the tenant route is CEO-only; a platform admin changes it in Admin Panel → Organisations. */
-  it('gives a platform admin the read-only row and a link to the admin panel, never the switch', async () => {
+  it('gives a platform admin the read-only row and a link to this organisation in the admin panel, never the switch', async () => {
     serve(
       {
         ...PROVIDERS,
         twoFactorRequired: false,
         canChangeTwoFactorRequirement: false,
       },
-      { isPlatformAdmin: true, roles: ['MANAGER'] },
+      { isPlatformAdmin: true, roles: ['MANAGER'], organisationId: 'org-7' },
     );
     mount();
 
@@ -122,6 +122,14 @@ describe('Require two-factor authentication (owner 2026-12-26, like Twenty)', ()
     expect(screen.queryByRole('switch')).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(patch).not.toHaveBeenCalled();
+
+    // C5: the link opens that organisation's admin page (the shell's organisation drawer), not just the panel.
+    const opened: unknown[] = [];
+    const onOpen = (e: Event) => opened.push((e as CustomEvent).detail);
+    document.addEventListener('open-admin-organisation', onOpen);
+    fireEvent.click(link);
+    document.removeEventListener('open-admin-organisation', onOpen);
+    expect(opened).toEqual([{ id: 'org-7' }]);
   });
 
   it('does not ask who the caller is when the server already offers the CEO the switch', async () => {
