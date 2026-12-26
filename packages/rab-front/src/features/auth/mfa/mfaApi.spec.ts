@@ -142,6 +142,42 @@ it('the three self-service calls opt out of the global step-up prompt (the dialo
   ]);
 });
 
+describe('disableTwoFactor (owner H67 (2a): the server says whether this session ended)', () => {
+  it('204 (no body) → still signed in', async () => {
+    post.mockResolvedValueOnce({ status: 204, data: undefined });
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: false,
+    });
+    post.mockResolvedValueOnce(undefined);
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: false,
+    });
+  });
+
+  it('200 { signedOut: true } → signed out (every session revoked, this one included)', async () => {
+    post.mockResolvedValueOnce({ status: 200, data: { signedOut: true } });
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: true,
+    });
+  });
+
+  it('only a literal true counts: "true", 1 or false are the 204 case', async () => {
+    for (const signedOut of ['true', 1, false, null]) {
+      post.mockResolvedValueOnce({ status: 200, data: { signedOut } });
+      await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+        signedOut: false,
+      });
+    }
+  });
+
+  it('an older server’s refusal (403 MFA_REQUIRED_BY_POLICY) still rejects, with its own copy', async () => {
+    const refusal = httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' });
+    post.mockRejectedValueOnce(refusal);
+    await expect(disableTwoFactor({ code: '123456' })).rejects.toBe(refusal);
+    expect(mfaErrorMessage(refusal, 'x')).toMatch(/can’t be turned off/);
+  });
+});
+
 describe('confirmSettingsEnrolment', () => {
   it('a wrong code (400 MFA_CODE_INVALID) rejects once, through the normal error path, with no retry', async () => {
     post.mockRejectedValueOnce(httpError(400, { code: 'MFA_CODE_INVALID' }));

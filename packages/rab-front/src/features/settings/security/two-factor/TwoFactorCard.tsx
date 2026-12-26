@@ -25,8 +25,9 @@ function lowCodesMessage(remaining: number): string {
 /**
  * The design's two-factor card (states off / on / low). Every value is the server's `GET /auth/mfa`: On/Off, "Enabled
  * on" (`enabledAt`, en-GB), "N of T remaining" (T only when the server sends `recoveryCodesTotal`), the low-codes
- * warning (≤ LOW_RECOVERY_CODES). Enforced accounts (dormant while enforcement is off) get no "Turn off"; a deployment
- * with enrolment disabled gets a disabled "Turn on 2FA" with the reason.
+ * warning (≤ LOW_RECOVERY_CODES). Enforced accounts keep "Turn off" too (owner H67 (2a), like Twenty): its dialog warns
+ * that it signs the person out everywhere. A deployment with enrolment disabled gets a disabled "Turn on 2FA" with the
+ * reason.
  */
 export default function TwoFactorCard({
   status,
@@ -150,11 +151,9 @@ export default function TwoFactorCard({
             >
               Get new recovery codes
             </button>
-            {!status.enforced && (
-              <button type="button" className="acs-link" onClick={onTurnOff}>
-                Turn off two-factor authentication
-              </button>
-            )}
+            <button type="button" className="acs-link" onClick={onTurnOff}>
+              Turn off two-factor authentication
+            </button>
           </div>
         </>
       ) : (

@@ -1,3 +1,4 @@
+import { clearSessionAndRedirect } from '../../../../shared/api';
 import { toast } from '../../../../shared/lib/toast';
 import {
   disableTwoFactor,
@@ -18,6 +19,12 @@ import { useFactorChangeProof } from './useFactorChangeProof';
  * "Turn off two-factor authentication?" (design state `disable`): identity + a current code or a recovery code →
  * `POST /auth/mfa/disable`. Only after the server's 204 is the page's status re-read and the dialog closed with a
  * success toast; the server ends the account's other sessions and leaves no secret or recovery code behind.
+ *
+ * When the organisation requires two-factor (`status.enforced`), turning it off is allowed, like Twenty (owner H67
+ * (2a); Twenty `DeleteTwoFactorAuthenticationMethod.tsx:76-81`): the dialog warns first that it signs the person out
+ * everywhere, and on the server's 200 `{ signedOut: true }` (every session of the account revoked, this one included)
+ * it leaves the app for the sign-in page at once, where set-up is asked for again. The decision is the server's answer,
+ * never `status.enforced` alone: a stale status can't keep a revoked session on screen, or sign out a kept one.
  */
 export default function TurnOffDialog({
   status,
@@ -44,8 +51,15 @@ export default function TurnOffDialog({
   async function submit(): Promise<void> {
     // The status re-read runs INSIDE the guarded request: "Turn off 2FA" stays disabled ("Turning off…") until the card
     // already shows the server's answer, so it can't be pressed a second time (which would answer MFA_NOT_ENABLED).
-    const result = await proof.run(disableTwoFactor, () => onDisabled());
+    // Signed out: no status re-read (it would only 401); the whole page goes to /login.
+    const result = await proof.run(disableTwoFactor, (answer) =>
+      answer.signedOut ? undefined : onDisabled(),
+    );
     if (!result.ok) return;
+    if (result.value.signedOut) {
+      clearSessionAndRedirect();
+      return;
+    }
     toast.success('Two-factor authentication is off.');
     onClose();
   }
@@ -59,7 +73,9 @@ export default function TurnOffDialog({
       icon="lock"
       title="Turn off two-factor authentication?"
       description={
-        usesPassword(status)
+        status.enforced
+          ? 'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.'
+          : usesPassword(status)
           ? 'Your password will be the only step needed to sign in. You can turn 2FA on again at any time.'
           : `Signing in with ${providers.length ? providers.join(' or ') : 'your provider'} will be the only step needed. You can turn 2FA on again at any time.`
       }
@@ -111,7 +127,9 @@ export default function TurnOffDialog({
         </Notice>
       )}
       <Notice tone="warning">
-        Your existing authenticator and recovery codes will stop working.
+        {status.enforced
+          ? 'Your existing authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.'
+          : 'Your existing authenticator and recovery codes will stop working.'}
       </Notice>
     </SecurityModal>
   );

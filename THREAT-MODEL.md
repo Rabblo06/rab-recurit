@@ -15978,3 +15978,32 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — Web: turning off your own two-factor while the organisation requires it signs you out everywhere (owner H67 (2a), "same as Twenty"; branch tw-fe/h67-turn-off-web; client only, no SQL)
+
+- **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
+  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (warning, then sign-out) and `TwoFactorCard.tsx`
+  ("Turn off" no longer hidden while enforced). The server side (revoke every session, this one included, and answer
+  200 `{ signedOut: true }`) is tw-be's; this entry covers the screens only.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`
+  (enforced → `signOut()`), `:103-110` (the warning copy). Twenty's sign-out there is client-side only; Crewflow's
+  server revokes every session of the account, so it is stricter (a second device or a copied token is also ended).
+- **Actor → action → consequence considered:**
+  - *A member of an organisation that requires two-factor turns it off to dodge the rule:* allowed (owner H67 (2a)). The
+    server ends every session, this one included; the next sign-in answers 409 `enroll`, so the member cannot use the app
+    again without setting two-factor up. The dialog says so before the request.
+  - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
+    recovery code; step-up unchanged until H64), and the result is a sign-out, not continued access.
+  - *A stale page status (enforcement switched on or off after the page loaded):* the screen follows the server's answer
+    only. Only a literal `signedOut: true` leaves the app; a 204 keeps the session. A revoked session the client failed
+    to notice still gets 401 on its next request (the existing `clearSessionAndRedirect` path), so a malformed body can
+    never keep a revoked session usable.
+  - *An older server that still refuses (403 `MFA_REQUIRED_BY_POLICY`):* shown as the refusal inside the dialog; no
+    sign-out, nothing changes.
+- **Fail closed:** on `signedOut: true` the page does not re-read its status (that would only 401); it marks the session
+  unauthenticated and goes to `/login` at once. Errors (wrong code, wrong password, rate limit) never sign out.
+- **Tests:** `mfaApi.spec.ts` (204 and no body → not signed out; 200 `{ signedOut: true }` → signed out; `"true"`, 1,
+  false, null → not signed out; the older refusal still rejects). `SecurityPage.spec.tsx` (enforced card offers "Turn
+  off"; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no status re-read, no success
+  toast; a 204 while enforced keeps the session; `signedOut: true` with a non-enforced cached status still signs out; a
+  wrong code and the older refusal never sign out).
