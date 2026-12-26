@@ -1,14 +1,19 @@
 import { EnvironmentService } from '../../environment/environment.service';
 import { TenantContextService } from '../../tenant/tenant-context.service';
+import { OrganisationTwoFactorRequirementStore, PendingOrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
 import { LoginSecondFactorPolicyService, SecondFactorSubject } from './login-second-factor-policy.service';
 
-function policyWith(flags: Record<string, unknown>, facts: { totpEnabled: boolean; isInitialManager: boolean }) {
+/** The pending store (TW-2 not migrated yet) — every organisation reads "not required". */
+const pendingStore = new PendingOrganisationTwoFactorRequirementStore();
+const switchStore = (value: boolean): OrganisationTwoFactorRequirementStore => ({ read: jest.fn(async () => value), write: jest.fn() });
+
+function policyWith(flags: Record<string, unknown>, facts: { totpEnabled: boolean; isInitialManager: boolean }, store: OrganisationTwoFactorRequirementStore = pendingStore) {
   const env = { get: (key: string) => flags[key] ?? (key === 'AUTH_MFA_MOBILE_POLICY' ? 'exempt' : false) } as unknown as EnvironmentService;
   const manager = {
     query: jest.fn(async (sql: string) => (sql.includes('totp_enabled') ? [{ totp_enabled: facts.totpEnabled }] : facts.isInitialManager ? [{ '?column?': 1 }] : [])),
   };
   const tenant = { runInTenantContext: jest.fn(async (_ctx: unknown, run: (m: typeof manager) => unknown) => run(manager)) } as unknown as TenantContextService;
-  return new LoginSecondFactorPolicyService(env, tenant);
+  return new LoginSecondFactorPolicyService(env, tenant, store);
 }
 
 const subject = (over: Partial<SecondFactorSubject> = {}): SecondFactorSubject => ({
@@ -71,7 +76,7 @@ describe('LoginSecondFactorPolicyService (wave 4)', () => {
   it('fails closed: a DB error on a staff mobile sign-in propagates (it used to skip the lookup and answer none)', async () => {
     const env = { get: (key: string) => (key === 'AUTH_MFA_MOBILE_POLICY' ? 'exempt' : false) } as unknown as EnvironmentService;
     const tenant = { runInTenantContext: async () => { throw new Error('db down'); } } as unknown as TenantContextService;
-    await expect(new LoginSecondFactorPolicyService(env, tenant).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).rejects.toThrow('db down');
+    await expect(new LoginSecondFactorPolicyService(env, tenant, pendingStore).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).rejects.toThrow('db down');
   });
 
   it.each([
@@ -103,6 +108,63 @@ describe('LoginSecondFactorPolicyService (wave 4)', () => {
   it('fails closed: an account invisible in its own tenant context is an error, never "none"', async () => {
     const env = { get: () => false } as unknown as EnvironmentService;
     const tenant = { runInTenantContext: async (_c: unknown, run: (m: { query: () => Promise<unknown[]> }) => unknown) => run({ query: async () => [] }) } as unknown as TenantContextService;
-    await expect(new LoginSecondFactorPolicyService(env, tenant).requirementFor(subject())).rejects.toThrow();
+    await expect(new LoginSecondFactorPolicyService(env, tenant, pendingStore).requirementFor(subject())).rejects.toThrow();
+  });
+
+  describe("PR 4: the organisation's \"Require two-factor\" switch (OR-ed with the env flags)", () => {
+    const none = { totpEnabled: false, isInitialManager: false };
+
+    it("the PENDING store (TW-2 not migrated) never reads as required: 'none' and not enforced for every role, flags off", async () => {
+      for (const who of [subject(), subject({ roles: ['ceo'] }), subject({ roles: [], isPlatformAdmin: true }), subject({ roles: ['staff'], applicationTarget: 'staff_app' })]) {
+        const policy = policyWith({}, none);
+        expect(await policy.requirementFor(who)).toBe('none');
+        expect(await policy.isEnforced(who)).toBe(false);
+      }
+      expect(await pendingStore.read()).toBe(false);
+    });
+
+    it("switch on → an un-enrolled web member gets 'enroll' and is enforced (cannot turn MFA off)", async () => {
+      for (const roles of [['manager'], ['ceo'], ['org_admin'], ['custom_ops'], ['staff']]) {
+        const policy = policyWith({}, none, switchStore(true));
+        expect(await policy.requirementFor(subject({ roles }))).toBe('enroll');
+        expect(await policy.isEnforced(subject({ roles }))).toBe(true);
+      }
+    });
+
+    it("switch on and already enrolled → 'verify'", async () => {
+      expect(await policyWith({}, { totpEnabled: true, isInitialManager: false }, switchStore(true)).requirementFor(subject())).toBe('verify');
+    });
+
+    it("switch off → 'none'; the env flags still apply on their own (OR, until their retirement PR)", async () => {
+      expect(await policyWith({}, none, switchStore(false)).requirementFor(subject())).toBe('none');
+      expect(await policyWith({ AUTH_MFA_ENFORCE_OTHER_WEB_USERS: true }, none, switchStore(false)).requirementFor(subject())).toBe('enroll');
+    });
+
+    it("the mobile-workforce exemption still suppresses only 'enroll' (H67 O2): staff on the staff app, switch on → 'none'", async () => {
+      expect(await policyWith({}, none, switchStore(true)).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).toBe('none');
+      expect(await policyWith({ AUTH_MFA_MOBILE_POLICY: 'require' }, none, switchStore(true)).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).toBe('enroll');
+      // A higher tier on a mobile target is never exempt.
+      expect(await policyWith({}, none, switchStore(true)).requirementFor(subject({ roles: ['manager'], applicationTarget: 'staff_app' }))).toBe('enroll');
+    });
+
+    it('the switch is read for the subject organisation, in its own tenant context', async () => {
+      const store = switchStore(true);
+      await policyWith({}, none, store).requirementFor(subject({ organisationId: 'org-x' }));
+      expect(store.read).toHaveBeenCalledWith(expect.anything(), 'org-x');
+    });
+
+    it('enrolmentCouldFollowFactorRemoval: a superset — the switch OR any env flag, whatever the roles', async () => {
+      const manager = {} as never;
+      expect(await policyWith({}, none).enrolmentCouldFollowFactorRemoval(manager, 'o')).toEqual({ organisationRequiresTwoFactor: false, enrolmentCouldFollow: false });
+      expect(await policyWith({}, none, switchStore(true)).enrolmentCouldFollowFactorRemoval(manager, 'o')).toEqual({ organisationRequiresTwoFactor: true, enrolmentCouldFollow: true });
+      for (const flag of ['AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER', 'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS']) {
+        expect(await policyWith({ [flag]: true }, none).enrolmentCouldFollowFactorRemoval(manager, 'o')).toEqual({ organisationRequiresTwoFactor: false, enrolmentCouldFollow: true });
+      }
+    });
+
+    it('fails closed: a store error propagates (no session on an unknown requirement)', async () => {
+      const failing: OrganisationTwoFactorRequirementStore = { read: jest.fn(async () => { throw new Error('store down'); }), write: jest.fn() };
+      await expect(policyWith({}, none, failing).requirementFor(subject())).rejects.toThrow('store down');
+    });
   });
 });

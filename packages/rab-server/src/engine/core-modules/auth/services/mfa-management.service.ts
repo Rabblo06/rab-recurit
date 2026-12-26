@@ -8,6 +8,7 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RECOVERY_CODE_COUNT } from '../mfa/recovery-codes';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
+import { IssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
 import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
@@ -89,6 +90,7 @@ export class MfaManagementService {
     private readonly limiter: LoginAttemptLimiterService,
     private readonly notices: MfaSecurityNoticeService,
     private readonly reauth: OidcReauthService,
+    private readonly issuedCodes: IssuedRecoveryCodeStore,
   ) {}
 
   async status(ctx: AuthContext): Promise<MfaStatus> {
@@ -171,6 +173,8 @@ export class MfaManagementService {
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
+      // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
+      await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
       await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method } });
       await this.endOtherSessions(manager, ctx, 'mfa_disabled');
       return this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'disabled');
@@ -216,6 +220,7 @@ export class MfaManagementService {
         if (!state) return { kind: 'not_found' as const };
         if (!state.totpEnabled) return { kind: 'not_enabled' as const };
         if (!(await this.factors.disable(manager, targetUserId))) return { kind: 'not_enabled' as const };
+        await this.issuedCodes.revokeAllForUser(manager, targetUserId);
         const [, count] = await manager.query<[unknown[], number]>(
           `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'mfa_reset_by_admin', security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`,
           [targetUserId],

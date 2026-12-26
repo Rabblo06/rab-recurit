@@ -7,11 +7,13 @@ import { PlatformAdminGuard } from '../../../guards/platform-admin.guard';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 import { AdminMfaResetDto, MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
+import { IssueRecoveryCodeDto } from '../dto/two-factor.dto';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
 import { MobileApplication } from '../guards/mobile-application.decorator';
 import { MfaManagementService } from '../services/mfa-management.service';
 import { StepUpReauthService } from '../services/step-up-reauth.service';
+import { IssuedRecoveryCodeService } from '../two-factor/issued-recovery-code.service';
 
 const MFA_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 
@@ -102,7 +104,10 @@ export class MfaController {
 @Controller('rest/v1/admin/users')
 @UseGuards(JwtAuthGuard, PlatformAdminGuard)
 export class MfaAdminController {
-  constructor(private readonly mfa: MfaManagementService) {}
+  constructor(
+    private readonly mfa: MfaManagementService,
+    private readonly issuedRecoveryCodes: IssuedRecoveryCodeService,
+  ) {}
 
   @Post(':userId/mfa/reset')
   @HttpCode(HttpStatus.OK)
@@ -112,11 +117,32 @@ export class MfaAdminController {
     try {
       return await this.mfa.adminReset(ctx, userId, { reason: dto.reason, currentPassword: dto.currentPassword, code: dto.code });
     } catch (error) {
-      if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
-        const body = error.getResponse() as { retryAfter?: number };
-        if (body.retryAfter) response.setHeader('Retry-After', body.retryAfter);
-      }
+      setRetryAfter(error, response);
       throw error;
     }
+  }
+
+  /**
+   * Admin sign-in like Twenty, PR 4 (API contract 7.4b): a platform administrator issues a member a one-time recovery
+   * code (1 hour, shown once). Every rule is in `IssuedRecoveryCodeService.issueAsPlatformAdmin`.
+   */
+  @Post(':userId/two-factor/recovery-code')
+  @HttpCode(HttpStatus.OK)
+  @Throttle(MFA_THROTTLE)
+  @RateLimitRequired()
+  async issueRecoveryCode(@AuthUser() ctx: AuthContext, @Param('userId', ParseUUIDPipe) userId: string, @Body() _dto: IssueRecoveryCodeDto, @Res({ passthrough: true }) response: Response) {
+    try {
+      return await this.issuedRecoveryCodes.issueAsPlatformAdmin(ctx, userId);
+    } catch (error) {
+      setRetryAfter(error, response);
+      throw error;
+    }
+  }
+}
+
+function setRetryAfter(error: unknown, response: Response): void {
+  if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
+    const body = error.getResponse() as { retryAfter?: number };
+    if (body.retryAfter) response.setHeader('Retry-After', body.retryAfter);
   }
 }

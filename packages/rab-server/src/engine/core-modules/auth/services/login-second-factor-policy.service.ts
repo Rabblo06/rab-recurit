@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
 
 import { EnvironmentService } from '../../environment/environment.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { ApplicationTarget, mobileWorkforceOnly } from '../application-access';
+import { OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
 
 export type SecondFactorRequirement = 'none' | 'verify' | 'enroll';
 
@@ -46,6 +48,13 @@ const MOBILE_TARGETS: ReadonlySet<ApplicationTarget> = new Set(['staff_app', 've
  *    kept: every higher tier (CEO, Initial Manager, other manager tiers, custom roles, platform admins) gets exactly the
  *    web requirement on mobile, so choosing a mobile target never lets them skip anything.
  *
+ * Admin sign-in like Twenty, PR 4 (Twenty `isTwoFactorAuthenticationEnforced`, two-factor-authentication.service.ts:86-108):
+ * the organisation's own "Require two-factor" switch (`OrganisationTwoFactorRequirementStore`, SQL draft TW-2) is a
+ * fifth enforcement class, `organisation_setting`. It is OR-ed with the four AUTH_MFA_ENFORCE_* env flags, which stay
+ * (all default off) until their retirement PR (rows 2 and 3, H43). Until the TW-2 migration lands, the pending store
+ * reads false for every organisation, so the behaviour is unchanged. The mobile-workforce exemption below applies to
+ * it exactly as to the env flags (until H67 O2), and like them it can only ask for `enroll`, never skip `verify`.
+ *
  * Consulted at exactly one point: `AuthService.completeLogin`, after every access gate and before any session,
  * login_history success row, audit event or provider link exists. A non-'none' answer turns the sign-in into a
  * single-use challenge (`MfaChallengeService`) and issues nothing. A database error propagates (fail closed: no session) —
@@ -56,6 +65,7 @@ export class LoginSecondFactorPolicyService {
   constructor(
     private readonly env: EnvironmentService,
     private readonly tenantContext: TenantContextService,
+    private readonly organisationRequirement: OrganisationTwoFactorRequirementStore,
   ) {}
 
   async requirementFor(subject: SecondFactorSubject): Promise<SecondFactorRequirement> {
@@ -70,7 +80,7 @@ export class LoginSecondFactorPolicyService {
     ) {
       return 'none';
     }
-    return this.enforcedClasses(subject, facts.isInitialManager).length > 0 ? 'enroll' : 'none';
+    return facts.organisationRequiresTwoFactor || this.enforcedClasses(subject, facts.isInitialManager).length > 0 ? 'enroll' : 'none';
   }
 
   /** The enforced classes an identity falls into right now (used for the requirement and for the settings page). */
@@ -87,14 +97,34 @@ export class LoginSecondFactorPolicyService {
   /** Whether enrolment is required for this identity (no factor needed to know that). */
   async isEnforced(subject: Omit<SecondFactorSubject, 'applicationTarget'>): Promise<boolean> {
     const facts = await this.loadFacts(subject);
-    return this.enforcedClasses(subject, facts.isInitialManager).length > 0;
+    return facts.organisationRequiresTwoFactor || this.enforcedClasses(subject, facts.isInitialManager).length > 0;
+  }
+
+  /**
+   * The redeem path of an issued recovery code turns the factor OFF and then re-runs `requirementFor`. Before anything
+   * is consumed it must know whether that re-run COULD answer `enroll`, so a mobile client without `mfa-enrol` is
+   * refused while the code is still unused (lead review of #507, item 3). Deliberately a superset of the real answer:
+   * true when the organisation requires two-factor OR any AUTH_MFA_ENFORCE_* flag is on, whatever the person's roles
+   * or the mobile exemption (refusing an old build too often only says "update the app"; too rarely would strand the
+   * member with no factor and no session). Runs in the caller's transaction, bound to the member's organisation.
+   */
+  async enrolmentCouldFollowFactorRemoval(manager: EntityManager, organisationId: string): Promise<{ organisationRequiresTwoFactor: boolean; enrolmentCouldFollow: boolean }> {
+    const organisationRequiresTwoFactor = await this.organisationRequirement.read(manager, organisationId);
+    const anyEnvFlag =
+      this.env.get('AUTH_MFA_ENFORCE_PLATFORM_ADMIN') === true ||
+      this.env.get('AUTH_MFA_ENFORCE_ORGANISATION_OWNER') === true ||
+      this.env.get('AUTH_MFA_ENFORCE_INITIAL_MANAGER') === true ||
+      this.env.get('AUTH_MFA_ENFORCE_OTHER_WEB_USERS') === true;
+    return { organisationRequiresTwoFactor, enrolmentCouldFollow: organisationRequiresTwoFactor || anyEnvFlag };
   }
 
   /**
    * `totp_enabled` is a column `crewflow_app` may read (only the secret itself is column-revoked); the Initial Manager
    * flag is the same query `PayrollCalendarService.isInitialManager` uses. Both run under the user's OWN tenant context.
    */
-  private async loadFacts(subject: Pick<SecondFactorSubject, 'userId' | 'organisationId' | 'workspaceId'>): Promise<{ totpEnabled: boolean; isInitialManager: boolean }> {
+  private async loadFacts(
+    subject: Pick<SecondFactorSubject, 'userId' | 'organisationId' | 'workspaceId'>,
+  ): Promise<{ totpEnabled: boolean; isInitialManager: boolean; organisationRequiresTwoFactor: boolean }> {
     const ctx: AuthContext = { organisationId: subject.organisationId, workspaceId: subject.workspaceId ?? null, userId: subject.userId, role: '' };
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const [user] = await manager.query<Array<{ totp_enabled: boolean }>>('SELECT totp_enabled FROM core."user" WHERE id = $1', [subject.userId]);
@@ -103,7 +133,8 @@ export class LoginSecondFactorPolicyService {
         `SELECT 1 FROM core.manager_profile WHERE user_id = $1 AND organisation_id = $2 AND type = 'internal' AND is_initial_manager AND superseded_at IS NULL`,
         [subject.userId, subject.organisationId],
       );
-      return { totpEnabled: user.totp_enabled === true, isInitialManager: initial.length > 0 };
+      const organisationRequiresTwoFactor = await this.organisationRequirement.read(manager, subject.organisationId);
+      return { totpEnabled: user.totp_enabled === true, isInitialManager: initial.length > 0, organisationRequiresTwoFactor };
     });
   }
 }

@@ -143,6 +143,12 @@ export class OrganisationAuthProvidersService implements OnApplicationBootstrap 
     actor: Pick<AuthContext, 'userId' | 'inspectedBy' | 'organisationId' | 'workspaceId' | 'sessionId'>,
     targetOrganisationId: string,
     patch: Partial<OrganisationAuthProviderFlags>,
+    /**
+     * PR 4: another organisation-security write (the platform administrator's "Require two-factor" switch) to run in
+     * THIS transaction, after the lockout check and before the audit, so both changes commit or neither does. It does
+     * its own checks; it cannot skip any of the ones above.
+     */
+    alsoInTransaction?: (manager: EntityManager) => Promise<void>,
   ): Promise<OrganisationAuthProviderFlags> {
     if (actor.inspectedBy) throw new ForbiddenException('This action is unavailable while inspecting another user.');
     // Lane D (M10-2, closes W6X trade-off 2): changing an organisation's sign-in methods (incl. turning password sign-in
@@ -184,6 +190,7 @@ export class OrganisationAuthProvidersService implements OnApplicationBootstrap 
         current.passwordAuthEnabled && !next.passwordAuthEnabled
           ? await this.passwordSessions.revokeForPasswordSignInDisabled(manager, ctx, targetOrganisationId)
           : 0;
+      if (alsoInTransaction) await alsoInTransaction(manager);
       await this.auditService.record(manager, ctx, AuditAction.ORGANISATION_AUTH_PROVIDERS_UPDATED, {
         entityType: 'organisation',
         entityId: targetOrganisationId,

@@ -46,6 +46,10 @@ import { MaintenanceModeGuard } from './guards/maintenance-mode.guard';
 import { MustResetPasswordGuard } from './guards/must-reset-password.guard';
 import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guard';
 
+import { IssuedRecoveryCodeService } from './two-factor/issued-recovery-code.service';
+import { OrganisationTwoFactorRequirementService } from './two-factor/organisation-two-factor-requirement.service';
+import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, PendingIssuedRecoveryCodeStore, PendingOrganisationTwoFactorRequirementStore } from './two-factor/two-factor-stores';
+
 @Module({
   // No default secret/options here — AccessTokenService passes its purpose key
   // (keyring kid, or the HKDF-derived default) explicitly on every sign()/verify()
@@ -93,6 +97,12 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     // Account security step 1
     MfaSecurityNoticeService,
     OidcReauthService,
+    // Admin sign-in like Twenty, PR 4. The PENDING stores stay wired until the TW-2/TW-3/TW-5 migrations (owner, H68):
+    // the switch reads "not required", no issued code exists, and every write answers 503.
+    { provide: OrganisationTwoFactorRequirementStore, useClass: PendingOrganisationTwoFactorRequirementStore },
+    { provide: IssuedRecoveryCodeStore, useClass: PendingIssuedRecoveryCodeStore },
+    OrganisationTwoFactorRequirementService,
+    IssuedRecoveryCodeService,
   ],
   exports: [
     // Wave 4 lane MFA: LoginHandoffModule issues the workspace-host session through the same AuthService.
@@ -122,6 +132,9 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     // a request's hot path) instead of opening a second connection. See that provider's own doc
     // comment for why its timeout/retry shape differs from BullMQ's/the throttler's own client.
     AuthCacheRedisClientProvider,
+    // PR 4: the identity module's workspace / admin settings and the membership module's CEO route use these.
+    OrganisationTwoFactorRequirementService,
+    IssuedRecoveryCodeService,
   ],
 })
 export class AuthModule {}

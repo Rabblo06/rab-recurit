@@ -5,6 +5,7 @@ import {
   renderBulkNotificationEmail,
   renderPasswordResetEmail,
   renderPasswordUpdatedEmail,
+  renderMfaSecurityNoticeEmail,
   renderWelcomeEmail,
 } from './templates';
 
@@ -159,6 +160,27 @@ describe('production email rendering', () => {
       const result = renderBulkNotificationEmail({ subject: 'Rota <update>', message: hostile });
       expect(result.text).toBe(hostile);
       expect(result.subject).toBe('Rota <update>');
+    });
+  });
+
+  // Admin sign-in like Twenty, PR 4: the notice a member gets when an issued one-time recovery code signed them in.
+  describe('issued recovery code used notice', () => {
+    it('says what happened and what to do, and carries no code, no issuer and no link', () => {
+      const result = renderMfaSecurityNoticeEmail({ firstName: 'Test', kind: 'issued_recovery_code_used' });
+      expect(result.subject).toBe('A one-time recovery code was used to sign in to your Crewflow account');
+      expect(result.text).toContain('Hello Test,');
+      expect(result.text).toContain('A one-time recovery code from your administrator was used to sign in.');
+      expect(result.text).toContain('Two-factor authentication was turned off and your other devices were signed out.');
+      expect(result.text).toContain('Set it up again in Settings → Security.');
+      expect(result.text).toContain("If this wasn't you, contact your administrator.");
+      for (const body of [result.subject, result.html, result.text]) {
+        // No recovery code (XXXX-XXXX-XXXX-XXXX in any case), no 6-digit code, no link, no issuer name or address.
+        expect(body).not.toMatch(/[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}/i);
+        expect(body).not.toMatch(/\b\d{6}\b/);
+        expect(body).not.toMatch(/https?:\/\/|<a\s/i);
+        expect(body).not.toMatch(/@/);
+        expect(body).not.toMatch(/issued by|platform administrator|\bCEO\b/i);
+      }
     });
   });
 });
