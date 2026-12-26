@@ -15921,6 +15921,380 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
 
+## 2026-12-25 — Settings → Apps and personal logic functions ("New function"); branch feat/apps-logic-functions; SQL with the lead for review (be-core); permission rule OWNER-PENDING
+
+- **Surface (this entry is being completed as the backend lanes merge in):**
+  - Web: `features/settings/apps/**` (Apps pages, the logic-function editor). The settings sidebar gets one Apps link.
+    Workspace AI → Tools gets a "New Tool" link to `/settings/apps/custom/functions/new?from=ai`.
+  - REST (be-core): `GET/POST /rest/v1/logic-functions`, `GET/PATCH/DELETE /rest/v1/logic-functions/:id`,
+    `GET /rest/v1/apps{,/standard,/custom}`.
+  - REST (be-exec): the draft and saved test runs.
+  - Interpreter (be-runner): a small expression language. It never uses eval, Function, vm, child_process, fs,
+    network or env.
+- **Permission rule (OWNER-PENDING, built to it meanwhile):**
+  - a function is private to its owner; nobody else lists, opens, edits, tests or runs it, and another person's id
+    answers 404;
+  - the AI gates 1–6 apply to its use as an AI tool;
+  - every run re-checks the permission flag of the read lookup it uses, server-side, at run time, never at save time;
+  - no new permission flag.
+- **Client controls (none of them is a security control; the server repeats each one):**
+  - Nothing is created on load. A draft is saved only on Save, and the create/update body maps the declared fields
+    explicitly. It never carries `organisationId`, an owner or a status. Mocked e2e asserts the exact key set.
+  - Update and delete send `expectedVersion`. Delete also sends `confirm: true`.
+  - Guided lookups are offered only from the person's current permitted read tools (`GET /ai/capabilities`). Being
+    offered one is not a grant.
+  - Runner failures and output render as plain text only. An e2e test sends `<b>` in a failure message and asserts that
+    no element is created.
+  - Demo-only query parameters (`role`, `viewAs`) are never forwarded to the API (e2e asserts it). They confer nothing
+    in the real app.
+  - A malformed function id (not a UUID, or extra path segments) shows the same "does not exist, or it is not one of
+    yours" page without a request. A server 404 shows the same page, so the two cases look the same.
+- **Tests so far:**
+  - `LogicFunctionEditor.spec.tsx`: no create on load, Cancel with and without edits, name / duplicate / timeout
+    refused before any request, only the declared fields sent, the not-available state.
+  - `AppsPage.spec.tsx`: Installed, the functions list, hidden functions, malformed paths.
+  - `AiSettingsU4.spec.tsx` (+2): New Tool only when a read tool is held.
+  - `rab-e2e-testing/web/apps/apps-logic-functions.spec.ts` (mocked API): the sidebar order, New function never
+    underlined in any state, exact body keys, Cancel, timeout, plain-text runner failure, no demo parameters sent,
+    New Tool → Guided.
+  - The server abuse cases (another owner's id → 404; a revoked flag → the run is refused; no tenant context → zero
+    rows; mass-assignment → 400) are added with the backend merges.
+
+## 2026-12-25 — Settings → Apps and New function: private logic-function storage, CRUD and the Apps inventory (owner prompt docs/plans/apps/CREWFLOW_APPS_NEW_FUNCTION_PROMPT.md; branch feat/apps-be-core; SQL pending owner review in plan-docs/apps-fn-SQL-DRAFT.md)
+
+- **What:** the new tenant table `core.logic_function` (migration LogicFunctionSchema1786724600000), with
+  `GET/POST /rest/v1/logic-functions` and `GET/PATCH/DELETE /rest/v1/logic-functions/:id` (owner-only CRUD,
+  optimistic version, confirmed soft delete). It also adds `GET /rest/v1/apps`, `/apps/standard` and `/apps/custom`
+  (counts and lists of the caller's resources). Storage only: nothing here executes a function. Only the AI tool trigger
+  exists (`is_tool`; owner decision 2026-12-25 12:50). HTTP, Cron, Database event and Workflow action are "Coming soon":
+  any `triggers` setting is refused with a 400 and nothing is stored. The AI tool's `tool_input_schema` is DERIVED on
+  the server from the parsed program on every save, and a client-sent `toolInputSchema` or `aiTool` is a 400. `source`
+  is never evaluated as JavaScript (be-runner owns the expression interpreter). Read, write and run access are separate
+  policy classes behind one uniform-404 guard. An unknown or missing policy fails closed.
+- **Actor → action → consequence covered:**
+  - another member of the same workspace (even a CEO) lists, reads, counts, searches, updates or deletes someone's
+    function → 404 / zero rows / zero count. RLS on organisation + workspace + owner, the same predicate in every WHERE,
+    and the service re-reads only the actor's rows;
+  - another workspace or organisation → the same;
+  - with no tenant context bound → zero rows and refused writes;
+  - a restricted role, a missing `ai.use`, a non-eligible user (not the CEO or current Initial Manager), the AI switch
+    off at the platform or org, an inspection session or a missing workspace → 404 `LOGIC_FUNCTION_NOT_AVAILABLE`
+    (uniform, so it does not confirm the feature or the row). This is checked by the guard AND in the service, inside
+    the same transaction (`ai.use` re-read from the DB plus `core.ai_actor_eligible()`), and by the RLS INSERT and
+    UPDATE WITH CHECK (`core.ai_actor_eligible()`). A role revoked mid-session takes effect on the next request;
+  - a body carrying `organisationId`, `workspaceId`, `ownerUserId`, `id`, `version`, `status`, `deletedAt` or
+    `createdAt` → 400 (`forbidNonWhitelisted`). Fields are mapped explicitly and never spread;
+  - a timeout of 0, 901, 1.5, null or a string → 400 `LOGIC_FUNCTION_TIMEOUT_INVALID`, also on a direct service call;
+    the DB CHECK enforces 1..900 too;
+  - an oversized or malformed source or guided spec, a source that does not parse (with line and column), more than 10
+    or badly named tool parameters, a control character or lone surrogate, or an unknown nested key → 400. The DB
+    CHECKs bound the source to 16,000 bytes and the guided spec and tool input schema to 8 KiB, and check the schema's
+    shape;
+  - a removed owner, or one who lost AI eligibility → their functions stop running and leave the AI tools on the next
+    request (`core.ai_actor_eligible()` in the port's run and tool-list SQL, the API gates and the write policies). The
+    rows are KEPT for audit;
+  - concurrent creates racing past the 50-per-owner limit → serialised by a per-owner transaction advisory lock;
+  - more functions with AI tool on than one chat turn offers (20; `AI_MAX_CUSTOM_TOOLS_PER_TURN`), so a 21st would be
+    saved but never offered → turning AI tool on for a 21st function, on create or update, is a 409
+    `LOGIC_FUNCTION_TOOL_LIMIT`. It is checked in the service, inside the save's own transaction, under the same per-owner
+    advisory lock. The total stays 50 (`logic-function.service.spec.ts`, AI tool limit);
+  - a stale save → 409 VERSION_CONFLICT;
+  - a duplicate name → 409 NAME_TAKEN (live rows only);
+  - moving a row to another owner, workspace or organisation → 42501 permission denied. This comes from the column
+    grant on crewflow_app, and from the BEFORE UPDATE grant-parity trigger under the owner login. The RLS WITH CHECK
+    backs both up. There is no DELETE grant or policy for the runtime. Under the owner login (which inherits crewflow's
+    DELETE and TRUNCATE), the per-STATEMENT BEFORE DELETE and BEFORE TRUNCATE parity triggers refuse both with 42501,
+    even when RLS leaves no row. Without them, TRUNCATE would wipe every tenant's rows, because RLS never filters it;
+  - a hard delete of the owner user or of the workspace → refused while a function row exists (FKs ON DELETE RESTRICT;
+    retention: never delete automatically);
+  - the Apps inventory never counts another user's private functions. Permission flags and roles need `ROLE_VIEW` in
+    the same transaction, otherwise `not_permitted`. AI skill and tool counts go through the existing AI gates.
+    Views, view fields, page layouts and page-layout tabs are reported as `not_in_crewflow`; no count is invented.
+- **Audit:** `logic_function.created` / `updated` / `deleted` (be-core) and `tested` / `executed` (be-exec). Each row
+  holds the actor, workspace, function id, version, outcome (and the changed field names on update), and never the
+  source, name, description, inputs or outputs. The five actions are classified NOT_SHIPPED; the frozen outbox list
+  is unchanged.
+- **Owner decisions (2026-12-25 12:50, docs/OWNER-QUEUE.md):**
+  - permissions as built: private to the owner, the existing Workspace AI access, and no new flag;
+  - retention: soft-deleted rows and a removed owner's rows are kept for audit, with no purge job;
+  - limits: 50 per owner and 20 writes per minute.
+- **Residual (recorded, not a trade-off):** dead rows don't count toward the 50-per-owner limit, so one owner can grow
+  them (at most about 33 KB each) at the write throttle's pace.
+- **Security trade-offs:** none. The earlier "no grant-parity trigger" trade-off is withdrawn: the migration attaches
+  `_logic_function_grant_parity_update` (per row, with an allow-list), plus `_delete` and `_truncate` (per statement,
+  at the levels the canonical `grant-parity-guard-sql.ts` generates).
+- **SQL:** one new migration:
+  - a precondition that refuses to run without the parity guard;
+  - the table, with 9 CHECKs and RESTRICT FKs;
+  - 3 indexes;
+  - owner crewflow;
+  - the 3 parity triggers;
+  - ENABLE + FORCE RLS and 3 policies;
+  - column-level grants;
+  - a post-condition.
+
+  No existing object changed. Revision 2 is pending the owner's review.
+- **Tests:**
+  - `logic-function.service.spec.ts`, `logic-function-access.spec.ts`, `logic-function-validation.spec.ts`,
+    `logic-function.repository.spec.ts`, `logic-function-migration.spec.ts` and `apps-inventory.service.spec.ts`
+    (unit, mocks): the denials above;
+  - `logic-function-rls.integration.spec.ts` (real PostgreSQL, owner-login cluster), which checks:
+    - zero rows without context, for another member, for the same owner bound to another workspace and for another
+      organisation;
+    - no owner move (permission denied);
+    - no DELETE;
+    - the CHECKs;
+    - the RESTRICT FKs and the parity trigger pair;
+    - a user who loses eligibility keeps the row and can read it at table level, but cannot insert or update, and the
+      port's findOwned and listAiTools return nothing.
+- **Review (security-reviewer, 2026-12-25):** 0 Critical / High / Medium. Low items fixed:
+  - validation problems are capped at 20, and unknown nested keys give one problem on the parent without echoing the
+    key;
+  - unpaired surrogates are refused (they would be a jsonb 500);
+  - only a 42501 on `logic_function` maps to the 404;
+  - the changed-field diff is key-order independent.
+
+  The retention question it raised is now decided by the owner (keep records).
+
+## 2026-12-25 — Apps / New function, lane be-runner: the logic-function runner parses and interprets, it never executes code (branch feat/apps-be-runner; server only, no SQL, no DB, no new route)
+
+- **What:** `packages/rab-server/src/modules/logic-function/runner/**` is a tokenizer, a recursive-descent parser and
+  an allow-list tree-walking interpreter for the demo's expression language. The language has typed JSON inputs,
+  `const` bindings with destructuring, templates, arithmetic, comparisons, `?:`, `&&`/`||`/`??`, and at most one
+  `crewflow.read("<lookup>", arg)` call. Lane be-exec uses it through one Nest provider
+  (`LogicFunctionRunnerService`, exported by `LogicFunctionRunnerModule`). The contract is `runner/runner.contract.ts`.
+  Its only data access is the `ReadPort` that be-exec implements per run, bound to the verified actor and organisation.
+- **Actor → action → consequence considered:**
+  - A function owner (or a prompt-injected model filling tool arguments) writes source that tries to run code, such as
+    `eval`, `Function`, `import()`, `require`, `process.env`, `globalThis`, `new`, method calls, inner functions or
+    loops. → It is refused at parse time. Names it does not declare are unknown variables, and every other construct
+    is refused with a message that names it. The interpreter has no node for any of these, and a source-scan test
+    keeps eval, Function, vm, child_process, workers, fs, network and process out of the runner sources.
+  - The owner tries prototype pollution or prototype reads, such as `p.__proto__`, `p["constructor"]`, a dynamic key
+    from the input, `{"__proto__":…}` in the input JSON, `{ __proto__: x }` literals, or destructuring. → Static
+    forms are refused at parse time. A dynamic key is refused at run time with FORBIDDEN_PROPERTY. Input keys are
+    refused, and lookup-result keys are dropped. Values are null-prototype records the runner built, and only own data
+    properties are read, so accessors are refused and never invoked. Tests assert `Object.prototype` stays clean.
+  - The owner submits resource-exhaustion input: huge source, huge or deep JSON, string or structure doubling, long
+    expressions, or a lookup that never answers. → Each is bounded and gets its own code: SOURCE_TOO_LARGE (8,000 B),
+    INPUT_TOO_LARGE (8,000 B), INPUT_TOO_DEEP (16, scanned before JSON.parse), TOO_COMPLEX (220 nodes),
+    TOO_DEEP (64), STEP_LIMIT, VALUE_TOO_LARGE / OUTPUT_TOO_LARGE (32,000 B), and TIMEOUT / ABORTED (internal wall
+    time plus the caller's AbortSignal, checked on every step and raced against pending lookups; evaluation yields to
+    the event loop every 500 steps so a caller's timer fires even during pure computation). Overrides are
+    clamped to `HARD_LIMITS`, so a caller cannot loosen them.
+  - A member uses a function to read data their role does not allow. → The runner trusts no saved state: `describe`
+    and `read` are called on every run, and be-exec must re-check current permissions in both. "Unknown" and
+    "forbidden" both return READ_NOT_PERMITTED, so existence is not disclosed. Arguments must be declared parameters
+    and are type-checked. A result must be an object or a list of objects, and is projected to the lookup's declared
+    field allow-list at any depth before the
+    function sees it. A malformed spec or outcome fails closed (READ_FAILED).
+  - A read-port error or a bug leaks internals (stack, paths, connection strings) to the owner. → Any non-runner
+    error becomes INTERNAL with fixed text. A port's error message is never used. Runner messages are additionally
+    masked (paths, credential URLs, JWT, bearer and long tokens) and capped at 300 characters. `auditSummary` carries
+    counters and the error code only, never input, output, messages or lookup data.
+  - The owner silently mixes money and plain numbers, or forces rounding. → Lookup fields declared as pence become
+    integer-pence money values (`@rab/shared` money.ts). Only money ± money, money × whole number and money-to-money
+    comparisons are allowed. Division, remainder and fractional factors are refused (MONEY_ERROR), because they need a
+    rounding rule. **Flagged assumption:** no rounding rule is invented here.
+- **Not in this lane:** authentication, permission checks, rate per actor and concurrency per organisation, audit rows
+  (be-exec), storage and ownership (be-core), and escaping on render (front end).
+- **Residual:** the runner trusts be-exec to pass plain objects. A server-side `Proxy` would run its traps during the
+  copy, but user JSON from the request body is always plain. The demo's limited language means an owner cannot write
+  loops, which is deliberate.
+- **SQL:** none.
+- **Tests:** `runner/__tests__/runner-parse.spec.ts` (accepted forms, each unsupported construct named, signature,
+  names, crewflow.read rules, forbidden properties, every parse limit), `runner-evaluate.spec.ts` (acceptance
+  `{"hours":8,"rate":14}` → 112, demo parity, semantics, read-port arguments, projection, refusals and malformed
+  ports, money, prototype pollution, input, value, output and step limits, wall time, caller timeout, abort while
+  pending, abort mid-run, pre-aborted), `runner-security.spec.ts` (source scan and import allow-list, seeded property
+  tests, redaction, the single Nest provider).
+
+## 2026-12-25 — Apps / New function, be-exec: Test runs, the ReadPort, throttle and concurrency, audit, and saved functions as owner-private AI tools (branch feat/apps-be-exec; no SQL; module not yet wired into AppModule / WorkerModule)
+
+- **What it adds:** `POST rest/v1/logic-functions/test` (an unsaved draft) and `POST rest/v1/logic-functions/:id/test` (the caller's own saved function). It also lets a saved function with AI tool enabled be offered in chat as `fn_<name>`, **to its owner only**. The code is under `modules/logic-function/execution/**`. A small hook goes in `modules/ai` (`AiToolRegistry.registerCustomToolSource` / `readLookup`, `AiCustomToolSource`, `AiAccessService.assertFunctionRunAllowed`).
+- **Layers:**
+  1. `JwtAuthGuard`, then `LogicFunctionRunGuard`: every AI gate (Inspect, `ai.use`, a workspace, CEO or current Initial Manager eligibility, the platform and organisation switches) answers the uniform 404 `LOGIC_FUNCTION_NOT_AVAILABLE`. `PermissionGuard(ai.use)` and `RequireWorkspaceGuard` follow as a backstop.
+  2. In the service, `LogicFunctionRunService.gate` re-reads every gate from PostgreSQL on **every** run. The session is re-checked read-only. This covers an editor that is already open and a saved AI tool on its next call.
+  3. A saved function is loaded fresh by id through be-core's owner-scoped port in the caller's tenant context, with a second check in code on organisation, workspace, owner and `deletedAt`.
+  4. RLS (be-core's table, plus every domain table a lookup reads).
+  5. Each lookup re-checks its own permission flag in a read-only transaction, and the domain `assistant*` service re-checks it again (layer 2 of that domain).
+- **Actor → action → consequence considered:**
+  - Another member, organisation or workspace, an unknown id, or a malformed id calls `:id/test`: the same 404, and nothing runs. The id is not parsed as a UUID, so there is no 400 that would tell the cases apart.
+  - A role, `ai.use`, an eligibility or an AI switch is revoked while an editor is open, or between two chat calls: the next run is refused (404 on HTTP, `denied` in chat). A chat revocation aborts the turn.
+  - A lookup flag is removed between runs: `READ_NOT_PERMITTED`, with no domain call.
+  - A field outside the declaration: never returned. The allowlist is the declared fields intersected with the tool's `outputKeys`. A denylisted key refuses the whole result, and text is masked.
+  - A tool is disabled, deleted, renamed or saved again mid-turn: `unknown_tool`, the same as an unknown name. The registry has no cache. The catalogue is rebuilt each turn, and `invoke` reloads the function by id and compares version and name.
+  - The model sends hostile arguments: a strict outer parse, then the strict saved schema, then the saved schema again inside the source. Forbidden identity, status and SQL keys make a tool unofferable.
+    - Before any parse, the registry checks the arguments without recursion: at most 8 levels deep (the run's input depth) and a size that fits the 2 KB argument limit. Both parses run inside a try, so extreme nesting or a parse that throws gets the normal `invalid_input` refusal and is audited. It never reaches the SDK as a RangeError (`ai-tool-registry-custom.spec.ts`, extreme argument nesting).
+  - A tool name collides with a built-in or meta tool: never offered. Built-in definitions stay frozen.
+  - Owner-written names and descriptions reach the prompt: one line, `\p{Cf}`, control characters and `<>` stripped, masked and bounded. Only the owner ever sees their own tool, so this is self-injection at worst.
+  - Flooding runs: 10 per user and 30 per organisation per minute (the existing atomic token bucket), plus an in-flight lease of 2 per actor and 5 per organisation (a Redis ZSET using server time, members expire after 35 s, so a crashed run cannot leak a slot).
+    - A limiter fault fails closed with 503.
+    - The lease never reads `RAB_DISABLE_RATE_LIMIT`.
+    - Nothing is ever flushed or scanned.
+  - A long-running function: the function's 1..900 s is capped at **30 s** on the server, enforced with an AbortController. Client disconnect and chat-turn abort both cancel the run and release its slot.
+    - A run stopped during a lookup answers at once, but its slot is released only after the database read it started has finished or failed. The read is bounded by the 5 s statement_timeout, and the 35 s lease TTL is the backstop. So an aborted run cannot free its slot while its query still holds a connection (`logic-function-executor.service.spec.ts`, timeout during a lookup).
+  - Oversized input or output: 8 KB input, depth 8, 16 KB output, 16 000 B source (the runner's hard ceiling).
+- **Audit:** `logic_function.tested` and `logic_function.executed` record actor, workspace, function id, version, outcome, trigger and duration, and nothing else: no source, inputs, outputs or model text. A successful run whose audit row fails to write is **withheld** and returned as INTERNAL. Chat calls also write `ai.tool_called` / `ai.tool_denied` with the fixed tool label `custom_function` and the function id. The owner's private function name is never stored. This also covers an `execute_tool` call that names a `fn_*` tool not bound to this turn: that row used to store the raw name, and a member's Timeline (`AuditService.listForUser`) shows it to another manager.
+- **Manual triggers are inert:** the module registers only the two Test routes. There is no schedule, listener, queue processor or other verb (`__tests__/static/logic-function-execution-inert-triggers.spec.ts`).
+- **Disclosure:** unlike Twenty's tool registry, a refusal never names the missing permission flag.
+- **Flagged, not decided here:**
+  - payroll lookups are excluded from the ReadPort;
+  - the 30 s server cap;
+  - a guided run with no date reads "today";
+  - a name filter sees at most the 25 rows the tool returns for the window.
+- **Residual:**
+  - The runner implementation (be-runner) and the repository and table (be-core) are not in this branch. Their step limits, parse safety and owner predicate are reviewed in their lanes.
+  - `LogicFunctionExecutionModule.register({ imports: [...] })` still has to be wired into AppModule and WorkerModule.
+- **SQL:** none.
+- **Tests:**
+  - 178 unit tests in 8 suites (mocks only):
+    - registry custom-tool hook;
+    - throttle;
+    - ReadPort;
+    - run service;
+    - tool source;
+    - test-run service;
+    - static inert-trigger and fence checks;
+    - the existing registry spec.
+  - `logic-function-execution.integration.spec.ts`: real RLS and Redis. Cross-organisation and colleague rows never return, a flag revoked between runs, the organisation switch off on an open editor, a foreign session, and the audit row holding metadata only. It is written but not yet run, because local DB runs are not approved.
+
+## 2026-12-25 — Apps / New function, front end follow-up: owner decisions applied (permission rule OWNER-APPROVED; workflow triggers "Coming soon"; branch feat/apps-logic-functions; front end only, no SQL)
+
+Follows the front-end entry "Settings → Apps and personal logic functions" above. Two owner decisions, 2026-12-25 12:50, apply.
+
+- **Permission rule: OWNER-APPROVED.**
+  - A function is private to its owner.
+  - Create, Test and run use the existing Workspace AI access: CEO or current Initial Manager, AI on for the platform and the organisation.
+  - Every run rechecks the flag behind its lookup.
+  - No new flag.
+  - New: when the owner is removed or loses that access, their functions stop running and leave the AI tools immediately. Records are kept for audit and never deleted automatically. This is enforced on the server (be-core / be-exec entries). The client only shows what the server returns.
+- **Workflow triggers are "Coming soon".** HTTP, Cron, Database event and Workflow action render greyed out, with a disabled switch, no fields and no sample-input button.
+  - Threat: a client that still offered them could save a trigger configuration the platform never runs, or that a later server change starts running without review.
+  - Control: the client never sends one. `appsApi.body()` sends `isTool` for the AI tool and no `triggers` key at all. be-core answers any request carrying `triggers` (any value) with 400 `TRIGGER_COMING_SOON` and stores nothing about it.
+  - The client sends no tool parameters either. The server derives `toolInputSchema` from the runner's parse on save, and the editor lists that saved schema. While the source is being edited, it shows only a local preview.
+  - The server stays the authority: be-exec registers no route, schedule, listener or queue processor for them (`logic-function-execution-inert-triggers.spec.ts`).
+  - Tests: `LogicFunctionEditor.spec.tsx` covers the switches disabled, no sample buttons, and a save body with `isTool` and no `triggers`. e2e `web/apps/apps-logic-functions.spec.ts` covers the same in Chromium, plus the saved schema's parameters.
+- **Missing provider.** When `GET /ai/availability` reports `not_configured`, the editor says chat cannot use the function yet and that Test still works.
+  - Threat: promising chat use that cannot happen.
+  - The availability read carries no secret. The client reads only `available` and `reason`.
+- **Layout.** The Apps feature folder now follows Twenty's layout: components/, constants/, types/, utils/ and tabs/, as moves and renames only (commit cfa76fe1f). Import boundaries are unchanged, and no feature imports another.
+
+## 2026-12-25 — Apps / New function, be-exec follow-up: Twenty-shaped execution (permission, drivers, executor, tool provider), permitted-lookups route, Worker wiring (owner decision 12:50; branch feat/apps-be-exec; no SQL)
+
+- **What changed:**
+  - `LogicFunctionPermissionService` now holds every run check:
+    - Workspace AI access, re-read from PostgreSQL;
+    - the function is the caller's own and still live;
+    - the permission flag behind the lookup, re-read in its own READ ONLY transaction.
+  - Drivers: `DisabledLogicFunctionDriver` is picked **per run** while the platform AI switch is off. The executor then refuses with the uniform 404 before it takes a rate or concurrency slot, reads anything or writes an audit row. Otherwise `ExpressionLogicFunctionDriver` delegates to be-runner. No user code is ever executed.
+  - The executor redacts every runner failure with `sanitizeFailure`, so no path, URL, stack or record text leaves. A TIMEOUT message states the effective limit; the 30 s server cap is still pending the owner.
+  - The tool provider checks permission before **every listing** and every call.
+  - The Worker imports `LogicFunctionExecutionModule.register({ imports: [LogicFunctionModule, LogicFunctionRunnerModule], http: false })`, so it has no controller.
+- **Actor → action → consequence:**
+  - The owner is removed, their session ends, or they lose `ai.use`, eligibility or an AI switch: their functions are refused on the next run and leave the AI tool list at once. The turn's listing calls the gate first, and an error lists nothing. Records are not touched or deleted.
+  - The platform AI switch goes off between the gate and the run: the disabled driver refuses (`denied` in chat, 404 on HTTP).
+  - A caller lists lookups through `GET rest/v1/logic-function-lookups`:
+    - the same layer 1 as Test applies, and a missing model does not refuse;
+    - only lookups whose flag is held now are returned, and never payroll;
+    - a refusal is the uniform 404;
+    - the route has its own path, so be-core's `GET logic-functions/:id` can never shadow it.
+  - Only the AI tool trigger works. HTTP, Cron, Database and Workflow are Coming soon, and no execution source reads them (static spec).
+- **Residual:** no change. The integration spec is still waiting for a database.
+
+## 2026-12-26 — Apps / New function: owner answers A3, A5, A9 and Q39 (#494; branch feat/apps-logic-functions; no new SQL)
+
+- **A3 (H57), CI baselines for core.logic_function only:**
+  - security-posture.golden.txt, semantic-golden.pg16/17/18.ts and migration-security-check's reviewed-drift entry for
+    `1786724600000-LogicFunctionSchema` now hold this table's lines.
+  - They were generated with `--write` from a migrations-only owner-login PostgreSQL 16 database (crewtest, provider SQL
+    plus twenty-migrate, state EMPTY). The 8 semantic lines equal apps-fn-SQL-DRAFT.md §6 byte for byte. CI confirms
+    PostgreSQL 17 and 18.
+  - No other line changed. The semantic-posture boot gate now passes on this branch without being bypassed.
+- **A5 (H59), the custom-tool split between the AI registry and LogicFunctionToolProvider:**
+  - The provider owns its own parts:
+    - fn_ naming;
+    - the `custom_function` audit label and the function-id audit identity;
+    - wrapping the result under `result`;
+    - the learn_tools output fields;
+    - version handling, through an opaque `ref` {functionId, version} that the registry hands back unchanged and the
+      provider re-checks;
+    - mapping executor errors to the fixed codes.
+  - The registry keeps every generic check, applied to any source on every listing and call:
+    - name pattern and collisions;
+    - strict schema and forbidden keys;
+    - at most 20 tools per turn;
+    - the call budget and argument bounds;
+    - the access re-check;
+    - the output guard;
+    - the audit rows;
+    - the fixed-code → model-answer table (denied still answers `tool_failed`, 404-not-403).
+  - **Stricter than before:**
+    - the source's naming is checked once at registration (a boot error otherwise);
+    - a tool whose audit identity is not safe ids only is never offered, so multi-word owner text or a `fn_` name cannot reach an audit row;
+    - a wrapped result outside the declared output fields is withheld.
+  - Actor → action → consequence: a provider bug that returns extra result keys, or a multi-word name, a `fn_` name or
+    owner text in its audit identity, is caught: the registry withholds the result or does not offer the tool. A
+    single-word or hyphenated name would still pass the shape check (see "shape only" below).
+  - **Redaction stays fail-closed without a source:**
+    - While no source is registered in a process (a process graph without LogicFunctionWorkerModule, and test registries),
+      `AI_CUSTOM_TOOL_REDACTION_FALLBACK` (`fn_` / `custom_function`) still replaces any `fn_*` name in audit rows and
+      call summaries: `execute_tool`, `learn_tools` and a direct SDK call (`recordUnknownToolCall`, which before this
+      change wrote the raw name).
+    - Nothing is ever offered or run under the fallback.
+    - Found by the separate security review (Medium). Regression tests are in ai-tool-registry-custom.spec.ts.
+  - **The audit identity check is shape only.** Safe ids are letters, digits and '-', so a single-word or hyphenated
+    name would pass. The logic-function provider emits only the function's UUID (`refOf` validates it). A source's
+    `extra` may never set a key the registry writes itself (tool, outcome, rows, conversationId, learned, unknown,
+    truncated).
+- **A9 (H63), the workspace foreign key stays ON DELETE RESTRICT (owner 2026-12-26):**
+  - `core.logic_function` references `core.manager_workspace` and `core.user` with ON DELETE RESTRICT. Records are kept and
+    never deleted automatically (owner 12:50).
+  - No workspace or user hard-delete path exists today.
+  - **Rule for any future hard delete:** it must handle the workspace's `logic_function` rows first, in the same
+    reviewed, audited operation. Otherwise the delete fails on RESTRICT, and its error reveals that hidden functions
+    exist (a disclosure to whoever runs the delete). It must never switch the foreign key to CASCADE silently.
+- **Q39, known limit: the run caps are not fair-shared (auto-decided 12-25 22:07, accepted by the owner 12-26):**
+  - At most 2 runs in flight per member and 5 per organisation (`LOGIC_FUNCTION_CONCURRENCY`, Redis leases across every
+    API and Worker process).
+  - Three members can therefore hold all 5 organisation slots. Every other owner's Test run or chat call is then refused
+    as busy for up to 35 s (the 30 s server cap plus the 5 s lease margin).
+  - **Consequence:** availability only. No data crosses tenants or owners, and the per-minute token buckets
+    (10 / member, 30 / organisation) still bound the total.
+  - Kept as is. We will revisit it (a per-member share of the organisation cap) if it shows up in use.
+
+## 2026-12-26 — Apps: saved functions as AI tools in Worker chat (owner A4 / H58; PR #494)
+
+- **What changed:** rab-worker's WorkerModule imports `LogicFunctionWorkerModule` (the one approved deep import,
+  worker-deep-import 18 → 19). Its `LogicFunctionToolProvider` registers as the custom tool source of the Worker's one
+  `AiToolRegistry`, the instance `AiTurnRunnerService` calls `forTurn` on. A chat turn in the Worker therefore offers,
+  and can run, the turn owner's enabled AI-tool functions. Before this, only the API process offered them.
+- **New data flow:** the owner's function name, description, parameter schema and (redacted) results now reach the
+  model provider from the Worker, in that owner's own turns only. This is the same flow the API path had, and the one
+  the owner approved for "use it in chat" (12-25 12:50).
+- **Controls, unchanged and the same code as the API path:**
+  - the actor is rebuilt from the database by `AiAccessService.rebuildForWorker` (the job carries ids only; they must
+    match the session's membership). organisationId never comes from a client;
+  - listing: `canRun` → tenant context → the owner-scoped repository query → FORCE RLS with the owner predicate;
+  - every call: the registry's session re-check, then `assertCanRun`, a reload by id as owner, the throttle (fails
+    closed with 503 on any Redis error) and the bounded runner;
+  - the custom-tool list is per turn (no cache across turns); a listing error offers no tools;
+  - audit rows carry ids, version, trigger, outcome, duration and error code only; results go through `redactForModel`.
+- **Actor → action → consequence:** a member whose `ai.use` is revoked, who is removed, or whose organisation or the
+  platform turns AI off while a turn is queued has the turn refused at `rebuildForWorker`, or the call refused at the
+  per-call re-check. Another member (same workspace or another organisation) never sees or runs the function.
+- **Worker graph and HTTP:** `http: false` leaves out the Test and lookups controllers. `LogicFunctionModule`'s CRUD
+  and Apps inventory controllers are in the graph, as AuthModule's and others' already were, but serve nothing: the
+  Worker is a Nest application context with no HTTP adapter. The worker-module-boot spec pins that, the single
+  registry instance shared by the provider and the turn runner, and the absence of the two execution controllers.
+- **Database role:** the Worker reads through `TenantContextService` on its runtime DataSource (the restricted runtime
+  login, no BYPASSRLS, asserted by the Worker's existing ai-worker spec). No other DataSource is opened.
+- **Tests:** rab-worker worker-module-boot.integration.spec.ts (registration, one registry, no execution controllers,
+  no HTTP adapter); rab-server apps-abuse-boundaries.integration.spec.ts (the Worker imports exactly the wrapper; with no
+  source registered nothing is offered or run; owner / B / C isolation through `rebuildForWorker` → `forTurn`, the
+  Worker's path). Known gap: no test runs an `fn_` tool inside the booted WorkerModule itself; that path is the same
+  classes as the abuse spec's, joined by the registration the boot spec proves.
+
 ## 2026-12-26 — Web sign-in follow-ups to tw-be's contract: recovery codes typed freely, an issued recovery code that resets the factor continues as setup, the new limiter answers (branch tw-fe/web-contract-followups; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-front/src/features/auth/` only: `authErrors.ts`, `mfa/mfaApi.ts`, `mfa/MfaChallengeStep.tsx`. The routes and bodies are tw-be's contract §7 (C1, C2, C3, 7.4b), plan-docs/tw-ADMIN-SIGNIN-LIKE-TWENTY.md. No new route, header or stored data. The challenge token stays in component state only.
@@ -15936,6 +16310,24 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the uniform 401; challenge binding to the web transport; the 300 s challenge (C7; the copy already says "a few minutes"); step-up screens (H64 open).
 - **SQL:** none.
 - **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
+
+## 2026-12-26 — Apps / logic functions: the per-organisation admin switch (owner decision H80; #494; NEW SQL LogicFunctionAdminSwitch1786724650000, SQL-REVIEW §113 / H82, owner review first) + H78 role-query predicates in the Apps inventory
+
+- **Surface:** `GET/PUT /rest/v1/admin/ai/organisations/:organisationId/logic-functions` (platform admins only), the new column `core.organisation_ai_setting.logic_functions_enabled` (default false), and every logic-function path: the `/rest/v1/logic-functions…` routes, `LogicFunctionService` (also called by jobs and other services), the Apps inventory, Test runs and saved functions used as AI tools.
+- **Rule (owner, 26 Dec 17:40):** managers never see logic functions; only users with Workspace AI access (the CEO or the CURRENT Initial Manager, `ai.use`, AI on for the platform and the organisation) see them, and only while the organisation's admin switch is on.
+- **Threats and controls:**
+  - *A customer uses logic functions before the platform operator chose to offer them:* the switch defaults OFF (column `NOT NULL DEFAULT false`; no row, NULL or a read error is OFF). Every logic-function route answers the uniform `404 LOGIC_FUNCTION_NOT_AVAILABLE`, and the Apps inventory hides the section.
+  - *A tenant turns the switch on for itself (CEO, Initial Manager, forged body):* writes pass `PlatformAdminGuard`, then `AiAdminService` re-checks the platform admin in the service and again in the transaction bound to the TARGET organisation. The table's unchanged RLS WITH CHECK requires `core.is_active_platform_admin(core.current_uid())`. A CEO gets 403 on the route and from the service directly, and nothing is written. The DTO uses `forbidNonWhitelisted`, so a body with `organisationId` is a 400.
+  - *A stolen or idle admin session flips it:* a recent step-up (`organisation.ai.update`, the AI switch's own action, whose scope follows H64) and a required reason (3–500 characters). It is refused in Admin Inspect. It is audited in the target organisation's trail as `ai.logic_functions_setting_changed` (`{ enabled, previous, via: 'platform_admin', reason }`; catalogue `platform_admin` / `warning`).
+  - *The switch is turned off while an editor is open or a chat turn has already listed a saved function as a tool:* the switch is re-read at every layer. Layer 1: `LogicFunctionAccessGuard` → `assertAvailable`, asked last, so a caller refused by an earlier gate learns nothing about it. Layer 2: every service entry point, inside its own transaction (`assertStillEligibleTx`, in the same statement as `core.ai_actor_eligible()`). Run gate: `AiAccessService.assertFunctionRunAllowed`, on every Test and AI-tool call. Layer 3: the read-port queries `findOwned` / `listAiTools` carry `EXISTS (… logic_functions_enabled)`, so no saved function loads. The next call is refused and the functions leave the AI tools. Records are kept (never deleted).
+  - *One organisation's switch opens another:* the switch is always read for the SESSION's organisation, under that organisation's tenant context (SELECT policy `organisation_id = core.current_org()`).
+  - *Turning logic functions on also turns the AI assistant on:* a new row leaves `enabled` at its default false, and the existing AI gates still decide access.
+  - *Owner-login runtime refused the update (grant parity):* the migration re-creates `_organisation_ai_setting_grant_parity_update` with the reviewed allow-list plus the new column. It first checks that the old allow-list is exactly the reviewed five columns (else it refuses), and the DROP + CREATE share the migration's transaction.
+- **H78 / BUG-032 (SQL-REVIEW §111, "For #494"):** the Apps inventory's role list and holder counts now name the session organisation in the query (layer 3), as #515 does in RoleService.
+- **Not changed:** RLS, FORCE and the policies of `core.organisation_ai_setting`; the logic_function RLS (§105); no grant to PUBLIC.
+- **Residual / for the owner:** `down()` drops the column, which loses the saved switch values. Every organisation returns to OFF, the fail-closed state. This is data deletion under the owner's 17:40 condition, flagged in §113. Not built: the owner's 17:35 details. If they ask for one platform-wide switch, or for the CEO to flip it, only the reader and the writer change.
+- **SQL:** plan-docs/other-SQL-DRAFT.md §A (migration + 4 runtime reads + 1 upsert), §B (H78, verbatim from §111).
+- **Tests:** `apps-admin-switch.integration.spec.ts` covers: default OFF refuses every route and the service directly; ON through the admin route (reason, step-up, audit, the AI switch untouched); OFF refuses get/test at once and keeps the record; a new row never turns AI on; a Manager is refused with the switch ON; switch ON but org AI OFF is refused; another organisation's switch does not leak; a non-admin gets 403 at the route and the service; a stale step-up gets 403 and nothing is written; an unknown organisation gets 404; Inspect gets 403. The existing revocation table (`apps-abuse-revocation`) gains the switch-off scenario: an open editor and an already-listed AI tool are refused on the next call, and the record is kept. `logic-function-execution` adds the run gate refused with the switch off. Unit tests: `logic-function-access.spec.ts` (off / NULL / read error refuse; asked last; read for the session organisation; re-read in the transaction); `logic-function.repository.spec.ts` (the EXISTS predicate on both port queries); `apps-inventory.service.spec.ts` (the H78 predicates); `logic-function-admin-switch-migration.spec.ts` (static: default false, one column grant, nothing to PUBLIC, no RLS or policy change, the parity allow-list); front `AiAdminSections.spec.tsx` (default OFF, reason + step-up, shows the saved value).
 
 ## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
 
@@ -15978,3 +16370,25 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — Apps follow-ups on #494: §11a "New tool" follows the logic-functions switch; Permission flags show the caller's Access (owner H80 items 4/5/8/9, H82)
+
+- **§11a / H82:** Settings → Workspace AI → Tools offers "New tool" only when the server says logic functions are available to this person. The answer is `GET /apps/custom` `logicFunctions.available`, which already requires Workspace AI access and the organisation's admin switch. While that answer is loading, on any error, or for any other value, the entry stays hidden (fail closed). This is display only. The server still refuses every create, test and run with the switch off, and keeps saved functions (entry above). Apps' "New function" was already absent in that state, because the Logic functions resource is not listed.
+- **Permission flags (item 5):** each flag row carries `allowed`, the CALLER's own effective permission set. It is read by `PermissionsService.effectivePermissionsTx` (the same single definition as the request snapshot) in the inventory's read-only transaction, after the existing `role.view` check. `manager.manage` is reported as its effective scope (Decision 101 F5, as `displayHints`).
+  - *Actor → action → consequence:* a caller reads which flags they themselves hold. Nothing about another user is disclosed, and no route trusts the value.
+  - Without `role.view`, nothing is read (pinned in apps-inventory.service.spec.ts).
+  - No new SQL text: the effective-permission statement is the existing `core.effective_permission_keys($1)`.
+- **Views / filter / copy / 390 px (items 4, 8, 9):** client-only.
+  - Views columns are Name / Object / Fields.
+  - A filter on one column; its options are the values the rows already have.
+  - Shorter Test-tab and timeout copy, and a Function unavailable page with only the back link.
+  - On phones the breadcrumb takes the top bar's first row.
+- **Kept on purpose (not matched to the demo):**
+  - the "Coming soon" trigger badges (owner decision 2026-12-25);
+  - the "AI isn't set up yet" warning (true state);
+  - the "Only names containing" field (a real server feature);
+  - the Guided "Which day?" default of Today. The executor runs a missing date as today, so "Any date" would mislabel what runs.
+- **Tests:**
+  - `AiSettingsU4.spec.tsx`: New tool is hidden when the switch is off, when the server refuses, and on an unexpected shape, even holding read tools.
+  - `AppsPage.spec.tsx`: the columns, friendly names, Access, the filter (narrow, All, Escape) and the back link.
+  - `apps-inventory.service.spec.ts`: `allowed` from the effective set; the `manager.manage` scope; no effective-set read without `role.view`.

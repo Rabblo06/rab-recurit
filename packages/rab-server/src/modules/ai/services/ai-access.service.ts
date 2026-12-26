@@ -14,6 +14,25 @@ import { TenantContextService } from '../../../engine/core-modules/tenant/tenant
 import { AiAccessRevokedError, AiDemoDataOnlyException, AiLevelUnavailableException, AiNotAvailableException, AiNotConfiguredException } from '../exceptions/ai.exceptions';
 import { AiConfigService } from './ai-config.service';
 
+/**
+ * The per-organisation logic-functions ADMIN SWITCH (owner decision H80, 2026-12-26; LogicFunctionAdminSwitch1786724650000):
+ * `organisation_ai_setting.logic_functions_enabled`, written only by an active platform administrator (RLS). No row, NULL or
+ * anything but an explicit true is OFF. Read under the caller's tenant context (crewflow_app; the row's SELECT policy is
+ * `organisation_id = core.current_org()`), $1 = the session's organisation. Shared with the logic-function module, which
+ * applies it at the guard, in every service transaction and in its read-port queries.
+ */
+export const LOGIC_FUNCTIONS_SWITCH_SQL = `SELECT coalesce((SELECT s.logic_functions_enabled FROM core.organisation_ai_setting s WHERE s.organisation_id = $1), false) AS enabled`;
+
+/** Reads the switch on a tenant-bound manager; anything but an explicit true (including an error) is OFF. */
+export async function logicFunctionsSwitchOnTx(m: EntityManager, organisationId: string): Promise<boolean> {
+  try {
+    const [row] = await m.query<Array<{ enabled: boolean | null }>>(LOGIC_FUNCTIONS_SWITCH_SQL, [organisationId]);
+    return row?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 /** AiAccessRevokedError reasons the Worker maps to the fixed AI_SERVICE_UNAVAILABLE message (not "access revoked"). */
 export const PLATFORM_NOT_READY = 'platform_not_ready';
 export const REAL_PROVIDER_NOT_PERMITTED = 'real_provider_not_permitted';
@@ -234,6 +253,36 @@ export class AiAccessService {
       const model = actor.model ?? (chat?.ok ? chat.resolution.model : null);
       if (!model || !this.config.isModelUsable(model)) throw new AiAccessRevokedError(PLATFORM_NOT_READY);
       if (!realProviderPermitted(isRealProvider(model), facts)) throw new AiAccessRevokedError(REAL_PROVIDER_NOT_PERMITTED);
+    });
+  }
+
+  /**
+   * Apps / logic functions (be-exec): the gate of every logic-function RUN (a Test click and a saved AI tool call), re-read
+   * in a fresh short transaction each time — the same statements as `assertStillAllowed` (session, account, organisation,
+   * `ai.use` from the database, eligibility, the platform and organisation switches) but WITHOUT requiring a chat model to
+   * resolve: a manual Test calls no model, so a missing provider credential is reported truthfully (`provider`), never
+   * turned into a refusal or a fake success. Throws AiAccessRevokedError (callers answer the uniform 404). Returns the
+   * organisation's timezone (lookups use organisation-local days) and the chat provider state.
+   */
+  async assertFunctionRunAllowed(actor: AiActorIds): Promise<{ timezone: string; provider: 'available' | 'not_configured' | 'demo_data_only' }> {
+    if (!this.config.enabled) throw new AiAccessRevokedError('platform_disabled');
+    const ctx = aiTenantContext(actor);
+    return this.tenantContext.runInTenantContext(ctx, async (m) => {
+      try {
+        await this.sessionValidity.assertActiveReadOnly(m, { sid: actor.sessionId, userId: actor.userId, organisationId: actor.organisationId });
+      } catch {
+        throw new AiAccessRevokedError('session');
+      }
+      const timezone = await this.assertAccountAndOrganisation(m, actor.userId, actor.organisationId);
+      if (!(await this.permissions.userHasPermissionTx(m, ctx, PermissionFlag.AI_USE))) throw new AiAccessRevokedError('permission');
+      const facts = await this.readFacts(m, actor.organisationId);
+      if (!facts.eligible) throw new AiAccessRevokedError('eligibility');
+      if (!facts.organisationEnabled) throw new AiAccessRevokedError('organisation_disabled');
+      // H80: the logic-functions admin switch, re-read for EVERY run (Test and AI-tool invocation); off = refused.
+      if (!(await logicFunctionsSwitchOnTx(m, actor.organisationId))) throw new AiAccessRevokedError('logic_functions_disabled');
+      const chat = this.config.resolveChat(facts.policy, facts.levelPins, { synthetic: facts.synthetic });
+      const provider = !chat.ok ? 'not_configured' : realProviderPermitted(isRealProvider(chat.resolution.model), facts) ? 'available' : 'demo_data_only';
+      return { timezone, provider };
     });
   }
 

@@ -25,9 +25,28 @@ export const AI_TOOL_STATEMENT_TIMEOUT_MS = AI_TOOL_LIMITS.statementTimeoutMs;
 export const AI_ACCESS_RECHECK_MS = AI_TOOL_LIMITS.accessRecheckMs;
 export const AI_ACCESS_FULL_RECHECK_MS = AI_TOOL_LIMITS.fullRecheckMs;
 export const AI_ACCESS_MAX_RECHECK_FAILURES = AI_TOOL_LIMITS.maxRecheckFailures;
-/** Description and catalogue summary bound (fixed server text). */
+/** Description and catalogue summary bound: a built-in tool's fixed server text, and a custom tool's owner-written summary. */
 export const AI_TOOL_MAX_DESCRIPTION_CHARS = AI_TOOL_LIMITS.maxDescriptionChars;
 export const AI_TOOL_MAX_SUGGESTIONS = AI_TOOL_LIMITS.maxSuggestions;
+/**
+ * Apps / logic functions (be-exec): at most this many custom tools (from the registered custom tool source) are offered
+ * per turn. Their name prefix, audit label and result shape belong to the source (AiCustomToolSource.naming, A5 / H59).
+ */
+export const AI_MAX_CUSTOM_TOOLS_PER_TURN = 20;
+/**
+ * Fail-closed audit redaction while NO custom tool source is registered in this process (a Worker or test registry
+ * without the provider): a name under this prefix may still be a member's private function name (typed, recalled or
+ * guessed), so audit rows and call summaries carry the fixed label, never the name. Once a source registers, its own
+ * `naming` decides instead. Redaction only: nothing is ever offered or run under this fallback.
+ */
+export const AI_CUSTOM_TOOL_REDACTION_FALLBACK = Object.freeze({ prefix: 'fn_', auditLabel: 'custom_function' });
+/**
+ * Deepest nesting of a custom tool call's `args` (the args object itself is level 1), checked iteratively BEFORE any parse
+ * so a hostile, extremely nested value can never reach a recursive parser or `JSON.stringify`. The same bound as a
+ * logic-function run's input (LOGIC_FUNCTION_MAX_INPUT_DEPTH, counted the same way; AI never imports that module and a
+ * spec pins the two together), so nothing the runner would accept is refused here.
+ */
+export const AI_CUSTOM_TOOL_MAX_ARGS_DEPTH = 8;
 /** The name every non-permitted inner tool is recorded and streamed under (never the model's string). */
 export const AI_UNAVAILABLE_TOOL_NAME = 'unavailable_tool';
 /** Argument keys no tool input may declare (rule 7.1 / CLAUDE.md: tenant, identity, raw status and SQL never come from the model). */

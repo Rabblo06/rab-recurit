@@ -405,6 +405,17 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     "+ policy|audit_ship_pending|audit_ship_pending_definer|*|permissive=true|roles=rab_secure_owner|using=(CURRENT_USER = 'rab_secure_owner'::name)|check=(CURRENT_USER = 'rab_secure_owner'::name)",
     '+ policy|audit_ship_pending|audit_ship_pending_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app,crewflow_worker|using=false|check=false',
   ],
+  // Apps / New function (SQL-REVIEW §105 rev 3 + rev 4, owner answers A1 + A2 + A3, 2026-12-26; THREAT-MODEL "Apps / logic
+  // functions"): the three owner-only policies of the NEW table core.logic_function, added only. The update USING carries
+  // `deleted_at IS NULL` (rev 4, H62), so a soft-deleted row can never be updated again. There is no DELETE policy. Owner
+  // (crewflow), FORCE RLS, the grants and the three grant-parity triggers (update per row; delete and truncate per
+  // statement) are pinned by the golden posture snapshots and the migration's own post-condition; no runtime login gains a
+  // privilege on an existing object. Measured on PG16 (crewtest, migrations only, 2026-12-26).
+  '1786724600000-LogicFunctionSchema': [
+    '+ policy|logic_function|logic_function_owner_insert|a|permissive=true|roles=public|using=|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (owner_user_id = core.current_uid()) AND core.ai_actor_eligible())',
+    '+ policy|logic_function|logic_function_owner_select|r|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (owner_user_id = core.current_uid()))|check=',
+    '+ policy|logic_function|logic_function_owner_update|w|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (owner_user_id = core.current_uid()) AND (deleted_at IS NULL))|check=((organisation_id = core.current_org()) AND (workspace_id = core.current_workspace()) AND (owner_user_id = core.current_uid()) AND core.ai_actor_eligible())',
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

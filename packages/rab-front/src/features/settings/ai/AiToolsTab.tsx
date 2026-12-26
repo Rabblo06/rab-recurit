@@ -1,7 +1,7 @@
 import { SearchField } from '../../../shared/components/arc/search-field/search-field';
 import { useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   IconCalendarStats,
   IconChevronRight,
@@ -9,6 +9,7 @@ import {
   IconLetterA,
   IconListDetails,
   IconMessageQuestion,
+  IconPlus,
   IconPencilPlus,
   IconSearch,
   IconTable,
@@ -21,8 +22,12 @@ import { aiKeys } from '../../ai/aiApi';
 import { useAiChat } from '../../ai/AiChatProvider';
 import { NotAvailableYet } from './AiReasonDialog';
 import AiSetCrumb from './AiSetCrumb';
+import SettingsHeaderActions from '../layout/SettingsHeaderActions';
 import { AiAppBadge, AiStepsIllustration } from './AiSkillsTab';
 import { aiSettingsApi } from './aiSettingsApi';
+// The Apps primary button (`cfa-primary cfa-create`), so New tool looks exactly like Apps → New function. Every rule in
+// apps.css is scoped to Apps classes, so loading it here changes nothing else on this page.
+import '../apps/apps.css';
 
 /** The mockup's Kind pill, from the server's `kind` (fixed text; tone is decoration, the words carry the meaning). */
 const KIND: Record<AiToolCatalogueEntryView['kind'], { pill: string; tone: 'neutral' | 'warn'; text: string; Icon: typeof IconTable }> = {
@@ -34,8 +39,9 @@ const KIND: Record<AiToolCatalogueEntryView['kind'], { pill: string; tone: 'neut
 
 /**
  * Settings → AI → Tools (TWENTY_UI_INVENTORY E1–E17; U4 settings mockup), READ-ONLY: what the assistant can use, the
- * permission each tool needs and whether YOU hold it (server-resolved). No toggles, no "create tool" (tools are reviewed
- * code), no delete: built-in tools can't be deleted, which the tool page says next to a disabled button. Writes exist
+ * permission each tool needs and whether YOU hold it (server-resolved). No toggles; "New tool" only links to the Apps
+ * function editor (a personal function, re-checked server-side); built-in tools stay reviewed
+ * code, no delete: built-in tools can't be deleted, which the tool page says next to a disabled button. Writes exist
  * only as proposals a person approves (Phase 5). All text is server text rendered as plain text.
  */
 export default function AiToolsTab() {
@@ -44,6 +50,7 @@ export default function AiToolsTab() {
   const [filter, setFilter] = useState('');
   const searchId = useId();
   const tools = useQuery({ queryKey: aiKeys.settingsArea(scope, 'tools'), queryFn: aiSettingsApi.tools, retry: false });
+  const builder = useQuery({ queryKey: aiKeys.settingsArea(scope, 'logic-functions-available'), queryFn: aiSettingsApi.logicFunctionsAvailable, retry: false });
   const selected = params.get('tool');
   const list = tools.data?.tools ?? [];
   const shown = useMemo(() => {
@@ -63,8 +70,22 @@ export default function AiToolsTab() {
   const detail = selected ? list.find((t) => t.name === selected) : undefined;
   if (selected && detail) return <AiToolDetail tool={detail} onBack={() => open(null)} />;
 
+  // New tool opens the Apps function editor in Guided mode (a personal, owner-only function). Shown only when the server
+  // says logic functions are available to this person (§11a / H82: Workspace AI access AND the organisation's admin switch
+  // on; hidden while unknown or on any error) and the user holds at least one read tool's flag. The server re-checks
+  // everything on save and on every run.
+  const canBuild = builder.data === true && list.some((t) => t.kind === 'read' && t.held);
   return (
     <>
+      {canBuild && (
+        <SettingsHeaderActions>
+          {/* Phones: the label is hidden visually (it stays the link's name), so the header keeps one row. */}
+          <Link className="cfa-primary cfa-create ai-new-tool" to="/settings/apps/custom/functions/new?from=ai">
+            <IconPlus size={14} aria-hidden="true" />
+            <span className="ai-new-tool-label">New tool</span>
+          </Link>
+        </SettingsHeaderActions>
+      )}
       <AiStepsIllustration lines={['Checked unfilled shifts', 'Thought for 2 s', 'Checked the fill rate', 'Thought for 1 s']} />
       <section className="settings-section" aria-labelledby="ai-tools-title">
         <h3 id="ai-tools-title">Tools</h3>

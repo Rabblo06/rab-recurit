@@ -59,8 +59,8 @@ export default function SettingsLayout() {
 
   return (
     <div className="page settings-frame settings-refined">
-      {/* Members supplies its own page title; role details supply the global breadcrumb plus their Save/Cancel row. */}
-      {!location.pathname.includes('/members') && <PageHeader title={crumb?.[1] ?? 'Settings'} breadcrumb={<nav className="settings-reference-crumb" aria-label="Breadcrumb">{(crumb?.[0] ?? 'Settings').split(' / ').map((label) => <span key={label}><Link to={label === 'User' ? '/settings/profile' : label === 'Accounts' ? '/settings/account' : label === 'Other' ? '/settings/admin' : '/settings/my-workspace'}>{label}</Link><span aria-hidden="true"> / </span></span>)}<span aria-current="page">{crumb?.[1] ?? 'Settings'}</span></nav>} />}
+      {/* Members and Apps supply their own page title; role details supply the global breadcrumb plus their Save/Cancel row. */}
+      {!location.pathname.includes('/members') && !location.pathname.startsWith('/settings/apps') && <PageHeader title={crumb?.[1] ?? 'Settings'} breadcrumb={<nav className="settings-reference-crumb" aria-label="Breadcrumb">{(crumb?.[0] ?? 'Settings').split(' / ').map((label) => <span key={label}><Link to={label === 'User' ? '/settings/profile' : label === 'Accounts' ? '/settings/account' : label === 'Other' ? '/settings/admin' : '/settings/my-workspace'}>{label}</Link><span aria-hidden="true"> / </span></span>)}<span aria-current="page">{crumb?.[1] ?? 'Settings'}</span></nav>} />}
       <div className="settings-shell">
       <div className="settings-shell-content">
         <Suspense key={settingsContentKey(location.pathname)} fallback={<DelayedFallback><SettingsPageSkeleton /></DelayedFallback>}>

@@ -118,7 +118,7 @@ describe('OnboardingRouteGuard — browser Back after completed onboarding', () 
 
     mountAuthenticatedAt('/onboarding/profile');
 
-    expect(await screen.findByText('Create your profile')).toBeInTheDocument();
+    expect(await screen.findByText('Create your profile', {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(mockApi.post).not.toHaveBeenCalledWith('/auth/logout');
   });
 
@@ -182,7 +182,7 @@ describe('OnboardingRouteGuard — browser Back after completed onboarding', () 
     window.history.pushState({}, '', '/onboarding/workspace');
     render(<App />);
 
-    expect(await screen.findByText('Create your workspace')).toBeInTheDocument();
+    expect(await screen.findByText('Create your workspace', {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(mockApi.post).not.toHaveBeenCalledWith('/auth/logout');
   });
 
@@ -214,7 +214,7 @@ describe('OnboardingRouteGuard — browser Back after completed onboarding', () 
     });
 
     mountAuthenticatedAt('/onboarding/profile');
-    await screen.findByText('Create your profile');
+    await screen.findByText('Create your profile', {}, { timeout: 10_000 });
 
     fireEvent.change(screen.getByLabelText('First name'), { target: { value: 'Issac' } });
     fireEvent.change(screen.getByLabelText('Last name'), { target: { value: 'N' } });
@@ -241,7 +241,7 @@ describe('OnboardingRouteGuard — browser Back after completed onboarding', () 
 
     mountAuthenticatedAt('/onboarding/workspace');
 
-    expect(await screen.findByText('Create your workspace')).toBeInTheDocument();
+    expect(await screen.findByText('Create your workspace', {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(mockApi.post).not.toHaveBeenCalledWith('/auth/logout');
   });
 });

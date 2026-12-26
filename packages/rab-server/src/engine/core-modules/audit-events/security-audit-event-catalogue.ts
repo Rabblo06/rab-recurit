@@ -124,6 +124,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   /** Written by the SQL function `core.replay_failed_email` (outbox-retention-sql.ts); shipped by its caller. */
   'email.replay_requested': c('platform_admin', 'warning'),
   'ai.organisation_setting_changed': c('platform_admin', 'warning'),
+  'ai.logic_functions_setting_changed': c('platform_admin', 'warning'),
   'shift.completed_by_repair': c('platform_admin', 'warning'),
   'ops.user_session_backfill_applied': c('platform_admin', 'warning'),
   'ops.hws_backfill_applied': c('platform_admin', 'warning'),
@@ -326,6 +327,12 @@ export const NOT_SHIPPED_AUDIT_ACTIONS: readonly string[] = Object.freeze([
   'ai.skill_deleted',
   'ai.skill_activated',
   'ai.skill_deactivated',
+  // Logic functions (modules/logic-function): a user's own private functions; business telemetry, not a security event.
+  'logic_function.created',
+  'logic_function.updated',
+  'logic_function.deleted',
+  'logic_function.tested',
+  'logic_function.executed',
   'ai.instructions_updated',
   'ai.prompt_previewed',
   'ai.agent_created',
