@@ -1,0 +1,47 @@
+import type { ReactNode } from 'react';
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
+import { getLastMeSnapshot } from '../../../api';
+import { getSessionStatus, getUserId, subscribeToSession } from '../../auth-session';
+import { openIndexedDbStore, type KeyValueStore } from './indexeddb-store';
+import { createPersistedQueryCache, readAppVersion, type PersistedQueryCache, type PersistSessionSource } from './persisted-query-cache';
+
+/**
+ * Owner prompt 2026-12-26 §1 wiring: the app's query cache, kept across a reload when IndexedDB works, memory only
+ * when it does not (private browsing, blocked storage) — like Twenty's isIndexedDbAvailable check
+ * (twenty-front ui/utilities/state/jotai/utils/isIndexedDbAvailable.ts:1-7).
+ */
+export function liveSessionSource(queryClient: QueryClient): PersistSessionSource {
+  return {
+    getStatus: getSessionStatus,
+    getUserId,
+    getConfirmedOrganisationId: () => {
+      const userId = getUserId();
+      if (!userId) return null;
+      // A /auth/me answer read in this page load (a restored one has dataUpdateCount 0), else the boot's own answer.
+      const query = queryClient.getQueryCache().find({ queryKey: ['me'], exact: true });
+      const data = query?.state.data as { id?: unknown; organisationId?: unknown } | undefined;
+      if (query && query.state.dataUpdateCount > 0 && data?.id === userId && typeof data.organisationId === 'string') {
+        return data.organisationId;
+      }
+      const snapshot = getLastMeSnapshot();
+      return snapshot && snapshot.id === userId && typeof snapshot.organisationId === 'string' ? snapshot.organisationId : null;
+    },
+    subscribe: subscribeToSession,
+  };
+}
+
+/** The persisted cache for `queryClient`, or null (memory only) when there is no usable IndexedDB. */
+export function setUpPersistedQueryCache(queryClient: QueryClient, store: KeyValueStore | null = openIndexedDbStore()): PersistedQueryCache | null {
+  if (!store) return null;
+  return createPersistedQueryCache({ queryClient, store, appVersion: readAppVersion(), session: liveSessionSource(queryClient) });
+}
+
+export function AppQueryClientProvider({ client, persisted, children }: { client: QueryClient; persisted: PersistedQueryCache | null; children: ReactNode }) {
+  if (!persisted) return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  return (
+    <PersistQueryClientProvider client={client} persistOptions={persisted.persistOptions} onSuccess={persisted.onRestored} onError={persisted.onRestored}>
+      {children}
+    </PersistQueryClientProvider>
+  );
+}
