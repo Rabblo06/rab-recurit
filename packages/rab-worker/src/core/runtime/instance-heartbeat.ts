@@ -9,7 +9,7 @@ import { WorkerRuntime } from './worker-runtime';
  *
  * Why it exists: the (now retired, O1) Worker bundle launcher ran the ordinary jobs process and the workspace provisioner
  * as two OS processes in one container; the Worker is one process now. Its health check must cover the roles in THIS
- * instance, but the existing Redis heartbeats (`rab:worker:heartbeat`, `rab:workspace-provisioner:heartbeat`,
+ * instance, but the existing Redis heartbeats (`rab:worker:heartbeat`, `rab:workspace-daily-checks:heartbeat`,
  * `rab:worker:stats`) are global keys: any other healthy replica refreshes them, so a hung or dead child here would be
  * masked. A file in this container's own filesystem cannot be refreshed by another replica.
  *
@@ -31,7 +31,7 @@ export interface InstanceHeartbeat {
 }
 
 export function createInstanceHeartbeat(
-  role: 'jobs' | 'provisioner',
+  role: 'jobs',
   runtime: WorkerRuntime,
   env: Record<string, string | undefined> = process.env,
 ): InstanceHeartbeat {

@@ -15618,6 +15618,176 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
 - **Tests:** `check-spec-coverage.mjs` (the spec-coverage job) with the browser-mode assertions above; the
   three-browser path itself is exercised by every push to main and the nightly.
 
+## 2026-12-25 — One-URL plan, Stream 2 PR 2: provisioner leftovers removed (code only); retired provisioner switches are ignored with one warning (branch s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the Worker has not provisioned since Part C4 (2026-12-11); this removes what was left of it in code.
+  - `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`, `CREWFLOW_PROVISIONER_ENABLED` and any other `CREWFLOW_PROVISIONER_*` switch
+    no longer refuse an API or Worker start (`never-in-runtime-env.ts`, `api-prestart.sh`). Nothing reads them; the API
+    and the Worker log ONE warning line naming them, once per process, names only (`retiredRuntimeEnvWarning`,
+    `runtime-database-guard.ts`). Owner plan §3.4.
+  - The Redis keys `rab:workspace-provisioner:{heartbeat,stats,cycle-durations}` are renamed
+    `rab:workspace-daily-checks:*` (their only writer is the drift / core-orphan daily-check runtime). The Admin health
+    card keeps its API key `provisioner` until rab-front renames it.
+  - The Worker health check is jobs-only; `CREWFLOW_PROVISIONER_ENABLED` is ignored by it. The compose files keep the
+    `env CREWFLOW_PROVISIONER_ENABLED=false` prefix on the check command for now: the pinned older image's copy of the
+    script still needs it.
+  - `WORKER_PROVISIONER_CONNECTIONS` (a code constant) is renamed `WORKER_DAILY_CHECK_CONNECTIONS`, value unchanged (2):
+    the drift and core-orphan clients are real connections and can overlap, so the connection budget does not shrink.
+- **SECURITY TRADE-OFF (owner plan §3.4; H43 pending):**
+  ```
+  Decision:   Retired provisioner SWITCHES and TIMINGS are ignored with one warning instead of refusing the start.
+  Reason:     Owner decision 2026-12-23: an old setting left in someone's environment must never crash a deploy.
+  Risk:       A start no longer fails closed on a stale provisioner switch. Nothing reads these names, so no code path
+              changes; the only loss is the "configured for a mode that no longer exists" signal, now a warning line.
+  Kept:       CREWFLOW_PROVISIONER_DATABASE_URL (a database CREDENTIAL) is still REFUSED in-process and by api-prestart.sh
+              (Phase B P7: no unused credential in a long-running process). Lead decision 2026-12-25 until the owner
+              answers H43. The image entrypoints also still refuse any other variable holding a postgres:// URL.
+              HWS_RUNTIME_ENABLED is unchanged (still refused). Security review of this PR (LOW): any other
+              CREWFLOW_PROVISIONER_* name shaped like a credential (…PASS…, …SECRET…, …TOKEN…, …KEY…, …URL…, …URI…,
+              …DSN…, …CRED…, …CERT…) is still REFUSED, in-process and by api-prestart.sh, matched on the name only;
+              only plain switches and timings became warn-only.
+  Reversal:   Put WORKSPACE_PROVISIONER_INTERVAL_SECONDS back in NEVER_IN_RUNTIME_ENV and the CREWFLOW_PROVISIONER_ prefix
+              back in the refusal list and the api-prestart.sh loops.
+  ```
+- **Actor → action → consequence considered:** an operator who left `CREWFLOW_PROVISIONER_ENABLED=true` in OpenShip →
+  the API and the Worker start and log one warning naming it (before: exit 64). Someone who sets
+  `CREWFLOW_PROVISIONER_DATABASE_URL` → still refused (64), value never shown. A warning line never carries a value
+  (tested with a secret-looking value).
+- **SQL:** none.
+- **Tests:** `never-in-runtime-env.spec.ts` (warn, not refuse, for the interval and every `CREWFLOW_PROVISIONER_*`
+  switch in production and development; one sorted line, no value; DENIAL: the credential is still refused, in-process
+  and by api-prestart.sh; DENIAL: credential-shaped `CREWFLOW_PROVISIONER_*` names are refused by both enforcers),
+  `runtime-database-guard.spec.ts`, `workspace-daily-checks.loops.spec.ts` (Worker side, plus
+  the credential denial), `run-prestart-shell-tests.cjs` (case 3r: the image entrypoint starts with the retired
+  switches set; the credential stays in the refused list; case 3s: credential-shaped retired names are refused, value
+  never shown), `connection-budget.spec.ts`, `verify-digitalocean.test.cjs`,
+  `worker-runtime.spec.ts`.
+
+## 2026-12-25 — Android M2: a just-loaded list is reused for 10 s, never after the person's own action (owner M2, audit D2; branch perf/android-m2-list-reuse; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile` only. No new request, route or header; the change only SKIPS some repeat GETs.
+  `core/polling/recent_read.dart` (`RecentRead`) holds a stamp, never rows; the rows stay in the existing per-user
+  providers, in memory only (owner M10), disposed with the keyed signed-in subtree on sign-out or a user switch.
+- **What changed:** a screen opening or a tab switch (`reuseRecent: true`) shows the copy already in memory when it was
+  read less than 10 s ago: staff history (History tab, clock screen), the shift team (clock and Teams screens), the
+  notifications inbox, and Venue Manager Sent Shifts (coming back to the screen, re-selecting a tab). Every other read
+  (pull-to-refresh, the follow-up of an action, resume, timers, realtime events, push arrivals) is sent exactly as before.
+- **Threats and controls:**
+  - *The person sees a state from before their own action (accept, decline, check-in, clock-in/out, submit, mark read,
+    any Venue Manager change):* `ApiClient.writeGeneration` changes when every POST/PATCH/PUT starts and ends, success
+    or not; a copy whose read started before the latest change, or while a write is still in flight, is never reused.
+    Attendance actions also drop the stamps explicitly (covers a punch only saved on the phone). The fresh read that
+    follows an action may itself be reused for 10 s (owner question Q31; built as "never answer from a copy older than
+    the action").
+  - *Data from one identity shown to another:* a stamp is valid only under the `sessionGeneration` it was taken in
+    (every sign-out bumps it), on top of the providers being per user.
+  - *A list changed by someone else:* a realtime event naming the list (attendance, history, `notification.created`, a
+    changed unread count, any Venue Manager event) invalidates it; at worst the person sees a copy up to 10 s old, as
+    they would have just before.
+  - *Stretching the window:* age is measured from when the read STARTED, on a monotonic clock AND the wall clock, so
+    neither a device-clock change nor time asleep extends it; a failed read, a 403 (Venue Manager lists cleared) and an
+    older response overtaking a newer one all stop the reuse.
+  - *Other people's rows kept longer:* the cached shift team (names, shift times of colleagues) lives in the attendance
+    provider until the next team or attendance read, an action, or sign-out, instead of only while the screen is open.
+    Memory only.
+- **Tests:** `test/m2_recent_reuse_test.dart` (reuse under 10 s, a read at 10 s, never after an action or across a write
+  in flight, pull-to-refresh fresh, realtime events, failed reads, out-of-order responses, wall clock, sign-out, screen
+  re-mounts, Venue Manager 403).
+- **Security trade-off (vetoable):** for up to 10 s after a read, a screen opened again can show data that changed on the
+  server through someone else's action when no realtime event reached the phone (realtime is off in production today).
+  This is the owner's M2 decision; the person's own actions are never affected.
+
+## 2026-12-25 — Realtime R2 + R3 client follow-up, iPhone: refresh ahead of `exp`, make-before-break, spread first retry (REFERENCES.md topic 2 (a)2–3; branch feat/realtime-r2-iphone; client only, no SQL, no server change)
+- **What changed (iPhone `RealtimeClient` / `APIClient` only):** at a jittered 60–120 s before the stream's access
+  token `exp`, the client refreshes the token through the EXISTING single-flight refresh (`SessionGate`: same
+  `/auth/refresh`, same rotation, never a second rotation of one refresh token), opens a second stream with the new
+  token, and closes the first once the second has sent its first line. After a clean server end, a `: reconnect` or a
+  5xx, the first retry is full jitter over 0–10 s; a 503 `Retry-After` is honoured (clamped to 1 s … 5 min, then
+  +0–20 %, so at most 6 min, and never shorter than the backoff already reached); the reconnect reconcile waits 0–2 s.
+- **How long an authenticated stream stays open:** unchanged per stream. The server still verifies each stream's own
+  Bearer token at connect and closes it within one 30 s heartbeat of THAT token's `exp`; revocation, idle/absolute
+  expiry and security-vector changes still close it within one heartbeat. The only new window is the overlap: for at
+  most one keepalive interval (25 s) two streams of the same client are open, both fully authenticated and both
+  re-checked. The overlap also holds one of the user's per-user cap slots (3, counted per API instance), so another
+  client of the same user reconnecting in that moment may get a 429, which every client already handles. The new
+  stream lives under the token it was opened with: normally the new one; if the stored token was not rotated (for
+  example the refresh failed on the network) the server still closes it at that token's `exp`, and the ordinary
+  reconnect follows.
+- **Abuse cases considered:**
+  - refresh rejected (revoked / expired session) → the session ends through the usual expiry path (tokens wiped) and
+    the client stops: signed out stays signed out (test `testRejectedRefreshAheadEndsSignedOut`, `APIClient`
+    `testRejectedRefreshAheadEndsTheSession`);
+  - the per-user cap: never more than two of this client's streams at once (cap 3); a 429 on the second stream leaves
+    the first as it is, with no retry loop;
+  - a device clock far off: the token `exp` is read unverified for scheduling only (never an authorisation input); no
+    handover sooner than 30 s after a stream opened, at most one refresh-ahead per half token lifetime, so a wrong
+    clock cannot make a refresh loop; the server's close at `exp` and the ordinary reconnect cover everything else;
+  - a server or proxy writing `: reconnect` on every stream: it resets the backoff only on a stream up at least one
+    keepalive (25 s).
+- **Idle window:** the refresh-ahead is the same `/auth/refresh` request the 401-after-`exp` reconnect already sent
+  every ~15 minutes while a stream is open. With a correct clock the number is unchanged; with a device clock far
+  ahead it is at most one per half token lifetime. Whether to refresh is decided by comparing two server-issued `exp`
+  values (the stored token's and the stream's), never the device clock.
+- **SQL:** none.
+
+## 2026-12-25 — One-URL plan, Stream 2 PR 2b: the 'provisioner' process role and its exemptions are retired; workspace-provisioning-health is renamed workspace-setup-health (branch s2/provisioner-role, stacked on s2/provisioner-leftovers; no SQL)
+
+- **What changed:** the runtime guards no longer know a `provisioner` process (the separate process was removed in X5.1;
+  nothing passed the role since). Removed with it: the `allowedIn: ['provisioner']` exemption in
+  `never-in-runtime-env.ts` (`DATABASE_URL_UNPOOLED`, the legacy / second database URLs and the role passwords), the
+  skipped runtime-login rule and retired-settings warning in `runtime-database-guard.ts`, the elevated-endpoint default and
+  the workspace scan in `database-boot-gates.ts`, the strict `provisioner` schema-compatibility policy, and the role in
+  `pg-config.ts`. The type (`RuntimeProcessName = 'api' | 'worker'`, `BootProcess`, `CompatibilityProcess`,
+  `PgProcessRole`) now rejects the name at compile time, which replaces the structural caller scan
+  (`provisioner-process-role-callers.spec.ts`, deleted). The daily read-only stuck-workspace scan is renamed
+  `workspace-setup-health` (scheduler id `crewflow:crewflow-scan-maintenance:workspace-setup-health`); the SQL function
+  `core.worker_workspace_provisioning_health()` and the Redis stat fields keep their names.
+- **Direction:** stricter only. Every runtime process now refuses the full list; no runtime process can resolve the
+  elevated (`DATABASE_URL_UNPOOLED`) or a second (`DATABASE_DIRECT_URL`) endpoint.
+- **Actor → action → consequence considered:** a caller (job, script, future code) that forces the old role name past the
+  type → it gets the owner-login rule and the full refusal list like any process (DENIAL test in
+  `runtime-login.spec.ts`). A deployment that still has the old scheduler → the first Worker boot removes the stale
+  Crewflow scheduler id; a job of the old name already waiting runs into no handler and is refused (`UnrecoverableError`,
+  fail closed, not run).
+- **SQL:** none.
+- **Tests:** DENIAL rewrites in `runtime-database-guard.spec.ts` (cases 8, 8e/9, 17-22: every legacy URL shape refused by
+  name in the API and the Worker), `never-in-runtime-env.spec.ts` (every process refuses the same full list),
+  `runtime-login.spec.ts`, the boot-gate rule specs, `schema-compatibility.spec.ts` (the strict cases now use
+  `migrate-apply`), `pg-config.spec.ts`, `dispatch-notify-session.spec.ts`, `ops-run.spec.ts`, the worker scheduler specs.
+
+## 2026-12-25 — BUG-022: a 403 on any Venue Manager read clears every list and closes every screen opened over a tab on the Android app (P3; branch fix/android-bug022-vm-403-clears; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-mobile/lib/features/venue_manager/` only: the provider, the shell, the Reports/History lists and the read paths of the screens opened over a tab. No new routes, headers or stored data. The server still refuses every read and action correctly; this is about what the phone keeps on screen and in memory after it is refused.
+- **Gap (found in the #485 review, from before #485):** a 403 on a Sent Shifts tab's own first load (`selectSentView`) set only that tab's error line. The shifts, offers, the other Sent Shifts tabs, the counts and the report totals all stayed until the next full read. The Reports and History lists did the same with their own 403s, and History even kept its rows with a toast. Screens opened over a tab kept their own copy of what they had read. The full refresh and the Sent Shifts poll already cleared the provider's lists on a 403.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager whose venue scope or `schedule.view` / `report.view` was removed by an admin, while the app is open:* any read the server refuses with 403 now goes through one place, `VenueManagerProvider.permissionLost` → the existing `_clear()`. That covers:
+    - the full refresh, including its directory and report-count reads;
+    - the poll;
+    - a tab's first load;
+    - the Reports/History lists;
+    - the shift report, the sent-shift detail and roster, the event detail, the PDF, the QR, the review and the teams screen.
+    
+    Every list is cleared. `VenueManagerShell` then closes every screen opened over a tab, so each tab's own page shows the existing permission-denied state (`VmError`). Before the fix, other venues' shifts, staff names and report rows could stay visible until a resume or pull-to-refresh.
+  - *Reads already in flight when the refusal lands (a refresh at any stage, the poll, another tab, a History reload):* `permissionLost` starts a new generation, so none of them can put rows back or clear the denial. It ends `loading` itself, so no screen is left on a spinner. It is fail closed: it clears even when a newer read overtook the refused one, or when the screen was already left.
+  - *A silent (resume, realtime) refresh after the refusal:* it keeps the denial page until its own answer, never an empty "nothing here" screen.
+  - *The 10 s Sent Shifts reuse from #485 (owner M2):* `_clear()` invalidates it, so no list read before the refusal is answered from memory after it. Re-opening a tab after Retry sends a real request.
+  - *A 403 on an action (sending, correcting, reviewing):* unchanged. It can mean "lacks this one permission" and still shows its own message; only reads trigger the clear.
+  - *A Venue Manager without `review.create` (but with `report.view`) opening a staff report:* the Staff review tab no longer sends its read (`GET …/reviews/:staffProfileId`, server-guarded by `review.create`) and shows "not available". Before, that expected 403 would have cleared everything and closed the screen on every open.
+  - *An action that finishes after a 403 closed its screen or sheet:* it pops only if its own route is still on top, so it can never pop the tab's own page. This covers mark reviewed, saving a review, sign-off, a correction, clock-in/out on behalf, and the Send Shift success sheet.
+  - *A dialog open over the app when the refusal lands (`showDialog` uses the root navigator):* the shell closes it too. The unusual clock-in Confirm never sends its write once the screen under it has closed.
+  - *A screen that re-reads when its child closes (Send Shift, the shift report, the event detail, the teams sheets):* when the child was closed by a 403, no re-read runs behind the denial; only Retry re-reads.
+  - *A refused presigned-storage download (an expired URL answers 403 from the storage host):* reported as a bad gateway (502), not as a lost permission. A missing object stays 404. This is `ApiClient.downloadFile` only.
+  - *An outage (5xx, timeout):* unchanged. Lists and open screens stay, with their notices.
+- **Not changed:** 401 handling (session end); the staff directory and staff profile screens, which already show their own denial and drop their rows on 403; the server's guards and scoping; the full refresh's first-load error page.
+- **Known limit:** when a refresh's parallel reads fail with different errors, `Future.wait` reports the first one only, so a 500 that arrives before a 403 is handled as an outage until the next read. This predates the change.
+- **SQL:** none.
+- **Tests:** `test/bug022_vm_403_clears_test.dart`, 27 tests.
+  - Against the code before the fix: the original 6 fail (the Sent Shifts first-load repro, the in-flight refresh race, the on-screen denial, History first load, History with rows, Reports first load).
+  - Against the first commit, the 4 added after review fail: a refresh dropped at its report-count stage; a 403 on that read; a report opened from Home that gets a 403; an open report closed by a 403 elsewhere.
+  - Against b78f5e9, the re-review tests fail: no review read without `review.create`; a late action pop; Send Shift's refresh behind the denial; a 403 arriving after the report or sent-shift screen was left; a storage 403 becoming 502.
+  - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet or a root dialog open at the refusal is closed, History's own reload 403 with rows on screen clears (the refresh itself succeeding), the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
+  - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
+  - The reuse-window test needs the new test hook.
 ## 2026-12-25 — Settings → Apps and personal logic functions ("New function"); branch feat/apps-logic-functions; SQL with the lead for review (be-core); permission rule OWNER-PENDING
 
 - **Surface (this entry is being completed as the backend lanes merge in):**
