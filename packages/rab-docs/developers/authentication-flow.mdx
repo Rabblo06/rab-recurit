@@ -94,7 +94,7 @@ For cookie-authenticated requests, `JwtAuthGuard` checks the `Origin` header aga
 `LoginSecondFactorPolicyService` runs in `AuthService.completeLogin` for every provider:
 
 - An enrolled user is always challenged on the web.
-- Two-factor is otherwise optional for everyone, platform admins included (owner rules R.1, `docs/ADMIN-SIGNIN-LIKE-TWENTY.md`). The only requirement is an organisation's "Require two-factor" switch: while it is on, an un-enrolled member must enrol (`requirement: "enroll"`). There is no server-wide enforcement setting; the retired `AUTH_MFA_ENFORCE_*` names are only warned about at boot.
+- Two-factor is otherwise optional for everyone, platform admins included (owner rules R.1, 26 Dec 2026; THREAT-MODEL.md, "Admin sign-in like Twenty, PR 7" entry). The only requirement is an organisation's "Require two-factor" switch: while it is on, an un-enrolled member must enrol (`requirement: "enroll"`). There is no server-wide enforcement setting; the retired `AUTH_MFA_ENFORCE_*` names are only warned about at boot.
 - These rules apply to every app, mobile included; the old mobile exemption (`AUTH_MFA_MOBILE_POLICY`) is retired.
 
 A challenged sign-in answers `409 SECOND_FACTOR_REQUIRED {requirement, challengeToken, challengeExpiresAt}` and creates no session. The client finishes at `POST /auth/mfa/challenge/verify` (or `/enrolment` followed by `/enrolment/confirm`).

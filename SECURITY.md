@@ -100,7 +100,7 @@ addresses behave the same:
 - **Challenge limits:** a challenge lasts `AUTH_MFA_CHALLENGE_TTL_SECONDS`=300, is single use, and allows
   `AUTH_MFA_CHALLENGE_MAX_ATTEMPTS`=5 attempts. Each user also has a burst of `AUTH_MFA_USER_ATTEMPTS_BURST`=10 per
   900 s across all challenges and step-ups. Codes cannot be replayed.
-- **Requirement (owner rules R.1, 26 Dec 2026, `docs/ADMIN-SIGNIN-LIKE-TWENTY.md`):** two-factor is optional for
+- **Requirement (owner rules R.1, 26 Dec 2026; THREAT-MODEL.md, "Admin sign-in like Twenty, PR 7" entry):** two-factor is optional for
   everyone, platform admins included, like Twenty. There is no server-wide switch: the old `AUTH_MFA_ENFORCE_*` and
   `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` settings and the production boot refusal are gone, and a server that still
   sets them only logs a warning naming them. The only requirement is an organisation's "Require two-factor" switch:
@@ -193,7 +193,7 @@ default **off**, on in dev):
 
 ## Known gaps / not enabled by default
 
-- **MFA:** optional by design (owner rules R.1, `docs/ADMIN-SIGNIN-LIKE-TWENTY.md`): an account without two-factor,
+- **MFA:** optional by design (owner rules R.1, 26 Dec 2026; THREAT-MODEL.md, "Admin sign-in like Twenty, PR 7" entry): an account without two-factor,
   platform admins included, is protected by its password and the sign-in limits only, unless its organisation's
   "Require two-factor" switch is on.
 - **Key and cookie hardening:** `__Host-` cookies, mandatory key separation and `APP_JWT_LEGACY_VERIFY_ENABLED=false`
