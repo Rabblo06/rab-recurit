@@ -1,6 +1,6 @@
 import { motion as arcMotion } from 'framer-motion';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { IconChevronRight, IconDatabase, IconServer, IconTool, IconMail, IconFolder, IconSettings } from '@tabler/icons-react';
+import { IconArrowUpCircle, IconChevronRight, IconCircleDashed, IconDatabase, IconServer, IconTool, IconMail, IconFolder, IconSettings } from '@tabler/icons-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { toast } from '../../../shared/lib/toast';
@@ -13,14 +13,23 @@ const QueueMetricsChart = lazy(() => import('./QueueMetricsChart'));
 
 export const HEALTH_REFETCH_MS = 15_000;
 
-const CARD_LABEL: Record<HealthCard['key'], string> = { database: 'Database', redis: 'Redis', worker: 'Worker', provisioner: 'Provisioner', email: 'Email', storage: 'File storage', api: 'API', scheduler: 'BullMQ schedulers', auditEvents: 'Security audit events' };
-const HEALTH_ICON: Record<HealthCard['key'], typeof IconDatabase> = { database: IconDatabase, redis: IconServer, worker: IconTool, provisioner: IconSettings, email: IconMail, storage: IconFolder, api: IconServer, scheduler: IconTool, auditEvents: IconSettings };
+const CARD_LABEL: Record<HealthCard['key'], string> = { database: 'Database', redis: 'Redis', worker: 'Worker', provisioner: 'Provisioner', email: 'Email', storage: 'File storage', api: 'API', scheduler: 'BullMQ schedulers', auditEvents: 'Security audit events', upgrade: 'Upgrade' };
+const HEALTH_ICON: Record<HealthCard['key'], typeof IconDatabase> = { database: IconDatabase, redis: IconServer, worker: IconTool, provisioner: IconSettings, email: IconMail, storage: IconFolder, api: IconServer, scheduler: IconTool, auditEvents: IconSettings, upgrade: IconArrowUpCircle };
 const STATUS_PILL: Record<HealthStatus, [string, string]> = {
   healthy: ['ap-ok', 'Healthy'],
   warning: ['ap-warn', 'Warning'],
   degraded: ['ap-bad', 'Degraded'],
   unavailable: ['ap-bad', 'Unavailable'],
 };
+/**
+ * BUG-033: the lookups above are keyed by what the server sends, and a deployed bundle can be older than the server (a
+ * card or status added later). An unknown key or status renders a neutral icon / label / pill with the card's own data,
+ * never an undefined component (which took the whole tab down to the error page).
+ */
+function healthCardView(c: Pick<HealthCard, 'key' | 'status'>): { Icon: typeof IconDatabase; label: string; tone: string; statusLabel: string } {
+  const [tone, statusLabel] = STATUS_PILL[c.status] ?? ['', 'Unknown'];
+  return { Icon: HEALTH_ICON[c.key] ?? IconCircleDashed, label: CARD_LABEL[c.key] ?? 'Other check', tone, statusLabel };
+}
 const STATES: Array<{ id: JobState; label: string }> = [
   { id: 'failed', label: 'Failed' },
   { id: 'active', label: 'Active' },
@@ -109,10 +118,10 @@ export default function HealthTab() {
         </div>
         <div className="ap-health-list">
           {(health.data?.cards ?? []).map((c) => {
-            const Icon = HEALTH_ICON[c.key];
+            const { Icon, label, tone, statusLabel } = healthCardView(c);
             return <details key={c.key} className="ap-health-item">
-              <summary><Icon size={16} aria-hidden="true" /><span>{CARD_LABEL[c.key]}</span><span className={`ap-pill ${STATUS_PILL[c.status][0]}`}>{STATUS_PILL[c.status][1]}</span><IconChevronRight className="ap-health-chevron" size={14} aria-hidden="true" /></summary>
-              <div className="ap-health-detail"><p>{c.detail}</p><dl><dt>Status</dt><dd>{STATUS_PILL[c.status][1]}</dd><dt>Response time</dt><dd>{c.latencyMs === null ? 'Not reported' : `${c.latencyMs} ms`}</dd><dt>Checked</dt><dd>{formatDateTime(health.data!.checkedAt)}</dd></dl>{c.facts?.length ? (<dl className="ap-facts" aria-label={`${CARD_LABEL[c.key]} details`}>{c.facts.map((f) => (<div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>))}</dl>) : null}</div>
+              <summary><Icon size={16} aria-hidden="true" /><span>{label}</span><span className={`ap-pill ${tone}`}>{statusLabel}</span><IconChevronRight className="ap-health-chevron" size={14} aria-hidden="true" /></summary>
+              <div className="ap-health-detail"><p>{c.detail}</p><dl><dt>Status</dt><dd>{statusLabel}</dd><dt>Response time</dt><dd>{c.latencyMs === null ? 'Not reported' : `${c.latencyMs} ms`}</dd><dt>Checked</dt><dd>{formatDateTime(health.data!.checkedAt)}</dd></dl>{c.facts?.length ? (<dl className="ap-facts" aria-label={`${label} details`}>{c.facts.map((f) => (<div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>))}</dl>) : null}</div>
             </details>;
           })}
           {!health.data?.cards && <p className="ap-health-empty">{health.isError ? 'The health report could not be loaded.' : 'Running checks…'}</p>}
