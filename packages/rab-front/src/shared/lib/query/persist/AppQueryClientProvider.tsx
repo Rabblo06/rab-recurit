@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
+import { QueryClientProvider, useIsRestoring, type QueryClient } from '@tanstack/react-query';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { getLastMeSnapshot } from '../../../api';
 import { getSessionStatus, getUserId, subscribeToSession } from '../../auth-session';
@@ -59,11 +59,22 @@ export function setUpPersistedQueryCache(queryClient: QueryClient, store: KeyVal
   return createPersistedQueryCache({ queryClient, store, appVersion: readAppVersion(), session: liveSessionSource(queryClient) });
 }
 
+/**
+ * Renders the app once the restore has finished (at most RESTORE_TIMEOUT_MS; an IndexedDB read is usually a few ms),
+ * like Twenty hydrates its store before the first render (twenty-front index.tsx:32). While restoring, react-query
+ * holds every fetch, so a gate that waits on `isLoading` would see "not loading, no data", render its children, then
+ * unmount them when the real fetch starts: the session bootstrap ran twice on every signed-out load (CI web-live, #527).
+ */
+function AfterRestore({ children }: { children: ReactNode }) {
+  return useIsRestoring() ? null : <>{children}</>;
+}
+
 export function AppQueryClientProvider({ client, persisted, children }: { client: QueryClient; persisted: PersistedQueryCache | null; children: ReactNode }) {
+  // Memory only (no IndexedDB): nothing to restore, render at once.
   if (!persisted) return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   return (
     <PersistQueryClientProvider client={client} persistOptions={persisted.persistOptions} onSuccess={persisted.onRestored} onError={persisted.onRestored}>
-      {children}
+      <AfterRestore>{children}</AfterRestore>
     </PersistQueryClientProvider>
   );
 }

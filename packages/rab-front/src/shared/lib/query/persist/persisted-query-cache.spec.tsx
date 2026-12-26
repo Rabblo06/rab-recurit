@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { dehydrate, hashKey, hydrate, QueryClient, useQuery } from '@tanstack/react-query';
+import { dehydrate, hashKey, hydrate, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { useEffect, type ReactNode } from 'react';
 import { freshAnswer } from '../fresh-answer';
 import { persistQueryClientSave } from '@tanstack/react-query-persist-client';
 import type { SessionStatus } from '../../auth-session';
@@ -596,11 +597,62 @@ describe('security review of #527 (2026-12-26)', () => {
       return <p>{`shown:${(result.data as { canApprovePayroll?: boolean } | undefined)?.canApprovePayroll ?? '-'} fresh:${fresh?.canApprovePayroll ?? '-'}`}</p>;
     }
     render(<AppQueryClientProvider client={qc} persisted={cache}><Approve /></AppQueryClientProvider>);
-    expect(screen.getByText('shown:- fresh:-')).toBeInTheDocument(); // mounted before the restore resolves
+    expect(screen.queryByText(/shown:/)).toBeNull(); // the app renders once the restore has finished
     await act(async () => { releaseRead(); });
     await screen.findByText('shown:true fresh:-'); // restored: shown, never fresh
     await act(async () => { answer({ canApprovePayroll: false }); });
     await screen.findByText('shown:false fresh:false'); // only the server's answer is fresh
+  });
+
+  it('an observer mounted before the restored state is hydrated still never sees it as fresh', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let answer: (value: unknown) => void = () => undefined;
+    const queryFn = () => new Promise((resolve) => { answer = resolve; });
+    function Approve() {
+      const result = useQuery({ queryKey: ['auth', 'capabilities'], queryFn, staleTime: Infinity });
+      const fresh = freshAnswer(result) as { canApprovePayroll?: boolean } | undefined;
+      return <p>{`shown:${(result.data as { canApprovePayroll?: boolean } | undefined)?.canApprovePayroll ?? '-'} fresh:${fresh?.canApprovePayroll ?? '-'}`}</p>;
+    }
+    render(<QueryClientProvider client={qc}><Approve /></QueryClientProvider>);
+    await screen.findByText('shown:- fresh:-');
+    const planted = sanitizeClient({ timestamp: 0, buster: VERSION, clientState: { mutations: [], queries: [
+      { queryKey: ['auth', 'capabilities'], queryHash: 'x', state: state({ canApprovePayroll: true }, { errorUpdateCount: 5, errorUpdatedAt: 1, dataUpdatedAt: Date.now() + 10_000 }) as never },
+    ] } }, Date.now());
+    await act(async () => { hydrate(qc, planted.clientState); });
+    await screen.findByText('shown:true fresh:-');
+    await act(async () => { answer({ canApprovePayroll: false }); });
+    await screen.findByText('shown:false fresh:false');
+  });
+
+  it.each([
+    ['hangs', () => new Promise<unknown>(() => undefined)],
+    ['fails', () => Promise.reject(new Error('IndexedDB broke'))],
+  ])('a store that %s never leaves the app on a blank screen: it renders by the restore timeout', async (_label, get) => {
+    const store: KeyValueStore = { ...createMemoryStore(), get };
+    const { qc, cache } = track(setUp({ store }));
+    const started = Date.now();
+    render(<AppQueryClientProvider client={qc} persisted={cache}><p>app</p></AppQueryClientProvider>);
+    await screen.findByText('app', undefined, { timeout: 2_000 });
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+
+  it('a gate that waits on isLoading mounts its children once across the restore (no double session bootstrap)', async () => {
+    const store = createMemoryStore();
+    await plant(store, [{ queryKey: ['workspace-host'], queryHash: 'x', state: state(HOST) }]);
+    const { qc, cache } = track(setUp({ store }));
+    const mounts = jest.fn();
+    function Bootstrap() {
+      useEffect(() => { mounts(); }, []);
+      return <p>app</p>;
+    }
+    function Gate({ children }: { children: ReactNode }) {
+      const { isLoading } = useQuery({ queryKey: ['workspace-host'], queryFn: async () => HOST });
+      return isLoading ? null : <>{children}</>;
+    }
+    render(<AppQueryClientProvider client={qc} persisted={cache}><Gate><Bootstrap /></Gate></AppQueryClientProvider>);
+    await screen.findByText('app');
+    await waitFor(() => expect(qc.getQueryState(['workspace-host'])?.dataUpdateCount).toBeGreaterThan(0));
+    expect(mounts).toHaveBeenCalledTimes(1);
   });
 
   it('derives the hash from the key: a planted hash never puts data under another key', async () => {
